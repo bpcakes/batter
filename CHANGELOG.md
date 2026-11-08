@@ -8,6 +8,9 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- Add `RequestDraft::trailing_slash()` for provider endpoints whose exact path
+  ends in `/`. Segment validation, escaping and the origin root are preserved.
+
 - **Breaking:** managed-object manifests require an explicit positive
   `ManagedRevision` (`batter-ofom`). A locked ledger rejects lower revisions and
   equal revisions with different content; identical reapplication remains allowed.

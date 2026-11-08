@@ -1,5 +1,9 @@
 # Implementation status
 
+`RequestDraft::trailing_slash()` preserves exact trailing-slash request targets
+without relaxing path-segment validation (`batter-q1jl`). Wire tests cover root
+paths, repeated selection, percent encoding and query placement.
+
 2026-11-05 retained intent reconciliation (`batter-hw3k`): owned Runledger scopes
 now return typed, metadata-only intent/job/definition observations with exact scope.
 Both single-intent pool getters are removed; no persisted schema changes.
