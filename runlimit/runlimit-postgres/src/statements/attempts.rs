@@ -14,7 +14,7 @@ statements! {
 
     /// Samples the database clock, in whole milliseconds, after the row lock.
     SAMPLE_TIME_SQL = "SELECT pg_catalog.floor(extract(epoch FROM \
-     pg_catalog.clock_timestamp()) * 1000)::bigint AS now_ms";
+     pg_catalog.clock_timestamp()) * 1000::numeric)::bigint AS now_ms";
 
     /// Counts every retained row of one shard, whatever slot bound wrote it.
     OCCUPANCY_SQL = "SELECT pg_catalog.count(*) AS row_count FROM runlimit_attempts WHERE capacity_shard = $1";
@@ -44,7 +44,7 @@ statements! {
      WHERE config_fingerprint = $1 AND subject_key = $2 FOR UPDATE), \
      sampled(config_fingerprint, subject_key, lease_token, lease_until_ms, now_ms) AS MATERIALIZED (\
      SELECT *, pg_catalog.floor(extract(epoch FROM \
-     pg_catalog.clock_timestamp()) * 1000)::bigint AS now_ms FROM locked) \
+     pg_catalog.clock_timestamp()) * 1000::numeric)::bigint AS now_ms FROM locked) \
      UPDATE runlimit_attempts AS attempts \
      SET lease_token = pg_catalog.gen_random_uuid()::pg_catalog.text FROM sampled \
      WHERE attempts.config_fingerprint = sampled.config_fingerprint \

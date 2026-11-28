@@ -1,5 +1,9 @@
 //! Explicit integration seam for a transaction owner such as Batter.
 //! Calling this with an autocommit executor breaks application atomicity.
+//! The owner must also pin the transaction's `search_path` to the limiter's
+//! schema, `"<schema>", pg_temp`, as Batter's profiled sessions do: these
+//! statements run on the owner's executor, where the limiter cannot pin it.
+//! Their catalog functions are still named by their `pg_catalog` names.
 //! The owner must reject stale completion, rollback on every error/cancellation,
 //! and publish application output only after acknowledged commit. Claim before
 //! application writes, then finish with their final authentication outcome in
@@ -9,6 +13,7 @@
 use super::{
     PgAttemptClaim, PgAttemptClaimResult, PgAttemptReceipt, completion_query, completion_result,
 };
+use crate::transaction::{fetch_all_on_caller_pinned, fetch_optional_on_caller_pinned};
 use runlimit_core::attempts::{AttemptOutcome, StagedAttemptCompletion};
 use sqlx::{Executor, Postgres, Row};
 /// Locks and fences a live reservation before application writes. The lease
@@ -25,13 +30,15 @@ pub async fn claim_in<'e, E: Executor<'e, Database = Postgres>>(
     executor: E,
     mut receipt: PgAttemptReceipt,
 ) -> Result<PgAttemptClaimResult, sqlx::Error> {
-    let row = super::sql::CLAIM_SQL
-        .query()
-        .bind(receipt.policy.fingerprint().into_bytes().to_vec())
-        .bind(receipt.subject.to_vec())
-        .bind(&receipt.token)
-        .fetch_optional(executor)
-        .await?;
+    let row = fetch_optional_on_caller_pinned(
+        super::sql::CLAIM_SQL
+            .query()
+            .bind(receipt.policy.fingerprint().into_bytes().to_vec())
+            .bind(receipt.subject.to_vec())
+            .bind(&receipt.token),
+        executor,
+    )
+    .await?;
     let decode = |error| {
         sqlx::Error::Decode(Box::new(crate::CheckError::storage_decode_invariant(
             "decode attempt claim response",
@@ -61,9 +68,11 @@ pub async fn finish_in<'e, E: Executor<'e, Database = Postgres>>(
     claim: PgAttemptClaim,
     outcome: AttemptOutcome,
 ) -> Result<StagedAttemptCompletion, sqlx::Error> {
-    let rows = completion_query(&claim.receipt, outcome, Some(&claim.transaction_id))
-        .fetch_all(executor)
-        .await?;
+    let rows = fetch_all_on_caller_pinned(
+        completion_query(&claim.receipt, outcome, Some(&claim.transaction_id)),
+        executor,
+    )
+    .await?;
     completion_result(&rows, outcome).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }
 /// Stages one fenced completion in a caller-owned transaction, in one SQL statement.
@@ -76,8 +85,7 @@ pub async fn complete_in<'e, E: Executor<'e, Database = Postgres>>(
     receipt: PgAttemptReceipt,
     outcome: AttemptOutcome,
 ) -> Result<StagedAttemptCompletion, sqlx::Error> {
-    let rows = completion_query(&receipt, outcome, None)
-        .fetch_all(executor)
-        .await?;
+    let rows =
+        fetch_all_on_caller_pinned(completion_query(&receipt, outcome, None), executor).await?;
     completion_result(&rows, outcome).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }

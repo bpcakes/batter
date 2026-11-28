@@ -123,7 +123,10 @@ async fn profile_drift_in_decision_prevents_committed_output() {
     assert!(matches!(result, Err(AttemptError::Atomic(_))));
     // Retirement is not synchronous server rollback; synchronize observation
     // using a native claim of the same row before checking durable audit.
-    let native = PostgresAttemptLimiter::new(f.database.pool().clone());
+    let native = PostgresAttemptLimiter::new(
+        f.database.pool().clone(),
+        PostgresSchema::new(f.database.profile().schema()).unwrap(),
+    );
     assert!(matches!(
         native.admit(f.subject("drift")).await.unwrap(),
         AttemptAdmission::Denied(AttemptDenial::Busy { .. })

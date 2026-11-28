@@ -94,16 +94,11 @@ use std::{fmt, future::Future, sync::Arc, time::Instant as WallClockInstant};
 use runlimit_core::{
     BatchDecision, Check, Decision, FixedWindowPolicy, Limiter, Observer, validate_batch,
 };
-use sqlx::{
-    PgPool,
-    migrate::{MigrateError, Migrator},
-};
+use sqlx::{PgPool, migrate::Migrator};
 
 mod admission;
 pub mod attempts;
 mod base;
-#[cfg(test)]
-mod catalog_guard;
 mod gcra;
 pub use gcra::{
     CREATE_RUNLIMIT_GCRA_SQL, GCRA_MIGRATOR, INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL,
@@ -114,14 +109,17 @@ mod errors;
 mod maintenance;
 mod pending;
 mod protocol;
+mod schema;
 mod statements;
 mod transaction;
 
 pub use config::{PostgresConfig, PostgresConfigError};
 pub use errors::{
-    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, StorageInvariantError,
+    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
+    StorageInvariantError,
 };
 pub use protocol::{CAPACITY_SHARD_COUNT, HARD_MAX_ROWS_PER_SHARD};
+pub use schema::{PostgresSchema, PostgresSchemaError, SchemaPolicyError};
 
 use admission::{Admission, BatchSqlInput, batch_decision, run_check_transaction, single_decision};
 use base::{BundledHistory, PgLimiterBase};
@@ -201,13 +199,20 @@ impl fmt::Debug for PostgresLimiter {
 }
 
 impl PostgresLimiter {
-    /// Creates a limiter using `pool` and the default [`PostgresConfig`].
+    /// Creates a limiter using `pool`, the tables in `schema` and the default
+    /// [`PostgresConfig`].
     ///
     /// Call [`Self::migrate`] during application startup before admitting
-    /// requests.
-    pub const fn new(pool: PgPool) -> Self {
+    /// requests. Every operation runs under a `search_path` pinned to
+    /// `schema`; see [`PostgresSchema`].
+    ///
+    /// Migration: `PostgresLimiter::new(pool)` became `PostgresLimiter::new(pool, schema)`.
+    /// Pass the schema the limiter's tables already live in: the one
+    /// [`Self::migrate`] previously ran in under the pool's `search_path`
+    /// (often `public`); a different schema starts from empty tables.
+    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool),
+            base: PgLimiterBase::new(pool, schema),
         }
     }
 
@@ -248,14 +253,17 @@ impl PostgresLimiter {
     /// Applications that keep a strict host migrator should instead vendor the
     /// bundled SQL into their application-owned migration stream.
     ///
-    /// Migration locking is session scoped. An acquired connection is returned
-    /// to the pool only after a successful run and unlock; an error or
-    /// cancellation closes it instead.
+    /// The migration runs in the limiter's [`PostgresSchema`] on one
+    /// connection whose session `search_path` names only that schema, so the
+    /// tables and the `_sqlx_migrations` history are created there. That
+    /// connection is always closed afterwards, never returned to the pool.
     ///
     /// # Errors
     ///
-    /// Returns an error if migration metadata cannot be read or `PostgreSQL`
-    /// rejects a migration.
+    /// Returns [`MigrateError::InvalidSchema`] when the schema is missing,
+    /// lacks `USAGE` or lets `PUBLIC` create in it, and
+    /// [`MigrateError::Migration`] when migration metadata cannot be read or
+    /// `PostgreSQL` rejects a migration.
     pub async fn migrate(&self) -> Result<(), MigrateError> {
         self.base.migrate(BundledHistory::FixedWindow).await
     }
@@ -584,7 +592,8 @@ mod tests {
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
         let observer = Arc::new(RecordingObserver::default());
-        let limiter = PostgresLimiter::new(pool.clone()).with_observer(observer.clone());
+        let limiter = PostgresLimiter::new(pool.clone(), crate::schema::unit_test_schema())
+            .with_observer(observer.clone());
 
         assert!(matches!(
             limiter.check_all(&[]).await,
@@ -600,7 +609,8 @@ mod tests {
             [(0, CleanupOutcome::Confirmed { removed: 0 })]
         );
 
-        let panicking = PostgresLimiter::new(pool).with_observer(Arc::new(PanickingObserver));
+        let panicking = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_observer(Arc::new(PanickingObserver));
         assert!(matches!(
             panicking.check_all(&[]).await,
             Err(BatchCheckError::InvalidBatch(BatchError::EmptyBatch))
@@ -614,7 +624,8 @@ mod tests {
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
         let observer = Arc::new(AdmissionMetadataObserver::default());
-        let limiter = PostgresLimiter::new(pool).with_observer(observer.clone());
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_observer(observer.clone());
         let first_policy = policy("observed.failure.first", "client");
         let second_policy = policy("observed.failure.second", "client");
         let first = Check::new(key(1).bind(&first_policy));
@@ -666,7 +677,8 @@ mod tests {
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
         let observer = Arc::new(RecordingObserver::default());
-        let limiter = PostgresLimiter::new(pool).with_observer(observer.clone());
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_observer(observer.clone());
         let elapsed = Duration::from_millis(5);
 
         limiter.base.observe_cleanup(7, &Ok(3), elapsed);
@@ -927,7 +939,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
-        let limiter = PostgresLimiter::new(pool);
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema());
 
         let error = limiter
             .check_all(&checks)
@@ -957,7 +969,8 @@ mod tests {
         let config = PostgresConfig::new()
             .with_max_batch_size(1)
             .expect("one is a valid batch limit");
-        let limiter = PostgresLimiter::new(pool).with_config(config);
+        let limiter =
+            PostgresLimiter::new(pool, crate::schema::unit_test_schema()).with_config(config);
 
         let error = limiter
             .check_all(&checks)
@@ -984,7 +997,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
-        let limiter = PostgresLimiter::new(pool);
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema());
 
         let error = limiter
             .check_all(&checks)

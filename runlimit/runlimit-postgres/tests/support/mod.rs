@@ -13,6 +13,7 @@ use std::{
 };
 
 use runlimit_core::{RateLimitPolicy, SubjectKey};
+use runlimit_postgres::PostgresSchema;
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 
 /// Names the disposable database every ignored live test requires.
@@ -23,6 +24,12 @@ static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 fn database_url() -> String {
     std::env::var(TEST_DATABASE_URL)
         .expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL is required for ignored integration tests")
+}
+
+/// The schema [`admin_pool`]'s sessions create tables in: `public` on the
+/// local and CI databases, whose role has no schema of its own.
+pub fn default_schema() -> PostgresSchema {
+    PostgresSchema::new("public").expect("public is a valid limiter schema")
 }
 
 /// Connects to the database's default schema.
@@ -109,6 +116,11 @@ impl IsolatedSchema {
     }
 
     /// Opens another pool bound to the same schema; teardown closes it.
+    /// The isolated schema as a limiter's schema.
+    pub fn limiter_schema(&self) -> PostgresSchema {
+        PostgresSchema::new(self.schema.clone()).expect("fixture schema names are valid")
+    }
+
     pub async fn additional_pool(&mut self, maximum_connections: u32) -> PgPool {
         let pool = Self::schema_bound_pool(&self.schema, maximum_connections).await;
         self.additional_pools.push(pool.clone());

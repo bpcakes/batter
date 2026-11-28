@@ -5,7 +5,7 @@ statements! {
 
     SAMPLE_TIME = r"
 WITH sample AS MATERIALIZED (SELECT pg_catalog.clock_timestamp() AS database_now)
-SELECT database_now, pg_catalog.floor(extract(epoch FROM database_now) * 1000)::BIGINT AS now_ms
+SELECT database_now, pg_catalog.floor(extract(epoch FROM database_now) * 1000::numeric)::BIGINT AS now_ms
 FROM sample";
 
     READ_COUNTERS = r"
@@ -32,7 +32,7 @@ SELECT pg_catalog.count(*) AS updated_count, pg_catalog.clock_timestamp() AS res
 
     CLEANUP_LOCKS = r"
 WITH sample AS MATERIALIZED (
-    SELECT pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::BIGINT AS now_ms
+    SELECT pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000::numeric)::BIGINT AS now_ms
 ), candidates AS MATERIALIZED (
     -- At most 256 indexed probes, each returning at most one candidate. Using
     -- the same shard clock as admission makes logically expired slots
@@ -51,7 +51,7 @@ ORDER BY capacity.capacity_shard FOR UPDATE OF capacity SKIP LOCKED";
 
     CLEANUP_ADVANCE_TIME = r"
 WITH sample AS MATERIALIZED (
-    SELECT pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::BIGINT AS now_ms
+    SELECT pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000::numeric)::BIGINT AS now_ms
 )
 UPDATE runlimit_gcra_shards
 SET observed_at_ms = greatest((SELECT now_ms FROM sample), observed_at_ms)

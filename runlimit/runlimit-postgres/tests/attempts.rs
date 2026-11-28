@@ -26,7 +26,7 @@ use support::IsolatedSchema;
 /// An isolated schema with the attempt migration installed.
 async fn database() -> IsolatedSchema {
     let db = IsolatedSchema::create("attempt", 20).await;
-    PostgresAttemptLimiter::new(db.pool.clone())
+    PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema())
         .migrate()
         .await
         .unwrap();
@@ -57,7 +57,7 @@ fn receipt(value: AttemptAdmission<PgAttemptReceipt>) -> PgAttemptReceipt {
 #[ignore = "requires disposable PostgreSQL"]
 async fn failure_escalation_cap_and_success_reset() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let s = h.hash_attempt_for(&p, b"user");
@@ -106,7 +106,7 @@ async fn stored_capacity_shard_matches_the_protocol_vector() {
         .unwrap()
         .hash_attempt_for(&p, b"user@example.test");
     drop(receipt(
-        PostgresAttemptLimiter::new(db.pool.clone())
+        PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema())
             .admit(s)
             .await
             .unwrap(),
@@ -126,10 +126,11 @@ async fn concurrent_replicas_admit_exactly_one_verification() {
     let mut tasks = Vec::new();
     for _ in 0..16 {
         let pool = db.pool.clone();
+        let schema = db.limiter_schema();
         tasks.push(tokio::spawn(async move {
             let p = policy();
             let h = KeyHasher::new([7; 32]).unwrap();
-            PostgresAttemptLimiter::new(pool)
+            PostgresAttemptLimiter::new(pool, schema)
                 .admit(h.hash_attempt_for(&p, b"user"))
                 .await
                 .unwrap()
@@ -155,7 +156,7 @@ async fn completion_and_application_writes_rollback_together() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let s = h.hash_attempt_for(&p, b"user");
@@ -201,7 +202,7 @@ async fn completion_and_application_writes_rollback_together() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn claim_is_transaction_fenced_and_survives_lease_elapsed_while_locked() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let s = h.hash_attempt_for(&p, b"user");
@@ -248,7 +249,7 @@ async fn claim_is_transaction_fenced_and_survives_lease_elapsed_while_locked() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn expired_receipt_cannot_clear_newer_failures() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let s = h.hash_attempt_for(&p, b"user");
@@ -272,7 +273,7 @@ async fn expired_receipt_cannot_clear_newer_failures() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn capacity_is_bounded_and_quiet_expiry_reclaims_slots() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone()).with_config(
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema()).with_config(
         PostgresConfig::new()
             .with_maximum_rows_per_shard(1)
             .unwrap(),
@@ -314,7 +315,7 @@ async fn capacity_is_bounded_and_quiet_expiry_reclaims_slots() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn dropped_unpolled_admission_does_no_work() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     drop(limiter.admit(h.hash_attempt_for(&p, b"user")));
@@ -332,7 +333,7 @@ async fn dropped_unpolled_admission_does_no_work() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn claim_checks_expiry_after_waiting_for_the_row_lock() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let r = receipt(
@@ -387,7 +388,7 @@ async fn claim_checks_expiry_after_waiting_for_the_row_lock() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn cancelled_host_transaction_does_not_reset_retry_state() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let s = h.hash_attempt_for(&p, b"user");
@@ -415,12 +416,12 @@ async fn cancelled_host_transaction_does_not_reset_retry_state() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn lowered_capacity_counts_live_slots_outside_the_new_allocation_interval() {
     let db = database().await;
-    let broad = PostgresAttemptLimiter::new(db.pool.clone()).with_config(
+    let broad = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema()).with_config(
         PostgresConfig::new()
             .with_maximum_rows_per_shard(2)
             .unwrap(),
     );
-    let narrow = PostgresAttemptLimiter::new(db.pool.clone()).with_config(
+    let narrow = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema()).with_config(
         PostgresConfig::new()
             .with_maximum_rows_per_shard(1)
             .unwrap(),
@@ -506,7 +507,7 @@ async fn lowered_capacity_counts_live_slots_outside_the_new_allocation_interval(
 #[ignore = "requires disposable PostgreSQL"]
 async fn malformed_admission_state_is_a_semantic_storage_invariant() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let s = h.hash_attempt_for(&p, b"user");
@@ -536,7 +537,7 @@ async fn malformed_admission_state_is_a_semantic_storage_invariant() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn malformed_admission_receipt_is_a_decode_storage_invariant_and_rolls_back() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     sqlx::raw_sql("CREATE FUNCTION corrupt_attempt_receipt() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN NEW.lease_token=NULL; NEW.lease_until_ms=NULL; RETURN NEW; END $$; CREATE TRIGGER corrupt_attempt_receipt BEFORE INSERT ON runlimit_attempts FOR EACH ROW EXECUTE FUNCTION corrupt_attempt_receipt();").execute(&db.pool).await.unwrap();
@@ -570,7 +571,7 @@ async fn malformed_admission_receipt_is_a_decode_storage_invariant_and_rolls_bac
 #[ignore = "requires disposable PostgreSQL"]
 async fn contradictory_completion_metadata_is_storage_invariant_and_rolls_back() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let s = h.hash_attempt_for(&p, b"user");
@@ -610,7 +611,7 @@ async fn contradictory_completion_metadata_is_storage_invariant_and_rolls_back()
 #[ignore = "requires disposable PostgreSQL"]
 async fn malformed_completion_response_retains_decode_source_and_rolls_back() {
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let s = h.hash_attempt_for(&p, b"user");
@@ -650,8 +651,8 @@ async fn malformed_completion_response_retains_decode_source_and_rolls_back() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn lowered_capacity_reclaims_expired_rows_across_denied_cleanup_batches() {
     let db = database().await;
-    let broad = PostgresAttemptLimiter::new(db.pool.clone());
-    let narrow = PostgresAttemptLimiter::new(db.pool.clone()).with_config(
+    let broad = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
+    let narrow = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema()).with_config(
         PostgresConfig::new()
             .with_maximum_rows_per_shard(1)
             .unwrap(),
@@ -719,7 +720,7 @@ async fn lowered_capacity_reclaims_expired_rows_across_denied_cleanup_batches() 
 async fn rolled_back_savepoint_invalidates_claim_even_in_same_transaction() {
     use sqlx::Acquire;
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let r = receipt(
@@ -779,7 +780,7 @@ async fn rolled_back_savepoint_invalidates_claim_even_in_same_transaction() {
 async fn released_savepoint_preserves_claim_and_lock_past_admission_expiry() {
     use sqlx::Acquire;
     let db = database().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let p = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let r = receipt(

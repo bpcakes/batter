@@ -70,7 +70,7 @@
 //! use batter_runlimit::{
 //!     Quota,
 //!     maintenance::{ExpiryMaintenance, MaintainedLimiter, register_in},
-//!     postgres::PostgresLimiter,
+//!     postgres::{PostgresLimiter, PostgresSchema},
 //! };
 //! use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 //! use std::{num::NonZeroU32, time::Duration};
@@ -95,7 +95,8 @@
 //!         connect,
 //!         profile,
 //!     )?;
-//!     let limiter = PostgresLimiter::new(pool.pool().clone());
+//!     let schema = PostgresSchema::new(pool.profile().schema())?;
+//!     let limiter = PostgresLimiter::new(pool.pool().clone(), schema);
 //!     limiter.migrate().await?;
 //!     let limiter = register_in(
 //!         scope,
@@ -352,7 +353,7 @@ impl<L: Limiter> Limiter for MaintainedLimiter<L> {
 /// use batter_runlimit::{
 ///     Quota,
 ///     maintenance::{ExpiryMaintenance, register_in},
-///     postgres::PostgresLimiter,
+///     postgres::{PostgresLimiter, PostgresSchema},
 /// };
 /// use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 /// use std::{num::NonZeroU32, time::Duration};
@@ -371,7 +372,7 @@ impl<L: Limiter> Limiter for MaintainedLimiter<L> {
 /// let limiter = register_in(
 ///     &mut supervisor,
 ///     "quota.maintenance",
-///     PostgresLimiter::new(pool),
+///     PostgresLimiter::new(pool, PostgresSchema::new("public")?),
 ///     ExpiryMaintenance::new(
 ///         Duration::from_secs(30),
 ///         NonZeroU32::new(1_000).ok_or("nonzero")?,

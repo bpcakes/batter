@@ -12,7 +12,7 @@ WITH locked AS MATERIALIZED (
     WHERE config_fingerprint = $1 AND subject_key = $2
     FOR UPDATE
 ), sampled AS MATERIALIZED (
-    SELECT locked.*, pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint AS now_ms
+    SELECT locked.*, pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000::numeric)::bigint AS now_ms
     FROM locked
 ), next AS MATERIALIZED (
     SELECT config_fingerprint, subject_key, now_ms,

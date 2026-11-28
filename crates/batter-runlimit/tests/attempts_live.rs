@@ -10,7 +10,7 @@ use batter_sqlx::{
     PgAtomicError, PgProfiledPool, PgScopeError, PgSessionProfile, PgSessionTimeouts,
 };
 use runlimit_core::{KeyHasher, PolicyId, QuotaPeriod, ScopeId, attempts::*};
-use runlimit_postgres::attempts::PostgresAttemptLimiter;
+use runlimit_postgres::{PostgresSchema, attempts::PostgresAttemptLimiter};
 use sqlx::PgPool;
 use std::{
     convert::Infallible,
@@ -49,7 +49,10 @@ impl Fixture {
             .await
             .unwrap();
         let pool = database.pool().clone();
-        let native = PostgresAttemptLimiter::new(pool.clone());
+        let native = PostgresAttemptLimiter::new(
+            pool.clone(),
+            PostgresSchema::new(database.profile().schema()).unwrap(),
+        );
         INITIALIZED.get_or_init(|| async {
             let version: String = sqlx::query_scalar("SHOW server_version_num")
                 .fetch_one(&pool).await.unwrap();

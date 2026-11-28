@@ -51,7 +51,7 @@ impl Database {
     }
 
     fn limiter(&self) -> PostgresGcraLimiter {
-        PostgresGcraLimiter::new(self.pool.clone())
+        PostgresGcraLimiter::new(self.pool.clone(), self.limiter_schema())
     }
 
     async fn teardown(self) {
@@ -146,7 +146,8 @@ async fn invalid_batches_and_unpolled_futures_do_not_access_the_database() {
         .connect_lazy("postgresql://invalid:invalid@127.0.0.1:1/invalid")
         .unwrap();
     let recorder = Arc::new(Recorder::default());
-    let limiter = PostgresGcraLimiter::new(pool).with_observer(recorder.clone());
+    let limiter =
+        PostgresGcraLimiter::new(pool, support::default_schema()).with_observer(recorder.clone());
     let policy = policy(1, 1000, 1);
     let check = Check::new(subject(1, 1, &policy).bind(&policy));
     drop(Limiter::check(&limiter, &check));
@@ -173,7 +174,7 @@ async fn installation_is_opt_in_and_preserves_unrelated_migrations() {
         .unwrap();
     assert!(absent);
     db.limiter().migrate().await.unwrap();
-    runlimit_postgres::PostgresLimiter::new(db.pool.clone())
+    runlimit_postgres::PostgresLimiter::new(db.pool.clone(), db.limiter_schema())
         .migrate()
         .await
         .unwrap();

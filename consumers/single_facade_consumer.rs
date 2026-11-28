@@ -44,7 +44,7 @@ use batter::runledger::{
 };
 use batter::runlimit::native::{Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId};
 use batter::runlimit::native_transport::http::draft_11;
-use batter::runlimit::postgres::PostgresLimiter;
+use batter::runlimit::postgres::{PostgresLimiter, PostgresSchema};
 use batter::runlimit::{Checks, Quota};
 use batter::startup::Startup;
 use serde_json::{Value, json};
@@ -257,6 +257,9 @@ fn context(seconds: u64) -> Outcome<OperationContext> {
     Ok(OperationOwner::new(Duration::from_secs(seconds))?.into_context())
 }
 
+/// The one schema the profile trusts, which also holds the limiter's tables.
+const QUOTA_SCHEMA: &str = "public";
+
 /// Connect through the facade's profiled native database owner.
 fn database(slot: batter::cleanup::CleanupSlot<'_>, url: &str) -> Outcome<RunledgerDatabase> {
     let options: sqlx::postgres::PgConnectOptions = url.parse()?;
@@ -264,7 +267,7 @@ fn database(slot: batter::cleanup::CleanupSlot<'_>, url: &str) -> Outcome<Runled
     let profile = PgSessionProfile::new(
         login,
         login,
-        vec!["public".into()],
+        vec![QUOTA_SCHEMA.into()],
         PgSessionTimeouts::disabled(),
     )?;
     let pool = batter::sqlx::pool_in(
@@ -402,7 +405,10 @@ async fn run_worker(url: String, payload: &Value, subject: &str) -> Outcome {
         async move |scope| {
             let result: Outcome<RunledgerDatabase> = async {
                 let database = database(scope.reserve_cleanup("postgres.pool")?, &url)?;
-                let limiter = PostgresLimiter::new(database.pool().clone());
+                let limiter = PostgresLimiter::new(
+                    database.pool().clone(),
+                    PostgresSchema::new(QUOTA_SCHEMA)?,
+                );
                 migrate(&database, &limiter).await?;
                 let prepared = prepare_worker(&database, executed, ended).await?;
                 batter::runledger::register_in(scope, "worker", context(5)?, prepared)?;
@@ -439,7 +445,11 @@ async fn run_worker(url: String, payload: &Value, subject: &str) -> Outcome {
                 .ok_or("worker stopped before both invocations ended")?;
         }
         println!("facade consumer: adapter work cancellation observed by native exit");
-        run_limiter(PostgresLimiter::new(database.pool().clone()), subject).await
+        run_limiter(
+            PostgresLimiter::new(database.pool().clone(), PostgresSchema::new(QUOTA_SCHEMA)?),
+            subject,
+        )
+        .await
     })
     .await?;
     println!("facade consumer: worker executed both durable jobs");

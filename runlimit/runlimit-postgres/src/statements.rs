@@ -1,23 +1,18 @@
-//! Every SQL statement the limiters send at run time, and the only way to
-//! send one.
+//! Every SQL statement the limiters send at run time.
 //!
 //! [`Statement`] is closed: each family module declares its statements in one
 //! `statements!` block, which generates the family's `Id` enum and fixes each
 //! statement's text to a string literal, and `families!` below generates
 //! [`Statement`] over the families. A value can therefore name only a declared
-//! statement, and `all()` lists every one for `crate::catalog_guard`.
+//! statement, and `all()` lists every one for this module's tests.
 //!
-//! [`Statement::query`] is the one place this crate's Clippy configuration
-//! (`clippy.toml`) lets SQL text reach sqlx: every sqlx entry point that
-//! accepts SQL text is disallowed elsewhere. Each statement calls catalog
-//! functions and casts to non-keyword types by their `pg_catalog` names and
-//! keeps to the dialect `crate::catalog_guard` reads. Published migrations
+//! `Statement::query`, in `crate::transaction`, is the one place this crate's
+//! Clippy configuration (`clippy.toml`) lets SQL text reach sqlx, and the
+//! bound statement it returns runs only inside a transaction whose
+//! `search_path` is pinned to the limiter's schema. Statements still call
+//! catalog functions by their `pg_catalog` names, which also covers the
+//! low-level attempt seam, whose caller pins the path. Published migrations
 //! are immutable and run only through their migrators.
-
-use sqlx::{
-    Encode, Error, Executor, Postgres, Type,
-    postgres::{PgArguments, PgQueryResult, PgRow},
-};
 
 /// Declares one family's statements: an `Id` variant and a constant per
 /// statement. A statement's text is a string literal or the `include_str!`
@@ -175,72 +170,9 @@ families! {
     Session => session,
 }
 
-/// A declared statement with its arguments bound: every query this crate
-/// runs, and constructed only by [`Statement::query`]. sqlx's query types
-/// are disallowed everywhere else, so a helper that took a query built from
-/// other SQL would have to name one.
-#[must_use = "a bound statement runs only when executed"]
-pub(crate) struct Bound<'q>(
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the one place a sqlx query value is held"
-    )]
-    sqlx::query::Query<'q, Postgres, PgArguments>,
-);
-
-impl<'q> Bound<'q> {
-    /// Binds the next parameter.
-    pub(crate) fn bind<'t, T: Encode<'t, Postgres> + Type<Postgres>>(self, value: T) -> Self {
-        Self(self.0.bind(value))
-    }
-
-    /// Runs the statement, returning what it affected.
-    pub(crate) async fn execute<'e, 'c: 'e, E>(self, executor: E) -> Result<PgQueryResult, Error>
-    where
-        'q: 'e,
-        E: Executor<'c, Database = Postgres>,
-    {
-        self.0.execute(executor).await
-    }
-
-    /// Runs the statement, returning every row.
-    pub(crate) async fn fetch_all<'e, 'c: 'e, E>(self, executor: E) -> Result<Vec<PgRow>, Error>
-    where
-        'q: 'e,
-        E: Executor<'c, Database = Postgres>,
-    {
-        self.0.fetch_all(executor).await
-    }
-
-    /// Runs the statement, returning its one row.
-    pub(crate) async fn fetch_one<'e, 'c: 'e, E>(self, executor: E) -> Result<PgRow, Error>
-    where
-        'q: 'e,
-        E: Executor<'c, Database = Postgres>,
-    {
-        self.0.fetch_one(executor).await
-    }
-
-    /// Runs the statement, returning its row if it has one.
-    pub(crate) async fn fetch_optional<'e, 'c: 'e, E>(
-        self,
-        executor: E,
-    ) -> Result<Option<PgRow>, Error>
-    where
-        'q: 'e,
-        E: Executor<'c, Database = Postgres>,
-    {
-        self.0.fetch_optional(executor).await
-    }
-}
-
-impl Statement {
-    /// The statement ready for binding.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the one place SQL text reaches sqlx"
-    )]
-    pub(crate) fn query<'q>(self) -> Bound<'q> {
-        Bound(sqlx::query(self.sql()))
-    }
-}
+#[cfg(test)]
+mod live;
+#[cfg(test)]
+mod probes;
+#[cfg(test)]
+mod tests;

@@ -7,13 +7,14 @@ use runlimit_core::{
 };
 use sqlx::{
     PgPool, Row,
-    migrate::{MigrateError, Migrator},
+    migrate::Migrator,
     postgres::PgRow,
     types::chrono::{DateTime, Utc},
 };
 
 use crate::{
-    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, PostgresConfig,
+    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
+    PostgresConfig, PostgresSchema,
     admission::{Admission, batch_decision, finalize, single_decision},
     base::{BundledHistory, PgLimiterBase},
     pending::{Pending, PendingDenial, PendingQuotaDenial, authoritative_elapsed},
@@ -70,10 +71,17 @@ impl fmt::Debug for PostgresGcraLimiter {
 }
 
 impl PostgresGcraLimiter {
-    /// Creates a limiter with default operational bounds. Migrate before use.
-    pub const fn new(pool: PgPool) -> Self {
+    /// Creates a limiter over the tables in `schema` with default
+    /// operational bounds. Migrate before use. Every operation runs under a
+    /// `search_path` pinned to `schema`; see [`PostgresSchema`].
+    ///
+    /// Migration: `PostgresGcraLimiter::new(pool)` became `PostgresGcraLimiter::new(pool, schema)`.
+    /// Pass the schema the limiter's tables already live in: the one
+    /// [`Self::migrate`] previously ran in under the pool's `search_path`
+    /// (often `public`); a different schema starts from empty tables.
+    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool),
+            base: PgLimiterBase::new(pool, schema),
         }
     }
 
@@ -104,12 +112,13 @@ impl PostgresGcraLimiter {
     /// Applies only the independent GCRA migrations.
     ///
     /// Every migrator sharing `SQLx` history must ignore unrelated versions.
-    /// The connection returns to the pool only after a successful run and
-    /// unlock; cancellation or an error closes the session rather than leaking
-    /// migration locks.
+    /// The migration runs in the limiter's [`PostgresSchema`] on one
+    /// connection pinned to it, which is always closed afterwards.
     ///
     /// # Errors
-    /// Returns `SQLx` migration or acquisition failures.
+    /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
+    /// check, and [`MigrateError::Migration`] for `SQLx` migration or
+    /// acquisition failures.
     pub async fn migrate(&self) -> Result<(), MigrateError> {
         self.base.migrate(BundledHistory::Gcra).await
     }

@@ -1,7 +1,7 @@
 //! Owner-applied native migrations and the application's own objects.
 
 use super::policy::{APPLICATION_RELATION, APPLICATION_ROUTINE};
-use super::support::{Fixture, Result, exec, quote};
+use super::support::{Fixture, Result, exec, limiter_schema, quote};
 use batter::runledger::{PgSessionProfile, PgSessionTimeouts, RunledgerDatabase};
 use batter::runlimit::postgres::attempts::PostgresAttemptLimiter;
 use batter::runlimit::postgres::{PostgresGcraLimiter, PostgresLimiter};
@@ -24,11 +24,15 @@ pub(crate) async fn install(fixture: &mut Fixture) -> Result {
     fixture.track(database.pool().clone());
 
     let quota_pool = fixture.pool(&owner, &[&quotas]).await?;
-    PostgresLimiter::new(quota_pool.clone()).migrate().await?;
-    PostgresGcraLimiter::new(quota_pool.clone())
+    PostgresLimiter::new(quota_pool.clone(), limiter_schema(&quotas))
         .migrate()
         .await?;
-    PostgresAttemptLimiter::new(quota_pool).migrate().await?;
+    PostgresGcraLimiter::new(quota_pool.clone(), limiter_schema(&quotas))
+        .migrate()
+        .await?;
+    PostgresAttemptLimiter::new(quota_pool, limiter_schema(&quotas))
+        .migrate()
+        .await?;
 
     let owner_pool = fixture.pool(&owner, &[&application]).await?;
     let mut owned = owner_pool.acquire().await?;

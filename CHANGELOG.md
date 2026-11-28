@@ -8,6 +8,25 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- **Breaking:** the native PostgreSQL limiters reached through
+  `batter::runlimit::postgres` and `batter_runlimit::postgres` take the schema
+  their tables live in and pin every transaction's `search_path` to it
+  (`batter-39wm.4`; details in `runlimit/CHANGELOG.md`). Pass the schema
+  `migrate` previously ran in; another schema starts from empty counters.
+  `AttemptRunner::new` passes its profile's one trusted schema itself:
+
+  ```rust
+  // Before
+  let limiter = batter::runlimit::postgres::PostgresLimiter::new(pool);
+  // After
+  use batter::runlimit::postgres::{PostgresLimiter, PostgresSchema};
+  let limiter = PostgresLimiter::new(pool, PostgresSchema::new("public")?);
+  ```
+
+  A check, cleanup or migration whose schema is missing, lacks `USAGE` or lets
+  `PUBLIC` create in it now fails closed with `InvalidSchema` before any work,
+  and `migrate` returns `runlimit_postgres::MigrateError`.
+
 - **Breaking:** require a validated `PgSessionTimeouts` in
   `PgSessionProfile::new` and remove `PgSessionProfile::with_timeouts`
   (`batter-ndpi`;

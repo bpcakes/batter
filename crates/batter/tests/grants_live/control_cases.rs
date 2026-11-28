@@ -3,8 +3,8 @@
 use super::policy::{APPLICATION_RELATION, APPLICATION_ROUTINE, Composition, PublicPolicy};
 use super::schema;
 use super::support::{
-    Fixture, PgAtomicFailure, Result, exec, quote, require, require_denied, require_permitted,
-    require_violation, require_within_policy,
+    Fixture, PgAtomicFailure, Result, exec, limiter_schema, quote, require, require_denied,
+    require_permitted, require_violation, require_within_policy,
 };
 use batter::runledger::grants::RunledgerOperation;
 use batter::runledger::native::core::jobs::JobType;
@@ -318,7 +318,7 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
             &format!("shape A did not record a new intent: {recorded:?}"),
         )?;
         require!(
-            PostgresLimiter::new(pool_a.clone())
+            PostgresLimiter::new(pool_a.clone(), limiter_schema(&quotas))
                 .check(&Check::new(
                     KeyHasher::new([23; 32])?.hash_for(&fixed_window_policy()?, "shape-a"),
                 ))
@@ -382,7 +382,7 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
         )
         .await?;
         require!(
-            PostgresGcraLimiter::new(pool_b.clone())
+            PostgresGcraLimiter::new(pool_b.clone(), limiter_schema(&quotas))
                 .check(&Check::new(
                     KeyHasher::new([29; 32])?.hash_for(&gcra_policy()?, "shape-b"),
                 ))

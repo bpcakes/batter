@@ -1,14 +1,9 @@
 //! PostgreSQL's own check that every statement resolves where it runs.
 //!
 //! Each family's history migrates alone into an empty schema, and
-//! PostgreSQL prepares the family's statements there: it parses each one
-//! and resolves every name as it would at run time, without running it.
-//!
-//! The static guard proves that a qualified name it accepts is a column of
-//! the one relation its receiver names, since each name is declared once
-//! per statement. Whether PostgreSQL can resolve that receiver where it is
-//! used (an alias's query block, `LATERAL` order, a join's operands, an
-//! INSERT target outside its source query) is decided here instead.
+//! PostgreSQL prepares the family's statements there, under the
+//! `search_path` a limiter pins: it parses each one and resolves every name
+//! as it would at run time, without running it.
 
 use std::{
     collections::BTreeSet,
@@ -18,12 +13,11 @@ use std::{
 
 use sqlx::{
     AssertSqlSafe, Executor as _, PgPool, SqlSafeStr,
-    migrate::MigrateError,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
 use crate::{
-    PostgresGcraLimiter, PostgresLimiter,
+    MigrateError, PostgresGcraLimiter, PostgresLimiter, PostgresSchema,
     attempts::PostgresAttemptLimiter,
     statements::{self, Statement},
 };
@@ -51,18 +45,26 @@ impl History {
         }
     }
 
-    async fn migrate(self, pool: &PgPool) -> Result<(), MigrateError> {
+    async fn migrate(self, pool: &PgPool, schema: PostgresSchema) -> Result<(), MigrateError> {
         match self {
-            Self::FixedWindow => PostgresLimiter::new(pool.clone()).migrate().await,
-            Self::Gcra => PostgresGcraLimiter::new(pool.clone()).migrate().await,
-            Self::Attempts => PostgresAttemptLimiter::new(pool.clone()).migrate().await,
+            Self::FixedWindow => PostgresLimiter::new(pool.clone(), schema).migrate().await,
+            Self::Gcra => {
+                PostgresGcraLimiter::new(pool.clone(), schema)
+                    .migrate()
+                    .await
+            }
+            Self::Attempts => {
+                PostgresAttemptLimiter::new(pool.clone(), schema)
+                    .migrate()
+                    .await
+            }
         }
     }
 }
 
 // The live suites' `tests/support` fixture is an integration-test module,
-// out of a unit test's reach, so this check provisions its schema the same
-// way: an empty schema, searched before `pg_catalog`, verified on connect.
+// out of a unit test's reach, so this check provisions its own empty schema
+// and connects with the path a limiter pins, verified on connect.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn postgres_resolves_every_statement_in_its_familys_schema() {
@@ -79,7 +81,7 @@ async fn postgres_resolves_every_statement_in_its_familys_schema() {
     let mut findings = Findings::default();
     for history in History::ALL {
         let schema = format!(
-            "runlimit_guard_{history:?}_{}_{started}",
+            "runlimit_prepare_{history:?}_{}_{started}",
             std::process::id()
         )
         .to_ascii_lowercase();
@@ -123,16 +125,17 @@ async fn check_history(
     inventory: &[(String, Statement)],
     findings: &mut Findings,
 ) -> Result<(), String> {
-    let search_path = format!("{schema}, pg_catalog");
+    let pinned =
+        PostgresSchema::new(schema).map_err(|error| format!("name the schema: {error}"))?;
     let options = PgConnectOptions::from_str(url)
         .map_err(|error| format!("parse the test database URL: {error}"))?
-        .options([("search_path", search_path.as_str())]);
+        .options([("search_path", pinned.search_path())]);
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(options)
         .await
         .map_err(|error| format!("connect inside the schema: {error}"))?;
-    let checked = prepare_history(&pool, schema, history, inventory, findings).await;
+    let checked = prepare_history(&pool, &pinned, history, inventory, findings).await;
     pool.close().await;
     checked
 }
@@ -141,7 +144,7 @@ async fn check_history(
 /// that runs against it.
 async fn prepare_history(
     pool: &PgPool,
-    schema: &str,
+    schema: &PostgresSchema,
     history: History,
     inventory: &[(String, Statement)],
     findings: &mut Findings,
@@ -149,11 +152,11 @@ async fn prepare_history(
     let schemas = current_schemas(pool)
         .await
         .map_err(|error| format!("read the search path: {error}"))?;
-    if schemas != [schema, "pg_catalog"] {
+    if schemas != ["pg_catalog", schema.name()] {
         return Err(format!("the connection searches {schemas:?}"));
     }
     history
-        .migrate(pool)
+        .migrate(pool, schema.clone())
         .await
         .map_err(|error| format!("install the schema: {error}"))?;
     for (name, statement) in inventory {
@@ -194,13 +197,13 @@ async fn administer(admin: &PgPool, sql: String) {
         .expect("administer the check's schema");
 }
 
-/// The schemas `pool`'s connections search, as the shared fixture checks.
+/// The schemas `pool`'s connections search, implicit `pg_catalog` included.
 #[expect(
     clippy::disallowed_methods,
     reason = "the live check verifies its search path"
 )]
 async fn current_schemas(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT pg_catalog.current_schemas(false)")
+    sqlx::query_scalar("SELECT pg_catalog.current_schemas(true)")
         .fetch_one(pool)
         .await
 }

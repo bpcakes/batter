@@ -1,5 +1,5 @@
 WITH authoritative_time AS MATERIALIZED (
-    SELECT pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint AS now_ms
+    SELECT pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000::numeric)::bigint AS now_ms
 )
 DELETE FROM runlimit_attempts
 WHERE (config_fingerprint, subject_key) IN (

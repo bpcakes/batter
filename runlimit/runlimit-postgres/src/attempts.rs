@@ -25,11 +25,11 @@
 //! the same; `batter-ctk7.22` tracks evaluating against an instant that never
 //! decreases.
 use crate::{
-    CheckError, CheckPhase, PostgresConfig,
+    CheckError, CheckPhase, MigrateError, PostgresConfig, PostgresSchema,
     base::{BundledHistory, PgLimiterBase},
     protocol::{ATTEMPT_LOCK_NAMESPACE, capacity_shard},
-    statements::{Bound, attempts as sql},
-    transaction::{BoundedConnection, Check, CheckTransaction, ConnectionOutcome},
+    statements::attempts as sql,
+    transaction::{Bound, BoundedConnection, Check, CheckTransaction, ConnectionOutcome},
 };
 use row::StoredAttempt;
 use runlimit_core::{
@@ -40,11 +40,7 @@ use runlimit_core::{
         AttemptState, AttemptSubject, StagedAttemptCompletion, observe_attempt_safely,
     },
 };
-use sqlx::{
-    PgPool, Row,
-    migrate::{MigrateError, Migrator},
-    postgres::PgRow,
-};
+use sqlx::{PgPool, Row, migrate::Migrator, postgres::PgRow};
 use std::{fmt, sync::Arc, time::Duration};
 
 pub(crate) mod row;
@@ -110,10 +106,17 @@ impl fmt::Debug for PostgresAttemptLimiter {
     }
 }
 impl PostgresAttemptLimiter {
-    /// Creates a limiter; install its isolated migration before serving requests.
-    pub const fn new(pool: PgPool) -> Self {
+    /// Creates a limiter over the tables in `schema`; install its isolated
+    /// migration before serving requests. Every operation the limiter owns
+    /// runs under a `search_path` pinned to `schema`; see [`PostgresSchema`].
+    ///
+    /// Migration: `PostgresAttemptLimiter::new(pool)` became `PostgresAttemptLimiter::new(pool, schema)`.
+    /// Pass the schema the limiter's tables already live in: the one
+    /// [`Self::migrate`] previously ran in under the pool's `search_path`
+    /// (often `public`); a different schema starts from empty tables.
+    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool),
+            base: PgLimiterBase::new(pool, schema),
         }
     }
     /// Sets timeouts and the operational per-shard row bound.
@@ -139,7 +142,7 @@ impl PostgresAttemptLimiter {
     /// ```
     /// use std::time::Duration;
     ///
-    /// use runlimit_postgres::{PostgresConfig, attempts::PostgresAttemptLimiter};
+    /// use runlimit_postgres::{PostgresConfig, PostgresSchema, attempts::PostgresAttemptLimiter};
     /// use sqlx::postgres::PgPoolOptions;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
@@ -148,7 +151,8 @@ impl PostgresAttemptLimiter {
     /// let pool = PgPoolOptions::new().connect_lazy("postgresql://localhost/app")?;
     /// let config = PostgresConfig::new().with_operation_timeout(Duration::from_secs(1))?;
     ///
-    /// let limiter = PostgresAttemptLimiter::new(pool).with_config(config);
+    /// let schema = PostgresSchema::new("public")?;
+    /// let limiter = PostgresAttemptLimiter::new(pool, schema).with_config(config);
     ///
     /// assert_eq!(limiter.config(), config);
     /// assert_eq!(limiter.config().operation_timeout(), Duration::from_secs(1));
@@ -161,12 +165,14 @@ impl PostgresAttemptLimiter {
     /// Installs attempt tables. Shared application migrators must also ignore
     /// missing migrations, or vendor [`CREATE_RUNLIMIT_ATTEMPTS_SQL`] instead.
     ///
-    /// Migration locking is session scoped. The connection returns to the pool
-    /// only after a successful run and unlock; an error or cancellation closes
-    /// it instead, so migration advisory locks cannot leak to the pool.
+    /// The migration runs in the limiter's [`PostgresSchema`] on one
+    /// connection pinned to it, which is always closed afterwards, so neither
+    /// the pinned path nor a migration advisory lock reaches the pool.
     ///
     /// # Errors
-    /// Returns database or migration errors.
+    /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
+    /// check, and [`MigrateError::Migration`] for database or migration
+    /// errors.
     pub async fn migrate(&self) -> Result<(), MigrateError> {
         self.base.migrate(BundledHistory::Attempts).await
     }
