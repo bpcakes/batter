@@ -2,7 +2,7 @@ batter-39wm.4 public API surface check, 2026-11-28
 
 Before: 77496d7b (weed/runlimit-attempt-protocol-39wm.3, #134's head and this
 PR's base)
-After: a47b5da5 (weed/runlimit-catalog-sql-39wm.4)
+After: d503989f (weed/runlimit-catalog-sql-39wm.4)
 Toolchain: nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p <package> --lib --all-features --locked --
@@ -11,8 +11,9 @@ and batter, each revision in its own worktree with its own target directory.
 This is a structural inspection only; supported verification uses the
 unmodified pinned toolchain.
 Result: no public item is removed or renamed. runlimit-postgres adds
-PostgresSchema, PostgresSchemaError, SchemaPolicyError and MigrateError, and
-an InvalidSchema variant on CheckError and MaintenanceError. surface.py does
+PostgresSchema, PostgresSchemaError, SchemaPolicyError and MigrateError, an
+InvalidSchema variant on CheckError and MaintenanceError, and
+attempts::low_level::pin_in. surface.py does
 not compare signatures; a line comparison of the public signatures in
 src/lib.rs, src/gcra.rs and src/attempts.rs finds these hard cuts, each with a
 Breaking: entry and a Migration: note:
@@ -27,10 +28,11 @@ batter-runlimit and batter re-export the native crate as a module, so their
 entries are unchanged; AttemptRunner::new keeps its signature and passes its
 profile's schema itself.
 
-## runlimit_postgres: 183 -> 228 entries; 0 removed, 45 added
+## runlimit_postgres: 183 -> 229 entries; 0 removed, 46 added
 + ADDED   enum runlimit_postgres::MigrateError
 + ADDED   enum runlimit_postgres::PostgresSchemaError
 + ADDED   enum runlimit_postgres::SchemaPolicyError
++ ADDED   function runlimit_postgres::attempts::low_level::pin_in
 + ADDED   impl runlimit_postgres::MigrateError: Debug
 + ADDED   impl runlimit_postgres::MigrateError: Display
 + ADDED   impl runlimit_postgres::MigrateError: Error
