@@ -2,7 +2,9 @@ batter-39wm.4 public API surface check, 2026-11-28
 
 Before: 77496d7b (weed/runlimit-attempt-protocol-39wm.3, #134's head and this
 PR's base)
-After: d773b14f (weed/runlimit-catalog-sql-39wm.4)
+After: d38a8e33 (weed/runlimit-catalog-sql-39wm.4), which returned to the
+design-6 surface first recorded at d773b14f; the entries below are identical
+at both, and PgAttemptReceipt keeps the base's fields and auto traits
 Toolchain: nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p <package> --lib --all-features --locked --
