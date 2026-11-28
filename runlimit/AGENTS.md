@@ -206,21 +206,27 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   no temporary relation named like a table the limiter's `BundledHistory`
   installs, then pins the transaction's `search_path` to
   `"<schema>", pg_temp`, so a `BoundedTransaction` exists only once pinned and
-  a limiter table name resolves only in the schema, even across concurrent
-  DDL. Name a new table in `BundledHistory::tables`; the live
-  `src/statements/live.rs` checks that list against each migrated history.
-  `PgLimiterBase::migrate` runs `PIN_SQL` on its one connection, also refusing
-  a `_sqlx_migrations` look-alike, sets that session's path to the schema
-  alone, so the schema is the only place a migration can create anything, and
-  always closes the connection. `attempts::low_level::pin_in` runs `PIN_SQL`
-  on the caller's transaction. Those two statements run under the
+  a limiter table name resolves in the schema or not at all. Name a new table
+  in `BundledHistory::tables`; the live `src/statements/live.rs` checks that
+  list against each migrated history. Trust session state only when it is
+  established, and confirm it again after any wait or foreign SQL before the
+  next native statement. `PgLimiterBase::migrate` therefore runs
+  `DISCARD TEMP` on its one connection, then `PIN_SQL`, which sets that
+  session's path to the schema alone so the schema is the only place a
+  migration can create anything; after the migrator, which waited for its
+  lock, `CHECK_PIN_SQL` confirms the schema's identity
+  (`MigrateError::SchemaChanged` otherwise); and it always closes the
+  connection. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
+  transaction and returns a `TransactionPin`; `confirm_in` runs
+  `CHECK_PIN_SQL` after the caller's own SQL. These statements run under the
   caller's path, so they call only `pg_catalog`-qualified functions and use
   no operator (`IS NULL`, `COALESCE`, `CASE`, `AND` and `NOT` are syntax);
   keep both that way. Every other statement runs under the pinned path and
   still names catalog functions and non-keyword casts (`pg_catalog.text`,
   `pg_catalog.bytea`) by their `pg_catalog` names, and multiplies `extract`
   by `1000::numeric`, which also protects `attempts::low_level`, whose caller
-  owns the transaction and calls `pin_in` first, as `AttemptRunner` does. A multi-array `unnest` is spelled
+  owns the transaction and calls `pin_in` first and `confirm_in` after its own
+  SQL, as `AttemptRunner` does. A multi-array `unnest` is spelled
   `ROWS FROM (pg_catalog.unnest(a), ...)`, because PostgreSQL only rewrites
   the unqualified spelling.
 - Every operational statement is a `Statement` in `src/statements/`, a
@@ -248,11 +254,20 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   seam's claim, finish and complete included, must decide correctly and leave
   the session's own path unchanged; a missing schema, a role without `USAGE`,
   a schema `PUBLIC` may create in, a session holding a temporary look-alike
-  and a missing table must fail closed. Add a
+  and a missing table must fail closed; a schema renamed or replaced while
+  `migrate` waits for its lock, a session's temporary types during `migrate`,
+  and path drift after `pin_in` must be caught. Add a
   new statement's functions, argument types and operators to that hostile
   set. Published
   migrations stay immutable and unqualified; `migrate` runs them under the
   pinned path.
+- Not defended, by design: DDL on the limiter schema by its owner or a
+  superuser during an ordinary transaction (it fails as PostgreSQL reports
+  it; `migrate` reports a replaced schema); `CREATE` granted on the schema to
+  an individual untrusted role; temporary objects other than relation
+  look-alikes on an operation's own session; and a low-level caller's own SQL
+  between `pin_in` and a seam function when it skips `confirm_in`. A review
+  finding that only touches this list is answered here, not in code.
 - Raw subjects must not enter storage, logs, or error messages. Applications
   should derive subject keys with a secret of at least 32 bytes.
   `SubjectKey::from_digest` exists for tests and already-opaque digests only.

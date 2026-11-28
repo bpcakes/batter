@@ -234,6 +234,7 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
             ));
         };
         let mut transaction = pool.begin().await?;
+        let _pin = low_level::pin_in(&mut *transaction, &limiter_schema(&quotas)).await?;
         let PgAttemptClaimResult::Claimed(claimed) =
             low_level::claim_in(&mut *transaction, held).await?
         else {
@@ -282,6 +283,7 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
             ));
         };
         let mut transaction = pool.begin().await?;
+        let _pin = low_level::pin_in(&mut *transaction, &limiter_schema(&quotas)).await?;
         let PgAttemptClaimResult::Claimed(claimed) =
             low_level::claim_in(&mut *transaction, held).await?
         else {

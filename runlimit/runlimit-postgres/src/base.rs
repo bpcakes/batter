@@ -12,7 +12,8 @@ use sqlx::{PgPool, migrate::Migrator};
 use crate::{
     BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresConfig, PostgresSchema,
     transaction::{
-        self, BoundedConnection, ConnectionCancellationGuard, ConnectionOutcome, SchemaCheck,
+        self, BoundedConnection, Confirmation, ConnectionCancellationGuard, ConnectionOutcome,
+        Pinning,
     },
 };
 
@@ -104,35 +105,49 @@ impl<O: ?Sized> PgLimiterBase<O> {
             BundledHistory::Attempts => &crate::attempts::ATTEMPTS_MIGRATOR,
         };
         let mut connection = ConnectionCancellationGuard::new(self.pool.acquire().await?);
+        // A pooled session may hold temporary objects, which PostgreSQL would
+        // search ahead of the catalog for type and relation names; the session
+        // closes afterwards anyway.
+        transaction::discard_temp(connection.connection()).await?;
         // The session's path is the schema alone, so if the schema
         // disappears while the migrator waits for its lock, PostgreSQL has
         // nowhere to create objects and fails instead of using `pg_temp`.
-        match transaction::pin(
+        let pinned = match transaction::pin(
             &mut **connection.connection(),
             &self.schema,
             self.schema.quoted(),
-            self.history.migration_relations(),
+            self.history.tables(),
             transaction::PinScope::Session,
         )
         .await?
         {
-            SchemaCheck::Pinned => {}
-            SchemaCheck::Refused(error) => return Err(MigrateError::InvalidSchema(error)),
-            SchemaCheck::NotPinned => {
+            Pinning::Pinned(pinned) => pinned,
+            Pinning::Refused(error) => return Err(MigrateError::InvalidSchema(error)),
+            Pinning::NotPinned => {
                 return Err(sqlx::Error::Protocol(
                     "pinning the limiter schema's search_path returned another value".into(),
                 )
                 .into());
             }
-        }
+        };
         let mut migrator = Migrator::with_migrations(bundled.iter().cloned().collect());
         migrator.set_ignore_missing(true);
         let result = migrator
             .run_direct(None, &mut **connection.connection(), false)
-            .await;
-        connection.release(ConnectionOutcome::MustClose(
-            result.map_err(MigrateError::from),
-        ))
+            .await
+            .map_err(MigrateError::from);
+        // The migrator waited for its lock after the check, so confirm the
+        // schema it ran in is still the one checked.
+        let result = match result {
+            Ok(()) => match transaction::confirm(&mut **connection.connection(), &pinned).await? {
+                Confirmation::Confirmed => Ok(()),
+                Confirmation::Refused(_) | Confirmation::Drifted => {
+                    Err(MigrateError::SchemaChanged)
+                }
+            },
+            Err(error) => Err(error),
+        };
+        connection.release(ConnectionOutcome::MustClose(result))
     }
 
     pub(crate) async fn check_connection(
@@ -177,20 +192,6 @@ impl BundledHistory {
             Self::FixedWindow => &["runlimit_fixed_windows", "runlimit_capacity_shards"],
             Self::Gcra => &["runlimit_gcra", "runlimit_gcra_shards"],
             Self::Attempts => &["runlimit_attempts"],
-        }
-    }
-
-    /// The relations a migration of this history reads and writes by name:
-    /// its tables and `SQLx`'s history table.
-    pub(crate) const fn migration_relations(self) -> &'static [&'static str] {
-        match self {
-            Self::FixedWindow => &[
-                "runlimit_fixed_windows",
-                "runlimit_capacity_shards",
-                "_sqlx_migrations",
-            ],
-            Self::Gcra => &["runlimit_gcra", "runlimit_gcra_shards", "_sqlx_migrations"],
-            Self::Attempts => &["runlimit_attempts", "_sqlx_migrations"],
         }
     }
 }

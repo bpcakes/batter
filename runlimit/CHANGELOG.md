@@ -12,10 +12,14 @@ The format is based on [Keep a Changelog], and this project adheres to
 - `attempts::low_level::pin_in(executor, &schema)` makes, on a caller-owned
   transaction, the checks every limiter transaction makes (the schema exists,
   grants `USAGE` and denies `PUBLIC` `CREATE`, and the session holds no
-  temporary `runlimit_attempts` look-alike), and pins that transaction's
-  `search_path` to the schema; call it before `claim_in` or `complete_in`. A
-  refusal is a `sqlx::Error::Configuration` whose source is the
-  `SchemaPolicyError` (`batter-39wm.4`).
+  temporary `runlimit_attempts` look-alike), pins that transaction's
+  `search_path` to the schema and returns a `TransactionPin`; call it before
+  `claim_in` or `complete_in`. `confirm_in(executor, &pin)` checks, after the
+  caller's own SQL and before the next seam function, that the schema of that
+  name is still the one checked, still passes, and that the path is still the
+  pinned one; it rejects drift rather than restoring it. A refusal is a
+  `sqlx::Error::Configuration` whose source is the `SchemaPolicyError`, and
+  drift a `sqlx::Error::Protocol` (`batter-39wm.4`).
 - `AttemptSubject::counter_key` returns the attempt storage identity, the
   policy fingerprint and the subject key, as `Check::counter_key` does for
   quota checks. The memory and PostgreSQL attempt backends identify stored
@@ -102,25 +106,30 @@ The format is based on [Keep a Changelog], and this project adheres to
   hold `CREATE` on it and that the session holds no temporary relation named
   like one of the limiter's tables, and only then sets `search_path` to
   `"<schema>", pg_temp`. Refusing such a look-alike, not only searching the
-  schema first, means a limiter table name resolves only in the schema, even
-  if concurrent DDL drops or renames the table during the transaction.
+  schema first, means a limiter table name resolves in the schema or not at
+  all: a table dropped or renamed during the transaction fails as PostgreSQL
+  reports it.
   Functions, operators, types and tables then resolve
   only in `pg_catalog` and the schema, so an object another role creates
   elsewhere on the pool's path, such as an exact-typed `unnest(bytea[])` or
   `*(numeric, integer)` overload that beats the catalog's, or a table named
-  like the limiter's, can no longer capture a check. `migrate` makes the same
-  checks on its one connection, refusing a temporary look-alike of
-  `_sqlx_migrations` too, and sets that session's path to the schema alone,
-  so the tables and their `_sqlx_migrations` history can only be created
-  there: if the schema is dropped or renamed while the migrator waits for its
-  lock, the migration fails instead of creating them in `pg_temp`. It now
-  closes that connection after every outcome, as
+  like the limiter's, can no longer capture a check. `migrate` first discards
+  its connection's temporary objects (`DISCARD TEMP`), which PostgreSQL would
+  otherwise search ahead of the catalog for type and relation names, makes
+  the same checks, and sets that session's path to the schema alone, so the
+  tables and their `_sqlx_migrations` history can only be created there: if
+  the schema is dropped or renamed while the migrator waits for its lock, the
+  migration fails instead of creating them in `pg_temp`, and if another schema
+  takes the name meanwhile, the migration reports
+  `MigrateError::SchemaChanged` instead of success. It now closes that
+  connection after every outcome, as
   `PostgresAttemptLimiter::migrate` used to, since the session keeps that
   path. The operational statements also name catalog functions and casts by
   their `pg_catalog` names, and multiply by `1000::numeric`, which still
   covers `attempts::low_level`, whose caller owns the transaction: the new
   `attempts::low_level::pin_in` makes the same checks on that transaction and
-  pins its path, and the caller calls it first. Multi-array `unnest(a, b)` is
+  pins its path, and `confirm_in` confirms that pin after the caller's own
+  SQL. Multi-array `unnest(a, b)` is
   spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its
   documented equivalent. Every operational statement lives in one private,
   closed `Statement` enum, and the package's `clippy.toml` keeps sqlx's

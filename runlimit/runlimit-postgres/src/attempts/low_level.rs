@@ -3,7 +3,8 @@
 //! The owner must first call [`pin_in`] in the transaction: these statements
 //! run on the owner's executor, where the limiter cannot pin it itself.
 //! `pin_in` makes the checks the limiter's own transactions make and pins the
-//! transaction's `search_path` to the limiter's schema.
+//! transaction's `search_path` to the limiter's schema. After the owner's own
+//! SQL, call [`confirm_in`] before the next of these functions.
 //! Their catalog functions are still named by their `pg_catalog` names.
 //! The owner must reject stale completion, rollback on every error/cancellation,
 //! and publish application output only after acknowledged commit. Claim before
@@ -18,15 +19,24 @@ use crate::{
     PostgresSchema,
     base::BundledHistory,
     transaction::{
-        PinScope, SchemaCheck, fetch_all_on_caller_pinned, fetch_optional_on_caller_pinned, pin,
+        Confirmation, PinScope, PinnedPath, Pinning, confirm, fetch_all_on_caller_pinned,
+        fetch_optional_on_caller_pinned, pin,
     },
 };
 use runlimit_core::attempts::{AttemptOutcome, StagedAttemptCompletion};
 use sqlx::{Executor, Postgres, Row};
+/// What [`pin_in`] established on a caller-owned transaction: the checked
+/// schema, by identity, and the path it set. Pass it to [`confirm_in`]
+/// before a native statement that follows the caller's own SQL.
+#[must_use = "a pin is confirmed before native statements that follow the caller's own SQL"]
+#[derive(Clone, Debug)]
+pub struct TransactionPin(PinnedPath);
+
 /// Checks the limiter's schema on a caller-owned transaction, as the
 /// limiter's own transactions do, and pins that transaction's `search_path`
 /// to it. Call it first in the transaction, before [`claim_in`] or
-/// [`complete_in`].
+/// [`complete_in`]. If the caller runs its own SQL afterwards, call
+/// [`confirm_in`] before the next of these functions.
 ///
 /// # Errors
 /// A schema that is missing, denies the role `USAGE` or lets `PUBLIC` create
@@ -41,8 +51,10 @@ use sqlx::{Executor, Postgres, Row};
 ///
 /// let schema = PostgresSchema::new("public").expect("a valid schema name");
 /// let mut transaction = pool.begin().await?;
-/// low_level::pin_in(&mut *transaction, &schema).await?;
-/// // `claim_in`, the application's writes and `finish_in` follow here.
+/// let pin = low_level::pin_in(&mut *transaction, &schema).await?;
+/// // `claim_in`, then the application's own writes, then:
+/// low_level::confirm_in(&mut *transaction, &pin).await?;
+/// // `finish_in`, then commit.
 /// transaction.commit().await?;
 /// # Ok(())
 /// # }
@@ -50,8 +62,8 @@ use sqlx::{Executor, Postgres, Row};
 pub async fn pin_in<'e, E: Executor<'e, Database = Postgres>>(
     executor: E,
     schema: &PostgresSchema,
-) -> Result<(), sqlx::Error> {
-    let check = pin(
+) -> Result<TransactionPin, sqlx::Error> {
+    let pinning = pin(
         executor,
         schema,
         schema.search_path(),
@@ -59,11 +71,34 @@ pub async fn pin_in<'e, E: Executor<'e, Database = Postgres>>(
         PinScope::Transaction,
     )
     .await?;
-    match check {
-        SchemaCheck::Pinned => Ok(()),
-        SchemaCheck::Refused(error) => Err(sqlx::Error::Configuration(Box::new(error))),
-        SchemaCheck::NotPinned => Err(sqlx::Error::Protocol(
+    match pinning {
+        Pinning::Pinned(pinned) => Ok(TransactionPin(pinned)),
+        Pinning::Refused(error) => Err(sqlx::Error::Configuration(Box::new(error))),
+        Pinning::NotPinned => Err(sqlx::Error::Protocol(
             "pinning the limiter schema's search_path returned another value".into(),
+        )),
+    }
+}
+
+/// Confirms, after the caller's own SQL, that `pin` still holds on the
+/// transaction: the schema of that name is the one [`pin_in`] checked and
+/// still passes, and the path is the one it set. Changes nothing; it rejects
+/// drift rather than restoring the path.
+///
+/// # Errors
+/// A check that now fails is a [`sqlx::Error::Configuration`] whose source is
+/// the [`SchemaPolicyError`](crate::SchemaPolicyError); another schema under
+/// the name, or another path, is a [`sqlx::Error::Protocol`]. The transaction
+/// owner must roll back.
+pub async fn confirm_in<'e, E: Executor<'e, Database = Postgres>>(
+    executor: E,
+    pin: &TransactionPin,
+) -> Result<(), sqlx::Error> {
+    match confirm(executor, &pin.0).await? {
+        Confirmation::Confirmed => Ok(()),
+        Confirmation::Refused(error) => Err(sqlx::Error::Configuration(Box::new(error))),
+        Confirmation::Drifted => Err(sqlx::Error::Protocol(
+            "the transaction's limiter schema or search_path changed after pin_in".into(),
         )),
     }
 }

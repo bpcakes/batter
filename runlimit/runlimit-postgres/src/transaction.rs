@@ -9,9 +9,9 @@
 use std::{future::Future, marker::PhantomData};
 
 use sqlx::{
-    Acquire, Encode, Executor, PgPool, Postgres, Row, Transaction, Type,
+    Acquire, Encode, Executor, PgConnection, PgPool, Postgres, Row, Transaction, Type,
     pool::PoolConnection,
-    postgres::{PgArguments, PgQueryResult, PgRow},
+    postgres::{PgArguments, PgQueryResult, PgRow, types::Oid},
 };
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -21,7 +21,9 @@ use crate::{
     protocol::{is_server_timeout, remaining_server_timeout_settings},
     statements::{
         Statement,
-        session::{OPEN_TRANSACTION_SQL, PIN_SQL, SET_LOCAL_TIMEOUTS_SQL},
+        session::{
+            CHECK_PIN_SQL, DISCARD_TEMP_SQL, OPEN_TRANSACTION_SQL, PIN_SQL, SET_LOCAL_TIMEOUTS_SQL,
+        },
     },
 };
 
@@ -105,7 +107,7 @@ pub(crate) async fn pin<'e, 'c: 'e, E>(
     path: &'e str,
     relations: &'static [&'static str],
     scope: PinScope,
-) -> Result<SchemaCheck, sqlx::Error>
+) -> Result<Pinning, sqlx::Error>
 where
     E: Executor<'c, Database = Postgres>,
 {
@@ -118,7 +120,94 @@ where
         .0
         .fetch_one(executor)
         .await?;
-    SchemaCheck::read(&row, path)
+    Ok(match SchemaCheck::read(&row, path)? {
+        SchemaCheck::Pinned => Pinning::Pinned(PinnedPath {
+            schema: schema.clone(),
+            schema_oid: row.try_get("schema_oid")?,
+            path: path.to_owned(),
+            relations,
+        }),
+        SchemaCheck::Refused(error) => Pinning::Refused(error),
+        SchemaCheck::NotPinned => Pinning::NotPinned,
+    })
+}
+
+/// What [`pin`] found.
+pub(crate) enum Pinning {
+    /// Every check passed and the path is set.
+    Pinned(PinnedPath),
+    /// A check failed, so the path was left as it was.
+    Refused(SchemaPolicyError),
+    /// Every check passed, yet the pin reported another value.
+    NotPinned,
+}
+
+/// What a pin established: the checked schema, by identity, and the path
+/// set, which [`confirm`] compares later.
+#[derive(Clone, Debug)]
+pub(crate) struct PinnedPath {
+    schema: PostgresSchema,
+    schema_oid: Oid,
+    path: String,
+    relations: &'static [&'static str],
+}
+
+/// What [`confirm`] found.
+pub(crate) enum Confirmation {
+    /// The same schema still passes and the path is the one pinned.
+    Confirmed,
+    /// A check now fails.
+    Refused(SchemaPolicyError),
+    /// The schema under that name is another one, or the path changed.
+    Drifted,
+}
+
+/// Confirms on `executor`, after a wait or after SQL the limiter does not
+/// control, that `pinned` still holds: the schema of that name is the one
+/// checked, still passes, and the path is still the one set. Changes nothing.
+pub(crate) async fn confirm<'e, 'c: 'e, E>(
+    executor: E,
+    pinned: &'e PinnedPath,
+) -> Result<Confirmation, sqlx::Error>
+where
+    E: Executor<'c, Database = Postgres>,
+{
+    let row = CHECK_PIN_SQL
+        .query()
+        .bind(pinned.schema.quoted())
+        .bind(pinned.relations)
+        .0
+        .fetch_one(executor)
+        .await?;
+    let missing: bool = row.try_get("schema_missing")?;
+    let has_usage: bool = row.try_get("has_usage")?;
+    let public_can_create: bool = row.try_get("public_can_create")?;
+    let temporary_look_alike: bool = row.try_get("temporary_look_alike")?;
+    let schema_oid: Option<Oid> = row.try_get("schema_oid")?;
+    let current_path: String = row.try_get("current_path")?;
+    Ok(
+        if missing || schema_oid != Some(pinned.schema_oid) || current_path != pinned.path {
+            Confirmation::Drifted
+        } else if !has_usage {
+            Confirmation::Refused(SchemaPolicyError::UsageDenied)
+        } else if public_can_create {
+            Confirmation::Refused(SchemaPolicyError::PublicCreateAllowed)
+        } else if temporary_look_alike {
+            Confirmation::Refused(SchemaPolicyError::TemporaryLookAlike)
+        } else {
+            Confirmation::Confirmed
+        },
+    )
+}
+
+/// Drops every temporary object of a migration's session.
+pub(crate) async fn discard_temp(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    DISCARD_TEMP_SQL
+        .query()
+        .0
+        .execute(connection)
+        .await
+        .map(drop)
 }
 
 /// What the statement that opens a transaction or a migration found.

@@ -82,6 +82,7 @@ SELECT
     checked.has_usage,
     checked.public_can_create,
     look_alike.found AS temporary_look_alike,
+    checked.schema_oid::pg_catalog.oid AS schema_oid,
     CASE
         WHEN checked.schema_oid IS NOT NULL
             AND checked.has_usage
@@ -91,6 +92,43 @@ SELECT
     END AS pinned_path
 FROM checked, look_alike
 ";
+
+    /// Makes the checks `PIN_SQL` makes, of the schema `$1` and the
+    /// relations `$2`, without changing anything, and reports the schema's
+    /// identity and the current `search_path`, so a pin can be confirmed
+    /// after a wait or after SQL the limiter does not control.
+    CHECK_PIN_SQL = r"
+WITH checked (schema_oid, has_usage, public_can_create) AS (
+    SELECT
+        target.schema_oid,
+        COALESCE(pg_catalog.has_schema_privilege(target.schema_oid, 'USAGE'), false),
+        COALESCE(
+            pg_catalog.has_schema_privilege('public', target.schema_oid, 'CREATE'),
+            false
+        )
+    FROM (SELECT pg_catalog.to_regnamespace($1)) AS target (schema_oid)
+),
+look_alike (found) AS (
+    SELECT EXISTS (
+        SELECT
+        FROM pg_catalog.unnest($2::pg_catalog.text[]) AS limiter (name)
+        WHERE pg_catalog.to_regclass(pg_catalog.concat('pg_temp.', limiter.name)) IS NOT NULL
+    )
+)
+SELECT
+    checked.schema_oid IS NULL AS schema_missing,
+    checked.has_usage,
+    checked.public_can_create,
+    look_alike.found AS temporary_look_alike,
+    checked.schema_oid::pg_catalog.oid AS schema_oid,
+    pg_catalog.current_setting('search_path') AS current_path
+FROM checked, look_alike
+";
+
+    /// Drops every temporary object of a migration's session, which the
+    /// migration closes afterwards anyway, so none can stand in for a type or
+    /// relation the migrator or a migration names.
+    DISCARD_TEMP_SQL = "DISCARD TEMP";
 
     /// Refreshes the transaction's statement and lock timeouts before each
     /// later statement and the commit.

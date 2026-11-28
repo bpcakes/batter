@@ -1,7 +1,8 @@
 //! The cases that must fail closed before any work: a missing schema or
 //! table, a role without `USAGE`, a schema `PUBLIC` may create in, a session
-//! holding a temporary look-alike, a schema renamed while a migration waits,
-//! and the low-level seam's own check.
+//! holding a temporary look-alike, a schema renamed or replaced while a
+//! migration waits, a session's temporary objects during a migration, and
+//! the low-level seam's pin and confirmation.
 
 use super::*;
 
@@ -95,9 +96,13 @@ async fn a_role_without_usage_fails_closed() {
     );
     let name = unique("rl_no_usage");
     let role = unique("rl_no_usage_role");
+    // A CREATEROLE login gets ADMIN on the role but not SET, so grant it.
     administer(
         &admin,
-        format!("CREATE SCHEMA {name}; CREATE ROLE {role} NOLOGIN"),
+        format!(
+            "CREATE SCHEMA {name}; CREATE ROLE {role} NOLOGIN; \
+             GRANT {role} TO CURRENT_USER WITH SET TRUE, INHERIT FALSE"
+        ),
     )
     .await;
     let url = std::env::var(TEST_DATABASE_URL).expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL");
@@ -148,9 +153,11 @@ async fn a_role_without_usage_fails_closed() {
     ));
 }
 
-// Every permanent table exists, yet a session holding a temporary look-alike
-// is refused: refusing it, not only resolving the schema's table first, is
-// what keeps a later drop or rename from falling through to session storage.
+// Every permanent table exists, yet a check, cleanup or admission on a session
+// holding a temporary look-alike is refused: refusing it, not only resolving
+// the schema's table first, is what keeps a later drop or rename from falling
+// through to session storage. `migrate` discards such objects instead, which
+// `a_migration_discards_the_sessions_temporary_objects` covers.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn a_session_holding_a_temporary_look_alike_fails_closed() {
@@ -180,7 +187,6 @@ async fn a_session_holding_a_temporary_look_alike_fails_closed() {
         fixed.cleanup_expired(10).await,
         Err(MaintenanceError::InvalidSchema(e)) if e == refused
     ));
-    assert!(matches!(fixed.migrate().await, Err(MigrateError::InvalidSchema(e)) if e == refused));
     let attempt_policy = attempt_policy();
     let subject = KeyHasher::new([7; 32])
         .unwrap()
@@ -235,10 +241,83 @@ fn sqlx_migration_lock_id(database: &str) -> i64 {
     0x3d32_ad9e * i64::from(!crc)
 }
 
+/// Holds `SQLx`'s migration lock on one admin session, so a migration
+/// started now waits for it after its own schema check.
+struct HeldMigrationLock {
+    session: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    lock: i64,
+}
+
+impl HeldMigrationLock {
+    async fn take(admin: &PgPool) -> Self {
+        let database: String =
+            sqlx::query_scalar("SELECT pg_catalog.current_database()::pg_catalog.text")
+                .fetch_one(admin)
+                .await
+                .expect("read the database name");
+        let lock = sqlx_migration_lock_id(&database);
+        let mut session = admin.acquire().await.expect("hold one admin session");
+        sqlx::query("SELECT pg_catalog.pg_advisory_lock($1)")
+            .bind(lock)
+            .execute(&mut *session)
+            .await
+            .expect("take SQLx's migration lock first");
+        Self { session, lock }
+    }
+
+    /// Waits until another session in this database waits for this lock.
+    async fn wait_for_a_waiter(&self, admin: &PgPool) -> bool {
+        // pg_locks shows an advisory key's high and low 32 bits.
+        let bits = self.lock.cast_unsigned();
+        let classid = u32::try_from(bits >> 32).expect("the high half fits");
+        let objid = u32::try_from(bits & 0xFFFF_FFFF).expect("the low half fits");
+        for _ in 0..200 {
+            let waiters: i64 = sqlx::query_scalar(
+                "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks \
+                 WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 \
+                 AND classid = $1::pg_catalog.oid AND objid = $2::pg_catalog.oid \
+                 AND database = (SELECT oid FROM pg_catalog.pg_database \
+                                 WHERE datname = pg_catalog.current_database())",
+            )
+            .bind(i64::from(classid))
+            .bind(i64::from(objid))
+            .fetch_one(admin)
+            .await
+            .expect("read the migration lock's waiters");
+            if waiters > 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    async fn release(mut self) {
+        sqlx::query("SELECT pg_catalog.pg_advisory_unlock($1)")
+            .bind(self.lock)
+            .execute(&mut *self.session)
+            .await
+            .expect("release SQLx's migration lock");
+    }
+}
+
+/// Whether `schema` holds `table`.
+async fn holds(admin: &PgPool, schema: &str, table: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT pg_catalog.to_regclass(pg_catalog.concat(pg_catalog.quote_ident($1), '.', $2)) \
+         IS NOT NULL",
+    )
+    .bind(schema)
+    .bind(table)
+    .fetch_one(admin)
+    .await
+    .expect("look the table up")
+}
+
 // If the schema is renamed while `migrate` waits for SQLx's lock, the
 // migration's session has no schema to create objects in, so it fails
 // rather than creating its tables and history in `pg_temp`, which an
-// unrelated temporary table on the session makes available.
+// unrelated temporary table on the session would otherwise make available.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn a_schema_renamed_during_migration_fails_it() {
@@ -246,55 +325,19 @@ async fn a_schema_renamed_during_migration_fails_it() {
     let name = unique("rl_renamed");
     let moved = format!("{name}_moved");
     administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let database: String = sqlx::query_scalar("SELECT pg_catalog.current_database()::text")
-        .fetch_one(&admin)
-        .await
-        .expect("read the database name");
-    let lock = sqlx_migration_lock_id(&database);
-    let mut holder = admin.acquire().await.expect("hold one admin session");
-    sqlx::query("SELECT pg_catalog.pg_advisory_lock($1)")
-        .bind(lock)
-        .execute(&mut *holder)
-        .await
-        .expect("take SQLx's migration lock first");
-
+    let held = HeldMigrationLock::take(&admin).await;
     let pool = hostile_pool(&format!("{name}, pg_catalog")).await;
     let limiter =
         PostgresAttemptLimiter::new(pool.clone(), PostgresSchema::new(name.clone()).unwrap());
     let migration = tokio::spawn(async move { limiter.migrate().await });
-    let mut waiting = false;
-    for _ in 0..100 {
-        let waiters: i64 = sqlx::query_scalar(
-            "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks \
-             WHERE locktype = 'advisory' AND NOT granted",
-        )
-        .fetch_one(&admin)
-        .await
-        .expect("read waiting advisory locks");
-        if waiters > 0 {
-            waiting = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let waited = held.wait_for_a_waiter(&admin).await;
     administer(&admin, format!("ALTER SCHEMA {name} RENAME TO {moved}")).await;
-    sqlx::query("SELECT pg_catalog.pg_advisory_unlock($1)")
-        .bind(lock)
-        .execute(&mut *holder)
-        .await
-        .expect("release SQLx's migration lock");
-    drop(holder);
+    held.release().await;
     let result = migration.await.expect("join the migration");
-    let installed: bool = sqlx::query_scalar(
-        "SELECT pg_catalog.to_regclass(pg_catalog.concat($1::text, '.runlimit_attempts')) IS NOT NULL",
-    )
-    .bind(&moved)
-    .fetch_one(&admin)
-    .await
-    .expect("look for the attempt table");
+    let installed = holds(&admin, &moved, "runlimit_attempts").await;
     pool.close().await;
     administer(&admin, format!("DROP SCHEMA {moved} CASCADE")).await;
-    assert!(waiting, "the migration waited for SQLx's lock");
+    assert!(waited, "the migration waited for SQLx's lock");
     assert!(
         result.is_err(),
         "a migration whose schema vanished must fail"
@@ -302,42 +345,115 @@ async fn a_schema_renamed_during_migration_fails_it() {
     assert!(!installed, "nothing was installed in the renamed schema");
 }
 
-// SQLx reads and writes its history table by name, so a migration refuses a
-// session holding a temporary look-alike of it; checks, which never name it,
-// still run.
+// If another schema takes the name while `migrate` waits for SQLx's lock,
+// the migration runs in a schema it never checked, so it reports that
+// instead of success.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_temporary_migration_history_look_alike_fails_migration() {
-    let admin = admin_pool(1).await;
-    let name = unique("rl_history_look_alike");
+async fn a_schema_replaced_during_migration_is_reported() {
+    let admin = admin_pool(2).await;
+    let name = unique("rl_replaced");
+    let moved = format!("{name}_moved");
     administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    PostgresGcraLimiter::new(admin.clone(), schema.clone())
-        .migrate()
-        .await
-        .expect("migrate the GCRA history");
-    let pool = session_pool(
-        &format!("{name}, pg_catalog"),
-        "CREATE TEMPORARY TABLE _sqlx_migrations (version bigint);",
+    let held = HeldMigrationLock::take(&admin).await;
+    let pool = session_pool(&format!("{name}, pg_catalog"), "").await;
+    let limiter =
+        PostgresAttemptLimiter::new(pool.clone(), PostgresSchema::new(name.clone()).unwrap());
+    let migration = tokio::spawn(async move { limiter.migrate().await });
+    let waited = held.wait_for_a_waiter(&admin).await;
+    administer(
+        &admin,
+        format!("ALTER SCHEMA {name} RENAME TO {moved}; CREATE SCHEMA {name}"),
     )
     .await;
-    let gcra = PostgresGcraLimiter::new(pool.clone(), schema);
-    assert!(matches!(
-        gcra.migrate().await,
-        Err(MigrateError::InvalidSchema(
-            SchemaPolicyError::TemporaryLookAlike
-        ))
-    ));
-    let policy = gcra_policy();
-    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
+    held.release().await;
+    let result = migration.await.expect("join the migration");
+    pool.close().await;
+    administer(
+        &admin,
+        format!("DROP SCHEMA {moved} CASCADE; DROP SCHEMA {name} CASCADE"),
+    )
+    .await;
+    assert!(waited, "the migration waited for SQLx's lock");
     assert!(
-        gcra.check(&check)
-            .await
-            .expect("checks still run")
-            .permits_request()
+        matches!(result, Err(MigrateError::SchemaChanged)),
+        "a migration that ran in a replacement schema reports it: {result:?}"
     );
+}
+
+// A pooled session may hold temporary objects that PostgreSQL searches ahead
+// of the catalog for type and relation names; `migrate` discards them, so
+// its tables get catalog column types and its history lands in the schema.
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_migration_discards_the_sessions_temporary_objects() {
+    let admin = admin_pool(1).await;
+    let name = unique("rl_discard");
+    administer(&admin, format!("CREATE SCHEMA {name}")).await;
+    let pool = session_pool(
+        &format!("{name}, pg_catalog"),
+        "CREATE TEMPORARY TABLE _sqlx_migrations (version bigint); \
+         CREATE DOMAIN pg_temp.bytea AS pg_catalog.bytea CHECK (false); \
+         CREATE TYPE pg_temp.text AS (decoy integer);",
+    )
+    .await;
+    let migrated =
+        PostgresGcraLimiter::new(pool.clone(), PostgresSchema::new(name.clone()).unwrap())
+            .migrate()
+            .await;
+    let catalog_bytea: Option<bool> = sqlx::query_scalar(
+        "SELECT a.atttypid = 'pg_catalog.bytea'::pg_catalog.regtype FROM pg_catalog.pg_attribute AS a \
+         WHERE a.attrelid = pg_catalog.to_regclass(pg_catalog.concat(pg_catalog.quote_ident($1), \
+         '.runlimit_gcra')) AND a.attname = 'subject_key'",
+    )
+    .bind(&name)
+    .fetch_optional(&admin)
+    .await
+    .expect("read the subject key's column type");
+    let history = holds(&admin, &name, "_sqlx_migrations").await;
     pool.close().await;
     administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
+    migrated.expect("migrate despite the session's temporary objects");
+    assert_eq!(catalog_bytea, Some(true), "the column has the catalog type");
+    assert!(history, "the history is in the schema");
+}
+
+// A low-level caller confirms its pin after its own SQL; changing the path or
+// creating a temporary look-alike after `pin_in` is rejected, not repaired.
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn confirm_in_rejects_drift_after_pin_in() {
+    let admin = admin_pool(1).await;
+    let name = unique("rl_confirm");
+    administer(&admin, format!("CREATE SCHEMA {name}")).await;
+    let schema = PostgresSchema::new(name.clone()).unwrap();
+    PostgresAttemptLimiter::new(admin.clone(), schema.clone())
+        .migrate()
+        .await
+        .expect("migrate the attempt history");
+    let mut outcomes = Vec::new();
+    for drift in [
+        "SET LOCAL search_path = public",
+        "CREATE TEMPORARY TABLE runlimit_attempts (decoy integer)",
+    ] {
+        let mut transaction = admin.begin().await.expect("begin the caller's transaction");
+        let pin = low_level::pin_in(&mut *transaction, &schema)
+            .await
+            .expect("pin the caller's transaction");
+        let before = low_level::confirm_in(&mut *transaction, &pin).await;
+        sqlx::raw_sql(AssertSqlSafe(drift))
+            .execute(&mut *transaction)
+            .await
+            .expect("the caller's own SQL");
+        let after = low_level::confirm_in(&mut *transaction, &pin).await;
+        transaction.rollback().await.expect("roll back");
+        outcomes.push((drift, before, after));
+    }
+    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
+    for (drift, before, after) in outcomes {
+        assert!(before.is_ok(), "an undisturbed pin is confirmed");
+        assert!(after.is_err(), "`{drift}` after pin_in is rejected");
+    }
 }
 
 // The low-level seam's caller gets the same refusal from `pin_in`.

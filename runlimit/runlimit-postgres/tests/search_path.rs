@@ -409,7 +409,7 @@ async fn attempt_operations(pool: &PgPool, schema: &PostgresSchema) {
             panic!("a new subject is admitted");
         };
         let mut transaction = pool.begin().await.expect("begin the caller's transaction");
-        low_level::pin_in(&mut *transaction, schema)
+        let pin = low_level::pin_in(&mut *transaction, schema)
             .await
             .expect("the caller checks and pins its transaction");
         let staged = if claimed {
@@ -420,6 +420,9 @@ async fn attempt_operations(pool: &PgPool, schema: &PostgresSchema) {
             else {
                 panic!("a live receipt is claimed");
             };
+            low_level::confirm_in(&mut *transaction, &pin)
+                .await
+                .expect("confirm the pin before finishing");
             low_level::finish_in(&mut *transaction, claim, AttemptOutcome::Success).await
         } else {
             low_level::complete_in(&mut *transaction, receipt, AttemptOutcome::Success).await

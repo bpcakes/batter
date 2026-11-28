@@ -647,11 +647,12 @@ work. Functions, operators, types and tables then resolve only in
 `pg_catalog` and that schema, whatever path the pool's sessions use, so an
 object another role creates elsewhere on that path, such as a better-matching
 `unnest` or `*` overload or a table named like the limiter's, cannot replace
-the limiter's own. `migrate` makes the same checks, refusing a temporary
-look-alike of `_sqlx_migrations` too, and installs the tables and their
-`_sqlx_migrations` history on one connection whose path is the schema alone,
-so nothing can be created anywhere else; it always closes that connection
-afterwards. The statements also name catalog functions by their
+the limiter's own. `migrate` discards its connection's temporary objects,
+makes the same checks, and installs the tables and their `_sqlx_migrations`
+history on that connection with its path set to the schema alone, so nothing
+can be created anywhere else; afterwards it confirms the schema is still the
+one it checked, reporting `MigrateError::SchemaChanged` otherwise, and it
+always closes that connection. The statements also name catalog functions by their
 `pg_catalog` names. On a database created before PostgreSQL 15, or upgraded
 from one, `public` still lets every role create objects: run
 `REVOKE CREATE ON SCHEMA public FROM PUBLIC` or use a dedicated schema.
@@ -661,7 +662,8 @@ owned by a role other than the limiter's owner and drop the untrusted ones, or
 move the limiter's tables to a new schema.
 `attempts::low_level` runs in a transaction its caller owns: call
 `low_level::pin_in` first, which makes the same checks and pins that
-transaction's path.
+transaction's path, and `low_level::confirm_in` after the transaction's own
+SQL and before the next seam function.
 
 `PostgresConfig::pool_acquire_timeout` bounds waiting for a pooled connection.
 After acquisition, the check or cleanup receives a fresh

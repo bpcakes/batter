@@ -71,7 +71,10 @@ use runlimit_core::attempts::{
 };
 use runlimit_postgres::{
     CheckError, PostgresConfig, PostgresSchema,
-    attempts::{PgAttemptClaim, PgAttemptClaimResult, PgAttemptReceipt, PostgresAttemptLimiter},
+    attempts::{
+        PgAttemptClaim, PgAttemptClaimResult, PgAttemptReceipt, PostgresAttemptLimiter,
+        low_level::TransactionPin,
+    },
 };
 use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc};
 
@@ -361,10 +364,18 @@ impl AttemptRunner {
                 async |scope| {
                     scope
                         .application(async |sql| {
-                            let claim = pin_and_claim(sql, &self.schema, receipt).await?;
+                            let (pin, claim) = pin_and_claim(sql, &self.schema, receipt).await?;
                             let authentication = decide(sql, candidate)
                                 .await
                                 .map_err(AttemptWriteError::Application)?;
+                            // The application's SQL ran on this transaction:
+                            // confirm the pin before the native statement.
+                            runlimit_postgres::attempts::low_level::confirm_in(
+                                sql.executor(),
+                                &pin,
+                            )
+                            .await
+                            .map_err(AttemptWriteError::Storage)?;
                             let completion =
                                 match runlimit_postgres::attempts::low_level::finish_in(
                                     sql.executor(),
@@ -429,15 +440,15 @@ async fn pin_and_claim<E>(
     sql: &mut PgScopedSql<'_>,
     schema: &PostgresSchema,
     receipt: PgAttemptReceipt,
-) -> Result<PgAttemptClaim, AttemptWriteError<E>> {
-    runlimit_postgres::attempts::low_level::pin_in(sql.executor(), schema)
+) -> Result<(TransactionPin, PgAttemptClaim), AttemptWriteError<E>> {
+    let pin = runlimit_postgres::attempts::low_level::pin_in(sql.executor(), schema)
         .await
         .map_err(AttemptWriteError::Storage)?;
     match runlimit_postgres::attempts::low_level::claim_in(sql.executor(), receipt)
         .await
         .map_err(AttemptWriteError::Storage)?
     {
-        PgAttemptClaimResult::Claimed(claim) => Ok(claim),
+        PgAttemptClaimResult::Claimed(claim) => Ok((pin, claim)),
         PgAttemptClaimResult::Stale => Err(AttemptWriteError::Stale),
     }
 }
