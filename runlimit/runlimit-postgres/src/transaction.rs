@@ -504,6 +504,7 @@ impl<F: Family> BoundedConnection<F> {
                 inner,
                 deadline,
                 schema: self.schema.clone(),
+                tables: self.tables,
                 family: PhantomData,
             }),
             SchemaCheck::Refused(error) => {
@@ -539,6 +540,9 @@ pub(crate) struct BoundedTransaction<'c, F> {
     deadline: Instant,
     /// The schema whose path `begin` pinned, which every refresh confirms.
     schema: PostgresSchema,
+    /// The limiter's tables, whose temporary look-alikes every refresh
+    /// refuses.
+    tables: &'static [&'static str],
     family: PhantomData<fn() -> F>,
 }
 
@@ -556,19 +560,26 @@ impl<F: Family> BoundedTransaction<'_, F> {
                 .query()
                 .bind(statement_timeout)
                 .bind(lock_timeout)
+                .bind(self.tables)
                 .0
                 .fetch_one(&mut *self.inner),
         )
         .await?;
         // The previous statement could have fired a trigger that changed the
-        // path; confirm the pin before the next native statement.
-        let current_path: String = refreshed
-            .try_get("current_path")
-            .map_err(|error| ConnectionOutcome::Reusable(F::failed_before_commit(error)))?;
-        if current_path == self.schema.search_path() {
-            Ok(())
-        } else {
+        // path or created a temporary look-alike; confirm the pin before the
+        // next native statement or the commit.
+        let decoded = |error| ConnectionOutcome::Reusable(F::failed_before_commit(error));
+        let current_path: String = refreshed.try_get("current_path").map_err(decoded)?;
+        let temporary_look_alike: bool =
+            refreshed.try_get("temporary_look_alike").map_err(decoded)?;
+        if current_path != self.schema.search_path() {
             Err(ConnectionOutcome::Reusable(F::schema_not_pinned()))
+        } else if temporary_look_alike {
+            Err(ConnectionOutcome::Reusable(F::invalid_schema(
+                SchemaPolicyError::TemporaryLookAlike,
+            )))
+        } else {
+            Ok(())
         }
     }
 

@@ -172,9 +172,10 @@ The format is based on [Keep a Changelog], and this project adheres to
   ```
 
   A role restricted the same way also needs `EXECUTE` on the other calls:
-  `cardinality`, `clock_timestamp`, `concat`, `count`, `floor`,
-  `gen_random_uuid`, `generate_series`, `has_schema_privilege`, `min`,
-  `pg_current_xact_id`, `to_regclass`, `to_regnamespace` and `unnest`.
+  `cardinality`, `clock_timestamp`, `concat`, `count`,
+  `current_setting(text)`, `floor`, `gen_random_uuid`, `generate_series`,
+  `has_schema_privilege`, `min`, `pg_current_xact_id`, `to_regclass`,
+  `to_regnamespace` and `unnest`.
 - **Breaking:** a check, cleanup or migration whose schema is missing, lacks
   `USAGE` for the limiter's role or lets `PUBLIC` create objects in it, and a
   check or cleanup whose session holds a temporary relation named like one of

@@ -265,8 +265,8 @@ impl HeldMigrationLock {
         Self { session, lock }
     }
 
-    /// Waits until another session in this database waits for this lock.
-    async fn wait_for_a_waiter(&self, admin: &PgPool) -> bool {
+    /// Waits until the migration's session, `migrator`, waits for this lock.
+    async fn wait_for(&self, admin: &PgPool, migrator: i32) -> bool {
         // pg_locks shows an advisory key's high and low 32 bits.
         let bits = self.lock.cast_unsigned();
         let classid = u32::try_from(bits >> 32).expect("the high half fits");
@@ -276,11 +276,12 @@ impl HeldMigrationLock {
                 "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks \
                  WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 \
                  AND classid = $1::pg_catalog.oid AND objid = $2::pg_catalog.oid \
-                 AND database = (SELECT oid FROM pg_catalog.pg_database \
+                 AND pid = $3 AND database = (SELECT oid FROM pg_catalog.pg_database \
                                  WHERE datname = pg_catalog.current_database())",
             )
             .bind(i64::from(classid))
             .bind(i64::from(objid))
+            .bind(migrator)
             .fetch_one(admin)
             .await
             .expect("read the migration lock's waiters");
@@ -329,8 +330,13 @@ async fn a_schema_renamed_during_migration_fails_it() {
     let pool = hostile_pool(&format!("{name}, pg_catalog")).await;
     let limiter =
         PostgresAttemptLimiter::new(pool.clone(), PostgresSchema::new(name.clone()).unwrap());
+    // The pool's one session is the one the migration uses.
+    let migrator: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .expect("read the migration session's backend");
     let migration = tokio::spawn(async move { limiter.migrate().await });
-    let waited = held.wait_for_a_waiter(&admin).await;
+    let waited = held.wait_for(&admin, migrator).await;
     administer(&admin, format!("ALTER SCHEMA {name} RENAME TO {moved}")).await;
     held.release().await;
     let result = migration.await.expect("join the migration");
@@ -358,8 +364,13 @@ async fn a_schema_replaced_during_migration_is_reported() {
     let pool = session_pool(&format!("{name}, pg_catalog"), "").await;
     let limiter =
         PostgresAttemptLimiter::new(pool.clone(), PostgresSchema::new(name.clone()).unwrap());
+    // The pool's one session is the one the migration uses.
+    let migrator: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .expect("read the migration session's backend");
     let migration = tokio::spawn(async move { limiter.migrate().await });
-    let waited = held.wait_for_a_waiter(&admin).await;
+    let waited = held.wait_for(&admin, migrator).await;
     administer(
         &admin,
         format!("ALTER SCHEMA {name} RENAME TO {moved}; CREATE SCHEMA {name}"),
@@ -547,4 +558,59 @@ async fn a_trigger_that_changes_the_path_fails_the_transaction() {
     assert!(matches!(error, CheckError::StorageInvariant(_)), "{error}");
     assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
     assert_eq!(decoy_rows, 0, "nothing was written to the decoy schema");
+}
+
+// A trigger can also create a temporary look-alike without touching the
+// path; the next refresh refuses it, the transaction rolls back with it, and
+// the one pooled session stays usable once the trigger is gone.
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_trigger_that_creates_a_look_alike_fails_only_its_transaction() {
+    let admin = admin_pool(1).await;
+    let name = unique("rl_trigger_temp");
+    administer(&admin, format!("CREATE SCHEMA {name}")).await;
+    let schema = PostgresSchema::new(name.clone()).unwrap();
+    let attempts = PostgresAttemptLimiter::new(admin.clone(), schema).with_config(config());
+    attempts
+        .migrate()
+        .await
+        .expect("migrate the attempt history");
+    administer(
+        &admin,
+        format!(
+            "CREATE FUNCTION {name}.shadow() RETURNS trigger LANGUAGE plpgsql AS $shadow$
+             BEGIN
+                 CREATE TEMPORARY TABLE IF NOT EXISTS runlimit_attempts (decoy integer);
+                 RETURN NULL;
+             END $shadow$;
+             CREATE TRIGGER shadow AFTER DELETE ON {name}.runlimit_attempts
+             FOR EACH STATEMENT EXECUTE FUNCTION {name}.shadow();"
+        ),
+    )
+    .await;
+    let policy = attempt_policy();
+    let subject = KeyHasher::new([7; 32])
+        .unwrap()
+        .hash_attempt_for(&policy, b"user");
+    let refused = attempts.admit(subject).await;
+    administer(
+        &admin,
+        format!("DROP TRIGGER shadow ON {name}.runlimit_attempts"),
+    )
+    .await;
+    let afterwards = attempts.admit(subject).await;
+    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
+    assert!(
+        matches!(
+            refused,
+            Err(CheckError::InvalidSchema(
+                SchemaPolicyError::TemporaryLookAlike
+            ))
+        ),
+        "the refresh refuses the trigger's look-alike: {refused:?}"
+    );
+    assert!(
+        matches!(afterwards, Ok(AttemptAdmission::Admitted(_))),
+        "the rolled-back look-alike left the session usable: {afterwards:?}"
+    );
 }

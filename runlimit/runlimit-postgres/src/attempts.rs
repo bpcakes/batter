@@ -46,12 +46,22 @@ use std::{fmt, sync::Arc, time::Duration};
 pub(crate) mod row;
 
 /// Isolated migration history; install only when opting into attempt policies.
+///
+/// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` names only the schema the limiters
+/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
+/// with no temporary objects, so the tables are created where they read.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
 )]
 pub static ATTEMPTS_MIGRATOR: Migrator = sqlx::migrate!("./attempts-migrations");
 /// SQL suitable for a new forward-only application-owned migration.
+///
+/// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` names only the schema the limiters
+/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
+/// with no temporary objects, so the tables are created where they read.
 pub const CREATE_RUNLIMIT_ATTEMPTS_SQL: &str =
     include_str!("../attempts-migrations/20260921000001_create_runlimit_attempts.sql");
 // The imported `attempt_complete.sql` stays byte-identical, outside this

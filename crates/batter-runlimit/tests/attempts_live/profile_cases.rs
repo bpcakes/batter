@@ -135,6 +135,53 @@ async fn profile_drift_in_decision_prevents_committed_output() {
     f.close().await;
 }
 
+// A trigger the claim's UPDATE fires can create a temporary look-alike; the
+// runner confirms its pin after the claim, so the decision never runs.
+#[tokio::test]
+#[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
+async fn look_alike_created_by_the_claim_prevents_the_decision() {
+    let f = ProfileFixture::new().await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION shadow_claim() RETURNS trigger LANGUAGE plpgsql AS $body$
+         BEGIN CREATE TEMPORARY TABLE IF NOT EXISTS runlimit_attempts (decoy integer); RETURN NEW; END $body$;
+         CREATE TRIGGER shadow_claim AFTER UPDATE ON runlimit_attempts
+         FOR EACH ROW EXECUTE FUNCTION shadow_claim();",
+    )
+    .execute(f.migration.pool())
+    .await
+    .unwrap();
+    let decisions = AtomicUsize::new(0);
+    let result = f
+        .runner()
+        .run(
+            &context(3000),
+            f.subject("claim-look-alike"),
+            |_| async { Ok::<_, Infallible>(()) },
+            async |_sql, ()| {
+                decisions.fetch_add(1, Ordering::SeqCst);
+                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
+            },
+        )
+        .await;
+    let refused = match &result {
+        Err(AttemptError::Atomic(PgAtomicError::Rejected(PgScopeError::Application(
+            AttemptWriteError::Storage(sqlx::Error::Configuration(source)),
+        )))) => source.downcast_ref::<SchemaPolicyError>().copied(),
+        _ => None,
+    };
+    assert_eq!(
+        refused,
+        Some(SchemaPolicyError::TemporaryLookAlike),
+        "the runner refuses after the claim: {result:?}"
+    );
+    assert_eq!(
+        decisions.load(Ordering::SeqCst),
+        0,
+        "the decision never ran"
+    );
+    f.close().await;
+}
+
 // The profile stays intact, so only the runner's confirmation after the
 // decision can refuse a temporary look-alike the decision created.
 #[tokio::test]

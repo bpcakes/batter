@@ -130,15 +130,22 @@ FROM checked, look_alike
     /// relation the migrator or a migration names.
     DISCARD_TEMP_SQL = "DISCARD TEMP";
 
-    /// Refreshes the transaction's statement and lock timeouts before each
-    /// later statement and the commit, and reports the current `search_path`
-    /// so the transaction confirms its pin before each of them: a trigger an
-    /// earlier statement fired could have changed it. It may therefore run
-    /// under another path, so it too names only `pg_catalog` functions.
+    /// Refreshes the transaction's statement and lock timeouts (`$1`, `$2`)
+    /// before each later statement and the commit, and reports the current
+    /// `search_path` and whether the session now holds a temporary relation
+    /// named like a table in `$3`, so the transaction confirms its pin before
+    /// each of them: a trigger an earlier statement fired could have changed
+    /// either. It may therefore run under another path, so it too names only
+    /// `pg_catalog` functions and uses no operator.
     SET_LOCAL_TIMEOUTS_SQL = r"
 SELECT
     pg_catalog.set_config('statement_timeout', $1, true),
     pg_catalog.set_config('lock_timeout', $2, true),
-    pg_catalog.current_setting('search_path') AS current_path
+    pg_catalog.current_setting('search_path') AS current_path,
+    EXISTS (
+        SELECT
+        FROM pg_catalog.unnest($3::pg_catalog.text[]) AS limiter (name)
+        WHERE pg_catalog.to_regclass(pg_catalog.concat('pg_temp.', limiter.name)) IS NOT NULL
+    ) AS temporary_look_alike
 ";
 }

@@ -25,16 +25,27 @@ use crate::{
 
 /// Independent, opt-in GCRA storage migration. Strict host migrators may vendor
 /// this SQL into their own migration stream; no fixed-window tables are needed.
+///
+/// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` names only the schema the limiters
+/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
+/// with no temporary objects, so the tables are created where they read.
 pub const CREATE_RUNLIMIT_GCRA_SQL: &str =
     include_str!("../gcra-migrations/20260922000000_create_runlimit_gcra.sql");
 
 /// Additive shard/expiry index for bounded cleanup under regressing clocks.
-/// Strict host migrators apply this after [`CREATE_RUNLIMIT_GCRA_SQL`].
+/// Strict host migrators apply this after [`CREATE_RUNLIMIT_GCRA_SQL`], under
+/// the same `search_path`.
 pub const INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL: &str =
     include_str!("../gcra-migrations/20260922000001_index_runlimit_gcra_shard_expiry.sql");
 
 /// Raw GCRA migrator with `SQLx`'s strict defaults. Prefer
 /// [`PostgresGcraLimiter::migrate`] for cancellation-safe pooled migration.
+///
+/// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` names only the schema the limiters
+/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
+/// with no temporary objects, so the tables are created where they read.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"

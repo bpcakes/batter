@@ -435,7 +435,8 @@ impl AttemptRunner {
 }
 
 /// Makes, on the completion transaction, the checks native admission made and
-/// pins its path, before any write; then claims the live receipt.
+/// pins its path, before any write; then claims the live receipt and confirms
+/// the pin again before the decision runs.
 async fn pin_and_claim<E>(
     sql: &mut PgScopedSql<'_>,
     schema: &PostgresSchema,
@@ -448,7 +449,14 @@ async fn pin_and_claim<E>(
         .await
         .map_err(AttemptWriteError::Storage)?
     {
-        PgAttemptClaimResult::Claimed(claim) => Ok((pin, claim)),
+        PgAttemptClaimResult::Claimed(claim) => {
+            // The claim's UPDATE can fire triggers; confirm the pin before the
+            // decision runs any application SQL on this transaction.
+            runlimit_postgres::attempts::low_level::confirm_in(sql.executor(), &pin)
+                .await
+                .map_err(AttemptWriteError::Storage)?;
+            Ok((pin, claim))
+        }
         PgAttemptClaimResult::Stale => Err(AttemptWriteError::Stale),
     }
 }

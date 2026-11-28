@@ -148,6 +148,11 @@ use transaction::finish_denied_transaction;
 /// migration stream instead of running [`MIGRATOR`] against a shared
 /// `_sqlx_migrations` history. Apply it before
 /// [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`].
+///
+/// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` names only the schema the limiters
+/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
+/// with no temporary objects, so the tables are created where they read.
 pub const CREATE_RUNLIMIT_FIXED_WINDOWS_SQL: &str =
     include_str!("../migrations/20260723000000_create_runlimit_fixed_windows.sql");
 
@@ -157,7 +162,8 @@ pub const CREATE_RUNLIMIT_FIXED_WINDOWS_SQL: &str =
 /// Strict host migrators can copy this SQL into their application-owned
 /// migration stream after [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`]. The
 /// application remains responsible for assigning versions that fit its own
-/// migration history.
+/// migration history. Run it under the same `search_path` as
+/// [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`].
 pub const SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL: &str =
     include_str!("../migrations/20260725000000_set_runlimit_fixed_windows_fillfactor.sql");
 
@@ -166,7 +172,8 @@ pub const SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL: &str =
 ///
 /// This migration assigns every persisted counter to one of 256 stable
 /// capacity shards and installs a trigger-maintained row-count ledger. Apply it
-/// after [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`].
+/// after [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`], under the same
+/// `search_path` as [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`].
 pub const BOUND_RUNLIMIT_FIXED_WINDOW_CARDINALITY_SQL: &str =
     include_str!("../migrations/20260726000000_bound_runlimit_fixed_window_cardinality.sql");
 
@@ -177,6 +184,11 @@ pub const BOUND_RUNLIMIT_FIXED_WINDOW_CARDINALITY_SQL: &str =
 /// pooled application that shares `_sqlx_migrations`, prefer
 /// [`PostgresLimiter::migrate`] and configure every other participating
 /// [`Migrator`] to set [`Migrator::set_ignore_missing`] to `true`.
+///
+/// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` names only the schema the limiters
+/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
+/// with no temporary objects, so the tables are created where they read.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
