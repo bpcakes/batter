@@ -238,6 +238,11 @@ async fn a_migration_releases_its_lock_before_returning() {
     let classid = u32::try_from(bits >> 32).expect("the high half fits");
     let objid = u32::try_from(bits & 0xFFFF_FFFF).expect("the low half fits");
     let pool = session_pool(&format!("{name}, pg_catalog"), "").await;
+    // The pool's one session is the one the migration takes the lock on.
+    let migrator: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .expect("read the migration session's backend");
     PostgresGcraLimiter::new(pool.clone(), PostgresSchema::new(name.clone()).unwrap())
         .migrate()
         .await
@@ -259,10 +264,12 @@ async fn a_migration_releases_its_lock_before_returning() {
                 let held: i64 = sqlx::query_scalar(
                     "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks \
                      WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
-                     AND classid = $1::pg_catalog.oid AND objid = $2::pg_catalog.oid",
+                     AND classid = $1::pg_catalog.oid AND objid = $2::pg_catalog.oid \
+                     AND pid = $3",
                 )
                 .bind(i64::from(classid))
                 .bind(i64::from(objid))
+                .bind(migrator)
                 .fetch_one(&reader)
                 .await
                 .expect("read SQLx's migration lock");

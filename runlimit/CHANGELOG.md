@@ -230,10 +230,48 @@ The format is based on [Keep a Changelog], and this project adheres to
   FROM pg_class AS c WHERE c.relnamespace = 'public'::regnamespace;
   COMMIT;
   ```
+- **Breaking:** `attempts::low_level::claim_in`, `complete_in` and
+  `finish_in` match a receipt only when the transaction's `search_path` is
+  the pinned path of the schema that issued it, `"<schema>", pg_temp`
+  (`batter-39wm.4`). A caller that never pinned its transaction, for example
+  on the default `"$user", public` path, still compiles and may reach the
+  right table, but a live receipt now comes back as
+  `PgAttemptClaimResult::Stale` or `StagedAttemptCompletion::Stale`, not as a
+  database error and not applied. Pin first, and confirm after the claim and
+  after the application's own SQL:
+
+  ```rust
+  // Before
+  let mut transaction = pool.begin().await?;
+  let PgAttemptClaimResult::Claimed(claim) =
+      low_level::claim_in(&mut *transaction, receipt).await?
+  else {
+      return Ok(());
+  };
+  // ... the application's writes ...
+  low_level::finish_in(&mut *transaction, claim, outcome).await?;
+  // After
+  let mut transaction = pool.begin().await?;
+  let pin = low_level::pin_in(&mut *transaction, &schema).await?;
+  let PgAttemptClaimResult::Claimed(claim) =
+      low_level::claim_in(&mut *transaction, receipt).await?
+  else {
+      return Ok(());
+  };
+  low_level::confirm_in(&mut *transaction, &pin).await?;
+  // ... the application's writes ...
+  low_level::confirm_in(&mut *transaction, &pin).await?;
+  low_level::finish_in(&mut *transaction, claim, outcome).await?;
+  ```
+
 - **Breaking:** `CheckError` and `MaintenanceError` gain an
   `InvalidSchema(SchemaPolicyError)` variant, and each limiter's `migrate`
   returns `runlimit_postgres::MigrateError` instead of
-  `sqlx::migrate::MigrateError` (`batter-39wm.4`):
+  `sqlx::migrate::MigrateError` (`batter-39wm.4`). Its variants are
+  `InvalidSchema`, `Migration` (the former error), `SchemaChanged`, when the
+  schema changed while the migration waited for `SQLx`'s lock and nothing was
+  migrated, and `LockNotReleased`, which keeps the migration's own error
+  alongside a failure to release that lock:
 
   ```rust
   // Before

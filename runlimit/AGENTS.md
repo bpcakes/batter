@@ -265,8 +265,10 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   migrations stay immutable and unqualified; `migrate` runs them under the
   pinned path.
 - Not defended, by design: DDL on the limiter schema by its owner or a
-  superuser while an operation or a migration runs, which only those roles
-  can do. A transaction fails as PostgreSQL reports it; `migrate` refuses a
+  superuser while an operation or a migration runs, or between an attempt's
+  admission and its completion, which only those roles can do; a receipt
+  names its schema by name, so a replacement under that name is the owner's
+  doing. A transaction fails as PostgreSQL reports it; `migrate` refuses a
   schema renamed, dropped or replaced while it waited for `SQLx`'s lock, but
   not one replaced after it holds the lock, between or during migrations; `CREATE` granted on the schema to
   an individual untrusted role; temporary objects other than relation

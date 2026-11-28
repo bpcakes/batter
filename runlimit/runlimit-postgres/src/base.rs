@@ -158,8 +158,11 @@ impl<O: ?Sized> PgLimiterBase<O> {
         // migrator must not wait on a migration that already returned.
         let unlocked = sqlx::migrate::Migrate::unlock(&mut **connection.connection()).await;
         let result = match (result, unlocked) {
-            (Ok(()), Err(error)) => Err(error.into()),
-            (result, _) => result,
+            (result, Ok(())) => result,
+            (result, Err(unlock)) => Err(MigrateError::LockNotReleased {
+                migration: result.err().map(Box::new),
+                unlock,
+            }),
         };
         connection.release(ConnectionOutcome::MustClose(result))
     }

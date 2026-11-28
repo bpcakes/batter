@@ -276,6 +276,17 @@ pub enum MigrateError {
     /// check. Nothing was migrated: check the schema and migrate again.
     #[error("the limiter schema changed while the migration waited; nothing was migrated")]
     SchemaChanged,
+    /// Releasing `SQLx`'s migration lock failed after the migration ran, or
+    /// after it failed with `migration`. The connection is closed, which
+    /// releases the lock once that close completes.
+    #[error("PostgreSQL limiter migration could not confirm releasing its migration lock")]
+    LockNotReleased {
+        /// The migration's own failure, if it failed too.
+        migration: Option<Box<MigrateError>>,
+        /// The failure to release the lock.
+        #[source]
+        unlock: sqlx::migrate::MigrateError,
+    },
 }
 
 impl From<sqlx::Error> for MigrateError {

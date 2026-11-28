@@ -190,7 +190,9 @@ impl PostgresAttemptLimiter {
     /// and
     /// [`MigrateError::SchemaChanged`] when the schema of that name was
     /// renamed, dropped or replaced while the migration waited for `SQLx`'s
-    /// migration lock; then nothing was migrated.
+    /// migration lock; then nothing was migrated. Releasing that lock failing
+    /// is [`MigrateError::LockNotReleased`], which keeps the migration's own
+    /// error too.
     ///
     /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
     /// that error is now [`MigrateError::Migration`].

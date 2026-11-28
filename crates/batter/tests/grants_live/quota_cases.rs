@@ -295,11 +295,14 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
             ));
         };
         transaction.rollback().await?;
+        // Finish the escaped claim in a second transaction pinned to the same
+        // schema, so only the claim's own fences can refuse it.
+        let mut other = pool.begin().await?;
+        let _pin = low_level::pin_in(&mut *other, &limiter_schema(&quotas)).await?;
+        let escaped = low_level::finish_in(&mut *other, claimed, AttemptOutcome::Failure).await?;
+        other.rollback().await?;
         require!(
-            matches!(
-                low_level::finish_in(&pool, claimed, AttemptOutcome::Failure).await?,
-                StagedAttemptCompletion::Stale
-            ),
+            matches!(escaped, StagedAttemptCompletion::Stale),
             "a claim finished outside its transaction was staged instead of refused",
         )?;
 
