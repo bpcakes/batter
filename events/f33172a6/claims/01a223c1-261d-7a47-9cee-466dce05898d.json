@@ -1,0 +1,1 @@
+{"v":1,"id":"01a223c1-261d-7a47-9cee-466dce05898d","replica":"f33172a6","deps":["01a223b9-12b3-7f4c-b2d1-ebe275c7f16c"],"actor":{"agent":"human"},"op":"claim","issue":"01a223b9-0234-783c-9ce7-76c90a609996","data":{"mode":"online","generation":1},"where":{"branch":"feat/earlier-callback-interruptions-32o6","commit":"0911fa1d6102142e34309f84bba9602f54b2d070"}}
