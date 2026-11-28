@@ -2,7 +2,7 @@ batter-39wm.4 public API surface check, 2026-11-28
 
 Before: 77496d7b (weed/runlimit-attempt-protocol-39wm.3, #134's head and this
 PR's base)
-After: cfb527d1 (weed/runlimit-catalog-sql-39wm.4)
+After: b23ad184 (weed/runlimit-catalog-sql-39wm.4)
 Toolchain: nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p <package> --lib --all-features --locked --
@@ -27,6 +27,12 @@ Breaking: entry and a Migration: note:
 batter-runlimit and batter re-export the native crate as a module, so their
 entries are unchanged; AttemptRunner::new keeps its signature and passes its
 profile's schema itself.
+surface.py skips synthetic auto-trait impls. A compile probe at b23ad184
+asserting Send, Sync, Unpin, UnwindSafe and RefUnwindSafe finds one more hard
+cut, with a Breaking: entry and a Migration: note:
+- attempts::PgAttemptReceipt and PgAttemptClaim, which now carry the issuing
+  PgPool, are no longer UnwindSafe or RefUnwindSafe; SQLx's pool callbacks
+  are not RefUnwindSafe. They stay Send, Sync and Unpin.
 
 ## runlimit_postgres: 183 -> 235 entries; 0 removed, 52 added
 + ADDED   enum runlimit_postgres::MigrateError
