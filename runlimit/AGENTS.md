@@ -210,10 +210,12 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   in `BundledHistory::tables`; the live `src/statements/live.rs` checks that
   list against each migrated history. Trust session state only when it is
   established, and confirm it again after any wait or foreign SQL before the
-  next native statement. `PgLimiterBase::migrate` therefore runs
+  next native statement: each timeout refresh in a `BoundedTransaction` also
+  confirms the pinned path, since a trigger the previous statement fired may
+  have changed it. `PgLimiterBase::migrate` therefore runs
   `DISCARD TEMP` on its one connection, then `PIN_SQL`, which sets that
-  session's path to the schema alone so the schema is the only place a
-  migration can create anything; it then takes `SQLx`'s migration lock
+  session's path to the schema alone so the schema of that name is the only
+  place a migration can create anything; it then takes `SQLx`'s migration lock
   itself, and after that wait and before any DDL `CHECK_PIN_SQL` confirms the
   schema's identity (`MigrateError::SchemaChanged` otherwise); the migrator
   runs without locking again, and the connection always closes, releasing
@@ -263,8 +265,10 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   migrations stay immutable and unqualified; `migrate` runs them under the
   pinned path.
 - Not defended, by design: DDL on the limiter schema by its owner or a
-  superuser during an ordinary transaction (it fails as PostgreSQL reports
-  it; `migrate` refuses a schema replaced while it waited for its lock); `CREATE` granted on the schema to
+  superuser while an operation or a migration runs, which only those roles
+  can do. A transaction fails as PostgreSQL reports it; `migrate` refuses a
+  schema renamed, dropped or replaced while it waited for `SQLx`'s lock, but
+  not one replaced after it holds the lock, between or during migrations; `CREATE` granted on the schema to
   an individual untrusted role; temporary objects other than relation
   look-alikes on an operation's own session; and a low-level caller's own SQL
   between `pin_in` and a seam function when it skips `confirm_in`. A review

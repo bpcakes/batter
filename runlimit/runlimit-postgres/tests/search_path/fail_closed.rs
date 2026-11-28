@@ -492,3 +492,59 @@ async fn pin_in_refuses_a_schema_public_may_create_in() {
         Some(&SchemaPolicyError::PublicCreateAllowed)
     );
 }
+
+// A trigger the application installs on a limiter table can change the
+// transaction's path while a native statement runs; every later statement's
+// timeout refresh confirms the pin, so admission fails instead of writing to
+// another schema's compatible table.
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_trigger_that_changes_the_path_fails_the_transaction() {
+    let admin = admin_pool(1).await;
+    let name = unique("rl_trigger");
+    let decoy = format!("{name}_decoy");
+    administer(
+        &admin,
+        format!("CREATE SCHEMA {name}; CREATE SCHEMA {decoy}"),
+    )
+    .await;
+    let schema = PostgresSchema::new(name.clone()).unwrap();
+    let attempts = PostgresAttemptLimiter::new(admin.clone(), schema).with_config(config());
+    attempts
+        .migrate()
+        .await
+        .expect("migrate the attempt history");
+    administer(
+        &admin,
+        format!(
+            "CREATE TABLE {decoy}.runlimit_attempts (LIKE {name}.runlimit_attempts INCLUDING ALL);
+             CREATE FUNCTION {name}.repath() RETURNS trigger LANGUAGE plpgsql AS $repath$
+             BEGIN
+                 PERFORM pg_catalog.set_config('search_path', '{decoy}, pg_temp', true);
+                 RETURN NULL;
+             END $repath$;
+             CREATE TRIGGER repath AFTER DELETE ON {name}.runlimit_attempts
+             FOR EACH STATEMENT EXECUTE FUNCTION {name}.repath();"
+        ),
+    )
+    .await;
+    let policy = attempt_policy();
+    let subject = KeyHasher::new([7; 32])
+        .unwrap()
+        .hash_attempt_for(&policy, b"user");
+    let admitted = attempts.admit(subject).await;
+    let count_decoy = format!("SELECT pg_catalog.count(*) FROM {decoy}.runlimit_attempts");
+    let decoy_rows: i64 = sqlx::query_scalar(AssertSqlSafe(count_decoy))
+        .fetch_one(&admin)
+        .await
+        .expect("count the decoy's rows");
+    administer(
+        &admin,
+        format!("DROP SCHEMA {name} CASCADE; DROP SCHEMA {decoy} CASCADE"),
+    )
+    .await;
+    let error = admitted.expect_err("a changed path fails the admission");
+    assert!(matches!(error, CheckError::StorageInvariant(_)), "{error}");
+    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
+    assert_eq!(decoy_rows, 0, "nothing was written to the decoy schema");
+}

@@ -108,7 +108,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   `"<schema>", pg_temp`. Refusing such a look-alike, not only searching the
   schema first, means a limiter table name resolves in the schema or not at
   all: a table dropped or renamed during the transaction fails as PostgreSQL
-  reports it.
+  reports it. Each later statement's timeout refresh also confirms the path,
+  so a trigger that changes it fails the transaction as a storage invariant
+  instead of letting the next statement resolve another schema's tables.
   Functions, operators, types and tables then resolve
   only in `pg_catalog` and the schema, so an object another role creates
   elsewhere on the pool's path, such as an exact-typed `unnest(bytea[])` or

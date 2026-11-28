@@ -131,10 +131,14 @@ FROM checked, look_alike
     DISCARD_TEMP_SQL = "DISCARD TEMP";
 
     /// Refreshes the transaction's statement and lock timeouts before each
-    /// later statement and the commit.
+    /// later statement and the commit, and reports the current `search_path`
+    /// so the transaction confirms its pin before each of them: a trigger an
+    /// earlier statement fired could have changed it. It may therefore run
+    /// under another path, so it too names only `pg_catalog` functions.
     SET_LOCAL_TIMEOUTS_SQL = r"
 SELECT
     pg_catalog.set_config('statement_timeout', $1, true),
-    pg_catalog.set_config('lock_timeout', $2, true)
+    pg_catalog.set_config('lock_timeout', $2, true),
+    pg_catalog.current_setting('search_path') AS current_path
 ";
 }

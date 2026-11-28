@@ -10,7 +10,7 @@ use batter_sqlx::{
     PgAtomicError, PgProfiledPool, PgScopeError, PgSessionProfile, PgSessionTimeouts,
 };
 use runlimit_core::{KeyHasher, PolicyId, QuotaPeriod, ScopeId, attempts::*};
-use runlimit_postgres::{PostgresSchema, attempts::PostgresAttemptLimiter};
+use runlimit_postgres::{PostgresSchema, SchemaPolicyError, attempts::PostgresAttemptLimiter};
 use sqlx::PgPool;
 use std::{
     convert::Infallible,

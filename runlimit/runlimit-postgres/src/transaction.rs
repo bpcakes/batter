@@ -503,6 +503,7 @@ impl<F: Family> BoundedConnection<F> {
             SchemaCheck::Pinned => Ok(BoundedTransaction {
                 inner,
                 deadline,
+                schema: self.schema.clone(),
                 family: PhantomData,
             }),
             SchemaCheck::Refused(error) => {
@@ -536,6 +537,8 @@ impl<F: Family> BoundedConnection<F> {
 pub(crate) struct BoundedTransaction<'c, F> {
     inner: Transaction<'c, Postgres>,
     deadline: Instant,
+    /// The schema whose path `begin` pinned, which every refresh confirms.
+    schema: PostgresSchema,
     family: PhantomData<fn() -> F>,
 }
 
@@ -546,7 +549,7 @@ impl<F: Family> BoundedTransaction<'_, F> {
     ) -> Result<(), ConnectionOutcome<F::Error>> {
         let (statement_timeout, lock_timeout) = remaining_server_timeout_settings(self.deadline)
             .ok_or_else(|| ConnectionOutcome::Reusable(F::timed_out_before_commit(phase)))?;
-        before_commit::<F, _>(
+        let refreshed = before_commit::<F, _>(
             self.deadline,
             phase,
             SET_LOCAL_TIMEOUTS_SQL
@@ -554,10 +557,19 @@ impl<F: Family> BoundedTransaction<'_, F> {
                 .bind(statement_timeout)
                 .bind(lock_timeout)
                 .0
-                .execute(&mut *self.inner),
+                .fetch_one(&mut *self.inner),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        // The previous statement could have fired a trigger that changed the
+        // path; confirm the pin before the next native statement.
+        let current_path: String = refreshed
+            .try_get("current_path")
+            .map_err(|error| ConnectionOutcome::Reusable(F::failed_before_commit(error)))?;
+        if current_path == self.schema.search_path() {
+            Ok(())
+        } else {
+            Err(ConnectionOutcome::Reusable(F::schema_not_pinned()))
+        }
     }
 
     pub(crate) async fn execute(

@@ -135,6 +135,44 @@ async fn profile_drift_in_decision_prevents_committed_output() {
     f.close().await;
 }
 
+// The profile stays intact, so only the runner's confirmation after the
+// decision can refuse a temporary look-alike the decision created.
+#[tokio::test]
+#[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
+async fn temporary_look_alike_in_decision_prevents_committed_output() {
+    let f = ProfileFixture::new().await;
+    let result = f
+        .runner()
+        .run(
+            &context(3000),
+            f.subject("look-alike"),
+            |_| async { Ok::<_, Infallible>(()) },
+            async |sql, ()| {
+                sqlx::query("INSERT INTO events(kind) VALUES ('must-rollback')")
+                    .execute(sql.executor())
+                    .await?;
+                sqlx::query("CREATE TEMPORARY TABLE runlimit_attempts (decoy integer)")
+                    .execute(sql.executor())
+                    .await?;
+                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
+            },
+        )
+        .await;
+    let refused = match &result {
+        Err(AttemptError::Atomic(PgAtomicError::Rejected(PgScopeError::Application(
+            AttemptWriteError::Storage(sqlx::Error::Configuration(source)),
+        )))) => source.downcast_ref::<SchemaPolicyError>().copied(),
+        _ => None,
+    };
+    assert_eq!(
+        refused,
+        Some(SchemaPolicyError::TemporaryLookAlike),
+        "the runner refuses after the decision: {result:?}"
+    );
+    assert_eq!(f.events().await.len(), 1, "only admission audit committed");
+    f.close().await;
+}
+
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn wrong_login_profile_prevents_both_factories() {

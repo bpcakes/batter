@@ -44,3 +44,8 @@ fn direct_migration(connection: &mut sqlx::PgConnection, migration: &sqlx::migra
     )]
     let _ = sqlx::migrate::Migrate::apply(connection, "_sqlx_migrations", migration);
 }
+
+fn migration_ddl_helper(connection: &mut sqlx::PgConnection) {
+    #[expect(clippy::disallowed_methods, reason = "probe: a migration DDL helper")]
+    let _ = sqlx::migrate::Migrate::ensure_migrations_table(connection, "_sqlx_migrations");
+}

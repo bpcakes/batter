@@ -117,8 +117,14 @@ impl PostgresGcraLimiter {
     ///
     /// # Errors
     /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
-    /// check, and [`MigrateError::Migration`] for `SQLx` migration or
-    /// acquisition failures.
+    /// check, [`MigrateError::Migration`] for `SQLx` migration or acquisition
+    /// failures, and
+    /// [`MigrateError::SchemaChanged`] when the schema of that name was
+    /// renamed, dropped or replaced while the migration waited for `SQLx`'s
+    /// migration lock; then nothing was migrated.
+    ///
+    /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
+    /// that error is now [`MigrateError::Migration`].
     pub async fn migrate(&self) -> Result<(), MigrateError> {
         self.base.migrate().await
     }
