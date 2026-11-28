@@ -129,12 +129,17 @@ fn unqualified_uses(statements: &[(String, String)], names: &[&str]) -> Vec<(Str
 // only qualified use loses its prefix leaves the qualified set, and the
 // comparison fails. The pin is the first defence for the limiter's own
 // transactions; this keeps the second from eroding unnoticed.
-#[test]
-fn catalog_names_are_qualified_wherever_they_are_used() {
-    let statements: Vec<(String, String)> = all()
+/// Every statement's name and code.
+fn statement_code() -> Vec<(String, String)> {
+    all()
         .into_iter()
         .map(|(name, statement)| (name, code(statement.sql())))
-        .collect();
+        .collect()
+}
+
+#[test]
+fn catalog_names_are_qualified_wherever_they_are_used() {
+    let statements = statement_code();
     let inventory: BTreeSet<String> = CATALOG_NAMES
         .iter()
         .map(|name| (*name).to_owned())
@@ -169,4 +174,84 @@ fn a_dropped_prefix_is_caught_even_on_a_name_used_once() {
             ("probe".to_owned(), "text".to_owned()),
         ]
     );
+}
+
+/// How many `extract(...)` results the statements multiply, and each one
+/// multiplied by anything but `1000::numeric`.
+fn uncast_epoch_multipliers(statements: &[(String, String)]) -> (usize, Vec<String>) {
+    let mut multiplied = 0;
+    let mut uncast = Vec::new();
+    for (statement, sql) in statements {
+        let bytes = sql.as_bytes();
+        for (start, _) in sql.match_indices("extract(") {
+            if start > 0 && is_name_byte(bytes[start - 1]) {
+                continue;
+            }
+            let open = start + "extract".len();
+            let mut depth = 0_usize;
+            let close = bytes[open..].iter().enumerate().find_map(|(offset, byte)| {
+                match byte {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(open + offset);
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            });
+            let Some(close) = close else {
+                uncast.push(format!("{statement}: an unbalanced extract"));
+                continue;
+            };
+            if let Some(product) = sql[close + 1..].trim_start().strip_prefix('*') {
+                multiplied += 1;
+                if !product.trim_start().starts_with("1000::numeric") {
+                    uncast.push(format!(
+                        "{statement}: extract(...) * {}",
+                        product.trim_start()
+                    ));
+                }
+            }
+        }
+    }
+    (multiplied, uncast)
+}
+
+// `extract` returns numeric, and multiplying it by a bare integer literal
+// resolves `*(numeric, integer)` through `search_path`, which another schema
+// can overload with a better match than the catalog's. Each epoch multiplier
+// therefore casts its literal, `1000::numeric`, so only the catalog's
+// `*(numeric, numeric)` matches exactly.
+#[test]
+fn epoch_multipliers_keep_their_numeric_cast() {
+    let (multiplied, uncast) = uncast_epoch_multipliers(&statement_code());
+    assert!(multiplied > 0, "the statements multiply epoch values");
+    assert!(
+        uncast.is_empty(),
+        "epoch multipliers without ::numeric: {uncast:#?}"
+    );
+}
+
+#[test]
+fn an_uncast_epoch_multiplier_is_caught() {
+    let statements = [
+        (
+            "cast".to_owned(),
+            code(
+                "SELECT pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000::numeric)",
+            ),
+        ),
+        (
+            "bare".to_owned(),
+            code(
+                "SELECT pg_catalog.floor(extract(EPOCH FROM pg_catalog.clock_timestamp()) * 1000)",
+            ),
+        ),
+    ];
+    let (multiplied, uncast) = uncast_epoch_multipliers(&statements);
+    assert_eq!(multiplied, 2);
+    assert_eq!(uncast, ["bare: extract(...) * 1000)"]);
 }
