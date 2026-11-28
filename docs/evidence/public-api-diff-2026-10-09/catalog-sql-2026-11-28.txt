@@ -2,7 +2,7 @@ batter-39wm.4 public API surface check, 2026-11-28
 
 Before: 77496d7b (weed/runlimit-attempt-protocol-39wm.3, #134's head and this
 PR's base)
-After: d503989f (weed/runlimit-catalog-sql-39wm.4)
+After: 3581d6b0 (weed/runlimit-catalog-sql-39wm.4)
 Toolchain: nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p <package> --lib --all-features --locked --
@@ -13,7 +13,7 @@ unmodified pinned toolchain.
 Result: no public item is removed or renamed. runlimit-postgres adds
 PostgresSchema, PostgresSchemaError, SchemaPolicyError and MigrateError, an
 InvalidSchema variant on CheckError and MaintenanceError, and
-attempts::low_level::pin_in. surface.py does
+attempts::low_level::{pin_in, confirm_in, TransactionPin}. surface.py does
 not compare signatures; a line comparison of the public signatures in
 src/lib.rs, src/gcra.rs and src/attempts.rs finds these hard cuts, each with a
 Breaking: entry and a Migration: note:
@@ -28,10 +28,11 @@ batter-runlimit and batter re-export the native crate as a module, so their
 entries are unchanged; AttemptRunner::new keeps its signature and passes its
 profile's schema itself.
 
-## runlimit_postgres: 183 -> 229 entries; 0 removed, 46 added
+## runlimit_postgres: 183 -> 234 entries; 0 removed, 51 added
 + ADDED   enum runlimit_postgres::MigrateError
 + ADDED   enum runlimit_postgres::PostgresSchemaError
 + ADDED   enum runlimit_postgres::SchemaPolicyError
++ ADDED   function runlimit_postgres::attempts::low_level::confirm_in
 + ADDED   function runlimit_postgres::attempts::low_level::pin_in
 + ADDED   impl runlimit_postgres::MigrateError: Debug
 + ADDED   impl runlimit_postgres::MigrateError: Display
@@ -58,9 +59,12 @@ profile's schema itself.
 + ADDED   impl runlimit_postgres::SchemaPolicyError: Error
 + ADDED   impl runlimit_postgres::SchemaPolicyError: PartialEq
 + ADDED   impl runlimit_postgres::SchemaPolicyError: StructuralPartialEq
++ ADDED   impl runlimit_postgres::attempts::low_level::TransactionPin: Clone
++ ADDED   impl runlimit_postgres::attempts::low_level::TransactionPin: Debug
 + ADDED   method runlimit_postgres::PostgresSchema::name
 + ADDED   method runlimit_postgres::PostgresSchema::new
 + ADDED   struct runlimit_postgres::PostgresSchema
++ ADDED   struct runlimit_postgres::attempts::low_level::TransactionPin
 + ADDED   use runlimit_postgres::MigrateError <- errors::MigrateError
 + ADDED   use runlimit_postgres::PostgresSchema <- schema::PostgresSchema
 + ADDED   use runlimit_postgres::PostgresSchemaError <- schema::PostgresSchemaError
@@ -69,6 +73,7 @@ profile's schema itself.
 + ADDED   variant runlimit_postgres::MaintenanceError::InvalidSchema
 + ADDED   variant runlimit_postgres::MigrateError::InvalidSchema
 + ADDED   variant runlimit_postgres::MigrateError::Migration
++ ADDED   variant runlimit_postgres::MigrateError::SchemaChanged
 + ADDED   variant runlimit_postgres::PostgresSchemaError::InvalidIdentifier
 + ADDED   variant runlimit_postgres::PostgresSchemaError::Reserved
 + ADDED   variant runlimit_postgres::SchemaPolicyError::Missing
