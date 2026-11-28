@@ -61,7 +61,8 @@ pub struct TransactionPin(PinnedPath);
 /// low_level::confirm_in(&mut *transaction, &pin).await?;
 /// // The application's own writes, then again:
 /// low_level::confirm_in(&mut *transaction, &pin).await?;
-/// // `finish_in`, then commit.
+/// // `finish_in`; when it applies, confirm once more before the commit:
+/// low_level::confirm_in(&mut *transaction, &pin).await?;
 /// transaction.commit().await?;
 /// # Ok(())
 /// # }

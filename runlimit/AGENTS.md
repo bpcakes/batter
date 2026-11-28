@@ -277,7 +277,15 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   application trigger that changes session-level settings, such as
   `set_config('search_path', ..., false)`, which stays the application's
   change to its own session: the limiter's pin is transaction-local and the
-  limiter restores nothing else. A review
+  limiter restores nothing else; and a deferred trigger that creates a
+  temporary look-alike at `COMMIT`, after the last refresh: the operation
+  succeeds, and the next one on that session refuses it with
+  `TemporaryLookAlike` and retires the session; and a `BEFORE` statement
+  trigger, which its table's owner installs, on another schema's attempt
+  table that repoints the path at a receipt's schema after PostgreSQL fixed
+  the update's target: the low-level receipt fence compares the path, since
+  comparing the row's `tableoid` would need table-level `SELECT` beyond the
+  grant inventory. A review
   finding that only touches this list is answered here, not in code.
 - Raw subjects must not enter storage, logs, or error messages. Applications
   should derive subject keys with a secret of at least 32 bytes.

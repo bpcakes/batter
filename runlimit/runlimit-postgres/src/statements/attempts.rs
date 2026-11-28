@@ -40,7 +40,9 @@ statements! {
 
     /// Rotates a live lease's token to the claiming transaction, after the row lock.
     /// It matches only under the receipt's schema's pinned path (`$4`), so a
-    /// receipt cannot claim another schema's copy of its reservation.
+    /// receipt cannot claim another schema's copy of its reservation. The
+    /// path, not the row's `tableoid`, is compared because reading a system
+    /// column needs table-level `SELECT`, beyond the grant inventory.
     CLAIM_SQL = "WITH locked AS MATERIALIZED (\
      SELECT config_fingerprint, subject_key, lease_token, lease_until_ms FROM runlimit_attempts \
      WHERE config_fingerprint = $1 AND subject_key = $2 \

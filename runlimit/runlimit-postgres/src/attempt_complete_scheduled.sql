@@ -9,6 +9,8 @@
 -- so the returned count, not a NULL delay, reaches the caller's validation.
 -- $7 is the receipt's schema's pinned search_path: the row matches only under
 -- it, so a receipt cannot complete another schema's copy of its reservation.
+-- The path, not the row's tableoid, is compared: reading a system column needs
+-- table-level SELECT, beyond the grant inventory.
 WITH locked AS MATERIALIZED (
     SELECT * FROM runlimit_attempts
     WHERE config_fingerprint = $1 AND subject_key = $2

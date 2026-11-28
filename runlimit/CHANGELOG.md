@@ -237,9 +237,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   (`batter-39wm.4`). A caller that never pinned its transaction, for example
   on the default `"$user", public` path, still compiles and may reach the
   right table, but a live receipt now comes back as
-  `PgAttemptClaimResult::Stale` or `StagedAttemptCompletion::Stale`, not as a
-  database error and not applied. Pin first, and confirm after the claim and
-  after the application's own SQL:
+  `PgAttemptClaimResult::Stale` or `StagedAttemptCompletion::Stale`, not
+  applied and not a database error. Pin first, and confirm
+  after each of the seam's updates and after the application's own SQL:
 
   ```rust
   // Before
@@ -263,14 +263,17 @@ The format is based on [Keep a Changelog], and this project adheres to
   // ... the application's writes ...
   low_level::confirm_in(&mut *transaction, &pin).await?;
   match low_level::finish_in(&mut *transaction, claim, outcome).await? {
-      StagedAttemptCompletion::Applied(_) => transaction.commit().await?,
+      StagedAttemptCompletion::Applied(_) => {
+          // The finish's UPDATE can fire triggers too.
+          low_level::confirm_in(&mut *transaction, &pin).await?;
+          transaction.commit().await?;
+      }
       // Not settled: roll back the application's writes with it.
       StagedAttemptCompletion::Stale => transaction.rollback().await?,
   }
   ```
 
-  A direct completion pins first too; it needs no `confirm_in`, since no
-  other SQL runs before it:
+  A direct completion pins first too, and confirms after its `UPDATE`:
 
   ```rust
   // Before
@@ -278,9 +281,12 @@ The format is based on [Keep a Changelog], and this project adheres to
   low_level::complete_in(&mut *transaction, receipt, outcome).await?;
   // After
   let mut transaction = pool.begin().await?;
-  let _pin = low_level::pin_in(&mut *transaction, &schema).await?;
+  let pin = low_level::pin_in(&mut *transaction, &schema).await?;
   match low_level::complete_in(&mut *transaction, receipt, outcome).await? {
-      StagedAttemptCompletion::Applied(_) => transaction.commit().await?,
+      StagedAttemptCompletion::Applied(_) => {
+          low_level::confirm_in(&mut *transaction, &pin).await?;
+          transaction.commit().await?;
+      }
       StagedAttemptCompletion::Stale => transaction.rollback().await?,
   }
   ```

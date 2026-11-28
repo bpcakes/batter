@@ -615,7 +615,9 @@ uses the explicitly low-level PostgreSQL seam:
 3. Run authoritative application checks and writes in that transaction.
 4. `confirm_in(executor, &pin)` rejects a path, schema or temporary
    look-alike that changed during those writes.
-5. `finish_in(executor, claim, final_outcome)` stages success or failure.
+5. `finish_in(executor, claim, final_outcome)` stages success or failure;
+   on `Applied`, `confirm_in(executor, &pin)` once more, since its `UPDATE`
+   can fire triggers.
 6. Commit, then publish the result. Roll back on `Stale`, errors, or cancellation.
 
 A claim is fenced to the exact PostgreSQL transaction ID as well as the opaque
@@ -628,7 +630,7 @@ not expire its held row lock. Using the claim in a different transaction returns
 The low-level API cannot own commit acknowledgement; its distinct
 `StagedAttemptCompletion` is provisional. A direct `complete_in` operation is
 also available for owners whose outcome is already final; it too needs
-`pin_in` first in its transaction. An autocommit executor
+`pin_in` first in its transaction and `confirm_in` after it applies. An autocommit executor
 must not be used for application atomicity.
 
 Attempt observations use their own enum and panic-isolated observer. Standalone
