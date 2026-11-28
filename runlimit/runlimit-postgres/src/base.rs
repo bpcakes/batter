@@ -12,8 +12,7 @@ use sqlx::{PgPool, migrate::Migrator};
 use crate::{
     BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresConfig, PostgresSchema,
     transaction::{
-        self, BoundedConnection, Confirmation, ConnectionCancellationGuard, ConnectionOutcome,
-        Pinning,
+        self, BoundedConnection, ConnectionCancellationGuard, ConnectionOutcome, SchemaCheck,
     },
 };
 
@@ -21,7 +20,6 @@ use crate::{
 pub(crate) struct PgLimiterBase<O: ?Sized> {
     pool: PgPool,
     schema: PostgresSchema,
-    history: BundledHistory,
     config: PostgresConfig,
     observer: Option<Arc<O>>,
 }
@@ -31,7 +29,6 @@ impl<O: ?Sized> Clone for PgLimiterBase<O> {
         Self {
             pool: self.pool.clone(),
             schema: self.schema.clone(),
-            history: self.history,
             config: self.config,
             observer: self.observer.clone(),
         }
@@ -39,11 +36,10 @@ impl<O: ?Sized> Clone for PgLimiterBase<O> {
 }
 
 impl<O: ?Sized> PgLimiterBase<O> {
-    pub(crate) const fn new(pool: PgPool, schema: PostgresSchema, history: BundledHistory) -> Self {
+    pub(crate) const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
             pool,
             schema,
-            history,
             config: PostgresConfig::new(),
             observer: None,
         }
@@ -65,10 +61,6 @@ impl<O: ?Sized> PgLimiterBase<O> {
         self.config
     }
 
-    pub(crate) const fn schema(&self) -> &PostgresSchema {
-        &self.schema
-    }
-
     pub(crate) fn observer(&self) -> Option<&O> {
         self.observer.as_deref()
     }
@@ -88,128 +80,55 @@ impl<O: ?Sized> PgLimiterBase<O> {
     /// Applies one bundled migration `history`, ignoring unrelated versions
     /// in a shared history, in the limiter's schema.
     ///
-    /// One acquired connection first discards its temporary objects, checks
-    /// the schema and sets its session's `search_path` to the schema alone, so
-    /// the migrator, its history table and every migration resolve and create
-    /// names only in `pg_catalog` and the schema. It then waits for `SQLx`'s
-    /// migration lock and confirms that the schema of that name is still the
-    /// one checked before any DDL runs. A fresh migrator over the bundled
-    /// migrations runs on that connection without locking again, so only
-    /// published SQL runs, under the default history table. It releases every
-    /// session-level advisory lock of the connection before returning, holds
-    /// an earlier borrower left included, and the connection is then always
-    /// closed rather than returned to the pool, since its session keeps the
-    /// pinned path.
+    /// One acquired connection first checks the schema and pins its
+    /// session's `search_path` to it, so the migrator, its history table and
+    /// every migration resolve names only in `pg_catalog` and the schema. A
+    /// fresh migrator over the bundled migrations runs on that connection,
+    /// so only published SQL runs, under the default history table. The
+    /// connection is then always closed rather than returned to the pool: its
+    /// session keeps the pinned path and, after an error or cancellation, may
+    /// hold the migrator's session-scoped lock.
     #[expect(
         clippy::disallowed_methods,
         reason = "the one place the bundled migrations run"
     )]
-    pub(crate) async fn migrate(&self) -> Result<(), MigrateError> {
-        let bundled = match self.history {
+    pub(crate) async fn migrate(&self, history: BundledHistory) -> Result<(), MigrateError> {
+        let bundled = match history {
             BundledHistory::FixedWindow => &crate::MIGRATOR,
             BundledHistory::Gcra => &crate::GCRA_MIGRATOR,
             BundledHistory::Attempts => &crate::attempts::ATTEMPTS_MIGRATOR,
         };
         let mut connection = ConnectionCancellationGuard::new(self.pool.acquire().await?);
-        // A pooled session may hold session advisory locks an earlier borrower
-        // left, SQLx's migration lock among them, and those are reentrant:
-        // release every one before any other statement, so no exit leaves
-        // another migrator waiting on this session until its close runs on a
-        // background task. The session closes afterwards anyway.
-        transaction::unlock_all(connection.connection()).await?;
-        // It may also hold temporary objects, which PostgreSQL would search
-        // ahead of the catalog for type and relation names.
-        transaction::discard_temp(connection.connection()).await?;
-        // The session's path is the schema alone, so if the schema
-        // disappears while the migrator waits for its lock, PostgreSQL has
-        // nowhere to create objects and fails instead of using `pg_temp`.
-        let pinned = match transaction::pin(
-            &mut **connection.connection(),
-            &self.schema,
-            self.schema.quoted(),
-            self.history.tables(),
-            transaction::PinScope::Session,
-        )
-        .await?
-        {
-            Pinning::Pinned(pinned) => pinned,
-            Pinning::Refused(error) => return Err(MigrateError::InvalidSchema(error)),
-            Pinning::NotPinned => {
+        match transaction::pin_session(connection.connection(), &self.schema).await? {
+            SchemaCheck::Pinned => {}
+            SchemaCheck::Refused(error) => return Err(MigrateError::InvalidSchema(error)),
+            SchemaCheck::NotPinned => {
                 return Err(sqlx::Error::Protocol(
                     "pinning the limiter schema's search_path returned another value".into(),
                 )
                 .into());
             }
-        };
-        // Wait for SQLx's migration lock here, then confirm that the schema of
-        // that name is still the one checked before any DDL runs; the
-        // migrator then runs without taking the lock again.
-        sqlx::migrate::Migrate::lock(&mut **connection.connection()).await?;
-        let result = match transaction::confirm(&mut **connection.connection(), &pinned).await {
-            Ok(Confirmation::Confirmed) => {
-                let mut migrator = Migrator::with_migrations(bundled.iter().cloned().collect());
-                migrator.set_ignore_missing(true);
-                migrator.set_locking(false);
-                migrator
-                    .run_direct(None, &mut **connection.connection(), false)
-                    .await
-                    .map_err(MigrateError::from)
-            }
-            Ok(Confirmation::Refused(_) | Confirmation::Drifted) => {
-                Err(MigrateError::SchemaChanged)
-            }
-            Err(error) => Err(error.into()),
-        };
-        // Release SQLx's session lock before reporting, rather than leaving it
-        // to the connection's close, which runs on a background task: another
-        // migrator must not wait on a migration that already returned. Session
-        // advisory locks are reentrant, so release every hold, any an earlier
-        // borrower left on this session included; the session closes anyway.
-        let unlocked = transaction::unlock_all(connection.connection())
-            .await
-            .map_err(sqlx::migrate::MigrateError::Execute);
-        let result = match (result, unlocked) {
-            (result, Ok(())) => result,
-            (result, Err(unlock)) => Err(MigrateError::LockNotReleased {
-                migration: result.err().map(Box::new),
-                unlock,
-            }),
-        };
-        connection.release(ConnectionOutcome::MustClose(result))
+        }
+        let mut migrator = Migrator::with_migrations(bundled.iter().cloned().collect());
+        migrator.set_ignore_missing(true);
+        let result = migrator
+            .run_direct(None, &mut **connection.connection(), false)
+            .await;
+        connection.release(ConnectionOutcome::MustClose(
+            result.map_err(MigrateError::from),
+        ))
     }
 
     pub(crate) async fn check_connection(
         &self,
     ) -> Result<BoundedConnection<transaction::Check>, CheckError> {
-        BoundedConnection::acquire(
-            &self.pool,
-            self.config,
-            self.schema.clone(),
-            self.history.tables(),
-        )
-        .await
-    }
-
-    /// A check connection to another limiter's store, for a completion that
-    /// takes its store from its receipt.
-    pub(crate) async fn check_connection_in(
-        &self,
-        pool: &PgPool,
-        schema: &PostgresSchema,
-    ) -> Result<BoundedConnection<transaction::Check>, CheckError> {
-        BoundedConnection::acquire(pool, self.config, schema.clone(), self.history.tables()).await
+        BoundedConnection::acquire(&self.pool, self.config, self.schema.clone()).await
     }
 
     pub(crate) async fn maintenance_connection(
         &self,
     ) -> Result<BoundedConnection<transaction::Maintenance>, MaintenanceError> {
-        BoundedConnection::acquire(
-            &self.pool,
-            self.config,
-            self.schema.clone(),
-            self.history.tables(),
-        )
-        .await
+        BoundedConnection::acquire(&self.pool, self.config, self.schema.clone()).await
     }
 }
 
@@ -220,18 +139,6 @@ pub(crate) enum BundledHistory {
     FixedWindow,
     Gcra,
     Attempts,
-}
-
-impl BundledHistory {
-    /// The tables this history installs, which every one of its limiter's
-    /// transactions requires in the limiter's schema.
-    pub(crate) const fn tables(self) -> &'static [&'static str] {
-        match self {
-            Self::FixedWindow => &["runlimit_fixed_windows", "runlimit_capacity_shards"],
-            Self::Gcra => &["runlimit_gcra", "runlimit_gcra_shards"],
-            Self::Attempts => &["runlimit_attempts"],
-        }
-    }
 }
 
 /// Quota limiters report through the backend-neutral [`Observer`]. Callbacks

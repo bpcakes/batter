@@ -68,9 +68,8 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   while an older receipt can still present it, across removal and recreation
   of the stored subject included: memory numbers leases from one store-wide
   counter and PostgreSQL generates a random token. Tokens are unique per
-  subject only, so a completion takes its store (the issuing pool and
-  schema), policy and subject from the receipt; the low-level seam runs on
-  the caller's connection and takes the schema only. Memory clamps its clock
+  subject only, so a completion takes its store, policy and subject from the
+  receipt. Memory clamps its clock
   and stores the settled state on every evaluation, cleanup scans included.
   PostgreSQL samples the server clock and leaves the subject's row unchanged
   on a `Busy` or `Backoff` denial and on a stale completion, so a backwards
@@ -203,39 +202,18 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
 - Every limiter transaction opens in `transaction::BoundedConnection::begin`.
   Its one statement, `OPEN_TRANSACTION_SQL` in `src/statements/session.rs`,
   sets the server timeouts, checks the limiter's `PostgresSchema` (it exists,
-  the role holds `USAGE`, `PUBLIC` lacks `CREATE`) and that the session holds
-  no temporary relation named like a table the limiter's `BundledHistory`
-  installs, then pins the transaction's `search_path` to
-  `"<schema>", pg_temp`, so a `BoundedTransaction` exists only once pinned and
-  a limiter table name resolves in the schema or not at all. Name a new table
-  in `BundledHistory::tables`; the live `src/statements/live.rs` checks that
-  list against each migrated history. Trust session state only when it is
-  established, and confirm it again after any wait or foreign SQL before the
-  next native statement: each timeout refresh in a `BoundedTransaction` also
-  confirms the pinned path, since a trigger the previous statement fired may
-  have changed it. `PgLimiterBase::migrate` therefore runs
-  `DISCARD TEMP` on its one connection, then `PIN_SQL`, which sets that
-  session's path to the schema alone so the schema of that name is the only
-  place a migration can create anything; it then takes `SQLx`'s migration lock
-  itself, and after that wait and before any DDL `CHECK_PIN_SQL` confirms the
-  schema's identity (`MigrateError::SchemaChanged` otherwise); the migrator
-  runs without locking again, and the connection always closes. Session
-  advisory locks are reentrant and a pooled session may carry a hold an
-  earlier borrower left, so `migrate` runs `pg_advisory_unlock_all` first,
-  before any other statement, and again before it returns, on every exit. A
-  transaction whose opening finds a temporary look-alike retires its session
-  whichever failing check it reports, since the look-alike outlives the
-  rollback. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
-  transaction and returns a `TransactionPin`; `confirm_in` runs
-  `CHECK_PIN_SQL` after the caller's own SQL. These statements run under the
+  the role holds `USAGE`, `PUBLIC` lacks `CREATE`) and pins the transaction's
+  `search_path` to `"<schema>", pg_temp`, so a `BoundedTransaction` exists
+  only once pinned. `PgLimiterBase::migrate` runs `PIN_SESSION_SQL` on its
+  one connection and always closes it. Those two statements run under the
   caller's path, so they call only `pg_catalog`-qualified functions and use
   no operator (`IS NULL`, `COALESCE`, `CASE`, `AND` and `NOT` are syntax);
   keep both that way. Every other statement runs under the pinned path and
   still names catalog functions and non-keyword casts (`pg_catalog.text`,
   `pg_catalog.bytea`) by their `pg_catalog` names, and multiplies `extract`
-  by `1000::numeric`, which also protects `attempts::low_level`, whose caller
-  owns the transaction and calls `pin_in` first and `confirm_in` after its own
-  SQL, as `AttemptRunner` does. A multi-array `unnest` is spelled
+  by `1000::numeric`, which also protects `attempts::low_level`: its caller
+  owns the transaction and must pin the path itself, as Batter's profiled
+  sessions do. A multi-array `unnest` is spelled
   `ROWS FROM (pg_catalog.unnest(a), ...)`, because PostgreSQL only rewrites
   the unqualified spelling.
 - Every operational statement is a `Statement` in `src/statements/`, a
@@ -258,48 +236,40 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   of `pg_catalog` holds raising overloads of every catalog function and
   aggregate the SQL calls, at the argument types it passes, and of the
   comparison, arithmetic and concatenation operators over the types it uses,
-  plus look-alike tables and domains, and every session holds an unrelated
-  temporary table of its own. Every operation, `migrate` and the low-level
-  seam's claim, finish and complete included, must decide correctly and leave
-  the session's own path as the limiter found it; a missing schema, a role without `USAGE`,
-  a schema `PUBLIC` may create in, a session holding a temporary look-alike
-  and a missing table must fail closed; a schema renamed or replaced while
-  `migrate` waits for its lock, a session's temporary types during `migrate`,
-  and path drift after `pin_in` must be caught. Add a
-  new statement's functions, argument types and operators to that hostile
-  set. Published
-  migrations stay immutable and unqualified; `migrate` runs them under the
-  pinned path.
-- Not defended, by design; a review finding that only touches this list is
-  answered here, not in code:
-  - DDL on the limiter schema by its owner or a superuser while an operation
-    or a migration runs, or between an attempt's admission and its
-    completion, which only those roles can do; a receipt names its schema by
-    name, so a replacement under that name is the owner's doing. A
-    transaction fails as PostgreSQL reports it; `migrate` refuses a schema
-    renamed, dropped or replaced while it waited for `SQLx`'s lock, but not
-    one replaced after it holds the lock, between or during migrations.
-  - `CREATE` granted on the schema to an individual untrusted role.
-  - Temporary objects other than relation look-alikes on an operation's own
-    session.
-  - A low-level caller's own SQL between `pin_in` and a seam function when it
-    skips `confirm_in`.
-  - A low-level caller that runs `claim_in` or `complete_in` on a connection
-    to another database whose schema of the same name holds a copy of the
-    reservation: the seam runs on the caller's connection and fences by
-    schema, while an owned `complete` runs in the receipt's own pool.
-  - An application trigger that changes session-level settings, such as
-    `set_config('search_path', ..., false)`, which stays the application's
-    change to its own session: the limiter's pin is transaction-local and the
-    limiter restores nothing else.
-  - A deferred trigger that creates a temporary look-alike at `COMMIT`, after
-    the last refresh: the operation succeeds, and the next one on that
-    session refuses it with `TemporaryLookAlike` and retires the session.
-  - A `BEFORE` statement trigger, which its table's owner installs, on another
-    schema's attempt table that repoints the path at a receipt's schema after
-    PostgreSQL fixed the update's target: the low-level receipt fence compares
-    the path, since comparing the row's `tableoid` would need table-level
-    `SELECT` beyond the grant inventory.
+  plus look-alike tables and domains, and every session holds look-alike
+  temporary tables. Every operation, `migrate` and the low-level seam's
+  claim, finish and complete under a caller-pinned transaction included, must
+  decide correctly and leave the session's own path unchanged; a missing
+  schema, a role without `USAGE`, a schema `PUBLIC` may create in and a table
+  missing from the schema while another schema on the session's path holds
+  one must fail closed. Add a new statement's functions, argument types and
+  operators to that hostile set. Published migrations stay immutable and
+  unqualified; `migrate` runs them under the pinned path.
+- Threat model of the pin (`batter-39wm.4`, design assessment 9): a role that
+  neither owns the limiter schema nor is a superuser, but can create objects
+  in some schema on the pool's `search_path`, must not change which function,
+  operator, type or table a limiter statement resolves. The limiter checks
+  that its schema exists, grants `USAGE` and denies `PUBLIC` `CREATE`, and
+  pins the path. It does not defend, and a review finding that needs one of
+  these is closed by citing this list, not with code:
+  - the owner's, a superuser's or a deployment grant's actions: DDL, row
+    copies or triggers on the limiter schema and its tables, `CREATE` or
+    `TRIGGER` granted to an individual role, and objects left from an earlier
+    grant;
+  - state the application leaves on its own pooled sessions: temporary
+    objects, session settings and advisory locks;
+  - SQL the application runs inside a transaction the limiter's statements
+    share, `AttemptRunner`'s decision and every `attempts::low_level` caller
+    included, and a low-level caller that does not pin the path or uses a
+    connection to another store;
+  - wiring mistakes, such as completing a receipt through a limiter for
+    another schema or database.
+
+  Stop rule: repair a finding only when it shows a concrete failure under
+  these attacker privileges or a specific repository invariant the canonical
+  API violates. If its fix would add a statement, a round trip, a public item,
+  an error variant or a check in a coupled phase, or a repair causes a finding
+  in the next phase, stop and reopen the design with the owner first.
 - Raw subjects must not enter storage, logs, or error messages. Applications
   should derive subject keys with a secret of at least 32 bytes.
   `SubjectKey::from_digest` exists for tests and already-opaque digests only.

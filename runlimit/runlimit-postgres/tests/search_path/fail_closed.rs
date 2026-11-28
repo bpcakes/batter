@@ -1,7 +1,7 @@
-//! The cases that must fail closed, committing nothing: a missing schema or
-//! table, a role without `USAGE`, a schema `PUBLIC` may create in, a session
-//! holding a temporary look-alike, triggers that change the path or create a
-//! look-alike, and the low-level seam's pin and confirmation.
+//! The cases that must fail closed, committing nothing: a missing schema, a
+//! role without `USAGE`, a schema `PUBLIC` may create in, and a table missing
+//! from the limiter's schema while another schema on the caller's path holds
+//! one.
 
 use super::*;
 
@@ -152,336 +152,50 @@ async fn a_role_without_usage_fails_closed() {
     ));
 }
 
-// Every permanent table exists, yet a check, cleanup or admission on a session
-// holding a temporary look-alike is refused: refusing it, not only resolving
-// the schema's table first, is what keeps a later drop or rename from falling
-// through to session storage. `migrate` discards such objects instead, which
-// `a_migration_discards_the_sessions_temporary_objects` covers.
+// A table missing from the limiter's schema fails as PostgreSQL reports it and
+// consumes nothing, even though another ordinary schema on the session's own
+// path holds a complete fixed-window history the check could have used.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_session_holding_a_temporary_look_alike_fails_closed() {
-    let admin = admin_pool(2).await;
-    let name = unique("rl_look_alike");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    let fixed = PostgresLimiter::new(admin.clone(), schema.clone());
-    let attempts = PostgresAttemptLimiter::new(admin.clone(), schema.clone());
-    fixed
-        .migrate()
-        .await
-        .expect("migrate the fixed-window history");
-    attempts
-        .migrate()
-        .await
-        .expect("migrate the attempt history");
-
-    let pool = session_pool(&format!("{name}, pg_catalog"), &look_alikes()).await;
-    let fixed = PostgresLimiter::new(pool.clone(), schema.clone());
-    let attempts = PostgresAttemptLimiter::new(pool.clone(), schema);
-    let policy = fixed_window_policy();
-    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
-    let refused = SchemaPolicyError::TemporaryLookAlike;
-    assert!(matches!(fixed.check(&check).await, Err(CheckError::InvalidSchema(e)) if e == refused));
-    assert!(matches!(
-        fixed.cleanup_expired(10).await,
-        Err(MaintenanceError::InvalidSchema(e)) if e == refused
-    ));
-    let attempt_policy = attempt_policy();
-    let subject = KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(&attempt_policy, b"user");
-    assert!(matches!(
-        attempts.admit(subject).await,
-        Err(CheckError::InvalidSchema(e)) if e == refused
-    ));
-    pool.close().await;
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-}
-
-// Without a look-alike, a table missing from the schema fails as PostgreSQL
-// reports it, and consumes nothing.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_missing_table_fails_closed() {
+async fn a_missing_table_fails_closed_despite_a_decoy_on_the_path() {
     let admin = admin_pool(1).await;
     let name = unique("rl_unmigrated");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    PostgresGcraLimiter::new(admin.clone(), schema.clone())
-        .migrate()
-        .await
-        .expect("migrate only the GCRA history");
-    let fixed = PostgresLimiter::new(admin.clone(), schema);
-    let policy = fixed_window_policy();
-    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
-    let error = fixed.check(&check).await.expect_err("the table is missing");
-    assert!(
-        matches!(error, CheckError::DefinitelyNotConsumed(_)),
-        "{error}"
-    );
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-}
-
-// A low-level caller confirms its pin after its own SQL; changing the path or
-// creating a temporary look-alike after `pin_in` is rejected, not repaired.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn confirm_in_rejects_drift_after_pin_in() {
-    let admin = admin_pool(1).await;
-    let name = unique("rl_confirm");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    PostgresAttemptLimiter::new(admin.clone(), schema.clone())
-        .migrate()
-        .await
-        .expect("migrate the attempt history");
-    let mut outcomes = Vec::new();
-    for drift in [
-        "SET LOCAL search_path = public",
-        "CREATE TEMPORARY TABLE runlimit_attempts (decoy integer)",
-    ] {
-        let mut transaction = admin.begin().await.expect("begin the caller's transaction");
-        let pin = low_level::pin_in(&mut *transaction, &schema)
-            .await
-            .expect("pin the caller's transaction");
-        let before = low_level::confirm_in(&mut *transaction, &pin).await;
-        sqlx::raw_sql(AssertSqlSafe(drift))
-            .execute(&mut *transaction)
-            .await
-            .expect("the caller's own SQL");
-        let after = low_level::confirm_in(&mut *transaction, &pin).await;
-        transaction.rollback().await.expect("roll back");
-        outcomes.push((drift, before, after));
-    }
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-    for (drift, before, after) in outcomes {
-        assert!(before.is_ok(), "an undisturbed pin is confirmed");
-        assert!(after.is_err(), "`{drift}` after pin_in is rejected");
-    }
-}
-
-// The low-level seam's caller gets the same refusal from `pin_in`.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn pin_in_refuses_a_schema_public_may_create_in() {
-    let admin = admin_pool(1).await;
-    let name = unique("rl_pin_in");
-    administer(
-        &admin,
-        format!("CREATE SCHEMA {name}; GRANT CREATE ON SCHEMA {name} TO PUBLIC"),
-    )
-    .await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    let mut transaction = admin.begin().await.expect("begin the caller's transaction");
-    let refused = low_level::pin_in(&mut *transaction, &schema).await;
-    transaction.rollback().await.expect("roll back");
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-    let source = match refused {
-        Err(sqlx::Error::Configuration(source)) => source,
-        other => panic!("expected a configuration error, got {other:?}"),
-    };
-    assert_eq!(
-        source.downcast_ref::<SchemaPolicyError>(),
-        Some(&SchemaPolicyError::PublicCreateAllowed)
-    );
-}
-
-// A trigger the application installs on a limiter table can change the
-// transaction's path while a native statement runs; every later statement's
-// timeout refresh confirms the pin, so admission fails instead of writing to
-// another schema's compatible table.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_trigger_that_changes_the_path_fails_the_transaction() {
-    let admin = admin_pool(1).await;
-    let name = unique("rl_trigger");
-    let decoy = format!("{name}_decoy");
+    let decoy = unique("rl_decoy");
     administer(
         &admin,
         format!("CREATE SCHEMA {name}; CREATE SCHEMA {decoy}"),
     )
     .await;
     let schema = PostgresSchema::new(name.clone()).unwrap();
-    let attempts = PostgresAttemptLimiter::new(admin.clone(), schema).with_config(config());
-    attempts
+    PostgresGcraLimiter::new(admin.clone(), schema.clone())
         .migrate()
         .await
-        .expect("migrate the attempt history");
-    administer(
-        &admin,
-        format!(
-            "CREATE TABLE {decoy}.runlimit_attempts (LIKE {name}.runlimit_attempts INCLUDING ALL);
-             CREATE FUNCTION {name}.repath() RETURNS trigger LANGUAGE plpgsql AS $repath$
-             BEGIN
-                 PERFORM pg_catalog.set_config('search_path', '{decoy}, pg_temp', true);
-                 RETURN NULL;
-             END $repath$;
-             CREATE TRIGGER repath AFTER DELETE ON {name}.runlimit_attempts
-             FOR EACH STATEMENT EXECUTE FUNCTION {name}.repath();"
-        ),
-    )
-    .await;
-    let policy = attempt_policy();
-    let subject = KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(&policy, b"user");
-    let admitted = attempts.admit(subject).await;
-    let count_decoy = format!("SELECT pg_catalog.count(*) FROM {decoy}.runlimit_attempts");
-    let decoy_rows: i64 = sqlx::query_scalar(AssertSqlSafe(count_decoy))
-        .fetch_one(&admin)
+        .expect("migrate only the GCRA history");
+    PostgresLimiter::new(admin.clone(), PostgresSchema::new(decoy.clone()).unwrap())
+        .migrate()
         .await
-        .expect("count the decoy's rows");
+        .expect("migrate the decoy's fixed-window history");
+    let pool = session_pool(&format!("{decoy}, pg_catalog"), "").await;
+    let fixed = PostgresLimiter::new(pool.clone(), schema);
+    let policy = fixed_window_policy();
+    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
+    let error = fixed.check(&check).await.expect_err("the table is missing");
+    pool.close().await;
+    let decoy_rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT pg_catalog.count(*) FROM {decoy}.runlimit_fixed_windows"
+    )))
+    .fetch_one(&admin)
+    .await
+    .expect("count the decoy's rows");
     administer(
         &admin,
         format!("DROP SCHEMA {name} CASCADE; DROP SCHEMA {decoy} CASCADE"),
     )
     .await;
-    let error = admitted.expect_err("a changed path fails the admission");
-    assert!(matches!(error, CheckError::StorageInvariant(_)), "{error}");
+    assert!(
+        matches!(error, CheckError::DefinitelyNotConsumed(_)),
+        "{error}"
+    );
     assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
-    assert_eq!(decoy_rows, 0, "nothing was written to the decoy schema");
-}
-
-// A trigger can also create a temporary look-alike without touching the
-// path; the next refresh refuses it, the transaction rolls back with it, and
-// the one pooled session stays usable once the trigger is gone.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_trigger_that_creates_a_look_alike_fails_only_its_transaction() {
-    let admin = admin_pool(1).await;
-    let name = unique("rl_trigger_temp");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    let attempts = PostgresAttemptLimiter::new(admin.clone(), schema).with_config(config());
-    attempts
-        .migrate()
-        .await
-        .expect("migrate the attempt history");
-    administer(
-        &admin,
-        format!(
-            "CREATE FUNCTION {name}.shadow() RETURNS trigger LANGUAGE plpgsql AS $shadow$
-             BEGIN
-                 CREATE TEMPORARY TABLE IF NOT EXISTS runlimit_attempts (decoy integer);
-                 RETURN NULL;
-             END $shadow$;
-             CREATE TRIGGER shadow AFTER DELETE ON {name}.runlimit_attempts
-             FOR EACH STATEMENT EXECUTE FUNCTION {name}.shadow();"
-        ),
-    )
-    .await;
-    let policy = attempt_policy();
-    let subject = KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(&policy, b"user");
-    let refused = attempts.admit(subject).await;
-    administer(
-        &admin,
-        format!("DROP TRIGGER shadow ON {name}.runlimit_attempts"),
-    )
-    .await;
-    let afterwards = attempts.admit(subject).await;
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-    assert!(
-        matches!(
-            refused,
-            Err(CheckError::InvalidSchema(
-                SchemaPolicyError::TemporaryLookAlike
-            ))
-        ),
-        "the refresh refuses the trigger's look-alike: {refused:?}"
-    );
-    assert!(
-        matches!(afterwards, Ok(AttemptAdmission::Admitted(_))),
-        "the rolled-back look-alike left the session usable: {afterwards:?}"
-    );
-}
-
-// A look-alike an earlier borrower left on a pooled session survives a
-// transaction's rollback, so the refusing operation retires that session and
-// the next one gets a fresh session.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_session_left_with_a_look_alike_is_retired() {
-    let admin = admin_pool(1).await;
-    let name = unique("rl_retired");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    PostgresLimiter::new(admin.clone(), schema.clone())
-        .migrate()
-        .await
-        .expect("migrate the fixed-window history");
-    let pool = session_pool(&format!("{name}, pg_catalog"), "").await;
-    sqlx::raw_sql("CREATE TEMPORARY TABLE runlimit_fixed_windows (decoy integer)")
-        .execute(&pool)
-        .await
-        .expect("an earlier borrower leaves a look-alike");
-    let fixed = PostgresLimiter::new(pool.clone(), schema).with_config(config());
-    let policy = fixed_window_policy();
-    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
-    let refused = fixed.check(&check).await;
-    let next = fixed.check(&check).await;
-    pool.close().await;
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-    assert!(
-        matches!(
-            refused,
-            Err(CheckError::InvalidSchema(
-                SchemaPolicyError::TemporaryLookAlike
-            ))
-        ),
-        "{refused:?}"
-    );
-    assert!(
-        next.expect("the next check gets a fresh session")
-            .permits_request(),
-        "the retired session's look-alike is gone"
-    );
-}
-
-// The session is retired for its look-alike even when another check fails
-// first and is the one reported, so a limiter of the same family on a valid
-// schema does not inherit it.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_look_alike_session_is_retired_whichever_check_fails() {
-    let admin = admin_pool(1).await;
-    let name = unique("rl_retired_missing");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    PostgresLimiter::new(admin.clone(), schema.clone())
-        .migrate()
-        .await
-        .expect("migrate the fixed-window history");
-    let pool = session_pool(&format!("{name}, pg_catalog"), "").await;
-    sqlx::raw_sql("CREATE TEMPORARY TABLE runlimit_fixed_windows (decoy integer)")
-        .execute(&pool)
-        .await
-        .expect("an earlier borrower leaves a look-alike");
-    let missing = PostgresSchema::new(unique("rl_retired_absent")).unwrap();
-    let policy = fixed_window_policy();
-    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
-    let refused = PostgresLimiter::new(pool.clone(), missing)
-        .with_config(config())
-        .check(&check)
-        .await;
-    let next = PostgresLimiter::new(pool.clone(), schema)
-        .with_config(config())
-        .check(&check)
-        .await;
-    pool.close().await;
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-    assert!(
-        matches!(
-            refused,
-            Err(CheckError::InvalidSchema(SchemaPolicyError::Missing))
-        ),
-        "the missing schema is the reported check: {refused:?}"
-    );
-    assert!(
-        next.expect("the next check gets a fresh session")
-            .permits_request(),
-        "the retired session's look-alike is gone"
-    );
+    assert_eq!(decoy_rows, 0, "the decoy schema's table is never written");
 }

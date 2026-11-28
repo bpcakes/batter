@@ -23,10 +23,6 @@ use runlimit_postgres::{
 use std::time::Duration;
 use support::IsolatedSchema;
 
-/// Checks and pins a caller-owned transaction, as the low-level seam requires.
-async fn pin_tx(tx: &mut sqlx::PgConnection, db: &IsolatedSchema) -> low_level::TransactionPin {
-    low_level::pin_in(tx, &db.limiter_schema()).await.unwrap()
-}
 /// An isolated schema with the attempt migration installed.
 async fn database() -> IsolatedSchema {
     let db = IsolatedSchema::create("attempt", 20).await;
@@ -166,7 +162,6 @@ async fn completion_and_application_writes_rollback_together() {
     let s = h.hash_attempt_for(&p, b"user");
     let r = receipt(limiter.admit(s).await.unwrap());
     let mut tx = db.pool.begin().await.unwrap();
-    let pin = pin_tx(&mut tx, &db).await;
     let PgAttemptClaimResult::Claimed(claim) = low_level::claim_in(&mut *tx, r).await.unwrap()
     else {
         panic!()
@@ -175,7 +170,6 @@ async fn completion_and_application_writes_rollback_together() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    low_level::confirm_in(&mut *tx, &pin).await.unwrap();
     assert!(matches!(
         low_level::finish_in(&mut *tx, claim, AttemptOutcome::Failure)
             .await
@@ -214,7 +208,6 @@ async fn claim_is_transaction_fenced_and_survives_lease_elapsed_while_locked() {
     let s = h.hash_attempt_for(&p, b"user");
     let r = receipt(limiter.admit(s).await.unwrap());
     let mut tx = db.pool.begin().await.unwrap();
-    let pin = pin_tx(&mut tx, &db).await;
     let PgAttemptClaimResult::Claimed(claim) = low_level::claim_in(&mut *tx, r).await.unwrap()
     else {
         panic!()
@@ -223,7 +216,6 @@ async fn claim_is_transaction_fenced_and_survives_lease_elapsed_while_locked() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    low_level::confirm_in(&mut *tx, &pin).await.unwrap();
     assert!(matches!(
         low_level::finish_in(&mut *tx, claim, AttemptOutcome::Success)
             .await
@@ -233,14 +225,12 @@ async fn claim_is_transaction_fenced_and_survives_lease_elapsed_while_locked() {
     tx.commit().await.unwrap();
     let r = receipt(limiter.admit(s).await.unwrap());
     let mut tx = db.pool.begin().await.unwrap();
-    let _pin = pin_tx(&mut tx, &db).await;
     let PgAttemptClaimResult::Claimed(claim) = low_level::claim_in(&mut *tx, r).await.unwrap()
     else {
         panic!()
     };
     tx.commit().await.unwrap();
     let mut other = db.pool.begin().await.unwrap();
-    let _pin = pin_tx(&mut other, &db).await;
     assert_eq!(
         low_level::finish_in(&mut *other, claim, AttemptOutcome::Success)
             .await
@@ -362,11 +352,9 @@ async fn claim_checks_expiry_after_waiting_for_the_row_lock() {
         .fetch_one(&mut *waiting)
         .await
         .unwrap();
-    let schema = db.limiter_schema();
     let task = tokio::spawn(async move {
         use sqlx::Acquire;
         let mut tx = waiting.begin().await.unwrap();
-        let _pin = low_level::pin_in(&mut *tx, &schema).await.unwrap();
         let result = low_level::claim_in(&mut *tx, r).await.unwrap();
         tx.rollback().await.unwrap();
         result
@@ -406,7 +394,6 @@ async fn cancelled_host_transaction_does_not_reset_retry_state() {
     let s = h.hash_attempt_for(&p, b"user");
     let r = receipt(limiter.admit(s).await.unwrap());
     let mut tx = db.pool.begin().await.unwrap();
-    let _pin = pin_tx(&mut tx, &db).await;
     let PgAttemptClaimResult::Claimed(claim) = low_level::claim_in(&mut *tx, r).await.unwrap()
     else {
         panic!()
@@ -743,7 +730,6 @@ async fn rolled_back_savepoint_invalidates_claim_even_in_same_transaction() {
             .unwrap(),
     );
     let mut outer = db.pool.begin().await.unwrap();
-    let pin = pin_tx(&mut outer, &db).await;
     let xid_before: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
         .fetch_one(&mut *outer)
         .await
@@ -766,7 +752,6 @@ async fn rolled_back_savepoint_invalidates_claim_even_in_same_transaction() {
         .execute(&mut *outer)
         .await
         .unwrap();
-    low_level::confirm_in(&mut *outer, &pin).await.unwrap();
     assert_eq!(
         low_level::finish_in(&mut *outer, claim, AttemptOutcome::Success)
             .await
@@ -805,7 +790,6 @@ async fn released_savepoint_preserves_claim_and_lock_past_admission_expiry() {
             .unwrap(),
     );
     let mut outer = db.pool.begin().await.unwrap();
-    let pin = pin_tx(&mut outer, &db).await;
     let mut savepoint = outer.begin().await.unwrap();
     let PgAttemptClaimResult::Claimed(claim) =
         low_level::claim_in(&mut *savepoint, r).await.unwrap()
@@ -817,7 +801,6 @@ async fn released_savepoint_preserves_claim_and_lock_past_admission_expiry() {
         .execute(&mut *outer)
         .await
         .unwrap();
-    low_level::confirm_in(&mut *outer, &pin).await.unwrap();
     assert!(matches!(
         low_level::finish_in(&mut *outer, claim, AttemptOutcome::Success)
             .await

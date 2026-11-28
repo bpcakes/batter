@@ -14,11 +14,10 @@ use thiserror::Error;
 /// `search_path` the pool's sessions use. [`PostgresLimiter::migrate`]
 /// installs the tables here under the same path.
 ///
-/// The schema must exist, the limiter's role must hold `USAGE` on it and
+/// The schema must exist, the limiter's role must hold `USAGE` on it, and
 /// `PUBLIC` must not hold `CREATE` on it: an object created there by any role
 /// could otherwise replace a catalog function or operator for the limiter's
-/// queries. The session must also hold no temporary relation named like one
-/// of the limiter's tables, since `pg_temp` stays on the path, last. Each operation checks this before it does any work and fails with
+/// queries. Each operation checks this before it does any work and fails with
 /// [`SchemaPolicyError`]. Granting `CREATE` on the schema to an individual
 /// untrusted role is the deployment's responsibility; that cannot be told
 /// apart from a trusted migration role.
@@ -78,8 +77,7 @@ impl PostgresSchema {
         &self.0.name
     }
 
-    /// The name as one quoted identifier, as `to_regnamespace` reads it, and
-    /// the `search_path` a migration's session uses.
+    /// The name as one quoted identifier, as `to_regnamespace` reads it.
     pub(crate) fn quoted(&self) -> &str {
         &self.0.quoted
     }
@@ -125,11 +123,6 @@ pub enum SchemaPolicyError {
     /// `REVOKE CREATE ON SCHEMA <schema> FROM PUBLIC`.
     #[error("PUBLIC may create objects in the limiter schema")]
     PublicCreateAllowed,
-    /// The session holds a temporary relation named like one of the
-    /// limiter's tables, which could stand in for it. Drop it, or use another
-    /// connection.
-    #[error("the session holds a temporary relation named like a limiter table")]
-    TemporaryLookAlike,
 }
 
 /// A schema for unit tests whose pools never connect.

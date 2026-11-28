@@ -605,24 +605,10 @@ admission remains non-refundable.
 For session/audit atomicity, an application transaction owner such as Batter
 uses the explicitly low-level PostgreSQL seam:
 
-1. `pin_in(executor, &schema)` checks the schema of the limiter that issued
-   the receipt on the transaction, which must be one of that limiter's
-   pool's connections, and pins its `search_path`, returning a
-   `TransactionPin`. `claim_in`, `finish_in` and `complete_in` only compare
-   the path's text with the receipt's pinned path and report `Stale` on a
-   mismatch, even for a live lease whose table the path still finds; they do
-   not check the schema's policy, temporary look-alikes or the database,
-   which only `pin_in` and `confirm_in` check.
-2. `claim_in(executor, receipt)` locks and validates the live reservation,
-   then `confirm_in(executor, &pin)` again, since the claim's `UPDATE` can fire
-   triggers, before any application SQL.
-3. Run authoritative application checks and writes in that transaction.
-4. `confirm_in(executor, &pin)` rejects a path, schema or temporary
-   look-alike that changed during those writes.
-5. `finish_in(executor, claim, final_outcome)` stages success or failure;
-   on `Applied`, `confirm_in(executor, &pin)` once more, since its `UPDATE`
-   can fire triggers.
-6. Commit, then publish the result. Roll back on `Stale`, errors, or cancellation.
+1. `claim_in(executor, receipt)` locks and validates the live reservation.
+2. Run authoritative application checks and writes in that transaction.
+3. `finish_in(executor, claim, final_outcome)` stages success or failure.
+4. Commit, then publish the result. Roll back on `Stale`, errors, or cancellation.
 
 A claim is fenced to the exact PostgreSQL transaction ID as well as the opaque
 receipt token, which is rotated transactionally during claim. Rolling back a
@@ -633,8 +619,7 @@ not expire its held row lock. Using the claim in a different transaction returns
 `Stale`. No transaction remains open during expensive credential verification.
 The low-level API cannot own commit acknowledgement; its distinct
 `StagedAttemptCompletion` is provisional. A direct `complete_in` operation is
-also available for owners whose outcome is already final; it too needs
-`pin_in` first in its transaction and `confirm_in` after it applies. An autocommit executor
+also available for owners whose outcome is already final. An autocommit executor
 must not be used for application atomicity.
 
 Attempt observations use their own enum and panic-isolated observer. Standalone
@@ -653,33 +638,26 @@ so the number of SQL phases stays fixed as the bounded batch size grows.
 Each limiter owns one `PostgresSchema`, the schema its tables live in, and
 pins every transaction's `search_path` to it. A transaction's first statement
 sets its timeouts, checks that the schema exists, that the limiter's role
-holds `USAGE` on it, that `PUBLIC` does not hold `CREATE` on it and that the
-session holds no temporary relation named like a limiter table, and only then
-sets `search_path` to `"<schema>", pg_temp`, so a limiter table name resolves
-only in the schema; a check, cleanup or migration against a schema or session
-that fails refuses with `InvalidSchema` before any
+holds `USAGE` on it and that `PUBLIC` does not hold `CREATE` on it, and only
+then sets `search_path` to `"<schema>", pg_temp`; a check, cleanup or
+migration against a schema that fails refuses with `InvalidSchema` before any
 work. Functions, operators, types and tables then resolve only in
 `pg_catalog` and that schema, whatever path the pool's sessions use, so an
 object another role creates elsewhere on that path, such as a better-matching
 `unnest` or `*` overload or a table named like the limiter's, cannot replace
-the limiter's own. `migrate` discards its connection's temporary objects,
-makes the same checks, and installs the tables and their `_sqlx_migrations`
-history on that connection with its path set to the schema alone, so nothing
-can be created anywhere else. It takes `SQLx`'s migration lock itself and,
-after that wait and before any DDL, confirms the schema of that name is still
-the one it checked, refusing with `MigrateError::SchemaChanged` otherwise; it
-always closes that connection. The statements also name catalog functions by their
+the limiter's own. `migrate` installs the tables and their `_sqlx_migrations`
+history in the same schema under the same pin, on one connection it always
+closes afterwards. The statements also name catalog functions by their
 `pg_catalog` names. On a database created before PostgreSQL 15, or upgraded
 from one, `public` still lets every role create objects: run
 `REVOKE CREATE ON SCHEMA public FROM PUBLIC` or use a dedicated schema.
 Revoking `CREATE` does not remove what other roles already created there:
 before trusting such a schema, list its functions, operators, types and tables
-owned by a role other than the limiter's owner and drop the untrusted ones, or
+owned by a role other than the limiter's owner, under
+`SET LOCAL search_path = pg_catalog, pg_temp`, and drop the untrusted ones, or
 move the limiter's tables to a new schema.
-`attempts::low_level` runs in a transaction its caller owns: call
-`low_level::pin_in` first, which makes the same checks and pins that
-transaction's path, and `low_level::confirm_in` after `claim_in` and after
-the transaction's own SQL, before any further SQL.
+`attempts::low_level` runs in a transaction its caller owns, which must pin
+the same path itself.
 
 `PostgresConfig::pool_acquire_timeout` bounds waiting for a pooled connection.
 After acquisition, the check or cleanup receives a fresh

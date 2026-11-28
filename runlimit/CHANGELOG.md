@@ -9,17 +9,6 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Added
 
-- `attempts::low_level::pin_in(executor, &schema)` makes, on a caller-owned
-  transaction, the checks every limiter transaction makes (the schema exists,
-  grants `USAGE` and denies `PUBLIC` `CREATE`, and the session holds no
-  temporary `runlimit_attempts` look-alike), pins that transaction's
-  `search_path` to the schema and returns a `TransactionPin`; call it before
-  `claim_in` or `complete_in`. `confirm_in(executor, &pin)` checks, after the
-  caller's own SQL and before the next seam function, that the schema of that
-  name is still the one checked, still passes, and that the path is still the
-  pinned one; it rejects drift rather than restoring it. A refusal is a
-  `sqlx::Error::Configuration` whose source is the `SchemaPolicyError`, and
-  drift a `sqlx::Error::Protocol` (`batter-39wm.4`).
 - `AttemptSubject::counter_key` returns the attempt storage identity, the
   policy fingerprint and the subject key, as `Check::counter_key` does for
   quota checks. The memory and PostgreSQL attempt backends identify stored
@@ -102,53 +91,20 @@ The format is based on [Keep a Changelog], and this project adheres to
   ```
 
   A transaction's first statement sets its timeouts, checks that the schema
-  exists, that the limiter's role holds `USAGE` on it, that `PUBLIC` does not
-  hold `CREATE` on it and that the session holds no temporary relation named
-  like one of the limiter's tables, and only then sets `search_path` to
-  `"<schema>", pg_temp`. Refusing such a look-alike, not only searching the
-  schema first, means a limiter table name resolves in the schema or not at
-  all: a table dropped or renamed during the transaction fails as PostgreSQL
-  reports it. Each later statement's timeout refresh also confirms the path,
-  so a trigger that changes it fails the transaction as a storage invariant
-  instead of letting the next statement resolve another schema's tables.
-  Functions, operators, types and tables then resolve
+  exists, that the limiter's role holds `USAGE` on it and that `PUBLIC` does
+  not hold `CREATE` on it, and only then sets `search_path` to
+  `"<schema>", pg_temp`. Functions, operators, types and tables then resolve
   only in `pg_catalog` and the schema, so an object another role creates
   elsewhere on the pool's path, such as an exact-typed `unnest(bytea[])` or
   `*(numeric, integer)` overload that beats the catalog's, or a table named
-  like the limiter's, can no longer capture a check. `migrate` first discards
-  its connection's temporary objects (`DISCARD TEMP`), which PostgreSQL would
-  otherwise search ahead of the catalog for type and relation names, makes
-  the same checks, and sets that session's path to the schema alone, so the
-  tables and their `_sqlx_migrations` history can only be created there: if
-  the schema is dropped or renamed while the migrator waits for its lock, the
-  migration fails instead of creating them in `pg_temp`. `migrate` takes
-  `SQLx`'s migration lock itself and, after that wait and before any DDL,
-  confirms that the schema of that name is still the one it checked, so a
-  schema dropped, renamed or replaced meanwhile is refused with
-  `MigrateError::SchemaChanged` and nothing is migrated; it releases the lock
-  before returning, a hold an earlier borrower left on the pooled session
-  included: `pg_advisory_unlock_all` runs first, before any other statement,
-  and again after the migration, since session advisory locks are
-  reentrant. It now closes that
-  connection after every outcome, as
-  `PostgresAttemptLimiter::migrate` used to, since the session keeps that
-  path. The operational statements also name catalog functions and casts by
-  their `pg_catalog` names, and multiply by `1000::numeric`, which still
-  covers `attempts::low_level`, whose caller owns the transaction: the new
-  `attempts::low_level::pin_in` makes the same checks on that transaction and
-  pins its path, and `confirm_in` confirms that pin after the claim and after
-  the caller's own SQL. A `PgAttemptReceipt` now carries the pool and schema
-  that issued it, and `complete` runs in that store whichever limiter
-  completes it, with the completing limiter's timeouts and observer; a
-  limiter for another schema or database used to complete it against its own
-  tables. `low_level::claim_in` and `complete_in` report it `Stale` under the
-  pin of another schema that holds the attempt table; they run on the
-  caller's connection and cannot tell databases apart, so run them on a
-  connection of the issuing limiter's pool. A session found
-  holding a temporary look-alike when a transaction opens is retired, not
-  returned to the pool, since the look-alike would outlive the rollback,
-  even when another failing check, such as a missing schema, is the one
-  reported. Multi-array `unnest(a, b)` is
+  like the limiter's, can no longer capture a check. `migrate` checks and pins
+  the same way on its one connection, so the tables and their
+  `_sqlx_migrations` history are created in the schema, and it now closes that
+  connection after every outcome, as `PostgresAttemptLimiter::migrate` used
+  to: the session keeps the pinned path. The operational statements also name
+  catalog functions and casts by their `pg_catalog` names, and multiply by
+  `1000::numeric`, which still covers `attempts::low_level`, whose caller owns
+  the transaction and must pin the same path. Multi-array `unnest(a, b)` is
   spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its
   documented equivalent. Every operational statement lives in one private,
   closed `Statement` enum, and the package's `clippy.toml` keeps sqlx's
@@ -187,17 +143,12 @@ The format is based on [Keep a Changelog], and this project adheres to
   ```
 
   A role restricted the same way also needs `EXECUTE` on the other calls:
-  `cardinality`, `clock_timestamp`, `concat`, `count`,
-  `current_setting(text)`, `floor`, `gen_random_uuid`, `generate_series`,
-  `has_schema_privilege`, `min`, `pg_current_xact_id`, `to_regclass`,
-  `to_regnamespace` and `unnest`. A role that migrates also calls
-  `pg_advisory_unlock_all`, beside the `pg_advisory_lock(bigint)` `SQLx`
-  takes its lock with.
+  `cardinality`, `clock_timestamp`, `count`, `floor`, `gen_random_uuid`,
+  `generate_series`, `has_schema_privilege`, `min`, `pg_current_xact_id`,
+  `to_regnamespace` and `unnest`.
 - **Breaking:** a check, cleanup or migration whose schema is missing, lacks
-  `USAGE` for the limiter's role or lets `PUBLIC` create objects in it, and a
-  check or cleanup whose session holds a temporary relation named like one of
-  the limiter's tables, fails without committing anything (`migrate` instead discards its
-  session's temporary objects and proceeds), with `CheckError::InvalidSchema`,
+  `USAGE` for the limiter's role or lets `PUBLIC` create objects in it fails
+  before any work, with `CheckError::InvalidSchema`,
   `MaintenanceError::InvalidSchema` or `MigrateError::InvalidSchema`, each
   carrying a `SchemaPolicyError` (`batter-39wm.4`). A database created before
   PostgreSQL 15, or upgraded from one with `pg_upgrade`, still lets `PUBLIC`
@@ -213,10 +164,8 @@ The format is based on [Keep a Changelog], and this project adheres to
   The refusal consumes no quota and removes no rows. An operator may match
   its log text, `PostgreSQL rate-limit check refused the limiter schema; quota
   was not consumed`, and its source, `PUBLIC may create objects in the limiter
-  schema`, `the limiter schema does not exist`, `the limiter role lacks USAGE
-  on the limiter schema` or `the session holds a temporary relation named like
-  a limiter table`. A table missing from the schema still fails as PostgreSQL
-  reports it, as `DefinitelyNotConsumed`. `CREATE` granted to an individual untrusted role is
+  schema`, `the limiter schema does not exist` or `the limiter role lacks USAGE
+  on the limiter schema`. `CREATE` granted to an individual untrusted role is
   not detected and remains the deployment's responsibility. Revoking `CREATE`
   does not remove what other roles already created: before trusting a schema
   that `PUBLIC` could write to, audit what it holds and drop the objects an
@@ -242,88 +191,10 @@ The format is based on [Keep a Changelog], and this project adheres to
   FROM pg_class AS c WHERE c.relnamespace = 'public'::regnamespace;
   COMMIT;
   ```
-- **Breaking:** `attempts::PgAttemptReceipt` and `PgAttemptClaim`, and an
-  `AttemptAdmission` holding a receipt, are no longer `UnwindSafe` or
-  `RefUnwindSafe` (`batter-39wm.4`): the receipt carries the issuing pool,
-  whose `SQLx` connection callbacks are not `RefUnwindSafe`, so `complete`
-  runs in that pool. A closure or future that captures one and is passed to
-  `std::panic::catch_unwind` or `FutureExt::catch_unwind` no longer compiles;
-  wrap it in `AssertUnwindSafe`:
-
-  ```rust
-  // Before
-  let kept = std::panic::catch_unwind(move || hold(receipt));
-  // After
-  let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hold(receipt)));
-  ```
-- **Breaking:** `attempts::low_level::claim_in`, `complete_in` and
-  `finish_in` match a receipt only when the transaction's `search_path` is
-  the pinned path of the schema that issued it, `"<schema>", pg_temp`
-  (`batter-39wm.4`). A caller that never pinned its transaction, for example
-  on the default `"$user", public` path, still compiles and may reach the
-  right table, but a live receipt now comes back as
-  `PgAttemptClaimResult::Stale` or `StagedAttemptCompletion::Stale`, not
-  applied and not a database error. Pin first, and confirm
-  after each of the seam's updates and after the application's own SQL:
-
-  ```rust
-  // Before
-  let mut transaction = pool.begin().await?;
-  let PgAttemptClaimResult::Claimed(claim) =
-      low_level::claim_in(&mut *transaction, receipt).await?
-  else {
-      return Ok(());
-  };
-  // ... the application's writes ...
-  low_level::finish_in(&mut *transaction, claim, outcome).await?;
-  // After
-  let mut transaction = pool.begin().await?;
-  let pin = low_level::pin_in(&mut *transaction, &schema).await?;
-  let PgAttemptClaimResult::Claimed(claim) =
-      low_level::claim_in(&mut *transaction, receipt).await?
-  else {
-      return Ok(());
-  };
-  low_level::confirm_in(&mut *transaction, &pin).await?;
-  // ... the application's writes ...
-  low_level::confirm_in(&mut *transaction, &pin).await?;
-  match low_level::finish_in(&mut *transaction, claim, outcome).await? {
-      StagedAttemptCompletion::Applied(_) => {
-          // The finish's UPDATE can fire triggers too.
-          low_level::confirm_in(&mut *transaction, &pin).await?;
-          transaction.commit().await?;
-      }
-      // Not settled: roll back the application's writes with it.
-      StagedAttemptCompletion::Stale => transaction.rollback().await?,
-  }
-  ```
-
-  A direct completion pins first too, and confirms after its `UPDATE`:
-
-  ```rust
-  // Before
-  let mut transaction = pool.begin().await?;
-  low_level::complete_in(&mut *transaction, receipt, outcome).await?;
-  // After
-  let mut transaction = pool.begin().await?;
-  let pin = low_level::pin_in(&mut *transaction, &schema).await?;
-  match low_level::complete_in(&mut *transaction, receipt, outcome).await? {
-      StagedAttemptCompletion::Applied(_) => {
-          low_level::confirm_in(&mut *transaction, &pin).await?;
-          transaction.commit().await?;
-      }
-      StagedAttemptCompletion::Stale => transaction.rollback().await?,
-  }
-  ```
-
 - **Breaking:** `CheckError` and `MaintenanceError` gain an
   `InvalidSchema(SchemaPolicyError)` variant, and each limiter's `migrate`
   returns `runlimit_postgres::MigrateError` instead of
-  `sqlx::migrate::MigrateError` (`batter-39wm.4`). Its variants are
-  `InvalidSchema`, `Migration` (the former error), `SchemaChanged`, when the
-  schema changed while the migration waited for `SQLx`'s lock and nothing was
-  migrated, and `LockNotReleased`, which keeps the migration's own error
-  alongside a failure to release that lock:
+  `sqlx::migrate::MigrateError` (`batter-39wm.4`):
 
   ```rust
   // Before

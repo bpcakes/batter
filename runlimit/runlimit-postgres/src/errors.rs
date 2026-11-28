@@ -150,11 +150,9 @@ pub enum CheckError {
     #[error("PostgreSQL rate-limit storage invariant failed: {0}")]
     StorageInvariant(#[source] StorageInvariantError),
 
-    /// The limiter's schema failed its check, when the transaction opened or
-    /// at a later statement's refresh (a trigger an earlier statement fired
-    /// created a temporary look-alike). The transaction was rolled back, so no
-    /// quota was committed; a trigger's own non-transactional effects, such as
-    /// a sequence increment, are not undone.
+    /// The limiter's schema failed its check at the start of the
+    /// transaction, before any quota statement ran. The transaction was
+    /// rolled back.
     ///
     /// Migration: a `match` over every `CheckError` variant gains this arm;
     /// it consumed no quota.
@@ -238,9 +236,8 @@ pub enum MaintenanceError {
     /// The operation deadline elapsed after cleanup commit started.
     #[error("PostgreSQL expired-window cleanup commit timed out; rows may have been removed")]
     CommitTimedOut,
-    /// The limiter's schema failed its check, when the cleanup transaction
-    /// opened or at a later refresh. The transaction was rolled back, so no
-    /// row removal was committed.
+    /// The limiter's schema failed its check at the start of the cleanup
+    /// transaction, so no rows were removed.
     ///
     /// Migration: a `match` over every `MaintenanceError` variant gains this
     /// arm; it removed nothing.
@@ -271,22 +268,6 @@ pub enum MigrateError {
     /// `SQLx` could not read the migration history or apply a migration.
     #[error(transparent)]
     Migration(#[from] sqlx::migrate::MigrateError),
-    /// While the migration waited for `SQLx`'s migration lock, the schema of
-    /// that name was renamed, dropped or replaced, or stopped passing its
-    /// check. Nothing was migrated: check the schema and migrate again.
-    #[error("the limiter schema changed while the migration waited; nothing was migrated")]
-    SchemaChanged,
-    /// Releasing `SQLx`'s migration lock failed after the migration ran, or
-    /// after it failed with `migration`. The connection is closed, which
-    /// releases the lock once that close completes.
-    #[error("PostgreSQL limiter migration could not confirm releasing its migration lock")]
-    LockNotReleased {
-        /// The migration's own failure, if it failed too.
-        migration: Option<Box<MigrateError>>,
-        /// The failure to release the lock.
-        #[source]
-        unlock: sqlx::migrate::MigrateError,
-    },
 }
 
 impl From<sqlx::Error> for MigrateError {

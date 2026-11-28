@@ -18,10 +18,6 @@
 
 #[path = "search_path/fail_closed.rs"]
 mod fail_closed;
-#[path = "search_path/migration.rs"]
-mod migration;
-#[path = "search_path/receipts.rs"]
-mod receipts;
 mod support;
 
 use std::{
@@ -225,24 +221,15 @@ async fn session_pool(path: &str, setup: &str) -> PgPool {
 }
 
 /// Sessions that search `hostile` ahead of `pg_catalog` and the limiter's
-/// schema, and hold an unrelated temporary table of the application's own,
-/// which must not stop the limiter.
+/// schema, and hold temporary look-alikes of the limiter's tables, which the
+/// pinned path searches after the limiter's schema.
 async fn hostile_pool(path: &str) -> PgPool {
-    session_pool(
-        path,
-        "CREATE TEMPORARY TABLE application_scratch (note text);",
-    )
-    .await
-}
-
-/// Sessions that hold a temporary look-alike of every limiter table.
-fn look_alikes() -> String {
     let mut setup = String::new();
     for table in LIMITER_TABLES {
         writeln!(setup, "CREATE TEMPORARY TABLE {table} (decoy integer);")
             .expect("write to a String");
     }
-    setup
+    session_pool(path, &setup).await
 }
 
 async fn session_path(pool: &PgPool) -> String {
@@ -413,9 +400,11 @@ async fn attempt_operations(pool: &PgPool, schema: &PostgresSchema) {
             panic!("a new subject is admitted");
         };
         let mut transaction = pool.begin().await.expect("begin the caller's transaction");
-        let pin = low_level::pin_in(&mut *transaction, schema)
+        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, true)")
+            .bind(format!("{}, pg_temp", quote(schema.name())))
+            .execute(&mut *transaction)
             .await
-            .expect("the caller checks and pins its transaction");
+            .expect("the caller pins its transaction");
         let staged = if claimed {
             let PgAttemptClaimResult::Claimed(claim) =
                 low_level::claim_in(&mut *transaction, receipt)
@@ -424,9 +413,6 @@ async fn attempt_operations(pool: &PgPool, schema: &PostgresSchema) {
             else {
                 panic!("a live receipt is claimed");
             };
-            low_level::confirm_in(&mut *transaction, &pin)
-                .await
-                .expect("confirm the pin before finishing");
             low_level::finish_in(&mut *transaction, claim, AttemptOutcome::Success).await
         } else {
             low_level::complete_in(&mut *transaction, receipt, AttemptOutcome::Success).await

@@ -48,9 +48,10 @@ pub(crate) mod row;
 /// Isolated migration history; install only when opting into attempt policies.
 ///
 /// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` names only the schema the limiters
-/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
-/// with no temporary objects, so the tables are created where they read.
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
@@ -59,9 +60,10 @@ pub static ATTEMPTS_MIGRATOR: Migrator = sqlx::migrate!("./attempts-migrations")
 /// SQL suitable for a new forward-only application-owned migration.
 ///
 /// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` names only the schema the limiters
-/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
-/// with no temporary objects, so the tables are created where they read.
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
 pub const CREATE_RUNLIMIT_ATTEMPTS_SQL: &str =
     include_str!("../attempts-migrations/20260921000001_create_runlimit_attempts.sql");
 // The imported `attempt_complete.sql` stays byte-identical, outside this
@@ -72,18 +74,7 @@ const DEADLINE_RANGE: &str = "attempt lease expiry exceeds the storage range";
 const PHASE: CheckPhase = CheckPhase::AcquiringCounterRowLocks;
 
 /// Consuming opaque lease; no clone, serialization, public constructor, or raw token access.
-///
-/// It carries its store, the pool and schema of the limiter that issued it,
-/// as well as the policy, subject and token, so a completion runs in that
-/// store whichever limiter completes it.
-///
-/// Migration: `PgAttemptReceipt` and `PgAttemptClaim` are no longer
-/// `UnwindSafe` or `RefUnwindSafe`, since the pool's `SQLx` callbacks are not;
-/// wrap a closure or future that captures one in
-/// `std::panic::AssertUnwindSafe` before `catch_unwind`.
 pub struct PgAttemptReceipt {
-    store: PgPool,
-    schema: PostgresSchema,
     policy: AttemptPolicy,
     subject: [u8; 32],
     token: String,
@@ -137,7 +128,7 @@ impl PostgresAttemptLimiter {
     /// (often `public`); a different schema starts from empty tables.
     pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool, schema, BundledHistory::Attempts),
+            base: PgLimiterBase::new(pool, schema),
         }
     }
     /// Sets timeouts and the operational per-shard row bound.
@@ -192,18 +183,13 @@ impl PostgresAttemptLimiter {
     ///
     /// # Errors
     /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
-    /// check, [`MigrateError::Migration`] for database or migration errors,
-    /// and
-    /// [`MigrateError::SchemaChanged`] when the schema of that name was
-    /// renamed, dropped or replaced while the migration waited for `SQLx`'s
-    /// migration lock; then nothing was migrated. Releasing that lock failing
-    /// is [`MigrateError::LockNotReleased`], which keeps the migration's own
-    /// error too.
+    /// check, and [`MigrateError::Migration`] for database or migration
+    /// errors.
     ///
     /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
     /// that error is now [`MigrateError::Migration`].
     pub async fn migrate(&self) -> Result<(), MigrateError> {
-        self.base.migrate().await
+        self.base.migrate(BundledHistory::Attempts).await
     }
     fn observe(&self, event: AttemptObservation) {
         if let Some(observer) = self.base.observer() {
@@ -229,8 +215,6 @@ impl PostgresAttemptLimiter {
         let mut connection = self.base.check_connection().await?;
         let result = admit_transaction(
             &mut connection,
-            self.base.pool(),
-            self.base.schema(),
             subject,
             self.base.config().maximum_rows_per_shard(),
         )
@@ -254,12 +238,6 @@ impl PostgresAttemptLimiter {
     /// The distinct result from [`low_level::complete_in`] remains staged.
     /// A stale receipt never resets newer failure state.
     ///
-    /// It runs in the receipt's own store, the pool and schema of the limiter
-    /// that issued it, whichever limiter completes it; this limiter's
-    /// timeouts and observer apply. A limiter for another schema or database
-    /// therefore completes the issuing store's reservation, not a copy of it
-    /// in its own tables.
-    ///
     /// # Errors
     /// Returns bounded database failures, explicitly distinguishing uncertain commit.
     pub async fn complete(
@@ -267,12 +245,7 @@ impl PostgresAttemptLimiter {
         receipt: PgAttemptReceipt,
         outcome: AttemptOutcome,
     ) -> Result<AttemptCompletionResult, CheckError> {
-        // A completion takes its store from the receipt: the issuing pool and
-        // schema, whichever limiter completes it.
-        let mut connection = self
-            .base
-            .check_connection_in(&receipt.store, &receipt.schema)
-            .await?;
+        let mut connection = self.base.check_connection().await?;
         let result = async {
             let mut transaction = connection.begin().await?;
             let rows = transaction
@@ -305,8 +278,6 @@ impl PostgresAttemptLimiter {
 
 async fn admit_transaction(
     connection: &mut BoundedConnection<Check>,
-    store: &PgPool,
-    schema: &PostgresSchema,
     subject: AttemptSubject<'_>,
     maximum: u32,
 ) -> Result<ConnectionOutcome<AttemptAdmission<PgAttemptReceipt>>, ConnectionOutcome<CheckError>> {
@@ -404,8 +375,6 @@ async fn admit_transaction(
     tx.commit().await?;
     Ok(ConnectionOutcome::Reusable(AttemptAdmission::Admitted(
         PgAttemptReceipt {
-            store: store.clone(),
-            schema: schema.clone(),
             policy,
             subject,
             token,
@@ -492,7 +461,6 @@ fn completion_query<'a>(
         .bind(outcome == AttemptOutcome::Success)
         .bind(schedule)
         .bind(transaction_id)
-        .bind(receipt.schema.search_path())
 }
 fn completion_result(
     rows: &[PgRow],

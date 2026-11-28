@@ -234,7 +234,6 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
             ));
         };
         let mut transaction = pool.begin().await?;
-        let pin = low_level::pin_in(&mut *transaction, &limiter_schema(&quotas)).await?;
         let PgAttemptClaimResult::Claimed(claimed) =
             low_level::claim_in(&mut *transaction, held).await?
         else {
@@ -242,9 +241,6 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
                 "the live reservation could not be claimed",
             ));
         };
-        // The claim's UPDATE can fire triggers; the serving role confirms the
-        // pin before finishing, as the documented protocol requires.
-        low_level::confirm_in(&mut *transaction, &pin).await?;
         let StagedAttemptCompletion::Applied(settled) =
             low_level::finish_in(&mut *transaction, claimed, AttemptOutcome::Success).await?
         else {
@@ -286,7 +282,6 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
             ));
         };
         let mut transaction = pool.begin().await?;
-        let _pin = low_level::pin_in(&mut *transaction, &limiter_schema(&quotas)).await?;
         let PgAttemptClaimResult::Claimed(claimed) =
             low_level::claim_in(&mut *transaction, held).await?
         else {
@@ -295,14 +290,11 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
             ));
         };
         transaction.rollback().await?;
-        // Finish the escaped claim in a second transaction pinned to the same
-        // schema, so only the claim's own fences can refuse it.
-        let mut other = pool.begin().await?;
-        let _pin = low_level::pin_in(&mut *other, &limiter_schema(&quotas)).await?;
-        let escaped = low_level::finish_in(&mut *other, claimed, AttemptOutcome::Failure).await?;
-        other.rollback().await?;
         require!(
-            matches!(escaped, StagedAttemptCompletion::Stale),
+            matches!(
+                low_level::finish_in(&pool, claimed, AttemptOutcome::Failure).await?,
+                StagedAttemptCompletion::Stale
+            ),
             "a claim finished outside its transaction was staged instead of refused",
         )?;
 

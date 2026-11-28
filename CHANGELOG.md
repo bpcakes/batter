@@ -13,11 +13,7 @@ contracts, capability facts and validation history.
   their tables live in and pin every transaction's `search_path` to it
   (`batter-39wm.4`; details in `runlimit/CHANGELOG.md`). Pass the schema
   `migrate` previously ran in; another schema starts from empty counters.
-  `AttemptRunner::new` passes its profile's one trusted schema itself, and
-  its completion transaction now calls `low_level::pin_in` before claiming
-  and `low_level::confirm_in` after the application's decision, so a schema
-  that `PUBLIC` was granted `CREATE` on after admission, or a `search_path`
-  the decision changed, fails the completion as a rolled-back storage error:
+  `AttemptRunner::new` passes its profile's one trusted schema itself:
 
   ```rust
   // Before
@@ -28,11 +24,8 @@ contracts, capability facts and validation history.
   ```
 
   A check, cleanup or migration whose schema is missing, lacks `USAGE` or lets
-  `PUBLIC` create in it, and a check or cleanup whose session holds a
-  temporary look-alike of a limiter table, now fails closed with
-  `InvalidSchema` without committing anything; `migrate` instead discards its session's
-  temporary objects, then migrates. `migrate` returns
-  `runlimit_postgres::MigrateError`.
+  `PUBLIC` create in it now fails closed with `InvalidSchema` before any work,
+  and `migrate` returns `runlimit_postgres::MigrateError`.
 
 - **Breaking:** require a validated `PgSessionTimeouts` in
   `PgSessionProfile::new` and remove `PgSessionProfile::with_timeouts`

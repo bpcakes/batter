@@ -150,9 +150,10 @@ use transaction::finish_denied_transaction;
 /// [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`].
 ///
 /// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` names only the schema the limiters
-/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
-/// with no temporary objects, so the tables are created where they read.
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
 pub const CREATE_RUNLIMIT_FIXED_WINDOWS_SQL: &str =
     include_str!("../migrations/20260723000000_create_runlimit_fixed_windows.sql");
 
@@ -186,9 +187,10 @@ pub const BOUND_RUNLIMIT_FIXED_WINDOW_CARDINALITY_SQL: &str =
 /// [`Migrator`] to set [`Migrator::set_ignore_missing`] to `true`.
 ///
 /// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` names only the schema the limiters
-/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
-/// with no temporary objects, so the tables are created where they read.
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
@@ -224,7 +226,7 @@ impl PostgresLimiter {
     /// (often `public`); a different schema starts from empty tables.
     pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool, schema, BundledHistory::FixedWindow),
+            base: PgLimiterBase::new(pool, schema),
         }
     }
 
@@ -273,19 +275,14 @@ impl PostgresLimiter {
     /// # Errors
     ///
     /// Returns [`MigrateError::InvalidSchema`] when the schema is missing,
-    /// lacks `USAGE` or lets `PUBLIC` create in it,
+    /// lacks `USAGE` or lets `PUBLIC` create in it, and
     /// [`MigrateError::Migration`] when migration metadata cannot be read or
-    /// `PostgreSQL` rejects a migration, and
-    /// [`MigrateError::SchemaChanged`] when the schema of that name was
-    /// renamed, dropped or replaced while the migration waited for `SQLx`'s
-    /// migration lock; then nothing was migrated. Releasing that lock failing
-    /// is [`MigrateError::LockNotReleased`], which keeps the migration's own
-    /// error too.
+    /// `PostgreSQL` rejects a migration.
     ///
     /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
     /// that error is now [`MigrateError::Migration`].
     pub async fn migrate(&self) -> Result<(), MigrateError> {
-        self.base.migrate().await
+        self.base.migrate(BundledHistory::FixedWindow).await
     }
 
     /// Checks and, when allowed, consumes one fixed-window quota.

@@ -11,7 +11,7 @@ use std::{future::Future, marker::PhantomData};
 use sqlx::{
     Acquire, Encode, Executor, PgConnection, PgPool, Postgres, Row, Transaction, Type,
     pool::PoolConnection,
-    postgres::{PgArguments, PgQueryResult, PgRow, types::Oid},
+    postgres::{PgArguments, PgQueryResult, PgRow},
 };
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -21,10 +21,7 @@ use crate::{
     protocol::{is_server_timeout, remaining_server_timeout_settings},
     statements::{
         Statement,
-        session::{
-            CHECK_PIN_SQL, DISCARD_TEMP_SQL, OPEN_TRANSACTION_SQL, PIN_SQL, SET_LOCAL_TIMEOUTS_SQL,
-            UNLOCK_ALL_SQL,
-        },
+        session::{OPEN_TRANSACTION_SQL, PIN_SESSION_SQL, SET_LOCAL_TIMEOUTS_SQL},
     },
 };
 
@@ -90,175 +87,47 @@ where
     query.0.fetch_all(executor).await
 }
 
-/// How long a pin from [`pin`] lasts.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum PinScope {
-    /// For the session: a migration runs several transactions on it.
-    Session,
-    /// For the caller's current transaction.
-    Transaction,
-}
-
-/// Checks the limiter's schema and the session's temporary relations named
-/// like `relations` on `executor`, and when they pass sets `search_path` to
-/// `path` for `scope`.
-pub(crate) async fn pin<'e, 'c: 'e, E>(
-    executor: E,
-    schema: &'e PostgresSchema,
-    path: &'e str,
-    relations: &'static [&'static str],
-    scope: PinScope,
-) -> Result<Pinning, sqlx::Error>
-where
-    E: Executor<'c, Database = Postgres>,
-{
-    let row = PIN_SQL
+/// Checks the limiter's schema on a migration's connection and, when it
+/// passes, pins the session's `search_path` to it for the migrator's
+/// several transactions.
+pub(crate) async fn pin_session(
+    connection: &mut PgConnection,
+    schema: &PostgresSchema,
+) -> Result<SchemaCheck, sqlx::Error> {
+    let row = PIN_SESSION_SQL
         .query()
-        .bind(path)
+        .bind(schema.search_path())
         .bind(schema.quoted())
-        .bind(relations)
-        .bind(matches!(scope, PinScope::Transaction))
         .0
-        .fetch_one(executor)
+        .fetch_one(connection)
         .await?;
-    Ok(match SchemaCheck::read(&row, path)? {
-        SchemaCheck::Pinned => Pinning::Pinned(PinnedPath {
-            schema: schema.clone(),
-            schema_oid: row.try_get("schema_oid")?,
-            path: path.to_owned(),
-            relations,
-        }),
-        SchemaCheck::Refused(error, _) => Pinning::Refused(error),
-        SchemaCheck::NotPinned => Pinning::NotPinned,
-    })
-}
-
-/// What [`pin`] found.
-pub(crate) enum Pinning {
-    /// Every check passed and the path is set.
-    Pinned(PinnedPath),
-    /// A check failed, so the path was left as it was.
-    Refused(SchemaPolicyError),
-    /// Every check passed, yet the pin reported another value.
-    NotPinned,
-}
-
-/// What a pin established: the checked schema, by identity, and the path
-/// set, which [`confirm`] compares later.
-#[derive(Clone, Debug)]
-pub(crate) struct PinnedPath {
-    schema: PostgresSchema,
-    schema_oid: Oid,
-    path: String,
-    relations: &'static [&'static str],
-}
-
-/// What [`confirm`] found.
-pub(crate) enum Confirmation {
-    /// The same schema still passes and the path is the one pinned.
-    Confirmed,
-    /// A check now fails.
-    Refused(SchemaPolicyError),
-    /// The schema under that name is another one, or the path changed.
-    Drifted,
-}
-
-/// Confirms on `executor`, after a wait or after SQL the limiter does not
-/// control, that `pinned` still holds: the schema of that name is the one
-/// checked, still passes, and the path is still the one set. Changes nothing.
-pub(crate) async fn confirm<'e, 'c: 'e, E>(
-    executor: E,
-    pinned: &'e PinnedPath,
-) -> Result<Confirmation, sqlx::Error>
-where
-    E: Executor<'c, Database = Postgres>,
-{
-    let row = CHECK_PIN_SQL
-        .query()
-        .bind(pinned.schema.quoted())
-        .bind(pinned.relations)
-        .0
-        .fetch_one(executor)
-        .await?;
-    let missing: bool = row.try_get("schema_missing")?;
-    let has_usage: bool = row.try_get("has_usage")?;
-    let public_can_create: bool = row.try_get("public_can_create")?;
-    let temporary_look_alike: bool = row.try_get("temporary_look_alike")?;
-    let schema_oid: Option<Oid> = row.try_get("schema_oid")?;
-    let current_path: String = row.try_get("current_path")?;
-    Ok(
-        if missing || schema_oid != Some(pinned.schema_oid) || current_path != pinned.path {
-            Confirmation::Drifted
-        } else if !has_usage {
-            Confirmation::Refused(SchemaPolicyError::UsageDenied)
-        } else if public_can_create {
-            Confirmation::Refused(SchemaPolicyError::PublicCreateAllowed)
-        } else if temporary_look_alike {
-            Confirmation::Refused(SchemaPolicyError::TemporaryLookAlike)
-        } else {
-            Confirmation::Confirmed
-        },
-    )
-}
-
-/// Drops every temporary object of a migration's session.
-pub(crate) async fn discard_temp(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-    DISCARD_TEMP_SQL
-        .query()
-        .0
-        .execute(connection)
-        .await
-        .map(drop)
-}
-
-/// Releases every session-level advisory lock of a migration's session.
-pub(crate) async fn unlock_all(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-    UNLOCK_ALL_SQL.query().0.execute(connection).await.map(drop)
+    SchemaCheck::read(&row, schema)
 }
 
 /// What the statement that opens a transaction or a migration found.
 pub(crate) enum SchemaCheck {
     /// Every check passed and `search_path` now names only the schema.
     Pinned,
-    /// A check failed, so `search_path` was left as it was. The error is the
-    /// first failing check; the session's look-alike state is read whichever
-    /// check failed.
-    Refused(SchemaPolicyError, Session),
+    /// A check failed, so `search_path` was left as it was.
+    Refused(SchemaPolicyError),
     /// Every check passed, yet the pin reported another value.
     NotPinned,
 }
 
-/// Whether a refused check's session holds a temporary look-alike of a
-/// limiter table, which survives the transaction's rollback.
-#[derive(Clone, Copy)]
-pub(crate) enum Session {
-    Clean,
-    HoldsLookAlike,
-}
-
 impl SchemaCheck {
-    /// Reads the row of `OPEN_TRANSACTION_SQL` or `PIN_SQL`, which pinned
-    /// `path` when its checks passed.
-    pub(crate) fn read(row: &PgRow, path: &str) -> Result<Self, sqlx::Error> {
+    /// Reads the row of `OPEN_TRANSACTION_SQL` or `PIN_SESSION_SQL`.
+    pub(crate) fn read(row: &PgRow, schema: &PostgresSchema) -> Result<Self, sqlx::Error> {
         let missing: bool = row.try_get("schema_missing")?;
         let has_usage: bool = row.try_get("has_usage")?;
         let public_can_create: bool = row.try_get("public_can_create")?;
-        let temporary_look_alike: bool = row.try_get("temporary_look_alike")?;
         let pinned_path: Option<String> = row.try_get("pinned_path")?;
-        let session = if temporary_look_alike {
-            Session::HoldsLookAlike
-        } else {
-            Session::Clean
-        };
         Ok(if missing {
-            Self::Refused(SchemaPolicyError::Missing, session)
+            Self::Refused(SchemaPolicyError::Missing)
         } else if !has_usage {
-            Self::Refused(SchemaPolicyError::UsageDenied, session)
+            Self::Refused(SchemaPolicyError::UsageDenied)
         } else if public_can_create {
-            Self::Refused(SchemaPolicyError::PublicCreateAllowed, session)
-        } else if temporary_look_alike {
-            Self::Refused(SchemaPolicyError::TemporaryLookAlike, session)
-        } else if pinned_path.as_deref() == Some(path) {
+            Self::Refused(SchemaPolicyError::PublicCreateAllowed)
+        } else if pinned_path.as_deref() == Some(schema.search_path()) {
             Self::Pinned
         } else {
             Self::NotPinned
@@ -453,7 +322,6 @@ pub(crate) struct BoundedConnection<F> {
     guard: ConnectionCancellationGuard,
     deadline: Instant,
     schema: PostgresSchema,
-    tables: &'static [&'static str],
     family: PhantomData<fn() -> F>,
 }
 
@@ -467,7 +335,6 @@ impl<F: Family> BoundedConnection<F> {
         pool: &PgPool,
         config: PostgresConfig,
         schema: PostgresSchema,
-        tables: &'static [&'static str],
     ) -> Result<Self, F::Error> {
         let connection = timeout(config.pool_acquire_timeout(), pool.acquire())
             .await
@@ -477,16 +344,13 @@ impl<F: Family> BoundedConnection<F> {
             guard: ConnectionCancellationGuard::new(connection),
             deadline: Instant::now() + config.operation_timeout(),
             schema,
-            tables,
             family: PhantomData,
         })
     }
 
     /// Begins the transaction, then sets its server timeouts, checks the
-    /// limiter's schema and that the session holds no temporary look-alike of
-    /// its tables, and pins `search_path` to it, in one statement. A
-    /// [`BoundedTransaction`] therefore exists only once its path is pinned,
-    /// and a limiter table name resolves only in the schema.
+    /// limiter's schema and pins `search_path` to it in one statement. A
+    /// [`BoundedTransaction`] therefore exists only once its path is pinned.
     ///
     /// A failed check leaves the path unchanged and drops the transaction,
     /// which `SQLx` rolls back before the connection's next use.
@@ -513,28 +377,19 @@ impl<F: Family> BoundedConnection<F> {
                 .bind(lock_timeout)
                 .bind(self.schema.search_path())
                 .bind(self.schema.quoted())
-                .bind(self.tables)
                 .0
                 .fetch_one(&mut *inner),
         )
         .await?;
-        match SchemaCheck::read(&opened, self.schema.search_path())
+        match SchemaCheck::read(&opened, &self.schema)
             .map_err(|error| ConnectionOutcome::Reusable(F::failed_before_commit(error)))?
         {
             SchemaCheck::Pinned => Ok(BoundedTransaction {
                 inner,
                 deadline,
-                schema: self.schema.clone(),
-                tables: self.tables,
                 family: PhantomData,
             }),
-            // A look-alike that was there before this transaction survives
-            // its rollback, so the session would refuse every later
-            // operation: retire it instead, whichever check is reported.
-            SchemaCheck::Refused(error, Session::HoldsLookAlike) => {
-                Err(ConnectionOutcome::MustClose(F::invalid_schema(error)))
-            }
-            SchemaCheck::Refused(error, Session::Clean) => {
+            SchemaCheck::Refused(error) => {
                 Err(ConnectionOutcome::Reusable(F::invalid_schema(error)))
             }
             SchemaCheck::NotPinned => Err(ConnectionOutcome::Reusable(F::schema_not_pinned())),
@@ -565,11 +420,6 @@ impl<F: Family> BoundedConnection<F> {
 pub(crate) struct BoundedTransaction<'c, F> {
     inner: Transaction<'c, Postgres>,
     deadline: Instant,
-    /// The schema whose path `begin` pinned, which every refresh confirms.
-    schema: PostgresSchema,
-    /// The limiter's tables, whose temporary look-alikes every refresh
-    /// refuses.
-    tables: &'static [&'static str],
     family: PhantomData<fn() -> F>,
 }
 
@@ -580,34 +430,18 @@ impl<F: Family> BoundedTransaction<'_, F> {
     ) -> Result<(), ConnectionOutcome<F::Error>> {
         let (statement_timeout, lock_timeout) = remaining_server_timeout_settings(self.deadline)
             .ok_or_else(|| ConnectionOutcome::Reusable(F::timed_out_before_commit(phase)))?;
-        let refreshed = before_commit::<F, _>(
+        before_commit::<F, _>(
             self.deadline,
             phase,
             SET_LOCAL_TIMEOUTS_SQL
                 .query()
                 .bind(statement_timeout)
                 .bind(lock_timeout)
-                .bind(self.tables)
                 .0
-                .fetch_one(&mut *self.inner),
+                .execute(&mut *self.inner),
         )
-        .await?;
-        // The previous statement could have fired a trigger that changed the
-        // path or created a temporary look-alike; confirm the pin before the
-        // next native statement or the commit.
-        let decoded = |error| ConnectionOutcome::Reusable(F::failed_before_commit(error));
-        let current_path: String = refreshed.try_get("current_path").map_err(decoded)?;
-        let temporary_look_alike: bool =
-            refreshed.try_get("temporary_look_alike").map_err(decoded)?;
-        if current_path != self.schema.search_path() {
-            Err(ConnectionOutcome::Reusable(F::schema_not_pinned()))
-        } else if temporary_look_alike {
-            Err(ConnectionOutcome::Reusable(F::invalid_schema(
-                SchemaPolicyError::TemporaryLookAlike,
-            )))
-        } else {
-            Ok(())
-        }
+        .await
+        .map(|_| ())
     }
 
     pub(crate) async fn execute(

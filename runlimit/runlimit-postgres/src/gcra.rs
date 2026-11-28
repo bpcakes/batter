@@ -27,9 +27,10 @@ use crate::{
 /// this SQL into their own migration stream; no fixed-window tables are needed.
 ///
 /// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` names only the schema the limiters
-/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
-/// with no temporary objects, so the tables are created where they read.
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
 pub const CREATE_RUNLIMIT_GCRA_SQL: &str =
     include_str!("../gcra-migrations/20260922000000_create_runlimit_gcra.sql");
 
@@ -43,9 +44,10 @@ pub const INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL: &str =
 /// [`PostgresGcraLimiter::migrate`] for cancellation-safe pooled migration.
 ///
 /// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` names only the schema the limiters
-/// take as their [`PostgresSchema`] (for example `SET search_path = "quotas"`),
-/// with no temporary objects, so the tables are created where they read.
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
@@ -92,7 +94,7 @@ impl PostgresGcraLimiter {
     /// (often `public`); a different schema starts from empty tables.
     pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool, schema, BundledHistory::Gcra),
+            base: PgLimiterBase::new(pool, schema),
         }
     }
 
@@ -128,18 +130,13 @@ impl PostgresGcraLimiter {
     ///
     /// # Errors
     /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
-    /// check, [`MigrateError::Migration`] for `SQLx` migration or acquisition
-    /// failures, and
-    /// [`MigrateError::SchemaChanged`] when the schema of that name was
-    /// renamed, dropped or replaced while the migration waited for `SQLx`'s
-    /// migration lock; then nothing was migrated. Releasing that lock failing
-    /// is [`MigrateError::LockNotReleased`], which keeps the migration's own
-    /// error too.
+    /// check, and [`MigrateError::Migration`] for `SQLx` migration or
+    /// acquisition failures.
     ///
     /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
     /// that error is now [`MigrateError::Migration`].
     pub async fn migrate(&self) -> Result<(), MigrateError> {
-        self.base.migrate().await
+        self.base.migrate(BundledHistory::Gcra).await
     }
 
     /// Checks and consumes one GCRA quota. Denials consume nothing.
