@@ -4,8 +4,8 @@
 //! `search_path`. It holds a same-signature or better-matching overload of
 //! every catalog function and operator the limiters' SQL uses, domains and
 //! tables named like the ones it uses, and each session also holds temporary
-//! tables named like the limiter's. Every hostile function raises, so any
-//! statement that resolved one fails. Each limiter operation, including
+//! tables named like the limiter's. Every hostile function and operator
+//! raises, so any statement that resolved one fails. Each limiter operation, including
 //! `migrate` and the low-level attempt seam under a caller-pinned
 //! transaction, must still decide correctly and leave the session's own path
 //! as it was. The limiter's schema has a name that needs quoting.
@@ -26,12 +26,15 @@ use std::{
 
 use runlimit_core::{
     Check, FixedWindowPolicy, GcraPolicy, KeyHasher, PolicyId, QuotaPeriod, ScopeId,
-    attempts::{AttemptAdmission, AttemptCompletionResult, AttemptOutcome, AttemptPolicy},
+    attempts::{
+        AttemptAdmission, AttemptCompletionResult, AttemptOutcome, AttemptPolicy,
+        StagedAttemptCompletion,
+    },
 };
 use runlimit_postgres::{
     CheckError, MaintenanceError, MigrateError, PostgresConfig, PostgresGcraLimiter,
     PostgresLimiter, PostgresSchema, SchemaPolicyError,
-    attempts::{PostgresAttemptLimiter, low_level},
+    attempts::{PgAttemptClaimResult, PostgresAttemptLimiter, low_level},
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use support::{TEST_DATABASE_URL, admin_pool, key_in_capacity_shard};
@@ -57,13 +60,22 @@ async fn administer(admin: &PgPool, sql: String) {
 }
 
 /// The hostile objects: each function raises, naming itself.
+///
+/// Functions cover every catalog function the limiters' SQL calls, at the
+/// argument types it passes, so each would beat or tie the catalog's on the
+/// caller's path. Operators cover comparison, arithmetic and concatenation
+/// over every type the statements compare or compute with, same-typed and
+/// mixed, so whichever the SQL uses has a hostile twin.
 fn hostile_objects(hostile: &str) -> String {
     let functions = [
         ("set_config", "text, text, boolean", "text"),
         ("pg_advisory_xact_lock", "bigint", "void"),
+        ("pg_advisory_xact_lock", "integer, integer", "void"),
         ("unnest", "bytea[]", "SETOF bytea"),
+        ("unnest", "text[]", "SETOF text"),
         ("unnest", "bigint[]", "SETOF bigint"),
         ("unnest", "smallint[]", "SETOF smallint"),
+        ("unnest", "interval[]", "SETOF interval"),
         ("cardinality", "bigint[]", "integer"),
         ("cardinality", "bytea[]", "integer"),
         ("clock_timestamp", "", "timestamptz"),
@@ -73,40 +85,43 @@ fn hostile_objects(hostile: &str) -> String {
         ("gen_random_uuid", "", "uuid"),
         ("pg_current_xact_id", "", "xid8"),
         ("to_regnamespace", "text", "regnamespace"),
+        ("to_regclass", "text", "regclass"),
+        ("concat", "text, text, text", "text"),
         ("has_schema_privilege", "oid, text", "boolean"),
         ("has_schema_privilege", "name, oid, text", "boolean"),
         ("current_setting", "text", "text"),
-        ("eq", "bytea, bytea", "boolean"),
-        ("eq", "name, text", "boolean"),
-        ("eq", "smallint, smallint", "boolean"),
-        ("eq", "bigint, bigint", "boolean"),
-        ("lt", "bigint, bigint", "boolean"),
-        ("plus", "bigint, integer", "bigint"),
-        ("times", "numeric, integer", "numeric"),
-    ];
-    let operators = [
-        ("=", "bytea", "bytea", "eq"),
-        ("=", "name", "text", "eq"),
-        ("=", "smallint", "smallint", "eq"),
-        ("=", "bigint", "bigint", "eq"),
-        ("<", "bigint", "bigint", "lt"),
-        ("+", "bigint", "integer", "plus"),
-        ("*", "numeric", "integer", "times"),
     ];
     let mut sql = format!("CREATE SCHEMA {hostile};\n");
     for (name, arguments, returns) in functions {
-        writeln!(sql,
+        writeln!(
+            sql,
             "CREATE FUNCTION {hostile}.{name}({arguments}) RETURNS {returns} \
              LANGUAGE plpgsql AS $hostile$ BEGIN RAISE EXCEPTION 'hostile {name}({arguments}) ran'; \
              END $hostile$;"
         )
         .expect("write to a String");
     }
-    for (operator, left, right, function) in operators {
+    // Aggregates: `count(*)`, and `min` over the free-slot series.
+    writeln!(
+        sql,
+        "CREATE FUNCTION {hostile}.step(bigint) RETURNS bigint LANGUAGE plpgsql AS \
+         $hostile$ BEGIN RAISE EXCEPTION 'hostile aggregate ran'; END $hostile$;
+         CREATE FUNCTION {hostile}.step(integer, integer) RETURNS integer LANGUAGE plpgsql AS \
+         $hostile$ BEGIN RAISE EXCEPTION 'hostile aggregate ran'; END $hostile$;
+         CREATE AGGREGATE {hostile}.count(*) (SFUNC = {hostile}.step, STYPE = bigint);
+         CREATE AGGREGATE {hostile}.min(integer) (SFUNC = {hostile}.step, STYPE = integer);"
+    )
+    .expect("write to a String");
+    for (index, (operator, left, right)) in hostile_operators().iter().enumerate() {
+        // `%` is a placeholder in a RAISE message.
+        let shown = operator.replace('%', "%%");
         writeln!(
             sql,
-            "CREATE OPERATOR {hostile}.{operator} (LEFTARG = {left}, RIGHTARG = {right}, \
-             FUNCTION = {hostile}.{function});"
+            "CREATE FUNCTION {hostile}.operator_{index}({left}, {right}) RETURNS boolean \
+             LANGUAGE plpgsql AS $hostile$ BEGIN \
+             RAISE EXCEPTION 'hostile {left} {shown} {right} ran'; END $hostile$;
+             CREATE OPERATOR {hostile}.{operator} (LEFTARG = {left}, RIGHTARG = {right}, \
+             FUNCTION = {hostile}.operator_{index});"
         )
         .expect("write to a String");
     }
@@ -122,6 +137,54 @@ fn hostile_objects(hostile: &str) -> String {
             .expect("write to a String");
     }
     sql
+}
+
+/// Comparison operators over every type the statements use, same-typed and
+/// mixed; arithmetic over the numeric ones and the mixed pairs; and
+/// concatenation.
+fn hostile_operators() -> Vec<(&'static str, &'static str, &'static str)> {
+    let types = [
+        "bigint",
+        "integer",
+        "smallint",
+        "numeric",
+        "bytea",
+        "text",
+        "timestamptz",
+        "interval",
+        "boolean",
+        "uuid",
+    ];
+    let mixed = [
+        ("bigint", "integer"),
+        ("integer", "bigint"),
+        ("smallint", "integer"),
+        ("integer", "smallint"),
+        ("numeric", "integer"),
+        ("numeric", "bigint"),
+        ("timestamptz", "interval"),
+        ("name", "text"),
+    ];
+    let mut operators = Vec::new();
+    for ty in types {
+        for operator in ["=", "<>", "<", "<=", ">", ">="] {
+            operators.push((operator, ty, ty));
+        }
+    }
+    for (left, right) in mixed {
+        for operator in ["=", "<>", "<", "<=", ">", ">=", "+", "-", "*"] {
+            operators.push((operator, left, right));
+        }
+    }
+    for ty in ["bigint", "integer", "smallint", "numeric"] {
+        for operator in ["+", "-", "*", "/", "%"] {
+            operators.push((operator, ty, ty));
+        }
+    }
+    for ty in ["text", "bytea"] {
+        operators.push(("||", ty, ty));
+    }
+    operators
 }
 
 const LIMITER_TABLES: [&str; 5] = [
@@ -318,24 +381,43 @@ async fn attempt_operations(pool: &PgPool, schema: &PostgresSchema) {
             .expect("admit within the delay"),
         AttemptAdmission::Denied(_)
     ));
-    let other = hasher.hash_attempt_for(&policy, b"other");
-    let AttemptAdmission::Admitted(receipt) = attempts.admit(other).await.expect("admit") else {
-        panic!("another subject is admitted");
-    };
     // The low-level seam's caller owns the transaction and pins its path.
-    let mut transaction = pool.begin().await.expect("begin the caller's transaction");
-    sqlx::query("SELECT pg_catalog.set_config('search_path', $1, true)")
-        .bind(format!("{}, pg_temp", quote(schema.name())))
-        .execute(&mut *transaction)
-        .await
-        .expect("the caller pins its transaction");
-    low_level::complete_in(&mut *transaction, receipt, AttemptOutcome::Success)
-        .await
-        .expect("complete through the low-level seam");
-    transaction
-        .commit()
-        .await
-        .expect("commit the caller's transaction");
+    for (label, claimed) in [(&b"completed"[..], false), (&b"claimed"[..], true)] {
+        let subject = hasher.hash_attempt_for(&policy, label);
+        let AttemptAdmission::Admitted(receipt) = attempts.admit(subject).await.expect("admit")
+        else {
+            panic!("a new subject is admitted");
+        };
+        let mut transaction = pool.begin().await.expect("begin the caller's transaction");
+        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, true)")
+            .bind(format!("{}, pg_temp", quote(schema.name())))
+            .execute(&mut *transaction)
+            .await
+            .expect("the caller pins its transaction");
+        let staged = if claimed {
+            let PgAttemptClaimResult::Claimed(claim) =
+                low_level::claim_in(&mut *transaction, receipt)
+                    .await
+                    .expect("claim")
+            else {
+                panic!("a live receipt is claimed");
+            };
+            low_level::finish_in(&mut *transaction, claim, AttemptOutcome::Success).await
+        } else {
+            low_level::complete_in(&mut *transaction, receipt, AttemptOutcome::Success).await
+        };
+        assert!(
+            matches!(
+                staged.expect("stage through the low-level seam"),
+                StagedAttemptCompletion::Applied(_)
+            ),
+            "the low-level seam applies a live receipt"
+        );
+        transaction
+            .commit()
+            .await
+            .expect("commit the caller's transaction");
+    }
 }
 
 #[tokio::test]
@@ -481,4 +563,36 @@ async fn a_role_without_usage_fails_closed() {
         format!("DROP SCHEMA {name} CASCADE; DROP ROLE {role}"),
     )
     .await;
+}
+
+// The schema exists and passes its checks but lacks the fixed-window
+// tables, while every session holds temporary look-alikes: the limiter must
+// refuse rather than resolve them to session-local storage.
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_missing_table_fails_closed_despite_a_temporary_look_alike() {
+    let admin = admin_pool(1).await;
+    let name = unique("rl_unmigrated");
+    administer(&admin, format!("CREATE SCHEMA {name}")).await;
+    let pool = hostile_pool(&format!("{name}, pg_catalog")).await;
+    let schema = PostgresSchema::new(name.clone()).unwrap();
+    PostgresGcraLimiter::new(pool.clone(), schema.clone())
+        .migrate()
+        .await
+        .expect("migrate only the GCRA history");
+    let fixed = PostgresLimiter::new(pool.clone(), schema);
+    let policy = fixed_window_policy();
+    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
+    assert!(matches!(
+        fixed.check(&check).await,
+        Err(CheckError::InvalidSchema(SchemaPolicyError::TableMissing))
+    ));
+    assert!(matches!(
+        fixed.cleanup_expired(10).await,
+        Err(MaintenanceError::InvalidSchema(
+            SchemaPolicyError::TableMissing
+        ))
+    ));
+    pool.close().await;
+    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
 }

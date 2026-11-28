@@ -212,7 +212,7 @@ impl PostgresLimiter {
     /// (often `public`); a different schema starts from empty tables.
     pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool, schema),
+            base: PgLimiterBase::new(pool, schema, BundledHistory::FixedWindow),
         }
     }
 
@@ -265,7 +265,7 @@ impl PostgresLimiter {
     /// [`MigrateError::Migration`] when migration metadata cannot be read or
     /// `PostgreSQL` rejects a migration.
     pub async fn migrate(&self) -> Result<(), MigrateError> {
-        self.base.migrate(BundledHistory::FixedWindow).await
+        self.base.migrate().await
     }
 
     /// Checks and, when allowed, consumes one fixed-window quota.

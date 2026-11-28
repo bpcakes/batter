@@ -116,7 +116,7 @@ impl PostgresAttemptLimiter {
     /// (often `public`); a different schema starts from empty tables.
     pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool, schema),
+            base: PgLimiterBase::new(pool, schema, BundledHistory::Attempts),
         }
     }
     /// Sets timeouts and the operational per-shard row bound.
@@ -174,7 +174,7 @@ impl PostgresAttemptLimiter {
     /// check, and [`MigrateError::Migration`] for database or migration
     /// errors.
     pub async fn migrate(&self) -> Result<(), MigrateError> {
-        self.base.migrate(BundledHistory::Attempts).await
+        self.base.migrate().await
     }
     fn observe(&self, event: AttemptObservation) {
         if let Some(observer) = self.base.observer() {

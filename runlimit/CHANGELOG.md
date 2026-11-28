@@ -91,9 +91,10 @@ The format is based on [Keep a Changelog], and this project adheres to
   ```
 
   A transaction's first statement sets its timeouts, checks that the schema
-  exists, that the limiter's role holds `USAGE` on it and that `PUBLIC` does
-  not hold `CREATE` on it, and only then sets `search_path` to
-  `"<schema>", pg_temp`. Functions, operators, types and tables then resolve
+  exists, that the limiter's role holds `USAGE` on it, that `PUBLIC` does not
+  hold `CREATE` on it and that it holds the limiter's tables, and only then
+  sets `search_path` to `"<schema>", pg_temp`, so a missing table cannot
+  resolve to a session's temporary one. Functions, operators, types and tables then resolve
   only in `pg_catalog` and the schema, so an object another role creates
   elsewhere on the pool's path, such as an exact-typed `unnest(bytea[])` or
   `*(numeric, integer)` overload that beats the catalog's, or a table named
@@ -147,7 +148,8 @@ The format is based on [Keep a Changelog], and this project adheres to
   `generate_series`, `has_schema_privilege`, `min`, `pg_current_xact_id`,
   `to_regnamespace` and `unnest`.
 - **Breaking:** a check, cleanup or migration whose schema is missing, lacks
-  `USAGE` for the limiter's role or lets `PUBLIC` create objects in it fails
+  `USAGE` for the limiter's role or lets `PUBLIC` create objects in it, and a
+  check or cleanup whose schema lacks one of the limiter's tables, fails
   before any work, with `CheckError::InvalidSchema`,
   `MaintenanceError::InvalidSchema` or `MigrateError::InvalidSchema`, each
   carrying a `SchemaPolicyError` (`batter-39wm.4`). A database created before
@@ -164,9 +166,29 @@ The format is based on [Keep a Changelog], and this project adheres to
   The refusal consumes no quota and removes no rows. An operator may match
   its log text, `PostgreSQL rate-limit check refused the limiter schema; quota
   was not consumed`, and its source, `PUBLIC may create objects in the limiter
-  schema`, `the limiter schema does not exist` or `the limiter role lacks USAGE
-  on the limiter schema`. `CREATE` granted to an individual untrusted role is
-  not detected and remains the deployment's responsibility.
+  schema`, `the limiter schema does not exist`, `the limiter role lacks USAGE
+  on the limiter schema` or `a limiter table is missing from the limiter
+  schema`. `CREATE` granted to an individual untrusted role is
+  not detected and remains the deployment's responsibility. Revoking `CREATE`
+  does not remove what other roles already created: before trusting a schema
+  that `PUBLIC` could write to, audit what it holds and drop the objects an
+  untrusted role owns, or move the limiter's tables to a new schema:
+
+  ```sql
+  -- Objects in the schema that the limiter's owning role does not own.
+  SELECT 'function' AS kind, p.oid::regprocedure::text AS object,
+         pg_get_userbyid(p.proowner) AS owner
+  FROM pg_proc AS p WHERE p.pronamespace = 'public'::regnamespace
+  UNION ALL
+  SELECT 'operator', o.oid::regoperator::text, pg_get_userbyid(o.oprowner)
+  FROM pg_operator AS o WHERE o.oprnamespace = 'public'::regnamespace
+  UNION ALL
+  SELECT 'type', t.oid::regtype::text, pg_get_userbyid(t.typowner)
+  FROM pg_type AS t WHERE t.typnamespace = 'public'::regnamespace
+  UNION ALL
+  SELECT 'relation', c.oid::regclass::text, pg_get_userbyid(c.relowner)
+  FROM pg_class AS c WHERE c.relnamespace = 'public'::regnamespace;
+  ```
 - **Breaking:** `CheckError` and `MaintenanceError` gain an
   `InvalidSchema(SchemaPolicyError)` variant, and each limiter's `migrate`
   returns `runlimit_postgres::MigrateError` instead of

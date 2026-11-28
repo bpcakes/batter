@@ -44,6 +44,10 @@ disallowed-methods = [
     { path = "sqlx::migrate::Migrator::undo", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
     { path = "sqlx::migrate::Migrator::dangerous_set_table_name", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
     { path = "sqlx::migrate::Migrator::create_schema", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrator::skip", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::apply", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::revert", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::skip", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
 ]
 disallowed-types = [
     { path = "sqlx::AssertSqlSafe", reason = "it makes SQL text acceptable to sqlx" },

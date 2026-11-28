@@ -14,10 +14,12 @@ use thiserror::Error;
 /// `search_path` the pool's sessions use. [`PostgresLimiter::migrate`]
 /// installs the tables here under the same path.
 ///
-/// The schema must exist, the limiter's role must hold `USAGE` on it, and
-/// `PUBLIC` must not hold `CREATE` on it: an object created there by any role
+/// The schema must exist, the limiter's role must hold `USAGE` on it,
+/// `PUBLIC` must not hold `CREATE` on it, and it must hold the tables the
+/// limiter's migration history installs: an object created there by any role
 /// could otherwise replace a catalog function or operator for the limiter's
-/// queries. Each operation checks this before it does any work and fails with
+/// queries, and a missing table could resolve to a session's temporary
+/// table. Each operation checks this before it does any work and fails with
 /// [`SchemaPolicyError`]. Granting `CREATE` on the schema to an individual
 /// untrusted role is the deployment's responsibility; that cannot be told
 /// apart from a trusted migration role.
@@ -123,6 +125,11 @@ pub enum SchemaPolicyError {
     /// `REVOKE CREATE ON SCHEMA <schema> FROM PUBLIC`.
     #[error("PUBLIC may create objects in the limiter schema")]
     PublicCreateAllowed,
+    /// A table the limiter's migration history installs is missing from the
+    /// schema, so it could resolve to a session's temporary table instead.
+    /// Run the limiter's `migrate` in this schema first.
+    #[error("a limiter table is missing from the limiter schema")]
+    TableMissing,
 }
 
 /// A schema for unit tests whose pools never connect.

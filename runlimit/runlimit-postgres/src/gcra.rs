@@ -81,7 +81,7 @@ impl PostgresGcraLimiter {
     /// (often `public`); a different schema starts from empty tables.
     pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool, schema),
+            base: PgLimiterBase::new(pool, schema, BundledHistory::Gcra),
         }
     }
 
@@ -120,7 +120,7 @@ impl PostgresGcraLimiter {
     /// check, and [`MigrateError::Migration`] for `SQLx` migration or
     /// acquisition failures.
     pub async fn migrate(&self) -> Result<(), MigrateError> {
-        self.base.migrate(BundledHistory::Gcra).await
+        self.base.migrate().await
     }
 
     /// Checks and consumes one GCRA quota. Denials consume nothing.

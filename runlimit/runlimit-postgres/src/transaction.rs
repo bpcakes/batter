@@ -120,6 +120,7 @@ impl SchemaCheck {
         let missing: bool = row.try_get("schema_missing")?;
         let has_usage: bool = row.try_get("has_usage")?;
         let public_can_create: bool = row.try_get("public_can_create")?;
+        let tables_present: bool = row.try_get("tables_present")?;
         let pinned_path: Option<String> = row.try_get("pinned_path")?;
         Ok(if missing {
             Self::Refused(SchemaPolicyError::Missing)
@@ -127,6 +128,8 @@ impl SchemaCheck {
             Self::Refused(SchemaPolicyError::UsageDenied)
         } else if public_can_create {
             Self::Refused(SchemaPolicyError::PublicCreateAllowed)
+        } else if !tables_present {
+            Self::Refused(SchemaPolicyError::TableMissing)
         } else if pinned_path.as_deref() == Some(schema.search_path()) {
             Self::Pinned
         } else {
@@ -322,6 +325,7 @@ pub(crate) struct BoundedConnection<F> {
     guard: ConnectionCancellationGuard,
     deadline: Instant,
     schema: PostgresSchema,
+    tables: &'static [&'static str],
     family: PhantomData<fn() -> F>,
 }
 
@@ -335,6 +339,7 @@ impl<F: Family> BoundedConnection<F> {
         pool: &PgPool,
         config: PostgresConfig,
         schema: PostgresSchema,
+        tables: &'static [&'static str],
     ) -> Result<Self, F::Error> {
         let connection = timeout(config.pool_acquire_timeout(), pool.acquire())
             .await
@@ -344,13 +349,15 @@ impl<F: Family> BoundedConnection<F> {
             guard: ConnectionCancellationGuard::new(connection),
             deadline: Instant::now() + config.operation_timeout(),
             schema,
+            tables,
             family: PhantomData,
         })
     }
 
     /// Begins the transaction, then sets its server timeouts, checks the
-    /// limiter's schema and pins `search_path` to it in one statement. A
-    /// [`BoundedTransaction`] therefore exists only once its path is pinned.
+    /// limiter's schema and its tables and pins `search_path` to it in one
+    /// statement. A [`BoundedTransaction`] therefore exists only once its path
+    /// is pinned, and no table resolves to a temporary one in its place.
     ///
     /// A failed check leaves the path unchanged and drops the transaction,
     /// which `SQLx` rolls back before the connection's next use.
@@ -377,6 +384,7 @@ impl<F: Family> BoundedConnection<F> {
                 .bind(lock_timeout)
                 .bind(self.schema.search_path())
                 .bind(self.schema.quoted())
+                .bind(self.tables)
                 .0
                 .fetch_one(&mut *inner),
         )

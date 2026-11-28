@@ -30,4 +30,17 @@ fn builder() -> sqlx::QueryBuilder<Postgres> {
 fn migrator(pool: &PgPool, migrator: &sqlx::migrate::Migrator) {
     #[expect(clippy::disallowed_methods, reason = "probe: a migration run")]
     let _ = migrator.run(pool);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "probe: marking migrations applied"
+    )]
+    let _ = migrator.skip(pool, None);
+}
+
+fn direct_migration(connection: &mut sqlx::PgConnection, migration: &sqlx::migrate::Migration) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "probe: a migration applied directly"
+    )]
+    let _ = sqlx::migrate::Migrate::apply(connection, "_sqlx_migrations", migration);
 }

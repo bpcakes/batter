@@ -20,6 +20,7 @@ use crate::{
 pub(crate) struct PgLimiterBase<O: ?Sized> {
     pool: PgPool,
     schema: PostgresSchema,
+    history: BundledHistory,
     config: PostgresConfig,
     observer: Option<Arc<O>>,
 }
@@ -29,6 +30,7 @@ impl<O: ?Sized> Clone for PgLimiterBase<O> {
         Self {
             pool: self.pool.clone(),
             schema: self.schema.clone(),
+            history: self.history,
             config: self.config,
             observer: self.observer.clone(),
         }
@@ -36,10 +38,11 @@ impl<O: ?Sized> Clone for PgLimiterBase<O> {
 }
 
 impl<O: ?Sized> PgLimiterBase<O> {
-    pub(crate) const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
+    pub(crate) const fn new(pool: PgPool, schema: PostgresSchema, history: BundledHistory) -> Self {
         Self {
             pool,
             schema,
+            history,
             config: PostgresConfig::new(),
             observer: None,
         }
@@ -92,8 +95,8 @@ impl<O: ?Sized> PgLimiterBase<O> {
         clippy::disallowed_methods,
         reason = "the one place the bundled migrations run"
     )]
-    pub(crate) async fn migrate(&self, history: BundledHistory) -> Result<(), MigrateError> {
-        let bundled = match history {
+    pub(crate) async fn migrate(&self) -> Result<(), MigrateError> {
+        let bundled = match self.history {
             BundledHistory::FixedWindow => &crate::MIGRATOR,
             BundledHistory::Gcra => &crate::GCRA_MIGRATOR,
             BundledHistory::Attempts => &crate::attempts::ATTEMPTS_MIGRATOR,
@@ -122,13 +125,25 @@ impl<O: ?Sized> PgLimiterBase<O> {
     pub(crate) async fn check_connection(
         &self,
     ) -> Result<BoundedConnection<transaction::Check>, CheckError> {
-        BoundedConnection::acquire(&self.pool, self.config, self.schema.clone()).await
+        BoundedConnection::acquire(
+            &self.pool,
+            self.config,
+            self.schema.clone(),
+            self.history.tables(),
+        )
+        .await
     }
 
     pub(crate) async fn maintenance_connection(
         &self,
     ) -> Result<BoundedConnection<transaction::Maintenance>, MaintenanceError> {
-        BoundedConnection::acquire(&self.pool, self.config, self.schema.clone()).await
+        BoundedConnection::acquire(
+            &self.pool,
+            self.config,
+            self.schema.clone(),
+            self.history.tables(),
+        )
+        .await
     }
 }
 
@@ -139,6 +154,18 @@ pub(crate) enum BundledHistory {
     FixedWindow,
     Gcra,
     Attempts,
+}
+
+impl BundledHistory {
+    /// The tables this history installs, which every one of its limiter's
+    /// transactions requires in the limiter's schema.
+    pub(crate) const fn tables(self) -> &'static [&'static str] {
+        match self {
+            Self::FixedWindow => &["runlimit_fixed_windows", "runlimit_capacity_shards"],
+            Self::Gcra => &["runlimit_gcra", "runlimit_gcra_shards"],
+            Self::Attempts => &["runlimit_attempts"],
+        }
+    }
 }
 
 /// Quota limiters report through the backend-neutral [`Observer`]. Callbacks
