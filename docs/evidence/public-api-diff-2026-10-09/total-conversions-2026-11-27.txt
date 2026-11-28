@@ -1,7 +1,8 @@
 batter-39wm.5 public API surface check, 2026-11-27
 
-Before: weed/runlimit-catalog-sql-39wm.4 (the stacked base of this change)
-After: weed/runlimit-total-conversions-39wm.5
+Before: ed00cdb1 (weed/runlimit-catalog-sql-39wm.4, the stacked base of this change)
+After: d1d20d2f (weed/runlimit-total-conversions-39wm.5, the commit before this
+record), regenerated 2026-11-28 after the restack onto #135's design-6 tip
 Toolchain: nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p <package> --lib --all-features --locked --
@@ -20,5 +21,5 @@ runlimit-postgres and runlimit-memory are unchanged.
 + ADDED   method runlimit_core::Capacity::get_i64
 + ADDED   method runlimit_core::Check::cost_i64
 + ADDED   method runlimit_core::QuotaPeriod::millis_i64
-## runlimit-postgres: 183 -> 183 entries; 0 removed, 0 added
+## runlimit-postgres: 227 -> 227 entries; 0 removed, 0 added
 ## runlimit-memory: 156 -> 156 entries; 0 removed, 0 added
