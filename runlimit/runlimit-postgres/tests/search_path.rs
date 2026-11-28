@@ -140,7 +140,8 @@ fn hostile_objects(hostile: &str) -> String {
 }
 
 /// Comparison operators over every type the statements use, same-typed and
-/// mixed; arithmetic over the numeric ones and the mixed pairs; and
+/// mixed; arithmetic over the numeric ones and the mixed pairs; the
+/// difference of two timestamps, which a fixed window's renewal takes; and
 /// concatenation.
 fn hostile_operators() -> Vec<(&'static str, &'static str, &'static str)> {
     let types = [
@@ -181,6 +182,7 @@ fn hostile_operators() -> Vec<(&'static str, &'static str, &'static str)> {
             operators.push((operator, ty, ty));
         }
     }
+    operators.push(("-", "timestamptz", "timestamptz"));
     for ty in ["text", "bytea"] {
         operators.push(("||", ty, ty));
     }
@@ -329,6 +331,28 @@ async fn fixed_window_operations(pool: &PgPool, schema: &PostgresSchema) {
             .await
             .expect("denied check")
             .permits_request()
+    );
+    // Move the stored window into the past, so the next check renews it,
+    // which takes the difference of its two timestamps.
+    let admin = admin_pool(1).await;
+    administer(
+        &admin,
+        format!(
+            "UPDATE {}.runlimit_fixed_windows \
+             SET window_started_at = window_started_at - interval '1 day', \
+                 window_expires_at = window_expires_at - interval '1 day'",
+            quote(schema.name())
+        ),
+    )
+    .await;
+    admin.close().await;
+    assert!(
+        fixed
+            .check(&check)
+            .await
+            .expect("renewed check")
+            .permits_request(),
+        "an expired window is renewed"
     );
     let batch = [Check::new(
         key_in_capacity_shard(&policy, 2, 2).bind(&policy),
