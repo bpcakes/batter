@@ -127,8 +127,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   schema dropped, renamed or replaced meanwhile is refused with
   `MigrateError::SchemaChanged` and nothing is migrated; it releases the lock
   before returning, a hold an earlier borrower left on the pooled session
-  included: `pg_advisory_unlock_all` runs before the lock is taken and again
-  after the migration, since session advisory locks are reentrant. It now closes that
+  included: `pg_advisory_unlock_all` runs first, before any other statement,
+  and again after the migration, since session advisory locks are
+  reentrant. It now closes that
   connection after every outcome, as
   `PostgresAttemptLimiter::migrate` used to, since the session keeps that
   path. The operational statements also name catalog functions and casts by
@@ -145,7 +146,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   caller's connection and cannot tell databases apart, so run them on a
   connection of the issuing limiter's pool. A session found
   holding a temporary look-alike when a transaction opens is retired, not
-  returned to the pool, since the look-alike would outlive the rollback. Multi-array `unnest(a, b)` is
+  returned to the pool, since the look-alike would outlive the rollback,
+  even when another failing check, such as a missing schema, is the one
+  reported. Multi-array `unnest(a, b)` is
   spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its
   documented equivalent. Every operational statement lives in one private,
   closed `Statement` enum, and the package's `clippy.toml` keeps sqlx's

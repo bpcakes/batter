@@ -128,7 +128,7 @@ where
             path: path.to_owned(),
             relations,
         }),
-        SchemaCheck::Refused(error) => Pinning::Refused(error),
+        SchemaCheck::Refused(error, _) => Pinning::Refused(error),
         SchemaCheck::NotPinned => Pinning::NotPinned,
     })
 }
@@ -220,10 +220,20 @@ pub(crate) async fn unlock_all(connection: &mut PgConnection) -> Result<(), sqlx
 pub(crate) enum SchemaCheck {
     /// Every check passed and `search_path` now names only the schema.
     Pinned,
-    /// A check failed, so `search_path` was left as it was.
-    Refused(SchemaPolicyError),
+    /// A check failed, so `search_path` was left as it was. The error is the
+    /// first failing check; the session's look-alike state is read whichever
+    /// check failed.
+    Refused(SchemaPolicyError, Session),
     /// Every check passed, yet the pin reported another value.
     NotPinned,
+}
+
+/// Whether a refused check's session holds a temporary look-alike of a
+/// limiter table, which survives the transaction's rollback.
+#[derive(Clone, Copy)]
+pub(crate) enum Session {
+    Clean,
+    HoldsLookAlike,
 }
 
 impl SchemaCheck {
@@ -235,14 +245,19 @@ impl SchemaCheck {
         let public_can_create: bool = row.try_get("public_can_create")?;
         let temporary_look_alike: bool = row.try_get("temporary_look_alike")?;
         let pinned_path: Option<String> = row.try_get("pinned_path")?;
+        let session = if temporary_look_alike {
+            Session::HoldsLookAlike
+        } else {
+            Session::Clean
+        };
         Ok(if missing {
-            Self::Refused(SchemaPolicyError::Missing)
+            Self::Refused(SchemaPolicyError::Missing, session)
         } else if !has_usage {
-            Self::Refused(SchemaPolicyError::UsageDenied)
+            Self::Refused(SchemaPolicyError::UsageDenied, session)
         } else if public_can_create {
-            Self::Refused(SchemaPolicyError::PublicCreateAllowed)
+            Self::Refused(SchemaPolicyError::PublicCreateAllowed, session)
         } else if temporary_look_alike {
-            Self::Refused(SchemaPolicyError::TemporaryLookAlike)
+            Self::Refused(SchemaPolicyError::TemporaryLookAlike, session)
         } else if pinned_path.as_deref() == Some(path) {
             Self::Pinned
         } else {
@@ -515,13 +530,11 @@ impl<F: Family> BoundedConnection<F> {
             }),
             // A look-alike that was there before this transaction survives
             // its rollback, so the session would refuse every later
-            // operation: retire it instead.
-            SchemaCheck::Refused(SchemaPolicyError::TemporaryLookAlike) => {
-                Err(ConnectionOutcome::MustClose(F::invalid_schema(
-                    SchemaPolicyError::TemporaryLookAlike,
-                )))
+            // operation: retire it instead, whichever check is reported.
+            SchemaCheck::Refused(error, Session::HoldsLookAlike) => {
+                Err(ConnectionOutcome::MustClose(F::invalid_schema(error)))
             }
-            SchemaCheck::Refused(error) => {
+            SchemaCheck::Refused(error, Session::Clean) => {
                 Err(ConnectionOutcome::Reusable(F::invalid_schema(error)))
             }
             SchemaCheck::NotPinned => Err(ConnectionOutcome::Reusable(F::schema_not_pinned())),

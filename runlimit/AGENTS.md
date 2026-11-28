@@ -221,8 +221,11 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   schema's identity (`MigrateError::SchemaChanged` otherwise); the migrator
   runs without locking again, and the connection always closes. Session
   advisory locks are reentrant and a pooled session may carry a hold an
-  earlier borrower left, so `migrate` runs `pg_advisory_unlock_all` before it
-  takes the lock and again before it returns, on every exit. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
+  earlier borrower left, so `migrate` runs `pg_advisory_unlock_all` first,
+  before any other statement, and again before it returns, on every exit. A
+  transaction whose opening finds a temporary look-alike retires its session
+  whichever failing check it reports, since the look-alike outlives the
+  rollback. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
   transaction and returns a `TransactionPin`; `confirm_in` runs
   `CHECK_PIN_SQL` after the caller's own SQL. These statements run under the
   caller's path, so they call only `pg_catalog`-qualified functions and use

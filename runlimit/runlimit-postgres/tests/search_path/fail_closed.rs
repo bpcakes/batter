@@ -439,3 +439,49 @@ async fn a_session_left_with_a_look_alike_is_retired() {
         "the retired session's look-alike is gone"
     );
 }
+
+// The session is retired for its look-alike even when another check fails
+// first and is the one reported, so a limiter of the same family on a valid
+// schema does not inherit it.
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_look_alike_session_is_retired_whichever_check_fails() {
+    let admin = admin_pool(1).await;
+    let name = unique("rl_retired_missing");
+    administer(&admin, format!("CREATE SCHEMA {name}")).await;
+    let schema = PostgresSchema::new(name.clone()).unwrap();
+    PostgresLimiter::new(admin.clone(), schema.clone())
+        .migrate()
+        .await
+        .expect("migrate the fixed-window history");
+    let pool = session_pool(&format!("{name}, pg_catalog"), "").await;
+    sqlx::raw_sql("CREATE TEMPORARY TABLE runlimit_fixed_windows (decoy integer)")
+        .execute(&pool)
+        .await
+        .expect("an earlier borrower leaves a look-alike");
+    let missing = PostgresSchema::new(unique("rl_retired_absent")).unwrap();
+    let policy = fixed_window_policy();
+    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
+    let refused = PostgresLimiter::new(pool.clone(), missing)
+        .with_config(config())
+        .check(&check)
+        .await;
+    let next = PostgresLimiter::new(pool.clone(), schema)
+        .with_config(config())
+        .check(&check)
+        .await;
+    pool.close().await;
+    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
+    assert!(
+        matches!(
+            refused,
+            Err(CheckError::InvalidSchema(SchemaPolicyError::Missing))
+        ),
+        "the missing schema is the reported check: {refused:?}"
+    );
+    assert!(
+        next.expect("the next check gets a fresh session")
+            .permits_request(),
+        "the retired session's look-alike is gone"
+    );
+}

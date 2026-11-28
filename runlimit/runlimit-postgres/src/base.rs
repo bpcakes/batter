@@ -111,15 +111,15 @@ impl<O: ?Sized> PgLimiterBase<O> {
             BundledHistory::Attempts => &crate::attempts::ATTEMPTS_MIGRATOR,
         };
         let mut connection = ConnectionCancellationGuard::new(self.pool.acquire().await?);
-        // A pooled session may hold temporary objects, which PostgreSQL would
-        // search ahead of the catalog for type and relation names; the session
-        // closes afterwards anyway.
-        transaction::discard_temp(connection.connection()).await?;
-        // It may also hold session advisory locks an earlier borrower left,
-        // SQLx's migration lock among them, and those are reentrant: release
-        // every one now, so no exit leaves another migrator waiting on this
-        // session until its close runs on a background task.
+        // A pooled session may hold session advisory locks an earlier borrower
+        // left, SQLx's migration lock among them, and those are reentrant:
+        // release every one before any other statement, so no exit leaves
+        // another migrator waiting on this session until its close runs on a
+        // background task. The session closes afterwards anyway.
         transaction::unlock_all(connection.connection()).await?;
+        // It may also hold temporary objects, which PostgreSQL would search
+        // ahead of the catalog for type and relation names.
+        transaction::discard_temp(connection.connection()).await?;
         // The session's path is the schema alone, so if the schema
         // disappears while the migrator waits for its lock, PostgreSQL has
         // nowhere to create objects and fails instead of using `pg_temp`.

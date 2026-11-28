@@ -608,8 +608,11 @@ uses the explicitly low-level PostgreSQL seam:
 1. `pin_in(executor, &schema)` checks the schema of the limiter that issued
    the receipt on the transaction, which must be one of that limiter's
    pool's connections, and pins its `search_path`, returning a
-   `TransactionPin`; neither `claim_in` nor `finish_in` checks the path or
-   the database itself.
+   `TransactionPin`. `claim_in`, `finish_in` and `complete_in` only compare
+   the path's text with the receipt's pinned path and report `Stale` on a
+   mismatch, even for a live lease whose table the path still finds; they do
+   not check the schema's policy, temporary look-alikes or the database,
+   which only `pin_in` and `confirm_in` check.
 2. `claim_in(executor, receipt)` locks and validates the live reservation,
    then `confirm_in(executor, &pin)` again, since the claim's `UPDATE` can fire
    triggers, before any application SQL.
