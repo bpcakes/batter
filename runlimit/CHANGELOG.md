@@ -136,7 +136,8 @@ The format is based on [Keep a Changelog], and this project adheres to
   pins its path, and `confirm_in` confirms that pin after the claim and after
   the caller's own SQL. A `PgAttemptReceipt` now names the schema that issued
   it, and a limiter for another schema reports it `Stale`, as do
-  `low_level::claim_in` and `complete_in` under another schema's pin. A session found
+  `low_level::claim_in` and `complete_in` under the pin of another schema
+  that holds the attempt table. A session found
   holding a temporary look-alike when a transaction opens is retired, not
   returned to the pool, since the look-alike would outlive the rollback. Multi-array `unnest(a, b)` is
   spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its
@@ -261,7 +262,27 @@ The format is based on [Keep a Changelog], and this project adheres to
   low_level::confirm_in(&mut *transaction, &pin).await?;
   // ... the application's writes ...
   low_level::confirm_in(&mut *transaction, &pin).await?;
-  low_level::finish_in(&mut *transaction, claim, outcome).await?;
+  match low_level::finish_in(&mut *transaction, claim, outcome).await? {
+      StagedAttemptCompletion::Applied(_) => transaction.commit().await?,
+      // Not settled: roll back the application's writes with it.
+      StagedAttemptCompletion::Stale => transaction.rollback().await?,
+  }
+  ```
+
+  A direct completion pins first too; it needs no `confirm_in`, since no
+  other SQL runs before it:
+
+  ```rust
+  // Before
+  let mut transaction = pool.begin().await?;
+  low_level::complete_in(&mut *transaction, receipt, outcome).await?;
+  // After
+  let mut transaction = pool.begin().await?;
+  let _pin = low_level::pin_in(&mut *transaction, &schema).await?;
+  match low_level::complete_in(&mut *transaction, receipt, outcome).await? {
+      StagedAttemptCompletion::Applied(_) => transaction.commit().await?,
+      StagedAttemptCompletion::Stale => transaction.rollback().await?,
+  }
   ```
 
 - **Breaking:** `CheckError` and `MaintenanceError` gain an

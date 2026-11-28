@@ -6,7 +6,9 @@
 //! transaction's `search_path` to the limiter's schema. After [`claim_in`] and
 //! after the owner's own SQL, call [`confirm_in`] before the next of these
 //! functions. A receipt matches only under its own schema's pin: pinned to
-//! another schema, `claim_in` and `complete_in` report it stale.
+//! another schema that holds the attempt table, `claim_in` and `complete_in`
+//! report it stale; pinned to one without it, they fail as PostgreSQL reports
+//! the missing table.
 //! Their catalog functions are still named by their `pg_catalog` names.
 //! The owner must reject stale completion, rollback on every error/cancellation,
 //! and publish application output only after acknowledged commit. Claim before

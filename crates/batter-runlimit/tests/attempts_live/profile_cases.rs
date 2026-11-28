@@ -182,6 +182,54 @@ async fn look_alike_created_by_the_claim_prevents_the_decision() {
     f.close().await;
 }
 
+// A trigger the finishing UPDATE fires, which clears the lease token, can
+// create a look-alike after the last confirmation before it; the runner
+// confirms again after the finish, so nothing commits.
+#[tokio::test]
+#[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
+async fn look_alike_created_by_the_finish_prevents_the_commit() {
+    let f = ProfileFixture::new().await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION shadow_finish() RETURNS trigger LANGUAGE plpgsql AS $body$
+         BEGIN CREATE TEMPORARY TABLE IF NOT EXISTS runlimit_attempts (decoy integer); RETURN NEW; END $body$;
+         CREATE TRIGGER shadow_finish AFTER UPDATE ON runlimit_attempts
+         FOR EACH ROW WHEN (NEW.lease_token IS NULL) EXECUTE FUNCTION shadow_finish();",
+    )
+    .execute(f.migration.pool())
+    .await
+    .unwrap();
+    let decisions = AtomicUsize::new(0);
+    let result = f
+        .runner()
+        .run(
+            &context(3000),
+            f.subject("finish-look-alike"),
+            |_| async { Ok::<_, Infallible>(()) },
+            async |sql, ()| {
+                decisions.fetch_add(1, Ordering::SeqCst);
+                sqlx::query("INSERT INTO events(kind) VALUES ('must-rollback')")
+                    .execute(sql.executor())
+                    .await?;
+                Ok::<Authentication<(), ()>, sqlx::Error>(Authentication::Accepted(()))
+            },
+        )
+        .await;
+    let refused = match &result {
+        Err(AttemptError::Atomic(PgAtomicError::Rejected(PgScopeError::Application(
+            AttemptWriteError::Storage(sqlx::Error::Configuration(source)),
+        )))) => source.downcast_ref::<SchemaPolicyError>().copied(),
+        _ => None,
+    };
+    assert_eq!(
+        refused,
+        Some(SchemaPolicyError::TemporaryLookAlike),
+        "the runner refuses after the finish: {result:?}"
+    );
+    assert_eq!(decisions.load(Ordering::SeqCst), 1, "the decision ran once");
+    assert_eq!(f.events().await.len(), 1, "only admission audit committed");
+    f.close().await;
+}
+
 // The profile stays intact, so only the runner's confirmation after the
 // decision can refuse a temporary look-alike the decision created.
 #[tokio::test]

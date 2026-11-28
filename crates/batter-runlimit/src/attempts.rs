@@ -390,6 +390,14 @@ impl AttemptRunner {
                                         return Err(AttemptWriteError::Stale);
                                     }
                                 };
+                            // The finish UPDATE can fire triggers too; confirm
+                            // the pin before handing the output to the commit.
+                            runlimit_postgres::attempts::low_level::confirm_in(
+                                sql.executor(),
+                                &pin,
+                            )
+                            .await
+                            .map_err(AttemptWriteError::Storage)?;
                             Ok(AttemptCompletionOutput {
                                 authentication,
                                 completion,
