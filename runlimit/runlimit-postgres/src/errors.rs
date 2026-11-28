@@ -268,11 +268,10 @@ pub enum MigrateError {
     /// `SQLx` could not read the migration history or apply a migration.
     #[error(transparent)]
     Migration(#[from] sqlx::migrate::MigrateError),
-    /// The migration ran, but afterwards the schema of that name was another
-    /// one, renamed or recreated while the migrator waited for its lock, or
-    /// no longer passed its check. Where the migration's changes landed is
-    /// unknown: check the schema and migrate again.
-    #[error("the limiter schema changed while it was migrated; check it and migrate again")]
+    /// While the migration waited for `SQLx`'s migration lock, the schema of
+    /// that name was renamed, dropped or replaced, or stopped passing its
+    /// check. Nothing was migrated: check the schema and migrate again.
+    #[error("the limiter schema changed while the migration waited; nothing was migrated")]
     SchemaChanged,
 }
 

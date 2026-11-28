@@ -213,10 +213,11 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   next native statement. `PgLimiterBase::migrate` therefore runs
   `DISCARD TEMP` on its one connection, then `PIN_SQL`, which sets that
   session's path to the schema alone so the schema is the only place a
-  migration can create anything; after the migrator, which waited for its
-  lock, `CHECK_PIN_SQL` confirms the schema's identity
-  (`MigrateError::SchemaChanged` otherwise); and it always closes the
-  connection. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
+  migration can create anything; it then takes `SQLx`'s migration lock
+  itself, and after that wait and before any DDL `CHECK_PIN_SQL` confirms the
+  schema's identity (`MigrateError::SchemaChanged` otherwise); the migrator
+  runs without locking again, and the connection always closes, releasing
+  the lock. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
   transaction and returns a `TransactionPin`; `confirm_in` runs
   `CHECK_PIN_SQL` after the caller's own SQL. These statements run under the
   caller's path, so they call only `pg_catalog`-qualified functions and use
@@ -263,7 +264,7 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   pinned path.
 - Not defended, by design: DDL on the limiter schema by its owner or a
   superuser during an ordinary transaction (it fails as PostgreSQL reports
-  it; `migrate` reports a replaced schema); `CREATE` granted on the schema to
+  it; `migrate` refuses a schema replaced while it waited for its lock); `CREATE` granted on the schema to
   an individual untrusted role; temporary objects other than relation
   look-alikes on an operation's own session; and a low-level caller's own SQL
   between `pin_in` and a seam function when it skips `confirm_in`. A review

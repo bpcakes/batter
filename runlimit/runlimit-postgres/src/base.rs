@@ -84,16 +84,16 @@ impl<O: ?Sized> PgLimiterBase<O> {
     /// Applies one bundled migration `history`, ignoring unrelated versions
     /// in a shared history, in the limiter's schema.
     ///
-    /// One acquired connection first checks the schema, refuses a temporary
-    /// look-alike of any relation the migration names, and sets its session's
-    /// `search_path` to the schema alone, so the migrator, its history table
-    /// and every migration resolve and create names only in `pg_catalog` and
-    /// the schema. A
-    /// fresh migrator over the bundled migrations runs on that connection,
-    /// so only published SQL runs, under the default history table. The
-    /// connection is then always closed rather than returned to the pool: its
-    /// session keeps the pinned path and, after an error or cancellation, may
-    /// hold the migrator's session-scoped lock.
+    /// One acquired connection first discards its temporary objects, checks
+    /// the schema and sets its session's `search_path` to the schema alone, so
+    /// the migrator, its history table and every migration resolve and create
+    /// names only in `pg_catalog` and the schema. It then waits for `SQLx`'s
+    /// migration lock and confirms that the schema of that name is still the
+    /// one checked before any DDL runs. A fresh migrator over the bundled
+    /// migrations runs on that connection without locking again, so only
+    /// published SQL runs, under the default history table. The connection is
+    /// then always closed rather than returned to the pool, which releases the
+    /// lock: its session keeps the pinned path.
     #[expect(
         clippy::disallowed_methods,
         reason = "the one place the bundled migrations run"
@@ -130,23 +130,24 @@ impl<O: ?Sized> PgLimiterBase<O> {
                 .into());
             }
         };
+        // Wait for SQLx's migration lock here, then confirm that the schema of
+        // that name is still the one checked before any DDL runs; the
+        // migrator then runs without taking the lock again. Closing the
+        // connection releases it.
+        sqlx::migrate::Migrate::lock(&mut **connection.connection()).await?;
+        match transaction::confirm(&mut **connection.connection(), &pinned).await? {
+            Confirmation::Confirmed => {}
+            Confirmation::Refused(_) | Confirmation::Drifted => {
+                return Err(MigrateError::SchemaChanged);
+            }
+        }
         let mut migrator = Migrator::with_migrations(bundled.iter().cloned().collect());
         migrator.set_ignore_missing(true);
+        migrator.set_locking(false);
         let result = migrator
             .run_direct(None, &mut **connection.connection(), false)
             .await
             .map_err(MigrateError::from);
-        // The migrator waited for its lock after the check, so confirm the
-        // schema it ran in is still the one checked.
-        let result = match result {
-            Ok(()) => match transaction::confirm(&mut **connection.connection(), &pinned).await? {
-                Confirmation::Confirmed => Ok(()),
-                Confirmation::Refused(_) | Confirmation::Drifted => {
-                    Err(MigrateError::SchemaChanged)
-                }
-            },
-            Err(error) => Err(error),
-        };
         connection.release(ConnectionOutcome::MustClose(result))
     }
 

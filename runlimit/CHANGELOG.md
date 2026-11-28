@@ -119,9 +119,11 @@ The format is based on [Keep a Changelog], and this project adheres to
   the same checks, and sets that session's path to the schema alone, so the
   tables and their `_sqlx_migrations` history can only be created there: if
   the schema is dropped or renamed while the migrator waits for its lock, the
-  migration fails instead of creating them in `pg_temp`, and if another schema
-  takes the name meanwhile, the migration reports
-  `MigrateError::SchemaChanged` instead of success. It now closes that
+  migration fails instead of creating them in `pg_temp`. `migrate` takes
+  `SQLx`'s migration lock itself and, after that wait and before any DDL,
+  confirms that the schema of that name is still the one it checked, so a
+  schema dropped, renamed or replaced meanwhile is refused with
+  `MigrateError::SchemaChanged` and nothing is migrated. It now closes that
   connection after every outcome, as
   `PostgresAttemptLimiter::migrate` used to, since the session keeps that
   path. The operational statements also name catalog functions and casts by
@@ -172,9 +174,10 @@ The format is based on [Keep a Changelog], and this project adheres to
   `gen_random_uuid`, `generate_series`, `has_schema_privilege`, `min`,
   `pg_current_xact_id`, `to_regclass`, `to_regnamespace` and `unnest`.
 - **Breaking:** a check, cleanup or migration whose schema is missing, lacks
-  `USAGE` for the limiter's role or lets `PUBLIC` create objects in it, or
-  whose session holds a temporary relation named like one of the limiter's
-  tables, fails before any work, with `CheckError::InvalidSchema`,
+  `USAGE` for the limiter's role or lets `PUBLIC` create objects in it, and a
+  check or cleanup whose session holds a temporary relation named like one of
+  the limiter's tables, fails before any work (`migrate` instead discards its
+  session's temporary objects and proceeds), with `CheckError::InvalidSchema`,
   `MaintenanceError::InvalidSchema` or `MigrateError::InvalidSchema`, each
   carrying a `SchemaPolicyError` (`batter-39wm.4`). A database created before
   PostgreSQL 15, or upgraded from one with `pg_upgrade`, still lets `PUBLIC`

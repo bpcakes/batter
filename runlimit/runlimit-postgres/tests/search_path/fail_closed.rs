@@ -339,15 +339,14 @@ async fn a_schema_renamed_during_migration_fails_it() {
     administer(&admin, format!("DROP SCHEMA {moved} CASCADE")).await;
     assert!(waited, "the migration waited for SQLx's lock");
     assert!(
-        result.is_err(),
-        "a migration whose schema vanished must fail"
+        matches!(result, Err(MigrateError::SchemaChanged)),
+        "a migration whose schema vanished while it waited refuses: {result:?}"
     );
     assert!(!installed, "nothing was installed in the renamed schema");
 }
 
 // If another schema takes the name while `migrate` waits for SQLx's lock,
-// the migration runs in a schema it never checked, so it reports that
-// instead of success.
+// the migration refuses before any DDL, so neither schema is touched.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn a_schema_replaced_during_migration_is_reported() {
@@ -368,6 +367,14 @@ async fn a_schema_replaced_during_migration_is_reported() {
     .await;
     held.release().await;
     let result = migration.await.expect("join the migration");
+    let mut touched = Vec::new();
+    for schema in [&name, &moved] {
+        for table in ["runlimit_attempts", "_sqlx_migrations"] {
+            if holds(&admin, schema, table).await {
+                touched.push(format!("{schema}.{table}"));
+            }
+        }
+    }
     pool.close().await;
     administer(
         &admin,
@@ -377,7 +384,11 @@ async fn a_schema_replaced_during_migration_is_reported() {
     assert!(waited, "the migration waited for SQLx's lock");
     assert!(
         matches!(result, Err(MigrateError::SchemaChanged)),
-        "a migration that ran in a replacement schema reports it: {result:?}"
+        "a migration whose schema was replaced while it waited refuses: {result:?}"
+    );
+    assert!(
+        touched.is_empty(),
+        "no DDL reached either schema: {touched:?}"
     );
 }
 
