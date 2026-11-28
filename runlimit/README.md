@@ -357,7 +357,7 @@ fixed-window contract.
 
 ### Durable GCRA
 
-`PostgresGcraLimiter::new(pool)` implements `Limiter<Policy = GcraPolicy>` and
+`PostgresGcraLimiter::new(pool, schema)` implements `Limiter<Policy = GcraPolicy>` and
 accepts the same policy-bound checks as `GcraStore`. Call its `migrate()` before
 serving traffic and schedule `cleanup_expired(maximum_rows)` to reclaim expired
 storage. Its separate `gcra-migrations` stream installs only GCRA tables;
@@ -635,9 +635,31 @@ process restarts. `PostgresLimiter` uses PostgreSQL time as its authority,
 locks batch keys in deterministic order, and commits an allowed batch in one
 transaction. Atomic batches use set-based lock, preflight, and update phases,
 so the number of SQL phases stays fixed as the bounded batch size grows.
-Authoritative time calls are explicitly resolved as
-`pg_catalog.clock_timestamp()`, so a caller-controlled `search_path` cannot
-substitute another clock function.
+Each limiter owns one `PostgresSchema`, the schema its tables live in, and
+pins every transaction's `search_path` to it. A transaction's first statement
+sets its timeouts, checks that the schema exists, that the limiter's role
+holds `USAGE` on it and that `PUBLIC` does not hold `CREATE` on it, and only
+then sets `search_path` to `"<schema>", pg_temp`; a check, cleanup or
+migration against a schema that fails refuses with `InvalidSchema` before any
+work. Functions, operators, types and tables then resolve in `pg_catalog`
+and that schema, then in the session's own temporary objects, and in no
+other schema on the path the pool's sessions use, so an
+object another role creates elsewhere on that path, such as a better-matching
+`unnest` or `*` overload or a table named like the limiter's, cannot replace
+the limiter's own. `migrate` installs the tables and their `_sqlx_migrations`
+history in the same schema under the same pin, on one connection it always
+closes afterwards. The statements also name catalog functions by their
+`pg_catalog` names. On a database created before PostgreSQL 15, or upgraded
+from one, `public` still lets every role create objects: run
+`REVOKE CREATE ON SCHEMA public FROM PUBLIC` or use a dedicated schema.
+Revoking `CREATE` does not remove what other roles already created there:
+before trusting such a schema, list its functions, operators, types and tables
+owned by a role other than the limiter's owner, under
+`SET LOCAL search_path = pg_catalog, pg_temp`, and drop the untrusted ones.
+The limiter does not inspect a session's temporary objects, so the pool's
+sessions must not hold a temporary table named like a limiter table.
+`attempts::low_level` runs in a transaction its caller owns, which must pin
+the same path itself.
 
 `PostgresConfig::pool_acquire_timeout` bounds waiting for a pooled connection.
 After acquisition, the check or cleanup receives a fresh
@@ -655,7 +677,7 @@ ensure unrelated roles cannot execute the advisory-lock functions.
 Version 0.2 hard-bounds PostgreSQL cardinality with 256 persistent capacity
 shards. `PostgresConfig::maximum_rows_per_shard` defaults to 4,096 and can be
 lowered or raised through the database-enforced maximum of 65,536; apply it
-with `PostgresLimiter::new(pool).with_config(config)`. Admission locks the
+with `PostgresLimiter::new(pool, schema).with_config(config)`. Admission locks the
 affected ledger shards and reserves all missing batch keys in the same
 transaction as quota consumption. A full shard denies new keys with
 `Denial::StorageCapacity`; existing keys remain usable and active rows are

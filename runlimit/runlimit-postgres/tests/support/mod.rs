@@ -8,12 +8,17 @@
 
 use std::{
     process,
+    str::FromStr as _,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use runlimit_core::{RateLimitPolicy, SubjectKey};
-use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
+use runlimit_postgres::PostgresSchema;
+use sqlx::{
+    AssertSqlSafe, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 
 /// Names the disposable database every ignored live test requires.
 pub const TEST_DATABASE_URL: &str = "RUNLIMIT_POSTGRES_TEST_DATABASE_URL";
@@ -25,11 +30,21 @@ fn database_url() -> String {
         .expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL is required for ignored integration tests")
 }
 
-/// Connects to the database's default schema.
+/// The schema [`admin_pool`]'s sessions search and create tables in.
+pub fn default_schema() -> PostgresSchema {
+    PostgresSchema::new("public").expect("public is a valid limiter schema")
+}
+
+/// Connects with `search_path` set to [`default_schema`]'s `public`, so the
+/// fixture's own unqualified queries read the tables a limiter pinned to it
+/// writes, whatever path the test URL's role would otherwise use.
 pub async fn admin_pool(maximum_connections: u32) -> PgPool {
+    let options = PgConnectOptions::from_str(&database_url())
+        .expect("parse the integration-test database URL")
+        .options([("search_path", "public")]);
     PgPoolOptions::new()
         .max_connections(maximum_connections)
-        .connect(&database_url())
+        .connect_with(options)
         .await
         .expect("connect to integration-test PostgreSQL")
 }
@@ -106,6 +121,11 @@ impl IsolatedSchema {
             .expect("read isolated-schema search path");
         assert_eq!(search_path, [schema, "pg_catalog"]);
         pool
+    }
+
+    /// The isolated schema as a limiter's schema.
+    pub fn limiter_schema(&self) -> PostgresSchema {
+        PostgresSchema::new(self.schema.clone()).expect("fixture schema names are valid")
     }
 
     /// Opens another pool bound to the same schema; teardown closes it.

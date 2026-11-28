@@ -7,19 +7,19 @@ use runlimit_core::{
     AdmissionObservation, BatchDecision, Check, CleanupObservation, CleanupOutcome, Decision,
     Observation, Observer, RateLimitPolicy, observe_safely,
 };
-use sqlx::{
-    PgPool,
-    migrate::{MigrateError, Migrator},
-};
+use sqlx::{PgPool, migrate::Migrator};
 
 use crate::{
-    BatchCheckError, CheckError, MaintenanceError, PostgresConfig,
-    transaction::{self, BoundedConnection, ConnectionCancellationGuard, ConnectionOutcome},
+    BatchCheckError, CheckError, MaintenanceError, MigrateError, PostgresConfig, PostgresSchema,
+    transaction::{
+        self, BoundedConnection, ConnectionCancellationGuard, ConnectionOutcome, SchemaCheck,
+    },
 };
 
 /// The state shared by every limiter, generic over its observer trait object.
 pub(crate) struct PgLimiterBase<O: ?Sized> {
     pool: PgPool,
+    schema: PostgresSchema,
     config: PostgresConfig,
     observer: Option<Arc<O>>,
 }
@@ -28,6 +28,7 @@ impl<O: ?Sized> Clone for PgLimiterBase<O> {
     fn clone(&self) -> Self {
         Self {
             pool: self.pool.clone(),
+            schema: self.schema.clone(),
             config: self.config,
             observer: self.observer.clone(),
         }
@@ -35,9 +36,10 @@ impl<O: ?Sized> Clone for PgLimiterBase<O> {
 }
 
 impl<O: ?Sized> PgLimiterBase<O> {
-    pub(crate) const fn new(pool: PgPool) -> Self {
+    pub(crate) const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
             pool,
+            schema,
             config: PostgresConfig::new(),
             observer: None,
         }
@@ -69,41 +71,74 @@ impl<O: ?Sized> PgLimiterBase<O> {
         formatter
             .debug_struct(name)
             .field("pool", &self.pool)
+            .field("schema", &self.schema)
             .field("config", &self.config)
             .field("has_observer", &self.observer.is_some())
             .finish_non_exhaustive()
     }
 
-    /// Applies the `bundled` migrations, ignoring unrelated versions in a
-    /// shared history.
+    /// Applies one bundled migration `history`, ignoring unrelated versions
+    /// in a shared history, in the limiter's schema.
     ///
-    /// Migration locking is session scoped. The connection returns to the pool
-    /// only after a successful run and unlock; an error or cancellation closes
-    /// it instead.
-    pub(crate) async fn migrate(&self, bundled: &Migrator) -> Result<(), MigrateError> {
+    /// One acquired connection first checks the schema and pins its
+    /// session's `search_path` to it, so the migrator, its history table and
+    /// every migration resolve names only in `pg_catalog` and the schema. A
+    /// fresh migrator over the bundled migrations runs on that connection,
+    /// so only published SQL runs, under the default history table. The
+    /// connection is then always closed rather than returned to the pool: its
+    /// session keeps the pinned path and, after an error or cancellation, may
+    /// hold the migrator's session-scoped lock.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one place the bundled migrations run"
+    )]
+    pub(crate) async fn migrate(&self, history: BundledHistory) -> Result<(), MigrateError> {
+        let bundled = match history {
+            BundledHistory::FixedWindow => &crate::MIGRATOR,
+            BundledHistory::Gcra => &crate::GCRA_MIGRATOR,
+            BundledHistory::Attempts => &crate::attempts::ATTEMPTS_MIGRATOR,
+        };
         let mut connection = ConnectionCancellationGuard::new(self.pool.acquire().await?);
+        match transaction::pin_session(connection.connection(), &self.schema).await? {
+            SchemaCheck::Pinned => {}
+            SchemaCheck::Refused(error) => return Err(MigrateError::InvalidSchema(error)),
+            SchemaCheck::NotPinned => {
+                return Err(sqlx::Error::Protocol(
+                    "pinning the limiter schema's search_path returned another value".into(),
+                )
+                .into());
+            }
+        }
         let mut migrator = Migrator::with_migrations(bundled.iter().cloned().collect());
         migrator.set_ignore_missing(true);
         let result = migrator
             .run_direct(None, &mut **connection.connection(), false)
             .await;
-        connection.release(match result {
-            Ok(()) => ConnectionOutcome::Reusable(Ok(())),
-            Err(error) => ConnectionOutcome::MustClose(Err(error)),
-        })
+        connection.release(ConnectionOutcome::MustClose(
+            result.map_err(MigrateError::from),
+        ))
     }
 
     pub(crate) async fn check_connection(
         &self,
     ) -> Result<BoundedConnection<transaction::Check>, CheckError> {
-        BoundedConnection::acquire(&self.pool, self.config).await
+        BoundedConnection::acquire(&self.pool, self.config, self.schema.clone()).await
     }
 
     pub(crate) async fn maintenance_connection(
         &self,
     ) -> Result<BoundedConnection<transaction::Maintenance>, MaintenanceError> {
-        BoundedConnection::acquire(&self.pool, self.config).await
+        BoundedConnection::acquire(&self.pool, self.config, self.schema.clone()).await
     }
+}
+
+/// The migration histories this crate publishes, the only ones
+/// [`PgLimiterBase::migrate`] runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BundledHistory {
+    FixedWindow,
+    Gcra,
+    Attempts,
 }
 
 /// Quota limiters report through the backend-neutral [`Observer`]. Callbacks
@@ -182,9 +217,12 @@ mod tests {
             .with_operation_timeout(Duration::from_secs(7))
             .expect("valid operation timeout");
 
-        let fixed_window = PostgresLimiter::new(pool.clone()).with_config(config);
-        let gcra = PostgresGcraLimiter::new(pool.clone()).with_config(config);
-        let attempts = PostgresAttemptLimiter::new(pool).with_config(config);
+        let fixed_window = PostgresLimiter::new(pool.clone(), crate::schema::unit_test_schema())
+            .with_config(config);
+        let gcra = PostgresGcraLimiter::new(pool.clone(), crate::schema::unit_test_schema())
+            .with_config(config);
+        let attempts = PostgresAttemptLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_config(config);
 
         assert_eq!(fixed_window.config(), config);
         assert_eq!(gcra.config(), config);

@@ -11,15 +11,22 @@ use std::{future::Future, marker::PhantomData};
 use sqlx::{
     Acquire, PgPool, Postgres, Transaction,
     pool::PoolConnection,
-    postgres::{PgArguments, PgQueryResult, PgRow},
-    query::Query,
+    postgres::{PgQueryResult, PgRow},
 };
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
-    CheckError, CheckPhase, CleanupPhase, MaintenanceError, PostgresConfig,
-    protocol::{SET_LOCAL_TIMEOUTS_SQL, is_server_timeout, remaining_server_timeout_settings},
+    CheckError, CheckPhase, CleanupPhase, MaintenanceError, PostgresConfig, PostgresSchema,
+    SchemaPolicyError,
+    protocol::{is_server_timeout, remaining_server_timeout_settings},
+    statements::session::{OPEN_TRANSACTION_SQL, SET_LOCAL_TIMEOUTS_SQL},
 };
+
+mod bound;
+mod schema_check;
+
+pub(crate) use bound::{Bound, fetch_all_on_caller_pinned, fetch_optional_on_caller_pinned};
+pub(crate) use schema_check::{SchemaCheck, pin_session};
 
 /// Whether the connection that produced a value may return to its pool.
 #[derive(Debug)]
@@ -55,6 +62,10 @@ pub(crate) trait Family {
     fn failed_before_commit(error: sqlx::Error) -> Self::Error;
     fn commit_timed_out() -> Self::Error;
     fn commit_outcome_unknown(error: sqlx::Error) -> Self::Error;
+    /// The limiter's schema failed its check when the transaction opened.
+    fn invalid_schema(error: SchemaPolicyError) -> Self::Error;
+    /// The schema passed its check, yet `search_path` was not pinned to it.
+    fn schema_not_pinned() -> Self::Error;
 }
 
 /// Quota and attempt admission: failures say whether quota was consumed.
@@ -90,6 +101,14 @@ impl Family for Check {
     fn commit_outcome_unknown(error: sqlx::Error) -> CheckError {
         CheckError::CommitOutcomeUnknown(error)
     }
+
+    fn invalid_schema(error: SchemaPolicyError) -> CheckError {
+        CheckError::InvalidSchema(error)
+    }
+
+    fn schema_not_pinned() -> CheckError {
+        CheckError::storage_invariant("pin the limiter schema's search_path")
+    }
 }
 
 /// Expired-row cleanup: failures say whether rows may have been removed.
@@ -122,6 +141,16 @@ impl Family for Maintenance {
 
     fn commit_outcome_unknown(error: sqlx::Error) -> MaintenanceError {
         MaintenanceError::CommitOutcomeUnknown(error)
+    }
+
+    fn invalid_schema(error: SchemaPolicyError) -> MaintenanceError {
+        MaintenanceError::InvalidSchema(error)
+    }
+
+    fn schema_not_pinned() -> MaintenanceError {
+        MaintenanceError::Database(sqlx::Error::Protocol(
+            "pinning the limiter schema's search_path returned another value".into(),
+        ))
     }
 }
 
@@ -185,6 +214,7 @@ impl Drop for ConnectionCancellationGuard {
 pub(crate) struct BoundedConnection<F> {
     guard: ConnectionCancellationGuard,
     deadline: Instant,
+    schema: PostgresSchema,
     family: PhantomData<fn() -> F>,
 }
 
@@ -194,7 +224,11 @@ impl<F: Family> BoundedConnection<F> {
     /// Pool contention does not consume the database-work budget. A survivor
     /// receives a fresh deadline for begin, statements, locks, rollback, and
     /// commit.
-    pub(crate) async fn acquire(pool: &PgPool, config: PostgresConfig) -> Result<Self, F::Error> {
+    pub(crate) async fn acquire(
+        pool: &PgPool,
+        config: PostgresConfig,
+        schema: PostgresSchema,
+    ) -> Result<Self, F::Error> {
         let connection = timeout(config.pool_acquire_timeout(), pool.acquire())
             .await
             .map_err(|_| F::timed_out_before_commit(F::ACQUIRING_CONNECTION))?
@@ -202,25 +236,57 @@ impl<F: Family> BoundedConnection<F> {
         Ok(Self {
             guard: ConnectionCancellationGuard::new(connection),
             deadline: Instant::now() + config.operation_timeout(),
+            schema,
             family: PhantomData,
         })
     }
 
+    /// Begins the transaction, then sets its server timeouts, checks the
+    /// limiter's schema and pins `search_path` to it in one statement. A
+    /// [`BoundedTransaction`] therefore exists only once its path is pinned.
+    ///
+    /// A failed check leaves the path unchanged and drops the transaction,
+    /// which `SQLx` rolls back before the connection's next use.
     pub(crate) async fn begin(
         &mut self,
     ) -> Result<BoundedTransaction<'_, F>, ConnectionOutcome<F::Error>> {
         let deadline = self.deadline;
-        let inner = before_commit::<F, _>(
+        let mut inner = before_commit::<F, _>(
             deadline,
             F::BEGINNING_TRANSACTION,
             self.guard.connection().begin(),
         )
         .await?;
-        Ok(BoundedTransaction {
-            inner,
+        let (statement_timeout, lock_timeout) = remaining_server_timeout_settings(deadline)
+            .ok_or_else(|| {
+                ConnectionOutcome::Reusable(F::timed_out_before_commit(F::BEGINNING_TRANSACTION))
+            })?;
+        let opened = before_commit::<F, _>(
             deadline,
-            family: PhantomData,
-        })
+            F::BEGINNING_TRANSACTION,
+            OPEN_TRANSACTION_SQL
+                .query()
+                .bind(statement_timeout)
+                .bind(lock_timeout)
+                .bind(self.schema.search_path())
+                .bind(self.schema.quoted())
+                .0
+                .fetch_one(&mut *inner),
+        )
+        .await?;
+        match SchemaCheck::read(&opened, &self.schema)
+            .map_err(|error| ConnectionOutcome::Reusable(F::failed_before_commit(error)))?
+        {
+            SchemaCheck::Pinned => Ok(BoundedTransaction {
+                inner,
+                deadline,
+                family: PhantomData,
+            }),
+            SchemaCheck::Refused(error) => {
+                Err(ConnectionOutcome::Reusable(F::invalid_schema(error)))
+            }
+            SchemaCheck::NotPinned => Err(ConnectionOutcome::Reusable(F::schema_not_pinned())),
+        }
     }
 
     /// Ends the operation and disposes of the connection as its result says.
@@ -260,9 +326,11 @@ impl<F: Family> BoundedTransaction<'_, F> {
         before_commit::<F, _>(
             self.deadline,
             phase,
-            sqlx::query(SET_LOCAL_TIMEOUTS_SQL)
+            SET_LOCAL_TIMEOUTS_SQL
+                .query()
                 .bind(statement_timeout)
                 .bind(lock_timeout)
+                .0
                 .execute(&mut *self.inner),
         )
         .await
@@ -272,28 +340,28 @@ impl<F: Family> BoundedTransaction<'_, F> {
     pub(crate) async fn execute(
         &mut self,
         phase: F::Phase,
-        query: Query<'_, Postgres, PgArguments>,
+        query: Bound<'_>,
     ) -> Result<PgQueryResult, ConnectionOutcome<F::Error>> {
         self.refresh_timeouts(F::refreshing_timeouts(phase)).await?;
-        before_commit::<F, _>(self.deadline, phase, query.execute(&mut *self.inner)).await
+        before_commit::<F, _>(self.deadline, phase, query.0.execute(&mut *self.inner)).await
     }
 
     pub(crate) async fn fetch_all(
         &mut self,
         phase: F::Phase,
-        query: Query<'_, Postgres, PgArguments>,
+        query: Bound<'_>,
     ) -> Result<Vec<PgRow>, ConnectionOutcome<F::Error>> {
         self.refresh_timeouts(F::refreshing_timeouts(phase)).await?;
-        before_commit::<F, _>(self.deadline, phase, query.fetch_all(&mut *self.inner)).await
+        before_commit::<F, _>(self.deadline, phase, query.0.fetch_all(&mut *self.inner)).await
     }
 
     pub(crate) async fn fetch_one(
         &mut self,
         phase: F::Phase,
-        query: Query<'_, Postgres, PgArguments>,
+        query: Bound<'_>,
     ) -> Result<PgRow, ConnectionOutcome<F::Error>> {
         self.refresh_timeouts(F::refreshing_timeouts(phase)).await?;
-        before_commit::<F, _>(self.deadline, phase, query.fetch_one(&mut *self.inner)).await
+        before_commit::<F, _>(self.deadline, phase, query.0.fetch_one(&mut *self.inner)).await
     }
 
     /// Commits within the remaining budget: refreshes the server timeouts,

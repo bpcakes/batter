@@ -13,6 +13,12 @@
 //! moves the server clock forward, so a deadline reached exactly in memory is
 //! also reached in PostgreSQL, and remaining delays are compared rounded up to
 //! the script's one-minute step.
+
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests provision and inspect database state with their own SQL"
+)]
 use runlimit_core::{
     KeyHasher,
     attempts::{AttemptAdmission, AttemptOutcome, AttemptPolicy},
@@ -128,7 +134,8 @@ fn run_memory(policy: &AttemptPolicy, recorder: Arc<Recorder>) -> Vec<Seen> {
 
 async fn run_postgres(policy: &AttemptPolicy, recorder: Arc<Recorder>) -> Vec<Seen> {
     let db = Database::new().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone()).with_observer(recorder);
+    let limiter =
+        PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema()).with_observer(recorder);
     let subject = KeyHasher::new([7; 32])
         .unwrap()
         .hash_attempt_for(policy, b"user");
@@ -186,7 +193,7 @@ async fn memory_and_postgres_share_attempt_transition_semantics() {
 #[ignore = "requires disposable PostgreSQL"]
 async fn a_delay_without_failures_is_a_storage_invariant_until_the_row_is_corrected() {
     let db = Database::new().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let policy = policy();
     let subject = KeyHasher::new([7; 32])
         .unwrap()
@@ -270,7 +277,7 @@ async fn a_delay_without_failures_is_a_storage_invariant_until_the_row_is_correc
 #[ignore = "requires disposable PostgreSQL"]
 async fn a_backwards_clock_step_revives_an_unreplaced_expired_lease() {
     let db = Database::new().await;
-    let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+    let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
     let policy = policy();
     let subject = KeyHasher::new([7; 32])
         .unwrap()
@@ -341,7 +348,7 @@ async fn completing_a_lease_with_an_invalid_failure_count_is_a_storage_invariant
         (-2, "invalid attempt failure count"),
     ] {
         let db = Database::new().await;
-        let limiter = PostgresAttemptLimiter::new(db.pool.clone());
+        let limiter = PostgresAttemptLimiter::new(db.pool.clone(), db.limiter_schema());
         let policy = policy();
         let subject = KeyHasher::new([7; 32])
             .unwrap()

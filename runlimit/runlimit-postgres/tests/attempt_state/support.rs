@@ -117,7 +117,7 @@ impl Deref for Database {
 impl Database {
     pub async fn new() -> Self {
         let schema = IsolatedSchema::create("attempt_state", 2).await;
-        PostgresAttemptLimiter::new(schema.pool.clone())
+        PostgresAttemptLimiter::new(schema.pool.clone(), schema.limiter_schema())
             .migrate()
             .await
             .unwrap();

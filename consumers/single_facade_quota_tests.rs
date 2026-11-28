@@ -6,7 +6,7 @@ use batter::{
     runlimit::{
         Admission, InterruptedCheck,
         native::{Capacity, ConsumptionStatus},
-        postgres::{CheckError, PostgresLimiter},
+        postgres::{CheckError, PostgresLimiter, PostgresSchema},
     },
 };
 use std::time::Duration;
@@ -124,7 +124,13 @@ async fn closed_pool_failure_survives_checked_shutdown_with_and_without_cleanup_
         running.status().wait_ready().await.unwrap();
         let failure = complete(
             running,
-            crate::run_limiter(PostgresLimiter::new(pool), "owner"),
+            crate::run_limiter(
+                PostgresLimiter::new(
+                    pool,
+                    PostgresSchema::new("public").expect("a valid schema name"),
+                ),
+                "owner",
+            ),
         )
         .await
         .unwrap_err();

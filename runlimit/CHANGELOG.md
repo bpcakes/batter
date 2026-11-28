@@ -62,6 +62,176 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Changed
 
+- **Breaking:** each PostgreSQL limiter owns the schema its tables live in
+  and pins every transaction's `search_path` to it (`batter-39wm.4`).
+  `PostgresLimiter::new`, `PostgresGcraLimiter::new` and
+  `PostgresAttemptLimiter::new` take a validated `PostgresSchema` as their
+  second argument:
+
+  ```rust
+  // Before
+  let limiter = PostgresLimiter::new(pool.clone());
+  let gcra = PostgresGcraLimiter::new(pool.clone());
+  let attempts = PostgresAttemptLimiter::new(pool);
+  // After: the schema `migrate` previously ran in under the pool's path.
+  let schema = PostgresSchema::new("public")?;
+  let limiter = PostgresLimiter::new(pool.clone(), schema.clone());
+  let gcra = PostgresGcraLimiter::new(pool.clone(), schema.clone());
+  let attempts = PostgresAttemptLimiter::new(pool, schema);
+  ```
+
+  Pass the schema the tables already live in. Another schema is not an
+  error: `migrate` creates fresh, empty tables there and every counter starts
+  over. On a default `"$user", public` path, a schema named after the role
+  comes before `public` if it exists. To find the tables:
+
+  ```sql
+  SELECT table_schema, table_name FROM information_schema.tables
+  WHERE table_name LIKE 'runlimit\_%';
+  ```
+
+  A transaction's first statement sets its timeouts, checks that the schema
+  exists, that the limiter's role holds `USAGE` on it and that `PUBLIC` does
+  not hold `CREATE` on it, and only then sets `search_path` to
+  `"<schema>", pg_temp`. That statement is new, so every check, attempt and
+  cleanup transaction costs one more round trip to PostgreSQL than before.
+  Functions, operators, types and tables then resolve
+  in `pg_catalog` and the schema, then in the session's own temporary
+  objects, which the limiter does not inspect, and in no other schema, so an
+  object another role creates
+  elsewhere on the pool's path, such as an exact-typed `unnest(bytea[])` or
+  `*(numeric, integer)` overload that beats the catalog's, or a table named
+  like the limiter's, can no longer capture a check. `migrate` checks and pins
+  the same way on its one connection, so the tables and their
+  `_sqlx_migrations` history are created in the schema, and it now closes that
+  connection after every outcome, as `PostgresAttemptLimiter::migrate` used
+  to: the session keeps the pinned path. The operational statements also name
+  catalog functions and casts by their `pg_catalog` names, and multiply by
+  `1000::numeric`, a second defence behind the pin. `attempts::low_level`,
+  whose caller owns the transaction, still depends on that caller pinning
+  the same path, since its operators and table names resolve through it. Multi-array `unnest(a, b)` is
+  spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its
+  documented equivalent. Every operational statement lives in one private,
+  closed `Statement` enum, and the package's `clippy.toml` keeps sqlx's
+  SQL-text entry points to it. Attempt cleanup executes
+  `src/attempt_cleanup_qualified.sql`; the imported `attempt_cleanup.sql`
+  moves, byte-identical, to the provenance records. The published migrations
+  are immutable and unqualified, and run under the pin. Results, locks and
+  persisted state are unchanged where every name already resolved to
+  `pg_catalog` or to the limiter's own tables, which is the default.
+
+  A same-named function, operator or table elsewhere on a role's path is no
+  longer used. Where it behaved differently, for example an advisory-lock
+  wrapper that derived another key, behaviour changes without an error:
+  during a rolling deploy, old replicas lock through the wrapper and new ones
+  through `pg_catalog`, so they do not contend on the same locks. Drain the
+  old replicas before serving the new code.
+
+  It is also a run-time break for a role that may execute such a wrapper but
+  not the `pg_catalog` original. Its checks used to run through the wrapper;
+  they now call `pg_catalog` directly and fail with SQLSTATE `42501`
+  (insufficient privilege), whose server message an operator may match as
+  `permission denied for function pg_advisory_xact_lock`. This failure path
+  follows from PostgreSQL's privilege checks and is not exercised by a test
+  here, since revoking a catalog function from `PUBLIC` would affect every
+  role on a shared test database:
+
+  ```sql
+  -- Before: served by app.pg_advisory_xact_lock(bigint) on the search_path.
+  REVOKE EXECUTE ON FUNCTION pg_catalog.pg_advisory_xact_lock(bigint) FROM PUBLIC;
+  -- After: the serving role may execute each pg_catalog function itself.
+  GRANT EXECUTE ON FUNCTION
+      pg_catalog.pg_advisory_xact_lock(bigint),
+      pg_catalog.pg_advisory_xact_lock(integer, integer),
+      pg_catalog.set_config(text, text, boolean)
+  TO limiter_role;
+  ```
+
+  A role restricted the same way also needs `EXECUTE` on the other calls:
+  `cardinality`, `clock_timestamp`, `count`, `floor`, `gen_random_uuid`,
+  `generate_series`, `has_schema_privilege`, `min`, `pg_current_xact_id`,
+  `to_regnamespace` and `unnest`.
+- **Breaking:** a check, an attempt admission or owned completion, a cleanup
+  or a migration whose schema is missing, lacks `USAGE` for the limiter's
+  role or lets `PUBLIC` create objects in it fails
+  before any work, with `CheckError::InvalidSchema`,
+  `MaintenanceError::InvalidSchema` or `MigrateError::InvalidSchema`, each
+  carrying a `SchemaPolicyError` (`batter-39wm.4`). A database created before
+  PostgreSQL 15, or upgraded from one with `pg_upgrade`, still lets `PUBLIC`
+  create in `public`, so a limiter there refuses every operation until the
+  grant is revoked:
+
+  ```sql
+  -- Before: checks ran although every role could create objects in public.
+  -- After: checks refuse until the grant is revoked.
+  REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+  ```
+
+  The refusal consumes no quota and removes no rows. An operator may match
+  its log text, `PostgreSQL rate-limit check refused the limiter schema; quota
+  was not consumed`, and its source, `PUBLIC may create objects in the limiter
+  schema`, `the limiter schema does not exist` or `the limiter role lacks USAGE
+  on the limiter schema`. `CREATE` granted to an individual untrusted role is
+  not detected and remains the deployment's responsibility. Revoking `CREATE`
+  does not remove what other roles already created: before trusting a schema
+  that `PUBLIC` could write to, audit what it holds and drop the objects an
+  untrusted role owns. Run the audit under a catalog-only path, since that schema's own objects could
+  otherwise answer it:
+
+  ```sql
+  BEGIN;
+  SET LOCAL search_path = pg_catalog, pg_temp;
+  -- Every object in the schema and its owner; keep only trusted owners'.
+  SELECT 'function' AS kind, p.oid::regprocedure::text AS object,
+         pg_get_userbyid(p.proowner) AS owner
+  FROM pg_proc AS p WHERE p.pronamespace = 'public'::regnamespace
+  UNION ALL
+  SELECT 'operator', o.oid::regoperator::text, pg_get_userbyid(o.oprowner)
+  FROM pg_operator AS o WHERE o.oprnamespace = 'public'::regnamespace
+  UNION ALL
+  SELECT 'type', t.oid::regtype::text, pg_get_userbyid(t.typowner)
+  FROM pg_type AS t WHERE t.typnamespace = 'public'::regnamespace
+  UNION ALL
+  SELECT 'relation', c.oid::regclass::text, pg_get_userbyid(c.relowner)
+  FROM pg_class AS c WHERE c.relnamespace = 'public'::regnamespace;
+  COMMIT;
+  ```
+- **Breaking:** `CheckError` and `MaintenanceError` gain an
+  `InvalidSchema(SchemaPolicyError)` variant, and each limiter's `migrate`
+  returns `runlimit_postgres::MigrateError` instead of
+  `sqlx::migrate::MigrateError` (`batter-39wm.4`):
+
+  ```rust
+  // Before
+  match error {
+      CheckError::DefinitelyNotConsumed(_) | CheckError::StorageInvariant(_) => {}
+      CheckError::CommitOutcomeUnknown(_) | CheckError::TimedOutBeforeCommit { .. } => {}
+      CheckError::CommitTimedOut => {}
+  }
+  match cleanup_error {
+      MaintenanceError::Database(_) | MaintenanceError::TimedOutBeforeCommit { .. } => {}
+      MaintenanceError::CommitOutcomeUnknown(_) | MaintenanceError::CommitTimedOut => {}
+  }
+  if let Err(sqlx::migrate::MigrateError::VersionMismatch(version)) = limiter.migrate().await {}
+  // After
+  match error {
+      CheckError::DefinitelyNotConsumed(_)
+      | CheckError::StorageInvariant(_)
+      | CheckError::InvalidSchema(_) => {}
+      CheckError::CommitOutcomeUnknown(_) | CheckError::TimedOutBeforeCommit { .. } => {}
+      CheckError::CommitTimedOut => {}
+  }
+  // A refused cleanup removed no rows.
+  match cleanup_error {
+      MaintenanceError::Database(_)
+      | MaintenanceError::TimedOutBeforeCommit { .. }
+      | MaintenanceError::InvalidSchema(_) => {}
+      MaintenanceError::CommitOutcomeUnknown(_) | MaintenanceError::CommitTimedOut => {}
+  }
+  if let Err(MigrateError::Migration(sqlx::migrate::MigrateError::VersionMismatch(version))) =
+      limiter.migrate().await
+  {}
+  ```
 - The `runlimit-postgres` package no longer ships `src/attempt_complete.sql`
   or `src/cleanup_expired.sql`. No code path executed either statement; both
   stay byte-identical, with their digests, as provenance records in
@@ -71,16 +241,12 @@ The format is based on [Keep a Changelog], and this project adheres to
 - The three PostgreSQL limiters now share one private shell for their pool,
   bounds, observer, migration, bounded connections and transactions, and both
   quota limiters share one response finisher. No public item is removed,
-  renamed or re-typed; SQL, lock order and persisted state are unchanged. Two
-  observable differences follow here, and the next entry records a third
-  (`batter-2oht`):
-  - `PostgresAttemptLimiter::migrate` returns its connection to the pool after
-    a successful run and unlock, as the other two limiters do. It previously
-    closed the connection on every outcome. An error or cancellation still
-    closes it.
-  - `PostgresGcraLimiter`'s `Debug` output ends with `..`, as
-    `PostgresLimiter`'s does, because the observer is reported only as
-    `has_observer`.
+  renamed or re-typed; SQL, lock order and persisted state are unchanged. One
+  observable difference follows, and the next entry records another
+  (`batter-2oht`): `PostgresGcraLimiter`'s `Debug` output ends with `..`, as
+  `PostgresLimiter`'s does, because the observer is reported only as
+  `has_observer`. How each limiter's `migrate` disposes of its connection is
+  recorded under `batter-39wm.4` above.
 - **Breaking:** a deadline reached exactly now counts as exhausted when the
   timeout refresh before a statement or a commit is computed, as a deadline
   already passed does (`batter-2oht`). A zero remaining budget was previously

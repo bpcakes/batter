@@ -196,7 +196,84 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   `src/pending.rs` is the only place a delay loses authoritative elapsed
   time. Do not add a second connection, timeout, migration or elapsed-time
   path beside these. Live suites share `tests/support`'s `IsolatedSchema` and
-  shard-key helpers.
+  shard-key helpers. `src/statements/live.rs`, the one live unit test, needs
+  the private statement inventory and cannot reach that module, so it
+  provisions its own schemas and connects with the path a limiter pins.
+- Every limiter transaction opens in `transaction::BoundedConnection::begin`.
+  Its one statement, `OPEN_TRANSACTION_SQL` in `src/statements/session.rs`,
+  sets the server timeouts, checks the limiter's `PostgresSchema` (it exists,
+  the role holds `USAGE`, `PUBLIC` lacks `CREATE`) and pins the transaction's
+  `search_path` to `"<schema>", pg_temp`, so a `BoundedTransaction` exists
+  only once pinned. `PgLimiterBase::migrate` runs `PIN_SESSION_SQL` on its
+  one connection and always closes it. Those two statements run under the
+  caller's path, so they call only `pg_catalog`-qualified functions and use
+  no operator (`IS NULL`, `COALESCE`, `CASE`, `AND` and `NOT` are syntax);
+  keep both that way. Every other statement runs under the pinned path and
+  still names catalog functions and non-keyword casts (`pg_catalog.text`,
+  `pg_catalog.bytea`) by their `pg_catalog` names, and multiplies `extract`
+  by `1000::numeric`, a second defence behind the pin that
+  `src/statements/tests.rs` checks without a database. It does not protect
+  an unpinned `attempts::low_level` caller, whose operators and table names
+  still resolve through its own path: that caller owns the transaction and
+  must pin the path itself, as Batter's profiled sessions do. A multi-array
+  `unnest` is spelled
+  `ROWS FROM (pg_catalog.unnest(a), ...)`, because PostgreSQL only rewrites
+  the unqualified spelling.
+- Every operational statement is a `Statement` in `src/statements/`, a
+  closed enum generated from each family's `statements!` block, whose text is
+  a string literal or `include_str!` of a `.sql` file directly in `src`; add a
+  statement there, and a new family to `families!`. `Statement::query`, in
+  `src/transaction/bound.rs`, returns a `Bound` whose query is private to the
+  `transaction` module: it runs only through `BoundedTransaction` or, for
+  `low_level`, the two `*_on_caller_pinned` functions. The crate's `clippy.toml` disallows
+  sqlx's SQL-text entry points, query values, transactions opened with SQL
+  text, advisory-lock helpers and migrator runs everywhere else, and
+  `src/statements/probes.rs` calls a sample of those entries under
+  expectations, so the build fails if that file stops being read. Integration tests may use
+  raw SQL behind their crate-level allow. Each statement types its own
+  parameters wherever its context leaves the type open
+  (`($1::BIGINT[])[1]`, `$8::pg_catalog.timestamptz`), because
+  `src/statements/live.rs` prepares every statement, unbound, in its
+  family's freshly migrated schema.
+- `tests/search_path.rs` is the evidence for the pin. A hostile schema ahead
+  of `pg_catalog` holds raising overloads of every catalog function and
+  aggregate the SQL calls, at the argument types it passes, and of the
+  comparison, arithmetic and concatenation operators over the types it uses,
+  plus look-alike tables and domains, and every session holds look-alike
+  temporary tables. Every operation, `migrate` and the low-level seam's
+  claim, finish and complete under a caller-pinned transaction included, must
+  decide correctly and leave the session's own path unchanged; a missing
+  schema, a role without `USAGE`, a schema `PUBLIC` may create in and a table
+  missing from the schema while another schema on the session's path holds
+  one must fail closed. Add a new statement's functions, argument types and
+  operators to that hostile set, and its catalog functions and non-keyword
+  types to `CATALOG_NAMES` in `src/statements/tests.rs`. Published migrations stay immutable and
+  unqualified; `migrate` runs them under the pinned path.
+- Threat model of the pin (`batter-39wm.4`, design assessment 9): a role that
+  neither owns the limiter schema nor is a superuser, but can create objects
+  in some schema on the pool's `search_path`, must not change which function,
+  operator, type or table a limiter statement resolves. The limiter checks
+  that its schema exists, grants `USAGE` and denies `PUBLIC` `CREATE`, and
+  pins the path. It does not defend, and a review finding that needs one of
+  these is closed by citing this list, not with code:
+  - the owner's, a superuser's or a deployment grant's actions: DDL, row
+    copies or triggers on the limiter schema and its tables, `CREATE` or
+    `TRIGGER` granted to an individual role, and objects left from an earlier
+    grant;
+  - state the application leaves on its own pooled sessions: temporary
+    objects, session settings and advisory locks;
+  - SQL the application runs inside a transaction the limiter's statements
+    share, `AttemptRunner`'s decision and every `attempts::low_level` caller
+    included, and a low-level caller that does not pin the path or uses a
+    connection to another store;
+  - wiring mistakes, such as completing a receipt through a limiter for
+    another schema or database.
+
+  Stop rule: repair a finding only when it shows a concrete failure under
+  these attacker privileges or a specific repository invariant the canonical
+  API violates. If its fix would add a statement, a round trip, a public item,
+  an error variant or a check in a coupled phase, or a repair causes a finding
+  in the next phase, stop and reopen the design with the owner first.
 - Raw subjects must not enter storage, logs, or error messages. Applications
   should derive subject keys with a secret of at least 32 bytes.
   `SubjectKey::from_digest` exists for tests and already-opaque digests only.

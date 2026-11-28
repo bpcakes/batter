@@ -94,10 +94,7 @@ use std::{fmt, future::Future, sync::Arc, time::Instant as WallClockInstant};
 use runlimit_core::{
     BatchDecision, Check, Decision, FixedWindowPolicy, Limiter, Observer, validate_batch,
 };
-use sqlx::{
-    PgPool,
-    migrate::{MigrateError, Migrator},
-};
+use sqlx::{PgPool, migrate::Migrator};
 
 mod admission;
 pub mod attempts;
@@ -112,16 +109,20 @@ mod errors;
 mod maintenance;
 mod pending;
 mod protocol;
+mod schema;
+mod statements;
 mod transaction;
 
 pub use config::{PostgresConfig, PostgresConfigError};
 pub use errors::{
-    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, StorageInvariantError,
+    BatchCheckError, CheckError, CheckPhase, CleanupPhase, MaintenanceError, MigrateError,
+    StorageInvariantError,
 };
 pub use protocol::{CAPACITY_SHARD_COUNT, HARD_MAX_ROWS_PER_SHARD};
+pub use schema::{PostgresSchema, PostgresSchemaError, SchemaPolicyError};
 
 use admission::{Admission, BatchSqlInput, batch_decision, run_check_transaction, single_decision};
-use base::PgLimiterBase;
+use base::{BundledHistory, PgLimiterBase};
 use maintenance::run_cleanup_transaction;
 use transaction::ConnectionOutcome;
 
@@ -130,11 +131,11 @@ use admission::database_integer;
 #[cfg(test)]
 use pending::PendingAllowance;
 #[cfg(test)]
-use protocol::{
-    BATCH_PREFLIGHT_SQL, BATCH_UPSERT_SQL, CLEANUP_SQL, advisory_lock_id, capacity_shard,
-};
+use protocol::{advisory_lock_id, capacity_shard};
 #[cfg(test)]
 use sqlx::postgres::types::PgInterval;
+#[cfg(test)]
+use statements::fixed_window::CLEANUP_SQL;
 #[cfg(test)]
 use tokio::time::Instant;
 #[cfg(test)]
@@ -147,6 +148,12 @@ use transaction::finish_denied_transaction;
 /// migration stream instead of running [`MIGRATOR`] against a shared
 /// `_sqlx_migrations` history. Apply it before
 /// [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`].
+///
+/// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
 pub const CREATE_RUNLIMIT_FIXED_WINDOWS_SQL: &str =
     include_str!("../migrations/20260723000000_create_runlimit_fixed_windows.sql");
 
@@ -156,7 +163,8 @@ pub const CREATE_RUNLIMIT_FIXED_WINDOWS_SQL: &str =
 /// Strict host migrators can copy this SQL into their application-owned
 /// migration stream after [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`]. The
 /// application remains responsible for assigning versions that fit its own
-/// migration history.
+/// migration history. Run it under the same `search_path` as
+/// [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`].
 pub const SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL: &str =
     include_str!("../migrations/20260725000000_set_runlimit_fixed_windows_fillfactor.sql");
 
@@ -165,7 +173,8 @@ pub const SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL: &str =
 ///
 /// This migration assigns every persisted counter to one of 256 stable
 /// capacity shards and installs a trigger-maintained row-count ledger. Apply it
-/// after [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`].
+/// after [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`], under the same
+/// `search_path` as [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`].
 pub const BOUND_RUNLIMIT_FIXED_WINDOW_CARDINALITY_SQL: &str =
     include_str!("../migrations/20260726000000_bound_runlimit_fixed_window_cardinality.sql");
 
@@ -176,6 +185,16 @@ pub const BOUND_RUNLIMIT_FIXED_WINDOW_CARDINALITY_SQL: &str =
 /// pooled application that shares `_sqlx_migrations`, prefer
 /// [`PostgresLimiter::migrate`] and configure every other participating
 /// [`Migrator`] to set [`Migrator::set_ignore_missing`] to `true`.
+///
+/// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
+#[expect(
+    clippy::disallowed_types,
+    reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
+)]
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// A replica-safe rate limiter backed by a `PostgreSQL` pool.
@@ -194,13 +213,20 @@ impl fmt::Debug for PostgresLimiter {
 }
 
 impl PostgresLimiter {
-    /// Creates a limiter using `pool` and the default [`PostgresConfig`].
+    /// Creates a limiter using `pool`, the tables in `schema` and the default
+    /// [`PostgresConfig`].
     ///
     /// Call [`Self::migrate`] during application startup before admitting
-    /// requests.
-    pub const fn new(pool: PgPool) -> Self {
+    /// requests. Every operation runs under a `search_path` pinned to
+    /// `schema`; see [`PostgresSchema`].
+    ///
+    /// Migration: `PostgresLimiter::new(pool)` became `PostgresLimiter::new(pool, schema)`.
+    /// Pass the schema the limiter's tables already live in: the one
+    /// [`Self::migrate`] previously ran in under the pool's `search_path`
+    /// (often `public`); a different schema starts from empty tables.
+    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            base: PgLimiterBase::new(pool),
+            base: PgLimiterBase::new(pool, schema),
         }
     }
 
@@ -241,16 +267,22 @@ impl PostgresLimiter {
     /// Applications that keep a strict host migrator should instead vendor the
     /// bundled SQL into their application-owned migration stream.
     ///
-    /// Migration locking is session scoped. An acquired connection is returned
-    /// to the pool only after a successful run and unlock; an error or
-    /// cancellation closes it instead.
+    /// The migration runs in the limiter's [`PostgresSchema`] on one
+    /// connection whose session `search_path` names only that schema, so the
+    /// tables and the `_sqlx_migrations` history are created there. That
+    /// connection is always closed afterwards, never returned to the pool.
     ///
     /// # Errors
     ///
-    /// Returns an error if migration metadata cannot be read or `PostgreSQL`
-    /// rejects a migration.
+    /// Returns [`MigrateError::InvalidSchema`] when the schema is missing,
+    /// lacks `USAGE` or lets `PUBLIC` create in it, and
+    /// [`MigrateError::Migration`] when migration metadata cannot be read or
+    /// `PostgreSQL` rejects a migration.
+    ///
+    /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
+    /// that error is now [`MigrateError::Migration`].
     pub async fn migrate(&self) -> Result<(), MigrateError> {
-        self.base.migrate(&MIGRATOR).await
+        self.base.migrate(BundledHistory::FixedWindow).await
     }
 
     /// Checks and, when allowed, consumes one fixed-window quota.
@@ -577,7 +609,8 @@ mod tests {
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
         let observer = Arc::new(RecordingObserver::default());
-        let limiter = PostgresLimiter::new(pool.clone()).with_observer(observer.clone());
+        let limiter = PostgresLimiter::new(pool.clone(), crate::schema::unit_test_schema())
+            .with_observer(observer.clone());
 
         assert!(matches!(
             limiter.check_all(&[]).await,
@@ -593,7 +626,8 @@ mod tests {
             [(0, CleanupOutcome::Confirmed { removed: 0 })]
         );
 
-        let panicking = PostgresLimiter::new(pool).with_observer(Arc::new(PanickingObserver));
+        let panicking = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_observer(Arc::new(PanickingObserver));
         assert!(matches!(
             panicking.check_all(&[]).await,
             Err(BatchCheckError::InvalidBatch(BatchError::EmptyBatch))
@@ -607,7 +641,8 @@ mod tests {
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
         let observer = Arc::new(AdmissionMetadataObserver::default());
-        let limiter = PostgresLimiter::new(pool).with_observer(observer.clone());
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_observer(observer.clone());
         let first_policy = policy("observed.failure.first", "client");
         let second_policy = policy("observed.failure.second", "client");
         let first = Check::new(key(1).bind(&first_policy));
@@ -659,7 +694,8 @@ mod tests {
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
         let observer = Arc::new(RecordingObserver::default());
-        let limiter = PostgresLimiter::new(pool).with_observer(observer.clone());
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema())
+            .with_observer(observer.clone());
         let elapsed = Duration::from_millis(5);
 
         limiter.base.observe_cleanup(7, &Ok(3), elapsed);
@@ -920,7 +956,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
-        let limiter = PostgresLimiter::new(pool);
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema());
 
         let error = limiter
             .check_all(&checks)
@@ -950,7 +986,8 @@ mod tests {
         let config = PostgresConfig::new()
             .with_max_batch_size(1)
             .expect("one is a valid batch limit");
-        let limiter = PostgresLimiter::new(pool).with_config(config);
+        let limiter =
+            PostgresLimiter::new(pool, crate::schema::unit_test_schema()).with_config(config);
 
         let error = limiter
             .check_all(&checks)
@@ -977,7 +1014,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("syntactically valid database URL");
-        let limiter = PostgresLimiter::new(pool);
+        let limiter = PostgresLimiter::new(pool, crate::schema::unit_test_schema());
 
         let error = limiter
             .check_all(&checks)
@@ -1054,30 +1091,30 @@ mod tests {
     #[test]
     fn cleanup_query_is_bounded_and_nonblocking() {
         assert_eq!(
-            CLEANUP_SQL.matches("pg_catalog.clock_timestamp()").count(),
+            CLEANUP_SQL
+                .sql()
+                .matches("pg_catalog.clock_timestamp()")
+                .count(),
             1
         );
-        assert!(CLEANUP_SQL.contains("AS MATERIALIZED"));
-        assert!(CLEANUP_SQL.contains("SELECT sampled_at\n        FROM authoritative_time"));
-        assert!(!CLEANUP_SQL.contains("window_expires_at <= pg_catalog.clock_timestamp()"));
-        assert!(CLEANUP_SQL.contains("LIMIT $1"));
-        assert!(CLEANUP_SQL.contains("FOR UPDATE SKIP LOCKED"));
-        assert!(CLEANUP_SQL.contains("ORDER BY capacity.capacity_shard"));
-        assert!(CLEANUP_SQL.contains("FOR UPDATE OF capacity"));
-    }
-
-    #[test]
-    fn every_production_clock_call_is_catalog_qualified() {
-        for (name, sql) in [
-            ("batch preflight", BATCH_PREFLIGHT_SQL),
-            ("batch upsert", BATCH_UPSERT_SQL),
-            ("cleanup", CLEANUP_SQL),
-        ] {
-            let without_qualified_calls = sql.replace("pg_catalog.clock_timestamp()", "");
-            assert!(
-                !without_qualified_calls.contains("clock_timestamp()"),
-                "{name} contains a search_path-resolved clock_timestamp() call"
-            );
-        }
+        assert!(CLEANUP_SQL.sql().contains("AS MATERIALIZED"));
+        assert!(
+            CLEANUP_SQL
+                .sql()
+                .contains("SELECT sampled_at\n        FROM authoritative_time")
+        );
+        assert!(
+            !CLEANUP_SQL
+                .sql()
+                .contains("window_expires_at <= pg_catalog.clock_timestamp()")
+        );
+        assert!(CLEANUP_SQL.sql().contains("LIMIT $1"));
+        assert!(CLEANUP_SQL.sql().contains("FOR UPDATE SKIP LOCKED"));
+        assert!(
+            CLEANUP_SQL
+                .sql()
+                .contains("ORDER BY capacity.capacity_shard")
+        );
+        assert!(CLEANUP_SQL.sql().contains("FOR UPDATE OF capacity"));
     }
 }

@@ -1,5 +1,10 @@
 //! Opt-in integration tests against a real `PostgreSQL` database.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests provision and inspect database state with their own SQL"
+)]
 use std::{
     future::{Future, poll_fn},
     process,
@@ -154,7 +159,7 @@ fn published_create_migration_is_immutable_and_later_migrations_are_additive() {
 /// Connects to the default schema with the bundled migrations applied.
 async fn test_pool(maximum_connections: u32) -> PgPool {
     let pool = admin_pool(maximum_connections).await;
-    PostgresLimiter::new(pool.clone())
+    PostgresLimiter::new(pool.clone(), support::default_schema())
         .migrate()
         .await
         .expect("apply Runlimit migrations");
@@ -495,7 +500,8 @@ EXECUTE FUNCTION {schema}.sleep_during_cleanup();
 async fn cleanup_uses_an_indexable_cutoff_and_skips_locked_rows() {
     let fixture = cleanup_schema(4).await;
     let pool = fixture.pool.clone();
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
     let locked_policy = unique_policy("cleanup-locked-expired", 1, Duration::from_secs(1));
     let expired_policy = unique_policy("cleanup-expired", 1, Duration::from_secs(1));
     let active_policy = unique_policy("cleanup-active", 1, Duration::from_hours(1));
@@ -593,7 +599,8 @@ EXECUTE FUNCTION {schema}.sleep_before_delete();
     let short_config = PostgresConfig::new()
         .with_operation_timeout(Duration::from_millis(100))
         .expect("short nonzero timeout is valid");
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(short_config);
+    let limiter =
+        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(short_config);
     let error = limiter
         .cleanup_expired(1)
         .await
@@ -616,7 +623,8 @@ EXECUTE FUNCTION {schema}.sleep_before_delete();
     let cancellation_config = PostgresConfig::new()
         .with_operation_timeout(Duration::from_secs(5))
         .expect("long cleanup timeout is valid");
-    let cancellable_limiter = PostgresLimiter::new(pool.clone()).with_config(cancellation_config);
+    let cancellable_limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema())
+        .with_config(cancellation_config);
     let cancelled = tokio::time::timeout(
         Duration::from_millis(100),
         cancellable_limiter.cleanup_expired(1),
@@ -682,7 +690,7 @@ async fn pool_wait_does_not_spend_admission_or_cleanup_operation_budget() {
         .expect("ten-second pool budget is valid")
         .with_operation_timeout(operation_budget)
         .expect("two-second operation budget is valid");
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(config);
+    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(config);
 
     let held_connection = pool
         .acquire()
@@ -753,7 +761,7 @@ WHERE
 async fn migration_coexists_with_an_ignore_missing_host_and_discards_errors() {
     let fixture = migration_schema(1).await;
     let pool = fixture.pool.clone();
-    let limiter = PostgresLimiter::new(pool.clone());
+    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema());
 
     // Both migrators must opt in to a shared SQLx history. Exercise both run
     // orders twice so each migrator sees the other's already-applied version.
@@ -813,8 +821,9 @@ SELECT
         .expect_err("modified migration checksum must fail");
     assert!(matches!(
         error,
-        sqlx::migrate::MigrateError::VersionMismatch(version)
-            if version == PUBLISHED_CREATE_MIGRATION_VERSION
+        runlimit_postgres::MigrateError::Migration(
+            sqlx::migrate::MigrateError::VersionMismatch(version)
+        ) if version == PUBLISHED_CREATE_MIGRATION_VERSION
     ));
 
     let replacement_backend: i32 = tokio::time::timeout(
@@ -868,7 +877,7 @@ async fn migration_upgrades_the_published_0_1_table_additively() {
         "the published 0.1.0 migration unexpectedly contains storage tuning"
     );
 
-    let limiter = PostgresLimiter::new(pool.clone());
+    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema());
     limiter
         .migrate()
         .await
@@ -940,7 +949,7 @@ async fn cancelling_migration_discards_its_session_lock() {
     .await
     .expect("block migration metadata access");
 
-    let limiter = PostgresLimiter::new(pool.clone());
+    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema());
     let migration_task = tokio::spawn({
         let limiter = limiter.clone();
         async move { limiter.migrate().await }
@@ -1040,7 +1049,8 @@ ORDER BY key_columns.position
 
     let policy = unique_policy("counter-key-metadata", 3, Duration::from_mins(1));
     let subject = key(155);
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), support::default_schema()).with_config(test_config());
     assert!(
         limiter
             .check(&Check::new(subject.bind(&policy)))
@@ -1087,7 +1097,7 @@ async fn configured_capacity_denies_only_new_keys_in_the_full_shard() {
         .with_maximum_rows_per_shard(2)
         .expect("two rows per shard is valid");
     let observer = Arc::new(RecordingObserver::default());
-    let limiter = PostgresLimiter::new(pool.clone())
+    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema())
         .with_config(config)
         .with_observer(observer.clone());
 
@@ -1155,7 +1165,7 @@ async fn expired_rows_hold_capacity_until_cleanup_commits() {
         .with_maximum_rows_per_shard(1)
         .expect("one row per shard is valid");
     let observer = Arc::new(RecordingObserver::default());
-    let limiter = PostgresLimiter::new(pool.clone())
+    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema())
         .with_config(config)
         .with_observer(observer.clone());
 
@@ -1201,7 +1211,7 @@ async fn capacity_denied_batch_rolls_back_and_remains_enforced_in_shadow_mode() 
     let config = test_config()
         .with_maximum_rows_per_shard(1)
         .expect("one row per shard is valid");
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(config);
+    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(config);
 
     let result = limiter
         .check_all(&[
@@ -1238,7 +1248,8 @@ async fn shadow_quota_denial_is_reported_without_consuming_more_quota() {
         unique_policy("shadow-quota", 1, Duration::from_mins(1)).with_quota_mode(QuotaMode::Shadow);
     let earlier_subject = key_in_capacity_shard(&policy, 30, 1);
     let exhausted_subject = key_in_capacity_shard(&policy, 30, 2);
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
 
     let allowed = limiter
         .check(&Check::new(exhausted_subject.bind(&policy)))
@@ -1358,7 +1369,8 @@ async fn database_trigger_rejects_storage_key_updates_without_ledger_drift() {
     let replacement_shard = 34;
     let original_subject = key_in_capacity_shard(&policy, original_shard, 1);
     let replacement_subject = key_in_capacity_shard(&policy, replacement_shard, 2);
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
 
     let admitted = limiter
         .check(&Check::new(original_subject.bind(&policy)))
@@ -1448,7 +1460,8 @@ EXECUTE FUNCTION {schema}.corrupt_returned_usage();
         .execute(&setup_pool)
         .await
         .expect("install malformed-response trigger");
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
 
     let error = limiter
         .check(&Check::new(subject.bind(&policy)))
@@ -1511,7 +1524,8 @@ async fn undecodable_upsert_field_is_storage_invariant_before_commit() {
     .execute(&setup_pool)
     .await
     .expect("make returned usage undecodable as an i64");
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(test_config());
 
     let error = limiter
         .check(&Check::new(subject.bind(&policy)))
@@ -1588,7 +1602,7 @@ EXECUTE FUNCTION {schema}.fail_after_capacity_accounting();
     let config = test_config()
         .with_maximum_rows_per_shard(1)
         .expect("one row per shard is valid");
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(config);
+    let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema()).with_config(config);
 
     let failed = limiter.check(&Check::new(subject.bind(&policy))).await;
     assert!(matches!(failed, Err(CheckError::DefinitelyNotConsumed(_))));
@@ -1638,8 +1652,10 @@ async fn concurrent_replicas_never_exceed_configured_shard_capacity() {
     let config = test_config()
         .with_maximum_rows_per_shard(CAPACITY)
         .expect("test shard capacity is valid");
-    let first = PostgresLimiter::new(first_pool.clone()).with_config(config);
-    let second = PostgresLimiter::new(second_pool.clone()).with_config(config);
+    let first =
+        PostgresLimiter::new(first_pool.clone(), fixture.limiter_schema()).with_config(config);
+    let second =
+        PostgresLimiter::new(second_pool.clone(), fixture.limiter_schema()).with_config(config);
     let barrier = Arc::new(Barrier::new(usize::from(ATTEMPTS) + 1));
     let mut tasks = Vec::with_capacity(usize::from(ATTEMPTS));
 
@@ -1708,7 +1724,7 @@ async fn concurrent_replicas_never_exceed_configured_shard_capacity() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn single_quota_denial_and_anchored_reset() {
     let pool = test_pool(4).await;
-    let limiter = PostgresLimiter::new(pool).with_config(test_config());
+    let limiter = PostgresLimiter::new(pool, support::default_schema()).with_config(test_config());
     let policy = unique_policy("single", 2, Duration::from_millis(250));
     let check = Check::new(key(1).bind(&policy));
 
@@ -1748,7 +1764,8 @@ async fn single_quota_denial_and_anchored_reset() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn portable_policy_upper_bounds_are_stored_exactly() {
     let pool = test_pool(1).await;
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), support::default_schema()).with_config(test_config());
     let policy = unique_policy("portable-maximum", MAX_LIMIT, MAX_WINDOW);
     let subject = key(7);
     let check = Check::new(subject.bind(&policy))
@@ -1806,7 +1823,7 @@ WHERE
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn denied_batch_rolls_back_every_counter() {
     let pool = test_pool(4).await;
-    let limiter = PostgresLimiter::new(pool).with_config(test_config());
+    let limiter = PostgresLimiter::new(pool, support::default_schema()).with_config(test_config());
     let first_policy = unique_policy("batch-first", 2, Duration::from_secs(5));
     let saturated_policy = unique_policy("batch-saturated", 1, Duration::from_secs(5));
     let first_check = Check::new(key(2).bind(&first_policy));
@@ -1840,7 +1857,8 @@ async fn denied_batch_rolls_back_every_counter() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn earliest_denial_skips_a_later_failing_statement() {
     let pool = test_pool(4).await;
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), support::default_schema()).with_config(test_config());
     let denied_policy = unique_policy("batch-a-denied", 1, Duration::from_secs(5));
     let failing_policy = unique_policy("batch-z-errors", 10, Duration::from_secs(5));
     let denied_subject = key(8);
@@ -1933,7 +1951,8 @@ async fn search_path_clock_shadow_cannot_hijack_admission_or_cleanup_time() {
     let policy = unique_policy("clock-shadow", 1, Duration::from_hours(1));
     let subject = key(10);
     let check = Check::new(subject.bind(&policy));
-    let setup_limiter = PostgresLimiter::new(table_pool.clone()).with_config(test_config());
+    let setup_limiter = PostgresLimiter::new(table_pool.clone(), fixture.limiter_schema())
+        .with_config(test_config());
     let first = setup_limiter
         .check(&check)
         .await
@@ -1956,7 +1975,8 @@ $function$
     .expect("create malicious clock shadow");
 
     let shadowed_pool = fixture.additional_pool(2).await;
-    let limiter = PostgresLimiter::new(shadowed_pool.clone()).with_config(test_config());
+    let limiter = PostgresLimiter::new(shadowed_pool.clone(), fixture.limiter_schema())
+        .with_config(test_config());
 
     let denied = limiter
         .check(&check)
@@ -1989,7 +2009,8 @@ $function$
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn memory_and_postgres_share_fixed_window_transition_semantics() {
     let postgres_pool = test_pool(2).await;
-    let postgres = PostgresLimiter::new(postgres_pool.clone()).with_config(test_config());
+    let postgres = PostgresLimiter::new(postgres_pool.clone(), support::default_schema())
+        .with_config(test_config());
     let memory_clock = ConformanceClock::default();
     let memory =
         MemoryStore::builder(MemoryStoreConfig::new(1).expect("test memory capacity is valid"))
@@ -2077,7 +2098,7 @@ WHERE
 async fn unpolled_limiter_futures_consume_no_quota() {
     let pool = test_pool(2).await;
     let observer = Arc::new(RecordingObserver::default());
-    let limiter = PostgresLimiter::new(pool.clone())
+    let limiter = PostgresLimiter::new(pool.clone(), support::default_schema())
         .with_config(test_config())
         .with_observer(observer.clone());
     let policy = unique_policy("lazy-limiter", 1, Duration::from_mins(1));
@@ -2124,7 +2145,8 @@ async fn unpolled_limiter_futures_consume_no_quota() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn set_based_batch_preserves_caller_order_and_array_alignment() {
     let pool = test_pool(4).await;
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), support::default_schema()).with_config(test_config());
     let policies = (0_u64..32)
         .map(|index| {
             unique_policy(
@@ -2226,8 +2248,10 @@ async fn opposite_order_batches_across_pools_do_not_deadlock_or_over_admit() {
         .connect(&database_url)
         .await
         .expect("connect second replica pool");
-    let first_limiter = PostgresLimiter::new(first_pool.clone()).with_config(test_config());
-    let second_limiter = PostgresLimiter::new(second_pool).with_config(test_config());
+    let first_limiter = PostgresLimiter::new(first_pool.clone(), support::default_schema())
+        .with_config(test_config());
+    let second_limiter =
+        PostgresLimiter::new(second_pool, support::default_schema()).with_config(test_config());
     let policy_a = Arc::new(unique_policy(
         "opposite-order-a",
         ROUNDS * 2,
@@ -2320,8 +2344,10 @@ async fn concurrent_pools_never_over_admit() {
         .connect(&database_url)
         .await
         .expect("connect second replica pool");
-    let first_limiter = PostgresLimiter::new(first_pool).with_config(test_config());
-    let second_limiter = PostgresLimiter::new(second_pool).with_config(test_config());
+    let first_limiter =
+        PostgresLimiter::new(first_pool, support::default_schema()).with_config(test_config());
+    let second_limiter =
+        PostgresLimiter::new(second_pool, support::default_schema()).with_config(test_config());
     let policy = Arc::new(unique_policy("concurrent", 12, Duration::from_secs(10)));
     let barrier = Arc::new(Barrier::new(49));
     let mut tasks = Vec::with_capacity(48);
@@ -2357,7 +2383,8 @@ async fn concurrent_pools_never_over_admit() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn concurrent_fresh_single_checks_advance_the_waiters_snapshot() {
     let pool = test_pool(6).await;
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), support::default_schema()).with_config(test_config());
     let policy = Arc::new(unique_policy(
         "concurrent-fresh-single",
         1,
@@ -2416,7 +2443,8 @@ async fn concurrent_fresh_single_checks_advance_the_waiters_snapshot() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn fresh_single_waiting_behind_a_batch_advances_its_snapshot() {
     let pool = test_pool(8).await;
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), support::default_schema()).with_config(test_config());
     let target_policy = Arc::new(unique_policy(
         "mixed-fresh-target",
         1,
@@ -2491,7 +2519,8 @@ async fn fresh_single_waiting_behind_a_batch_advances_its_snapshot() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn contended_check_samples_time_after_row_lock() {
     let pool = test_pool(6).await;
-    let limiter = PostgresLimiter::new(pool.clone()).with_config(test_config());
+    let limiter =
+        PostgresLimiter::new(pool.clone(), support::default_schema()).with_config(test_config());
     let policy = Arc::new(unique_policy(
         "lock-crosses-expiry",
         1,
@@ -2556,7 +2585,8 @@ async fn successive_lock_waits_share_the_remaining_server_deadline() {
     let observer = fixture.additional_pool(1).await;
     let policy = unique_policy("successive-locks", 2, Duration::from_secs(10));
     let subject = key(97);
-    let normal = PostgresLimiter::new(tested_pool.clone()).with_config(test_config());
+    let normal = PostgresLimiter::new(tested_pool.clone(), fixture.limiter_schema())
+        .with_config(test_config());
     normal
         .check(&Check::new(subject.bind(&policy)))
         .await
@@ -2578,7 +2608,8 @@ async fn successive_lock_waits_share_the_remaining_server_deadline() {
     let config = PostgresConfig::new()
         .with_operation_timeout(Duration::from_secs(1))
         .unwrap();
-    let limiter = PostgresLimiter::new(tested_pool.clone()).with_config(config);
+    let limiter =
+        PostgresLimiter::new(tested_pool.clone(), fixture.limiter_schema()).with_config(config);
     let owned_policy = policy.clone();
     let request = tokio::spawn(async move {
         limiter
@@ -2618,7 +2649,8 @@ async fn successive_lock_waits_share_the_remaining_server_deadline() {
 async fn row_lock_timeout_releases_single_connection_pool_slot_without_consuming_quota() {
     let blocker_pool = test_pool(1).await;
     let tested_pool = test_pool(1).await;
-    let normal_limiter = PostgresLimiter::new(blocker_pool.clone()).with_config(test_config());
+    let normal_limiter = PostgresLimiter::new(blocker_pool.clone(), support::default_schema())
+        .with_config(test_config());
     let policy = unique_policy("lock-timeout", 2, Duration::from_secs(5));
     let subject = key(6);
     let check = Check::new(subject.bind(&policy));
@@ -2652,7 +2684,8 @@ FOR UPDATE
     let short_config = PostgresConfig::new()
         .with_operation_timeout(Duration::from_millis(75))
         .expect("short nonzero timeout is valid");
-    let short_limiter = PostgresLimiter::new(tested_pool.clone()).with_config(short_config);
+    let short_limiter = PostgresLimiter::new(tested_pool.clone(), support::default_schema())
+        .with_config(short_config);
     let error = short_limiter
         .check(&check)
         .await
@@ -2669,7 +2702,8 @@ FOR UPDATE
     .expect("replacement tested-pool query succeeds");
     assert_eq!(probe, 1);
 
-    let cancellable_limiter = PostgresLimiter::new(tested_pool.clone()).with_config(test_config());
+    let cancellable_limiter = PostgresLimiter::new(tested_pool.clone(), support::default_schema())
+        .with_config(test_config());
     let cancelled =
         tokio::time::timeout(Duration::from_millis(75), cancellable_limiter.check(&check)).await;
     assert!(

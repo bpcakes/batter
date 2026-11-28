@@ -10,7 +10,8 @@ use super::policy::{Composition, PublicPolicy};
 use super::quota_cleanup::{Family, seed_expired_counter, seeded_rows};
 use super::schema;
 use super::support::{
-    DENIED, Fixture, Result, both, fail, quote, require, require_denied, require_within_policy,
+    DENIED, Fixture, Result, both, fail, limiter_schema, quote, require, require_denied,
+    require_within_policy,
 };
 use batter::cleanup::CleanupBudget;
 use batter::lifecycle::{RunningSupervisor, ShutdownBudget, Supervisor};
@@ -57,7 +58,7 @@ fn quota_options(fixture: &Fixture, login: &str, quotas: &str) -> Result<PgConne
 
 /// One family's native limiter: its construction and one admission.
 trait Store: ExpiringStore + Sized {
-    fn on(pool: PgPool) -> Self;
+    fn on(pool: PgPool, quotas: &str) -> Self;
 
     /// Admit a new subject through the maintained limiter and return the key
     /// its counter is stored under.
@@ -69,8 +70,8 @@ fn hasher() -> Result<KeyHasher> {
 }
 
 impl Store for PostgresLimiter {
-    fn on(pool: PgPool) -> Self {
-        Self::new(pool)
+    fn on(pool: PgPool, quotas: &str) -> Self {
+        Self::new(pool, limiter_schema(quotas))
     }
 
     async fn admit(limiter: &MaintainedLimiter<Self>, label: &str) -> Result<SubjectKey> {
@@ -88,8 +89,8 @@ impl Store for PostgresLimiter {
 }
 
 impl Store for PostgresGcraLimiter {
-    fn on(pool: PgPool) -> Self {
-        Self::new(pool)
+    fn on(pool: PgPool, quotas: &str) -> Self {
+        Self::new(pool, limiter_schema(quotas))
     }
 
     async fn admit(limiter: &MaintainedLimiter<Self>, label: &str) -> Result<SubjectKey> {
@@ -196,7 +197,7 @@ async fn maintain<L: Store>(fixture: &mut Fixture, owner: &PgPool, family: Famil
     let limiter = register_in(
         &mut supervisor,
         "quota.maintenance",
-        L::on(pool.clone()),
+        L::on(pool.clone(), &quotas),
         ExpiryMaintenance::new(
             INTERVAL,
             ROWS_PER_RUN,
@@ -347,7 +348,7 @@ async fn refused<L: Store>(fixture: &mut Fixture, family: Family) -> Result {
     let limiter = register_in(
         &mut supervisor,
         "quota.maintenance",
-        L::on(pool),
+        L::on(pool, &quotas),
         ExpiryMaintenance::new(
             INTERVAL,
             ROWS_PER_RUN,

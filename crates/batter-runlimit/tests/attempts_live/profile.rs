@@ -52,10 +52,13 @@ impl ProfileFixture {
             batter_sqlx::low_level::connect_profiled_pool((*options).clone(), profile(login), 2)
                 .await
                 .unwrap();
-        PostgresAttemptLimiter::new(migration.pool().clone())
-            .migrate()
-            .await
-            .unwrap();
+        PostgresAttemptLimiter::new(
+            migration.pool().clone(),
+            PostgresSchema::new(migration.profile().schema()).unwrap(),
+        )
+        .migrate()
+        .await
+        .unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE events (kind text, actor text DEFAULT current_user, tenant text DEFAULT current_setting('app.tenant'), schema_name text DEFAULT current_schema());
              ALTER TABLE events ENABLE ROW LEVEL SECURITY;
