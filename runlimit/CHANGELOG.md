@@ -92,9 +92,12 @@ The format is based on [Keep a Changelog], and this project adheres to
 
   A transaction's first statement sets its timeouts, checks that the schema
   exists, that the limiter's role holds `USAGE` on it, that `PUBLIC` does not
-  hold `CREATE` on it and that it holds the limiter's tables, and only then
-  sets `search_path` to `"<schema>", pg_temp`, so a missing table cannot
-  resolve to a session's temporary one. Functions, operators, types and tables then resolve
+  hold `CREATE` on it and that the session holds no temporary relation named
+  like one of the limiter's tables, and only then sets `search_path` to
+  `"<schema>", pg_temp`. Refusing such a look-alike, not only searching the
+  schema first, means a limiter table name resolves only in the schema, even
+  if concurrent DDL drops or renames the table during the transaction.
+  Functions, operators, types and tables then resolve
   only in `pg_catalog` and the schema, so an object another role creates
   elsewhere on the pool's path, such as an exact-typed `unnest(bytea[])` or
   `*(numeric, integer)` overload that beats the catalog's, or a table named
@@ -144,13 +147,13 @@ The format is based on [Keep a Changelog], and this project adheres to
   ```
 
   A role restricted the same way also needs `EXECUTE` on the other calls:
-  `cardinality`, `clock_timestamp`, `count`, `floor`, `gen_random_uuid`,
-  `generate_series`, `has_schema_privilege`, `min`, `pg_current_xact_id`,
-  `to_regnamespace` and `unnest`.
+  `cardinality`, `clock_timestamp`, `concat`, `count`, `floor`,
+  `gen_random_uuid`, `generate_series`, `has_schema_privilege`, `min`,
+  `pg_current_xact_id`, `to_regclass`, `to_regnamespace` and `unnest`.
 - **Breaking:** a check, cleanup or migration whose schema is missing, lacks
-  `USAGE` for the limiter's role or lets `PUBLIC` create objects in it, and a
-  check or cleanup whose schema lacks one of the limiter's tables, fails
-  before any work, with `CheckError::InvalidSchema`,
+  `USAGE` for the limiter's role or lets `PUBLIC` create objects in it, or
+  whose session holds a temporary relation named like one of the limiter's
+  tables, fails before any work, with `CheckError::InvalidSchema`,
   `MaintenanceError::InvalidSchema` or `MigrateError::InvalidSchema`, each
   carrying a `SchemaPolicyError` (`batter-39wm.4`). A database created before
   PostgreSQL 15, or upgraded from one with `pg_upgrade`, still lets `PUBLIC`
@@ -167,15 +170,20 @@ The format is based on [Keep a Changelog], and this project adheres to
   its log text, `PostgreSQL rate-limit check refused the limiter schema; quota
   was not consumed`, and its source, `PUBLIC may create objects in the limiter
   schema`, `the limiter schema does not exist`, `the limiter role lacks USAGE
-  on the limiter schema` or `a limiter table is missing from the limiter
-  schema`. `CREATE` granted to an individual untrusted role is
+  on the limiter schema` or `the session holds a temporary relation named like
+  a limiter table`. A table missing from the schema still fails as PostgreSQL
+  reports it, as `DefinitelyNotConsumed`. `CREATE` granted to an individual untrusted role is
   not detected and remains the deployment's responsibility. Revoking `CREATE`
   does not remove what other roles already created: before trusting a schema
   that `PUBLIC` could write to, audit what it holds and drop the objects an
-  untrusted role owns, or move the limiter's tables to a new schema:
+  untrusted role owns, or move the limiter's tables to a new schema. Run the
+  audit under a catalog-only path, since that schema's own objects could
+  otherwise answer it:
 
   ```sql
-  -- Objects in the schema that the limiter's owning role does not own.
+  BEGIN;
+  SET LOCAL search_path = pg_catalog, pg_temp;
+  -- Every object in the schema and its owner; keep only trusted owners'.
   SELECT 'function' AS kind, p.oid::regprocedure::text AS object,
          pg_get_userbyid(p.proowner) AS owner
   FROM pg_proc AS p WHERE p.pronamespace = 'public'::regnamespace
@@ -188,6 +196,7 @@ The format is based on [Keep a Changelog], and this project adheres to
   UNION ALL
   SELECT 'relation', c.oid::regclass::text, pg_get_userbyid(c.relowner)
   FROM pg_class AS c WHERE c.relnamespace = 'public'::regnamespace;
+  COMMIT;
   ```
 - **Breaking:** `CheckError` and `MaintenanceError` gain an
   `InvalidSchema(SchemaPolicyError)` variant, and each limiter's `migrate`

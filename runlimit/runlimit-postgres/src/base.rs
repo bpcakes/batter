@@ -102,7 +102,9 @@ impl<O: ?Sized> PgLimiterBase<O> {
             BundledHistory::Attempts => &crate::attempts::ATTEMPTS_MIGRATOR,
         };
         let mut connection = ConnectionCancellationGuard::new(self.pool.acquire().await?);
-        match transaction::pin_session(connection.connection(), &self.schema).await? {
+        match transaction::pin_session(connection.connection(), &self.schema, self.history.tables())
+            .await?
+        {
             SchemaCheck::Pinned => {}
             SchemaCheck::Refused(error) => return Err(MigrateError::InvalidSchema(error)),
             SchemaCheck::NotPinned => {

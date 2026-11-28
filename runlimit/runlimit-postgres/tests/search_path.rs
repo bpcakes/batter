@@ -25,7 +25,8 @@ use std::{
 };
 
 use runlimit_core::{
-    Check, FixedWindowPolicy, GcraPolicy, KeyHasher, PolicyId, QuotaPeriod, ScopeId,
+    Check, ConsumptionStatus, FixedWindowPolicy, GcraPolicy, KeyHasher, PolicyId, QuotaPeriod,
+    ScopeId,
     attempts::{
         AttemptAdmission, AttemptCompletionResult, AttemptOutcome, AttemptPolicy,
         StagedAttemptCompletion,
@@ -195,16 +196,11 @@ const LIMITER_TABLES: [&str; 5] = [
     "runlimit_attempts",
 ];
 
-/// A one-connection pool whose sessions search `hostile` ahead of
-/// `pg_catalog` and the limiter's schema, and hold temporary look-alikes of
-/// the limiter's tables, as an application's sessions might.
-async fn hostile_pool(path: &str) -> PgPool {
+/// A one-connection pool whose sessions search `path` and run `setup`, as an
+/// application's sessions might.
+async fn session_pool(path: &str, setup: &str) -> PgPool {
     let url = std::env::var(TEST_DATABASE_URL).expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL");
-    let mut setup = format!("SET search_path = {path};\n");
-    for table in LIMITER_TABLES {
-        writeln!(setup, "CREATE TEMPORARY TABLE {table} (decoy integer);")
-            .expect("write to a String");
-    }
+    let setup = format!("SET search_path = {path};\n{setup}");
     PgPoolOptions::new()
         .max_connections(1)
         .after_connect(move |connection, _metadata| {
@@ -218,7 +214,28 @@ async fn hostile_pool(path: &str) -> PgPool {
         })
         .connect(&url)
         .await
-        .expect("connect the hostile pool")
+        .expect("connect the session pool")
+}
+
+/// Sessions that search `hostile` ahead of `pg_catalog` and the limiter's
+/// schema, and hold an unrelated temporary table of the application's own,
+/// which must not stop the limiter.
+async fn hostile_pool(path: &str) -> PgPool {
+    session_pool(
+        path,
+        "CREATE TEMPORARY TABLE application_scratch (note text);",
+    )
+    .await
+}
+
+/// Sessions that hold a temporary look-alike of every limiter table.
+fn look_alikes() -> String {
+    let mut setup = String::new();
+    for table in LIMITER_TABLES {
+        writeln!(setup, "CREATE TEMPORARY TABLE {table} (decoy integer);")
+            .expect("write to a String");
+    }
+    setup
 }
 
 async fn session_path(pool: &PgPool) -> String {
@@ -565,34 +582,72 @@ async fn a_role_without_usage_fails_closed() {
     .await;
 }
 
-// The schema exists and passes its checks but lacks the fixed-window
-// tables, while every session holds temporary look-alikes: the limiter must
-// refuse rather than resolve them to session-local storage.
+// Every permanent table exists, yet a session holding a temporary look-alike
+// is refused: refusing it, not only resolving the schema's table first, is
+// what keeps a later drop or rename from falling through to session storage.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_missing_table_fails_closed_despite_a_temporary_look_alike() {
+async fn a_session_holding_a_temporary_look_alike_fails_closed() {
+    let admin = admin_pool(2).await;
+    let name = unique("rl_look_alike");
+    administer(&admin, format!("CREATE SCHEMA {name}")).await;
+    let schema = PostgresSchema::new(name.clone()).unwrap();
+    let fixed = PostgresLimiter::new(admin.clone(), schema.clone());
+    let attempts = PostgresAttemptLimiter::new(admin.clone(), schema.clone());
+    fixed
+        .migrate()
+        .await
+        .expect("migrate the fixed-window history");
+    attempts
+        .migrate()
+        .await
+        .expect("migrate the attempt history");
+
+    let pool = session_pool(&format!("{name}, pg_catalog"), &look_alikes()).await;
+    let fixed = PostgresLimiter::new(pool.clone(), schema.clone());
+    let attempts = PostgresAttemptLimiter::new(pool.clone(), schema);
+    let policy = fixed_window_policy();
+    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
+    let refused = SchemaPolicyError::TemporaryLookAlike;
+    assert!(matches!(fixed.check(&check).await, Err(CheckError::InvalidSchema(e)) if e == refused));
+    assert!(matches!(
+        fixed.cleanup_expired(10).await,
+        Err(MaintenanceError::InvalidSchema(e)) if e == refused
+    ));
+    assert!(matches!(fixed.migrate().await, Err(MigrateError::InvalidSchema(e)) if e == refused));
+    let attempt_policy = attempt_policy();
+    let subject = KeyHasher::new([7; 32])
+        .unwrap()
+        .hash_attempt_for(&attempt_policy, b"user");
+    assert!(matches!(
+        attempts.admit(subject).await,
+        Err(CheckError::InvalidSchema(e)) if e == refused
+    ));
+    pool.close().await;
+    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
+}
+
+// Without a look-alike, a table missing from the schema fails as PostgreSQL
+// reports it, and consumes nothing.
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_missing_table_fails_closed() {
     let admin = admin_pool(1).await;
     let name = unique("rl_unmigrated");
     administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let pool = hostile_pool(&format!("{name}, pg_catalog")).await;
     let schema = PostgresSchema::new(name.clone()).unwrap();
-    PostgresGcraLimiter::new(pool.clone(), schema.clone())
+    PostgresGcraLimiter::new(admin.clone(), schema.clone())
         .migrate()
         .await
         .expect("migrate only the GCRA history");
-    let fixed = PostgresLimiter::new(pool.clone(), schema);
+    let fixed = PostgresLimiter::new(admin.clone(), schema);
     let policy = fixed_window_policy();
     let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
-    assert!(matches!(
-        fixed.check(&check).await,
-        Err(CheckError::InvalidSchema(SchemaPolicyError::TableMissing))
-    ));
-    assert!(matches!(
-        fixed.cleanup_expired(10).await,
-        Err(MaintenanceError::InvalidSchema(
-            SchemaPolicyError::TableMissing
-        ))
-    ));
-    pool.close().await;
+    let error = fixed.check(&check).await.expect_err("the table is missing");
+    assert!(
+        matches!(error, CheckError::DefinitelyNotConsumed(_)),
+        "{error}"
+    );
+    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
     administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
 }

@@ -93,11 +93,13 @@ where
 pub(crate) async fn pin_session(
     connection: &mut PgConnection,
     schema: &PostgresSchema,
+    tables: &'static [&'static str],
 ) -> Result<SchemaCheck, sqlx::Error> {
     let row = PIN_SESSION_SQL
         .query()
         .bind(schema.search_path())
         .bind(schema.quoted())
+        .bind(tables)
         .0
         .fetch_one(connection)
         .await?;
@@ -120,7 +122,7 @@ impl SchemaCheck {
         let missing: bool = row.try_get("schema_missing")?;
         let has_usage: bool = row.try_get("has_usage")?;
         let public_can_create: bool = row.try_get("public_can_create")?;
-        let tables_present: bool = row.try_get("tables_present")?;
+        let temporary_look_alike: bool = row.try_get("temporary_look_alike")?;
         let pinned_path: Option<String> = row.try_get("pinned_path")?;
         Ok(if missing {
             Self::Refused(SchemaPolicyError::Missing)
@@ -128,8 +130,8 @@ impl SchemaCheck {
             Self::Refused(SchemaPolicyError::UsageDenied)
         } else if public_can_create {
             Self::Refused(SchemaPolicyError::PublicCreateAllowed)
-        } else if !tables_present {
-            Self::Refused(SchemaPolicyError::TableMissing)
+        } else if temporary_look_alike {
+            Self::Refused(SchemaPolicyError::TemporaryLookAlike)
         } else if pinned_path.as_deref() == Some(schema.search_path()) {
             Self::Pinned
         } else {
@@ -355,9 +357,10 @@ impl<F: Family> BoundedConnection<F> {
     }
 
     /// Begins the transaction, then sets its server timeouts, checks the
-    /// limiter's schema and its tables and pins `search_path` to it in one
-    /// statement. A [`BoundedTransaction`] therefore exists only once its path
-    /// is pinned, and no table resolves to a temporary one in its place.
+    /// limiter's schema and that the session holds no temporary look-alike of
+    /// its tables, and pins `search_path` to it, in one statement. A
+    /// [`BoundedTransaction`] therefore exists only once its path is pinned,
+    /// and a limiter table name resolves only in the schema.
     ///
     /// A failed check leaves the path unchanged and drops the transaction,
     /// which `SQLx` rolls back before the connection's next use.

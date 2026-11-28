@@ -202,11 +202,13 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
 - Every limiter transaction opens in `transaction::BoundedConnection::begin`.
   Its one statement, `OPEN_TRANSACTION_SQL` in `src/statements/session.rs`,
   sets the server timeouts, checks the limiter's `PostgresSchema` (it exists,
-  the role holds `USAGE`, `PUBLIC` lacks `CREATE`, and it holds every table
-  the limiter's `BundledHistory` installs, so none resolves to a temporary
-  table) and pins the transaction's `search_path` to `"<schema>", pg_temp`,
-  so a `BoundedTransaction` exists only once pinned. Name a new table in
-  `BundledHistory::tables`. `PgLimiterBase::migrate` runs `PIN_SESSION_SQL` on its
+  the role holds `USAGE`, `PUBLIC` lacks `CREATE`) and that the session holds
+  no temporary relation named like a table the limiter's `BundledHistory`
+  installs, then pins the transaction's `search_path` to
+  `"<schema>", pg_temp`, so a `BoundedTransaction` exists only once pinned and
+  a limiter table name resolves only in the schema, even across concurrent
+  DDL. Name a new table in `BundledHistory::tables`; the live
+  `src/statements/live.rs` checks that list against each migrated history. `PgLimiterBase::migrate` runs `PIN_SESSION_SQL` on its
   one connection and always closes it. Those two statements run under the
   caller's path, so they call only `pg_catalog`-qualified functions and use
   no operator (`IS NULL`, `COALESCE`, `CASE`, `AND` and `NOT` are syntax);
@@ -238,11 +240,12 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   of `pg_catalog` holds raising overloads of every catalog function and
   aggregate the SQL calls, at the argument types it passes, and of the
   comparison, arithmetic and concatenation operators over the types it uses,
-  plus look-alike tables and domains, and every session holds look-alike
-  temporary tables. Every operation, `migrate` and the low-level seam's claim,
-  finish and complete included, must decide correctly and leave the session's
-  own path unchanged; a missing schema, a role without `USAGE`, a schema
-  `PUBLIC` may create in and a schema missing a table must fail closed. Add a
+  plus look-alike tables and domains, and every session holds an unrelated
+  temporary table of its own. Every operation, `migrate` and the low-level
+  seam's claim, finish and complete included, must decide correctly and leave
+  the session's own path unchanged; a missing schema, a role without `USAGE`,
+  a schema `PUBLIC` may create in, a session holding a temporary look-alike
+  and a missing table must fail closed. Add a
   new statement's functions, argument types and operators to that hostile
   set. Published
   migrations stay immutable and unqualified; `migrate` runs them under the

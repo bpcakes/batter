@@ -638,10 +638,11 @@ so the number of SQL phases stays fixed as the bounded batch size grows.
 Each limiter owns one `PostgresSchema`, the schema its tables live in, and
 pins every transaction's `search_path` to it. A transaction's first statement
 sets its timeouts, checks that the schema exists, that the limiter's role
-holds `USAGE` on it, that `PUBLIC` does not hold `CREATE` on it and that it
-holds the limiter's tables, and only then sets `search_path` to
-`"<schema>", pg_temp`, so no table resolves to a session's temporary one; a check, cleanup or
-migration against a schema that fails refuses with `InvalidSchema` before any
+holds `USAGE` on it, that `PUBLIC` does not hold `CREATE` on it and that the
+session holds no temporary relation named like a limiter table, and only then
+sets `search_path` to `"<schema>", pg_temp`, so a limiter table name resolves
+only in the schema; a check, cleanup or migration against a schema or session
+that fails refuses with `InvalidSchema` before any
 work. Functions, operators, types and tables then resolve only in
 `pg_catalog` and that schema, whatever path the pool's sessions use, so an
 object another role creates elsewhere on that path, such as a better-matching

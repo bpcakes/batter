@@ -4,16 +4,22 @@
 //! own. Each therefore names every function by its `pg_catalog` name and
 //! uses no operator: `IS NULL`, `COALESCE`, `CASE`, `EXISTS`, `AND` and `NOT`
 //! are SQL syntax, not operators that `search_path` resolves. The schema is
-//! one quoted identifier and the path the `search_path` value to pin. The path
-//! is set only when every check passes.
+//! one quoted identifier and the path the `search_path` value to pin.
+//!
+//! Each also refuses a session that holds a temporary relation named like one
+//! of the limiter's tables. `pg_temp` stays on the pinned path, last, so the
+//! schema's tables win; refusing any look-alike means a limiter table name can
+//! resolve only in the schema, even if concurrent DDL drops or renames the
+//! permanent table later in the transaction. Only the session itself could
+//! create one, and nothing else runs on it meanwhile. The path is set only
+//! when every check passes.
 
 statements! {
     /// Sets the transaction's statement and lock timeouts (`$1`, `$2`), checks
-    /// that the limiter's schema (`$4`) exists, grants the role `USAGE`, denies
-    /// `PUBLIC` `CREATE` and holds every table in `$5`, and when it does pins
-    /// the transaction's `search_path` to `$3`. `to_regclass` is evaluated
-    /// only with `USAGE`, since it raises on a schema without it, and finds a
-    /// table in the schema itself, never a temporary one.
+    /// that the limiter's schema (`$4`) exists, grants the role `USAGE` and
+    /// denies `PUBLIC` `CREATE`, and that the session holds no temporary
+    /// relation named like a table in `$5`, and when it does pins the
+    /// transaction's `search_path` to `$3`.
     OPEN_TRANSACTION_SQL = r"
 WITH checked (schema_oid, has_usage, public_can_create) AS (
     SELECT
@@ -25,16 +31,12 @@ WITH checked (schema_oid, has_usage, public_can_create) AS (
         )
     FROM (SELECT pg_catalog.to_regnamespace($4)) AS target (schema_oid)
 ),
-present (tables_present) AS (
-    SELECT CASE
-        WHEN checked.has_usage THEN NOT EXISTS (
-            SELECT
-            FROM pg_catalog.unnest($5::pg_catalog.text[]) AS required (name)
-            WHERE pg_catalog.to_regclass(pg_catalog.concat($4, '.', required.name)) IS NULL
-        )
-        ELSE false
-    END
-    FROM checked
+look_alike (found) AS (
+    SELECT EXISTS (
+        SELECT
+        FROM pg_catalog.unnest($5::pg_catalog.text[]) AS limiter (name)
+        WHERE pg_catalog.to_regclass(pg_catalog.concat('pg_temp.', limiter.name)) IS NOT NULL
+    )
 )
 SELECT
     pg_catalog.set_config('statement_timeout', $1, true),
@@ -42,21 +44,20 @@ SELECT
     checked.schema_oid IS NULL AS schema_missing,
     checked.has_usage,
     checked.public_can_create,
-    present.tables_present,
+    look_alike.found AS temporary_look_alike,
     CASE
         WHEN checked.schema_oid IS NOT NULL
             AND checked.has_usage
             AND NOT checked.public_can_create
-            AND present.tables_present
+            AND NOT look_alike.found
         THEN pg_catalog.set_config('search_path', $3, true)
     END AS pinned_path
-FROM checked, present
+FROM checked, look_alike
 ";
 
-    /// Checks the limiter's schema (`$2`) like `OPEN_TRANSACTION_SQL`, except
-    /// for its tables, which the migration is about to install, and when it
-    /// passes pins the session's `search_path` to `$1` for a migration, which
-    /// runs several transactions.
+    /// Makes the same checks for a migration's connection, the schema `$2`
+    /// and the tables `$3`, and when they pass pins the session's
+    /// `search_path` to `$1` for the migrator's several transactions.
     PIN_SESSION_SQL = r"
 WITH checked (schema_oid, has_usage, public_can_create) AS (
     SELECT
@@ -67,19 +68,27 @@ WITH checked (schema_oid, has_usage, public_can_create) AS (
             false
         )
     FROM (SELECT pg_catalog.to_regnamespace($2)) AS target (schema_oid)
+),
+look_alike (found) AS (
+    SELECT EXISTS (
+        SELECT
+        FROM pg_catalog.unnest($3::pg_catalog.text[]) AS limiter (name)
+        WHERE pg_catalog.to_regclass(pg_catalog.concat('pg_temp.', limiter.name)) IS NOT NULL
+    )
 )
 SELECT
     checked.schema_oid IS NULL AS schema_missing,
     checked.has_usage,
     checked.public_can_create,
-    true AS tables_present,
+    look_alike.found AS temporary_look_alike,
     CASE
         WHEN checked.schema_oid IS NOT NULL
             AND checked.has_usage
             AND NOT checked.public_can_create
+            AND NOT look_alike.found
         THEN pg_catalog.set_config('search_path', $1, false)
     END AS pinned_path
-FROM checked
+FROM checked, look_alike
 ";
 
     /// Refreshes the transaction's statement and lock timeouts before each

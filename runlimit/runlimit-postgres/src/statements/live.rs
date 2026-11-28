@@ -19,6 +19,7 @@ use sqlx::{
 use crate::{
     MigrateError, PostgresGcraLimiter, PostgresLimiter, PostgresSchema,
     attempts::PostgresAttemptLimiter,
+    base::BundledHistory,
     statements::{self, Statement},
 };
 
@@ -42,6 +43,15 @@ impl History {
             Statement::Gcra(_) => &[Self::Gcra],
             Statement::Attempts(_) => &[Self::Attempts],
             Statement::Session(_) => &Self::ALL,
+        }
+    }
+
+    /// The history whose tables `BundledHistory::tables` lists.
+    const fn bundled(self) -> BundledHistory {
+        match self {
+            Self::FixedWindow => BundledHistory::FixedWindow,
+            Self::Gcra => BundledHistory::Gcra,
+            Self::Attempts => BundledHistory::Attempts,
         }
     }
 
@@ -159,6 +169,22 @@ async fn prepare_history(
         .migrate(pool, schema.clone())
         .await
         .map_err(|error| format!("install the schema: {error}"))?;
+    // Every transaction refuses a temporary look-alike of exactly these
+    // tables, so the list must be what the history installs.
+    let installed = installed_tables(pool, schema)
+        .await
+        .map_err(|error| format!("list the installed tables: {error}"))?;
+    let listed: BTreeSet<String> = history
+        .bundled()
+        .tables()
+        .iter()
+        .map(|table| (*table).to_owned())
+        .collect();
+    if installed != listed {
+        findings.failures.push(format!(
+            "{history:?} installs {installed:?}, but BundledHistory::tables lists {listed:?}"
+        ));
+    }
     for (name, statement) in inventory {
         if History::of(*statement).contains(&history) {
             if let Err(error) = prepare(pool, *statement).await {
@@ -195,6 +221,26 @@ async fn administer(admin: &PgPool, sql: String) {
         .execute(admin)
         .await
         .expect("administer the check's schema");
+}
+
+/// The tables the migration left in `schema`, its history table aside.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the live check reads what the migration installed"
+)]
+async fn installed_tables(
+    pool: &PgPool,
+    schema: &PostgresSchema,
+) -> Result<BTreeSet<String>, sqlx::Error> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_catalog.pg_class AS c \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace($1) \
+         AND c.relkind IN ('r', 'p') AND c.relname <> '_sqlx_migrations'",
+    )
+    .bind(schema.quoted())
+    .fetch_all(pool)
+    .await?;
+    Ok(tables.into_iter().collect())
 }
 
 /// The schemas `pool`'s connections search, implicit `pg_catalog` included.
