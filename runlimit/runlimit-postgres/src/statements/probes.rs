@@ -50,6 +50,13 @@ fn migration_lock(connection: &mut sqlx::PgConnection) {
     let _ = sqlx::migrate::Migrate::lock(connection);
 }
 
+fn migration_history_reads(connection: &mut sqlx::PgConnection) {
+    #[expect(clippy::disallowed_methods, reason = "probe: a dirty-version read")]
+    let _ = sqlx::migrate::Migrate::dirty_version(&mut *connection, "_sqlx_migrations");
+    #[expect(clippy::disallowed_methods, reason = "probe: an applied-history read")]
+    let _ = sqlx::migrate::Migrate::list_applied_migrations(connection, "_sqlx_migrations");
+}
+
 fn migration_ddl_helper(connection: &mut sqlx::PgConnection) {
     #[expect(clippy::disallowed_methods, reason = "probe: a migration DDL helper")]
     let _ = sqlx::migrate::Migrate::ensure_migrations_table(connection, "_sqlx_migrations");

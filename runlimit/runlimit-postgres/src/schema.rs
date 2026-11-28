@@ -10,9 +10,13 @@ use thiserror::Error;
 /// Every limiter transaction first checks this schema and then pins the
 /// transaction's `search_path` to it, followed by `pg_temp`. `pg_catalog` is
 /// still searched first because it is not listed. Functions, operators, types
-/// and tables therefore resolve only in `pg_catalog` and this schema, whatever
+/// and tables therefore resolve in `pg_catalog` and this schema, then in the
+/// session's own temporary objects, and in no other schema on the
 /// `search_path` the pool's sessions use. [`PostgresLimiter::migrate`]
-/// installs the tables here under the same path.
+/// installs the tables here under the same path. The limiter does not inspect
+/// a session's temporary objects: the pool's sessions must not hold a
+/// temporary table named like a limiter table, which would stand in for one
+/// missing from this schema.
 ///
 /// The schema must exist, the limiter's role must hold `USAGE` on it, and
 /// `PUBLIC` must not hold `CREATE` on it: an object created there by any role

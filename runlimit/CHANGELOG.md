@@ -94,7 +94,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   exists, that the limiter's role holds `USAGE` on it and that `PUBLIC` does
   not hold `CREATE` on it, and only then sets `search_path` to
   `"<schema>", pg_temp`. Functions, operators, types and tables then resolve
-  only in `pg_catalog` and the schema, so an object another role creates
+  in `pg_catalog` and the schema, then in the session's own temporary
+  objects, which the limiter does not inspect, and in no other schema, so an
+  object another role creates
   elsewhere on the pool's path, such as an exact-typed `unnest(bytea[])` or
   `*(numeric, integer)` overload that beats the catalog's, or a table named
   like the limiter's, can no longer capture a check. `migrate` checks and pins
@@ -169,8 +171,7 @@ The format is based on [Keep a Changelog], and this project adheres to
   not detected and remains the deployment's responsibility. Revoking `CREATE`
   does not remove what other roles already created: before trusting a schema
   that `PUBLIC` could write to, audit what it holds and drop the objects an
-  untrusted role owns, or move the limiter's tables to a new schema. Run the
-  audit under a catalog-only path, since that schema's own objects could
+  untrusted role owns. Run the audit under a catalog-only path, since that schema's own objects could
   otherwise answer it:
 
   ```sql
@@ -203,6 +204,10 @@ The format is based on [Keep a Changelog], and this project adheres to
       CheckError::CommitOutcomeUnknown(_) | CheckError::TimedOutBeforeCommit { .. } => {}
       CheckError::CommitTimedOut => {}
   }
+  match cleanup_error {
+      MaintenanceError::Database(_) | MaintenanceError::TimedOutBeforeCommit { .. } => {}
+      MaintenanceError::CommitOutcomeUnknown(_) | MaintenanceError::CommitTimedOut => {}
+  }
   if let Err(sqlx::migrate::MigrateError::VersionMismatch(version)) = limiter.migrate().await {}
   // After
   match error {
@@ -211,6 +216,13 @@ The format is based on [Keep a Changelog], and this project adheres to
       | CheckError::InvalidSchema(_) => {}
       CheckError::CommitOutcomeUnknown(_) | CheckError::TimedOutBeforeCommit { .. } => {}
       CheckError::CommitTimedOut => {}
+  }
+  // A refused cleanup removed no rows.
+  match cleanup_error {
+      MaintenanceError::Database(_)
+      | MaintenanceError::TimedOutBeforeCommit { .. }
+      | MaintenanceError::InvalidSchema(_) => {}
+      MaintenanceError::CommitOutcomeUnknown(_) | MaintenanceError::CommitTimedOut => {}
   }
   if let Err(MigrateError::Migration(sqlx::migrate::MigrateError::VersionMismatch(version))) =
       limiter.migrate().await

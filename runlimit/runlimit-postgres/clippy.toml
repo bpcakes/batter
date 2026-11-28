@@ -52,6 +52,8 @@ disallowed-methods = [
     { path = "sqlx::migrate::Migrate::ensure_migrations_table", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
     { path = "sqlx::migrate::Migrate::lock", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
     { path = "sqlx::migrate::Migrate::unlock", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::dirty_version", reason = "it reads migration history with SQL text outside a Statement" },
+    { path = "sqlx::migrate::Migrate::list_applied_migrations", reason = "it reads migration history with SQL text outside a Statement" },
 ]
 disallowed-types = [
     { path = "sqlx::AssertSqlSafe", reason = "it makes SQL text acceptable to sqlx" },
