@@ -16,49 +16,30 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+use runlimit_core::Observer;
+
 use crate::{
-    MigrateError, PostgresGcraLimiter, PostgresLimiter, PostgresSchema,
-    attempts::PostgresAttemptLimiter,
+    PostgresSchema,
+    base::{BundledHistory, PgLimiterBase},
     statements::{self, Statement},
 };
 
-/// A migration history, which installs alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum History {
-    FixedWindow,
-    Gcra,
-    Attempts,
-}
+/// Every published migration history; each installs alone.
+const HISTORIES: [BundledHistory; 3] = [
+    BundledHistory::FixedWindow,
+    BundledHistory::Gcra,
+    BundledHistory::Attempts,
+];
 
-impl History {
-    const ALL: [Self; 3] = [Self::FixedWindow, Self::Gcra, Self::Attempts];
-
-    /// The histories whose schema `statement` runs against: its family's,
-    /// or every one for the session statements all transactions share. The
-    /// match is exhaustive, so a new family names its history here.
-    const fn of(statement: Statement) -> &'static [Self] {
-        match statement {
-            Statement::FixedWindow(_) => &[Self::FixedWindow],
-            Statement::Gcra(_) => &[Self::Gcra],
-            Statement::Attempts(_) => &[Self::Attempts],
-            Statement::Session(_) => &Self::ALL,
-        }
-    }
-
-    async fn migrate(self, pool: &PgPool, schema: PostgresSchema) -> Result<(), MigrateError> {
-        match self {
-            Self::FixedWindow => PostgresLimiter::new(pool.clone(), schema).migrate().await,
-            Self::Gcra => {
-                PostgresGcraLimiter::new(pool.clone(), schema)
-                    .migrate()
-                    .await
-            }
-            Self::Attempts => {
-                PostgresAttemptLimiter::new(pool.clone(), schema)
-                    .migrate()
-                    .await
-            }
-        }
+/// The histories whose schema `statement` runs against: its family's, or
+/// every one for the session statements all transactions share. The match is
+/// exhaustive, so a new family names its history here.
+const fn histories_of(statement: Statement) -> &'static [BundledHistory] {
+    match statement {
+        Statement::FixedWindow(_) => &[BundledHistory::FixedWindow],
+        Statement::Gcra(_) => &[BundledHistory::Gcra],
+        Statement::Attempts(_) => &[BundledHistory::Attempts],
+        Statement::Session(_) => &HISTORIES,
     }
 }
 
@@ -79,7 +60,7 @@ async fn postgres_resolves_every_statement_in_its_familys_schema() {
         .as_nanos();
     let inventory = statements::all();
     let mut findings = Findings::default();
-    for history in History::ALL {
+    for history in HISTORIES {
         let schema = format!(
             "runlimit_prepare_{history:?}_{}_{started}",
             std::process::id()
@@ -121,7 +102,7 @@ struct Findings {
 async fn check_history(
     url: &str,
     schema: &str,
-    history: History,
+    history: BundledHistory,
     inventory: &[(String, Statement)],
     findings: &mut Findings,
 ) -> Result<(), String> {
@@ -145,7 +126,7 @@ async fn check_history(
 async fn prepare_history(
     pool: &PgPool,
     schema: &PostgresSchema,
-    history: History,
+    history: BundledHistory,
     inventory: &[(String, Statement)],
     findings: &mut Findings,
 ) -> Result<(), String> {
@@ -155,12 +136,12 @@ async fn prepare_history(
     if schemas != ["pg_catalog", schema.name()] {
         return Err(format!("the connection searches {schemas:?}"));
     }
-    history
-        .migrate(pool, schema.clone())
+    PgLimiterBase::<dyn Observer>::new(pool.clone(), schema.clone())
+        .migrate(history)
         .await
         .map_err(|error| format!("install the schema: {error}"))?;
     for (name, statement) in inventory {
-        if History::of(*statement).contains(&history) {
+        if histories_of(*statement).contains(&history) {
             if let Err(error) = prepare(pool, *statement).await {
                 findings
                     .failures

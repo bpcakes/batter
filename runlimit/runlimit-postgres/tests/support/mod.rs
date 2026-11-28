@@ -123,12 +123,12 @@ impl IsolatedSchema {
         pool
     }
 
-    /// Opens another pool bound to the same schema; teardown closes it.
     /// The isolated schema as a limiter's schema.
     pub fn limiter_schema(&self) -> PostgresSchema {
         PostgresSchema::new(self.schema.clone()).expect("fixture schema names are valid")
     }
 
+    /// Opens another pool bound to the same schema; teardown closes it.
     pub async fn additional_pool(&mut self, maximum_connections: u32) -> PgPool {
         let pool = Self::schema_bound_pool(&self.schema, maximum_connections).await;
         self.additional_pools.push(pool.clone());

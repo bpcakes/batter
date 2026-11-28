@@ -134,7 +134,7 @@ impl<O: ?Sized> PgLimiterBase<O> {
 
 /// The migration histories this crate publishes, the only ones
 /// [`PgLimiterBase::migrate`] runs.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BundledHistory {
     FixedWindow,
     Gcra,

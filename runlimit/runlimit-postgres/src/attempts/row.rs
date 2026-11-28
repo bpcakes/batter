@@ -8,7 +8,7 @@ use std::{num::NonZeroU32, time::Duration};
 
 /// The lease columns of one `runlimit_attempts` row, exactly as stored.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct StoredAttempt {
+pub(super) struct StoredAttempt {
     pub(super) failures: i64,
     pub(super) last_failure_ms: i64,
     pub(super) retry_at_ms: i64,

@@ -93,7 +93,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   A transaction's first statement sets its timeouts, checks that the schema
   exists, that the limiter's role holds `USAGE` on it and that `PUBLIC` does
   not hold `CREATE` on it, and only then sets `search_path` to
-  `"<schema>", pg_temp`. Functions, operators, types and tables then resolve
+  `"<schema>", pg_temp`. That statement is new, so every check, attempt and
+  cleanup transaction costs one more round trip to PostgreSQL than before.
+  Functions, operators, types and tables then resolve
   in `pg_catalog` and the schema, then in the session's own temporary
   objects, which the limiter does not inspect, and in no other schema, so an
   object another role creates
@@ -105,8 +107,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   connection after every outcome, as `PostgresAttemptLimiter::migrate` used
   to: the session keeps the pinned path. The operational statements also name
   catalog functions and casts by their `pg_catalog` names, and multiply by
-  `1000::numeric`, which still covers `attempts::low_level`, whose caller owns
-  the transaction and must pin the same path. Multi-array `unnest(a, b)` is
+  `1000::numeric`, a second defence behind the pin. `attempts::low_level`,
+  whose caller owns the transaction, still depends on that caller pinning
+  the same path, since its operators and table names resolve through it. Multi-array `unnest(a, b)` is
   spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its
   documented equivalent. Every operational statement lives in one private,
   closed `Statement` enum, and the package's `clippy.toml` keeps sqlx's
@@ -148,8 +151,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   `cardinality`, `clock_timestamp`, `count`, `floor`, `gen_random_uuid`,
   `generate_series`, `has_schema_privilege`, `min`, `pg_current_xact_id`,
   `to_regnamespace` and `unnest`.
-- **Breaking:** a check, cleanup or migration whose schema is missing, lacks
-  `USAGE` for the limiter's role or lets `PUBLIC` create objects in it fails
+- **Breaking:** a check, an attempt admission or owned completion, a cleanup
+  or a migration whose schema is missing, lacks `USAGE` for the limiter's
+  role or lets `PUBLIC` create objects in it fails
   before any work, with `CheckError::InvalidSchema`,
   `MaintenanceError::InvalidSchema` or `MigrateError::InvalidSchema`, each
   carrying a `SchemaPolicyError` (`batter-39wm.4`). A database created before

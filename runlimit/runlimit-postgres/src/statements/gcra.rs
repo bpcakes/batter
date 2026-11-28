@@ -49,6 +49,9 @@ SELECT capacity.capacity_shard FROM runlimit_gcra_shards AS capacity
 WHERE capacity.capacity_shard IN (SELECT capacity_shard FROM candidates)
 ORDER BY capacity.capacity_shard FOR UPDATE OF capacity SKIP LOCKED";
 
+    /// Advances each locked shard's watermark. Each shard advances on its own
+    /// clock: sharing the most advanced candidate's watermark would expire
+    /// still-active counters in the other candidates.
     CLEANUP_ADVANCE_TIME = r"
 WITH sample AS MATERIALIZED (
     SELECT pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000::numeric)::BIGINT AS now_ms

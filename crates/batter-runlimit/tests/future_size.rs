@@ -28,11 +28,12 @@ use runlimit_core::{
 use runlimit_memory::{MemoryStore, MemoryStoreConfig};
 use runlimit_postgres::{PostgresLimiter, PostgresSchema};
 
+use std::{convert::Infallible, future::Future, num::NonZeroU32, time::Duration};
+
 /// A schema for limiters whose pools never reach a database.
 fn unconnected_schema() -> PostgresSchema {
     PostgresSchema::new("public").expect("public is a valid schema name")
 }
-use std::{convert::Infallible, future::Future, num::NonZeroU32, time::Duration};
 
 /// Unerased, the pooled query and `run_atomic_in` futures alone measured 24-79 KB
 /// and `AttemptRunner::run` 28 KB.

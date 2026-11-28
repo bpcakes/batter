@@ -53,6 +53,10 @@ statements! {
      RETURNING attempts.lease_token, \
      pg_catalog.pg_current_xact_id()::pg_catalog.text AS transaction_id";
 
-    /// Applies a completion and its fence in one statement.
+    /// Applies a completion and its fence in one statement. The imported
+    /// `attempt_complete.sql` stays byte-identical, outside this package under
+    /// `runlimit/provenance`, as a digest-guarded record that no code path
+    /// executes; it restated the backoff formula in SQL, and this successor
+    /// reads the delay from the schedule Rust binds.
     COMPLETE_SQL = include_str!("../attempt_complete_scheduled.sql");
 }

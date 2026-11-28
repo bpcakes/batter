@@ -8,8 +8,9 @@ cognitive-complexity-threshold = 20
 # accept SQL text, hold a query value, open a transaction with SQL text, take
 # advisory locks outside a transaction or run migrations; Clippy resolves each
 # call, import, rename and trait method to them. `src/statements/probes.rs`
-# uses one of each kind, so the build fails if this file stops being read,
-# and Clippy itself warns when an entry stops resolving.
+# calls a sample of these entries under expectations, so the build fails if
+# this file stops being read, and Clippy itself warns when an entry stops
+# resolving.
 disallowed-methods = [
     { path = "sqlx::query", reason = "run SQL only through statements::Statement::query" },
     { path = "sqlx::query_with", reason = "run SQL only through statements::Statement::query" },

@@ -211,22 +211,25 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   keep both that way. Every other statement runs under the pinned path and
   still names catalog functions and non-keyword casts (`pg_catalog.text`,
   `pg_catalog.bytea`) by their `pg_catalog` names, and multiplies `extract`
-  by `1000::numeric`, which also protects `attempts::low_level`: its caller
-  owns the transaction and must pin the path itself, as Batter's profiled
-  sessions do. A multi-array `unnest` is spelled
+  by `1000::numeric`, a second defence behind the pin that
+  `src/statements/tests.rs` checks without a database. It does not protect
+  an unpinned `attempts::low_level` caller, whose operators and table names
+  still resolve through its own path: that caller owns the transaction and
+  must pin the path itself, as Batter's profiled sessions do. A multi-array
+  `unnest` is spelled
   `ROWS FROM (pg_catalog.unnest(a), ...)`, because PostgreSQL only rewrites
   the unqualified spelling.
 - Every operational statement is a `Statement` in `src/statements/`, a
   closed enum generated from each family's `statements!` block, whose text is
   a string literal or `include_str!` of a `.sql` file directly in `src`; add a
   statement there, and a new family to `families!`. `Statement::query`, in
-  `src/transaction.rs`, returns a `Bound` whose query is private to that
-  module: it runs only through `BoundedTransaction` or, for `low_level`, the
-  two `*_on_caller_pinned` functions. The crate's `clippy.toml` disallows
+  `src/transaction/bound.rs`, returns a `Bound` whose query is private to the
+  `transaction` module: it runs only through `BoundedTransaction` or, for
+  `low_level`, the two `*_on_caller_pinned` functions. The crate's `clippy.toml` disallows
   sqlx's SQL-text entry points, query values, transactions opened with SQL
   text, advisory-lock helpers and migrator runs everywhere else, and
-  `src/statements/probes.rs` uses one of each kind under an expectation, so
-  the build fails if that file stops being read. Integration tests may use
+  `src/statements/probes.rs` calls a sample of those entries under
+  expectations, so the build fails if that file stops being read. Integration tests may use
   raw SQL behind their crate-level allow. Each statement types its own
   parameters wherever its context leaves the type open
   (`($1::BIGINT[])[1]`, `$8::pg_catalog.timestamptz`), because

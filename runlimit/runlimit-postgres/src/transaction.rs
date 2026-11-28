@@ -9,9 +9,9 @@
 use std::{future::Future, marker::PhantomData};
 
 use sqlx::{
-    Acquire, Encode, Executor, PgConnection, PgPool, Postgres, Row, Transaction, Type,
+    Acquire, PgPool, Postgres, Transaction,
     pool::PoolConnection,
-    postgres::{PgArguments, PgQueryResult, PgRow},
+    postgres::{PgQueryResult, PgRow},
 };
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -19,121 +19,14 @@ use crate::{
     CheckError, CheckPhase, CleanupPhase, MaintenanceError, PostgresConfig, PostgresSchema,
     SchemaPolicyError,
     protocol::{is_server_timeout, remaining_server_timeout_settings},
-    statements::{
-        Statement,
-        session::{OPEN_TRANSACTION_SQL, PIN_SESSION_SQL, SET_LOCAL_TIMEOUTS_SQL},
-    },
+    statements::session::{OPEN_TRANSACTION_SQL, SET_LOCAL_TIMEOUTS_SQL},
 };
 
-/// A declared statement with its arguments bound, constructed only by
-/// [`Statement::query`]: every query this crate runs.
-///
-/// Its query is private to this module, so it runs only inside a
-/// [`BoundedTransaction`], whose `search_path` is pinned to the limiter's
-/// schema, or through [`fetch_optional_on_caller_pinned`] and
-/// [`fetch_all_on_caller_pinned`] for the low-level attempt seam, whose
-/// caller pins it. sqlx's query types are disallowed everywhere else.
-#[must_use = "a bound statement runs only when executed"]
-pub(crate) struct Bound<'q>(
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the one place a sqlx query value is held"
-    )]
-    sqlx::query::Query<'q, Postgres, PgArguments>,
-);
+mod bound;
+mod schema_check;
 
-impl Bound<'_> {
-    /// Binds the next parameter.
-    pub(crate) fn bind<'t, T: Encode<'t, Postgres> + Type<Postgres>>(self, value: T) -> Self {
-        Self(self.0.bind(value))
-    }
-}
-
-impl Statement {
-    /// The statement ready for binding.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the one place SQL text reaches sqlx"
-    )]
-    pub(crate) fn query<'q>(self) -> Bound<'q> {
-        Bound(sqlx::query(self.sql()))
-    }
-}
-
-/// Runs `query` on an executor of the caller's own transaction and returns
-/// its row, if any. Only `attempts::low_level` calls this: its caller owns
-/// the transaction and must already have pinned its `search_path` to the
-/// limiter's schema, as Batter's profiled sessions do.
-pub(crate) async fn fetch_optional_on_caller_pinned<'e, 'c: 'e, 'q: 'e, E>(
-    query: Bound<'q>,
-    executor: E,
-) -> Result<Option<PgRow>, sqlx::Error>
-where
-    E: Executor<'c, Database = Postgres>,
-{
-    query.0.fetch_optional(executor).await
-}
-
-/// Runs `query` on an executor of the caller's own transaction and returns
-/// every row. The same obligation as [`fetch_optional_on_caller_pinned`]
-/// applies.
-pub(crate) async fn fetch_all_on_caller_pinned<'e, 'c: 'e, 'q: 'e, E>(
-    query: Bound<'q>,
-    executor: E,
-) -> Result<Vec<PgRow>, sqlx::Error>
-where
-    E: Executor<'c, Database = Postgres>,
-{
-    query.0.fetch_all(executor).await
-}
-
-/// Checks the limiter's schema on a migration's connection and, when it
-/// passes, pins the session's `search_path` to it for the migrator's
-/// several transactions.
-pub(crate) async fn pin_session(
-    connection: &mut PgConnection,
-    schema: &PostgresSchema,
-) -> Result<SchemaCheck, sqlx::Error> {
-    let row = PIN_SESSION_SQL
-        .query()
-        .bind(schema.search_path())
-        .bind(schema.quoted())
-        .0
-        .fetch_one(connection)
-        .await?;
-    SchemaCheck::read(&row, schema)
-}
-
-/// What the statement that opens a transaction or a migration found.
-pub(crate) enum SchemaCheck {
-    /// Every check passed and `search_path` now names only the schema.
-    Pinned,
-    /// A check failed, so `search_path` was left as it was.
-    Refused(SchemaPolicyError),
-    /// Every check passed, yet the pin reported another value.
-    NotPinned,
-}
-
-impl SchemaCheck {
-    /// Reads the row of `OPEN_TRANSACTION_SQL` or `PIN_SESSION_SQL`.
-    pub(crate) fn read(row: &PgRow, schema: &PostgresSchema) -> Result<Self, sqlx::Error> {
-        let missing: bool = row.try_get("schema_missing")?;
-        let has_usage: bool = row.try_get("has_usage")?;
-        let public_can_create: bool = row.try_get("public_can_create")?;
-        let pinned_path: Option<String> = row.try_get("pinned_path")?;
-        Ok(if missing {
-            Self::Refused(SchemaPolicyError::Missing)
-        } else if !has_usage {
-            Self::Refused(SchemaPolicyError::UsageDenied)
-        } else if public_can_create {
-            Self::Refused(SchemaPolicyError::PublicCreateAllowed)
-        } else if pinned_path.as_deref() == Some(schema.search_path()) {
-            Self::Pinned
-        } else {
-            Self::NotPinned
-        })
-    }
-}
+pub(crate) use bound::{Bound, fetch_all_on_caller_pinned, fetch_optional_on_caller_pinned};
+pub(crate) use schema_check::{SchemaCheck, pin_session};
 
 /// Whether the connection that produced a value may return to its pool.
 #[derive(Debug)]

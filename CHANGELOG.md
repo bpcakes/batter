@@ -23,9 +23,12 @@ contracts, capability facts and validation history.
   let limiter = PostgresLimiter::new(pool, PostgresSchema::new("public")?);
   ```
 
-  A check, cleanup or migration whose schema is missing, lacks `USAGE` or lets
-  `PUBLIC` create in it now fails closed with `InvalidSchema` before any work,
-  and `migrate` returns `runlimit_postgres::MigrateError`.
+  A check, an attempt admission, a cleanup or a migration whose schema is
+  missing, lacks `USAGE` or lets `PUBLIC` create in it now fails closed with
+  `InvalidSchema` before any work; `AttemptRunner` reports a refused
+  admission as `AttemptError::Admission(CheckError::InvalidSchema(_))`.
+  `migrate` returns `runlimit_postgres::MigrateError`, and each limiter
+  transaction costs one more round trip for the check and pin.
 
 - **Breaking:** require a validated `PgSessionTimeouts` in
   `PgSessionProfile::new` and remove `PgSessionProfile::with_timeouts`

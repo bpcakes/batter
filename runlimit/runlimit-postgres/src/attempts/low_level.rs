@@ -3,7 +3,9 @@
 //! The owner must also pin the transaction's `search_path` to the limiter's
 //! schema, `"<schema>", pg_temp`, as Batter's profiled sessions do: these
 //! statements run on the owner's executor, where the limiter cannot pin it.
-//! Their catalog functions are still named by their `pg_catalog` names.
+//! Their catalog functions are named by their `pg_catalog` names, but their
+//! operators and table names resolve through the owner's path, so the pin is
+//! required, not a second defence.
 //! The owner must reject stale completion, rollback on every error/cancellation,
 //! and publish application output only after acknowledged commit. Claim before
 //! application writes, then finish with their final authentication outcome in

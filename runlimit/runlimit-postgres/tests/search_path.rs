@@ -88,12 +88,8 @@ fn hostile_objects(hostile: &str) -> String {
         ("gen_random_uuid", "", "uuid"),
         ("pg_current_xact_id", "", "xid8"),
         ("to_regnamespace", "text", "regnamespace"),
-        ("to_regclass", "text", "regclass"),
-        ("concat", "text, text", "text"),
-        ("concat", "text, text, text", "text"),
         ("has_schema_privilege", "oid, text", "boolean"),
         ("has_schema_privilege", "name, oid, text", "boolean"),
-        ("current_setting", "text", "text"),
     ];
     let mut sql = format!("CREATE SCHEMA {hostile};\n");
     for (name, arguments, returns) in functions {

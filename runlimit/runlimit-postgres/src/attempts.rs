@@ -43,7 +43,7 @@ use runlimit_core::{
 use sqlx::{PgPool, Row, migrate::Migrator, postgres::PgRow};
 use std::{fmt, sync::Arc, time::Duration};
 
-pub(crate) mod row;
+mod row;
 
 /// Isolated migration history; install only when opting into attempt policies.
 ///
@@ -66,10 +66,6 @@ pub static ATTEMPTS_MIGRATOR: Migrator = sqlx::migrate!("./attempts-migrations")
 /// they read.
 pub const CREATE_RUNLIMIT_ATTEMPTS_SQL: &str =
     include_str!("../attempts-migrations/20260921000001_create_runlimit_attempts.sql");
-// The imported `attempt_complete.sql` stays byte-identical, outside this
-// package under `runlimit/provenance`, as a digest-guarded record that no code
-// path executes. It restated the backoff formula
-// in SQL; this successor reads the delay from the schedule Rust binds.
 const DEADLINE_RANGE: &str = "attempt lease expiry exceeds the storage range";
 const PHASE: CheckPhase = CheckPhase::AcquiringCounterRowLocks;
 

@@ -34,10 +34,6 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 
-/// A schema for limiters whose pools never reach a database.
-fn unconnected_schema() -> PostgresSchema {
-    PostgresSchema::new("public").expect("public is a valid schema name")
-}
 use std::{
     convert::Infallible,
     num::NonZeroU32,
@@ -48,6 +44,11 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
+
+/// A schema for limiters whose pools never reach a database.
+fn unconnected_schema() -> PostgresSchema {
+    PostgresSchema::new("public").expect("public is a valid schema name")
+}
 
 const ROWS: NonZeroU32 = NonZeroU32::new(64).unwrap();
 
