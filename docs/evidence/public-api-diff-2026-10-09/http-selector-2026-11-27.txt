@@ -1,7 +1,8 @@
 batter-39wm.8 public API surface check, 2026-11-27
 
-Before: 13a8dcc1, weed/runlimit-contract-breaks-39wm.6 (the stacked base of this change)
-After: weed/runlimit-http-selector-39wm.8, the selector-deriver revision
+Before: 385b8438, weed/runlimit-contract-breaks-39wm.6 (the stacked base of this change)
+After: 36fcbe72, weed/runlimit-http-selector-39wm.8 (the commit before this record),
+regenerated 2026-11-28 after the restack onto #135's design-6 tip
 Toolchain: nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p batter-runlimit --lib --all-features --locked --
