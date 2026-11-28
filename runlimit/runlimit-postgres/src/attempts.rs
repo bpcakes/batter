@@ -73,10 +73,16 @@ const PHASE: CheckPhase = CheckPhase::AcquiringCounterRowLocks;
 
 /// Consuming opaque lease; no clone, serialization, public constructor, or raw token access.
 ///
-/// It names its store: the schema of the limiter that issued it, as well as
-/// the policy, subject and token. A limiter for another schema reports it
-/// stale rather than completing it there.
+/// It carries its store, the pool and schema of the limiter that issued it,
+/// as well as the policy, subject and token, so a completion runs in that
+/// store whichever limiter completes it.
+///
+/// Migration: `PgAttemptReceipt` and `PgAttemptClaim` are no longer
+/// `UnwindSafe` or `RefUnwindSafe`, since the pool's `SQLx` callbacks are not;
+/// wrap a closure or future that captures one in
+/// `std::panic::AssertUnwindSafe` before `catch_unwind`.
 pub struct PgAttemptReceipt {
+    store: PgPool,
     schema: PostgresSchema,
     policy: AttemptPolicy,
     subject: [u8; 32],
@@ -223,6 +229,7 @@ impl PostgresAttemptLimiter {
         let mut connection = self.base.check_connection().await?;
         let result = admit_transaction(
             &mut connection,
+            self.base.pool(),
             self.base.schema(),
             subject,
             self.base.config().maximum_rows_per_shard(),
@@ -247,6 +254,12 @@ impl PostgresAttemptLimiter {
     /// The distinct result from [`low_level::complete_in`] remains staged.
     /// A stale receipt never resets newer failure state.
     ///
+    /// It runs in the receipt's own store, the pool and schema of the limiter
+    /// that issued it, whichever limiter completes it; this limiter's
+    /// timeouts and observer apply. A limiter for another schema or database
+    /// therefore completes the issuing store's reservation, not a copy of it
+    /// in its own tables.
+    ///
     /// # Errors
     /// Returns bounded database failures, explicitly distinguishing uncertain commit.
     pub async fn complete(
@@ -254,13 +267,12 @@ impl PostgresAttemptLimiter {
         receipt: PgAttemptReceipt,
         outcome: AttemptOutcome,
     ) -> Result<AttemptCompletionResult, CheckError> {
-        // A receipt names its store; another schema's live reservation is
-        // not this limiter's to complete.
-        if receipt.schema != *self.base.schema() {
-            self.observe(AttemptObservation::Stale);
-            return Ok(AttemptCompletionResult::Stale);
-        }
-        let mut connection = self.base.check_connection().await?;
+        // A completion takes its store from the receipt: the issuing pool and
+        // schema, whichever limiter completes it.
+        let mut connection = self
+            .base
+            .check_connection_in(&receipt.store, &receipt.schema)
+            .await?;
         let result = async {
             let mut transaction = connection.begin().await?;
             let rows = transaction
@@ -293,6 +305,7 @@ impl PostgresAttemptLimiter {
 
 async fn admit_transaction(
     connection: &mut BoundedConnection<Check>,
+    store: &PgPool,
     schema: &PostgresSchema,
     subject: AttemptSubject<'_>,
     maximum: u32,
@@ -391,6 +404,7 @@ async fn admit_transaction(
     tx.commit().await?;
     Ok(ConnectionOutcome::Reusable(AttemptAdmission::Admitted(
         PgAttemptReceipt {
+            store: store.clone(),
             schema: schema.clone(),
             policy,
             subject,

@@ -20,6 +20,8 @@
 mod fail_closed;
 #[path = "search_path/migration.rs"]
 mod migration;
+#[path = "search_path/receipts.rs"]
+mod receipts;
 mod support;
 
 use std::{

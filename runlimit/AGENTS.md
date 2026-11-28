@@ -68,8 +68,9 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   while an older receipt can still present it, across removal and recreation
   of the stored subject included: memory numbers leases from one store-wide
   counter and PostgreSQL generates a random token. Tokens are unique per
-  subject only, so a completion takes its store, policy and subject from the
-  receipt. Memory clamps its clock
+  subject only, so a completion takes its store (the issuing pool and
+  schema), policy and subject from the receipt; the low-level seam runs on
+  the caller's connection and takes the schema only. Memory clamps its clock
   and stores the settled state on every evaluation, cleanup scans included.
   PostgreSQL samples the server clock and leaves the subject's row unchanged
   on a `Busy` or `Backoff` denial and on a stale completion, so a backwards
@@ -218,8 +219,10 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   place a migration can create anything; it then takes `SQLx`'s migration lock
   itself, and after that wait and before any DDL `CHECK_PIN_SQL` confirms the
   schema's identity (`MigrateError::SchemaChanged` otherwise); the migrator
-  runs without locking again, `migrate` awaits the unlock before returning,
-  and the connection always closes. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
+  runs without locking again, and the connection always closes. Session
+  advisory locks are reentrant and a pooled session may carry a hold an
+  earlier borrower left, so `migrate` runs `pg_advisory_unlock_all` before it
+  takes the lock and again before it returns, on every exit. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
   transaction and returns a `TransactionPin`; `confirm_in` runs
   `CHECK_PIN_SQL` after the caller's own SQL. These statements run under the
   caller's path, so they call only `pg_catalog`-qualified functions and use
@@ -264,29 +267,36 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   set. Published
   migrations stay immutable and unqualified; `migrate` runs them under the
   pinned path.
-- Not defended, by design: DDL on the limiter schema by its owner or a
-  superuser while an operation or a migration runs, or between an attempt's
-  admission and its completion, which only those roles can do; a receipt
-  names its schema by name, so a replacement under that name is the owner's
-  doing. A transaction fails as PostgreSQL reports it; `migrate` refuses a
-  schema renamed, dropped or replaced while it waited for `SQLx`'s lock, but
-  not one replaced after it holds the lock, between or during migrations; `CREATE` granted on the schema to
-  an individual untrusted role; temporary objects other than relation
-  look-alikes on an operation's own session; and a low-level caller's own SQL
-  between `pin_in` and a seam function when it skips `confirm_in`; and an
-  application trigger that changes session-level settings, such as
-  `set_config('search_path', ..., false)`, which stays the application's
-  change to its own session: the limiter's pin is transaction-local and the
-  limiter restores nothing else; and a deferred trigger that creates a
-  temporary look-alike at `COMMIT`, after the last refresh: the operation
-  succeeds, and the next one on that session refuses it with
-  `TemporaryLookAlike` and retires the session; and a `BEFORE` statement
-  trigger, which its table's owner installs, on another schema's attempt
-  table that repoints the path at a receipt's schema after PostgreSQL fixed
-  the update's target: the low-level receipt fence compares the path, since
-  comparing the row's `tableoid` would need table-level `SELECT` beyond the
-  grant inventory. A review
-  finding that only touches this list is answered here, not in code.
+- Not defended, by design; a review finding that only touches this list is
+  answered here, not in code:
+  - DDL on the limiter schema by its owner or a superuser while an operation
+    or a migration runs, or between an attempt's admission and its
+    completion, which only those roles can do; a receipt names its schema by
+    name, so a replacement under that name is the owner's doing. A
+    transaction fails as PostgreSQL reports it; `migrate` refuses a schema
+    renamed, dropped or replaced while it waited for `SQLx`'s lock, but not
+    one replaced after it holds the lock, between or during migrations.
+  - `CREATE` granted on the schema to an individual untrusted role.
+  - Temporary objects other than relation look-alikes on an operation's own
+    session.
+  - A low-level caller's own SQL between `pin_in` and a seam function when it
+    skips `confirm_in`.
+  - A low-level caller that runs `claim_in` or `complete_in` on a connection
+    to another database whose schema of the same name holds a copy of the
+    reservation: the seam runs on the caller's connection and fences by
+    schema, while an owned `complete` runs in the receipt's own pool.
+  - An application trigger that changes session-level settings, such as
+    `set_config('search_path', ..., false)`, which stays the application's
+    change to its own session: the limiter's pin is transaction-local and the
+    limiter restores nothing else.
+  - A deferred trigger that creates a temporary look-alike at `COMMIT`, after
+    the last refresh: the operation succeeds, and the next one on that
+    session refuses it with `TemporaryLookAlike` and retires the session.
+  - A `BEFORE` statement trigger, which its table's owner installs, on another
+    schema's attempt table that repoints the path at a receipt's schema after
+    PostgreSQL fixed the update's target: the low-level receipt fence compares
+    the path, since comparing the row's `tableoid` would need table-level
+    `SELECT` beyond the grant inventory.
 - Raw subjects must not enter storage, logs, or error messages. Applications
   should derive subject keys with a secret of at least 32 bytes.
   `SubjectKey::from_digest` exists for tests and already-opaque digests only.

@@ -1,8 +1,7 @@
 //! The cases that must fail closed, committing nothing: a missing schema or
 //! table, a role without `USAGE`, a schema `PUBLIC` may create in, a session
 //! holding a temporary look-alike, triggers that change the path or create a
-//! look-alike, a receipt presented to another schema, and
-//! the low-level seam's pin and confirmation.
+//! look-alike, and the low-level seam's pin and confirmation.
 
 use super::*;
 
@@ -438,103 +437,5 @@ async fn a_session_left_with_a_look_alike_is_retired() {
         next.expect("the next check gets a fresh session")
             .permits_request(),
         "the retired session's look-alike is gone"
-    );
-}
-
-/// The stored attempt columns, the generated capacity shard aside.
-const COPIED: &str = "config_fingerprint, subject_key, capacity_slot, failures, \
-    last_failure_ms, retry_at_ms, quiet_ms, lease_until_ms, lease_token";
-
-// Two attempt limiters may share a pool and use different schemas; a receipt
-// names the schema that issued it, so the other limiter reports it stale and
-// the issuing schema's lease stays live.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_receipt_is_completed_only_in_its_own_schema() {
-    let admin = admin_pool(2).await;
-    let issuing = unique("rl_issuing");
-    let other = unique("rl_other");
-    administer(
-        &admin,
-        format!("CREATE SCHEMA {issuing}; CREATE SCHEMA {other}"),
-    )
-    .await;
-    let first =
-        PostgresAttemptLimiter::new(admin.clone(), PostgresSchema::new(issuing.clone()).unwrap());
-    let second =
-        PostgresAttemptLimiter::new(admin.clone(), PostgresSchema::new(other.clone()).unwrap());
-    first.migrate().await.expect("migrate the issuing schema");
-    second.migrate().await.expect("migrate the other schema");
-    let policy = attempt_policy();
-    let hasher = KeyHasher::new([7; 32]).unwrap();
-    let mut receipts = Vec::new();
-    for label in [&b"completed"[..], b"claimed", b"low-level"] {
-        let AttemptAdmission::Admitted(receipt) = first
-            .admit(hasher.hash_attempt_for(&policy, label))
-            .await
-            .expect("admit")
-        else {
-            panic!("a new subject is admitted");
-        };
-        receipts.push(receipt);
-    }
-    // The other schema holds a copy of each live reservation, so only the
-    // receipt's own schema tells the two stores apart.
-    administer(
-        &admin,
-        format!(
-            "INSERT INTO {other}.runlimit_attempts ({COPIED}) \
-             SELECT {COPIED} FROM {issuing}.runlimit_attempts"
-        ),
-    )
-    .await;
-    let low_level_receipt = receipts.pop().expect("three receipts");
-    let claimed_receipt = receipts.pop().expect("three receipts");
-    let completed_receipt = receipts.pop().expect("three receipts");
-    let elsewhere = second
-        .complete(completed_receipt, AttemptOutcome::Success)
-        .await;
-    // The low-level seam, pinned to the other schema, matches no row either.
-    let mut transaction = admin.begin().await.expect("begin the caller's transaction");
-    let _pin = low_level::pin_in(
-        &mut *transaction,
-        &PostgresSchema::new(other.clone()).unwrap(),
-    )
-    .await
-    .expect("pin the other schema");
-    let claimed = low_level::claim_in(&mut *transaction, claimed_receipt).await;
-    let completed = low_level::complete_in(
-        &mut *transaction,
-        low_level_receipt,
-        AttemptOutcome::Success,
-    )
-    .await;
-    transaction
-        .commit()
-        .await
-        .expect("commit the caller's transaction");
-    let still_leased = first
-        .admit(hasher.hash_attempt_for(&policy, b"completed"))
-        .await;
-    administer(
-        &admin,
-        format!("DROP SCHEMA {issuing} CASCADE; DROP SCHEMA {other} CASCADE"),
-    )
-    .await;
-    assert!(
-        matches!(elsewhere, Ok(AttemptCompletionResult::Stale)),
-        "{elsewhere:?}"
-    );
-    assert!(
-        matches!(claimed, Ok(PgAttemptClaimResult::Stale)),
-        "claim_in under another schema's pin: {claimed:?}"
-    );
-    assert!(
-        matches!(completed, Ok(StagedAttemptCompletion::Stale)),
-        "complete_in under another schema's pin: {completed:?}"
-    );
-    assert!(
-        matches!(still_leased, Ok(AttemptAdmission::Denied(_))),
-        "the issuing schema's lease is untouched: {still_leased:?}"
     );
 }

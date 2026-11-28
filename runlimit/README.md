@@ -606,9 +606,10 @@ For session/audit atomicity, an application transaction owner such as Batter
 uses the explicitly low-level PostgreSQL seam:
 
 1. `pin_in(executor, &schema)` checks the schema of the limiter that issued
-   the receipt on the transaction
-   and pins its `search_path`, returning a `TransactionPin`; neither
-   `claim_in` nor `finish_in` checks the path itself.
+   the receipt on the transaction, which must be one of that limiter's
+   pool's connections, and pins its `search_path`, returning a
+   `TransactionPin`; neither `claim_in` nor `finish_in` checks the path or
+   the database itself.
 2. `claim_in(executor, receipt)` locks and validates the live reservation,
    then `confirm_in(executor, &pin)` again, since the claim's `UPDATE` can fire
    triggers, before any application SQL.

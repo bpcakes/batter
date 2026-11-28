@@ -130,6 +130,11 @@ FROM checked, look_alike
     /// relation the migrator or a migration names.
     DISCARD_TEMP_SQL = "DISCARD TEMP";
 
+    /// Releases every session-level advisory lock of a migration's session
+    /// before the migration returns, holds the session inherited from an
+    /// earlier borrower included; the migration closes it afterwards anyway.
+    UNLOCK_ALL_SQL = "SELECT pg_catalog.pg_advisory_unlock_all()";
+
     /// Refreshes the transaction's statement and lock timeouts (`$1`, `$2`)
     /// before each later statement and the commit, and reports the current
     /// `search_path` and whether the session now holds a temporary relation

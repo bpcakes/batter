@@ -95,9 +95,11 @@ impl<O: ?Sized> PgLimiterBase<O> {
     /// migration lock and confirms that the schema of that name is still the
     /// one checked before any DDL runs. A fresh migrator over the bundled
     /// migrations runs on that connection without locking again, so only
-    /// published SQL runs, under the default history table. It releases the
-    /// lock before returning, and the connection is then always closed rather
-    /// than returned to the pool, since its session keeps the pinned path.
+    /// published SQL runs, under the default history table. It releases every
+    /// session-level advisory lock of the connection before returning, holds
+    /// an earlier borrower left included, and the connection is then always
+    /// closed rather than returned to the pool, since its session keeps the
+    /// pinned path.
     #[expect(
         clippy::disallowed_methods,
         reason = "the one place the bundled migrations run"
@@ -113,6 +115,11 @@ impl<O: ?Sized> PgLimiterBase<O> {
         // search ahead of the catalog for type and relation names; the session
         // closes afterwards anyway.
         transaction::discard_temp(connection.connection()).await?;
+        // It may also hold session advisory locks an earlier borrower left,
+        // SQLx's migration lock among them, and those are reentrant: release
+        // every one now, so no exit leaves another migrator waiting on this
+        // session until its close runs on a background task.
+        transaction::unlock_all(connection.connection()).await?;
         // The session's path is the schema alone, so if the schema
         // disappears while the migrator waits for its lock, PostgreSQL has
         // nowhere to create objects and fails instead of using `pg_temp`.
@@ -155,8 +162,12 @@ impl<O: ?Sized> PgLimiterBase<O> {
         };
         // Release SQLx's session lock before reporting, rather than leaving it
         // to the connection's close, which runs on a background task: another
-        // migrator must not wait on a migration that already returned.
-        let unlocked = sqlx::migrate::Migrate::unlock(&mut **connection.connection()).await;
+        // migrator must not wait on a migration that already returned. Session
+        // advisory locks are reentrant, so release every hold, any an earlier
+        // borrower left on this session included; the session closes anyway.
+        let unlocked = transaction::unlock_all(connection.connection())
+            .await
+            .map_err(sqlx::migrate::MigrateError::Execute);
         let result = match (result, unlocked) {
             (result, Ok(())) => result,
             (result, Err(unlock)) => Err(MigrateError::LockNotReleased {
@@ -177,6 +188,16 @@ impl<O: ?Sized> PgLimiterBase<O> {
             self.history.tables(),
         )
         .await
+    }
+
+    /// A check connection to another limiter's store, for a completion that
+    /// takes its store from its receipt.
+    pub(crate) async fn check_connection_in(
+        &self,
+        pool: &PgPool,
+        schema: &PostgresSchema,
+    ) -> Result<BoundedConnection<transaction::Check>, CheckError> {
+        BoundedConnection::acquire(pool, self.config, schema.clone(), self.history.tables()).await
     }
 
     pub(crate) async fn maintenance_connection(

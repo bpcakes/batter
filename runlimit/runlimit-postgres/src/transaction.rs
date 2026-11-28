@@ -23,6 +23,7 @@ use crate::{
         Statement,
         session::{
             CHECK_PIN_SQL, DISCARD_TEMP_SQL, OPEN_TRANSACTION_SQL, PIN_SQL, SET_LOCAL_TIMEOUTS_SQL,
+            UNLOCK_ALL_SQL,
         },
     },
 };
@@ -208,6 +209,11 @@ pub(crate) async fn discard_temp(connection: &mut PgConnection) -> Result<(), sq
         .execute(connection)
         .await
         .map(drop)
+}
+
+/// Releases every session-level advisory lock of a migration's session.
+pub(crate) async fn unlock_all(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    UNLOCK_ALL_SQL.query().0.execute(connection).await.map(drop)
 }
 
 /// What the statement that opens a transaction or a migration found.

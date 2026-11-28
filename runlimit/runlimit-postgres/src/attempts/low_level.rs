@@ -8,7 +8,10 @@
 //! functions. A receipt matches only under its own schema's pin: pinned to
 //! another schema that holds the attempt table, `claim_in` and `complete_in`
 //! report it stale; pinned to one without it, they fail as PostgreSQL reports
-//! the missing table.
+//! the missing table. They run on the owner's connection and cannot tell
+//! databases apart: run them on a connection of the pool whose limiter issued
+//! the receipt, since another database's schema of the same name may hold a
+//! copy of its reservation.
 //! Their catalog functions are still named by their `pg_catalog` names.
 //! The owner must reject stale completion, rollback on every error/cancellation,
 //! and publish application output only after acknowledged commit. Claim before

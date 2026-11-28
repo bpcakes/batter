@@ -126,7 +126,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   confirms that the schema of that name is still the one it checked, so a
   schema dropped, renamed or replaced meanwhile is refused with
   `MigrateError::SchemaChanged` and nothing is migrated; it releases the lock
-  before returning. It now closes that
+  before returning, a hold an earlier borrower left on the pooled session
+  included: `pg_advisory_unlock_all` runs before the lock is taken and again
+  after the migration, since session advisory locks are reentrant. It now closes that
   connection after every outcome, as
   `PostgresAttemptLimiter::migrate` used to, since the session keeps that
   path. The operational statements also name catalog functions and casts by
@@ -134,10 +136,14 @@ The format is based on [Keep a Changelog], and this project adheres to
   covers `attempts::low_level`, whose caller owns the transaction: the new
   `attempts::low_level::pin_in` makes the same checks on that transaction and
   pins its path, and `confirm_in` confirms that pin after the claim and after
-  the caller's own SQL. A `PgAttemptReceipt` now names the schema that issued
-  it, and a limiter for another schema reports it `Stale`, as do
-  `low_level::claim_in` and `complete_in` under the pin of another schema
-  that holds the attempt table. A session found
+  the caller's own SQL. A `PgAttemptReceipt` now carries the pool and schema
+  that issued it, and `complete` runs in that store whichever limiter
+  completes it, with the completing limiter's timeouts and observer; a
+  limiter for another schema or database used to complete it against its own
+  tables. `low_level::claim_in` and `complete_in` report it `Stale` under the
+  pin of another schema that holds the attempt table; they run on the
+  caller's connection and cannot tell databases apart, so run them on a
+  connection of the issuing limiter's pool. A session found
   holding a temporary look-alike when a transaction opens is retired, not
   returned to the pool, since the look-alike would outlive the rollback. Multi-array `unnest(a, b)` is
   spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its
@@ -181,7 +187,9 @@ The format is based on [Keep a Changelog], and this project adheres to
   `cardinality`, `clock_timestamp`, `concat`, `count`,
   `current_setting(text)`, `floor`, `gen_random_uuid`, `generate_series`,
   `has_schema_privilege`, `min`, `pg_current_xact_id`, `to_regclass`,
-  `to_regnamespace` and `unnest`.
+  `to_regnamespace` and `unnest`. A role that migrates also calls
+  `pg_advisory_unlock_all`, beside the `pg_advisory_lock(bigint)` `SQLx`
+  takes its lock with.
 - **Breaking:** a check, cleanup or migration whose schema is missing, lacks
   `USAGE` for the limiter's role or lets `PUBLIC` create objects in it, and a
   check or cleanup whose session holds a temporary relation named like one of
@@ -230,6 +238,20 @@ The format is based on [Keep a Changelog], and this project adheres to
   SELECT 'relation', c.oid::regclass::text, pg_get_userbyid(c.relowner)
   FROM pg_class AS c WHERE c.relnamespace = 'public'::regnamespace;
   COMMIT;
+  ```
+- **Breaking:** `attempts::PgAttemptReceipt` and `PgAttemptClaim`, and an
+  `AttemptAdmission` holding a receipt, are no longer `UnwindSafe` or
+  `RefUnwindSafe` (`batter-39wm.4`): the receipt carries the issuing pool,
+  whose `SQLx` connection callbacks are not `RefUnwindSafe`, so `complete`
+  runs in that pool. A closure or future that captures one and is passed to
+  `std::panic::catch_unwind` or `FutureExt::catch_unwind` no longer compiles;
+  wrap it in `AssertUnwindSafe`:
+
+  ```rust
+  // Before
+  let kept = std::panic::catch_unwind(move || hold(receipt));
+  // After
+  let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hold(receipt)));
   ```
 - **Breaking:** `attempts::low_level::claim_in`, `complete_in` and
   `finish_in` match a receipt only when the transaction's `search_path` is

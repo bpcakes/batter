@@ -220,37 +220,31 @@ async fn a_migration_discards_the_sessions_temporary_objects() {
     assert!(history, "the history is in the schema");
 }
 
-// SQLx's migration lock is released before `migrate` returns, not when the
-// retired connection's close later runs on a background task, so a migrator
-// elsewhere does not wait on a migration that already reported.
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_migration_releases_its_lock_before_returning() {
-    let admin = admin_pool(1).await;
-    let name = unique("rl_unlock");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let database: String =
-        sqlx::query_scalar("SELECT pg_catalog.current_database()::pg_catalog.text")
-            .fetch_one(&admin)
-            .await
-            .expect("read the database name");
-    let bits = sqlx_migration_lock_id(&database).cast_unsigned();
+/// Takes `SQLx`'s migration lock on `pool`'s one session and returns that
+/// session to the pool still holding it, as a borrower that failed between
+/// its lock and its unlock would; returns the session's backend.
+async fn leave_a_held_migration_lock(pool: &PgPool, database: &str) -> i32 {
+    let mut session = pool.acquire().await.expect("borrow the pool's session");
+    sqlx::query("SELECT pg_catalog.pg_advisory_lock($1)")
+        .bind(sqlx_migration_lock_id(database))
+        .execute(&mut *session)
+        .await
+        .expect("take SQLx's migration lock");
+    sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(&mut *session)
+        .await
+        .expect("read the session's backend")
+}
+
+/// Whether backend `migrator` holds `SQLx`'s migration lock, read from another
+/// thread while this single-threaded runtime is blocked, so a close left to a
+/// background task here cannot run first.
+fn migration_lock_held_by(database: &str, migrator: i32) -> bool {
+    let bits = sqlx_migration_lock_id(database).cast_unsigned();
     let classid = u32::try_from(bits >> 32).expect("the high half fits");
     let objid = u32::try_from(bits & 0xFFFF_FFFF).expect("the low half fits");
-    let pool = session_pool(&format!("{name}, pg_catalog"), "").await;
-    // The pool's one session is the one the migration takes the lock on.
-    let migrator: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
-        .fetch_one(&pool)
-        .await
-        .expect("read the migration session's backend");
-    PostgresGcraLimiter::new(pool.clone(), PostgresSchema::new(name.clone()).unwrap())
-        .migrate()
-        .await
-        .expect("migrate the GCRA history");
-    // Read the lock from another thread while this single-threaded runtime is
-    // blocked, so a close left to a background task here cannot run first.
     let url = std::env::var(TEST_DATABASE_URL).expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL");
-    let held = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -261,8 +255,8 @@ async fn a_migration_releases_its_lock_before_returning() {
                     .connect(&url)
                     .await
                     .expect("connect the lock reader");
-                let held: i64 = sqlx::query_scalar(
-                    "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks \
+                let held: bool = sqlx::query_scalar(
+                    "SELECT pg_catalog.count(*) > 0 FROM pg_catalog.pg_locks \
                      WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
                      AND classid = $1::pg_catalog.oid AND objid = $2::pg_catalog.oid \
                      AND pid = $3",
@@ -278,11 +272,67 @@ async fn a_migration_releases_its_lock_before_returning() {
             })
     })
     .join()
-    .expect("join the lock reader");
+    .expect("join the lock reader")
+}
+
+async fn database_name(admin: &PgPool) -> String {
+    sqlx::query_scalar("SELECT pg_catalog.current_database()::pg_catalog.text")
+        .fetch_one(admin)
+        .await
+        .expect("read the database name")
+}
+
+// SQLx's migration lock is released before `migrate` returns, not when the
+// retired connection's close later runs on a background task, so a migrator
+// elsewhere does not wait on a migration that already reported. Session
+// advisory locks are reentrant, so this holds for a hold an earlier borrower
+// left on the pooled session too.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_migration_releases_its_lock_before_returning() {
+    let admin = admin_pool(1).await;
+    let name = unique("rl_unlock");
+    administer(&admin, format!("CREATE SCHEMA {name}")).await;
+    let database = database_name(&admin).await;
+    let pool = session_pool(&format!("{name}, pg_catalog"), "").await;
+    let migrator = leave_a_held_migration_lock(&pool, &database).await;
+    PostgresGcraLimiter::new(pool.clone(), PostgresSchema::new(name.clone()).unwrap())
+        .migrate()
+        .await
+        .expect("migrate the GCRA history");
+    let held = migration_lock_held_by(&database, migrator);
     pool.close().await;
     administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-    assert_eq!(
-        held, 0,
-        "no session holds SQLx's migration lock once migrate returns"
+    assert!(
+        !held,
+        "no hold of SQLx's migration lock survives once migrate returns"
+    );
+}
+
+// A migration refused before it takes the lock releases an inherited hold
+// too, rather than leaving it to the retired connection's close.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_refused_migration_releases_an_inherited_lock() {
+    let admin = admin_pool(1).await;
+    let database = database_name(&admin).await;
+    let missing = unique("rl_unlock_missing");
+    let pool = session_pool("pg_catalog", "").await;
+    let migrator = leave_a_held_migration_lock(&pool, &database).await;
+    let refused = PostgresGcraLimiter::new(pool.clone(), PostgresSchema::new(missing).unwrap())
+        .migrate()
+        .await;
+    let held = migration_lock_held_by(&database, migrator);
+    pool.close().await;
+    assert!(
+        matches!(
+            refused,
+            Err(MigrateError::InvalidSchema(SchemaPolicyError::Missing))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        !held,
+        "the inherited hold is released before migrate returns"
     );
 }
