@@ -30,7 +30,7 @@ contracts, capability facts and validation history.
   A check, cleanup or migration whose schema is missing, lacks `USAGE` or lets
   `PUBLIC` create in it, and a check or cleanup whose session holds a
   temporary look-alike of a limiter table, now fails closed with
-  `InvalidSchema` before any work; `migrate` instead discards its session's
+  `InvalidSchema` without committing anything; `migrate` instead discards its session's
   temporary objects, then migrates. `migrate` returns
   `runlimit_postgres::MigrateError`.
 

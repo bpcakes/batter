@@ -605,10 +605,13 @@ admission remains non-refundable.
 For session/audit atomicity, an application transaction owner such as Batter
 uses the explicitly low-level PostgreSQL seam:
 
-1. `pin_in(executor, &schema)` checks the limiter's schema on the transaction
+1. `pin_in(executor, &schema)` checks the schema of the limiter that issued
+   the receipt on the transaction
    and pins its `search_path`, returning a `TransactionPin`; neither
    `claim_in` nor `finish_in` checks the path itself.
-2. `claim_in(executor, receipt)` locks and validates the live reservation.
+2. `claim_in(executor, receipt)` locks and validates the live reservation,
+   then `confirm_in(executor, &pin)` again, since the claim's `UPDATE` can fire
+   triggers, before any application SQL.
 3. Run authoritative application checks and writes in that transaction.
 4. `confirm_in(executor, &pin)` rejects a path, schema or temporary
    look-alike that changed during those writes.
@@ -669,8 +672,8 @@ owned by a role other than the limiter's owner and drop the untrusted ones, or
 move the limiter's tables to a new schema.
 `attempts::low_level` runs in a transaction its caller owns: call
 `low_level::pin_in` first, which makes the same checks and pins that
-transaction's path, and `low_level::confirm_in` after the transaction's own
-SQL and before the next seam function.
+transaction's path, and `low_level::confirm_in` after `claim_in` and after
+the transaction's own SQL, before any further SQL.
 
 `PostgresConfig::pool_acquire_timeout` bounds waiting for a pooled connection.
 After acquisition, the check or cleanup receives a fresh

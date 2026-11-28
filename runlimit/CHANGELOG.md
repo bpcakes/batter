@@ -132,8 +132,11 @@ The format is based on [Keep a Changelog], and this project adheres to
   their `pg_catalog` names, and multiply by `1000::numeric`, which still
   covers `attempts::low_level`, whose caller owns the transaction: the new
   `attempts::low_level::pin_in` makes the same checks on that transaction and
-  pins its path, and `confirm_in` confirms that pin after the caller's own
-  SQL. Multi-array `unnest(a, b)` is
+  pins its path, and `confirm_in` confirms that pin after the claim and after
+  the caller's own SQL. A `PgAttemptReceipt` now names the schema that issued
+  it, and a limiter for another schema reports it `Stale`. A session found
+  holding a temporary look-alike when a transaction opens is retired, not
+  returned to the pool, since the look-alike would outlive the rollback. Multi-array `unnest(a, b)` is
   spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its
   documented equivalent. Every operational statement lives in one private,
   closed `Statement` enum, and the package's `clippy.toml` keeps sqlx's
@@ -179,7 +182,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 - **Breaking:** a check, cleanup or migration whose schema is missing, lacks
   `USAGE` for the limiter's role or lets `PUBLIC` create objects in it, and a
   check or cleanup whose session holds a temporary relation named like one of
-  the limiter's tables, fails before any work (`migrate` instead discards its
+  the limiter's tables, fails without committing anything (`migrate` instead discards its
   session's temporary objects and proceeds), with `CheckError::InvalidSchema`,
   `MaintenanceError::InvalidSchema` or `MigrateError::InvalidSchema`, each
   carrying a `SchemaPolicyError` (`batter-39wm.4`). A database created before

@@ -150,9 +150,11 @@ pub enum CheckError {
     #[error("PostgreSQL rate-limit storage invariant failed: {0}")]
     StorageInvariant(#[source] StorageInvariantError),
 
-    /// The limiter's schema failed its check at the start of the
-    /// transaction, before any quota statement ran. The transaction was
-    /// rolled back.
+    /// The limiter's schema failed its check, when the transaction opened or
+    /// at a later statement's refresh (a trigger an earlier statement fired
+    /// created a temporary look-alike). The transaction was rolled back, so no
+    /// quota was committed; a trigger's own non-transactional effects, such as
+    /// a sequence increment, are not undone.
     ///
     /// Migration: a `match` over every `CheckError` variant gains this arm;
     /// it consumed no quota.
@@ -236,8 +238,9 @@ pub enum MaintenanceError {
     /// The operation deadline elapsed after cleanup commit started.
     #[error("PostgreSQL expired-window cleanup commit timed out; rows may have been removed")]
     CommitTimedOut,
-    /// The limiter's schema failed its check at the start of the cleanup
-    /// transaction, so no rows were removed.
+    /// The limiter's schema failed its check, when the cleanup transaction
+    /// opened or at a later refresh. The transaction was rolled back, so no
+    /// row removal was committed.
     ///
     /// Migration: a `match` over every `MaintenanceError` variant gains this
     /// arm; it removed nothing.

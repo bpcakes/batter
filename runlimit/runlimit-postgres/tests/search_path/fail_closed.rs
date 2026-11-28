@@ -614,3 +614,103 @@ async fn a_trigger_that_creates_a_look_alike_fails_only_its_transaction() {
         "the rolled-back look-alike left the session usable: {afterwards:?}"
     );
 }
+
+// A look-alike an earlier borrower left on a pooled session survives a
+// transaction's rollback, so the refusing operation retires that session and
+// the next one gets a fresh session.
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_session_left_with_a_look_alike_is_retired() {
+    let admin = admin_pool(1).await;
+    let name = unique("rl_retired");
+    administer(&admin, format!("CREATE SCHEMA {name}")).await;
+    let schema = PostgresSchema::new(name.clone()).unwrap();
+    PostgresLimiter::new(admin.clone(), schema.clone())
+        .migrate()
+        .await
+        .expect("migrate the fixed-window history");
+    let pool = session_pool(&format!("{name}, pg_catalog"), "").await;
+    sqlx::raw_sql("CREATE TEMPORARY TABLE runlimit_fixed_windows (decoy integer)")
+        .execute(&pool)
+        .await
+        .expect("an earlier borrower leaves a look-alike");
+    let fixed = PostgresLimiter::new(pool.clone(), schema).with_config(config());
+    let policy = fixed_window_policy();
+    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
+    let refused = fixed.check(&check).await;
+    let next = fixed.check(&check).await;
+    pool.close().await;
+    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
+    assert!(
+        matches!(
+            refused,
+            Err(CheckError::InvalidSchema(
+                SchemaPolicyError::TemporaryLookAlike
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        next.expect("the next check gets a fresh session")
+            .permits_request(),
+        "the retired session's look-alike is gone"
+    );
+}
+
+/// The stored attempt columns, the generated capacity shard aside.
+const COPIED: &str = "config_fingerprint, subject_key, capacity_slot, failures, \
+    last_failure_ms, retry_at_ms, quiet_ms, lease_until_ms, lease_token";
+
+// Two attempt limiters may share a pool and use different schemas; a receipt
+// names the schema that issued it, so the other limiter reports it stale and
+// the issuing schema's lease stays live.
+#[tokio::test]
+#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
+async fn a_receipt_is_completed_only_in_its_own_schema() {
+    let admin = admin_pool(2).await;
+    let issuing = unique("rl_issuing");
+    let other = unique("rl_other");
+    administer(
+        &admin,
+        format!("CREATE SCHEMA {issuing}; CREATE SCHEMA {other}"),
+    )
+    .await;
+    let first =
+        PostgresAttemptLimiter::new(admin.clone(), PostgresSchema::new(issuing.clone()).unwrap());
+    let second =
+        PostgresAttemptLimiter::new(admin.clone(), PostgresSchema::new(other.clone()).unwrap());
+    first.migrate().await.expect("migrate the issuing schema");
+    second.migrate().await.expect("migrate the other schema");
+    let policy = attempt_policy();
+    let subject = KeyHasher::new([7; 32])
+        .unwrap()
+        .hash_attempt_for(&policy, b"user");
+    let AttemptAdmission::Admitted(receipt) = first.admit(subject).await.expect("admit") else {
+        panic!("the first attempt is admitted");
+    };
+    // The other schema holds a copy of the live reservation, so only the
+    // receipt's own schema tells the two stores apart.
+    administer(
+        &admin,
+        format!(
+            "INSERT INTO {other}.runlimit_attempts ({COPIED}) \
+             SELECT {COPIED} FROM {issuing}.runlimit_attempts"
+        ),
+    )
+    .await;
+    let elsewhere = second.complete(receipt, AttemptOutcome::Success).await;
+    let still_leased = first.admit(subject).await;
+    administer(
+        &admin,
+        format!("DROP SCHEMA {issuing} CASCADE; DROP SCHEMA {other} CASCADE"),
+    )
+    .await;
+    assert!(
+        matches!(elsewhere, Ok(AttemptCompletionResult::Stale)),
+        "{elsewhere:?}"
+    );
+    assert!(
+        matches!(still_leased, Ok(AttemptAdmission::Denied(_))),
+        "the issuing schema's lease is untouched: {still_leased:?}"
+    );
+}

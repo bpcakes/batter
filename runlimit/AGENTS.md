@@ -255,7 +255,7 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   plus look-alike tables and domains, and every session holds an unrelated
   temporary table of its own. Every operation, `migrate` and the low-level
   seam's claim, finish and complete included, must decide correctly and leave
-  the session's own path unchanged; a missing schema, a role without `USAGE`,
+  the session's own path as the limiter found it; a missing schema, a role without `USAGE`,
   a schema `PUBLIC` may create in, a session holding a temporary look-alike
   and a missing table must fail closed; a schema renamed or replaced while
   `migrate` waits for its lock, a session's temporary types during `migrate`,
@@ -271,7 +271,11 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   not one replaced after it holds the lock, between or during migrations; `CREATE` granted on the schema to
   an individual untrusted role; temporary objects other than relation
   look-alikes on an operation's own session; and a low-level caller's own SQL
-  between `pin_in` and a seam function when it skips `confirm_in`. A review
+  between `pin_in` and a seam function when it skips `confirm_in`; and an
+  application trigger that changes session-level settings, such as
+  `set_config('search_path', ..., false)`, which stays the application's
+  change to its own session: the limiter's pin is transaction-local and the
+  limiter restores nothing else. A review
   finding that only touches this list is answered here, not in code.
 - Raw subjects must not enter storage, logs, or error messages. Applications
   should derive subject keys with a secret of at least 32 bytes.

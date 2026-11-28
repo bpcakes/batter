@@ -507,6 +507,14 @@ impl<F: Family> BoundedConnection<F> {
                 tables: self.tables,
                 family: PhantomData,
             }),
+            // A look-alike that was there before this transaction survives
+            // its rollback, so the session would refuse every later
+            // operation: retire it instead.
+            SchemaCheck::Refused(SchemaPolicyError::TemporaryLookAlike) => {
+                Err(ConnectionOutcome::MustClose(F::invalid_schema(
+                    SchemaPolicyError::TemporaryLookAlike,
+                )))
+            }
             SchemaCheck::Refused(error) => {
                 Err(ConnectionOutcome::Reusable(F::invalid_schema(error)))
             }

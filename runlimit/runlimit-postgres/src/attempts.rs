@@ -72,7 +72,12 @@ const DEADLINE_RANGE: &str = "attempt lease expiry exceeds the storage range";
 const PHASE: CheckPhase = CheckPhase::AcquiringCounterRowLocks;
 
 /// Consuming opaque lease; no clone, serialization, public constructor, or raw token access.
+///
+/// It names its store: the schema of the limiter that issued it, as well as
+/// the policy, subject and token. A limiter for another schema reports it
+/// stale rather than completing it there.
 pub struct PgAttemptReceipt {
+    schema: PostgresSchema,
     policy: AttemptPolicy,
     subject: [u8; 32],
     token: String,
@@ -216,6 +221,7 @@ impl PostgresAttemptLimiter {
         let mut connection = self.base.check_connection().await?;
         let result = admit_transaction(
             &mut connection,
+            self.base.schema(),
             subject,
             self.base.config().maximum_rows_per_shard(),
         )
@@ -246,6 +252,12 @@ impl PostgresAttemptLimiter {
         receipt: PgAttemptReceipt,
         outcome: AttemptOutcome,
     ) -> Result<AttemptCompletionResult, CheckError> {
+        // A receipt names its store; another schema's live reservation is
+        // not this limiter's to complete.
+        if receipt.schema != *self.base.schema() {
+            self.observe(AttemptObservation::Stale);
+            return Ok(AttemptCompletionResult::Stale);
+        }
         let mut connection = self.base.check_connection().await?;
         let result = async {
             let mut transaction = connection.begin().await?;
@@ -279,6 +291,7 @@ impl PostgresAttemptLimiter {
 
 async fn admit_transaction(
     connection: &mut BoundedConnection<Check>,
+    schema: &PostgresSchema,
     subject: AttemptSubject<'_>,
     maximum: u32,
 ) -> Result<ConnectionOutcome<AttemptAdmission<PgAttemptReceipt>>, ConnectionOutcome<CheckError>> {
@@ -376,6 +389,7 @@ async fn admit_transaction(
     tx.commit().await?;
     Ok(ConnectionOutcome::Reusable(AttemptAdmission::Admitted(
         PgAttemptReceipt {
+            schema: schema.clone(),
             policy,
             subject,
             token,

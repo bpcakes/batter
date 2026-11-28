@@ -65,6 +65,10 @@ impl<O: ?Sized> PgLimiterBase<O> {
         self.config
     }
 
+    pub(crate) const fn schema(&self) -> &PostgresSchema {
+        &self.schema
+    }
+
     pub(crate) fn observer(&self) -> Option<&O> {
         self.observer.as_deref()
     }

@@ -35,8 +35,9 @@ pub struct TransactionPin(PinnedPath);
 /// Checks the limiter's schema on a caller-owned transaction, as the
 /// limiter's own transactions do, and pins that transaction's `search_path`
 /// to it. Call it first in the transaction, before [`claim_in`] or
-/// [`complete_in`]. If the caller runs its own SQL afterwards, call
-/// [`confirm_in`] before the next of these functions.
+/// [`complete_in`], with the schema of the limiter that issued the receipt.
+/// After [`claim_in`], whose `UPDATE` can fire triggers, and after the caller's
+/// own SQL, call [`confirm_in`] before any further SQL.
 ///
 /// # Errors
 /// A schema that is missing, denies the role `USAGE` or lets `PUBLIC` create
@@ -52,7 +53,9 @@ pub struct TransactionPin(PinnedPath);
 /// let schema = PostgresSchema::new("public").expect("a valid schema name");
 /// let mut transaction = pool.begin().await?;
 /// let pin = low_level::pin_in(&mut *transaction, &schema).await?;
-/// // `claim_in`, then the application's own writes, then:
+/// // `claim_in`, whose UPDATE can fire triggers, then:
+/// low_level::confirm_in(&mut *transaction, &pin).await?;
+/// // The application's own writes, then again:
 /// low_level::confirm_in(&mut *transaction, &pin).await?;
 /// // `finish_in`, then commit.
 /// transaction.commit().await?;
