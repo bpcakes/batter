@@ -60,35 +60,51 @@ const fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-// Every catalog function or type some statement names as `pg_catalog.<name>`
-// must be named that way wherever it is called or cast to, so dropping one
-// prefix cannot let a caller's `search_path` resolve it. The pin is the first
-// defence for the limiter's own transactions; this keeps the second from
-// eroding unnoticed.
-#[test]
-fn catalog_names_are_qualified_wherever_they_are_used() {
-    const QUALIFIER: &str = "pg_catalog.";
-    let statements: Vec<(String, String)> = all()
-        .into_iter()
-        .map(|(name, statement)| (name, code(statement.sql())))
-        .collect();
-    let mut catalog = BTreeSet::new();
-    for (_, sql) in &statements {
+/// Every catalog function and non-keyword type the statements name, each
+/// as `pg_catalog.<name>`. A statement that names another one adds it here
+/// and to the hostile fixture in `tests/search_path.rs`.
+const CATALOG_NAMES: [&str; 16] = [
+    "bytea",
+    "cardinality",
+    "clock_timestamp",
+    "count",
+    "floor",
+    "gen_random_uuid",
+    "generate_series",
+    "has_schema_privilege",
+    "min",
+    "pg_advisory_xact_lock",
+    "pg_current_xact_id",
+    "set_config",
+    "text",
+    "timestamptz",
+    "to_regnamespace",
+    "unnest",
+];
+
+const QUALIFIER: &str = "pg_catalog.";
+
+/// The names the statements write as `pg_catalog.<name>`.
+fn qualified_names(statements: &[(String, String)]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (_, sql) in statements {
         for (start, _) in sql.match_indices(QUALIFIER) {
             let rest = &sql[start + QUALIFIER.len()..];
             let length = rest.bytes().take_while(|byte| is_name_byte(*byte)).count();
-            catalog.insert(rest[..length].to_owned());
+            names.insert(rest[..length].to_owned());
         }
     }
-    assert!(
-        catalog.contains("clock_timestamp") && catalog.contains("set_config"),
-        "the statements name their catalog functions: {catalog:?}"
-    );
-    let mut unqualified = Vec::new();
-    for (statement, sql) in &statements {
+    names
+}
+
+/// Each `(statement, name)` where one of `names` is called or cast to
+/// without its qualifier, so a caller's `search_path` would resolve it.
+fn unqualified_uses(statements: &[(String, String)], names: &[&str]) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for (statement, sql) in statements {
         let bytes = sql.as_bytes();
-        for name in &catalog {
-            for (start, _) in sql.match_indices(name.as_str()) {
+        for name in names {
+            for (start, _) in sql.match_indices(name) {
                 let end = start + name.len();
                 if (start > 0 && is_name_byte(bytes[start - 1]))
                     || bytes.get(end).is_some_and(|byte| is_name_byte(*byte))
@@ -99,13 +115,58 @@ fn catalog_names_are_qualified_wherever_they_are_used() {
                 let called = sql[end..].trim_start().starts_with('(');
                 let cast = sql[..start].trim_end().ends_with("::");
                 if called || cast {
-                    unqualified.push(format!("{statement}: {name} at byte {start}"));
+                    found.push((statement.clone(), (*name).to_owned()));
                 }
             }
         }
     }
+    found
+}
+
+// Every inventoried catalog name is qualified wherever a statement calls or
+// casts to it, so dropping one prefix cannot let a caller's `search_path`
+// resolve it. The inventory is independent of the statements: a name whose
+// only qualified use loses its prefix leaves the qualified set, and the
+// comparison fails. The pin is the first defence for the limiter's own
+// transactions; this keeps the second from eroding unnoticed.
+#[test]
+fn catalog_names_are_qualified_wherever_they_are_used() {
+    let statements: Vec<(String, String)> = all()
+        .into_iter()
+        .map(|(name, statement)| (name, code(statement.sql())))
+        .collect();
+    let inventory: BTreeSet<String> = CATALOG_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(
+        qualified_names(&statements),
+        inventory,
+        "the statements qualify exactly the inventoried catalog names"
+    );
+    let unqualified = unqualified_uses(&statements, &CATALOG_NAMES);
     assert!(
         unqualified.is_empty(),
         "catalog names resolved through search_path: {unqualified:#?}"
+    );
+}
+
+#[test]
+fn a_dropped_prefix_is_caught_even_on_a_name_used_once() {
+    let statements = [(
+        "probe".to_owned(),
+        code("SELECT pg_catalog.count(*), MIN (slot), $1::text -- min(x) in a comment"),
+    )];
+    assert_eq!(
+        qualified_names(&statements),
+        BTreeSet::from(["count".to_owned()]),
+        "min and text, used once each, are no longer qualified anywhere"
+    );
+    assert_eq!(
+        unqualified_uses(&statements, &["count", "min", "text"]),
+        [
+            ("probe".to_owned(), "min".to_owned()),
+            ("probe".to_owned(), "text".to_owned()),
+        ]
     );
 }

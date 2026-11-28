@@ -246,7 +246,8 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   schema, a role without `USAGE`, a schema `PUBLIC` may create in and a table
   missing from the schema while another schema on the session's path holds
   one must fail closed. Add a new statement's functions, argument types and
-  operators to that hostile set. Published migrations stay immutable and
+  operators to that hostile set, and its catalog functions and non-keyword
+  types to `CATALOG_NAMES` in `src/statements/tests.rs`. Published migrations stay immutable and
   unqualified; `migrate` runs them under the pinned path.
 - Threat model of the pin (`batter-39wm.4`, design assessment 9): a role that
   neither owns the limiter schema nor is a superuser, but can create objects
