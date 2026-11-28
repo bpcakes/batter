@@ -2,7 +2,7 @@ batter-39wm.4 public API surface check, 2026-11-28
 
 Before: 77496d7b (weed/runlimit-attempt-protocol-39wm.3, #134's head and this
 PR's base)
-After: 2c7a968c (weed/runlimit-catalog-sql-39wm.4)
+After: a47b5da5 (weed/runlimit-catalog-sql-39wm.4)
 Toolchain: nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p <package> --lib --all-features --locked --
@@ -71,7 +71,7 @@ profile's schema itself.
 + ADDED   variant runlimit_postgres::PostgresSchemaError::Reserved
 + ADDED   variant runlimit_postgres::SchemaPolicyError::Missing
 + ADDED   variant runlimit_postgres::SchemaPolicyError::PublicCreateAllowed
-+ ADDED   variant runlimit_postgres::SchemaPolicyError::TableMissing
++ ADDED   variant runlimit_postgres::SchemaPolicyError::TemporaryLookAlike
 + ADDED   variant runlimit_postgres::SchemaPolicyError::UsageDenied
 
 ## batter_runlimit: 229 -> 229 entries; 0 removed, 0 added
