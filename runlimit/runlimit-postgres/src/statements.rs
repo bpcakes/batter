@@ -11,7 +11,7 @@
 //! bound statement it returns runs only inside a transaction whose
 //! `search_path` is pinned to the limiter's schema. Statements still call
 //! catalog functions by their `pg_catalog` names, which also covers the
-//! low-level attempt seam, whose caller pins the path. Published migrations
+//! low-level attempt seam, whose caller pins with `pin_in`. Published migrations
 //! are immutable and run only through their migrators.
 
 /// Declares one family's statements: an `Id` variant and a constant per

@@ -55,10 +55,11 @@ SELECT
 FROM checked, look_alike
 ";
 
-    /// Makes the same checks for a migration's connection, the schema `$2`
-    /// and the tables `$3`, and when they pass pins the session's
-    /// `search_path` to `$1` for the migrator's several transactions.
-    PIN_SESSION_SQL = r"
+    /// Makes the same checks, of the schema `$2` and the relations `$3`, for
+    /// a migration's connection or a caller-owned transaction, and when they
+    /// pass sets `search_path` to `$1`, for the session or, when `$4` is true,
+    /// the transaction.
+    PIN_SQL = r"
 WITH checked (schema_oid, has_usage, public_can_create) AS (
     SELECT
         target.schema_oid,
@@ -86,7 +87,7 @@ SELECT
             AND checked.has_usage
             AND NOT checked.public_can_create
             AND NOT look_alike.found
-        THEN pg_catalog.set_config('search_path', $1, false)
+        THEN pg_catalog.set_config('search_path', $1, $4)
     END AS pinned_path
 FROM checked, look_alike
 ";

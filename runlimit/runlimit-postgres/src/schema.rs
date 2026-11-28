@@ -78,7 +78,8 @@ impl PostgresSchema {
         &self.0.name
     }
 
-    /// The name as one quoted identifier, as `to_regnamespace` reads it.
+    /// The name as one quoted identifier, as `to_regnamespace` reads it, and
+    /// the `search_path` a migration's session uses.
     pub(crate) fn quoted(&self) -> &str {
         &self.0.quoted
     }

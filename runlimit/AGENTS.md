@@ -208,16 +208,19 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   `"<schema>", pg_temp`, so a `BoundedTransaction` exists only once pinned and
   a limiter table name resolves only in the schema, even across concurrent
   DDL. Name a new table in `BundledHistory::tables`; the live
-  `src/statements/live.rs` checks that list against each migrated history. `PgLimiterBase::migrate` runs `PIN_SESSION_SQL` on its
-  one connection and always closes it. Those two statements run under the
+  `src/statements/live.rs` checks that list against each migrated history.
+  `PgLimiterBase::migrate` runs `PIN_SQL` on its one connection, also refusing
+  a `_sqlx_migrations` look-alike, sets that session's path to the schema
+  alone, so the schema is the only place a migration can create anything, and
+  always closes the connection. `attempts::low_level::pin_in` runs `PIN_SQL`
+  on the caller's transaction. Those two statements run under the
   caller's path, so they call only `pg_catalog`-qualified functions and use
   no operator (`IS NULL`, `COALESCE`, `CASE`, `AND` and `NOT` are syntax);
   keep both that way. Every other statement runs under the pinned path and
   still names catalog functions and non-keyword casts (`pg_catalog.text`,
   `pg_catalog.bytea`) by their `pg_catalog` names, and multiplies `extract`
-  by `1000::numeric`, which also protects `attempts::low_level`: its caller
-  owns the transaction and must pin the path itself, as Batter's profiled
-  sessions do. A multi-array `unnest` is spelled
+  by `1000::numeric`, which also protects `attempts::low_level`, whose caller
+  owns the transaction and calls `pin_in` first, as `AttemptRunner` does. A multi-array `unnest` is spelled
   `ROWS FROM (pg_catalog.unnest(a), ...)`, because PostgreSQL only rewrites
   the unqualified spelling.
 - Every operational statement is a `Statement` in `src/statements/`, a

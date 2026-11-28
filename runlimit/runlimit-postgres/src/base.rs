@@ -83,9 +83,11 @@ impl<O: ?Sized> PgLimiterBase<O> {
     /// Applies one bundled migration `history`, ignoring unrelated versions
     /// in a shared history, in the limiter's schema.
     ///
-    /// One acquired connection first checks the schema and pins its
-    /// session's `search_path` to it, so the migrator, its history table and
-    /// every migration resolve names only in `pg_catalog` and the schema. A
+    /// One acquired connection first checks the schema, refuses a temporary
+    /// look-alike of any relation the migration names, and sets its session's
+    /// `search_path` to the schema alone, so the migrator, its history table
+    /// and every migration resolve and create names only in `pg_catalog` and
+    /// the schema. A
     /// fresh migrator over the bundled migrations runs on that connection,
     /// so only published SQL runs, under the default history table. The
     /// connection is then always closed rather than returned to the pool: its
@@ -102,8 +104,17 @@ impl<O: ?Sized> PgLimiterBase<O> {
             BundledHistory::Attempts => &crate::attempts::ATTEMPTS_MIGRATOR,
         };
         let mut connection = ConnectionCancellationGuard::new(self.pool.acquire().await?);
-        match transaction::pin_session(connection.connection(), &self.schema, self.history.tables())
-            .await?
+        // The session's path is the schema alone, so if the schema
+        // disappears while the migrator waits for its lock, PostgreSQL has
+        // nowhere to create objects and fails instead of using `pg_temp`.
+        match transaction::pin(
+            &mut **connection.connection(),
+            &self.schema,
+            self.schema.quoted(),
+            self.history.migration_relations(),
+            transaction::PinScope::Session,
+        )
+        .await?
         {
             SchemaCheck::Pinned => {}
             SchemaCheck::Refused(error) => return Err(MigrateError::InvalidSchema(error)),
@@ -166,6 +177,20 @@ impl BundledHistory {
             Self::FixedWindow => &["runlimit_fixed_windows", "runlimit_capacity_shards"],
             Self::Gcra => &["runlimit_gcra", "runlimit_gcra_shards"],
             Self::Attempts => &["runlimit_attempts"],
+        }
+    }
+
+    /// The relations a migration of this history reads and writes by name:
+    /// its tables and `SQLx`'s history table.
+    pub(crate) const fn migration_relations(self) -> &'static [&'static str] {
+        match self {
+            Self::FixedWindow => &[
+                "runlimit_fixed_windows",
+                "runlimit_capacity_shards",
+                "_sqlx_migrations",
+            ],
+            Self::Gcra => &["runlimit_gcra", "runlimit_gcra_shards", "_sqlx_migrations"],
+            Self::Attempts => &["runlimit_attempts", "_sqlx_migrations"],
         }
     }
 }

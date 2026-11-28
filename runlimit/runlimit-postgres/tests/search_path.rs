@@ -16,6 +16,8 @@
     reason = "tests provision and inspect database state with their own SQL"
 )]
 
+#[path = "search_path/fail_closed.rs"]
+mod fail_closed;
 mod support;
 
 use std::{
@@ -87,6 +89,7 @@ fn hostile_objects(hostile: &str) -> String {
         ("pg_current_xact_id", "", "xid8"),
         ("to_regnamespace", "text", "regnamespace"),
         ("to_regclass", "text", "regclass"),
+        ("concat", "text, text", "text"),
         ("concat", "text, text, text", "text"),
         ("has_schema_privilege", "oid, text", "boolean"),
         ("has_schema_privilege", "name, oid, text", "boolean"),
@@ -406,11 +409,9 @@ async fn attempt_operations(pool: &PgPool, schema: &PostgresSchema) {
             panic!("a new subject is admitted");
         };
         let mut transaction = pool.begin().await.expect("begin the caller's transaction");
-        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, true)")
-            .bind(format!("{}, pg_temp", quote(schema.name())))
-            .execute(&mut *transaction)
+        low_level::pin_in(&mut *transaction, schema)
             .await
-            .expect("the caller pins its transaction");
+            .expect("the caller checks and pins its transaction");
         let staged = if claimed {
             let PgAttemptClaimResult::Claimed(claim) =
                 low_level::claim_in(&mut *transaction, receipt)
@@ -460,194 +461,4 @@ async fn hostile_objects_on_the_callers_path_never_resolve() {
         ),
     )
     .await;
-}
-
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_missing_schema_fails_closed() {
-    let pool = admin_pool(1).await;
-    let schema = PostgresSchema::new(unique("rl_missing")).unwrap();
-    let fixed = PostgresLimiter::new(pool.clone(), schema.clone());
-    let policy = fixed_window_policy();
-    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
-    assert!(matches!(
-        fixed.check(&check).await,
-        Err(CheckError::InvalidSchema(SchemaPolicyError::Missing))
-    ));
-    assert!(matches!(
-        fixed.cleanup_expired(10).await,
-        Err(MaintenanceError::InvalidSchema(SchemaPolicyError::Missing))
-    ));
-    assert!(matches!(
-        fixed.migrate().await,
-        Err(MigrateError::InvalidSchema(SchemaPolicyError::Missing))
-    ));
-    pool.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_schema_public_may_create_in_fails_closed() {
-    let admin = admin_pool(2).await;
-    let name = unique("rl_public_create");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    let gcra = PostgresGcraLimiter::new(admin.clone(), schema.clone()).with_config(config());
-    gcra.migrate()
-        .await
-        .expect("migrate while PUBLIC cannot create");
-    let policy = gcra_policy();
-    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
-
-    administer(&admin, format!("GRANT CREATE ON SCHEMA {name} TO PUBLIC")).await;
-    assert!(matches!(
-        gcra.check(&check).await,
-        Err(CheckError::InvalidSchema(
-            SchemaPolicyError::PublicCreateAllowed
-        ))
-    ));
-    assert!(matches!(
-        gcra.cleanup_expired(10).await,
-        Err(MaintenanceError::InvalidSchema(
-            SchemaPolicyError::PublicCreateAllowed
-        ))
-    ));
-    assert!(matches!(
-        gcra.migrate().await,
-        Err(MigrateError::InvalidSchema(
-            SchemaPolicyError::PublicCreateAllowed
-        ))
-    ));
-
-    administer(
-        &admin,
-        format!("REVOKE CREATE ON SCHEMA {name} FROM PUBLIC"),
-    )
-    .await;
-    assert!(
-        gcra.check(&check)
-            .await
-            .expect("allowed after the revoke")
-            .permits_request()
-    );
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-}
-
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_role_without_usage_fails_closed() {
-    let admin = admin_pool(2).await;
-    let name = unique("rl_no_usage");
-    let role = unique("rl_no_usage_role");
-    administer(
-        &admin,
-        format!("CREATE SCHEMA {name}; CREATE ROLE {role} NOLOGIN"),
-    )
-    .await;
-    let url = std::env::var(TEST_DATABASE_URL).expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL");
-    let set_role = format!("SET ROLE {role}");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(move |connection, _metadata| {
-            let set_role = set_role.clone();
-            Box::pin(async move {
-                sqlx::raw_sql(AssertSqlSafe(set_role))
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await
-        .expect("connect as the role without USAGE");
-    let attempts =
-        PostgresAttemptLimiter::new(pool.clone(), PostgresSchema::new(name.clone()).unwrap());
-    let policy = attempt_policy();
-    let subject = KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(&policy, b"user");
-    assert!(matches!(
-        attempts.admit(subject).await,
-        Err(CheckError::InvalidSchema(SchemaPolicyError::UsageDenied))
-    ));
-    assert!(matches!(
-        attempts.migrate().await,
-        Err(MigrateError::InvalidSchema(SchemaPolicyError::UsageDenied))
-    ));
-    pool.close().await;
-    administer(
-        &admin,
-        format!("DROP SCHEMA {name} CASCADE; DROP ROLE {role}"),
-    )
-    .await;
-}
-
-// Every permanent table exists, yet a session holding a temporary look-alike
-// is refused: refusing it, not only resolving the schema's table first, is
-// what keeps a later drop or rename from falling through to session storage.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_session_holding_a_temporary_look_alike_fails_closed() {
-    let admin = admin_pool(2).await;
-    let name = unique("rl_look_alike");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    let fixed = PostgresLimiter::new(admin.clone(), schema.clone());
-    let attempts = PostgresAttemptLimiter::new(admin.clone(), schema.clone());
-    fixed
-        .migrate()
-        .await
-        .expect("migrate the fixed-window history");
-    attempts
-        .migrate()
-        .await
-        .expect("migrate the attempt history");
-
-    let pool = session_pool(&format!("{name}, pg_catalog"), &look_alikes()).await;
-    let fixed = PostgresLimiter::new(pool.clone(), schema.clone());
-    let attempts = PostgresAttemptLimiter::new(pool.clone(), schema);
-    let policy = fixed_window_policy();
-    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
-    let refused = SchemaPolicyError::TemporaryLookAlike;
-    assert!(matches!(fixed.check(&check).await, Err(CheckError::InvalidSchema(e)) if e == refused));
-    assert!(matches!(
-        fixed.cleanup_expired(10).await,
-        Err(MaintenanceError::InvalidSchema(e)) if e == refused
-    ));
-    assert!(matches!(fixed.migrate().await, Err(MigrateError::InvalidSchema(e)) if e == refused));
-    let attempt_policy = attempt_policy();
-    let subject = KeyHasher::new([7; 32])
-        .unwrap()
-        .hash_attempt_for(&attempt_policy, b"user");
-    assert!(matches!(
-        attempts.admit(subject).await,
-        Err(CheckError::InvalidSchema(e)) if e == refused
-    ));
-    pool.close().await;
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
-}
-
-// Without a look-alike, a table missing from the schema fails as PostgreSQL
-// reports it, and consumes nothing.
-#[tokio::test]
-#[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
-async fn a_missing_table_fails_closed() {
-    let admin = admin_pool(1).await;
-    let name = unique("rl_unmigrated");
-    administer(&admin, format!("CREATE SCHEMA {name}")).await;
-    let schema = PostgresSchema::new(name.clone()).unwrap();
-    PostgresGcraLimiter::new(admin.clone(), schema.clone())
-        .migrate()
-        .await
-        .expect("migrate only the GCRA history");
-    let fixed = PostgresLimiter::new(admin.clone(), schema);
-    let policy = fixed_window_policy();
-    let check = Check::new(key_in_capacity_shard(&policy, 1, 1).bind(&policy));
-    let error = fixed.check(&check).await.expect_err("the table is missing");
-    assert!(
-        matches!(error, CheckError::DefinitelyNotConsumed(_)),
-        "{error}"
-    );
-    assert_eq!(error.consumption(), ConsumptionStatus::NotConsumed);
-    administer(&admin, format!("DROP SCHEMA {name} CASCADE")).await;
 }

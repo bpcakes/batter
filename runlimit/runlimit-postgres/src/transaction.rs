@@ -9,7 +9,7 @@
 use std::{future::Future, marker::PhantomData};
 
 use sqlx::{
-    Acquire, Encode, Executor, PgConnection, PgPool, Postgres, Row, Transaction, Type,
+    Acquire, Encode, Executor, PgPool, Postgres, Row, Transaction, Type,
     pool::PoolConnection,
     postgres::{PgArguments, PgQueryResult, PgRow},
 };
@@ -21,7 +21,7 @@ use crate::{
     protocol::{is_server_timeout, remaining_server_timeout_settings},
     statements::{
         Statement,
-        session::{OPEN_TRANSACTION_SQL, PIN_SESSION_SQL, SET_LOCAL_TIMEOUTS_SQL},
+        session::{OPEN_TRANSACTION_SQL, PIN_SQL, SET_LOCAL_TIMEOUTS_SQL},
     },
 };
 
@@ -87,23 +87,38 @@ where
     query.0.fetch_all(executor).await
 }
 
-/// Checks the limiter's schema on a migration's connection and, when it
-/// passes, pins the session's `search_path` to it for the migrator's
-/// several transactions.
-pub(crate) async fn pin_session(
-    connection: &mut PgConnection,
-    schema: &PostgresSchema,
-    tables: &'static [&'static str],
-) -> Result<SchemaCheck, sqlx::Error> {
-    let row = PIN_SESSION_SQL
+/// How long a pin from [`pin`] lasts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PinScope {
+    /// For the session: a migration runs several transactions on it.
+    Session,
+    /// For the caller's current transaction.
+    Transaction,
+}
+
+/// Checks the limiter's schema and the session's temporary relations named
+/// like `relations` on `executor`, and when they pass sets `search_path` to
+/// `path` for `scope`.
+pub(crate) async fn pin<'e, 'c: 'e, E>(
+    executor: E,
+    schema: &'e PostgresSchema,
+    path: &'e str,
+    relations: &'static [&'static str],
+    scope: PinScope,
+) -> Result<SchemaCheck, sqlx::Error>
+where
+    E: Executor<'c, Database = Postgres>,
+{
+    let row = PIN_SQL
         .query()
-        .bind(schema.search_path())
+        .bind(path)
         .bind(schema.quoted())
-        .bind(tables)
+        .bind(relations)
+        .bind(matches!(scope, PinScope::Transaction))
         .0
-        .fetch_one(connection)
+        .fetch_one(executor)
         .await?;
-    SchemaCheck::read(&row, schema)
+    SchemaCheck::read(&row, path)
 }
 
 /// What the statement that opens a transaction or a migration found.
@@ -117,8 +132,9 @@ pub(crate) enum SchemaCheck {
 }
 
 impl SchemaCheck {
-    /// Reads the row of `OPEN_TRANSACTION_SQL` or `PIN_SESSION_SQL`.
-    pub(crate) fn read(row: &PgRow, schema: &PostgresSchema) -> Result<Self, sqlx::Error> {
+    /// Reads the row of `OPEN_TRANSACTION_SQL` or `PIN_SQL`, which pinned
+    /// `path` when its checks passed.
+    pub(crate) fn read(row: &PgRow, path: &str) -> Result<Self, sqlx::Error> {
         let missing: bool = row.try_get("schema_missing")?;
         let has_usage: bool = row.try_get("has_usage")?;
         let public_can_create: bool = row.try_get("public_can_create")?;
@@ -132,7 +148,7 @@ impl SchemaCheck {
             Self::Refused(SchemaPolicyError::PublicCreateAllowed)
         } else if temporary_look_alike {
             Self::Refused(SchemaPolicyError::TemporaryLookAlike)
-        } else if pinned_path.as_deref() == Some(schema.search_path()) {
+        } else if pinned_path.as_deref() == Some(path) {
             Self::Pinned
         } else {
             Self::NotPinned
@@ -392,7 +408,7 @@ impl<F: Family> BoundedConnection<F> {
                 .fetch_one(&mut *inner),
         )
         .await?;
-        match SchemaCheck::read(&opened, &self.schema)
+        match SchemaCheck::read(&opened, self.schema.search_path())
             .map_err(|error| ConnectionOutcome::Reusable(F::failed_before_commit(error)))?
         {
             SchemaCheck::Pinned => Ok(BoundedTransaction {

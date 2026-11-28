@@ -647,9 +647,11 @@ work. Functions, operators, types and tables then resolve only in
 `pg_catalog` and that schema, whatever path the pool's sessions use, so an
 object another role creates elsewhere on that path, such as a better-matching
 `unnest` or `*` overload or a table named like the limiter's, cannot replace
-the limiter's own. `migrate` installs the tables and their `_sqlx_migrations`
-history in the same schema under the same pin, on one connection it always
-closes afterwards. The statements also name catalog functions by their
+the limiter's own. `migrate` makes the same checks, refusing a temporary
+look-alike of `_sqlx_migrations` too, and installs the tables and their
+`_sqlx_migrations` history on one connection whose path is the schema alone,
+so nothing can be created anywhere else; it always closes that connection
+afterwards. The statements also name catalog functions by their
 `pg_catalog` names. On a database created before PostgreSQL 15, or upgraded
 from one, `public` still lets every role create objects: run
 `REVOKE CREATE ON SCHEMA public FROM PUBLIC` or use a dedicated schema.
@@ -657,8 +659,9 @@ Revoking `CREATE` does not remove what other roles already created there:
 before trusting such a schema, list its functions, operators, types and tables
 owned by a role other than the limiter's owner and drop the untrusted ones, or
 move the limiter's tables to a new schema.
-`attempts::low_level` runs in a transaction its caller owns, which must pin
-the same path itself.
+`attempts::low_level` runs in a transaction its caller owns: call
+`low_level::pin_in` first, which makes the same checks and pins that
+transaction's path.
 
 `PostgresConfig::pool_acquire_timeout` bounds waiting for a pooled connection.
 After acquisition, the check or cleanup receives a fresh

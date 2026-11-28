@@ -102,7 +102,9 @@ accepted/rejected decision runs inside it after a native live-receipt claim.
 Business rejection is a committed typed value so failure audit and retry state
 survive together. Infrastructure errors roll back. Require `PgProfiledPool` with
 one authoritative schema, binding native admission and completion to its explicit
-policy. Use `batter_sqlx::run_atomic_profiled_in`
+policy. That schema is the native limiter's `PostgresSchema`; the completion
+transaction calls `low_level::pin_in` before `claim_in`, so it makes the checks
+native admission makes. Use `batter_sqlx::run_atomic_profiled_in`
 for operation-budget outcome retention; never rebuild a post-commit cleanup/reset
 protocol here. Lease expiry after a locked claim does not revoke that transaction.
 

@@ -71,7 +71,7 @@ use runlimit_core::attempts::{
 };
 use runlimit_postgres::{
     CheckError, PostgresConfig, PostgresSchema,
-    attempts::{PgAttemptClaimResult, PgAttemptReceipt, PostgresAttemptLimiter},
+    attempts::{PgAttemptClaim, PgAttemptClaimResult, PgAttemptReceipt, PostgresAttemptLimiter},
 };
 use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc};
 
@@ -266,6 +266,9 @@ impl<T: 'static, R: 'static, V: Error + 'static, E: Error + 'static> Error
 pub struct AttemptRunner {
     database: PgProfiledPool,
     limiter: PostgresAttemptLimiter,
+    /// The profile's one trusted schema, which admission's native
+    /// transactions and the completion transaction both check and pin.
+    schema: PostgresSchema,
     observer: Option<Arc<dyn AttemptObserver>>,
 }
 
@@ -284,7 +287,8 @@ impl AttemptRunner {
         let schema = PostgresSchema::new(database.profile().schema())
             .map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
         Ok(Self {
-            limiter: PostgresAttemptLimiter::new(database.pool().clone(), schema),
+            limiter: PostgresAttemptLimiter::new(database.pool().clone(), schema.clone()),
+            schema,
             database,
             observer: None,
         })
@@ -357,18 +361,7 @@ impl AttemptRunner {
                 async |scope| {
                     scope
                         .application(async |sql| {
-                            let claim = match runlimit_postgres::attempts::low_level::claim_in(
-                                sql.executor(),
-                                receipt,
-                            )
-                            .await
-                            .map_err(AttemptWriteError::Storage)?
-                            {
-                                PgAttemptClaimResult::Claimed(claim) => claim,
-                                PgAttemptClaimResult::Stale => {
-                                    return Err(AttemptWriteError::Stale);
-                                }
-                            };
+                            let claim = pin_and_claim(sql, &self.schema, receipt).await?;
                             let authentication = decide(sql, candidate)
                                 .await
                                 .map_err(AttemptWriteError::Application)?;
@@ -427,6 +420,25 @@ impl AttemptRunner {
     // once, like the atomic birth, so neither enters the caller's future.
     fn admit<'a>(&'a self, subject: AttemptSubject<'a>) -> NativeAdmission<'a> {
         Box::pin(self.limiter.admit(subject))
+    }
+}
+
+/// Makes, on the completion transaction, the checks native admission made and
+/// pins its path, before any write; then claims the live receipt.
+async fn pin_and_claim<E>(
+    sql: &mut PgScopedSql<'_>,
+    schema: &PostgresSchema,
+    receipt: PgAttemptReceipt,
+) -> Result<PgAttemptClaim, AttemptWriteError<E>> {
+    runlimit_postgres::attempts::low_level::pin_in(sql.executor(), schema)
+        .await
+        .map_err(AttemptWriteError::Storage)?;
+    match runlimit_postgres::attempts::low_level::claim_in(sql.executor(), receipt)
+        .await
+        .map_err(AttemptWriteError::Storage)?
+    {
+        PgAttemptClaimResult::Claimed(claim) => Ok(claim),
+        PgAttemptClaimResult::Stale => Err(AttemptWriteError::Stale),
     }
 }
 

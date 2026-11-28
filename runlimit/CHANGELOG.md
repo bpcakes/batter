@@ -9,6 +9,13 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Added
 
+- `attempts::low_level::pin_in(executor, &schema)` makes, on a caller-owned
+  transaction, the checks every limiter transaction makes (the schema exists,
+  grants `USAGE` and denies `PUBLIC` `CREATE`, and the session holds no
+  temporary `runlimit_attempts` look-alike), and pins that transaction's
+  `search_path` to the schema; call it before `claim_in` or `complete_in`. A
+  refusal is a `sqlx::Error::Configuration` whose source is the
+  `SchemaPolicyError` (`batter-39wm.4`).
 - `AttemptSubject::counter_key` returns the attempt storage identity, the
   policy fingerprint and the subject key, as `Check::counter_key` does for
   quota checks. The memory and PostgreSQL attempt backends identify stored
@@ -101,14 +108,19 @@ The format is based on [Keep a Changelog], and this project adheres to
   only in `pg_catalog` and the schema, so an object another role creates
   elsewhere on the pool's path, such as an exact-typed `unnest(bytea[])` or
   `*(numeric, integer)` overload that beats the catalog's, or a table named
-  like the limiter's, can no longer capture a check. `migrate` checks and pins
-  the same way on its one connection, so the tables and their
-  `_sqlx_migrations` history are created in the schema, and it now closes that
-  connection after every outcome, as `PostgresAttemptLimiter::migrate` used
-  to: the session keeps the pinned path. The operational statements also name
-  catalog functions and casts by their `pg_catalog` names, and multiply by
-  `1000::numeric`, which still covers `attempts::low_level`, whose caller owns
-  the transaction and must pin the same path. Multi-array `unnest(a, b)` is
+  like the limiter's, can no longer capture a check. `migrate` makes the same
+  checks on its one connection, refusing a temporary look-alike of
+  `_sqlx_migrations` too, and sets that session's path to the schema alone,
+  so the tables and their `_sqlx_migrations` history can only be created
+  there: if the schema is dropped or renamed while the migrator waits for its
+  lock, the migration fails instead of creating them in `pg_temp`. It now
+  closes that connection after every outcome, as
+  `PostgresAttemptLimiter::migrate` used to, since the session keeps that
+  path. The operational statements also name catalog functions and casts by
+  their `pg_catalog` names, and multiply by `1000::numeric`, which still
+  covers `attempts::low_level`, whose caller owns the transaction: the new
+  `attempts::low_level::pin_in` makes the same checks on that transaction and
+  pins its path, and the caller calls it first. Multi-array `unnest(a, b)` is
   spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its
   documented equivalent. Every operational statement lives in one private,
   closed `Statement` enum, and the package's `clippy.toml` keeps sqlx's

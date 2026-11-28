@@ -13,7 +13,10 @@ contracts, capability facts and validation history.
   their tables live in and pin every transaction's `search_path` to it
   (`batter-39wm.4`; details in `runlimit/CHANGELOG.md`). Pass the schema
   `migrate` previously ran in; another schema starts from empty counters.
-  `AttemptRunner::new` passes its profile's one trusted schema itself:
+  `AttemptRunner::new` passes its profile's one trusted schema itself, and
+  its completion transaction now calls `low_level::pin_in` before claiming,
+  so a schema that `PUBLIC` was granted `CREATE` on after admission fails the
+  completion as a rolled-back storage error, before any application write:
 
   ```rust
   // Before

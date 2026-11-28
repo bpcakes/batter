@@ -1,10 +1,9 @@
 //! Explicit integration seam for a transaction owner such as Batter.
 //! Calling this with an autocommit executor breaks application atomicity.
-//! The owner must also pin the transaction's `search_path` to the limiter's
-//! schema, `"<schema>", pg_temp`, as Batter's profiled sessions do: these
-//! statements run on the owner's executor, where the limiter cannot pin it.
-//! That session must also hold no temporary relation named like a limiter
-//! table, which the limiter's own transactions refuse.
+//! The owner must first call [`pin_in`] in the transaction: these statements
+//! run on the owner's executor, where the limiter cannot pin it itself.
+//! `pin_in` makes the checks the limiter's own transactions make and pins the
+//! transaction's `search_path` to the limiter's schema.
 //! Their catalog functions are still named by their `pg_catalog` names.
 //! The owner must reject stale completion, rollback on every error/cancellation,
 //! and publish application output only after acknowledged commit. Claim before
@@ -15,9 +14,60 @@
 use super::{
     PgAttemptClaim, PgAttemptClaimResult, PgAttemptReceipt, completion_query, completion_result,
 };
-use crate::transaction::{fetch_all_on_caller_pinned, fetch_optional_on_caller_pinned};
+use crate::{
+    PostgresSchema,
+    base::BundledHistory,
+    transaction::{
+        PinScope, SchemaCheck, fetch_all_on_caller_pinned, fetch_optional_on_caller_pinned, pin,
+    },
+};
 use runlimit_core::attempts::{AttemptOutcome, StagedAttemptCompletion};
 use sqlx::{Executor, Postgres, Row};
+/// Checks the limiter's schema on a caller-owned transaction, as the
+/// limiter's own transactions do, and pins that transaction's `search_path`
+/// to it. Call it first in the transaction, before [`claim_in`] or
+/// [`complete_in`].
+///
+/// # Errors
+/// A schema that is missing, denies the role `USAGE` or lets `PUBLIC` create
+/// in it, or a session holding a temporary relation named like
+/// `runlimit_attempts`, is a [`sqlx::Error::Configuration`] whose source is the
+/// [`SchemaPolicyError`](crate::SchemaPolicyError); other failures are returned
+/// as they are. The transaction owner must roll back.
+///
+/// ```no_run
+/// # async fn example(pool: sqlx::PgPool) -> Result<(), sqlx::Error> {
+/// use runlimit_postgres::{PostgresSchema, attempts::low_level};
+///
+/// let schema = PostgresSchema::new("public").expect("a valid schema name");
+/// let mut transaction = pool.begin().await?;
+/// low_level::pin_in(&mut *transaction, &schema).await?;
+/// // `claim_in`, the application's writes and `finish_in` follow here.
+/// transaction.commit().await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn pin_in<'e, E: Executor<'e, Database = Postgres>>(
+    executor: E,
+    schema: &PostgresSchema,
+) -> Result<(), sqlx::Error> {
+    let check = pin(
+        executor,
+        schema,
+        schema.search_path(),
+        BundledHistory::Attempts.tables(),
+        PinScope::Transaction,
+    )
+    .await?;
+    match check {
+        SchemaCheck::Pinned => Ok(()),
+        SchemaCheck::Refused(error) => Err(sqlx::Error::Configuration(Box::new(error))),
+        SchemaCheck::NotPinned => Err(sqlx::Error::Protocol(
+            "pinning the limiter schema's search_path returned another value".into(),
+        )),
+    }
+}
+
 /// Locks and fences a live reservation before application writes. The lease
 /// is validated after acquiring the lock, against authoritative server time.
 /// Hold the same transaction through [`finish_in`] and final commit. An
