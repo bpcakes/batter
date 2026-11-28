@@ -2,7 +2,7 @@ batter-39wm.4 public API surface check, 2026-11-28
 
 Before: 77496d7b (weed/runlimit-attempt-protocol-39wm.3, #134's head and this
 PR's base)
-After: 3581d6b0 (weed/runlimit-catalog-sql-39wm.4)
+After: cfb527d1 (weed/runlimit-catalog-sql-39wm.4)
 Toolchain: nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p <package> --lib --all-features --locked --
@@ -28,7 +28,7 @@ batter-runlimit and batter re-export the native crate as a module, so their
 entries are unchanged; AttemptRunner::new keeps its signature and passes its
 profile's schema itself.
 
-## runlimit_postgres: 183 -> 234 entries; 0 removed, 51 added
+## runlimit_postgres: 183 -> 235 entries; 0 removed, 52 added
 + ADDED   enum runlimit_postgres::MigrateError
 + ADDED   enum runlimit_postgres::PostgresSchemaError
 + ADDED   enum runlimit_postgres::SchemaPolicyError
@@ -72,6 +72,7 @@ profile's schema itself.
 + ADDED   variant runlimit_postgres::CheckError::InvalidSchema
 + ADDED   variant runlimit_postgres::MaintenanceError::InvalidSchema
 + ADDED   variant runlimit_postgres::MigrateError::InvalidSchema
++ ADDED   variant runlimit_postgres::MigrateError::LockNotReleased
 + ADDED   variant runlimit_postgres::MigrateError::Migration
 + ADDED   variant runlimit_postgres::MigrateError::SchemaChanged
 + ADDED   variant runlimit_postgres::PostgresSchemaError::InvalidIdentifier
