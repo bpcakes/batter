@@ -1,10 +1,10 @@
 batter-39wm.9 public API surface check, 2026-11-27, regenerated 2026-11-28
 
-Before: weed/runlimit-http-selector-39wm.8 (a39307db), the stacked base;
+Before: weed/runlimit-http-selector-39wm.8 (623649be), the stacked base;
 runlimit-http and the runlimit-http facade reexport are unchanged by the
 branches beneath it.
-After: weed/runlimit-ratelimit-draft12-39wm.9 (aa9c928b), after the restack
-review narrowed `draft_12::service_limit` to an `Allowance`.
+After: weed/runlimit-ratelimit-draft12-39wm.9 (a0243237), the commit before this
+record, regenerated 2026-11-28 after the restack onto #135's design-6 tip.
 Toolchain: nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p runlimit-http --lib --all-features --locked --
