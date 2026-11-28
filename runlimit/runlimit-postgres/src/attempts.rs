@@ -476,6 +476,7 @@ fn completion_query<'a>(
         .bind(outcome == AttemptOutcome::Success)
         .bind(schedule)
         .bind(transaction_id)
+        .bind(receipt.schema.search_path())
 }
 fn completion_result(
     rows: &[PgRow],

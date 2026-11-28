@@ -18,6 +18,8 @@
 
 #[path = "search_path/fail_closed.rs"]
 mod fail_closed;
+#[path = "search_path/migration.rs"]
+mod migration;
 mod support;
 
 use std::{

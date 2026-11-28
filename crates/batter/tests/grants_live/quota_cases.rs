@@ -234,7 +234,7 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
             ));
         };
         let mut transaction = pool.begin().await?;
-        let _pin = low_level::pin_in(&mut *transaction, &limiter_schema(&quotas)).await?;
+        let pin = low_level::pin_in(&mut *transaction, &limiter_schema(&quotas)).await?;
         let PgAttemptClaimResult::Claimed(claimed) =
             low_level::claim_in(&mut *transaction, held).await?
         else {
@@ -242,6 +242,9 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
                 "the live reservation could not be claimed",
             ));
         };
+        // The claim's UPDATE can fire triggers; the serving role confirms the
+        // pin before finishing, as the documented protocol requires.
+        low_level::confirm_in(&mut *transaction, &pin).await?;
         let StagedAttemptCompletion::Applied(settled) =
             low_level::finish_in(&mut *transaction, claimed, AttemptOutcome::Success).await?
         else {

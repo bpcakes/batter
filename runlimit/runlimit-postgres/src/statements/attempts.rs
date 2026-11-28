@@ -39,9 +39,12 @@ statements! {
      WHERE config_fingerprint = $1 AND subject_key = $2 RETURNING lease_token";
 
     /// Rotates a live lease's token to the claiming transaction, after the row lock.
+    /// It matches only under the receipt's schema's pinned path (`$4`), so a
+    /// receipt cannot claim another schema's copy of its reservation.
     CLAIM_SQL = "WITH locked AS MATERIALIZED (\
      SELECT config_fingerprint, subject_key, lease_token, lease_until_ms FROM runlimit_attempts \
-     WHERE config_fingerprint = $1 AND subject_key = $2 FOR UPDATE), \
+     WHERE config_fingerprint = $1 AND subject_key = $2 \
+     AND pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) $4 FOR UPDATE), \
      sampled(config_fingerprint, subject_key, lease_token, lease_until_ms, now_ms) AS MATERIALIZED (\
      SELECT *, pg_catalog.floor(extract(epoch FROM \
      pg_catalog.clock_timestamp()) * 1000::numeric)::bigint AS now_ms FROM locked) \

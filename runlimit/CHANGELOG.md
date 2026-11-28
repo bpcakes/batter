@@ -125,7 +125,8 @@ The format is based on [Keep a Changelog], and this project adheres to
   `SQLx`'s migration lock itself and, after that wait and before any DDL,
   confirms that the schema of that name is still the one it checked, so a
   schema dropped, renamed or replaced meanwhile is refused with
-  `MigrateError::SchemaChanged` and nothing is migrated. It now closes that
+  `MigrateError::SchemaChanged` and nothing is migrated; it releases the lock
+  before returning. It now closes that
   connection after every outcome, as
   `PostgresAttemptLimiter::migrate` used to, since the session keeps that
   path. The operational statements also name catalog functions and casts by
@@ -134,7 +135,8 @@ The format is based on [Keep a Changelog], and this project adheres to
   `attempts::low_level::pin_in` makes the same checks on that transaction and
   pins its path, and `confirm_in` confirms that pin after the claim and after
   the caller's own SQL. A `PgAttemptReceipt` now names the schema that issued
-  it, and a limiter for another schema reports it `Stale`. A session found
+  it, and a limiter for another schema reports it `Stale`, as do
+  `low_level::claim_in` and `complete_in` under another schema's pin. A session found
   holding a temporary look-alike when a transaction opens is retired, not
   returned to the pool, since the look-alike would outlive the rollback. Multi-array `unnest(a, b)` is
   spelled `ROWS FROM (pg_catalog.unnest(a), pg_catalog.unnest(b))`, its

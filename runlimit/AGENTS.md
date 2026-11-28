@@ -218,8 +218,8 @@ executor; the unexecuted original moves to `provenance/`, outside every package.
   place a migration can create anything; it then takes `SQLx`'s migration lock
   itself, and after that wait and before any DDL `CHECK_PIN_SQL` confirms the
   schema's identity (`MigrateError::SchemaChanged` otherwise); the migrator
-  runs without locking again, and the connection always closes, releasing
-  the lock. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
+  runs without locking again, `migrate` awaits the unlock before returning,
+  and the connection always closes. `attempts::low_level::pin_in` runs `PIN_SQL` on the caller's
   transaction and returns a `TransactionPin`; `confirm_in` runs
   `CHECK_PIN_SQL` after the caller's own SQL. These statements run under the
   caller's path, so they call only `pg_catalog`-qualified functions and use
