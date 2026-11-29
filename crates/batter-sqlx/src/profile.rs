@@ -317,6 +317,40 @@ impl PgSessionProfile {
         Ok(self)
     }
 
+    /// Derive an operation profile with bounded statement, lock and idle waits.
+    /// Each cap is a positive whole number of milliseconds. A shorter declared
+    /// limit wins and the total transaction timeout retains its original policy.
+    ///
+    /// ```
+    /// # use batter_sqlx::PgSessionProfile;
+    /// # use std::time::Duration;
+    /// # fn example(profile: &PgSessionProfile) -> Result<(), batter_sqlx::PgProfileError> {
+    /// let cap = Duration::from_secs(1);
+    /// let scoped = profile.with_timeout_caps(cap, cap, cap)?;
+    /// assert_eq!(scoped.trusted_schemas(), profile.trusted_schemas());
+    /// # Ok(()) }
+    /// ```
+    pub fn with_timeout_caps(
+        &self,
+        statement: Duration,
+        lock: Duration,
+        idle: Duration,
+    ) -> Result<Self, PgProfileError> {
+        fn capped(current: u32, cap: Duration) -> Result<u32, PgProfileError> {
+            let cap = timeout_ms(cap)?;
+            if cap == 0 {
+                return Err(PgProfileError("timeout cap must be positive"));
+            }
+            Ok(if current == 0 { cap } else { current.min(cap) })
+        }
+        let mut profile = self.clone();
+        let timeouts = &mut profile.timeouts;
+        timeouts.statement_ms = capped(timeouts.statement_ms, statement)?;
+        timeouts.lock_ms = capped(timeouts.lock_ms, lock)?;
+        timeouts.idle_in_transaction_ms = capped(timeouts.idle_in_transaction_ms, idle)?;
+        Ok(profile)
+    }
+
     /// First trusted schema, used for unqualified DDL placement.
     pub fn schema(&self) -> &str {
         &self.schemas[0]
