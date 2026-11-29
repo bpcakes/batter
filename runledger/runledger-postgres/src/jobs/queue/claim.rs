@@ -7,17 +7,11 @@ use super::super::errors::validate_positive_lease_duration;
 use super::super::rows::JobQueueRow;
 use super::super::types::JobQueueRecord;
 use super::super::workflows::on_claimed;
-use super::attempts::{ATTEMPT_CLAIM_ORIGIN_DIRECT, ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART};
+use super::attempts::AttemptClaimOrigin;
 
 const MIN_RESOURCE_HEAD_WINDOW: i64 = 1_024;
 const MAX_RESOURCE_HEAD_WINDOW: i64 = 16_384;
 const RESOURCE_HEAD_WINDOW_PER_CLAIM: i64 = 64;
-
-#[derive(Clone, Copy)]
-enum AttemptClaimOrigin {
-    Direct,
-    WorkerPrestart,
-}
 
 struct ClaimRequest<'a> {
     worker_id: &'a str,
@@ -25,15 +19,6 @@ struct ClaimRequest<'a> {
     limit: i64,
     allowed_job_types: Option<&'a [JobType<'a>]>,
     claim_origin: AttemptClaimOrigin,
-}
-
-impl AttemptClaimOrigin {
-    const fn as_db_value(self) -> &'static str {
-        match self {
-            Self::Direct => ATTEMPT_CLAIM_ORIGIN_DIRECT,
-            Self::WorkerPrestart => ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART,
-        }
-    }
 }
 
 pub async fn claim_jobs(

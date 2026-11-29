@@ -126,6 +126,7 @@ The links below retain this ADR's existing assessment anchors.
 - <a id="protected-service-readiness-and-typed-output-batter-m9rp"></a>[Protected service readiness and typed output (batter-m9rp)](../evidence/api-assessments/lifecycle.md#protected-service-readiness-and-typed-output-batter-m9rp)
 - <a id="intent-reconciliation-assessment-batter-hw3k"></a>[Intent reconciliation assessment (batter-hw3k)](../evidence/api-assessments/postgresql.md#intent-reconciliation-assessment-batter-hw3k)
 - <a id="session-profile-timeout-requirement-assessment-batter-ndpi"></a>[Session profile timeout requirement assessment (batter-ndpi)](../evidence/api-assessments/postgresql.md#session-profile-timeout-requirement-assessment-batter-ndpi)
+- <a id="exhaustive-job-lease-state-and-candidate-classification-batter-grnu1"></a>[Exhaustive job lease state and candidate classification (batter-grnu.1)](../evidence/api-assessments/native-runtime.md#exhaustive-job-lease-state-and-candidate-classification-batter-grnu1)
 
 ## Recurring example review defects
 

@@ -26,6 +26,13 @@ pub enum ReapedLeaseDisposition {
     },
 }
 
+/// Record describing one expired `LEASED` job processed by the reaper.
+///
+/// Migration: `ReapedLeaseRecord::worker_id` previously had type
+/// `Option<String>` and defaulted missing owners to `"unknown-worker"` in the
+/// runtime. Every `LEASED` row now decodes a validated non-blank owner via
+/// [`crate::jobs::JobLeaseState::Leased`] (or fails with
+/// [`crate::JobLeaseDecodeError`]), so `worker_id` is always a `String`.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ReapedLeaseRecord {
@@ -37,7 +44,8 @@ pub struct ReapedLeaseRecord {
     pub max_attempts: i32,
     /// Checkpoint committed on the leased run before it was reaped.
     pub checkpoint: Option<Value>,
-    pub worker_id: Option<String>,
+    /// Non-blank worker identifier that owned the expired lease.
+    pub worker_id: String,
     pub started_without_renewal_heartbeat: bool,
     pub failure: JobFailure,
     pub disposition: ReapedLeaseDisposition,

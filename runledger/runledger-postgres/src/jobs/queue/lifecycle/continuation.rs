@@ -1,15 +1,17 @@
 use chrono::{DateTime, Utc};
-use runledger_core::jobs::JobStage;
+use runledger_core::jobs::{JobStage, JobStatus};
 use sqlx::types::Uuid;
 
-use crate::{DbPool, DbTx, Error, Result};
+use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, Result};
 
 use super::super::super::errors::{
     ensure_rejection_rollback_succeeded, invalid_continuation_delay_error,
     validate_completion_progress,
 };
 use super::super::super::row_decode::parse_job_type_name;
-use super::super::super::types::{JobContinuationOutcome, JobContinuationUpdate, JobLeaseIdentity};
+use super::super::super::types::{
+    JobContinuationOutcome, JobContinuationUpdate, JobLeaseIdentity, JobLeaseState,
+};
 use super::super::super::workflows::on_handler_continuation;
 use super::super::advance::{
     AdvanceJobToNextRun, LiveLeaseGuard, advance_live_lease_to_next_run_tx,
@@ -172,12 +174,21 @@ pub async fn complete_job_continuation_with_outcome_for_lease(
         .await;
     };
 
+    let JobLeaseState::Pending { next_run_at, .. } = next_run.lease else {
+        return Err(Error::QueryError(QueryError::from_lease_decode_error(
+            JobLeaseDecodeError::UnexpectedStatus {
+                expected: JobStatus::Pending,
+                actual: next_run.status(),
+            },
+        )));
+    };
+
     record_handler_continuation_tx(
         &mut tx,
         identity,
         &progress,
         next_run.run_number,
-        next_run.next_run_at,
+        next_run_at,
         delay_us,
     )
     .await?;
@@ -198,7 +209,7 @@ pub async fn complete_job_continuation_with_outcome_for_lease(
         next_run_number: next_run.run_number,
         attempt: identity.attempt,
         max_attempts: lookup.max_attempts,
-        next_run_at: next_run.next_run_at,
+        next_run_at,
         progress_done: progress.progress_done,
         progress_total: progress.progress_total,
     })

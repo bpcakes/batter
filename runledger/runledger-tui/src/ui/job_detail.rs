@@ -44,13 +44,13 @@ pub fn draw(
         "Job {} | {} | {} | run {} att {}/{}",
         short_uuid(job.id),
         job.job_type.as_str(),
-        job_status_label(job.status),
+        job_status_label(job.status()),
         job.run_number,
-        job.attempt,
+        job.attempt(),
         job.max_attempts,
     );
     f.render_widget(
-        Paragraph::new(header).style(job_status_style(job.status).add_modifier(Modifier::BOLD)),
+        Paragraph::new(header).style(job_status_style(job.status()).add_modifier(Modifier::BOLD)),
         chunks[1],
     );
 
@@ -107,24 +107,27 @@ fn draw_summary(f: &mut Frame, area: ratatui::layout::Rect, data: &JobDetailData
                 .map(|o| o.to_string())
                 .unwrap_or_else(|| "(none)".to_owned()),
         ),
-        ("Status", job_status_label(job.status).to_owned()),
+        ("Status", job_status_label(job.status()).to_owned()),
         ("Stage", job.stage.as_db_value().to_owned()),
         ("Progress", progress),
         (
             "Run / attempt",
-            format!("{} / {}", job.run_number, job.attempt),
+            format!("{} / {}", job.run_number, job.attempt()),
         ),
-        ("Worker", job.worker_id.as_deref().unwrap_or("—").to_owned()),
-        (
-            "Lease expires",
-            format_optional_timestamp(job.lease_expires_at),
-        ),
+        ("Worker", job.owner().unwrap_or("—").to_owned()),
+        match job.quiescence_until() {
+            Some(quiescence_until) => ("Quiesces at", format_timestamp(quiescence_until)),
+            None => (
+                "Lease expires",
+                format_optional_timestamp(job.lease_expiry()),
+            ),
+        },
         (
             "Last heartbeat",
-            format_optional_timestamp(job.last_heartbeat_at),
+            format_optional_timestamp(job.last_heartbeat_at()),
         ),
-        ("Started", format_optional_timestamp(job.started_at)),
-        ("Finished", format_optional_timestamp(job.finished_at)),
+        ("Started", format_optional_timestamp(job.started_at())),
+        ("Finished", format_optional_timestamp(job.finished_at())),
         ("Created", format_timestamp(job.created_at)),
         ("Updated", format_timestamp(job.updated_at)),
     ];
@@ -144,8 +147,8 @@ fn draw_summary(f: &mut Frame, area: ratatui::layout::Rect, data: &JobDetailData
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(chunks[0]);
     let midpoint = facts.len().div_ceil(2);
-    draw_fact_column(f, columns[0], &facts[..midpoint], job.status);
-    draw_fact_column(f, columns[1], &facts[midpoint..], job.status);
+    draw_fact_column(f, columns[0], &facts[..midpoint], job.status());
+    draw_fact_column(f, columns[1], &facts[midpoint..], job.status());
 
     let error_text = if let Some(code) = &job.last_error_code {
         format!(
@@ -447,8 +450,8 @@ mod tests {
     use chrono::Utc;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use runledger_core::jobs::{JobEventType, JobStage, JobStatus, JobTypeName};
-    use runledger_postgres::jobs::JobQueueRecord;
+    use runledger_core::jobs::{JobEventType, JobStage, JobTypeName};
+    use runledger_postgres::jobs::{JobLeaseState, JobQueueRecord};
     use serde_json::Value;
     use uuid::Uuid;
 
@@ -490,18 +493,14 @@ mod tests {
                 job_type: JobTypeName::new("jobs.test").expect("valid job type"),
                 organization_id: None,
                 payload,
-                status: JobStatus::Pending,
                 priority: 0,
                 run_number: 1,
-                attempt: 0,
                 max_attempts: 3,
                 timeout_seconds: 300,
-                next_run_at: now,
-                lease_expires_at: None,
-                last_heartbeat_at: None,
-                worker_id: None,
-                started_at: None,
-                finished_at: None,
+                lease: JobLeaseState::Pending {
+                    next_run_at: now,
+                    prior_attempt: None,
+                },
                 stage: JobStage::Queued,
                 progress_done: None,
                 progress_total: None,

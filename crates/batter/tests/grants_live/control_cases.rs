@@ -376,7 +376,7 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
             shape_b_database.pool(),
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             "shape-b",
             None,
         )

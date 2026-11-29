@@ -1,0 +1,245 @@
+batter-grnu.1 public API surface check, 2026-11-29
+
+Before: eb40a16c (master)
+After: refactor/runledger-lease-decode-grnu.1 working tree
+Toolchain: nightly-2026-10-01
+Method: existing surface.py over rustdoc JSON from
+`cargo +nightly-2026-10-01 rustdoc -p <package> --lib --all-features --locked --
+-Zunstable-options --output-format json`, in separate worktrees per tree.
+This is a structural inspection only; supported verification uses the
+unmodified pinned toolchain.
+Result:
+- Eight removed public fields on `runledger_postgres::jobs::JobQueueRecord`
+  (`status`, `attempt`, `next_run_at`, `lease_expires_at`, `last_heartbeat_at`,
+  `worker_id`, `started_at`, `finished_at`, 16 entries across `jobs::` and
+  `prelude::`), replaced by `JobQueueRecord::lease: JobLeaseState` and
+  delegating accessors.
+- Manually checked type changes (surface.py compares path/kind, not field or
+  parameter types): `ReapedLeaseRecord::worker_id` changed from `Option<String>`
+  to `String`, and `jobs::test_support::{reaped_lease_record,
+  reaped_lease_record_with_checkpoint}` changed `worker_id` from
+  `Option<String>` to `String`.
+- Additions: `JobLeaseState`, `JobPriorAttempt`, `CanceledJobLease`,
+  `JobLeaseDecodeError`, `JobQueueRecord::lease`, delegating accessors, and
+  `QueryError::lease_decode_error`.
+- Every public cut carries a `Breaking:` entry with before/after snippets in
+  `runledger/CHANGELOG.md` and root `CHANGELOG.md`, and a `Migration:` rustdoc
+  sentence naming the removed/changed item on its replacement. No `#[deprecated]`
+  shims are kept.
+- `runledger-core`, `runledger-runtime`, `batter-runledger`, and `batter` have
+  zero removed or added top-level entries; `batter-runledger::native::postgres`
+  and `batter::runledger::native::postgres` re-export `runledger_postgres`.
+
+Created At: 2026-11-29T14:22:04+01:00
+Completed At: 2026-11-29T14:22:06+01:00
+Command exited with code 0.
+
+Command output:
+## runledger-core: 1571 -> 1571 entries; 0 removed, 0 added
+
+## runledger-postgres: 3400 -> 3566 entries; 16 removed, 182 added
+- REMOVED field runledger_postgres::jobs::JobQueueRecord.attempt
+- REMOVED field runledger_postgres::jobs::JobQueueRecord.finished_at
+- REMOVED field runledger_postgres::jobs::JobQueueRecord.last_heartbeat_at
+- REMOVED field runledger_postgres::jobs::JobQueueRecord.lease_expires_at
+- REMOVED field runledger_postgres::jobs::JobQueueRecord.next_run_at
+- REMOVED field runledger_postgres::jobs::JobQueueRecord.started_at
+- REMOVED field runledger_postgres::jobs::JobQueueRecord.status
+- REMOVED field runledger_postgres::jobs::JobQueueRecord.worker_id
+- REMOVED field runledger_postgres::prelude::JobQueueRecord.attempt
+- REMOVED field runledger_postgres::prelude::JobQueueRecord.finished_at
+- REMOVED field runledger_postgres::prelude::JobQueueRecord.last_heartbeat_at
+- REMOVED field runledger_postgres::prelude::JobQueueRecord.lease_expires_at
+- REMOVED field runledger_postgres::prelude::JobQueueRecord.next_run_at
+- REMOVED field runledger_postgres::prelude::JobQueueRecord.started_at
+- REMOVED field runledger_postgres::prelude::JobQueueRecord.status
+- REMOVED field runledger_postgres::prelude::JobQueueRecord.worker_id
++ ADDED   enum runledger_postgres::JobLeaseDecodeError
++ ADDED   enum runledger_postgres::jobs::CanceledJobLease
++ ADDED   enum runledger_postgres::jobs::JobLeaseState
++ ADDED   enum runledger_postgres::prelude::CanceledJobLease
++ ADDED   enum runledger_postgres::prelude::JobLeaseDecodeError
++ ADDED   enum runledger_postgres::prelude::JobLeaseState
++ ADDED   field runledger_postgres::jobs::JobQueueRecord.lease
++ ADDED   field runledger_postgres::prelude::JobQueueRecord.lease
++ ADDED   impl runledger_postgres::JobLeaseDecodeError: Clone
++ ADDED   impl runledger_postgres::JobLeaseDecodeError: Copy
++ ADDED   impl runledger_postgres::JobLeaseDecodeError: Debug
++ ADDED   impl runledger_postgres::JobLeaseDecodeError: Display
++ ADDED   impl runledger_postgres::JobLeaseDecodeError: Eq
++ ADDED   impl runledger_postgres::JobLeaseDecodeError: Error
++ ADDED   impl runledger_postgres::JobLeaseDecodeError: PartialEq
++ ADDED   impl runledger_postgres::JobLeaseDecodeError: StructuralPartialEq
++ ADDED   impl runledger_postgres::jobs::CanceledJobLease: Clone
++ ADDED   impl runledger_postgres::jobs::CanceledJobLease: Copy
++ ADDED   impl runledger_postgres::jobs::CanceledJobLease: Debug
++ ADDED   impl runledger_postgres::jobs::CanceledJobLease: Eq
++ ADDED   impl runledger_postgres::jobs::CanceledJobLease: PartialEq
++ ADDED   impl runledger_postgres::jobs::CanceledJobLease: StructuralPartialEq
++ ADDED   impl runledger_postgres::jobs::JobLeaseState: Clone
++ ADDED   impl runledger_postgres::jobs::JobLeaseState: Debug
++ ADDED   impl runledger_postgres::jobs::JobLeaseState: Eq
++ ADDED   impl runledger_postgres::jobs::JobLeaseState: PartialEq
++ ADDED   impl runledger_postgres::jobs::JobLeaseState: StructuralPartialEq
++ ADDED   impl runledger_postgres::jobs::JobPriorAttempt: Clone
++ ADDED   impl runledger_postgres::jobs::JobPriorAttempt: Copy
++ ADDED   impl runledger_postgres::jobs::JobPriorAttempt: Debug
++ ADDED   impl runledger_postgres::jobs::JobPriorAttempt: Eq
++ ADDED   impl runledger_postgres::jobs::JobPriorAttempt: PartialEq
++ ADDED   impl runledger_postgres::jobs::JobPriorAttempt: StructuralPartialEq
++ ADDED   impl runledger_postgres::prelude::CanceledJobLease: Clone
++ ADDED   impl runledger_postgres::prelude::CanceledJobLease: Copy
++ ADDED   impl runledger_postgres::prelude::CanceledJobLease: Debug
++ ADDED   impl runledger_postgres::prelude::CanceledJobLease: Eq
++ ADDED   impl runledger_postgres::prelude::CanceledJobLease: PartialEq
++ ADDED   impl runledger_postgres::prelude::CanceledJobLease: StructuralPartialEq
++ ADDED   impl runledger_postgres::prelude::JobLeaseDecodeError: Clone
++ ADDED   impl runledger_postgres::prelude::JobLeaseDecodeError: Copy
++ ADDED   impl runledger_postgres::prelude::JobLeaseDecodeError: Debug
++ ADDED   impl runledger_postgres::prelude::JobLeaseDecodeError: Display
++ ADDED   impl runledger_postgres::prelude::JobLeaseDecodeError: Eq
++ ADDED   impl runledger_postgres::prelude::JobLeaseDecodeError: Error
++ ADDED   impl runledger_postgres::prelude::JobLeaseDecodeError: PartialEq
++ ADDED   impl runledger_postgres::prelude::JobLeaseDecodeError: StructuralPartialEq
++ ADDED   impl runledger_postgres::prelude::JobLeaseState: Clone
++ ADDED   impl runledger_postgres::prelude::JobLeaseState: Debug
++ ADDED   impl runledger_postgres::prelude::JobLeaseState: Eq
++ ADDED   impl runledger_postgres::prelude::JobLeaseState: PartialEq
++ ADDED   impl runledger_postgres::prelude::JobLeaseState: StructuralPartialEq
++ ADDED   impl runledger_postgres::prelude::JobPriorAttempt: Clone
++ ADDED   impl runledger_postgres::prelude::JobPriorAttempt: Copy
++ ADDED   impl runledger_postgres::prelude::JobPriorAttempt: Debug
++ ADDED   impl runledger_postgres::prelude::JobPriorAttempt: Eq
++ ADDED   impl runledger_postgres::prelude::JobPriorAttempt: PartialEq
++ ADDED   impl runledger_postgres::prelude::JobPriorAttempt: StructuralPartialEq
++ ADDED   method runledger_postgres::QueryError::lease_decode_error
++ ADDED   method runledger_postgres::jobs::CanceledJobLease::attempt
++ ADDED   method runledger_postgres::jobs::CanceledJobLease::quiescence_until
++ ADDED   method runledger_postgres::jobs::CanceledJobLease::started_at
++ ADDED   method runledger_postgres::jobs::JobLeaseState::attempt
++ ADDED   method runledger_postgres::jobs::JobLeaseState::finished_at
++ ADDED   method runledger_postgres::jobs::JobLeaseState::last_heartbeat_at
++ ADDED   method runledger_postgres::jobs::JobLeaseState::lease_expiry
++ ADDED   method runledger_postgres::jobs::JobLeaseState::next_run_at
++ ADDED   method runledger_postgres::jobs::JobLeaseState::owner
++ ADDED   method runledger_postgres::jobs::JobLeaseState::quiescence_until
++ ADDED   method runledger_postgres::jobs::JobLeaseState::started_at
++ ADDED   method runledger_postgres::jobs::JobLeaseState::status
++ ADDED   method runledger_postgres::jobs::JobPriorAttempt::attempt
++ ADDED   method runledger_postgres::jobs::JobPriorAttempt::new
++ ADDED   method runledger_postgres::jobs::JobPriorAttempt::started_at
++ ADDED   method runledger_postgres::jobs::JobQueueRecord::attempt
++ ADDED   method runledger_postgres::jobs::JobQueueRecord::finished_at
++ ADDED   method runledger_postgres::jobs::JobQueueRecord::last_heartbeat_at
++ ADDED   method runledger_postgres::jobs::JobQueueRecord::lease_expiry
++ ADDED   method runledger_postgres::jobs::JobQueueRecord::next_run_at
++ ADDED   method runledger_postgres::jobs::JobQueueRecord::owner
++ ADDED   method runledger_postgres::jobs::JobQueueRecord::quiescence_until
++ ADDED   method runledger_postgres::jobs::JobQueueRecord::started_at
++ ADDED   method runledger_postgres::jobs::JobQueueRecord::status
++ ADDED   method runledger_postgres::prelude::CanceledJobLease::attempt
++ ADDED   method runledger_postgres::prelude::CanceledJobLease::quiescence_until
++ ADDED   method runledger_postgres::prelude::CanceledJobLease::started_at
++ ADDED   method runledger_postgres::prelude::JobLeaseState::attempt
++ ADDED   method runledger_postgres::prelude::JobLeaseState::finished_at
++ ADDED   method runledger_postgres::prelude::JobLeaseState::last_heartbeat_at
++ ADDED   method runledger_postgres::prelude::JobLeaseState::lease_expiry
++ ADDED   method runledger_postgres::prelude::JobLeaseState::next_run_at
++ ADDED   method runledger_postgres::prelude::JobLeaseState::owner
++ ADDED   method runledger_postgres::prelude::JobLeaseState::quiescence_until
++ ADDED   method runledger_postgres::prelude::JobLeaseState::started_at
++ ADDED   method runledger_postgres::prelude::JobLeaseState::status
++ ADDED   method runledger_postgres::prelude::JobPriorAttempt::attempt
++ ADDED   method runledger_postgres::prelude::JobPriorAttempt::new
++ ADDED   method runledger_postgres::prelude::JobPriorAttempt::started_at
++ ADDED   method runledger_postgres::prelude::JobQueueRecord::attempt
++ ADDED   method runledger_postgres::prelude::JobQueueRecord::finished_at
++ ADDED   method runledger_postgres::prelude::JobQueueRecord::last_heartbeat_at
++ ADDED   method runledger_postgres::prelude::JobQueueRecord::lease_expiry
++ ADDED   method runledger_postgres::prelude::JobQueueRecord::next_run_at
++ ADDED   method runledger_postgres::prelude::JobQueueRecord::owner
++ ADDED   method runledger_postgres::prelude::JobQueueRecord::quiescence_until
++ ADDED   method runledger_postgres::prelude::JobQueueRecord::started_at
++ ADDED   method runledger_postgres::prelude::JobQueueRecord::status
++ ADDED   method runledger_postgres::prelude::QueryError::lease_decode_error
++ ADDED   struct runledger_postgres::jobs::JobPriorAttempt
++ ADDED   struct runledger_postgres::prelude::JobPriorAttempt
++ ADDED   use runledger_postgres::JobLeaseDecodeError <- error::JobLeaseDecodeError
++ ADDED   use runledger_postgres::jobs::CanceledJobLease <- types::CanceledJobLease
++ ADDED   use runledger_postgres::jobs::JobLeaseState <- types::JobLeaseState
++ ADDED   use runledger_postgres::jobs::JobPriorAttempt <- types::JobPriorAttempt
++ ADDED   use runledger_postgres::prelude::CanceledJobLease <- crate::jobs::CanceledJobLease
++ ADDED   use runledger_postgres::prelude::JobLeaseDecodeError <- crate::JobLeaseDecodeError
++ ADDED   use runledger_postgres::prelude::JobLeaseState <- crate::jobs::JobLeaseState
++ ADDED   use runledger_postgres::prelude::JobPriorAttempt <- crate::jobs::JobPriorAttempt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::AttemptStartWithoutClaimOrigin
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::AttemptedRowMissingStartedAt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::CanceledQuiescenceWithoutAttempt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::InvalidAttemptClaimOrigin
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::LeasedBlankOwner
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::LeasedHasFinishedAt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::LeasedMissingExpiry
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::LeasedMissingHeartbeat
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::LeasedMissingOwner
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::LeasedMissingStartedAt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::NegativeAttempt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::NonPositiveAttempt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::PendingHasFinishedAt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::PendingHasHeartbeat
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::PendingHasLeaseExpiry
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::PendingHasLeaseOwner
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::TerminalHasHeartbeat
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::TerminalHasLeaseExpiry
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::TerminalHasLeaseOwner
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::TerminalMissingFinishedAt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::TerminalMissingStartedAt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::UnattemptedRowHasStartedAt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::UnexpectedStatus
++ ADDED   variant runledger_postgres::jobs::CanceledJobLease::Leased
++ ADDED   variant runledger_postgres::jobs::CanceledJobLease::PendingAfterAttempt
++ ADDED   variant runledger_postgres::jobs::CanceledJobLease::PendingUnstarted
++ ADDED   variant runledger_postgres::jobs::JobLeaseState::Canceled
++ ADDED   variant runledger_postgres::jobs::JobLeaseState::DeadLettered
++ ADDED   variant runledger_postgres::jobs::JobLeaseState::Leased
++ ADDED   variant runledger_postgres::jobs::JobLeaseState::Pending
++ ADDED   variant runledger_postgres::jobs::JobLeaseState::Succeeded
++ ADDED   variant runledger_postgres::prelude::CanceledJobLease::Leased
++ ADDED   variant runledger_postgres::prelude::CanceledJobLease::PendingAfterAttempt
++ ADDED   variant runledger_postgres::prelude::CanceledJobLease::PendingUnstarted
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::AttemptStartWithoutClaimOrigin
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::AttemptedRowMissingStartedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::CanceledQuiescenceWithoutAttempt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::InvalidAttemptClaimOrigin
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::LeasedBlankOwner
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::LeasedHasFinishedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::LeasedMissingExpiry
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::LeasedMissingHeartbeat
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::LeasedMissingOwner
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::LeasedMissingStartedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::NegativeAttempt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::NonPositiveAttempt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::PendingHasFinishedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::PendingHasHeartbeat
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::PendingHasLeaseExpiry
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::PendingHasLeaseOwner
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::TerminalHasHeartbeat
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::TerminalHasLeaseExpiry
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::TerminalHasLeaseOwner
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::TerminalMissingFinishedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::TerminalMissingStartedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::UnattemptedRowHasStartedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::UnexpectedStatus
++ ADDED   variant runledger_postgres::prelude::JobLeaseState::Canceled
++ ADDED   variant runledger_postgres::prelude::JobLeaseState::DeadLettered
++ ADDED   variant runledger_postgres::prelude::JobLeaseState::Leased
++ ADDED   variant runledger_postgres::prelude::JobLeaseState::Pending
++ ADDED   variant runledger_postgres::prelude::JobLeaseState::Succeeded
+
+## runledger-runtime: 1497 -> 1497 entries; 0 removed, 0 added
+
+## batter-runledger: 124 -> 124 entries; 0 removed, 0 added
+
+## batter: 21 -> 21 entries; 0 removed, 0 added
+

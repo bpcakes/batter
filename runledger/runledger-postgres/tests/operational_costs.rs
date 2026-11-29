@@ -313,7 +313,7 @@ async fn measure_progress_costs() {
     support::register_test_job_definition(&pool, "cost.progress").await;
     let id = support::enqueue_test_job(&pool, "cost.progress", None, &json!({})).await;
     let job = support::claim_one_job(&pool, "progress-cost-worker").await;
-    let identity = JobLeaseIdentity::new(id, job.run_number, job.attempt, "progress-cost-worker");
+    let identity = JobLeaseIdentity::new(id, job.run_number, job.attempt(), "progress-cost-worker");
     let checkpoint = json!({"page": 1});
     let update = JobOrdinaryProgressUpdate {
         progress_done: Some(1),

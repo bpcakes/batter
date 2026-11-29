@@ -83,10 +83,20 @@ async fn wait_for_lock_waiters(pool: &DbPool, expected: i64, waiting_for: &str) 
 fn spawn_job_success(pool: &DbPool, job: JobQueueRecord) -> JoinHandle<Result<(), Error>> {
     let pool = pool.clone();
     tokio::spawn(async move {
-        let worker_id = job.worker_id.clone().expect("claimed job has a worker id");
-        complete_job_success(&pool, job.id, job.run_number, job.attempt, &worker_id, None)
-            .await
-            .map(|_| ())
+        let worker_id = job
+            .owner()
+            .map(str::to_owned)
+            .expect("claimed job has a worker id");
+        complete_job_success(
+            &pool,
+            job.id,
+            job.run_number,
+            job.attempt(),
+            &worker_id,
+            None,
+        )
+        .await
+        .map(|_| ())
     })
 }
 

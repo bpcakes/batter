@@ -1488,13 +1488,13 @@ async fn supervisor_with_catalog_processes_enqueued_job_after_sync() {
             .await
             .expect("load job")
             .expect("job exists");
-        if job.status == JobStatus::Succeeded {
+        if job.status() == JobStatus::Succeeded {
             break;
         }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for catalog job; last status {:?}",
-            job.status
+            job.status()
         );
         sleep(Duration::from_millis(25)).await;
     }

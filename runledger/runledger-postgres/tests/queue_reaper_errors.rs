@@ -142,7 +142,7 @@ async fn clear_execution_started_marker(pool: &DbPool, claim: &JobQueueRecord) {
     )
     .bind(claim.id)
     .bind(claim.run_number)
-    .bind(claim.attempt)
+    .bind(claim.attempt())
     .execute(pool)
     .await
     .expect("clear execution-start marker to simulate a legacy direct claim");
@@ -173,7 +173,7 @@ async fn persist_running_with_equal_heartbeat_and_started_at(
     )
     .bind(claim.id)
     .bind(claim.run_number)
-    .bind(claim.attempt)
+    .bind(claim.attempt())
     .bind(timestamp)
     .execute(&mut *tx)
     .await
@@ -189,7 +189,7 @@ async fn persist_running_with_equal_heartbeat_and_started_at(
     )
     .bind(claim.id)
     .bind(claim.run_number)
-    .bind(claim.attempt)
+    .bind(claim.attempt())
     .bind(timestamp)
     .execute(&mut *tx)
     .await
@@ -278,7 +278,7 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
         .expect("deferred row error should be sampled");
     assert_eq!(deferred_error.job_id, failed_job_id);
     assert_eq!(deferred_error.run_number, failed_claim.run_number);
-    assert_eq!(deferred_error.attempt, failed_claim.attempt);
+    assert_eq!(deferred_error.attempt, failed_claim.attempt());
     assert_eq!(deferred_error.error_code, "workflow.release_conflict");
     assert_eq!(
         deferred_error.error_message,
@@ -287,11 +287,11 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
     assert_eq!(deferred_error.sqlstate.as_deref(), Some("55P03"));
 
     let deferred_job = load_job(&pool, failed_job_id).await;
-    assert_eq!(deferred_job.status, JobStatus::Leased);
-    assert_eq!(deferred_job.attempt, failed_claim.attempt);
-    assert_eq!(deferred_job.worker_id, failed_claim.worker_id);
+    assert_eq!(deferred_job.status(), JobStatus::Leased);
+    assert_eq!(deferred_job.attempt(), failed_claim.attempt());
+    assert_eq!(deferred_job.owner(), failed_claim.owner());
     assert!(
-        deferred_job.lease_expires_at.expect("deferred lease") > Utc::now(),
+        deferred_job.lease_expiry().expect("deferred lease") > Utc::now(),
         "failed row should be pushed out of the immediate expired-lease window"
     );
     assert_eq!(
@@ -300,9 +300,9 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
     );
 
     let healthy_job = load_job(&pool, healthy_job_id).await;
-    assert_eq!(healthy_job.status, JobStatus::Pending);
-    assert_eq!(healthy_job.attempt, healthy_claim.attempt);
-    assert!(healthy_job.lease_expires_at.is_none());
+    assert_eq!(healthy_job.status(), JobStatus::Pending);
+    assert_eq!(healthy_job.attempt(), healthy_claim.attempt());
+    assert!(healthy_job.lease_expiry().is_none());
     assert_eq!(
         event_types(&pool, healthy_job_id).await,
         [
@@ -343,10 +343,7 @@ async fn reaper_reports_legacy_direct_running_without_renewal_heartbeat() {
         JobType::new(DIRECT_RUNNING_JOB_TYPE),
     )
     .await;
-    let worker_id = claim
-        .worker_id
-        .as_deref()
-        .expect("claimed job should have worker id");
+    let worker_id = claim.owner().expect("claimed job should have worker id");
 
     sleep(Duration::from_millis(5)).await;
     let checkpoint = json!({ "cursor": 900 });
@@ -354,7 +351,7 @@ async fn reaper_reports_legacy_direct_running_without_renewal_heartbeat() {
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         worker_id,
         &JobRunningUpdate {
             progress_done: None,
@@ -550,16 +547,13 @@ async fn reaper_does_not_treat_progress_after_heartbeat_as_started_without_renew
         JobType::new(HEARTBEAT_PROGRESS_JOB_TYPE),
     )
     .await;
-    let worker_id = claim
-        .worker_id
-        .as_deref()
-        .expect("claimed job should have worker id");
+    let worker_id = claim.owner().expect("claimed job should have worker id");
 
     mark_job_running(
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         worker_id,
         &JobRunningUpdate {
             progress_done: None,
@@ -574,7 +568,7 @@ async fn reaper_does_not_treat_progress_after_heartbeat_as_started_without_renew
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         worker_id,
         30,
     )
@@ -586,7 +580,7 @@ async fn reaper_does_not_treat_progress_after_heartbeat_as_started_without_renew
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         worker_id,
         &JobOrdinaryProgressUpdate {
             progress_done: Some(1),

@@ -20,7 +20,7 @@ pub use self::definitions::{
     sync_catalog_job_definitions_exact_tx, sync_catalog_job_definitions_tx, update_job_definition,
     upsert_job_definition_tx,
 };
-pub(in crate::jobs) use self::enqueue::enqueue_replayed_job_with_outcome_tx;
+pub(in crate::jobs) use self::enqueue::{ReplayedJobEnqueue, enqueue_replayed_job_tx};
 pub use self::enqueue::{
     enqueue_job, enqueue_job_tx, enqueue_job_with_execution_resource,
     enqueue_job_with_execution_resource_tx, enqueue_job_with_outcome, enqueue_job_with_outcome_tx,

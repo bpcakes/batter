@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn claimed_job_without_lease_owner_waits_for_reaper_recovery() {
+async fn malformed_leased_row_without_owner_fails_decode_and_non_leased_record_does_not_execute() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_missing_lease_owner", 8).await;
     record_postgres_server_version(&pool, "missing claimed-job lease owner regression").await;
 
@@ -38,44 +38,51 @@ async fn claimed_job_without_lease_owner_waits_for_reaper_recovery() {
     .await
     .expect("enqueue job");
 
-    let mut claimed_job = claim_one_job(&pool, "worker-missing-lease-owner").await;
-    sqlx::query("UPDATE job_queue SET worker_id = NULL WHERE id = $1")
-        .bind(job_id)
-        .execute(&pool)
-        .await
-        .expect("simulate a malformed claimed row without its lease owner");
-    claimed_job.worker_id = None;
+    let mut non_leased_record = claim_one_job(&pool, "worker-missing-lease-owner").await;
+    non_leased_record.lease = runledger_postgres::jobs::JobLeaseState::Pending {
+        next_run_at: chrono::Utc::now(),
+        prior_attempt: None,
+    };
 
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
     registry.register(PersistenceFailureHandler { runs: runs.clone() });
 
-    process_claimed_job(pool.clone(), Arc::new(registry), claimed_job, 30).await;
-
-    assert_eq!(runs.load(Ordering::SeqCst), 0, "handler must not execute");
-    let stranded = get_job_by_id(&pool, None, job_id)
-        .await
-        .expect("load malformed claimed job")
-        .expect("malformed claimed job remains");
-    assert_eq!(stranded.status, JobStatus::Leased);
-    assert_eq!(stranded.worker_id, None);
-    assert_eq!(stranded.stage, runledger_core::jobs::JobStage::Queued);
-
-    expire_job_lease(&pool, job_id).await;
+    process_claimed_job(pool.clone(), Arc::new(registry), non_leased_record, 30).await;
     assert_eq!(
-        reap_expired_leases(&pool, 1, 1_000)
-            .await
-            .expect("reap malformed expired claim"),
-        1
+        runs.load(Ordering::SeqCst),
+        0,
+        "handler must not execute for a non-leased record"
     );
 
-    let recovered = get_job_by_id(&pool, None, job_id)
+    sqlx::query("UPDATE job_queue SET worker_id = NULL WHERE id = $1")
+        .bind(job_id)
+        .execute(&pool)
         .await
-        .expect("load reaper-recovered job")
-        .expect("reaper-recovered job exists");
-    assert_eq!(recovered.status, JobStatus::Pending);
-    assert_eq!(recovered.attempt, 0);
-    assert_eq!(recovered.worker_id, None);
+        .expect("simulate a malformed claimed row without its lease owner");
+
+    let read_error = get_job_by_id(&pool, None, job_id)
+        .await
+        .expect_err("malformed leased row without owner must fail decode");
+    let runledger_postgres::Error::QueryError(read_error) = read_error else {
+        panic!("expected query decode error");
+    };
+    assert_eq!(
+        read_error.lease_decode_error(),
+        Some(runledger_postgres::JobLeaseDecodeError::LeasedMissingOwner)
+    );
+
+    expire_job_lease(&pool, job_id).await;
+    let reap_error = reap_expired_leases(&pool, 1, 1_000)
+        .await
+        .expect_err("reaper must fail decode on malformed leased row without owner");
+    let runledger_postgres::Error::QueryError(reap_error) = reap_error else {
+        panic!("expected query decode error from reaper");
+    };
+    assert_eq!(
+        reap_error.lease_decode_error(),
+        Some(runledger_postgres::JobLeaseDecodeError::LeasedMissingOwner)
+    );
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -136,7 +143,7 @@ async fn process_claimed_job_aborts_when_running_progress_cannot_be_persisted() 
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::Leased);
+    assert_eq!(persisted.status(), JobStatus::Leased);
     assert_eq!(
         persisted.stage,
         runledger_core::jobs::JobStage::Queued,
@@ -189,10 +196,9 @@ async fn release_unstarted_claim_reports_not_applicable_after_running_persists()
         &pool,
         claimed_job.id,
         claimed_job.run_number,
-        claimed_job.attempt,
+        claimed_job.attempt(),
         claimed_job
-            .worker_id
-            .as_deref()
+            .owner()
             .expect("worker id is set on claimed job"),
         &JobRunningUpdate {
             progress_done: None,
@@ -208,7 +214,7 @@ async fn release_unstarted_claim_reports_not_applicable_after_running_persists()
         JobLeaseIdentity::new(
             job_id,
             claimed_job.run_number,
-            claimed_job.attempt,
+            claimed_job.attempt(),
             "worker-release-not-applicable",
         ),
         "TEST_NOT_APPLICABLE",
@@ -279,7 +285,7 @@ async fn strict_unstarted_claim_release_reports_identity_mismatch() {
         JobLeaseIdentity::new(
             job_id,
             claimed_job.run_number,
-            claimed_job.attempt,
+            claimed_job.attempt(),
             "worker-release-owner-a",
         ),
         "TEST_OWNER_MISMATCH",
@@ -293,12 +299,9 @@ async fn strict_unstarted_claim_release_reports_identity_mismatch() {
         .await
         .expect("load identity-mismatched job")
         .expect("identity-mismatched job exists");
-    assert_eq!(persisted.status, JobStatus::Leased);
-    assert_eq!(persisted.attempt, claimed_job.attempt);
-    assert_eq!(
-        persisted.worker_id.as_deref(),
-        Some("worker-release-owner-b")
-    );
+    assert_eq!(persisted.status(), JobStatus::Leased);
+    assert_eq!(persisted.attempt(), claimed_job.attempt());
+    assert_eq!(persisted.owner(), Some("worker-release-owner-b"));
     assert!(
         list_job_events(&pool, None, job_id, 20, None)
             .await
@@ -324,15 +327,12 @@ async fn strict_unstarted_claim_release_rejects_a_stale_attempt_identity() {
         "worker-release-stale-attempt",
     )
     .await;
-    let worker_id = first_claim
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
+    let worker_id = first_claim.owner().expect("claimed job has worker id");
     let stale_identity = JobLeaseIdentity::new(
         first_claim.id,
         first_claim.run_number,
-        first_claim.attempt,
-        &worker_id,
+        first_claim.attempt(),
+        worker_id,
     );
 
     complete_job_failure(
@@ -354,7 +354,7 @@ async fn strict_unstarted_claim_release_rejects_a_stale_attempt_identity() {
 
     let current_claim = claim_one_job(&pool, "worker-release-stale-attempt").await;
     assert_eq!(current_claim.id, job_id);
-    assert_eq!(current_claim.attempt, stale_identity.attempt + 1);
+    assert_eq!(current_claim.attempt(), stale_identity.attempt + 1);
 
     let error = release_unstarted_job_claim(&pool, stale_identity, "TEST_STALE_ATTEMPT", 0)
         .await
@@ -368,12 +368,9 @@ async fn strict_unstarted_claim_release_rejects_a_stale_attempt_identity() {
         .await
         .expect("load newer lease attempt")
         .expect("newer lease attempt exists");
-    assert_eq!(persisted.status, JobStatus::Leased);
-    assert_eq!(persisted.attempt, current_claim.attempt);
-    assert_eq!(
-        persisted.worker_id.as_deref(),
-        Some("worker-release-stale-attempt")
-    );
+    assert_eq!(persisted.status(), JobStatus::Leased);
+    assert_eq!(persisted.attempt(), current_claim.attempt());
+    assert_eq!(persisted.owner(), Some("worker-release-stale-attempt"));
     assert!(
         list_job_events(&pool, None, job_id, 20, None)
             .await
@@ -449,9 +446,10 @@ async fn reaper_requeues_unstarted_claim_when_running_progress_never_persisted()
         .await
         .expect("load recovered job")
         .expect("job exists");
-    assert_eq!(recovered.status, JobStatus::Pending);
+    assert_eq!(recovered.status(), JobStatus::Pending);
     assert_eq!(
-        recovered.attempt, 0,
+        recovered.attempt(),
+        0,
         "reaper must return the unstarted claim without consuming an attempt"
     );
 
@@ -474,9 +472,10 @@ async fn reaper_requeues_unstarted_claim_when_running_progress_never_persisted()
         .await
         .expect("load completed job")
         .expect("job exists");
-    assert_eq!(completed.status, JobStatus::Succeeded);
+    assert_eq!(completed.status(), JobStatus::Succeeded);
     assert_eq!(
-        completed.attempt, 1,
+        completed.attempt(),
+        1,
         "successful execution should use the first real attempt after recovery"
     );
 
@@ -545,8 +544,8 @@ async fn reaper_does_not_burn_retry_attempt_when_later_attempt_never_started() {
         .await
         .expect("load job after first attempt")
         .expect("job exists");
-    assert_eq!(after_first_attempt.status, JobStatus::Pending);
-    assert_eq!(after_first_attempt.attempt, 1);
+    assert_eq!(after_first_attempt.status(), JobStatus::Pending);
+    assert_eq!(after_first_attempt.attempt(), 1);
 
     sqlx::query(
         "UPDATE job_queue
@@ -593,12 +592,13 @@ async fn reaper_does_not_burn_retry_attempt_when_later_attempt_never_started() {
         .expect("load job after reap")
         .expect("job exists");
     assert_eq!(
-        after_reap.status,
+        after_reap.status(),
         JobStatus::Pending,
         "later attempt that never started should be released back to pending"
     );
     assert_eq!(
-        after_reap.attempt, 1,
+        after_reap.attempt(),
+        1,
         "reaper should preserve the earlier consumed attempt count"
     );
 
@@ -615,8 +615,8 @@ async fn reaper_does_not_burn_retry_attempt_when_later_attempt_never_started() {
         .await
         .expect("load completed recovered job")
         .expect("job exists");
-    assert_eq!(completed.status, JobStatus::Succeeded);
-    assert_eq!(completed.attempt, 2);
+    assert_eq!(completed.status(), JobStatus::Succeeded);
+    assert_eq!(completed.attempt(), 2);
 
     teardown_ephemeral_pool(pool, database).await;
 }

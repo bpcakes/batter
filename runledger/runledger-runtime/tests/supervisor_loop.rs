@@ -105,14 +105,14 @@ async fn supervisor_processes_job_and_shuts_down() {
             .await
             .expect("load job by id")
             .expect("job should exist");
-        if job.status == JobStatus::Succeeded {
+        if job.status() == JobStatus::Succeeded {
             break;
         }
 
         assert!(
             Instant::now() < deadline,
             "timed out waiting for supervisor test job; last status was {:?}",
-            job.status
+            job.status()
         );
         sleep(Duration::from_millis(25)).await;
     }

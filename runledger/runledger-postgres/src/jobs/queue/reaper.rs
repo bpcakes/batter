@@ -6,14 +6,15 @@ use sqlx::types::Uuid;
 use crate::{DbPool, DbTx, Error, Result};
 
 use super::super::errors::validate_positive_retry_delay;
-use super::super::row_decode::parse_job_type_name;
+use super::super::row_decode::{parse_job_stage, parse_job_type_name};
+use super::super::rows::JobLeaseStateRow;
 use super::super::types::{
     ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
     ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult, ReapedLeaseDisposition,
     ReapedLeaseRecord, ReapedTerminalLeaseRecord,
 };
 use super::super::workflows::release_quiesced_workflow_active_claims_tx;
-use super::attempts::ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART;
+use super::attempts::AttemptExecution;
 use super::claim::release_expired_execution_resource_claims_tx;
 use super::failure_transition::{
     DeadLetterSnapshot, ExpiredLeaseTransition, FailureIdentity, LEASE_EXPIRED_FAILURE,
@@ -71,15 +72,20 @@ async fn reap_expired_lease_batch(
         "SELECT
             jq.id,
             jq.run_number,
+            jq.status::text AS \"status!\",
             jq.attempt,
             jq.max_attempts,
+            jq.next_run_at,
+            jq.lease_expires_at,
+            jq.last_heartbeat_at,
+            jq.started_at,
+            jq.finished_at,
             jq.job_type,
             jq.organization_id,
             jq.payload,
             jq.checkpoint,
             jq.stage,
             jq.worker_id,
-            jq.last_heartbeat_at AS \"last_heartbeat_at?\",
             ja.claim_origin AS \"attempt_claim_origin?\",
             ja.execution_started_persisted_at AS \"execution_started_persisted_at?\",
             (
@@ -112,21 +118,36 @@ async fn reap_expired_lease_batch(
 
     let mut batch_rows = Vec::with_capacity(rows.len());
     for db_row in rows {
+        let lease = JobLeaseStateRow {
+            status: db_row.status,
+            attempt: db_row.attempt,
+            next_run_at: db_row.next_run_at,
+            lease_expires_at: db_row.lease_expires_at,
+            last_heartbeat_at: db_row.last_heartbeat_at,
+            worker_id: db_row.worker_id,
+            started_at: db_row.started_at,
+            finished_at: db_row.finished_at,
+        }
+        .into_leased()?;
+        let stage = parse_job_stage(db_row.stage)?;
+        let attempt_execution = AttemptExecution::decode(
+            stage,
+            db_row.attempt_claim_origin,
+            db_row.execution_started_persisted_at,
+            db_row.legacy_execution_started_persisted_at,
+            lease.heartbeat,
+        )?;
         let row = ReapExpiredLeaseRow {
             job_id: db_row.id,
             run_number: db_row.run_number,
-            attempt: db_row.attempt,
+            attempt: lease.attempt,
             max_attempts: db_row.max_attempts,
             job_type: parse_job_type_name(db_row.job_type)?,
             organization_id: db_row.organization_id,
             payload_snapshot: db_row.payload,
             checkpoint_snapshot: db_row.checkpoint,
-            stage: db_row.stage,
-            worker_id: db_row.worker_id,
-            last_heartbeat_at: db_row.last_heartbeat_at,
-            attempt_claim_origin: db_row.attempt_claim_origin,
-            execution_started_persisted_at: db_row.execution_started_persisted_at,
-            legacy_execution_started_persisted_at: db_row.legacy_execution_started_persisted_at,
+            lease_owner: lease.owner,
+            attempt_execution,
         };
         batch_rows.push(row);
     }
@@ -370,12 +391,8 @@ struct ReapExpiredLeaseRow {
     organization_id: Option<Uuid>,
     payload_snapshot: Value,
     checkpoint_snapshot: Option<Value>,
-    stage: String,
-    worker_id: Option<String>,
-    last_heartbeat_at: Option<DateTime<Utc>>,
-    attempt_claim_origin: Option<String>,
-    execution_started_persisted_at: Option<DateTime<Utc>>,
-    legacy_execution_started_persisted_at: Option<DateTime<Utc>>,
+    lease_owner: String,
+    attempt_execution: AttemptExecution,
 }
 
 const MAX_DEFERRED_ROW_ERRORS: usize = 16;
@@ -417,8 +434,10 @@ fn reaped_lease_record(
         attempt: row.attempt,
         max_attempts: row.max_attempts,
         checkpoint: row.checkpoint_snapshot.clone(),
-        worker_id: row.worker_id.clone(),
-        started_without_renewal_heartbeat: started_without_renewal_heartbeat(row),
+        worker_id: row.lease_owner.clone(),
+        started_without_renewal_heartbeat: row
+            .attempt_execution
+            .started_without_renewal_heartbeat(),
         failure: lease_expired_failure(),
         disposition,
     }
@@ -462,7 +481,7 @@ fn failure_transition_for(row: &ReapExpiredLeaseRow) -> ExpiredLeaseTransition<'
             &row.payload_snapshot,
             row.checkpoint_snapshot.as_ref(),
         ),
-        started_without_renewal_heartbeat(row),
+        row.attempt_execution.started_without_renewal_heartbeat(),
     )
 }
 
@@ -570,60 +589,38 @@ fn is_exhausted(row: &ReapExpiredLeaseRow) -> bool {
     row.attempt >= row.max_attempts
 }
 
-fn is_worker_prestart_unstarted(row: &ReapExpiredLeaseRow) -> bool {
-    row.attempt_claim_origin.as_deref() == Some(ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART)
-        && row.execution_started_persisted_at.is_none()
-}
-
-fn started_without_renewal_heartbeat(row: &ReapExpiredLeaseRow) -> bool {
-    if row.stage != runledger_core::jobs::JobStage::Running.as_db_value() {
-        return false;
-    }
-
-    // Older direct-claim workers persisted the RUNNING event but did not fill
-    // the attempt marker. The event occurred in the same transaction as the
-    // stage update, so its first timestamp is an exact rolling-deploy fallback.
-    let Some(execution_started_persisted_at) = row
-        .execution_started_persisted_at
-        .or(row.legacy_execution_started_persisted_at)
-    else {
-        return false;
-    };
-
-    row.last_heartbeat_at
-        .is_none_or(|last_heartbeat_at| last_heartbeat_at <= execution_started_persisted_at)
-}
-
 async fn reap_expired_lease_row_tx(
     tx: &mut DbTx<'_>,
     row: &ReapExpiredLeaseRow,
     default_retry_delay_ms: i32,
 ) -> Result<ReapExpiredLeaseDisposition> {
-    if is_worker_prestart_unstarted(row) {
-        // This is an optimistic read of the joined attempt row. A worker can
-        // persist RUNNING after the reaper SELECT but before this branch runs;
-        // try_release_unstarted_job_claim_tx re-checks
-        // execution_started_persisted_at IS NULL in its UPDATE and returns
-        // NotApplicable on that race, which falls through to normal reaper
-        // retry/dead-letter handling.
-        match try_release_unstarted_job_claim_tx(
-            tx,
-            UnstartedClaimIdentity {
-                job_id: row.job_id,
-                run_number: row.run_number,
-                attempt: row.attempt,
-                worker_id: row.worker_id.as_deref(),
-            },
-            "LEASE_EXPIRED_BEFORE_RUNNING_PERSISTED",
-            0,
-        )
-        .await?
-        {
-            TryReleaseUnstartedClaimResult::Released => {
-                return Ok(ReapExpiredLeaseDisposition::ReleasedToPending);
+    match row.attempt_execution {
+        AttemptExecution::PrestartUnstarted => {
+            // Re-checks `execution_started_persisted_at IS NULL` in SQL and
+            // falls through to normal reaper retry/dead-letter handling if the
+            // attempt row transitioned concurrently.
+            match try_release_unstarted_job_claim_tx(
+                tx,
+                UnstartedClaimIdentity {
+                    job_id: row.job_id,
+                    run_number: row.run_number,
+                    attempt: row.attempt,
+                    worker_id: &row.lease_owner,
+                },
+                "LEASE_EXPIRED_BEFORE_RUNNING_PERSISTED",
+                0,
+            )
+            .await?
+            {
+                TryReleaseUnstartedClaimResult::Released => {
+                    return Ok(ReapExpiredLeaseDisposition::ReleasedToPending);
+                }
+                TryReleaseUnstartedClaimResult::NotApplicable => {}
             }
-            TryReleaseUnstartedClaimResult::NotApplicable => {}
         }
+        AttemptExecution::UnstartedOrNonRunning
+        | AttemptExecution::StartedWithoutRenewalHeartbeat { .. }
+        | AttemptExecution::StartedWithRenewalHeartbeat { .. } => {}
     }
 
     let transition = failure_transition_for(row);

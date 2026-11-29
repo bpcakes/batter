@@ -1,3 +1,7 @@
+mod replay;
+#[cfg(test)]
+mod tests;
+
 use chrono::SecondsFormat;
 use runledger_core::jobs::JobStage;
 use serde::Serialize;
@@ -207,26 +211,8 @@ where
     .await
 }
 
-pub(in crate::jobs) async fn enqueue_replayed_job_with_outcome_tx(
-    tx: &mut DbTx<'_>,
-    payload: &JobEnqueue<'_>,
-    execution_resource_key: Option<&str>,
-    event_payload: EnqueuedEventPayload<'_>,
-) -> Result<JobEnqueueOutcome> {
-    debug_assert!(payload.idempotency_key.is_none());
-    debug_assert!(matches!(
-        &event_payload,
-        EnqueuedEventPayload::SuccessfulReplay { .. }
-    ));
-    enqueue_job_with_existing_lock_tx(
-        tx,
-        payload,
-        execution_resource_key,
-        ExistingJobLock::MutationReady,
-        event_payload,
-    )
-    .await
-}
+use self::replay::InsertedJob;
+pub(in crate::jobs) use self::replay::{ReplayedJobEnqueue, enqueue_replayed_job_tx};
 
 pub(super) async fn enqueue_job_from_intent_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
@@ -353,6 +339,42 @@ async fn enqueue_job_with_existing_lock_tx_inner<T>(
 where
     T: PgTransactionalExecutor + ?Sized,
 {
+    if let Some(inserted) = insert_job_row_tx(
+        tx,
+        payload,
+        &prepared,
+        execution_resource_key,
+        event_payload,
+        stage,
+    )
+    .await?
+    {
+        return Ok(inserted.into_outcome());
+    }
+    let PreparedEnqueue::Keyed(prepared) = &prepared else {
+        return Err(job_definition_unavailable_error());
+    };
+    resolve_existing_idempotent_job_tx(
+        tx,
+        payload,
+        prepared.idempotency_key,
+        &prepared.enqueue_request,
+        existing_job_lock,
+    )
+    .await
+}
+
+async fn insert_job_row_tx<T>(
+    tx: &mut T,
+    payload: &JobEnqueue<'_>,
+    prepared: &PreparedEnqueue<'_>,
+    execution_resource_key: Option<&str>,
+    event_payload: EnqueuedEventPayload<'_>,
+    stage: &'static str,
+) -> Result<Option<InsertedJob>>
+where
+    T: PgTransactionalExecutor + ?Sized,
+{
     // The conflict clause is selected from static literals only; all request
     // data remains bound below. This dynamic SQL is not SQLx macro-checked, so
     // keep the returned columns and bind order aligned with EnqueuedJobRow and
@@ -396,9 +418,9 @@ where
          FROM defaults d
          {}
          RETURNING id, status::text AS status, run_number",
-        enqueue_job_idempotency_conflict_clause(&prepared, payload.organization_id),
+        enqueue_job_idempotency_conflict_clause(prepared, payload.organization_id),
     );
-    let row = sqlx::query_as::<_, EnqueuedJobRow>(sqlx::AssertSqlSafe(insert_sql))
+    let Some(row) = sqlx::query_as::<_, EnqueuedJobRow>(sqlx::AssertSqlSafe(insert_sql))
         .bind(payload.job_type)
         .bind(payload.organization_id)
         .bind(payload.payload)
@@ -412,20 +434,9 @@ where
         .bind(execution_resource_key)
         .fetch_optional(tx.executor())
         .await
-        .map_err(|error| Error::from_query_sqlx_with_context("enqueue job", error))?;
-
-    let Some(row) = row else {
-        let PreparedEnqueue::Keyed(prepared) = &prepared else {
-            return Err(job_definition_unavailable_error());
-        };
-        return resolve_existing_idempotent_job_tx(
-            tx,
-            payload,
-            prepared.idempotency_key,
-            &prepared.enqueue_request,
-            existing_job_lock,
-        )
-        .await;
+        .map_err(|error| Error::from_query_sqlx_with_context("enqueue job", error))?
+    else {
+        return Ok(None);
     };
 
     let job_id: Uuid = row.id;
@@ -444,12 +455,11 @@ where
     )
     .await?;
 
-    Ok(JobEnqueueOutcome {
+    Ok(Some(InsertedJob {
         job_id,
         status,
         run_number,
-        disposition: JobEnqueueDisposition::Inserted,
-    })
+    }))
 }
 
 /// Enqueues a job while preserving the original UUID-only API.
@@ -824,80 +834,4 @@ pub async fn enqueue_job_with_execution_resource(
         Error::commit_unconfirmed("commit enqueue job with execution resource", error)
     })?;
     Ok(outcome)
-}
-
-#[cfg(test)]
-mod idempotency_tests {
-    use chrono::{TimeZone, Utc};
-    use runledger_core::jobs::{JobStage, JobType};
-    use serde_json::json;
-
-    use super::{JobEnqueue, PreparedEnqueue, canonical_job_enqueue_request_v1};
-
-    #[test]
-    fn prepared_enqueue_correlates_key_and_canonical_request() {
-        let payload = json!({"kind": "prepared"});
-        let mut enqueue = JobEnqueue {
-            job_type: JobType::new("jobs.test.prepared"),
-            organization_id: None,
-            payload: &payload,
-            priority: None,
-            max_attempts: None,
-            timeout_seconds: None,
-            next_run_at: None,
-            idempotency_key: Some("prepared-key"),
-            stage: None,
-        };
-
-        let prepared = PreparedEnqueue::new(&enqueue, JobStage::Queued.as_db_value(), None)
-            .expect("prepare keyed enqueue");
-        let PreparedEnqueue::Keyed(prepared) = prepared else {
-            panic!("keyed enqueue must carry its canonical request");
-        };
-        assert_eq!(prepared.idempotency_key, "prepared-key");
-        assert_eq!(prepared.enqueue_request["payload"], payload);
-
-        enqueue.idempotency_key = None;
-        assert!(matches!(
-            PreparedEnqueue::new(&enqueue, JobStage::Queued.as_db_value(), None)
-                .expect("prepare unkeyed enqueue"),
-            PreparedEnqueue::Unkeyed
-        ));
-    }
-
-    #[test]
-    fn canonical_job_enqueue_request_v1_matches_golden_snapshot() {
-        let payload = json!({"kind": "golden"});
-        let enqueue = JobEnqueue {
-            job_type: JobType::new("jobs.test.golden"),
-            organization_id: None,
-            payload: &payload,
-            priority: Some(10),
-            max_attempts: Some(3),
-            timeout_seconds: Some(30),
-            next_run_at: Some(
-                Utc.with_ymd_and_hms(2026, 5, 22, 10, 30, 45)
-                    .single()
-                    .expect("valid timestamp"),
-            ),
-            idempotency_key: Some("job-golden"),
-            stage: Some(JobStage::Scheduled),
-        };
-
-        let canonical =
-            canonical_job_enqueue_request_v1(&enqueue, JobStage::Scheduled.as_db_value(), None)
-                .expect("canonicalize job enqueue");
-
-        assert_eq!(
-            canonical,
-            json!({
-                "payload": {"kind": "golden"},
-                "priority": 10,
-                "max_attempts": 3,
-                "timeout_seconds": 30,
-                "next_run_at": "2026-05-22T10:30:45.000000Z",
-                "stage": "scheduled"
-            })
-        );
-    }
 }

@@ -688,9 +688,17 @@ async fn concurrent_terminal_completions_update_shared_dependents_once_without_d
         let pool = pool.clone();
         let barrier = Arc::clone(&barrier);
         completions.push(tokio::spawn(async move {
-            let worker_id = job.worker_id.expect("claimed root has worker id");
+            let worker_id = job.owner().expect("claimed root has worker id");
             barrier.wait().await;
-            complete_job_success(&pool, job.id, job.run_number, job.attempt, &worker_id, None).await
+            complete_job_success(
+                &pool,
+                job.id,
+                job.run_number,
+                job.attempt(),
+                worker_id,
+                None,
+            )
+            .await
         }));
     }
 

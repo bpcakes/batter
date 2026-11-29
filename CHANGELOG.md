@@ -8,6 +8,33 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- **Breaking:** `batter::runledger::native::postgres::jobs::JobQueueRecord`
+  (also reached via `batter_runledger::native::postgres` and
+  `runledger_postgres`) replaces its eight independent lease and lifecycle
+  fields (`status`, `attempt`, `next_run_at`, `lease_expires_at`,
+  `last_heartbeat_at`, `worker_id`, `started_at`, `finished_at`) with one
+  exhaustive `lease: JobLeaseState` field and delegating accessors, and
+  `ReapedLeaseRecord::worker_id` changes from `Option<String>` to `String`
+  (`batter-grnu.1`; full details in [runledger/CHANGELOG.md](runledger/CHANGELOG.md)).
+  Every `job_queue` lease reader and the reaper's attempt-execution decode now
+  reject contradictory persisted rows with `JobLeaseDecodeError`
+  (`QueryError::lease_decode_error()`, code `"job.invalid_persisted_lease_state"`)
+  instead of returning malformed records or substituting `"unknown-worker"`.
+
+  ```rust,ignore
+  // Before
+  let status = record.status;
+  let worker = record.worker_id.as_deref();
+  let expiry = record.lease_expires_at;
+  let reaped_owner = reaped.worker_id.as_deref().unwrap_or("unknown-worker");
+
+  // After
+  let status = record.status();
+  let worker = record.owner();
+  let expiry = record.lease_expiry(); // or record.quiescence_until() on Canceled
+  let reaped_owner: &str = &reaped.worker_id;
+  ```
+
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the
   `KeyHasher` as its third argument, and the subject selector receives a
   `SubjectDeriver` for the policy it checks instead of `&L::Policy` and

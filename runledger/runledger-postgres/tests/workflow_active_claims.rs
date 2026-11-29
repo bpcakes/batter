@@ -288,7 +288,10 @@ async fn terminal_completion_and_active_enqueue_race_leaves_one_reusable_claim()
         .await
         .expect("claim first workflow job");
     let job = claimed.pop().expect("first workflow job is claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job worker id");
+    let worker_id = job
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job worker id");
     let barrier = Arc::new(Barrier::new(2));
 
     let completion_pool = pool.clone();
@@ -299,7 +302,7 @@ async fn terminal_completion_and_active_enqueue_race_leaves_one_reusable_claim()
             &completion_pool,
             job.id,
             job.run_number,
-            job.attempt,
+            job.attempt(),
             &worker_id,
             None,
         )

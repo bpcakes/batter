@@ -507,3 +507,60 @@ phase seam retains its documented host-ownership obligations. Existing live
 interruption tests exercise the new owner; the committed-fence probe now withholds
 acknowledgement inside real exchange execution rather than setting a marker.
 Fresh-agent implementation/modification evaluation remains unexecuted.
+
+## Exhaustive job lease state and candidate classification (`batter-grnu.1`)
+
+`runledger_postgres::jobs::JobQueueRecord` previously exposed eight independent
+status, attempt, schedule, lease, and completion columns (`status`, `attempt`,
+`next_run_at`, `lease_expires_at`, `last_heartbeat_at`, `worker_id`,
+`started_at`, `finished_at`). That shape let contradictory rows decode silently
+and forced callers—including the runtime reaper, worker execution, payload
+mutation, unstarted-claim release, and operator TUI—to re-infer lease validity
+from `Option` combinations. In particular, `ReapedLeaseRecord::worker_id` was
+`Option<String>`, forcing `runledger-runtime` to invent `"unknown-worker"` for
+observer events and skip terminal dead-letter hooks when an owner was absent.
+Separately, compare-and-requeue and compare-and-replay duplicated eligibility
+predicates between lock SQL, read SQL, and Rust `if` checks, used `debug_assert!`
+to check lock-query invariants and replay idempotency absence, and retried
+lock-and-classification races in unbounded loops.
+
+The canonical `JobQueueRecord` now stores one exhaustive `pub lease: JobLeaseState`
+field with five variants (`Pending`, `Leased`, `Succeeded`, `DeadLettered`,
+`Canceled`) and delegating accessors (`status()`, `attempt()`, `next_run_at()`,
+`owner()`, `lease_expiry()`, `last_heartbeat_at()`, `started_at()`,
+`finished_at()`, `quiescence_until()`). `JobPriorAttempt` enforces positive
+prior attempts and `CanceledJobLease` restricts cancellation quiescence markers
+to rows canceled while `Leased`. Every `job_queue` lease reader (`JobQueueRow`,
+reaper batch lookup, direct payload UUID-array update, and unstarted-claim
+release miss classification) decodes through one `JobLeaseStateRow` decoder in
+`jobs/rows/lease.rs` and rejects contradictory rows with a redacted typed
+`JobLeaseDecodeError` (`QueryError::lease_decode_error()`, code
+`"job.invalid_persisted_lease_state"`). `ReapedLeaseRecord::worker_id` becomes
+non-optional `String`, eliminating the `"unknown-worker"` sentinel and
+missing-owner hook skip; the reaper replaces `claim_origin` string compares,
+`Option` inference, and ad-hoc legacy-event fallbacks with one exhaustive
+`AttemptExecution` enum. Compare-and-requeue and compare-and-replay each share
+one SQL `CASE` expression decoded into `RequeueCandidateClass` /
+`ReplayCandidateClass`, gate mutation/replay on private lock witnesses
+(`LockedEligibleRequeueCandidate` / `LockedEligibleReplaySource`), cap
+lock/classification retries to eight attempts returning
+`QueryErrorCategory::Conflict`, and use keyless `ReplayedJobEnqueue` +
+`InsertedJob` with no `debug_assert!` guards.
+
+Against ADR-010's review questions: invalid lease/status combinations (such as
+an active owner on `PENDING`, a missing owner on `LEASED`, or cancellation
+quiescence on an unattempted row) are unrepresentable in `JobLeaseState` and
+rejected at decode time across all readers; `ReapedLeaseRecord` cannot omit a
+lease owner; no deprecated shims or compatibility aliases are kept (hard cuts
+carry `Breaking:` changelog entries with before/after snippets and `Migration:`
+rustdoc sentences). Two residual boundaries remain deliberately explicit:
+(1) `JobLeaseState::Leased` keeps public struct-variant fields (`owner: String`,
+`attempt: i32`) for ergonomic exhaustive matching, mirroring
+`JobEnqueueIntentState`, while the database decoder validates non-blank owner
+and positive attempt; (2) no database `CHECK` migration ships in `.1` (tracked
+separately as decision task `batter-grnu.2`) and prestart/started consuming
+typestates stay in `batter-grnu.3`. Unit tests cover every valid and
+contradictory lease shape, `AttemptExecution` variant, and candidate
+classification; live PostgreSQL 18 tests verify decode rejection on every reader
+path, non-optional reaped owners, and bounded retry exhaustion. Fresh-agent
+implementation/modification evaluation remains unexecuted.

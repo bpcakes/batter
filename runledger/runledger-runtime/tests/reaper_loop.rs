@@ -113,7 +113,7 @@ async fn wait_for_status(
                 .await
                 .expect("load job")
                 .expect("job exists");
-            if persisted.status == expected {
+            if persisted.status() == expected {
                 break;
             }
             sleep(Duration::from_millis(5)).await;
@@ -311,8 +311,8 @@ async fn run_reaper_loop_shutdown_waits_for_inflight_terminal_hook_delivery() {
         &pool,
         claimed_job.id,
         claimed_job.run_number,
-        claimed_job.attempt,
-        claimed_job.worker_id.as_deref().expect("worker id is set"),
+        claimed_job.attempt(),
+        claimed_job.owner().expect("worker id is set"),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -361,7 +361,7 @@ async fn run_reaper_loop_shutdown_waits_for_inflight_terminal_hook_delivery() {
             .await
             .expect("load job")
             .expect("job exists");
-        if persisted.status == JobStatus::DeadLettered {
+        if persisted.status() == JobStatus::DeadLettered {
             break;
         }
         assert!(
@@ -473,13 +473,13 @@ async fn run_reaper_loop_dead_letter_hook_carries_the_durable_attempts_worker_id
         .await
         .expect("claim hook-identity job");
     let claimed_job = claimed.first().expect("claimed job exists");
-    assert_eq!(claimed_job.worker_id.as_deref(), Some(lease_owner));
+    assert_eq!(claimed_job.owner(), Some(lease_owner));
 
     mark_job_running(
         &pool,
         claimed_job.id,
         claimed_job.run_number,
-        claimed_job.attempt,
+        claimed_job.attempt(),
         lease_owner,
         &JobRunningUpdate {
             progress_done: None,
@@ -561,7 +561,7 @@ async fn run_reaper_loop_dead_letter_hook_carries_the_durable_attempts_worker_id
     assert_eq!(context.worker_id, lease_owner);
     assert_eq!(context.job_id, job_id);
     assert_eq!(context.run_number, claimed_job.run_number);
-    assert_eq!(context.attempt, claimed_job.attempt);
+    assert_eq!(context.attempt, claimed_job.attempt());
     assert_eq!(dead_letter.origin, JobDeadLetterOrigin::Reaper);
     assert_eq!(dead_letter.reason, JobDeadLetterReason::LeaseExpired);
 
@@ -569,9 +569,9 @@ async fn run_reaper_loop_dead_letter_hook_carries_the_durable_attempts_worker_id
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
     assert!(
-        persisted.worker_id.is_none(),
+        persisted.owner().is_none(),
         "the dead-lettered queue row no longer names an owner, so the hook identity must come from the reaped record"
     );
 

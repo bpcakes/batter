@@ -6,6 +6,84 @@ All notable changes to this workspace are documented here.
 
 [Compare changes](https://github.com/bpcakes/batter/compare/runledger-v0.13.0...HEAD)
 
+### Exhaustive job lease state, reaper attempt execution and candidate classification
+
+**Breaking:** `runledger_postgres::jobs::JobQueueRecord` replaces its eight
+independent lease and lifecycle fields (`status`, `attempt`, `next_run_at`,
+`lease_expires_at`, `last_heartbeat_at`, `worker_id`, `started_at`,
+`finished_at`) with one exhaustive `pub lease: JobLeaseState` field and
+delegating accessors (`batter-grnu.1`). `JobLeaseState`, `JobPriorAttempt`,
+`CanceledJobLease`, and `JobLeaseDecodeError` are exported from
+`runledger_postgres` / `runledger_postgres::jobs` and `runledger_postgres::prelude`.
+
+Each variant carries only the columns valid for that status: scheduling
+`next_run_at` exists only on `Pending`; active `owner`, `expiry`, and
+`heartbeat` exist only on `Leased`; `finished_at` exists only on terminal
+states; and cancellation quiescence (`quiescence_until`) exists only on
+`Canceled` via `CanceledJobLease::Leased`.
+
+```rust,ignore
+// Before
+assert_eq!(record.status, JobStatus::Leased);
+let worker = record.worker_id.as_deref();
+let expiry = record.lease_expires_at;
+let attempt = record.attempt;
+
+// After (accessors)
+assert_eq!(record.status(), JobStatus::Leased);
+let worker = record.owner();
+let expiry = record.lease_expiry(); // or record.quiescence_until() for Canceled
+let attempt = record.attempt();
+
+// After (exhaustive match)
+match &record.lease {
+    JobLeaseState::Pending { next_run_at, prior_attempt } => { /* ... */ }
+    JobLeaseState::Leased { owner, expiry, heartbeat, started_at, attempt } => { /* ... */ }
+    JobLeaseState::Succeeded { attempt, started_at, finished_at } => { /* ... */ }
+    JobLeaseState::DeadLettered { attempt, started_at, finished_at } => { /* ... */ }
+    JobLeaseState::Canceled { finished_at, canceled_lease } => { /* ... */ }
+}
+```
+
+**Breaking:** Every `job_queue` lease reader (`JobQueueRow`, the lease reaper,
+direct payload UUID-array mutation, and unstarted-claim release classification)
+now decodes through one exhaustive `JobLeaseState` decoder and rejects
+contradictory persisted rows (such as a `LEASED` row missing `worker_id` or
+`last_heartbeat_at`, a `PENDING` row carrying a lease owner/expiry, or a
+`WORKER_PRESTART` attempt lacking `execution_started_persisted_at` alongside a
+legacy running event) with `QueryErrorCategory::Internal`, code
+`"job.invalid_persisted_lease_state"`, and a typed `JobLeaseDecodeError`
+reachable through `QueryError::lease_decode_error()`. Previously, those readers
+returned silently malformed records or skipped missing owners.
+
+**Breaking:** `runledger_postgres::jobs::ReapedLeaseRecord::worker_id` changes
+from `Option<String>` to `String`, and the `test-support` fixture helpers
+`reaped_lease_record` and `reaped_lease_record_with_checkpoint` take
+`worker_id: String`. `runledger-runtime` removes the `"unknown-worker"`
+observer sentinel and the missing-owner terminal-hook skip branch.
+
+```rust,ignore
+// Before
+let owner = reaped.worker_id.as_deref().unwrap_or("unknown-worker");
+let fixture = reaped_lease_record(
+    job_id, job_type, None, 1, 1, 3, Some("worker-1".to_owned()), false, disposition,
+);
+
+// After
+let owner: &str = &reaped.worker_id;
+let fixture = reaped_lease_record(
+    job_id, job_type, None, 1, 1, 3, "worker-1".to_owned(), false, disposition,
+);
+```
+
+Compare-and-requeue (`admin/recovery.rs`) and compare-and-replay (`replay.rs`)
+now evaluate one shared SQL `CASE` classification decoded into exhaustive enums
+with lock-path witnesses, replace unbounded lock/classification retries with a
+bounded retry limit returning `QueryErrorCategory::Conflict`
+(`"job.compare_and_requeue_retry_exhausted"` /
+`"job.compare_and_replay_retry_exhausted"`), use a keyless replay enqueue input
+type, and remove all `debug_assert!` guards on those paths.
+
 ### PostgreSQL session timeouts
 
 **Breaking:** `runledger_postgres::PgSessionProfile::new` now takes a validated

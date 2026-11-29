@@ -266,7 +266,7 @@ async fn legacy_keyed_enqueue_keeps_concurrency_and_composes_with_requeue() {
             .await
             .expect("load final job")
             .expect("final job exists");
-        assert_eq!(final_job.status, JobStatus::Pending);
+        assert_eq!(final_job.status(), JobStatus::Pending);
         assert_eq!(final_job.run_number, 2);
 
         let requeued_events = list_job_events(&pool, organization_id, job_id, 20, None)

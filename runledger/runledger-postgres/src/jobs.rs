@@ -89,7 +89,7 @@ pub use schedules::{
     reason = "the deprecated stage-bearing progress input remains re-exported during migration"
 )]
 pub use types::{
-    CompareAndRequeueJob, CompareAndRequeueJobOutcome, DecodedJobEventPayload,
+    CanceledJobLease, CompareAndRequeueJob, CompareAndRequeueJobOutcome, DecodedJobEventPayload,
     DecodedRequeuedEventPayload, JOB_LIST_PAGE_LIMIT_MAX, JOB_SCHEDULE_MAX_JITTER_SECONDS,
     JobCancellationScope, JobCompletionUpdate, JobContinuationMetricsRecord,
     JobContinuationOutcome, JobContinuationUpdate, JobDefinitionListFilter, JobDefinitionRecord,
@@ -100,15 +100,16 @@ pub use types::{
     JobEnqueueIntentReadListFilter, JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord,
     JobEnqueueIntentState, JobEnqueueIntentStatus, JobEnqueueOutcome, JobEventRecord,
     JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureUpdate,
-    JobLeaseIdentity, JobListFilter, JobLogRecord, JobLogRecordInput, JobMetricsRecord,
-    JobOrdinaryProgressUpdate, JobProgressUpdate, JobQueueRecord, JobReadListFilter, JobReadScope,
-    JobRequeueStatePolicy, JobRunningUpdate, JobRuntimeConfigListFilter, JobRuntimeConfigRecord,
-    JobRuntimeConfigUpsert, JobScheduleCatalogSyncEntry, JobScheduleCatalogSyncReport,
-    JobScheduleJobTypeReference, JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord,
-    JobSuccessCompletionOutcome, JobSummary, JobSummaryCursor, JobSummaryFilter,
-    NonRequeueableJobStatusError, ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation,
-    ReapExpiredLeaseDeferredError, ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult,
-    ReapedLeaseDisposition, ReapedLeaseRecord, ReapedTerminalLeaseRecord, RequeueableJobStatus,
+    JobLeaseIdentity, JobLeaseState, JobListFilter, JobLogRecord, JobLogRecordInput,
+    JobMetricsRecord, JobOrdinaryProgressUpdate, JobPriorAttempt, JobProgressUpdate,
+    JobQueueRecord, JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
+    JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,
+    JobScheduleCatalogSyncEntry, JobScheduleCatalogSyncReport, JobScheduleJobTypeReference,
+    JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord, JobSuccessCompletionOutcome,
+    JobSummary, JobSummaryCursor, JobSummaryFilter, NonRequeueableJobStatusError,
+    ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
+    ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult, ReapedLeaseDisposition,
+    ReapedLeaseRecord, ReapedTerminalLeaseRecord, RequeueableJobStatus,
     SuccessfulReplayEnqueuedEventPayload,
 };
 pub use workflow_types::{
@@ -150,6 +151,10 @@ pub mod test_support {
 
     pub use super::workflows::test_support::workflow_run_release_lock_key;
 
+    /// Constructs a [`ReapedLeaseRecord`] test fixture.
+    ///
+    /// Migration: `reaped_lease_record` previously took `worker_id: Option<String>`.
+    /// Pass the non-optional owner `String` directly.
     #[expect(
         clippy::too_many_arguments,
         reason = "the test fixture mirrors the complete reaped lease record shape"
@@ -161,7 +166,7 @@ pub mod test_support {
         run_number: i32,
         attempt: i32,
         max_attempts: i32,
-        worker_id: Option<String>,
+        worker_id: String,
         started_without_renewal_heartbeat: bool,
         disposition: ReapedLeaseDisposition,
     ) -> ReapedLeaseRecord {
@@ -179,6 +184,10 @@ pub mod test_support {
         )
     }
 
+    /// Constructs a [`ReapedLeaseRecord`] test fixture with a checkpoint.
+    ///
+    /// Migration: `reaped_lease_record_with_checkpoint` previously took
+    /// `worker_id: Option<String>`. Pass the non-optional owner `String` directly.
     #[expect(
         clippy::too_many_arguments,
         reason = "the test fixture mirrors the complete checkpoint-bearing reaped lease record shape"
@@ -191,7 +200,7 @@ pub mod test_support {
         attempt: i32,
         max_attempts: i32,
         checkpoint: Option<Value>,
-        worker_id: Option<String>,
+        worker_id: String,
         started_without_renewal_heartbeat: bool,
         disposition: ReapedLeaseDisposition,
     ) -> ReapedLeaseRecord {

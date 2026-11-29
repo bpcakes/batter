@@ -236,7 +236,7 @@ impl WorkerLoop {
             let identity = jobs::JobLeaseIdentity::new(
                 job.id,
                 job.run_number,
-                job.attempt,
+                job.attempt(),
                 &self.config.worker_id,
             );
             match jobs::release_unstarted_job_claim(
@@ -341,14 +341,14 @@ fn log_overtaken_claim_release_failure(
     let no_longer_applies = overtaken_claim_release_no_longer_applies(&source);
     let error = WorkerError::ReleaseUnstartedClaim {
         job_id: job.id,
-        attempt: job.attempt,
+        attempt: job.attempt(),
         source,
     };
     if no_longer_applies {
         warn!(
             %error,
             job_id = %job.id,
-            attempt = job.attempt,
+            attempt = job.attempt(),
             "stop request overtook a claim; the claimed attempt no longer holds its lease, so unstarted release does not apply"
         );
         return;
@@ -356,7 +356,7 @@ fn log_overtaken_claim_release_failure(
     warn!(
         %error,
         job_id = %job.id,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         "stop request overtook a claim; leaving the unstarted claim for reaper recovery"
     );
 }

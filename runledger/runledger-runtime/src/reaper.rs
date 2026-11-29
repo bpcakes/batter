@@ -520,7 +520,7 @@ mod tests {
             1,
             1,
             3,
-            Some("worker-reaped-observer".to_owned()),
+            "worker-reaped-observer".to_owned(),
             false,
             ReapedLeaseDisposition::ReleasedToPending,
         )
@@ -538,7 +538,7 @@ mod tests {
             1,
             1,
             1,
-            Some("worker-reaped-terminal".to_owned()),
+            "worker-reaped-terminal".to_owned(),
             false,
             ReapedLeaseDisposition::DeadLetteredTerminal { payload },
         )
@@ -558,7 +558,7 @@ mod tests {
             1,
             1,
             Some(checkpoint),
-            Some("worker-reaped-terminal".to_owned()),
+            "worker-reaped-terminal".to_owned(),
             false,
             ReapedLeaseDisposition::DeadLetteredTerminal { payload },
         )
@@ -578,7 +578,7 @@ mod tests {
             1,
             2,
             3,
-            Some("worker-lost-lease".to_owned()),
+            "worker-lost-lease".to_owned(),
             true,
             ReapedLeaseDisposition::RetryScheduled {
                 retry_delay_ms: 1_000,

@@ -90,11 +90,11 @@ async fn invalid_partial_progress_is_terminal_and_preserves_the_last_commit() {
             .expect("read")
             .expect("job");
         assert_eq!(
-            saved.status,
+            saved.status(),
             JobStatus::DeadLettered,
             "must not retry invalid progress"
         );
-        assert_eq!(saved.attempt, 1);
+        assert_eq!(saved.attempt(), 1);
         assert_eq!(
             saved.last_error_code.as_deref(),
             Some("job.invalid_progress")
@@ -147,7 +147,7 @@ async fn typed_worker_persists_partial_progress_and_resumes_a_continuation() {
             .await
             .expect("read")
             .expect("job")
-            .status,
+            .status(),
         JobStatus::Succeeded
     );
     teardown_ephemeral_pool(pool, database).await;
@@ -165,7 +165,7 @@ async fn typed_worker_rejects_malformed_payload_before_progress_and_passes_raw_j
         .await
         .expect("read")
         .expect("job");
-    assert_eq!(saved.status, JobStatus::DeadLettered);
+    assert_eq!(saved.status(), JobStatus::DeadLettered);
     assert_eq!(
         saved.last_error_code.as_deref(),
         Some("job.invalid_payload")

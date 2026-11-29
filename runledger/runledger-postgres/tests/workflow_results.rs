@@ -73,7 +73,7 @@ async fn workflow_handle_waits_for_declared_job_result() {
         .await
         .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let expected_output = json!({"artifact_id": "artifact_123"});
     let output_for_task = expected_output.clone();
     let completion_pool = pool.clone();
@@ -84,7 +84,7 @@ async fn workflow_handle_waits_for_declared_job_result() {
             &completion_pool,
             job.id,
             job.run_number,
-            job.attempt,
+            job.attempt(),
             &worker_id,
             Some(&JobCompletionUpdate {
                 progress_done: Some(1),
@@ -141,13 +141,13 @@ async fn workflow_handle_zero_timeout_reads_committed_result() {
         .await
         .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let expected_output = json!({"artifact_id": "artifact_zero_timeout"});
     complete_job_success(
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
+        job.attempt(),
         &worker_id,
         Some(&JobCompletionUpdate {
             progress_done: Some(1),
@@ -200,13 +200,13 @@ async fn workflow_handle_oversized_timeout_reads_committed_result() {
         .await
         .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let expected_output = json!({"artifact_id": "artifact_oversized_timeout"});
     complete_job_success(
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
+        job.attempt(),
         &worker_id,
         Some(&JobCompletionUpdate {
             progress_done: Some(1),
@@ -255,13 +255,13 @@ async fn workflow_handle_reports_missing_result_declaration() {
         .await
         .expect("claim job");
     let job = claimed.pop().expect("job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let output = json!({"ignored": true});
     complete_job_success(
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
+        job.attempt(),
         &worker_id,
         Some(&JobCompletionUpdate {
             progress_done: None,
@@ -425,7 +425,7 @@ async fn workflow_handle_deadline_poll_observes_result_without_listener() {
         .await
         .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let expected_output = json!({"artifact_id": "artifact_deadline_poll"});
     let output_for_task = expected_output.clone();
     let completion_pool = pool.clone();
@@ -435,7 +435,7 @@ async fn workflow_handle_deadline_poll_observes_result_without_listener() {
             &completion_pool,
             job.id,
             job.run_number,
-            job.attempt,
+            job.attempt(),
             &worker_id,
             Some(&JobCompletionUpdate {
                 progress_done: Some(1),
@@ -493,7 +493,7 @@ async fn workflow_handle_pre_deadline_poll_timeout_runs_final_probe() {
         .await
         .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let expected_output = json!({"artifact_id": "artifact_final_probe_after_poll"});
     let output_for_task = expected_output.clone();
     let completion_pool = pool.clone();
@@ -503,7 +503,7 @@ async fn workflow_handle_pre_deadline_poll_timeout_runs_final_probe() {
             &completion_pool,
             job.id,
             job.run_number,
-            job.attempt,
+            job.attempt(),
             &worker_id,
             Some(&JobCompletionUpdate {
                 progress_done: Some(1),
@@ -574,7 +574,7 @@ async fn workflow_handle_initial_lookup_timeout_runs_final_probe() {
         .await
         .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let expected_output = json!({"artifact_id": "artifact_final_probe_initial_lookup"});
     let output_for_task = expected_output.clone();
     let completion_pool = side_pool.clone();
@@ -584,7 +584,7 @@ async fn workflow_handle_initial_lookup_timeout_runs_final_probe() {
             &completion_pool,
             job.id,
             job.run_number,
-            job.attempt,
+            job.attempt(),
             &worker_id,
             Some(&JobCompletionUpdate {
                 progress_done: Some(1),
@@ -694,8 +694,8 @@ async fn workflow_handle_reports_missing_result_output() {
         .await
         .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
-    complete_job_success(&pool, job.id, job.run_number, job.attempt, &worker_id, None)
+    let owner = job.owner().expect("claimed job has worker id");
+    complete_job_success(&pool, job.id, job.run_number, job.attempt(), owner, None)
         .await
         .expect("complete result job without output");
 
@@ -738,12 +738,12 @@ async fn workflow_handle_reports_unsuccessful_terminal_run() {
             .await
             .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     complete_job_failure(
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
+        job.attempt(),
         &worker_id,
         &JobFailureUpdate::new(
             JobFailureKind::Terminal,
@@ -799,13 +799,13 @@ async fn cancel_after_success_preserves_workflow_result() {
             .await
             .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job.owner().expect("claimed job has worker id").to_owned();
     let output = json!({"artifact_id": "artifact_456"});
     complete_job_success(
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
+        job.attempt(),
         &worker_id,
         Some(&JobCompletionUpdate {
             progress_done: None,

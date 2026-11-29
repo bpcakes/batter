@@ -756,7 +756,7 @@ async fn run_worker_loop_waits_for_terminal_observer_on_shutdown() {
         .await
         .expect("load job after terminal observer shutdown")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::Succeeded);
+    assert_eq!(persisted.status(), JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(observer_calls.load(Ordering::SeqCst), 1);
 

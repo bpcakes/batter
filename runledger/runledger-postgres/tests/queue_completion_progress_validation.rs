@@ -67,14 +67,7 @@ async fn load_job(pool: &DbPool, job_id: Uuid) -> JobQueueRecord {
 
 async fn assert_job_unchanged(pool: &DbPool, job_id: Uuid, before: &JobQueueRecord) {
     let after = load_job(pool, job_id).await;
-    assert_eq!(after.status, before.status);
-    assert_eq!(after.attempt, before.attempt);
-    assert_eq!(after.next_run_at, before.next_run_at);
-    assert_eq!(after.worker_id, before.worker_id);
-    assert_eq!(after.lease_expires_at, before.lease_expires_at);
-    assert_eq!(after.last_heartbeat_at, before.last_heartbeat_at);
-    assert_eq!(after.started_at, before.started_at);
-    assert_eq!(after.finished_at, before.finished_at);
+    assert_eq!(after.lease, before.lease);
     assert_eq!(after.progress_done, before.progress_done);
     assert_eq!(after.progress_total, before.progress_total);
     assert_eq!(after.checkpoint, before.checkpoint);
@@ -126,11 +119,14 @@ async fn successful_completion_rejects_invalid_progress_without_mutating_lease()
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool).await;
     let job = claim_one_job(&pool, "worker-completion-progress").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job has worker id");
 
     let before = load_job(&pool, job_id).await;
-    assert_eq!(before.status, JobStatus::Leased);
-    assert_eq!(before.worker_id.as_deref(), Some(worker_id.as_str()));
+    assert_eq!(before.status(), JobStatus::Leased);
+    assert_eq!(before.owner(), Some(worker_id.as_str()));
     assert_event_types(
         &pool,
         job_id,
@@ -146,7 +142,7 @@ async fn successful_completion_rejects_invalid_progress_without_mutating_lease()
                 &pool,
                 job.id,
                 job.run_number,
-                job.attempt,
+                job.attempt(),
                 &worker_id,
                 Some(&JobCompletionUpdate {
                     progress_done,
@@ -171,7 +167,7 @@ async fn successful_completion_rejects_invalid_progress_without_mutating_lease()
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
+        job.attempt(),
         &worker_id,
         Some(&JobCompletionUpdate {
             progress_done: Some(1),
@@ -184,7 +180,7 @@ async fn successful_completion_rejects_invalid_progress_without_mutating_lease()
     .expect("valid partial completion progress should be accepted");
 
     let completed = load_job(&pool, job_id).await;
-    assert_eq!(completed.status, JobStatus::Succeeded);
+    assert_eq!(completed.status(), JobStatus::Succeeded);
     assert_eq!(completed.progress_done, Some(1));
     assert_eq!(completed.progress_total, None);
     assert_event_types(
@@ -209,12 +205,15 @@ async fn complete_job_success_with_outcome_returns_coalesced_progress() {
 
     let job_id = enqueue_test_job(&pool).await;
     let job = claim_one_job(&pool, "worker-success-outcome-existing").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job has worker id");
     update_job_ordinary_progress(
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
+        job.attempt(),
         &worker_id,
         &JobOrdinaryProgressUpdate {
             progress_done: Some(5),
@@ -229,7 +228,7 @@ async fn complete_job_success_with_outcome_returns_coalesced_progress() {
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
+        job.attempt(),
         &worker_id,
         None,
     )
@@ -237,7 +236,7 @@ async fn complete_job_success_with_outcome_returns_coalesced_progress() {
     .expect("complete success with existing progress");
 
     let completed = load_job(&pool, job_id).await;
-    assert_eq!(completed.status, JobStatus::Succeeded);
+    assert_eq!(completed.status(), JobStatus::Succeeded);
     assert_eq!(completed.progress_done, Some(5));
     assert_eq!(completed.progress_total, Some(10));
     assert_eq!(outcome.job_id, job_id);
@@ -251,15 +250,14 @@ async fn complete_job_success_with_outcome_returns_coalesced_progress() {
     let partial_job_id = enqueue_test_job(&pool).await;
     let partial_job = claim_one_job(&pool, "worker-success-outcome-partial").await;
     let partial_worker_id = partial_job
-        .worker_id
-        .clone()
+        .owner()
         .expect("claimed partial job has worker id");
     update_job_ordinary_progress(
         &pool,
         partial_job.id,
         partial_job.run_number,
-        partial_job.attempt,
-        &partial_worker_id,
+        partial_job.attempt(),
+        partial_worker_id,
         &JobOrdinaryProgressUpdate {
             progress_done: Some(5),
             progress_total: Some(10),
@@ -273,8 +271,8 @@ async fn complete_job_success_with_outcome_returns_coalesced_progress() {
         &pool,
         partial_job.id,
         partial_job.run_number,
-        partial_job.attempt,
-        &partial_worker_id,
+        partial_job.attempt(),
+        partial_worker_id,
         Some(&JobCompletionUpdate {
             progress_done: Some(7),
             progress_total: None,
@@ -286,7 +284,7 @@ async fn complete_job_success_with_outcome_returns_coalesced_progress() {
     .expect("complete success with partial progress");
 
     let partial_completed = load_job(&pool, partial_job_id).await;
-    assert_eq!(partial_completed.status, JobStatus::Succeeded);
+    assert_eq!(partial_completed.status(), JobStatus::Succeeded);
     assert_eq!(partial_completed.progress_done, Some(7));
     assert_eq!(partial_completed.progress_total, Some(10));
     assert_eq!(partial_outcome.job_id, partial_job_id);
@@ -307,13 +305,16 @@ async fn successful_completion_rejects_progress_invalid_after_existing_progress_
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool).await;
     let job = claim_one_job(&pool, "worker-completion-stale-progress").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job has worker id");
 
     update_job_ordinary_progress(
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
+        job.attempt(),
         &worker_id,
         &JobOrdinaryProgressUpdate {
             progress_done: Some(5),
@@ -333,7 +334,7 @@ async fn successful_completion_rejects_progress_invalid_after_existing_progress_
             &pool,
             job.id,
             job.run_number,
-            job.attempt,
+            job.attempt(),
             &worker_id,
             Some(&JobCompletionUpdate {
                 progress_done: Some(20),

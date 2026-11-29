@@ -348,7 +348,7 @@ mod migrations;
 mod transaction_executor;
 
 pub use error::{
-    FrameworkConstraintSpec, QueryError, QueryErrorCategory, QueryErrorKind,
+    FrameworkConstraintSpec, JobLeaseDecodeError, QueryError, QueryErrorCategory, QueryErrorKind,
     classify_framework_constraint, classify_query_error,
     classify_query_error_with_constraint_classifier, has_framework_constraint_classifier,
 };
@@ -379,8 +379,8 @@ pub mod prelude {
     )]
     pub use crate::jobs::{
         AppendWorkflowStepsInput, AppendWorkflowStepsOutcome, AppendWorkflowStepsResult,
-        CompareAndReplaySucceededJob, CompareAndReplaySucceededJobOutcome, CompareAndRequeueJob,
-        CompareAndRequeueJobOutcome, CompleteExternalWorkflowStepInput,
+        CanceledJobLease, CompareAndReplaySucceededJob, CompareAndReplaySucceededJobOutcome,
+        CompareAndRequeueJob, CompareAndRequeueJobOutcome, CompleteExternalWorkflowStepInput,
         DEFAULT_WORKFLOW_RUN_WAIT_TIMEOUT, DecodedJobEventPayload, DecodedRequeuedEventPayload,
         EnqueueActiveWorkflowOutcome, ExternalWorkflowStepTerminalOutcome,
         JOB_SCHEDULE_MAX_JITTER_SECONDS, JobCancellationScope, JobCompletionUpdate,
@@ -392,9 +392,10 @@ pub mod prelude {
         JobEnqueueIntentPromotionReport, JobEnqueueIntentReadListFilter,
         JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord, JobEnqueueIntentState,
         JobEnqueueIntentStatus, JobEnqueueOutcome, JobEventRecord, JobFailureCompletionDisposition,
-        JobFailureCompletionOutcome, JobFailureUpdate, JobLeaseIdentity, JobListFilter,
-        JobLogRecord, JobLogRecordInput, JobMetricsRecord, JobOrdinaryProgressUpdate,
-        JobPayloadUuidArrayFieldUpdate, JobPayloadUuidArrayFieldUpdateRejection, JobProgressUpdate,
+        JobFailureCompletionOutcome, JobFailureUpdate, JobLeaseIdentity, JobLeaseState,
+        JobListFilter, JobLogRecord, JobLogRecordInput, JobMetricsRecord,
+        JobOrdinaryProgressUpdate, JobPayloadUuidArrayFieldUpdate,
+        JobPayloadUuidArrayFieldUpdateRejection, JobPriorAttempt, JobProgressUpdate,
         JobQueueRecord, JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
         JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,
         JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord,
@@ -462,14 +463,15 @@ pub mod prelude {
     };
     pub use crate::{
         AcceptedIntentOutcome, AcceptedIntentState, CorrelatedDefinition, CorrelatedJob, DbPool,
-        DbTx, FrameworkConstraintSpec, IntentCorrelationState, IntentReconciliation, MIGRATOR,
-        MigrationCleanupError, MigrationLockTimeout, MigrationTimeoutSetting,
-        OnlineIndexExecutionError, OnlineIndexPhase, OnlineIndexPreparation, OnlineIndexProblem,
-        OnlineIndexRollbackError, PgAtomicError, PgAtomicUncertainty, PgFailurePolicy,
-        PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope, PgScopeFailure,
-        PgScopeLoss, PgSessionProfile, PgSessionTimeouts, QueryError, QueryErrorCategory,
-        QueryErrorKind, RequiredIntentError, RetainedIntent, RunledgerDatabase,
-        SchemaCompatibilityError, WorkflowJobLinkTriggerDiagnostic, WorkflowJobLinkTriggerProblem,
+        DbTx, FrameworkConstraintSpec, IntentCorrelationState, IntentReconciliation,
+        JobLeaseDecodeError, MIGRATOR, MigrationCleanupError, MigrationLockTimeout,
+        MigrationTimeoutSetting, OnlineIndexExecutionError, OnlineIndexPhase,
+        OnlineIndexPreparation, OnlineIndexProblem, OnlineIndexRollbackError, PgAtomicError,
+        PgAtomicUncertainty, PgFailurePolicy, PgIntentScope, PgPolicyIntentScope,
+        PgPolicyQueueScope, PgQueueScope, PgScopeFailure, PgScopeLoss, PgSessionProfile,
+        PgSessionTimeouts, QueryError, QueryErrorCategory, QueryErrorKind, RequiredIntentError,
+        RetainedIntent, RunledgerDatabase, SchemaCompatibilityError,
+        WorkflowJobLinkTriggerDiagnostic, WorkflowJobLinkTriggerProblem,
         ensure_schema_compatible_after_idempotency_cutover, migrate_after_idempotency_cutover,
         prepare_online_indexes_for_external_migrator, run_atomic, run_atomic_fail_fast_with,
         run_atomic_with,

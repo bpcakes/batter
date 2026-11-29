@@ -118,6 +118,10 @@ Generic runtime for durable execution: worker loop, scheduler loop, lease reaper
   any other and its fatal classification still reaches the registry. Check the
   stop request after every non-empty claim: spawning is admission, so release a
   claim the stop overtook unstarted rather than starting its jobs in drain.
+- `ReapedLeaseRecord::worker_id` is always a validated non-blank `String`
+  decoded from `JobLeaseState::Leased`; do not reintroduce `"unknown-worker"`
+  sentinels or missing-owner terminal-hook skip branches. `ClaimedJobExecution::new`
+  matches `JobLeaseState::Leased` explicitly and refuses non-leased records.
 
 ## Common commands
 - `cargo check -p runledger-runtime`

@@ -13,8 +13,8 @@ pub use self::enqueue::{
     JobEnqueueIntentMetricsFilter, JobEnqueueIntentMetricsRecord, JobEnqueueIntentOutcome,
     JobEnqueueIntentOutcomeState, JobEnqueueIntentPromotionError, JobEnqueueIntentPromotionReport,
     JobEnqueueIntentReadListFilter, JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord,
-    JobEnqueueIntentState, JobEnqueueIntentStatus, JobEnqueueOutcome, JobQueueRecord,
-    JobRequeueStatePolicy, JobScope, NonRequeueableJobStatusError, RequeueableJobStatus,
+    JobEnqueueIntentState, JobEnqueueIntentStatus, JobEnqueueOutcome, JobRequeueStatePolicy,
+    JobScope, NonRequeueableJobStatusError, RequeueableJobStatus,
 };
 pub(crate) use self::events::{
     BASIC_REQUEUE_KIND, COMPARE_AND_REQUEUE_KIND, HANDLER_CONTINUATION_KIND,
@@ -24,6 +24,7 @@ pub use self::events::{
     DecodedJobEventPayload, DecodedRequeuedEventPayload, JobEventRecord,
     SuccessfulReplayEnqueuedEventPayload,
 };
+pub use self::lease::{CanceledJobLease, JobLeaseState, JobPriorAttempt, JobQueueRecord};
 #[allow(
     deprecated,
     reason = "the deprecated stage-bearing progress input remains publicly available during migration"
@@ -50,6 +51,7 @@ mod admin;
 mod definitions;
 mod enqueue;
 mod events;
+mod lease;
 mod lifecycle;
 mod reaper;
 mod schedules;

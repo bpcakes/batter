@@ -3,7 +3,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use runledger_core::jobs::{
     JobCompletion, JobContext, JobDeadLetterInfo, JobDeadLetterReason, JobFailure, JobStage,
-    JobStatus, JobType, JobTypeName,
+    JobType, JobTypeName,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -51,18 +51,17 @@ fn leased_job() -> runledger_postgres::jobs::JobQueueRecord {
         job_type: JobTypeName::from_static(JOB_TYPE),
         organization_id: None,
         payload: json!({}),
-        status: JobStatus::Leased,
         priority: 100,
         run_number: 1,
-        attempt: 3,
         max_attempts: 3,
         timeout_seconds: 30,
-        next_run_at: now,
-        lease_expires_at: Some(now),
-        last_heartbeat_at: None,
-        worker_id: Some("worker-redaction".to_owned()),
-        started_at: Some(now),
-        finished_at: None,
+        lease: runledger_postgres::jobs::JobLeaseState::Leased {
+            owner: "worker-redaction".to_owned(),
+            expiry: now,
+            heartbeat: now,
+            started_at: now,
+            attempt: 3,
+        },
         stage: JobStage::Running,
         progress_done: None,
         progress_total: None,
@@ -89,7 +88,7 @@ async fn dead_letter_hook_panic_logs_omit_the_payload() {
         let context = JobContext {
             job_id: job.id,
             run_number: job.run_number,
-            attempt: job.attempt,
+            attempt: job.attempt(),
             organization_id: None,
             worker_id: "worker-redaction".to_owned(),
             checkpoint: None,

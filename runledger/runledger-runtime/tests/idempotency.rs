@@ -621,11 +621,8 @@ async fn job_enqueue_idempotency_survives_lifecycle_stage_mutation() {
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim
-            .worker_id
-            .as_deref()
-            .expect("claimed job has worker id"),
+        claim.attempt(),
+        claim.owner().expect("claimed job has worker id"),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -644,11 +641,8 @@ async fn job_enqueue_idempotency_survives_lifecycle_stage_mutation() {
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim
-            .worker_id
-            .as_deref()
-            .expect("claimed job has worker id"),
+        claim.attempt(),
+        claim.owner().expect("claimed job has worker id"),
         None,
     )
     .await

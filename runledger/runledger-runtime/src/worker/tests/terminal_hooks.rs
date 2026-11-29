@@ -60,7 +60,7 @@ async fn process_claimed_job_survives_terminal_failure_hook_panic() {
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -127,7 +127,7 @@ async fn process_claimed_job_survives_terminal_failure_hook_timeout() {
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -224,7 +224,7 @@ async fn process_claimed_job_reports_attempt_exhaustion_to_dead_letter_hook() {
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -266,7 +266,7 @@ async fn worker_dead_letter_hook_receives_latest_committed_checkpoint() {
         .await
         .expect("load dead-lettered job")
         .expect("dead-lettered job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
     assert_eq!(
         persisted.checkpoint,
         Some(json!({"cursor": "persisted-during-handler"}))
@@ -319,7 +319,7 @@ async fn process_claimed_job_reports_non_retryable_failure_to_dead_letter_hook()
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -367,13 +367,13 @@ async fn process_claimed_job_persists_handler_failure_with_reserved_lease_code()
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
     assert_eq!(
         persisted.last_error_code.as_deref(),
         Some("job.lease_owner_mismatch")
     );
-    assert!(persisted.worker_id.is_none());
-    assert!(persisted.lease_expires_at.is_none());
+    assert!(persisted.owner().is_none());
+    assert!(persisted.lease_expiry().is_none());
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -483,7 +483,7 @@ async fn assert_handler_panic_records(
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
     assert_eq!(persisted.status_reason.as_deref(), Some("PANICKED"));
     assert_eq!(
         persisted.last_error_code.as_deref(),

@@ -82,8 +82,8 @@ async fn assert_statement_count(pool: &DbPool, expected: i64) {
 
 async fn assert_audit(pool: &DbPool, jobs: &[JobQueueRecord], origin: &str) {
     for job in jobs {
-        assert_eq!(job.status, JobStatus::Leased);
-        assert_eq!(job.worker_id.as_deref(), Some(WORKER));
+        assert_eq!(job.status(), JobStatus::Leased);
+        assert_eq!(job.owner(), Some(WORKER));
         let attempts: Vec<(i32, i32, String, bool)> = sqlx::query_as(
             "SELECT run_number, attempt, claim_origin,
                 worker_id = $2 AND leased_at = $3 AND started_at = leased_at
@@ -92,20 +92,20 @@ async fn assert_audit(pool: &DbPool, jobs: &[JobQueueRecord], origin: &str) {
         )
         .bind(job.id)
         .bind(WORKER)
-        .bind(job.last_heartbeat_at)
+        .bind(job.last_heartbeat_at())
         .fetch_all(pool)
         .await
         .expect("attempt audit");
         assert_eq!(
             attempts,
-            [(job.run_number, job.attempt, origin.to_owned(), true)]
+            [(job.run_number, job.attempt(), origin.to_owned(), true)]
         );
         let events: Vec<(i32, i32, String, Value, bool)> = sqlx::query_as(
             "SELECT run_number, attempt, stage, payload, occurred_at = $2
              FROM job_events WHERE job_id = $1 AND event_type = 'LEASED'",
         )
         .bind(job.id)
-        .bind(job.last_heartbeat_at)
+        .bind(job.last_heartbeat_at())
         .fetch_all(pool)
         .await
         .expect("lease event audit");
@@ -113,7 +113,7 @@ async fn assert_audit(pool: &DbPool, jobs: &[JobQueueRecord], origin: &str) {
             events,
             [(
                 job.run_number,
-                job.attempt,
+                job.attempt(),
                 job.stage.as_db_value().to_owned(),
                 json!({"worker_id": WORKER, "lease_duration_seconds": 30}),
                 true,

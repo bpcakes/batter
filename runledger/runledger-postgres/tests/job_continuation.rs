@@ -53,10 +53,10 @@ async fn assert_continued_job_pending(pool: &DbPool, job_id: Uuid, checkpoint: V
         .await
         .expect("load continued job")
         .expect("continued job exists");
-    assert_eq!(pending.status, JobStatus::Pending);
+    assert_eq!(pending.status(), JobStatus::Pending);
     assert_eq!(pending.stage, JobStage::Queued);
     assert_eq!(pending.run_number, 2);
-    assert_eq!(pending.attempt, 0);
+    assert_eq!(pending.attempt(), 0);
     assert_eq!(pending.progress_done, Some(25));
     assert_eq!(pending.progress_total, Some(100));
     assert_eq!(pending.checkpoint, Some(checkpoint));
@@ -64,11 +64,11 @@ async fn assert_continued_job_pending(pool: &DbPool, job_id: Uuid, checkpoint: V
         pending.status_reason.as_deref(),
         Some("HANDLER_CONTINUATION")
     );
-    assert!(pending.worker_id.is_none());
-    assert!(pending.lease_expires_at.is_none());
-    assert!(pending.last_heartbeat_at.is_none());
-    assert!(pending.started_at.is_none());
-    assert!(pending.finished_at.is_none());
+    assert!(pending.owner().is_none());
+    assert!(pending.lease_expiry().is_none());
+    assert!(pending.last_heartbeat_at().is_none());
+    assert!(pending.started_at().is_none());
+    assert!(pending.finished_at().is_none());
     assert!(pending.output.is_none());
 }
 
@@ -181,7 +181,7 @@ async fn complete_continued_run_and_assert_metrics(pool: &DbPool, job_id: Uuid) 
     let next_claim = claim_one_job(pool, "worker-continuation-next").await;
     assert_eq!(next_claim.id, job_id);
     assert_eq!(next_claim.run_number, 2);
-    assert_eq!(next_claim.attempt, 1);
+    assert_eq!(next_claim.attempt(), 1);
 
     let active = get_job_continuation_metrics(pool, None, Some(JOB_TYPE))
         .await
@@ -196,11 +196,8 @@ async fn complete_continued_run_and_assert_metrics(pool: &DbPool, job_id: Uuid) 
         pool,
         next_claim.id,
         next_claim.run_number,
-        next_claim.attempt,
-        next_claim
-            .worker_id
-            .as_deref()
-            .expect("next claim has worker id"),
+        next_claim.attempt(),
+        next_claim.owner().expect("next claim has worker id"),
         None,
     )
     .await
@@ -298,7 +295,7 @@ async fn handler_continuation_closes_attempt_and_starts_a_fresh_run() {
     let payload = json!({"target": "continuation"});
     let job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
     let claim = claim_one_job(&pool, "worker-continuation").await;
-    let worker_id = claim.worker_id.as_deref().expect("claimed worker id");
+    let worker_id = claim.owner().expect("claimed worker id");
     let checkpoint = json!({"cursor": 25});
 
     let database_time_before =
@@ -310,7 +307,7 @@ async fn handler_continuation_closes_attempt_and_starts_a_fresh_run() {
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         worker_id,
         &JobContinuationUpdate {
             delay: Duration::from_millis(100),
@@ -347,8 +344,8 @@ async fn continue_next_due_job(
         pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim.worker_id.as_deref().expect("claimed worker id"),
+        claim.attempt(),
+        claim.owner().expect("claimed worker id"),
         &JobContinuationUpdate {
             delay,
             progress_done: None,
@@ -527,7 +524,7 @@ async fn handler_continuation_requires_the_exact_live_lease() {
             &pool,
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             "different-worker",
             &continuation,
         )
@@ -539,8 +536,8 @@ async fn handler_continuation_requires_the_exact_live_lease() {
             &pool,
             claim.id,
             claim.run_number + 1,
-            claim.attempt,
-            claim.worker_id.as_deref().expect("worker id"),
+            claim.attempt(),
+            claim.owner().expect("worker id"),
             &continuation,
         )
         .await
@@ -557,8 +554,8 @@ async fn handler_continuation_requires_the_exact_live_lease() {
             &pool,
             claim.id,
             claim.run_number,
-            claim.attempt,
-            claim.worker_id.as_deref().expect("worker id"),
+            claim.attempt(),
+            claim.owner().expect("worker id"),
             &continuation,
         )
         .await
@@ -569,10 +566,10 @@ async fn handler_continuation_requires_the_exact_live_lease() {
         .await
         .expect("load unchanged leased job")
         .expect("job exists");
-    assert_eq!(after.status, JobStatus::Leased);
+    assert_eq!(after.status(), JobStatus::Leased);
     assert_eq!(after.run_number, before.run_number);
-    assert_eq!(after.attempt, before.attempt);
-    assert_eq!(after.worker_id, before.worker_id);
+    assert_eq!(after.attempt(), before.attempt());
+    assert_eq!(after.owner(), before.owner());
     assert_eq!(
         list_job_events(&pool, None, job_id, 10, None)
             .await
@@ -615,14 +612,14 @@ async fn handler_continuation_rejects_workflow_managed_jobs_without_mutation() {
         .expect("workflow step job should be released");
     let claim = claim_one_job(&pool, "worker-workflow-continuation").await;
     assert_eq!(claim.id, job_id);
-    let worker_id = claim.worker_id.as_deref().expect("claimed worker id");
+    let worker_id = claim.owner().expect("claimed worker id");
     let checkpoint = json!({"cursor": 1});
 
     let error = complete_job_continuation_with_outcome(
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         worker_id,
         &JobContinuationUpdate {
             delay: Duration::ZERO,
@@ -655,9 +652,9 @@ async fn handler_continuation_rejects_workflow_managed_jobs_without_mutation() {
         .await
         .expect("load unchanged workflow job")
         .expect("workflow job exists");
-    assert_eq!(unchanged.status, JobStatus::Leased);
+    assert_eq!(unchanged.status(), JobStatus::Leased);
     assert_eq!(unchanged.run_number, 1);
-    assert_eq!(unchanged.attempt, 1);
+    assert_eq!(unchanged.attempt(), 1);
     assert!(unchanged.progress_done.is_none());
     assert!(unchanged.checkpoint.is_none());
     let steps = list_workflow_steps(&pool, None, run.id)
@@ -714,8 +711,8 @@ async fn opted_in_workflow_step_continuation_atomically_requeues_job_and_step() 
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim.worker_id.as_deref().expect("claimed worker id"),
+        claim.attempt(),
+        claim.owner().expect("claimed worker id"),
         &JobContinuationUpdate {
             delay: Duration::ZERO,
             progress_done: Some(1),
@@ -733,9 +730,9 @@ async fn opted_in_workflow_step_continuation_atomically_requeues_job_and_step() 
         .await
         .expect("load continued workflow job")
         .expect("workflow job exists");
-    assert_eq!(continued.status, JobStatus::Pending);
+    assert_eq!(continued.status(), JobStatus::Pending);
     assert_eq!(continued.run_number, 2);
-    assert_eq!(continued.attempt, 0);
+    assert_eq!(continued.attempt(), 0);
     assert_eq!(continued.progress_done, Some(1));
     assert_eq!(continued.progress_total, Some(2));
     assert_eq!(continued.checkpoint, Some(checkpoint));
@@ -756,16 +753,13 @@ async fn opted_in_workflow_step_continuation_atomically_requeues_job_and_step() 
     let second_claim = claim_one_job(&pool, "worker-workflow-continuation-final").await;
     assert_eq!(second_claim.id, job_id);
     assert_eq!(second_claim.run_number, 2);
-    assert_eq!(second_claim.attempt, 1);
+    assert_eq!(second_claim.attempt(), 1);
     complete_job_success(
         &pool,
         second_claim.id,
         second_claim.run_number,
-        second_claim.attempt,
-        second_claim
-            .worker_id
-            .as_deref()
-            .expect("second claim worker id"),
+        second_claim.attempt(),
+        second_claim.owner().expect("second claim worker id"),
         None,
     )
     .await
@@ -814,8 +808,8 @@ async fn delayed_workflow_step_continuation_stays_active_and_unclaimable() {
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim.worker_id.as_deref().expect("delayed worker id"),
+        claim.attempt(),
+        claim.owner().expect("delayed worker id"),
         &JobContinuationUpdate {
             delay: Duration::from_secs(60),
             progress_done: None,
@@ -850,7 +844,7 @@ async fn delayed_workflow_step_continuation_stays_active_and_unclaimable() {
             .await
             .expect("load delayed job")
             .expect("delayed job exists")
-            .status,
+            .status(),
         JobStatus::Pending
     );
 
@@ -917,8 +911,8 @@ async fn workflow_step_continuation_event_failure_rolls_back_job_step_and_checkp
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim.worker_id.as_deref().expect("rollback worker id"),
+        claim.attempt(),
+        claim.owner().expect("rollback worker id"),
         &JobContinuationUpdate {
             delay: Duration::ZERO,
             progress_done: Some(1),
@@ -933,9 +927,9 @@ async fn workflow_step_continuation_event_failure_rolls_back_job_step_and_checkp
         .await
         .expect("load rolled-back job")
         .expect("job exists");
-    assert_eq!(unchanged_job.status, JobStatus::Leased);
+    assert_eq!(unchanged_job.status(), JobStatus::Leased);
     assert_eq!(unchanged_job.run_number, 1);
-    assert_eq!(unchanged_job.attempt, 1);
+    assert_eq!(unchanged_job.attempt(), 1);
     assert!(unchanged_job.progress_done.is_none());
     assert!(unchanged_job.progress_total.is_none());
     assert!(unchanged_job.checkpoint.is_none());
@@ -1080,8 +1074,8 @@ async fn continue_prerequisite_and_assert_dependent_blocked(
         pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim.worker_id.as_deref().expect("prerequisite worker id"),
+        claim.attempt(),
+        claim.owner().expect("prerequisite worker id"),
         &JobContinuationUpdate {
             delay: Duration::ZERO,
             progress_done: Some(i64::from(completed_run_number)),
@@ -1131,11 +1125,8 @@ async fn complete_prerequisite_and_assert_dependent_released_once(
         pool,
         final_claim.id,
         final_claim.run_number,
-        final_claim.attempt,
-        final_claim
-            .worker_id
-            .as_deref()
-            .expect("final prerequisite worker id"),
+        final_claim.attempt(),
+        final_claim.owner().expect("final prerequisite worker id"),
         None,
     )
     .await
@@ -1169,11 +1160,8 @@ async fn complete_prerequisite_and_assert_dependent_released_once(
         pool,
         dependent_claim.id,
         dependent_claim.run_number,
-        dependent_claim.attempt,
-        dependent_claim
-            .worker_id
-            .as_deref()
-            .expect("dependent worker id"),
+        dependent_claim.attempt(),
+        dependent_claim.owner().expect("dependent worker id"),
         None,
     )
     .await
@@ -1213,13 +1201,13 @@ async fn handler_continuation_rejects_a_delay_beyond_the_schedulable_timestamp_r
     let payload = json!({"target": "continuation"});
     let job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
     let claim = claim_one_job(&pool, "worker-continuation-delay-range").await;
-    let worker_id = claim.worker_id.as_deref().expect("claimed worker id");
+    let worker_id = claim.owner().expect("claimed worker id");
 
     let error = complete_job_continuation_with_outcome(
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         worker_id,
         &JobContinuationUpdate {
             // This still fits in signed 64-bit microseconds, but adding it to
@@ -1247,10 +1235,10 @@ async fn handler_continuation_rejects_a_delay_beyond_the_schedulable_timestamp_r
         .await
         .expect("load unchanged job")
         .expect("job exists");
-    assert_eq!(unchanged.status, JobStatus::Leased);
+    assert_eq!(unchanged.status(), JobStatus::Leased);
     assert_eq!(unchanged.run_number, claim.run_number);
-    assert_eq!(unchanged.attempt, claim.attempt);
-    assert_eq!(unchanged.worker_id.as_deref(), Some(worker_id));
+    assert_eq!(unchanged.attempt(), claim.attempt());
+    assert_eq!(unchanged.owner(), Some(worker_id));
     assert_eq!(
         list_job_events(&pool, None, job_id, 10, None)
             .await

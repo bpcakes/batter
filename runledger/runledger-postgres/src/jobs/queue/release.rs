@@ -5,7 +5,8 @@ use crate::{DbPool, DbTx, Error, Result};
 use super::super::errors::{
     lease_owner_mismatch_error, unstarted_claim_release_not_applicable_error,
 };
-use super::super::types::JobLeaseIdentity;
+use super::super::rows::JobLeaseStateRow;
+use super::super::types::{JobLeaseIdentity, JobLeaseState};
 use super::super::workflows::on_claim_released;
 use super::attempts::ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART;
 use super::events::{
@@ -19,7 +20,7 @@ pub(super) struct UnstartedClaimIdentity<'a> {
     pub job_id: Uuid,
     pub run_number: i32,
     pub attempt: i32,
-    pub worker_id: Option<&'a str>,
+    pub worker_id: &'a str,
 }
 
 impl<'a> UnstartedClaimIdentity<'a> {
@@ -28,7 +29,7 @@ impl<'a> UnstartedClaimIdentity<'a> {
             job_id: identity.job_id,
             run_number: identity.run_number,
             attempt: identity.attempt,
-            worker_id: Some(identity.worker_id),
+            worker_id: identity.worker_id,
         }
     }
 
@@ -46,10 +47,17 @@ async fn classify_unstarted_release_not_applicable_tx(
     tx: &mut DbTx<'_>,
     identity: UnstartedClaimIdentity<'_>,
 ) -> Result<Error> {
-    let row = sqlx::query!(
+    let row = sqlx::query_as!(
+        JobLeaseStateRow,
         "SELECT
-            jq.status::text AS \"status?\",
-            jq.worker_id
+            jq.status::text AS \"status!\",
+            jq.attempt,
+            jq.next_run_at,
+            jq.lease_expires_at,
+            jq.last_heartbeat_at,
+            jq.worker_id,
+            jq.started_at,
+            jq.finished_at
          FROM job_queue jq
          WHERE jq.id = $1
            AND jq.run_number = $2
@@ -63,11 +71,11 @@ async fn classify_unstarted_release_not_applicable_tx(
         Error::from_query_sqlx_with_context("classify unstarted claim release miss", error)
     })?;
 
-    let lease_owned_by_other_worker = row.as_ref().is_some_and(|row| {
-        row.status.as_deref() == Some("LEASED")
-            && identity.worker_id.is_some()
-            && row.worker_id.as_deref() != identity.worker_id
-    });
+    let lease = row.map(JobLeaseStateRow::into_state).transpose()?;
+    let lease_owned_by_other_worker = matches!(
+        lease,
+        Some(JobLeaseState::Leased { ref owner, .. }) if owner != identity.worker_id
+    );
 
     Ok(if lease_owned_by_other_worker {
         lease_owner_mismatch_error()
@@ -102,7 +110,7 @@ async fn release_unstarted_job_queue_row_tx(
            AND run_number = $2
            AND attempt = $3
            AND status = 'LEASED'
-           AND ($4::text IS NULL OR worker_id = $4)
+           AND worker_id = $4
            AND EXISTS (
                 SELECT 1
                 FROM job_attempts ja
@@ -220,9 +228,6 @@ async fn release_unstarted_job_claim_tx(
 }
 
 /// Releases an exact live worker lease before execution has started.
-///
-/// Expired-lease recovery may have no worker id, so it remains on the
-/// reaper-only nullable identity path.
 pub async fn release_unstarted_job_claim(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,

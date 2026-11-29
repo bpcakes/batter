@@ -152,16 +152,9 @@ async fn running_transition_commits_checkpoint_progress_marker_and_audit_togethe
     register_job_definition(&pool).await;
 
     let claimed = enqueue_and_claim(&pool, "worker-running-progress").await;
-    let worker_id = claimed
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
-    let identity = JobLeaseIdentity::new(
-        claimed.id,
-        claimed.run_number,
-        claimed.attempt,
-        worker_id.as_str(),
-    );
+    let worker_id = claimed.owner().expect("claimed job has worker id");
+    let identity =
+        JobLeaseIdentity::new(claimed.id, claimed.run_number, claimed.attempt(), worker_id);
     let checkpoint = json!({"cursor": 42, "source": "running-transition"});
 
     mark_job_running_for_lease(
@@ -177,7 +170,7 @@ async fn running_transition_commits_checkpoint_progress_marker_and_audit_togethe
     .expect("persist running transition with resume state");
 
     let persisted = load_job(&pool, claimed.id).await;
-    assert_eq!(persisted.status, JobStatus::Leased);
+    assert_eq!(persisted.status(), JobStatus::Leased);
     assert_eq!(persisted.stage, JobStage::Running);
     assert_eq!(persisted.progress_done, Some(4));
     assert_eq!(persisted.progress_total, Some(9));
@@ -218,16 +211,9 @@ async fn running_transition_rolls_back_as_one_crash_safe_unit_when_audit_fails()
     register_job_definition(&pool).await;
 
     let claimed = enqueue_and_claim(&pool, "worker-running-rollback").await;
-    let worker_id = claimed
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
-    let identity = JobLeaseIdentity::new(
-        claimed.id,
-        claimed.run_number,
-        claimed.attempt,
-        worker_id.as_str(),
-    );
+    let worker_id = claimed.owner().expect("claimed job has worker id");
+    let identity =
+        JobLeaseIdentity::new(claimed.id, claimed.run_number, claimed.attempt(), worker_id);
     let checkpoint = json!({"cursor": "must-not-commit"});
     fail_stage_changed_insert_for_job(&pool, claimed.id).await;
 
@@ -244,7 +230,7 @@ async fn running_transition_rolls_back_as_one_crash_safe_unit_when_audit_fails()
     .expect_err("an audit failure must abort the running transaction");
 
     let persisted = load_job(&pool, claimed.id).await;
-    assert_eq!(persisted.status, JobStatus::Leased);
+    assert_eq!(persisted.status(), JobStatus::Leased);
     assert_eq!(persisted.stage, JobStage::Queued);
     assert_eq!(persisted.progress_done, None);
     assert_eq!(persisted.progress_total, None);
@@ -270,24 +256,17 @@ async fn ordinary_progress_is_stage_free_and_does_not_mark_execution_started() {
     register_job_definition(&pool).await;
 
     let claimed = enqueue_and_claim(&pool, "worker-ordinary-progress").await;
-    let worker_id = claimed
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
-    let identity = JobLeaseIdentity::new(
-        claimed.id,
-        claimed.run_number,
-        claimed.attempt,
-        worker_id.as_str(),
-    );
+    let worker_id = claimed.owner().expect("claimed job has worker id");
+    let identity =
+        JobLeaseIdentity::new(claimed.id, claimed.run_number, claimed.attempt(), worker_id);
     let checkpoint = json!({"cursor": 17});
 
     update_job_ordinary_progress(
         &pool,
         claimed.id,
         claimed.run_number,
-        claimed.attempt,
-        worker_id.as_str(),
+        claimed.attempt(),
+        worker_id,
         &JobOrdinaryProgressUpdate {
             progress_done: Some(2),
             progress_total: Some(5),
@@ -326,17 +305,14 @@ async fn stage_bearing_progress_compatibility_path_preserves_arbitrary_stage_wri
     register_job_definition(&pool).await;
 
     let claimed = enqueue_and_claim(&pool, "worker-stage-progress-compatibility").await;
-    let worker_id = claimed
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
+    let worker_id = claimed.owner().expect("claimed job has worker id");
 
     update_job_progress(
         &pool,
         claimed.id,
         claimed.run_number,
-        claimed.attempt,
-        worker_id.as_str(),
+        claimed.attempt(),
+        worker_id,
         &JobProgressUpdate {
             stage: Some(JobStage::Scheduled),
             progress_done: Some(3),
@@ -363,14 +339,13 @@ async fn stage_bearing_progress_compatibility_path_preserves_arbitrary_stage_wri
 
     let claimed_for_lease = enqueue_and_claim(&pool, "worker-stage-progress-for-lease").await;
     let for_lease_worker_id = claimed_for_lease
-        .worker_id
-        .clone()
+        .owner()
         .expect("claimed job has worker id");
     let for_lease_identity = JobLeaseIdentity::new(
         claimed_for_lease.id,
         claimed_for_lease.run_number,
-        claimed_for_lease.attempt,
-        for_lease_worker_id.as_str(),
+        claimed_for_lease.attempt(),
+        for_lease_worker_id,
     );
     update_job_progress_for_lease(
         &pool,

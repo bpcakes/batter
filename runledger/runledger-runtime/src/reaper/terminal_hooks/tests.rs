@@ -65,7 +65,7 @@ fn recording_registry() -> (JobRegistry, Deliveries) {
 fn reaped_terminal_lease(
     job_id: Uuid,
     organization_id: Option<Uuid>,
-    worker_id: Option<String>,
+    worker_id: String,
     checkpoint: Option<Value>,
 ) -> ReapedLeaseRecord {
     reaped_lease_record_with_checkpoint(
@@ -93,7 +93,7 @@ async fn terminal_hook_receives_the_durable_attempts_worker_identity() {
     let jobs = vec![reaped_terminal_lease(
         job_id,
         organization_id,
-        Some("worker-that-lost-the-lease".to_owned()),
+        "worker-that-lost-the-lease".to_owned(),
         Some(checkpoint.clone()),
     )];
 
@@ -108,12 +108,8 @@ async fn terminal_hook_receives_the_durable_attempts_worker_identity() {
     assert_eq!(deliveries.len(), 1);
     let (context, dead_letter) = &deliveries[0];
 
-    let recorded_owner = jobs[0]
-        .worker_id
-        .as_deref()
-        .expect("fixture records the durable lease owner");
     assert_eq!(
-        context.worker_id, recorded_owner,
+        context.worker_id, jobs[0].worker_id,
         "hook context must carry the worker recorded on the reaped attempt, not a reaper sentinel"
     );
     assert_eq!(context.worker_id, "worker-that-lost-the-lease");
@@ -131,35 +127,4 @@ async fn terminal_hook_receives_the_durable_attempts_worker_identity() {
     assert_eq!(dead_letter.reason, JobDeadLetterReason::LeaseExpired);
     assert_eq!(dead_letter.max_attempts, Some(MAX_ATTEMPTS));
     assert_eq!(dead_letter.failure, jobs[0].failure);
-}
-
-#[tokio::test]
-async fn terminal_hook_is_skipped_when_the_reaped_lease_records_no_owner() {
-    let (registry, deliveries) = recording_registry();
-    let jobs = vec![
-        reaped_terminal_lease(Uuid::now_v7(), None, None, None),
-        reaped_terminal_lease(
-            Uuid::now_v7(),
-            None,
-            Some("worker-with-recorded-owner".to_owned()),
-            None,
-        ),
-    ];
-
-    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let result =
-        notify_handlers_of_terminal_lease_expirations(&registry, &jobs, &mut shutdown_rx).await;
-
-    assert_eq!(
-        result,
-        TerminalHookFanoutResult::Completed { started: 1 },
-        "an ownerless reaped lease must not invent a worker identity or start a hook"
-    );
-    let deliveries = deliveries
-        .lock()
-        .expect("delivery list lock should not be poisoned");
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0].0.job_id, jobs[1].job_id);
-    assert_eq!(deliveries[0].0.worker_id, "worker-with-recorded-owner");
-    assert_eq!(deliveries[0].1.origin, JobDeadLetterOrigin::Reaper);
 }

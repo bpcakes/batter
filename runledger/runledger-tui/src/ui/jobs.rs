@@ -44,16 +44,15 @@ pub fn draw(f: &mut Frame, area: ratatui::layout::Rect, app: &App, data: &JobsDa
             TableRow::new(vec![
                 table_cell(short_uuid(j.id), CellAlign::Left),
                 table_cell(truncate_str(j.job_type.as_str(), 48), CellAlign::Left),
-                table_cell(job_status_label(j.status), CellAlign::Left)
-                    .style(job_status_style(j.status)),
+                table_cell(job_status_label(j.status()), CellAlign::Left)
+                    .style(job_status_style(j.status())),
                 table_cell(j.stage.as_db_value(), CellAlign::Left),
                 table_cell(
-                    format!("{}/{}", j.attempt, j.max_attempts),
+                    format!("{}/{}", j.attempt(), j.max_attempts),
                     CellAlign::Right,
                 ),
                 table_cell(
-                    j.worker_id
-                        .as_deref()
+                    j.owner()
                         .map(|w| truncate_str(w, 12))
                         .unwrap_or_else(|| "—".to_owned()),
                     CellAlign::Left,

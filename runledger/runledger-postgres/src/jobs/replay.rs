@@ -1,24 +1,31 @@
-use runledger_core::jobs::{JobStage, JobStatus};
+mod candidate;
+#[cfg(test)]
+mod tests;
+
+use std::future::Future;
+
 use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, Result};
 
+use self::candidate::{
+    LockedEligibleReplaySource, MAX_REPLAY_LOCK_CLASSIFICATION_ATTEMPTS,
+    REPLAY_CANDIDATE_CLASS_LATERAL_SQL, ReplayCandidateClass, ReplayCandidateRow,
+    decode_replay_candidate,
+};
 use super::errors::{
+    compare_and_replay_retry_exhausted_error, invalid_candidate_classification_error,
     job_replay_idempotency_conflict_error, job_replay_missing_existing_error,
     validate_job_replay_request, workflow_requeue_not_supported_error,
 };
 use super::queue::advance::JOB_QUEUE_COLUMNS_SQL;
-use super::queue::enqueue_replayed_job_with_outcome_tx;
-use super::queue::events::EnqueuedEventPayload;
+use super::queue::{ReplayedJobEnqueue, enqueue_replayed_job_tx};
 use super::row_decode::parse_job_status;
-use super::rows::JobQueueRow;
 use super::transaction_isolation::{
     ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_tx,
     finish_owned_transaction,
 };
-use super::types::{
-    JobEnqueue, JobEnqueueDisposition, JobEnqueueOutcome, JobQueueRecord, JobScope,
-};
+use super::types::{JobEnqueueDisposition, JobEnqueueOutcome, JobQueueRecord, JobScope};
 
 /// An idempotent request to execute a successful direct job again as a fresh
 /// logical job.
@@ -55,20 +62,6 @@ pub enum CompareAndReplaySucceededJobOutcome {
     ExpectationMismatch { actual: Box<JobQueueRecord> },
     /// No source job exists in the exact requested scope.
     NotFound,
-}
-
-#[derive(sqlx::FromRow)]
-struct ReplayCandidateRow {
-    #[sqlx(flatten)]
-    job: JobQueueRow,
-    workflow_managed: bool,
-    execution_resource_key: Option<String>,
-}
-
-struct ReplayCandidate {
-    job: JobQueueRecord,
-    workflow_managed: bool,
-    execution_resource_key: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -151,43 +144,25 @@ async fn load_or_classify_existing_replay_tx(
     existing_replay_outcome(request, existing).map(Some)
 }
 
-fn replay_candidate_from_row(row: ReplayCandidateRow) -> Result<ReplayCandidate> {
-    let job = row.job.into_record()?;
-    Ok(ReplayCandidate {
-        job,
-        workflow_managed: row.workflow_managed,
-        execution_resource_key: row.execution_resource_key,
-    })
-}
-
 async fn lock_eligible_replay_source_tx(
     tx: &mut DbTx<'_>,
     request: &CompareAndReplaySucceededJob<'_>,
-) -> Result<Option<ReplayCandidate>> {
+) -> Result<Option<LockedEligibleReplaySource>> {
     // Replay does not change the source's key, so NO KEY UPDATE composes with
     // the replay-lineage foreign-key insert.
     let sql = format!(
         "SELECT
             {JOB_QUEUE_COLUMNS_SQL},
-            EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-            ) AS workflow_managed,
-            execution_resource_key
+            job_queue.execution_resource_key,
+            cls.candidate_class
          FROM job_queue
-         WHERE id = $1
-           AND organization_id IS NOT DISTINCT FROM $2::uuid
-           AND status = 'SUCCEEDED'
-           AND run_number = $3::int4
-           AND NOT EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-           )
-         FOR NO KEY UPDATE"
+         {REPLAY_CANDIDATE_CLASS_LATERAL_SQL}
+         WHERE job_queue.id = $1
+           AND job_queue.organization_id IS NOT DISTINCT FROM $2::uuid
+           AND cls.candidate_class = 'ELIGIBLE'
+         FOR NO KEY UPDATE OF job_queue"
     );
-    // Only the fixed column projection is interpolated; request values are bound.
+    // Only fixed SQL fragments are interpolated; request values are bound.
     let row = sqlx::query_as::<_, ReplayCandidateRow>(sqlx::AssertSqlSafe(sql))
         .bind(request.source_job_id)
         .bind(request.scope.organization_id())
@@ -198,73 +173,101 @@ async fn lock_eligible_replay_source_tx(
             Error::from_query_sqlx_with_context("lock successful job replay source", error)
         })?;
 
-    row.map(replay_candidate_from_row).transpose()
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    match decode_replay_candidate(row, request.expected_run_number)? {
+        ReplayCandidateClass::Eligible(eligible) => Ok(Some(
+            LockedEligibleReplaySource::from_locked_eligible(eligible),
+        )),
+        ReplayCandidateClass::WorkflowManaged | ReplayCandidateClass::Mismatch { .. } => {
+            Err(invalid_candidate_classification_error(
+                "compare-and-replay lock query returned a non-eligible source row",
+            ))
+        }
+    }
 }
 
 async fn load_replay_source_for_classification_tx(
     tx: &mut DbTx<'_>,
     request: &CompareAndReplaySucceededJob<'_>,
-) -> Result<Option<ReplayCandidate>> {
+) -> Result<Option<ReplayCandidateClass>> {
     // A rejected or stale observation is read without retaining a row lock in
     // the caller transaction.
     let sql = format!(
         "SELECT
             {JOB_QUEUE_COLUMNS_SQL},
-            EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-            ) AS workflow_managed,
-            execution_resource_key
+            job_queue.execution_resource_key,
+            cls.candidate_class
          FROM job_queue
-         WHERE id = $1
-           AND organization_id IS NOT DISTINCT FROM $2::uuid"
+         {REPLAY_CANDIDATE_CLASS_LATERAL_SQL}
+         WHERE job_queue.id = $1
+           AND job_queue.organization_id IS NOT DISTINCT FROM $2::uuid"
     );
-    // Only the fixed column projection is interpolated; request values are bound.
+    // Only fixed SQL fragments are interpolated; request values are bound.
     let row = sqlx::query_as::<_, ReplayCandidateRow>(sqlx::AssertSqlSafe(sql))
         .bind(request.source_job_id)
         .bind(request.scope.organization_id())
+        .bind(request.expected_run_number)
         .fetch_optional(&mut **tx)
         .await
         .map_err(|error| {
             Error::from_query_sqlx_with_context("read successful job replay mismatch", error)
         })?;
 
-    row.map(replay_candidate_from_row).transpose()
+    row.map(|row| decode_replay_candidate(row, request.expected_run_number))
+        .transpose()
 }
 
-async fn lock_replay_source_tx(
+async fn lock_replay_source_tx<
+    BeforeLockAttempt,
+    BeforeLockAttemptFuture,
+    AfterLockMiss,
+    AfterLockMissFuture,
+>(
     tx: &mut DbTx<'_>,
     request: &CompareAndReplaySucceededJob<'_>,
-) -> Result<std::result::Result<ReplayCandidate, CompareAndReplaySucceededJobOutcome>> {
-    loop {
-        if let Some(candidate) = lock_eligible_replay_source_tx(tx, request).await? {
-            debug_assert!(!candidate.workflow_managed);
-            return Ok(Ok(candidate));
+    mut before_lock_attempt: BeforeLockAttempt,
+    mut after_lock_miss: AfterLockMiss,
+) -> Result<std::result::Result<LockedEligibleReplaySource, CompareAndReplaySucceededJobOutcome>>
+where
+    BeforeLockAttempt: FnMut() -> BeforeLockAttemptFuture,
+    BeforeLockAttemptFuture: Future<Output = Result<()>>,
+    AfterLockMiss: FnMut() -> AfterLockMissFuture,
+    AfterLockMissFuture: Future<Output = Result<()>>,
+{
+    for _ in 0..MAX_REPLAY_LOCK_CLASSIFICATION_ATTEMPTS {
+        before_lock_attempt().await?;
+        if let Some(source) = lock_eligible_replay_source_tx(tx, request).await? {
+            return Ok(Ok(source));
         }
 
-        let Some(actual) = load_replay_source_for_classification_tx(tx, request).await? else {
+        after_lock_miss().await?;
+        let Some(classification) = load_replay_source_for_classification_tx(tx, request).await?
+        else {
             return Ok(Err(CompareAndReplaySucceededJobOutcome::NotFound));
         };
-        if actual.job.status == JobStatus::Succeeded
-            && actual.job.run_number == request.expected_run_number
-        {
-            if actual.workflow_managed {
+        match classification {
+            ReplayCandidateClass::Eligible(_) => {
+                // READ COMMITTED gives the locking retry a fresh snapshot. If
+                // the source became eligible between statements, retry within
+                // the bounded attempt limit.
+                continue;
+            }
+            ReplayCandidateClass::WorkflowManaged => {
                 return Err(workflow_requeue_not_supported_error());
             }
-
-            // READ COMMITTED gives the locking retry a fresh snapshot. If the
-            // source became eligible between statements, retry rather than
-            // report a contradictory mismatch.
-            continue;
+            ReplayCandidateClass::Mismatch { actual } => {
+                return Ok(Err(
+                    CompareAndReplaySucceededJobOutcome::ExpectationMismatch {
+                        actual: Box::new(actual),
+                    },
+                ));
+            }
         }
-
-        return Ok(Err(
-            CompareAndReplaySucceededJobOutcome::ExpectationMismatch {
-                actual: Box::new(actual.job),
-            },
-        ));
     }
+
+    Err(compare_and_replay_retry_exhausted_error())
 }
 
 /// Creates a fresh direct job from an exactly scoped successful source.
@@ -294,15 +297,42 @@ async fn compare_and_replay_succeeded_job_read_committed_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
     request: CompareAndReplaySucceededJob<'_>,
 ) -> Result<CompareAndReplaySucceededJobOutcome> {
+    compare_and_replay_succeeded_job_read_committed_tx_inner(
+        tx,
+        request,
+        || std::future::ready(Ok::<(), Error>(())),
+        || std::future::ready(Ok::<(), Error>(())),
+    )
+    .await
+}
+
+async fn compare_and_replay_succeeded_job_read_committed_tx_inner<
+    BeforeLockAttempt,
+    BeforeLockAttemptFuture,
+    AfterLockMiss,
+    AfterLockMissFuture,
+>(
+    tx: &mut ReadCommittedTx<'_, '_>,
+    request: CompareAndReplaySucceededJob<'_>,
+    before_lock_attempt: BeforeLockAttempt,
+    after_lock_miss: AfterLockMiss,
+) -> Result<CompareAndReplaySucceededJobOutcome>
+where
+    BeforeLockAttempt: FnMut() -> BeforeLockAttemptFuture,
+    BeforeLockAttemptFuture: Future<Output = Result<()>>,
+    AfterLockMiss: FnMut() -> AfterLockMissFuture,
+    AfterLockMissFuture: Future<Output = Result<()>>,
+{
     let tx = tx.as_tx();
     if let Some(existing) = load_or_classify_existing_replay_tx(tx, &request).await? {
         return Ok(existing);
     }
 
-    let source = match lock_replay_source_tx(tx, &request).await? {
-        Ok(source) => source,
-        Err(outcome) => return Ok(outcome),
-    };
+    let source =
+        match lock_replay_source_tx(tx, &request, before_lock_attempt, after_lock_miss).await? {
+            Ok(source) => source,
+            Err(outcome) => return Ok(outcome),
+        };
 
     // A concurrent replay with the same request key may have committed while
     // this transaction waited for the source lock.
@@ -310,30 +340,24 @@ async fn compare_and_replay_succeeded_job_read_committed_tx(
         return Ok(existing);
     }
 
-    let replay_payload = JobEnqueue {
-        job_type: source.job.job_type.as_borrowed(),
-        organization_id: source.job.organization_id,
-        payload: &source.job.payload,
-        priority: Some(source.job.priority),
-        max_attempts: Some(source.job.max_attempts),
-        timeout_seconds: Some(source.job.timeout_seconds),
-        next_run_at: None,
-        idempotency_key: None,
-        stage: Some(JobStage::Queued),
-    };
-    let replay = enqueue_replayed_job_with_outcome_tx(
+    let source_job = source.job();
+    let inserted = enqueue_replayed_job_tx(
         tx,
-        &replay_payload,
-        source.execution_resource_key.as_deref(),
-        EnqueuedEventPayload::SuccessfulReplay {
-            replayed_from_job_id: source.job.id,
-            replayed_from_run_number: source.job.run_number,
+        &ReplayedJobEnqueue {
+            job_type: source_job.job_type.as_borrowed(),
+            organization_id: source_job.organization_id,
+            payload: &source_job.payload,
+            priority: source_job.priority,
+            max_attempts: source_job.max_attempts,
+            timeout_seconds: source_job.timeout_seconds,
+            execution_resource_key: source.execution_resource_key(),
+            replayed_from_job_id: source_job.id,
+            replayed_from_run_number: source_job.run_number,
             replay_request_key: request.replay_request_key,
             reason: request.reason,
         },
     )
     .await?;
-    debug_assert_eq!(replay.disposition, JobEnqueueDisposition::Inserted);
 
     sqlx::query(
         "INSERT INTO job_replays (
@@ -345,19 +369,19 @@ async fn compare_and_replay_succeeded_job_read_committed_tx(
          )
          VALUES ($1, $2, $3, $4, $5)",
     )
-    .bind(source.job.id)
-    .bind(source.job.run_number)
+    .bind(source_job.id)
+    .bind(source_job.run_number)
     .bind(request.replay_request_key)
-    .bind(replay.job_id)
+    .bind(inserted.job_id)
     .bind(request.reason)
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("record successful job replay", error))?;
 
     Ok(CompareAndReplaySucceededJobOutcome::Replayed {
-        source_job_id: source.job.id,
-        source_run_number: source.job.run_number,
-        replay,
+        source_job_id: source_job.id,
+        source_run_number: source_job.run_number,
+        replay: inserted.into_outcome(),
     })
 }
 

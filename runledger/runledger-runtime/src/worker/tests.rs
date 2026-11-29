@@ -912,7 +912,7 @@ impl JobLifecycleObserver for CommitCheckingSucceededObserver {
             .await
             .expect("success observer should read committed job")
             .expect("success observer job should exist")
-            .status;
+            .status();
         *self
             .committed_status
             .lock()
@@ -933,7 +933,7 @@ struct TerminalHookHangHandler {
 
 struct RetryDelayOverrideObservation {
     status: JobStatus,
-    next_run_at: DateTime<Utc>,
+    next_run_at: Option<DateTime<Utc>>,
     retry_event_delay_ms: Option<i64>,
     retry_event_requested_retry_at: Option<DateTime<Utc>>,
     retry_event_count: usize,
