@@ -118,6 +118,11 @@ Its consuming `into_ready()` delivers `(ServiceOwner, output)` once, after all
 readiness gates pass; failure retains full service/diagnostic completion.
 `wait_ready()` on an owner or observer reports first-readiness history; use
 `status().readiness()` for current state. Unit-output `service::start` is unchanged.
+Match `RunningSupervisor::wait_outcome`, `shutdown_outcome`, or
+`ServiceOutcome::shutdown_outcome` on the exhaustive `lifecycle::ShutdownOutcome`
+to distinguish a clean stop after historical managed callback interruptions
+(`CleanedUpAfterEarlierInterruptions` or `CleanupSkippedAfterEarlierInterruptions`)
+from `Clean` and `Failed` without inspecting `ShutdownReport` fields.
 
 `OperationContext::run_tracked` returns opaque `NotStarted` evidence when its
 factory was not invoked, keeping that distinct from an interrupted invocation.

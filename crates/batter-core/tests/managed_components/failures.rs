@@ -273,11 +273,8 @@ async fn report_classifier_panic_preserves_original_native_evidence_and_skips_cl
         detail: &'static str,
     }
     impl ManagedSettlement for Unclassifiable {
-        fn is_success(&self) -> bool {
+        fn disposition(&self) -> batter_core::lifecycle::ManagedDisposition {
             panic!("secret classifier panic")
-        }
-        fn allows_dependency_cleanup(&self) -> bool {
-            true
         }
     }
     let mut supervisor = supervisor();

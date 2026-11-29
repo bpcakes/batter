@@ -1,0 +1,342 @@
+//! Exhaustive `ShutdownOutcome` classification and conservative vs assumed
+//! callback-ownership cleanup behavior.
+#![deny(unused_must_use)]
+#![allow(clippy::unwrap_used, reason = "a panic fails the test")]
+#![allow(clippy::missing_assert_message, reason = "test names locate failures")]
+
+use batter_core::{
+    BoxError,
+    cleanup::{CleanupBudget, CleanupOutcome, SkipReason},
+    lifecycle::{
+        Fatal, ManagedComponent, ManagedDisposition, ManagedSettlement, ProcessCapacity,
+        ShutdownBudget, ShutdownFailure, ShutdownOutcome, Supervisor, classify_shutdown,
+    },
+    operation::OperationOwner,
+    periodic::{PeriodicPolicy, PeriodicShutdown, PeriodicStartup, register_periodic_in},
+    service::{self, CompletionCoverage, DiagnosticCompletion, DiagnosticOutcome, Diagnostics},
+    startup::Startup,
+};
+use std::{
+    future::pending,
+    num::NonZeroU64,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+struct Dispositions(ManagedDisposition);
+
+impl ManagedSettlement for Dispositions {
+    fn disposition(&self) -> ManagedDisposition {
+        self.0
+    }
+}
+
+struct CoverageDiagnostics;
+
+impl Diagnostics for CoverageDiagnostics {
+    type Report = CompletionCoverage;
+
+    async fn install(self, completion: DiagnosticCompletion) -> Self::Report {
+        completion.wait().await.coverage()
+    }
+}
+
+fn cleanup_budget() -> CleanupBudget {
+    let second = Duration::from_secs(1);
+    CleanupBudget::new(second, second, second).unwrap()
+}
+
+fn shutdown_budget() -> ShutdownBudget {
+    let second = Duration::from_secs(1);
+    ShutdownBudget::new(second, second, second, cleanup_budget()).unwrap()
+}
+
+fn context() -> batter_core::operation::OperationContext {
+    OperationOwner::new(Duration::from_secs(5))
+        .unwrap()
+        .into_context()
+}
+
+fn register_managed_disposition(
+    supervisor: &mut Supervisor,
+    name: &'static str,
+    disposition: ManagedDisposition,
+) {
+    supervisor
+        .register_managed(name, context(), move |_| {
+            let (stop, stopped) = oneshot::channel();
+            let mut stop = Some(stop);
+            Ok(ManagedComponent::new(
+                async { Ok(()) },
+                pending(),
+                move |started| {
+                    if let Some(stop) = stop.take() {
+                        let _ = stop.send(());
+                    }
+                    started
+                },
+                async move {
+                    let _ = stopped.await;
+                    Dispositions(disposition)
+                },
+            ))
+        })
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn conservative_earlier_interruptions_skip_cleanup_and_classify_across_every_surface() {
+    let count = NonZeroU64::new(3).unwrap();
+    let disposition = ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count };
+
+    let mut supervisor = Supervisor::new(shutdown_budget());
+    register_managed_disposition(&mut supervisor, "worker", disposition);
+    let closed = Arc::new(AtomicBool::new(false));
+    let closing = closed.clone();
+    supervisor
+        .on_cleanup("postgres.pool", move || async move {
+            closing.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+
+    let running = supervisor.start();
+    let observer = running.observer();
+    running.status().wait_ready().await.unwrap();
+
+    let checked = running.shutdown_checked().await;
+    assert!(checked.is_err());
+    assert!(!closed.load(Ordering::SeqCst));
+
+    for outcome in [
+        running.wait_outcome().await,
+        observer.wait_outcome().await,
+        classify_shutdown(running.wait_report().await),
+        ShutdownOutcome::from_checked(checked),
+    ] {
+        let ShutdownOutcome::CleanupSkippedAfterEarlierInterruptions(skipped) = outcome else {
+            panic!("expected CleanupSkippedAfterEarlierInterruptions, got {outcome:?}");
+        };
+        assert_eq!(skipped.count(), count);
+        assert_eq!(skipped.report().cleanup.records.len(), 0);
+        assert_eq!(skipped.report().cleanup.skipped.len(), 1);
+        assert_eq!(
+            skipped.report().cleanup.skipped[0].reason,
+            SkipReason::UnsafeTaskExit
+        );
+    }
+
+    // Even with zero registered cleanup hooks, conservative disposition classifies as skipped.
+    let mut hookless = Supervisor::new(shutdown_budget());
+    register_managed_disposition(&mut hookless, "worker", disposition);
+    let outcome = hookless.run_until(std::future::ready(())).await;
+    // Direct drain before readiness leaves initialization Draining -> Failed; test after readiness:
+    assert!(matches!(outcome.into_outcome(), ShutdownOutcome::Failed(_)));
+
+    let mut hookless_ready = Supervisor::new(shutdown_budget());
+    register_managed_disposition(&mut hookless_ready, "worker", disposition);
+    let unapproved = hookless_ready.start_unapproved();
+    let running_hookless = unapproved.approve_readiness();
+    running_hookless.status().wait_ready().await.unwrap();
+    let ShutdownOutcome::CleanupSkippedAfterEarlierInterruptions(skipped) =
+        running_hookless.shutdown_outcome().await
+    else {
+        panic!("hookless conservative stop must still report skipped cleanup policy");
+    };
+    assert_eq!(skipped.count(), count);
+    assert!(skipped.into_report().cleanup.skipped.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn permitted_earlier_interruptions_run_lifo_cleanup_stop_support_early_and_report_coverage() {
+    let count = NonZeroU64::new(2).unwrap();
+    let disposition = ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count };
+    let order = Arc::new(Mutex::new(Vec::new()));
+
+    let process = Supervisor::new(shutdown_budget());
+    let status = process.status();
+    let startup_order = order.clone();
+    let startup = Startup::protected(process, context(), cleanup_budget(), async move |scope| {
+        let first = startup_order.clone();
+        scope
+            .reserve_cleanup("postgres.pool")?
+            .register(move || async move {
+                first.lock().unwrap().push("postgres.pool");
+                Ok(())
+            });
+        let second = startup_order.clone();
+        scope
+            .reserve_cleanup("cache.client")?
+            .register(move || async move {
+                second.lock().unwrap().push("cache.client");
+                Ok(())
+            });
+        let policy = PeriodicPolicy::new(
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            PeriodicStartup::immediate(),
+            PeriodicShutdown::SupportThroughDrain,
+        )?;
+        let _reader = register_periodic_in(scope, "quota.expiry", policy, |_| async {
+            Ok::<(), batter_core::periodic::PeriodicFailure<std::io::Error>>(())
+        })?;
+        scope
+            .registration()
+            .register_managed("worker", context(), move |_| {
+                let (stop, stopped) = oneshot::channel();
+                let mut stop = Some(stop);
+                Ok(ManagedComponent::new(
+                    async { Ok(()) },
+                    pending(),
+                    move |started| {
+                        if let Some(stop) = stop.take() {
+                            let _ = stop.send(());
+                        }
+                        started
+                    },
+                    async move {
+                        let _ = stopped.await;
+                        Dispositions(disposition)
+                    },
+                ))
+            })?;
+        Ok::<(), batter_core::startup::ApplicationError>(())
+    });
+
+    let owner = service::start(startup, CoverageDiagnostics);
+    status.wait_ready().await.unwrap();
+    owner.request_shutdown();
+    let completion = owner.wait().await;
+
+    assert_eq!(
+        *order.lock().unwrap(),
+        ["cache.client", "postgres.pool"],
+        "LIFO finalizers must run after permitted earlier callback interruptions"
+    );
+    assert!(matches!(
+        completion.diagnostics(),
+        DiagnosticOutcome::Completed(CompletionCoverage::Reported)
+    ));
+    let Some(ShutdownOutcome::CleanedUpAfterEarlierInterruptions(cleaned)) =
+        completion.service().shutdown_outcome()
+    else {
+        panic!("expected CleanedUpAfterEarlierInterruptions, got {completion:?}");
+    };
+    assert_eq!(cleaned.count(), count);
+    assert!(!cleaned.report().is_success());
+    assert!(!cleaned.report().forced_cancellation);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_cleanup_or_sibling_failure_after_earlier_interruptions_remains_failed() {
+    let count = NonZeroU64::new(1).unwrap();
+    let permitted = ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count };
+    let skipped = ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count };
+
+    // 1. Permitted cleanup runs, and a finalizer returns an error -> Failed.
+    let mut failing_cleanup = Supervisor::new(shutdown_budget());
+    register_managed_disposition(&mut failing_cleanup, "worker", permitted);
+    failing_cleanup
+        .on_cleanup("postgres.pool", || async {
+            Err(std::io::Error::other("pool-close-failed").into())
+        })
+        .unwrap();
+    let running = failing_cleanup.start();
+    running.status().wait_ready().await.unwrap();
+    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
+    else {
+        panic!("failed finalizer must classify as ShutdownOutcome::Failed");
+    };
+    assert_eq!(report.cleanup.records[0].outcome, CleanupOutcome::Failed);
+
+    // 2. Sibling direct component fails while managed component has skipped policy -> Failed.
+    let mut sibling_failed = Supervisor::new(shutdown_budget());
+    register_managed_disposition(&mut sibling_failed, "worker", skipped);
+    sibling_failed
+        .register("http", |startup| async move {
+            let shutdown = startup.acknowledge_started();
+            shutdown.draining().await;
+            Err::<_, BoxError>(std::io::Error::other("http-drain-error").into())
+        })
+        .unwrap();
+    let running = sibling_failed.start();
+    running.status().wait_ready().await.unwrap();
+    assert!(matches!(
+        running.shutdown_outcome().await,
+        ShutdownOutcome::Failed(_)
+    ));
+
+    // 3. Mixed managed components (one permitted, one skipped) -> skips cleanup and sums counts.
+    let mut mixed = Supervisor::new(shutdown_budget());
+    register_managed_disposition(&mut mixed, "worker_a", permitted);
+    register_managed_disposition(
+        &mut mixed,
+        "worker_b",
+        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions {
+            count: NonZeroU64::new(4).unwrap(),
+        },
+    );
+    let closed = Arc::new(AtomicBool::new(false));
+    let closing = closed.clone();
+    mixed
+        .on_cleanup("postgres.pool", move || async move {
+            closing.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    let running = mixed.start();
+    running.status().wait_ready().await.unwrap();
+    let ShutdownOutcome::CleanupSkippedAfterEarlierInterruptions(mixed_skipped) =
+        running.shutdown_outcome().await
+    else {
+        panic!("mixed policies must conservatively skip cleanup");
+    };
+    assert_eq!(mixed_skipped.count().get(), 5);
+    assert!(!closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_finite_work_can_still_admit_descendants_after_managed_earlier_interruptions() {
+    let count = NonZeroU64::new(1).unwrap();
+    let mut supervisor =
+        Supervisor::with_process_capacity(shutdown_budget(), ProcessCapacity::new(4).unwrap());
+    register_managed_disposition(
+        &mut supervisor,
+        "worker",
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count },
+    );
+    let process = supervisor.process_handle().unwrap();
+    let running = supervisor.start();
+    running.status().wait_ready().await.unwrap();
+
+    let (entered, entering) = oneshot::channel();
+    let receipt = process
+        .try_spawn("parent.step", move |scope| async move {
+            entered.send(()).unwrap();
+            scope.signal().draining().await;
+            // Let the managed component finish settling first during drain.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            let child = scope
+                .try_spawn("child.step", |_| async {
+                    Ok::<_, Fatal<std::io::Error>>(42_u64)
+                })
+                .expect("active process scope must stay open during cooperative drain");
+            let value = child.wait().await.expect("child finishes");
+            Ok::<_, Fatal<std::io::Error>>(value)
+        })
+        .unwrap();
+    entering.await.unwrap();
+
+    let outcome = running.shutdown_outcome().await;
+    assert_eq!(receipt.wait().await.unwrap(), 42);
+    let ShutdownOutcome::CleanedUpAfterEarlierInterruptions(cleaned) = outcome else {
+        panic!("expected CleanedUpAfterEarlierInterruptions, got {outcome:?}");
+    };
+    assert_eq!(cleaned.report().completed_process_tasks, 2);
+}

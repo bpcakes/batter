@@ -4,8 +4,8 @@ mod drive;
 mod report;
 
 pub use report::{
-    ManagedFailure, ManagedInitialization, ManagedObserver, ManagedOutcome, ManagedRecord,
-    SettlementEvidence,
+    ManagedDisposition, ManagedFailure, ManagedInitialization, ManagedObserver, ManagedOutcome,
+    ManagedRecord, SettlementEvidence,
 };
 
 use super::{Component, ComponentExit, ComponentFuture, RegisteredComponent, ShutdownBudget};
@@ -42,14 +42,15 @@ pub(super) async fn freeze(
 /// Native adapter evidence about all work owned by its runtime, including its
 /// descendants. Implement on an adapter report wrapping the original native
 /// report. Business failures need not prohibit releasing dependencies, whereas
-/// unknown termination, aborted work and interrupted callbacks must do so.
+/// unknown termination, aborted work and interrupted callbacks must do so unless
+/// an explicit root obligation covers historical callback interruptions.
+///
+/// Migration: replace separate `ManagedSettlement::is_success` and
+/// `ManagedSettlement::allows_dependency_cleanup` methods with one exhaustive
+/// [`Self::disposition`] returning [`ManagedDisposition`].
 pub trait ManagedSettlement: Send + Sync + 'static {
-    /// Whether the complete native shutdown succeeded.
-    fn is_success(&self) -> bool;
-
-    /// Whether all native dependency users stopped cooperatively. Returning true
-    /// is an adapter contract, not something Batter can infer from a wrapper join.
-    fn allows_dependency_cleanup(&self) -> bool;
+    /// Exhaustive termination and dependency-cleanup classification for this native report.
+    fn disposition(&self) -> ManagedDisposition;
 }
 
 /// The portion of the supervisor's shutdown budget available to a native runtime.
@@ -105,12 +106,13 @@ impl<R: ManagedSettlement> ManagedComponent<R> {
     ///
     /// ```
     /// use batter_core::{BoxError, cleanup::CleanupBudget, operation::OperationContext,
-    ///     lifecycle::{ManagedComponent, ManagedSettlement, ShutdownBudget, Supervisor}};
+    ///     lifecycle::{ManagedComponent, ManagedDisposition, ManagedSettlement, ShutdownBudget, Supervisor}};
     /// use std::{future::pending, time::Duration};
     /// struct NativeReport(Result<(), tokio::task::JoinError>);
     /// impl ManagedSettlement for NativeReport {
-    ///     fn is_success(&self) -> bool { self.0.is_ok() }
-    ///     fn allows_dependency_cleanup(&self) -> bool { self.0.is_ok() }
+    ///     fn disposition(&self) -> ManagedDisposition {
+    ///         if self.0.is_ok() { ManagedDisposition::Clean } else { ManagedDisposition::Unsettled }
+    ///     }
     /// }
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), BoxError> {
@@ -226,7 +228,7 @@ impl Registration {
                 Box::pin(async move {
                     drive::start(registration, budget, startup, coordinator, publication);
                     let outcome = waiter.wait().await;
-                    if outcome.is_success() {
+                    if outcome.clean_stop_disposition().is_some() {
                         Ok(ComponentExit::managed())
                     } else {
                         Err(Box::new(ManagedTaskFailed) as BoxError)

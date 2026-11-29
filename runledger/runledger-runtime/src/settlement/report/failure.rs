@@ -54,7 +54,10 @@ pub enum RuntimeShutdownFailure {
     /// descendants it may have created cannot be accounted for.
     CallbackInterrupted { callback: &'static str },
     /// Callbacks were interrupted before stopping began. This count never
-    /// expires and permanently disqualifies cooperative cleanup.
+    /// expires and disqualifies cooperative cleanup on
+    /// [`crate::RuntimeShutdownReport::classify`];
+    /// [`crate::low_level::classify_assuming_owned_callbacks`] permits cleanup
+    /// only when the caller explicitly accepts callback-ownership obligations.
     EarlierCallbackInterruptions { count: u64 },
     /// Native work had not settled when the graceful allowance elapsed.
     GracefulTimeout,

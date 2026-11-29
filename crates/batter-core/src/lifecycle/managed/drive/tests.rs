@@ -51,11 +51,8 @@ async fn settlement_propagates_each_earlier_clock_even_during_a_stop_callback() 
 struct JoinedNative;
 
 impl crate::lifecycle::ManagedSettlement for JoinedNative {
-    fn is_success(&self) -> bool {
-        true
-    }
-    fn allows_dependency_cleanup(&self) -> bool {
-        true
+    fn disposition(&self) -> crate::lifecycle::ManagedDisposition {
+        crate::lifecycle::ManagedDisposition::Clean
     }
 }
 

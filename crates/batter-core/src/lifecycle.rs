@@ -13,6 +13,7 @@ mod capability;
 pub(crate) use capability::StartupPhase;
 mod driver;
 mod managed;
+mod outcome;
 mod process;
 mod report;
 mod state;
@@ -40,8 +41,12 @@ pub use process::{
 };
 
 pub use managed::{
-    ManagedComponent, ManagedFailure, ManagedInitialization, ManagedObserver, ManagedOutcome,
-    ManagedRecord, ManagedSettlement, ManagedShutdownBudget, SettlementEvidence,
+    ManagedComponent, ManagedDisposition, ManagedFailure, ManagedInitialization, ManagedObserver,
+    ManagedOutcome, ManagedRecord, ManagedSettlement, ManagedShutdownBudget, SettlementEvidence,
+};
+pub use outcome::{
+    CleanedUpAfterEarlierInterruptions, CleanupSkippedAfterEarlierInterruptions, ShutdownOutcome,
+    classify_shutdown,
 };
 pub use report::ShutdownReport;
 pub(crate) use unix::install_reserved_signals;

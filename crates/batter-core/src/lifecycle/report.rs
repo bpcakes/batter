@@ -1,5 +1,12 @@
-use super::{ManagedRecord, ShutdownCause, TaskOutcome, TaskRecord};
-use crate::{cleanup::CleanupReport, periodic::PeriodicRecord};
+use super::{
+    ManagedDisposition, ManagedRecord, SharedShutdownReport, ShutdownCause, ShutdownOutcome,
+    TaskOutcome, TaskRecord,
+};
+use crate::{
+    cleanup::{CleanupReport, SkipReason},
+    periodic::PeriodicRecord,
+};
+use std::{num::NonZeroU64, sync::Arc};
 
 /// Complete process report, including teardown failures and unreaped work.
 /// Awaiting a raw driver outcome does not by itself establish successful shutdown.
@@ -47,22 +54,91 @@ pub struct ShutdownReport {
     pub cleanup: CleanupReport,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReportClassification {
+    Clean,
+    CleanedUpAfterEarlierInterruptions(NonZeroU64),
+    CleanupSkippedAfterEarlierInterruptions(NonZeroU64),
+    Failed,
+}
+
 impl ShutdownReport {
     /// Success excludes early exits, returned errors, panics, aborts,
-    /// unobserved termination, and incomplete cleanup.
+    /// unobserved termination, earlier callback interruptions, and incomplete cleanup.
     pub fn is_success(&self) -> bool {
-        self.cause != ShutdownCause::EmptySupervisor
-            && self
-                .tasks
+        matches!(self.classification(), ReportClassification::Clean)
+    }
+
+    /// Consume this report into an exhaustive [`ShutdownOutcome`].
+    pub fn into_outcome(self) -> ShutdownOutcome {
+        SharedShutdownReport(Arc::new(self)).classify()
+    }
+
+    pub(super) fn classification(&self) -> ReportClassification {
+        let Self {
+            cause,
+            tasks,
+            managed,
+            periodic: _,
+            completed_process_tasks: _,
+            forced_cancellation: _,
+            abort_requested,
+            unjoined,
+            cleanup,
+        } = self;
+        if *cause == ShutdownCause::EmptySupervisor
+            || !tasks
                 .iter()
                 .all(|task| task.outcome == TaskOutcome::Stopped)
-            && self.abort_requested.is_empty()
-            && self
-                .managed
-                .iter()
-                .all(|record| record.outcome.is_success())
-            && self.unjoined.is_empty()
-            && self.cleanup.is_success()
+            || !abort_requested.is_empty()
+            || !unjoined.is_empty()
+        {
+            return ReportClassification::Failed;
+        }
+        let mut earlier_interruptions = 0_u64;
+        let mut any_skipped_policy = false;
+        for record in managed {
+            match record.outcome.clean_stop_disposition() {
+                Some(ManagedDisposition::Clean) => {}
+                Some(ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count }) => {
+                    earlier_interruptions = earlier_interruptions.saturating_add(count.get());
+                }
+                Some(ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count }) => {
+                    earlier_interruptions = earlier_interruptions.saturating_add(count.get());
+                    any_skipped_policy = true;
+                }
+                Some(
+                    ManagedDisposition::FailedWithCleanupPermitted | ManagedDisposition::Unsettled,
+                )
+                | None => return ReportClassification::Failed,
+            }
+        }
+        let Some(count) = NonZeroU64::new(earlier_interruptions) else {
+            return if cleanup.is_success() {
+                ReportClassification::Clean
+            } else {
+                ReportClassification::Failed
+            };
+        };
+        if *cause != ShutdownCause::Requested {
+            return ReportClassification::Failed;
+        }
+        if any_skipped_policy {
+            if cleanup.records.is_empty()
+                && cleanup
+                    .skipped
+                    .iter()
+                    .all(|skipped| skipped.reason == SkipReason::UnsafeTaskExit)
+            {
+                ReportClassification::CleanupSkippedAfterEarlierInterruptions(count)
+            } else {
+                ReportClassification::Failed
+            }
+        } else if cleanup.is_success() {
+            ReportClassification::CleanedUpAfterEarlierInterruptions(count)
+        } else {
+            ReportClassification::Failed
+        }
     }
 
     /// Only direct tasks. This does NOT prove detached descendants terminated.

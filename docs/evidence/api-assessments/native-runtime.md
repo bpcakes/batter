@@ -507,3 +507,127 @@ phase seam retains its documented host-ownership obligations. Existing live
 interruption tests exercise the new owner; the committed-fence probe now withholds
 acknowledgement inside real exchange execution rather than setting a marker.
 Fresh-agent implementation/modification evaluation remains unexecuted.
+
+## Shutdown after earlier callback interruptions (`batter-32o6`)
+
+Once any Runledger callback is cancelled or panics during normal operation, the
+runtime increments `prior_callback_interruptions`. At every later shutdown,
+`RuntimeShutdownReport::classify` returns `RuntimeSettlement::Unsettled` with
+`RuntimeShutdownFailure::EarlierCallbackInterruptions { count }` even when the
+stop itself was requested and every loop and tracked descendant joined cleanly,
+because Rust cannot prove an interrupted callback spawned no untracked tasks
+still touching shared pools. Batter's `Supervisor` therefore skipped every
+registered `CleanupStack` finalizer and dropped the hooks without returning
+them, leaving pools unclosed and forcing consumers to inspect raw
+`ShutdownReport` fields to tell a clean stop after earlier job timeouts apart
+from an active shutdown failure.
+
+`batter-32o6` listed three candidate remedies for Batter's owner to decide
+between:
+
+1. A typed shutdown outcome that names a clean stop after earlier interruptions
+   without reading `ShutdownReport` fields;
+2. An explicit, documented promise at the application root that registered
+   handlers and callbacks own all their work;
+3. Handing skipped close hooks back to the caller instead of dropping them.
+
+Decision: adopt **Option 1 and Option 2 together**, and **reject Option 3**.
+
+Option 3 was rejected for four reasons:
+
+- `ShutdownReport` is shared behind `SharedShutdownReport` (`Arc<ShutdownReport>`)
+  across cloneable `RunningSupervisor`, `SupervisorObserver` and
+  `ServiceCompletion` handles, whereas `CleanupStack` holds single-use,
+  non-`Sync` `FnOnce` factories. Carrying skipped hooks on the report would
+  either introduce take-once contention across observers or break the cleanup
+  contract that skipping drops captured values before `Stopped` is published.
+- Returning raw hooks pushes LIFO ordering, per-hook deadlines, abort
+  observation and skip-after-unjoined-hook rules back onto the caller (review
+  questions 2 and 4), recreating a hand-written cleanup runner at every root.
+- Exposed skipped hooks invite callers to run dependency teardown after unsafe
+  direct-task aborts, panics or unjoined tasks where conservative skipping is
+  mandatory ("abort then call it clean").
+- Caller-driven post-report hooks run too late for supervised components using
+  `PeriodicShutdown::SupportThroughDrain`, which stop only after dependent work
+  drains inside the coordinator, and outside `batter::service::start`'s
+  diagnostic and shutdown-metric boundary.
+
+Option 1 gives consumers one exhaustive library enum,
+`batter::lifecycle::ShutdownOutcome` (`RunningSupervisor::wait_outcome`,
+`shutdown_outcome`, `SupervisorObserver::wait_outcome`, `classify_shutdown`,
+`ShutdownReport::into_outcome`, `SharedShutdownReport::classify`, and
+`ServiceOutcome::shutdown_outcome`):
+
+- `Clean(ShutdownSuccess)` when every component and finalizer succeeded with no
+  retained historical interruptions;
+- `CleanedUpAfterEarlierInterruptions(CleanedUpAfterEarlierInterruptions)` when
+  the stop itself was requested, settled cooperatively and ran every registered
+  finalizer cleanly under an explicit root callback-ownership promise, carrying
+  the `NonZeroU64` interruption count and shared report;
+- `CleanupSkippedAfterEarlierInterruptions(CleanupSkippedAfterEarlierInterruptions)`
+  when the stop itself was requested and settled cooperatively, no sibling task
+  failed, and dependency cleanup was conservatively skipped solely because
+  earlier callback interruptions disqualified it;
+- `Failed(ShutdownFailure)` for every non-requested cause, active stop failure,
+  unjoined or aborted task, cleanup failure or coordinator join error.
+
+Keeping `CleanedUpAfterEarlierInterruptions` and
+`CleanupSkippedAfterEarlierInterruptions` as distinct variants prevents one
+match arm from conflating closed pools with skipped finalizers. Both witnesses
+have private fields (`compile_fail` doctests reject caller construction), and
+`wait_checked` / `shutdown_checked` / `ShutdownReport::is_success` remain
+`Err` / `false` for both so callers that do not match `ShutdownOutcome` still
+treat retained callback interruptions as non-clean.
+
+`ManagedSettlement` is hard-cut from two independent booleans (`is_success` and
+`allows_dependency_cleanup`, which permitted the contradictory `(true, false)`
+pair and lost historical-interruption counts) to one exhaustive
+`ManagedDisposition`: `Clean`,
+`CleanupPermittedAfterEarlierInterruptions { count }`,
+`CleanupSkippedAfterEarlierInterruptions { count }`,
+`FailedWithCleanupPermitted`, and `Unsettled`. `SettlementEvidence` stores
+`ManagedDisposition` directly rather than a boolean pair. A managed component
+that initialized and settled into one of the three clean-stop dispositions
+returns `Ok(ComponentExit::managed())` (`TaskOutcome::Stopped`) from its direct
+wrapper task, so active `ProcessScope` child admission stays open during drain
+and no false direct-task failure warning is emitted while the managed outcome
+still records the historical interruptions.
+
+Option 2 keeps `batter_runledger::register_in` conservative by default and adds
+the explicit root escape hatch
+`batter_runledger::low_level::register_in_assuming_owned_callbacks` (and
+`register_assuming_owned_callbacks`), backed by
+`runledger_runtime::low_level::classify_assuming_owned_callbacks` and
+`RuntimeShutdownReport::clean_stop_earlier_interruptions`. Neither crate exposes
+a root alias (`compile_fail` doctests enforce module placement, single
+classification of a consumed `RuntimeShutdownReport`, and rejection of live
+supervisors or closures). `classify_assuming_owned_callbacks` produces
+`RuntimeSettlement::StoppedWithFailures` carrying a genuine
+`RuntimeShutdownCleanupPermit` and
+`RuntimeShutdownFailure::EarlierCallbackInterruptions { count }` only when prior
+callback interruptions are the sole reason cleanup would be denied; callbacks
+interrupted during shutdown, signal panics, loop or descendant join failures,
+abort timeouts and interrupted settlement still return
+`RuntimeSettlement::Unsettled`. `NativeReport` continues to derive its
+`ManagedDisposition` exclusively from `self.settlement: RuntimeSettlement`.
+Review of `RuntimeShutdownReport::failure()` also uncovered and fixed a
+precedence defect on `RuntimeShutdownCause::Requested`: `earlier_callback_failure`
+previously ran inside `settlement_failure` before `triggering_failure`, masking
+a drain-time `LoopJoin`, `DescendantJoin` or `SignalPanicked` behind
+`EarlierCallbackInterruptions`.
+
+Against the review questions: invalid live-supervisor and closure inputs remain
+rejected at compile time (question 1); LIFO finalizer execution,
+`SupportThroughDrain` ordering, metrics and diagnostics stay library-owned inside
+the supervisor coordinator, and outcome classification uses one exhaustive type
+with full-field report destructuring rather than caller field inspection
+(questions 2, 3 and 4). What remains is an unverifiable local property kept
+explicit on `low_level` (question 5): Rust types cannot prove that main job
+handlers, `on_dead_letter` hooks, `JobLifecycleObserver` callbacks, or
+`JobInvocation::on_end` hooks and custom wakers never detached work (`tokio::spawn`,
+`spawn_blocking`, or OS threads) holding shared dependencies. Unit tests in
+`runledger-runtime`, foundation lifecycle regressions in `batter-core`, live
+PostgreSQL pool-closure regressions in `batter-runledger`, and checked-consumer
+compile-fail controls in `batter` and `scripts/check_facade_features.py`
+exercise both the conservative default skip and the explicit opt-in path.
+Fresh-agent usability evaluation is proposed and unexecuted.

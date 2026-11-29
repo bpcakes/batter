@@ -17,9 +17,12 @@ Windows support and non-Unix fallbacks are out of scope.
   recording and escalation bookkeeping. The coordinator uses operations and
   an owned summary, never the underlying collections.
 - `src/lifecycle/report.rs` owns the shutdown report type and retained-outcome summary;
-  its public path remains `batter::lifecycle::ShutdownReport`.
+  its public path remains `batter::lifecycle::ShutdownReport`. `src/lifecycle/outcome.rs`
+  owns the exhaustive `ShutdownOutcome` enum and unforgeable earlier-interruption
+  witnesses derived by full-field destructuring of `ShutdownReport`.
 - `src/lifecycle/managed.rs` and `managed/` own adapter-facing inert native factories,
-  library initialization acknowledgement and independently retained native settlement.
+  library initialization acknowledgement, exhaustive `ManagedDisposition`
+  classification and independently retained native settlement.
   `managed/drive/initialization.rs` couples the initializer and sole readiness
   acknowledgement; guarded observers retain completed futures for separate destruction
   without polling them again. Application composition uses the native adapter;

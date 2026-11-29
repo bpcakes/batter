@@ -821,7 +821,18 @@ Protected startup passes its sealed registration target to
 signature remains and shares the same implementation. The adapter translates local loop initialization, earliest stop time and complete
 native settlement into Batter managed-component ownership. Native joins survive
 direct waiter abortion. Reports retain later errors and unresolved descendants;
-Batter skips dependent cleanup when settlement is unproved. Absolute phase
+Batter skips dependent cleanup when settlement is unproved, including after
+earlier callback interruptions on the conservative `register_in` path, and
+classifies clean stops after historical interruptions through the exhaustive
+`batter::lifecycle::ShutdownOutcome` without raw report-field inspection. Roots
+whose main job handlers, `on_dead_letter` hooks, `JobLifecycleObserver`
+callbacks, and `JobInvocation::on_end` hooks or custom wakers leave no detached
+tasks accessing shared resources can opt into dependency cleanup after
+historical interruptions via
+`batter_runledger::low_level::register_in_assuming_owned_callbacks` (backed by
+`runledger_runtime::low_level::classify_assuming_owned_callbacks`); stop-time
+callback interruptions, signal panics, failed joins and unsettled stops still
+skip cleanup. Absolute phase
 budgets exchange the earliest native/parent stop time, including tightening an
 already-active wait. No application termination gate or independent join driver
 is required. In-flight claims can still dispatch after stop; arbitrary detached

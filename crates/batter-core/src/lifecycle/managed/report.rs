@@ -1,41 +1,112 @@
 use super::ManagedSettlement;
 use crate::{BoxError, PanicPayload, operation::Interruption};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::{any::Any, fmt, sync::Arc};
+use std::{any::Any, fmt, num::NonZeroU64, sync::Arc};
 use tokio::{sync::watch, task::JoinError};
+
+/// Exhaustive native termination and dependency-cleanup classification.
+///
+/// Migration: `ManagedSettlement::is_success` and
+/// `ManagedSettlement::allows_dependency_cleanup` were replaced by
+/// [`ManagedSettlement::disposition`] returning this enum, so a native report
+/// cannot claim success while denying dependency cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedDisposition {
+    /// Complete native shutdown succeeded and dependency cleanup is permitted.
+    Clean,
+    /// This stop settled cooperatively after `count` earlier callback interruptions,
+    /// and an explicit caller obligation permits dependency cleanup.
+    CleanupPermittedAfterEarlierInterruptions {
+        /// Total callback interruptions observed before shutdown began.
+        count: NonZeroU64,
+    },
+    /// This stop settled cooperatively after `count` earlier callback interruptions,
+    /// and conservative policy disqualifies dependency cleanup.
+    CleanupSkippedAfterEarlierInterruptions {
+        /// Total callback interruptions observed before shutdown began.
+        count: NonZeroU64,
+    },
+    /// Native shutdown failed after cooperative termination that still permits dependency cleanup.
+    FailedWithCleanupPermitted,
+    /// Native termination could not authorize dependency cleanup.
+    Unsettled,
+}
+
+impl ManagedDisposition {
+    /// Whether complete native shutdown succeeded with no earlier interruptions.
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Clean)
+    }
+
+    /// Whether all native dependency users are accounted for so cleanup may run.
+    #[must_use]
+    pub const fn allows_dependency_cleanup(self) -> bool {
+        matches!(
+            self,
+            Self::Clean
+                | Self::CleanupPermittedAfterEarlierInterruptions { .. }
+                | Self::FailedWithCleanupPermitted
+        )
+    }
+
+    /// Whether this stop itself settled cooperatively without stop-time failures.
+    #[must_use]
+    pub(crate) const fn stopped_cooperatively(self) -> bool {
+        matches!(
+            self,
+            Self::Clean
+                | Self::CleanupPermittedAfterEarlierInterruptions { .. }
+                | Self::CleanupSkippedAfterEarlierInterruptions { .. }
+        )
+    }
+}
 
 /// Original typed native report plus its adapter's termination classification.
 /// Classification does not discard native errors, aborted tasks or descendants.
 #[derive(Clone)]
 pub struct SettlementEvidence {
     report: Arc<dyn Any + Send + Sync>,
-    success: bool,
-    cleanup: bool,
+    disposition: ManagedDisposition,
     pub(super) classification_failure: Option<ManagedFailure>,
 }
 
 impl SettlementEvidence {
     pub(super) fn new<R: ManagedSettlement>(report: R) -> Self {
         let report = Arc::new(report);
-        let classified = catch_unwind(AssertUnwindSafe(|| {
-            (report.is_success(), report.allows_dependency_cleanup())
-        }));
-        let (success, cleanup, classification_failure) = match classified {
-            Ok((success, cleanup)) => (success, cleanup, None),
+        let classified = catch_unwind(AssertUnwindSafe(|| report.disposition()));
+        let (disposition, classification_failure) = match classified {
+            Ok(disposition) => (disposition, None),
             Err(payload) => (
-                false,
-                false,
+                ManagedDisposition::Unsettled,
                 Some(ManagedFailure::Panicked(Arc::new(PanicPayload::new(
                     payload,
                 )))),
             ),
         };
         Self {
-            success,
-            cleanup,
+            disposition,
             report,
             classification_failure,
         }
+    }
+
+    /// Exhaustive termination and cleanup classification for this native report.
+    #[must_use]
+    pub fn disposition(&self) -> ManagedDisposition {
+        self.disposition
+    }
+
+    /// Whether complete native shutdown succeeded with no earlier interruptions.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        self.disposition.is_success()
+    }
+
+    /// Whether native settlement permits dependent teardown.
+    #[must_use]
+    pub fn allows_dependency_cleanup(&self) -> bool {
+        self.disposition.allows_dependency_cleanup()
     }
 
     /// Borrow the original adapter report for explicit trusted inspection.
@@ -45,19 +116,20 @@ impl SettlementEvidence {
 }
 
 impl ManagedSettlement for SettlementEvidence {
-    fn is_success(&self) -> bool {
-        self.success
-    }
-    fn allows_dependency_cleanup(&self) -> bool {
-        self.cleanup
+    fn disposition(&self) -> ManagedDisposition {
+        self.disposition
     }
 }
 
 impl fmt::Debug for SettlementEvidence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SettlementEvidence")
-            .field("success", &self.success)
-            .field("allows_dependency_cleanup", &self.cleanup)
+            .field("disposition", &self.disposition)
+            .field("success", &self.is_success())
+            .field(
+                "allows_dependency_cleanup",
+                &self.allows_dependency_cleanup(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -166,15 +238,22 @@ pub struct ManagedOutcome {
 impl ManagedOutcome {
     /// Full managed lifecycle success, not merely waiter completion.
     pub fn is_success(&self) -> bool {
-        self.finished
-            && self.allows_dependency_cleanup()
-            && !self.unexpected_stop
-            && self.failures.is_empty()
-            && matches!(self.initialization, ManagedInitialization::Initialized)
-            && self
-                .settlement
-                .as_ref()
-                .is_some_and(ManagedSettlement::is_success)
+        matches!(
+            self.clean_stop_disposition(),
+            Some(ManagedDisposition::Clean)
+        )
+    }
+
+    pub(crate) fn clean_stop_disposition(&self) -> Option<ManagedDisposition> {
+        if !self.finished
+            || self.unexpected_stop
+            || !self.failures.is_empty()
+            || !matches!(self.initialization, ManagedInitialization::Initialized)
+        {
+            return None;
+        }
+        let disposition = self.settlement.as_ref()?.disposition();
+        disposition.stopped_cooperatively().then_some(disposition)
     }
 
     /// Whether dependency cleanup is permitted by the retained evidence.
@@ -195,7 +274,7 @@ impl ManagedOutcome {
             ) || self
                 .settlement
                 .as_ref()
-                .is_some_and(ManagedSettlement::allows_dependency_cleanup))
+                .is_some_and(SettlementEvidence::allows_dependency_cleanup))
     }
 }
 

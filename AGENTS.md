@@ -159,7 +159,8 @@ Provider meaning, replay, idempotency, fences and reconciliation remain with
 the application. The facade only reexports `batter::outbound_http` behind
 `outbound-http`, selecting the bridge.
 `crates/batter-core/src/lifecycle.rs` and `crates/batter-core/src/lifecycle/` own critical/finite process tasks, readiness
-acknowledgements, shutdown phases, and the separately driven completion report.
+acknowledgements, shutdown phases, exhaustive `ManagedDisposition` settlement,
+`outcome.rs`'s exhaustive `ShutdownOutcome` classification, and the separately driven completion report.
 `crates/batter-core/src/startup.rs` and `startup/` own initialization, failure cleanup
 and transfer to the running driver.
 `crates/batter-core/src/periodic.rs` and `periodic/` own the one serial schedule,
@@ -228,7 +229,9 @@ through Runledger's `JobInvocation` hook; the worker ends that signal in
 `runledger-runtime/src/worker/invocation.rs`.
 Its `native` module reexports `runledger-core`, `runledger-postgres`,
 `runledger-runtime` and, behind `test-support`, `runledger-test-support`, as the
-native packages themselves; `register_in` remains the protected path.
+native packages themselves; `register_in` remains the conservative protected path,
+and `low_level.rs` exposes `register_in_assuming_owned_callbacks` (backed by
+`runledger-runtime/src/low_level.rs`) when the root explicitly promises callback work ownership.
 `crates/batter-runlimit/src/quota.rs` owns native atomic quota-before-work execution;
 `http.rs` owns authenticated quota-before-body assembly and
 `http/test_client.rs` its `RouterClient`-backed test transport; `maintenance.rs` owns the

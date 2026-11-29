@@ -42,7 +42,7 @@ pub type DriverOutcome = Result<SharedShutdownReport, Arc<JoinError>>;
 /// ```
 #[derive(Debug, Clone)]
 pub struct ShutdownSuccess {
-    report: SharedShutdownReport,
+    pub(super) report: SharedShutdownReport,
 }
 
 impl ShutdownSuccess {
@@ -100,10 +100,10 @@ impl std::error::Error for ShutdownFailure {
 /// # }
 /// ```
 pub fn check_shutdown(outcome: DriverOutcome) -> Result<(), ShutdownFailure> {
-    classify_shutdown(outcome).map(|_| ())
+    into_checked(outcome).map(|_| ())
 }
 
-fn classify_shutdown(outcome: DriverOutcome) -> Result<ShutdownSuccess, ShutdownFailure> {
+fn into_checked(outcome: DriverOutcome) -> Result<ShutdownSuccess, ShutdownFailure> {
     match outcome {
         Ok(report) if report.is_success() => Ok(ShutdownSuccess { report }),
         Ok(report) => Err(ShutdownFailure::Report(report)),
@@ -182,7 +182,7 @@ fn classify_shutdown(outcome: DriverOutcome) -> Result<ShutdownSuccess, Shutdown
 /// ```
 #[derive(Debug, Clone)]
 #[must_use = "inspect the report for failures and incomplete cleanup"]
-pub struct SharedShutdownReport(Arc<ShutdownReport>);
+pub struct SharedShutdownReport(pub(super) Arc<ShutdownReport>);
 
 impl Deref for SharedShutdownReport {
     type Target = ShutdownReport;
@@ -224,7 +224,7 @@ impl SupervisorObserver {
     /// Panics if the completion monitor is dropped before publication; see
     /// [`Self::wait_report`].
     pub async fn wait_checked(&self) -> Result<ShutdownSuccess, ShutdownFailure> {
-        classify_shutdown(self.wait_report().await)
+        into_checked(self.wait_report().await)
     }
 
     /// Wait for the raw result when an application deliberately classifies it.
@@ -303,7 +303,7 @@ impl SupervisorObserver {
 /// ```
 #[must_use = "retain the process owner and decide whether to approve readiness"]
 pub struct UnapprovedSupervisor {
-    running: RunningSupervisor,
+    pub(super) running: RunningSupervisor,
     approval: ReadinessApproval,
 }
 
@@ -426,12 +426,12 @@ impl UnapprovedSupervisor {
 #[derive(Clone)]
 #[must_use = "retain the running owner; dropping the last owner requests shutdown"]
 pub struct RunningSupervisor {
-    owner: Arc<DriverOwner>,
-    observer: SupervisorObserver,
+    pub(super) owner: Arc<DriverOwner>,
+    pub(super) observer: SupervisorObserver,
 }
 
-struct DriverOwner {
-    handle: ShutdownHandle,
+pub(super) struct DriverOwner {
+    pub(super) handle: ShutdownHandle,
 }
 
 impl Drop for DriverOwner {

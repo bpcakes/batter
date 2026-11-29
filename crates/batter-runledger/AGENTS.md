@@ -10,7 +10,8 @@ ownership, durable job outcomes, registry/catalog policy and database provisioni
 
 ## Key entrypoints
 
-- `src/lib.rs`: inert registration, startup observation, stop propagation and native report.
+- `src/lib.rs`: inert conservative registration (`register_in`), startup observation, stop propagation and native report.
+- `src/low_level.rs`: explicit root callback-ownership escape hatch (`register_in_assuming_owned_callbacks`, `register_assuming_owned_callbacks`) with no crate-root alias.
 - `src/lib.rs`: opaque `run_atomic` composition without native connection exposure.
 - `src/lib.rs`: the `native` module reexporting `runledger-core`, `runledger-postgres`,
   `runledger-runtime` and, behind `test-support`, `runledger-test-support`.
@@ -43,9 +44,11 @@ validation, without awaiting before managed transfer. Never use a durable startu
 witness. Native stop must drain peers before full settlement, and use the parent's
 original timestamp. Preserve the original native report and conservative dependency
 cleanup classification. Do not install tracing subscribers or print error contents.
-NativeReport owns RuntimeSettlement and derives cleanup authority from its
+NativeReport owns RuntimeSettlement and derives `ManagedDisposition` from its
 unforgeable variants; never restore caller-writable report fields or reclassify
-borrowed evidence. Schema verification owns its read-only transaction and returns
+borrowed evidence. Keep `register_in` conservative after earlier callback
+interruptions, and keep `low_level::register_in_assuming_owned_callbacks` out of
+the crate root with its callback-ownership obligations explicit. Schema verification owns its read-only transaction and returns
 snapshot evidence; never restore borrowed session/transaction views.
 `run_atomic` owns disposition and consumes the intent phase before queue operations.
 It uses Batter's SQLx foundation and only releases outputs after acknowledgement.

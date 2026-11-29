@@ -15,6 +15,8 @@ Generic runtime for durable execution: worker loop, scheduler loop, lease reaper
   boundary; observers and dead-letter hooks share it.
 - `src/settlement.rs` and `src/settlement/`: native descendant registration, shared
   join observation, callback interruption evidence and cleanup eligibility.
+- `src/low_level.rs`: `classify_assuming_owned_callbacks`, the explicit caller-obligation
+  boundary permitting cleanup when historical callback interruptions are the sole blocker.
 - `src/shutdown_signal.rs` and `src/shutdown_signal/owner.rs`: guarded external
   stop input, signal provenance, typed error/panic evidence, and separate
   polling/destruction containment.
@@ -65,6 +67,11 @@ Generic runtime for durable execution: worker loop, scheduler loop, lease reaper
   cleanup is gated on consuming `classify()` and its unforgeable permit.
   `RuntimeSettlement` has distinct opaque `Clean`, `StoppedWithFailures`, and
   `Unsettled` payloads. Only the first two can yield one owned cleanup permit.
+  Default `RuntimeShutdownReport::classify` keeps `prior_callback_interruptions > 0`
+  `Unsettled`; only `low_level::classify_assuming_owned_callbacks` may issue
+  `StoppedWithFailures` for historical interruptions, and drain-time loop,
+  descendant and signal failures must always take precedence over
+  `EarlierCallbackInterruptions` in `failure()`.
   Retained reports are borrowed for diagnostics and cannot be recovered for
   reclassification. Boolean projections are crate-private diagnostics only.
 - The terminal owner must produce either final or explicitly interrupted

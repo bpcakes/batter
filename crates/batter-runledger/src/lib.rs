@@ -6,9 +6,14 @@
 //! dependency health and explicit application approval remain separate. No durable
 //! startup control job, termination gate or application report channel is required.
 //! After startup transfers the running owner, await
-//! [`batter_core::lifecycle::RunningSupervisor::wait_checked`] for the complete
-//! managed settlement and process cleanup classification. A native settlement
-//! cannot by itself prove remote effects or arbitrary detached work stopped.
+//! [`batter_core::lifecycle::RunningSupervisor::wait_checked`] (or
+//! [`batter_core::lifecycle::RunningSupervisor::wait_outcome`] to distinguish a
+//! clean stop after earlier callback interruptions from a failed stop) for the
+//! complete managed settlement and process cleanup classification. A native
+//! settlement cannot by itself prove remote effects or arbitrary detached work
+//! stopped; applications whose callbacks own all their work may opt into
+//! [`low_level::register_in_assuming_owned_callbacks`] at the root so dependency
+//! cleanup still runs after earlier callback interruptions.
 //!
 //! [`PhasedJob`] owns handler work/finalization with borrowed execution services.
 //! Its required failure classifier receives complete phase evidence.
@@ -55,6 +60,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod low_level;
 mod phased_handler;
 mod phases;
 #[cfg(feature = "test-support")]
@@ -69,7 +75,7 @@ use phases::job_phases;
 
 use batter_core::{
     BoxError, RegistrationError,
-    lifecycle::{ManagedComponent, ManagedSettlement, Supervisor},
+    lifecycle::{ManagedComponent, ManagedDisposition, ManagedSettlement, Supervisor},
     operation::OperationContext,
     registration::{Registration, RegistrationTarget},
 };
@@ -211,17 +217,46 @@ impl NativeReport {
     pub fn settlement(&self) -> &RuntimeSettlement {
         &self.settlement
     }
+
+    /// Exhaustive managed termination and cleanup disposition derived solely
+    /// from [`Self::settlement`].
+    #[must_use]
+    pub fn disposition(&self) -> ManagedDisposition {
+        match &self.settlement {
+            RuntimeSettlement::Clean(_) => ManagedDisposition::Clean,
+            RuntimeSettlement::StoppedWithFailures(stopped) => {
+                if let Some(count) = stopped.report().clean_stop_earlier_interruptions() {
+                    ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count }
+                } else {
+                    ManagedDisposition::FailedWithCleanupPermitted
+                }
+            }
+            RuntimeSettlement::Unsettled(unsettled) => {
+                if let Some(count) = unsettled.report().clean_stop_earlier_interruptions() {
+                    ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count }
+                } else {
+                    ManagedDisposition::Unsettled
+                }
+            }
+        }
+    }
+
+    /// Whether complete native shutdown succeeded with no earlier interruptions.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        self.disposition().is_success()
+    }
+
+    /// Whether [`Self::settlement`] permits dependency cleanup.
+    #[must_use]
+    pub fn allows_dependency_cleanup(&self) -> bool {
+        self.disposition().allows_dependency_cleanup()
+    }
 }
 
 impl ManagedSettlement for NativeReport {
-    fn is_success(&self) -> bool {
-        matches!(self.settlement, RuntimeSettlement::Clean(_))
-    }
-    fn allows_dependency_cleanup(&self) -> bool {
-        matches!(
-            self.settlement,
-            RuntimeSettlement::Clean(_) | RuntimeSettlement::StoppedWithFailures(_)
-        )
+    fn disposition(&self) -> ManagedDisposition {
+        NativeReport::disposition(self)
     }
 }
 
@@ -247,13 +282,25 @@ impl ManagedSettlement for NativeReport {
 /// batter_runledger::register(process, "worker", context, move || Ok(live)).unwrap();
 /// # }
 /// ```
+/// The caller-obligation registration helpers live only in [`low_level`], with
+/// no crate-root alias:
+///
+/// ```compile_fail,E0425
+/// let _ = batter_runledger::register_in_assuming_owned_callbacks;
+/// ```
 pub fn register(
     process: &mut Supervisor,
     name: &'static str,
     startup: OperationContext,
     prepared: PreparedSupervisor,
 ) -> Result<(), RegistrationError> {
-    register_impl(process.registration(), name, startup, prepared)
+    register_impl(
+        process.registration(),
+        name,
+        startup,
+        prepared,
+        CallbackCleanupPolicy::Conservative,
+    )
 }
 
 /// Register owned native preparation through constrained registration authority.
@@ -291,14 +338,27 @@ pub fn register_in<T: RegistrationTarget + ?Sized>(
     startup: OperationContext,
     prepared: PreparedSupervisor,
 ) -> Result<(), RegistrationError> {
-    register_impl(target.registration(), name, startup, prepared)
+    register_impl(
+        target.registration(),
+        name,
+        startup,
+        prepared,
+        CallbackCleanupPolicy::Conservative,
+    )
 }
 
-fn register_impl(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CallbackCleanupPolicy {
+    Conservative,
+    AssumeOwnedCallbacks,
+}
+
+pub(crate) fn register_impl(
     mut registration: Registration<'_>,
     name: &'static str,
     startup: OperationContext,
     prepared: PreparedSupervisor,
+    policy: CallbackCleanupPolicy,
 ) -> Result<(), RegistrationError> {
     registration.register_managed(name, startup, move |budget| {
         let budget = RuntimeShutdownBudget::new(budget.graceful(), budget.abort())?;
@@ -319,6 +379,7 @@ fn register_impl(
                 inner: Box::pin(
                     native.run_until_shutdown_report(RuntimeShutdownSignal::pending(), budget),
                 ),
+                policy,
             },
         ))
     })
@@ -328,12 +389,19 @@ fn register_impl(
 // An async mapping with an owned await temporary could drop it before transfer.
 struct ReportFuture<F> {
     inner: Pin<Box<F>>,
+    policy: CallbackCleanupPolicy,
 }
 impl<F: Future<Output = RuntimeShutdownReport>> Future for ReportFuture<F> {
     type Output = NativeReport;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let policy = self.policy;
         self.inner.as_mut().poll(cx).map(|native| NativeReport {
-            settlement: native.classify(),
+            settlement: match policy {
+                CallbackCleanupPolicy::Conservative => native.classify(),
+                CallbackCleanupPolicy::AssumeOwnedCallbacks => {
+                    runledger_runtime::low_level::classify_assuming_owned_callbacks(native)
+                }
+            },
         })
     }
 }

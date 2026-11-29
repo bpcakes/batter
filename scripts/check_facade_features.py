@@ -214,10 +214,12 @@ def facade_source(selected: tuple[str, ...]) -> str:
     if chosen & ({"sqlx", "sqlx-test-support"} | RUNLEDGER_SELECTORS):
         lines.insert(1, "use batter::sqlx::{PgLease, PgAtomicScope, PgReadOnlySnapshot, run_atomic, pool_in};")
     if chosen & RUNLEDGER_SELECTORS:
+        lines.insert(1, "use batter::runledger::low_level::{register_assuming_owned_callbacks, register_in_assuming_owned_callbacks};")
         lines.insert(1, "use batter::runledger::{PhasedJob, PhasedJobHandler, PhasedJobFailure, JobWork, JobFinalization, JobPhasesRejection, NativeReport, register_in, PgIntentScope, PgQueueScope, run_atomic as run_runledger_atomic};")
         lines.insert(1, "use batter::runledger::native::core::jobs::{JobHandler, JobType};")
         lines.insert(1, "use batter::runledger::native::postgres::jobs::{JobEnqueue, JobEnqueueIntent};")
         lines.insert(1, "use batter::runledger::native::postgres::{MIGRATOR, migrate_after_idempotency_cutover};")
+        lines.insert(1, "use batter::runledger::native::runtime::low_level::classify_assuming_owned_callbacks;")
         lines.insert(1, "use batter::runledger::native::runtime::{PreparedSupervisor, Supervisor, catalog::JobCatalog, config::JobsConfig, registry::JobRegistry};")
     if "runledger-test-support" in chosen:
         lines.insert(1, "use batter::runledger::native::test_support::{EphemeralDatabase, create_ephemeral_database};")
@@ -459,6 +461,8 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "const _: fn(batter::runledger::JobPhasesRejection) = |_: batter_runledger::JobPhasesRejection| {};",
             "const _: fn(batter::runledger::native::core::jobs::JobInvocation) = |_: runledger_core::jobs::JobInvocation| {};",
             "fn protected_registration(target: &mut batter::startup::ProtectedStartupScope, context: OperationContext, prepared: runledger_runtime::PreparedSupervisor) -> Result<(), batter::RegistrationError> { batter::runledger::register_in(target, \"worker\", context, prepared) }",
+            "fn assumed_owned_registration(target: &mut batter::startup::ProtectedStartupScope, context: OperationContext, prepared: runledger_runtime::PreparedSupervisor) -> Result<(), batter::RegistrationError> { batter::runledger::low_level::register_in_assuming_owned_callbacks(target, \"worker\", context, prepared) }",
+            "fn native_assumed_owned(report: runledger_runtime::RuntimeShutdownReport) -> runledger_runtime::RuntimeSettlement { batter::runledger::native::runtime::low_level::classify_assuming_owned_callbacks(report) }",
             # The native namespaces must be the native packages, not copies.
             "const _: fn(batter::runledger::native::core::jobs::JobType<'static>) = |_: runledger_core::jobs::JobType<'static>| {};",
             "const _: fn(batter::runledger::native::postgres::SchemaCompatibilitySnapshot) = |_: runledger_postgres::SchemaCompatibilitySnapshot| {};",
@@ -563,11 +567,11 @@ def run_checked_completion_case(cargo: list[str], host: str, root_lock: bytes,
                  "--target-dir", str(target)], case, timeout=900,
     )
     result = re.search(
-        r"(?m)^test result: ok\. (8) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+        r"(?m)^test result: ok\. (9) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
         test_output,
     )
     if not result:
-        raise RuntimeError("checked completion external consumer did not run all eight tests")
+        raise RuntimeError("checked completion external consumer did not run all nine tests")
 
     negatives = [
         (
@@ -576,6 +580,20 @@ def run_checked_completion_case(cargo: list[str], host: str, root_lock: bytes,
             "fn forge(report: SharedShutdownReport) -> ShutdownSuccess {\n"
             "    ShutdownSuccess { report }\n}\nfn main() {}\n",
             ("error[E0451]", "field `report`"),
+        ),
+        (
+            "private-cleaned-earlier-interruptions",
+            "use batter::lifecycle::{CleanedUpAfterEarlierInterruptions, SharedShutdownReport};\n"
+            "fn forge(report: SharedShutdownReport, interruptions: std::num::NonZeroU64) -> CleanedUpAfterEarlierInterruptions {\n"
+            "    CleanedUpAfterEarlierInterruptions { report, interruptions }\n}\nfn main() {}\n",
+            ("error[E0451]", "fields `report` and `interruptions`"),
+        ),
+        (
+            "private-skipped-earlier-interruptions",
+            "use batter::lifecycle::{CleanupSkippedAfterEarlierInterruptions, SharedShutdownReport};\n"
+            "fn forge(report: SharedShutdownReport, interruptions: std::num::NonZeroU64) -> CleanupSkippedAfterEarlierInterruptions {\n"
+            "    CleanupSkippedAfterEarlierInterruptions { report, interruptions }\n}\nfn main() {}\n",
+            ("error[E0451]", "fields `report` and `interruptions`"),
         ),
         (
             "raw-discard",
@@ -600,7 +618,7 @@ def run_checked_completion_case(cargo: list[str], host: str, root_lock: bytes,
             raise RuntimeError(f"checked completion {label} did not fail at the intended API")
     if (ROOT / "Cargo.lock").read_bytes() != root_lock:
         raise RuntimeError("repository Cargo.lock changed during checked completion consumer checks")
-    print(f"facade checked completion: {result.group(1)} external runtime tests and two negative controls passed", flush=True)
+    print(f"facade checked completion: {result.group(1)} external runtime tests and four negative controls passed", flush=True)
 
 
 COMPOSED_FEATURES = ("axum", "runlimit-memory", "sqlx")

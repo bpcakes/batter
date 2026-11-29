@@ -8,6 +8,99 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- **Breaking:** replace `ManagedSettlement::is_success` and
+  `ManagedSettlement::allows_dependency_cleanup` with one exhaustive
+  `ManagedSettlement::disposition() -> ManagedDisposition`, add exhaustive
+  `ShutdownOutcome` classification, and add the explicit root escape hatch
+  `batter::runledger::low_level::register_in_assuming_owned_callbacks`
+  (`batter-32o6`;
+  [ADR-010 assessment](docs/evidence/api-assessments/native-runtime.md#shutdown-after-earlier-callback-interruptions-batter-32o6)).
+  `ManagedSettlement` previously split native settlement into two booleans,
+  leaving `(true, false)` representable and erasing whether cleanup was skipped
+  or permitted after historical callback interruptions before shutdown began.
+  `ManagedDisposition` (`Clean`,
+  `CleanupPermittedAfterEarlierInterruptions { count }`,
+  `CleanupSkippedAfterEarlierInterruptions { count }`,
+  `FailedWithCleanupPermitted`, `Unsettled`) replaces both trait methods
+  without deprecated shims; `ManagedOutcome` and `batter_runledger::NativeReport`
+  expose `disposition()` alongside retained `is_success()` and
+  `allows_dependency_cleanup()` helpers.
+
+  `batter::lifecycle::ShutdownOutcome` (`Clean(ShutdownSuccess)`,
+  `CleanedUpAfterEarlierInterruptions(CleanedUpAfterEarlierInterruptions)`,
+  `CleanupSkippedAfterEarlierInterruptions(CleanupSkippedAfterEarlierInterruptions)`,
+  `Failed(ShutdownFailure)`) lets callers distinguish a clean requested stop
+  after earlier job-callback interruptions from every failed stop through one
+  exhaustive match (`RunningSupervisor::wait_outcome`, `shutdown_outcome`,
+  `SupervisorObserver::wait_outcome`, `UnapprovedSupervisor::{wait_outcome,
+  shutdown_outcome}`, `classify_shutdown`, `ShutdownReport::into_outcome`,
+  `SharedShutdownReport::classify`, and `ServiceOutcome::shutdown_outcome`),
+  without reading `ShutdownReport` fields or conflating skipped and completed
+  dependency cleanup. `wait_checked`, `shutdown_checked`, and
+  `ShutdownReport::is_success` stay `Err` / `false` for both
+  earlier-interruption variants. Default `batter::runledger::register_in` stays
+  conservative and skips registered finalizers after earlier callback
+  interruptions; roots whose main handlers, dead-letter hooks, lifecycle
+  observers, and `JobInvocation::on_end` hooks/wakers detach no shared-resource
+  work can opt in explicitly via
+  `batter::runledger::low_level::register_in_assuming_owned_callbacks` (or
+  `runledger_runtime::low_level::classify_assuming_owned_callbacks`).
+
+  ```rust,ignore
+  // Before: two boolean trait methods on `ManagedSettlement`.
+  impl ManagedSettlement for AdapterReport {
+      fn is_success(&self) -> bool {
+          self.clean
+      }
+      fn allows_dependency_cleanup(&self) -> bool {
+          self.settled
+      }
+  }
+
+  // After: one exhaustive `ManagedDisposition`.
+  use batter::lifecycle::{ManagedDisposition, ManagedSettlement};
+
+  impl ManagedSettlement for AdapterReport {
+      fn disposition(&self) -> ManagedDisposition {
+          match (self.clean, self.settled) {
+              (true, _) => ManagedDisposition::Clean,
+              (false, true) => ManagedDisposition::FailedWithCleanupPermitted,
+              (false, false) => ManagedDisposition::Unsettled,
+          }
+      }
+  }
+  ```
+
+  **Breaking:** `runledger_runtime::RuntimeShutdownReport::failure()`
+  (re-exported at `batter::runledger::native::runtime`) now reports a
+  drain-time loop, descendant, or signal failure ahead of
+  `RuntimeShutdownFailure::EarlierCallbackInterruptions` when `cause()` is
+  `RuntimeShutdownCause::Requested` (`batter-32o6`). Earlier versions checked
+  `prior_callback_interruptions > 0` before `triggering_failure()`, masking a
+  `LoopJoin`, `DescendantJoin`, or `SignalPanicked` that occurred during a
+  requested stop. Cleanup remains denied in both cases. Separately, a managed
+  component that initialized and settled cooperatively with earlier callback
+  interruptions now records `TaskOutcome::Stopped` rather than
+  `TaskOutcome::Failed` on its direct wrapper task, so Batter no longer emits
+  the `"supervised task exited with error"` `WARN` event for that clean drain
+  while `ShutdownReport::is_success()` remains `false`.
+
+  ```rust,ignore
+  // Requested stop with `prior_callback_interruptions() == 1` and a worker loop
+  // join failure during drain:
+  // Before:
+  assert!(matches!(
+      report.failure(),
+      Some(RuntimeShutdownFailure::EarlierCallbackInterruptions { count: 1 })
+  ));
+
+  // After:
+  assert!(matches!(
+      report.failure(),
+      Some(RuntimeShutdownFailure::LoopJoin { loop_kind: RuntimeLoopKind::Worker, .. })
+  ));
+  ```
+
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the
   `KeyHasher` as its third argument, and the subject selector receives a
   `SubjectDeriver` for the policy it checks instead of `&L::Policy` and
@@ -120,6 +213,7 @@ contracts, capability facts and validation history.
   admission as `AttemptError::Admission(CheckError::InvalidSchema(_))`.
   `migrate` returns `runlimit_postgres::MigrateError`, and each limiter
   transaction costs one more round trip for the check and pin.
+
 - **Breaking:** require a validated `PgSessionTimeouts` in
   `PgSessionProfile::new` and remove `PgSessionProfile::with_timeouts`
   (`batter-ndpi`;

@@ -1,6 +1,6 @@
 use crate::{
     PanicPayload,
-    lifecycle::{ShutdownFailure, ShutdownSuccess},
+    lifecycle::{ShutdownFailure, ShutdownOutcome, ShutdownSuccess},
     startup::{InitializationError, StartupError},
 };
 use std::{fmt, sync::Arc};
@@ -14,6 +14,19 @@ pub enum ServiceOutcome<E> {
     Shutdown(Result<ShutdownSuccess, ShutdownFailure>),
     /// The outer service driver terminated without publishing an outcome.
     Coordinator(Arc<JoinError>),
+}
+
+impl<E> ServiceOutcome<E> {
+    /// Classify a completed running-driver shutdown into an exhaustive
+    /// [`ShutdownOutcome`], or return `None` for startup or outer coordinator
+    /// failures.
+    #[must_use]
+    pub fn shutdown_outcome(&self) -> Option<ShutdownOutcome> {
+        match self {
+            Self::Shutdown(result) => Some(ShutdownOutcome::from_checked(result.clone())),
+            Self::StartupFailed(_) | Self::Coordinator(_) => None,
+        }
+    }
 }
 
 impl<E> fmt::Debug for ServiceOutcome<E> {

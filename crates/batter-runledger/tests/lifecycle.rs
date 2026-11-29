@@ -3,10 +3,17 @@
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use batter_core::{
     cleanup::CleanupBudget,
-    lifecycle::{ManagedSettlement, Readiness, ShutdownBudget, Supervisor},
+    lifecycle::{
+        ManagedDisposition, ManagedSettlement, Readiness, ShutdownBudget, ShutdownOutcome,
+        Supervisor,
+    },
     operation::OperationContext,
 };
-use batter_runledger::{NativeReport, register, register_in};
+use batter_runledger::{
+    NativeReport,
+    low_level::{register_assuming_owned_callbacks, register_in_assuming_owned_callbacks},
+    register, register_in,
+};
 use runledger_runtime::{config::JobsConfig, registry::JobRegistry};
 use sqlx::postgres::PgPoolOptions;
 use std::{
@@ -150,7 +157,7 @@ async fn rejected_registration_and_unstarted_drop_never_build_native_work() {
     tokio::task::yield_now().await;
     let runtime = tokio::runtime::Handle::current();
     let before = runtime.metrics().num_alive_tasks();
-    let prepare = || {
+    let prepare = move || {
         runledger_runtime::Supervisor::builder(&pool, config())
             .unwrap()
             .with_registry(JobRegistry::new())
@@ -217,4 +224,63 @@ async fn native_validation_failure_keeps_original_error_and_runs_dependency_clea
     ));
     assert!(pool.is_closed());
     assert!(report.cleanup.is_success());
+}
+
+#[tokio::test(start_paused = true)]
+async fn assumed_owned_callbacks_registration_stays_inert_validated_and_clean_without_interruptions()
+ {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+        .unwrap();
+    pool.close().await;
+    tokio::task::yield_now().await;
+    let runtime = tokio::runtime::Handle::current();
+    let before = runtime.metrics().num_alive_tasks();
+    let prepare = move || {
+        runledger_runtime::Supervisor::builder(&pool, config())
+            .unwrap()
+            .with_registry(JobRegistry::new())
+            .disable_scheduler()
+            .disable_reaper()
+            .prepare()
+            .unwrap()
+    };
+
+    let mut invalid = process();
+    assert!(register_assuming_owned_callbacks(&mut invalid, "", context(), prepare()).is_err());
+    tokio::task::yield_now().await;
+    assert_eq!(runtime.metrics().num_alive_tasks(), before);
+
+    let starting = batter_core::startup::Startup::protected(
+        process(),
+        context(),
+        CleanupBudget::new(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap(),
+        async move |scope| {
+            register_in_assuming_owned_callbacks(scope, "native", context(), prepare())?;
+            Ok::<(), batter_core::startup::ApplicationError>(())
+        },
+    )
+    .start();
+    let running = starting.finish().await.unwrap();
+    running.status().wait_ready().await.unwrap();
+    let ShutdownOutcome::Clean(success) = running.shutdown_outcome().await else {
+        panic!("interruption-free stop must remain ShutdownOutcome::Clean");
+    };
+    let native = success.report().managed[0]
+        .outcome
+        .settlement
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<NativeReport>()
+        .unwrap();
+    assert_eq!(native.disposition(), ManagedDisposition::Clean);
+    assert_eq!(
+        <NativeReport as ManagedSettlement>::disposition(native),
+        ManagedDisposition::Clean
+    );
 }

@@ -346,14 +346,11 @@ fn skipped_cleanup_is_counted_once_when_capture_destruction_panics() {
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_duration_uses_native_clock_tightened_after_drain_starts() {
-    use batter_core::lifecycle::{ManagedComponent, ManagedSettlement};
+    use batter_core::lifecycle::{ManagedComponent, ManagedDisposition, ManagedSettlement};
     struct Settled;
     impl ManagedSettlement for Settled {
-        fn is_success(&self) -> bool {
-            true
-        }
-        fn allows_dependency_cleanup(&self) -> bool {
-            true
+        fn disposition(&self) -> ManagedDisposition {
+            ManagedDisposition::Clean
         }
     }
 

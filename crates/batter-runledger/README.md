@@ -12,10 +12,19 @@ does not enqueue a control job. The native driver and its settlement report surv
 direct waiter abortion; Batter uses that evidence before dependency finalization.
 `NativeReport` owns the native consuming `RuntimeSettlement` classification.
 Its `native()` accessor preserves all original outcomes and unresolved descendants;
-`settlement()` borrows the unforgeable classification. Only `Clean` reports
+`settlement()` borrows the unforgeable classification and `disposition()` maps it
+to `batter_core::lifecycle::ManagedDisposition`. Only `Clean` reports
 success, and `Unsettled` never authorizes dependency cleanup.
-The exact `register(&mut Supervisor, ...)` signature remains available for
-lower-level consumers; both names enter the same native ownership path.
+Default `register_in` (and `register(&mut Supervisor, ...)`) stays conservative
+after historical callback interruptions, skipping dependency cleanup and
+reporting `ShutdownOutcome::CleanupSkippedAfterEarlierInterruptions` on a clean
+requested stop. Application roots whose main handlers, `on_dead_letter` hooks,
+`JobLifecycleObserver` callbacks, and `JobInvocation::on_end` hooks or custom
+wakers detach no work accessing shared dependencies may opt into
+`low_level::register_in_assuming_owned_callbacks` (or
+`low_level::register_assuming_owned_callbacks`), which runs registered
+finalizers and reports `ShutdownOutcome::CleanedUpAfterEarlierInterruptions`
+while still skipping cleanup on any active stop failure.
 
 For feature handlers with work and finalization, implement `PhasedJobHandler`
 and register `PhasedJob::new(handler, reserve)?`. Work receives `JobWork`;

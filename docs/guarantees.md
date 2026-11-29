@@ -696,6 +696,28 @@ Legacy `shutdown`, raw `shutdown_report`, and dropping the last owner also reque
 shutdown. Cancelling a waiter leaves cleanup owned by the coordinator while its
 Tokio runtime remains alive.
 
+Owned-driver `wait_outcome` and `shutdown_outcome`, observer `wait_outcome`,
+`classify_shutdown`, `ShutdownReport::into_outcome`,
+`SharedShutdownReport::classify`, and `ServiceOutcome::shutdown_outcome` return
+the exhaustive `#[must_use] ShutdownOutcome`: `Clean(ShutdownSuccess)`,
+`CleanedUpAfterEarlierInterruptions(CleanedUpAfterEarlierInterruptions)`,
+`CleanupSkippedAfterEarlierInterruptions(CleanupSkippedAfterEarlierInterruptions)`,
+or `Failed(ShutdownFailure)`. Both earlier-interruption witnesses have private
+fields and expose `count() -> NonZeroU64` plus the retained report. They arise
+only when `cause == ShutdownCause::Requested`, no direct or finite task failed,
+was force-cancelled, had abort requested or remained unjoined, every managed
+component initialized cleanly and settled cooperatively without stop-callback
+failures, and at least one managed component reported historical callback
+interruptions before shutdown began. When every component permitted dependency
+cleanup and every registered finalizer succeeded, the outcome is
+`CleanedUpAfterEarlierInterruptions`; when any managed component conservatively
+disqualified cleanup for those earlier interruptions and no other fault occurred,
+registered finalizers are skipped and the outcome is
+`CleanupSkippedAfterEarlierInterruptions`. `wait_checked`, `shutdown_checked`,
+and `ShutdownReport::is_success` remain `Err` / `false` for both variants, and
+the two variants stay distinct so one match arm cannot conflate closed
+dependencies with skipped finalizers.
+
 Legacy `wait`/`shutdown` signatures remain for source compatibility. Explicit
 `wait_report`/`shutdown_report` return the same raw
 `Result<SharedShutdownReport, Arc<JoinError>>` for deliberate classification.
@@ -800,10 +822,35 @@ startup and its registered cleanup. Adapter tests include compile-fail controls
 for live supervisors and closures, plus runtime task-count observations.
 
 `ShutdownReport.managed` freezes each component's observed initialization,
-original typed native report, additional failures and pending settlement at the
-end of bounded observation. Wrapper abortion cannot discard the only native driver.
+original typed native report, `ManagedDisposition`, additional failures and pending settlement at the
+end of bounded observation. `ManagedSettlement::disposition` classifies native
+settlement into one exhaustive `ManagedDisposition` (`Clean`,
+`CleanupPermittedAfterEarlierInterruptions { count }`,
+`CleanupSkippedAfterEarlierInterruptions { count }`,
+`FailedWithCleanupPermitted`, or `Unsettled`), without separate boolean methods.
+A managed component that initialized and settled into `Clean` or either
+earlier-interruption disposition completes its direct wrapper task as
+`TaskOutcome::Stopped`, keeping active `ProcessScope` child admission open
+during drain and stopping `PeriodicShutdown::SupportThroughDrain` components
+cooperatively before cleanup runs or is skipped. Wrapper abortion cannot discard the only native driver.
 Any pending settlement, native refusal of cooperative dependency release, or
-panic prevents finalizer execution. A component observer can retain a late report;
+panic prevents finalizer execution. Default `batter_runledger::register_in`
+classifies historical callback interruptions through
+`RuntimeShutdownReport::classify` as `Unsettled`
+(`CleanupSkippedAfterEarlierInterruptions`). Application roots whose main job
+handlers, `on_dead_letter` hooks, `JobLifecycleObserver` callbacks, and
+`JobInvocation::on_end` hooks or custom wakers detach no work accessing shared
+dependencies can opt in explicitly via
+`batter_runledger::low_level::register_in_assuming_owned_callbacks` (backed by
+`runledger_runtime::low_level::classify_assuming_owned_callbacks`), which
+yields `RuntimeSettlement::StoppedWithFailures` carrying a cleanup permit and
+`EarlierCallbackInterruptions { count }`
+(`CleanupPermittedAfterEarlierInterruptions`) only when those prior
+interruptions are the sole cleanup blocker; stop-time callback interruptions,
+signal panics, failed loop or descendant joins, abort timeouts and interrupted
+settlement still deny cleanup (`Unsettled`). On `RuntimeShutdownCause::Requested`,
+`RuntimeShutdownReport::failure()` orders drain-time loop, descendant and signal
+failures ahead of `EarlierCallbackInterruptions`. A component observer can retain a late report;
 it never changes the frozen process outcome or runs skipped finalizers afterward.
 Original initialization errors, polling/destruction panics and later native reports
 coexist. Every caught stop-callback panic is published before waiting for native
@@ -1725,7 +1772,11 @@ source or panic payload is automatically included in tracing fields.
 Dropping CleanupStack does NOT call the hooks. It emits a count-only warning.
 Skipping or dropping a hook still drops its captured values using their native
 Rust Drop behavior; it does not keep resources alive indefinitely or suppress
-those types' own destruction protocols.
+those types' own destruction protocols. Skipped hooks are never handed back in
+`SharedShutdownReport`: the report is shared behind `Arc` across owners and
+observers while finalizer factories are single-use, and post-report caller
+execution would bypass LIFO deadlines, `SupportThroughDrain` stopping, service
+completion diagnostics and conservative skip safety.
 Dropping close mid-flight aborts its local task but cannot await completion or
 return a report. Shutdown/readiness, resource acquisition, and cleanup are not
 interruptibility-masked like a full managed effect runtime.

@@ -43,7 +43,11 @@ impl std::fmt::Debug for RuntimeCallbackFailure {
     }
 }
 use crate::{RuntimeError, RuntimeLoopExit, RuntimeShutdownSignalError};
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{task::JoinError, time::Instant};
 
 mod failure;
@@ -567,6 +571,23 @@ impl RuntimeShutdownReport {
         self.prior_callback_interruptions
     }
 
+    /// Returns the nonzero count of earlier callback interruptions when this stop
+    /// itself settled cleanly and those earlier interruptions are the sole reason
+    /// the report is not [`RuntimeSettlement::Clean`].
+    #[must_use]
+    pub fn clean_stop_earlier_interruptions(&self) -> Option<NonZeroU64> {
+        let count = NonZeroU64::new(self.prior_callback_interruptions)?;
+        let stop_succeeded = matches!(self.cause, RuntimeShutdownCause::Requested)
+            && matches!(self.settlement, RuntimeShutdownSettlement::Settled)
+            && self.deadline_error().is_none()
+            && self.signal_error().is_none()
+            && self.signal_panic().is_none()
+            && self.callback_failures.is_empty()
+            && self.loops.iter().all(|record| !record.failed())
+            && self.descendants.iter().all(|record| record.error.is_none());
+        stop_succeeded.then_some(count)
+    }
+
     /// Consume this report into the single authoritative shutdown outcome.
     /// Historical callback interruptions remain `Unsettled`, even if every
     /// tracked task subsequently joins: untracked children cannot be accounted for.
@@ -593,7 +614,15 @@ impl RuntimeShutdownReport {
     /// }
     /// ```
     pub fn classify(self) -> RuntimeSettlement {
-        match (self.permits_dependency_cleanup(), self.failure()) {
+        self.classify_with_policy(PriorInterruptionsPolicy::Conservative)
+    }
+
+    pub(crate) fn classify_assuming_owned_callbacks(self) -> RuntimeSettlement {
+        self.classify_with_policy(PriorInterruptionsPolicy::AssumeOwnedCallbacks)
+    }
+
+    fn classify_with_policy(self, policy: PriorInterruptionsPolicy) -> RuntimeSettlement {
+        match (self.permits_cleanup_under(policy), self.failure()) {
             (true, None) => RuntimeSettlement::Clean(RuntimeCleanSettlement {
                 report: self,
                 cleanup: RuntimeShutdownCleanupPermit { _private: () },
@@ -650,7 +679,7 @@ impl RuntimeShutdownReport {
     /// single classification is not a complete incident log.
     #[must_use]
     pub fn failure(&self) -> Option<RuntimeShutdownFailure> {
-        match &self.cause {
+        let during_stop = match &self.cause {
             RuntimeShutdownCause::SignalFailed => self
                 .signal_failure()
                 .or_else(|| self.settlement_failure())
@@ -662,7 +691,8 @@ impl RuntimeShutdownReport {
             RuntimeShutdownCause::Requested => self
                 .settlement_failure()
                 .or_else(|| self.triggering_failure()),
-        }
+        };
+        during_stop.or_else(|| self.earlier_callback_failure())
     }
 
     /// A loop or descendant outcome that was itself a failure, independent of
@@ -752,12 +782,15 @@ impl RuntimeShutdownReport {
                 callback: interrupted.callback(),
             });
         }
-        if self.prior_callback_interruptions > 0 {
-            return Some(RuntimeShutdownFailure::EarlierCallbackInterruptions {
-                count: self.prior_callback_interruptions,
-            });
-        }
         None
+    }
+
+    fn earlier_callback_failure(&self) -> Option<RuntimeShutdownFailure> {
+        (self.prior_callback_interruptions > 0).then_some(
+            RuntimeShutdownFailure::EarlierCallbackInterruptions {
+                count: self.prior_callback_interruptions,
+            },
+        )
     }
 
     fn signal_failure(&self) -> Option<RuntimeShutdownFailure> {
@@ -784,7 +817,12 @@ impl RuntimeShutdownReport {
     /// Independently retained signal panic evidence always denies cleanup, even
     /// if its correlated join record was normalized or unavailable.
     fn permits_dependency_cleanup(&self) -> bool {
-        self.prior_callback_interruptions == 0
+        self.permits_cleanup_under(PriorInterruptionsPolicy::Conservative)
+    }
+
+    fn permits_cleanup_under(&self, policy: PriorInterruptionsPolicy) -> bool {
+        (matches!(policy, PriorInterruptionsPolicy::AssumeOwnedCallbacks)
+            || self.prior_callback_interruptions == 0)
             && self.callback_failures.is_empty()
             && self.signal_panic().is_none()
             && matches!(
@@ -794,6 +832,12 @@ impl RuntimeShutdownReport {
             && self.loops.iter().all(|record| record.result.is_ok())
             && self.descendants.iter().all(|record| record.error.is_none())
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PriorInterruptionsPolicy {
+    Conservative,
+    AssumeOwnedCallbacks,
 }
 
 impl std::fmt::Debug for RuntimeShutdownReport {
@@ -815,5 +859,7 @@ impl std::fmt::Debug for RuntimeShutdownReport {
     }
 }
 
+#[cfg(test)]
+mod earlier_interruptions_tests;
 #[cfg(test)]
 mod tests;
