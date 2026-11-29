@@ -1,0 +1,408 @@
+---------------------------- MODULE LeaseHandoff ----------------------------
+(***************************************************************************)
+(* The expired-lease handoff between claim, worker and reaper in          *)
+(* runledger-postgres. One job_queue row per job; time is an integer      *)
+(* clock that advances only in Tick, so a lease can expire between any two *)
+(* worker statements.                                                     *)
+(*                                                                         *)
+(* Granularity, true to PostgreSQL READ COMMITTED as the code uses it:     *)
+(*  - Claim is one step: claim_ids.sql locks candidates FOR UPDATE SKIP    *)
+(*    LOCKED, and the lease UPDATE plus job_attempts insert run in the     *)
+(*    same transaction while those locks are held.                        *)
+(*  - A reaper pass is one step: every row it writes was locked by its     *)
+(*    batch lookup (FOR UPDATE OF jq SKIP LOCKED) and stays locked until   *)
+(*    commit, and its clock is the transaction's now().                   *)
+(*  - Heartbeat, mark-running and finish are one step each: one fenced     *)
+(*    statement (plus same-transaction audit rows) on a locked row.        *)
+(*  - Worker unstarted release is two steps (classify under a row lock,    *)
+(*    then UPDATE) because the clock can pass the lease expiry between     *)
+(*    them while the lock is held.                                         *)
+(* A statement that must wait for a row lock is disabled until the holder  *)
+(* finishes and then evaluates its WHERE against the row as it is then,    *)
+(* which is how READ COMMITTED re-checks an UPDATE after a lock wait.      *)
+(*                                                                         *)
+(* The decoder is not modeled. Whether the reaper's decode accepts a row   *)
+(* is the opaque input Malformed, plus PostgreSQL 'infinity' in            *)
+(* next_run_at, which rows/lease.rs rejects. The row-shape harness         *)
+(* (tests/lease_row_shapes.rs) checks the real decoder.                    *)
+(*                                                                         *)
+(* Line references are to the sync commit recorded in                      *)
+(* .claude/skills/verify-runledger-lease-handoff/SKILL.md.                *)
+(***************************************************************************)
+EXTENDS Integers, FiniteSets
+
+CONSTANTS
+    Scenario,               \* "fencing" | "reaper_progress" | "silent_skip" | "attempt_budget"
+    \* Code-shape switches; the value at the sync commit is noted on each.
+    DeferColumn,            \* reaper.rs defer_failed_row: "next_run_at" (d5a44143); "lease_expires_at" (79906c94)
+    ReaperOrder,            \* reaper.rs batch ORDER BY: "lease_expires_at" (d5a44143); "due_at" proposal
+    ReaperSelectsNonFinite, \* proposal: batch lookup also selects LEASED rows with non-finite next_run_at (d5a44143: FALSE)
+    ReleaseFenced,          \* proposal: worker release UPDATE rechecks lease_expires_at > clock_timestamp() (d5a44143: FALSE)
+    HeartbeatFenced,        \* heartbeat.rs:60 fence (TRUE in code; FALSE only as a mutant)
+    ReaperOnTime,           \* scheduling assumption: TRUE starts every pass the moment it is due
+                            \* (a pass takes no time); FALSE lets a pass start late
+    ClaimChecksBudget,      \* proposal: claim_ids.sql requires attempt < max_attempts (d5a44143: FALSE)
+    IdentityNamesClaim,     \* proposal: a JobLeaseIdentity names its claim instance, so a reclaim that
+                            \* repeats (job, run, attempt, worker) does not match an older task (d5a44143: FALSE)
+    \* Bounds
+    MaxAttempts, LeaseDuration, RetryDelay, ReaperInterval, BatchSize,
+    MaxTime, MaxPasses, MaxClaims
+
+NoOwner == "none"
+NoTime == -1
+Inf == 1000          \* PostgreSQL 'infinity': later than every model time
+Origins == {"none", "DIRECT", "PRESTART"}   \* job_attempts.claim_origin of the current attempt
+
+Min(a, b) == IF a < b THEN a ELSE b
+Max(a, b) == IF a > b THEN a ELSE b
+
+Row(status, attempt, owner, expires, nextRun, origin, started, claim) ==
+    [status |-> status, attempt |-> attempt, owner |-> owner, expires |-> expires,
+     nextRun |-> nextRun, origin |-> origin, started |-> started, claim |-> claim]
+
+(* ---------------------------- Scenarios -------------------------------- *)
+(* "fencing": one due PENDING job, two live workers, the reaper may defer *)
+(*   a valid row after workflow-run lock preparation fails (batch.rs:64). *)
+(* "reaper_progress": an older expired lease the decoder rejects and a    *)
+(*   younger healthy expired lease, both left by a worker that is gone.   *)
+(* "silent_skip": an expired lease a non-library writer left with         *)
+(*   next_run_at = 'infinity', beside a healthy expired lease.            *)
+(* "attempt_budget": a PENDING row a non-library writer left with         *)
+(*   attempt = max_attempts.                                              *)
+Jobs ==
+    CASE Scenario = "fencing" -> {"job"}
+      [] Scenario = "reaper_progress" -> {"older_malformed", "younger_healthy"}
+      [] Scenario = "silent_skip" -> {"infinite_retry", "younger_healthy"}
+      [] Scenario = "attempt_budget" -> {"exhausted"}
+
+Malformed == IF Scenario = "reaper_progress" THEN {"older_malformed"} ELSE {}
+
+ActiveWorkers ==
+    CASE Scenario = "fencing" -> {"w1", "w2"}
+      [] Scenario = "attempt_budget" -> {"w1"}
+      [] OTHER -> {}
+
+AllowContention == Scenario = "fencing"
+
+InitialNow == IF Scenario \in {"reaper_progress", "silent_skip"} THEN 2 ELSE 0
+
+InitialRow(j) ==
+    CASE j = "job" -> Row("PENDING", 0, NoOwner, NoTime, 0, "none", FALSE, 0)
+      [] j = "older_malformed" -> Row("LEASED", 1, "w0", 0, 0, "DIRECT", TRUE, 1)
+      [] j = "infinite_retry" -> Row("LEASED", 1, "w0", 0, Inf, "DIRECT", TRUE, 1)
+      [] j = "younger_healthy" -> Row("LEASED", 1, "w0", 1, 0, "DIRECT", TRUE, 2)
+      [] j = "exhausted" -> Row("PENDING", MaxAttempts, NoOwner, NoTime, 0, "DIRECT", TRUE, 0)
+
+InitialClaims == IF Scenario \in {"reaper_progress", "silent_skip"} THEN 2 ELSE 0
+
+(* Each worker task holds one handle: the JobLeaseIdentity it was given,  *)
+(* plus the ghost claim instance that created it.                         *)
+Handle(c, j, a, w, phase) == [claim |-> c, job |-> j, attempt |-> a, worker |-> w, phase |-> phase]
+
+VARIABLES
+    row,            \* job_queue row per job
+    now,            \* clock_timestamp()
+    handles,        \* in-flight worker tasks
+    lockedBy,       \* claim id of the worker release transaction holding a row lock, or 0
+    nextClaim,      \* ghost: claim instances created so far
+    dead,           \* ghost: claim instances whose lease has expired or been replaced (sticky)
+    staleWrite,     \* ghost: a worker statement changed a row under a dead claim instance
+    reaperNextAt,   \* when the reaper loop starts its next pass (runtime reaper/cadence.rs)
+    passes,         \* reaper passes so far
+    waitPasses,     \* passes since this row's lease expired in which it was not reaped
+    served,         \* this row was reaped or reported (deferred with an error) since it expired
+    silentPasses    \* passes since expiry in which the batch filter hid this row and it was never reported
+
+vars == <<row, now, handles, lockedBy, nextClaim, dead, staleWrite,
+          reaperNextAt, passes, waitPasses, served, silentPasses>>
+
+Live(r, t) == r.status = "LEASED" /\ r.expires # NoTime /\ r.expires > t
+\* reaper.rs:107-109: status LEASED, lease_expires_at IS NOT NULL AND < now()
+Expired(r, t) == r.status = "LEASED" /\ r.expires # NoTime /\ r.expires < t
+
+LiveClaims(rows, t) == {rows[j].claim : j \in {k \in Jobs : Live(rows[k], t)}}
+
+\* rows/lease.rs:162-199 decode_leased (next_run_at into_finite at 189-191) and the opaque
+\* Malformed input.
+DecodesOk(j, r) == j \notin Malformed /\ r.nextRun # Inf
+
+\* The live-lease identity every worker statement matches: run_number, attempt,
+\* worker_id and status (advance.rs:40-45, heartbeat.rs:43-60, progress.rs:67-78).
+Matches(h, r) ==
+    /\ r.status = "LEASED" /\ r.attempt = h.attempt /\ r.owner = h.worker
+    /\ IdentityNamesClaim => r.claim = h.claim
+
+NotLockedByOther(h) == lockedBy[h.job] \in {0, h.claim}
+
+\* Ghost bookkeeping after a step that is not a reaper pass.
+Book(newRow, newNow, newClaims) ==
+    /\ dead' = dead \cup ((1..newClaims) \ LiveClaims(newRow, newNow))
+    /\ waitPasses' = [j \in Jobs |-> IF Expired(newRow[j], newNow) THEN waitPasses[j] ELSE 0]
+    /\ served' = [j \in Jobs |-> IF Expired(newRow[j], newNow) THEN served[j] ELSE FALSE]
+    /\ silentPasses' = [j \in Jobs |-> IF Expired(newRow[j], newNow) THEN silentPasses[j] ELSE 0]
+
+Init ==
+    /\ row = [j \in Jobs |-> InitialRow(j)]
+    /\ now = InitialNow
+    /\ handles = {}
+    /\ lockedBy = [j \in Jobs |-> 0]
+    /\ nextClaim = InitialClaims
+    /\ dead = (1..InitialClaims) \ LiveClaims([j \in Jobs |-> InitialRow(j)], InitialNow)
+    /\ staleWrite = FALSE
+    /\ reaperNextAt = InitialNow
+    /\ passes = 0
+    /\ waitPasses = [j \in Jobs |-> 0]
+    /\ served = [j \in Jobs |-> FALSE]
+    /\ silentPasses = [j \in Jobs |-> 0]
+
+(* ------------------------------ Clock ---------------------------------- *)
+Tick ==
+    /\ now < MaxTime
+    /\ ReaperOnTime => ~(passes < MaxPasses /\ now >= reaperNextAt)
+    /\ now' = now + 1
+    /\ Book(row, now + 1, nextClaim)
+    /\ UNCHANGED <<row, handles, lockedBy, nextClaim, staleWrite, reaperNextAt, passes>>
+
+(* ------------------------------ Claim ---------------------------------- *)
+\* claim_ids.sql:50-95 candidate lock, claim.rs:186-195 lease UPDATE,
+\* claim.rs:438-450 job_attempts insert with claim_origin. origin "DIRECT" is a
+\* direct claim; "PRESTART" is claim_prestart_jobs (WORKER_PRESTART).
+Claim(w, j, origin) ==
+    /\ nextClaim < MaxClaims
+    /\ lockedBy[j] = 0                                   \* SKIP LOCKED
+    /\ row[j].status = "PENDING"
+    /\ row[j].nextRun <= now /\ row[j].nextRun # Inf     \* claim_ids.sql:61-62
+    /\ ClaimChecksBudget => row[j].attempt < MaxAttempts
+    /\ LET c == nextClaim + 1
+           r == [row[j] EXCEPT !.status = "LEASED", !.attempt = @ + 1, !.owner = w,
+                               !.nextRun = Min(@, now), !.expires = now + LeaseDuration,
+                               !.origin = origin, !.started = FALSE, !.claim = c]
+           newRow == [row EXCEPT ![j] = r]
+       IN /\ row' = newRow
+          /\ nextClaim' = c
+          /\ handles' = handles \cup {Handle(c, j, r.attempt, w, "holding")}
+          /\ Book(newRow, now, c)
+    /\ UNCHANGED <<now, lockedBy, staleWrite, reaperNextAt, passes>>
+
+(* ----------------------------- Worker ---------------------------------- *)
+\* heartbeat.rs:43-60: lock the matching LEASED row, then UPDATE only while
+\* lease_expires_at > clock_timestamp().
+Heartbeat(h) ==
+    LET j == h.job
+        newRow == [row EXCEPT ![j].expires = now + LeaseDuration]
+    IN /\ h.phase = "holding"
+       /\ NotLockedByOther(h)
+       /\ Matches(h, row[j])
+       /\ HeartbeatFenced => row[j].expires > now
+       /\ row' = newRow
+       /\ staleWrite' = (staleWrite \/ h.claim \in dead)
+       /\ Book(newRow, now, nextClaim)
+       /\ UNCHANGED <<now, handles, lockedBy, nextClaim, reaperNextAt, passes>>
+
+\* progress.rs:67-78 fenced stage UPDATE to running, then progress.rs:153-175
+\* sets job_attempts.execution_started_persisted_at, in one transaction.
+MarkRunning(h) ==
+    LET j == h.job
+        newRow == [row EXCEPT ![j].started = TRUE]
+    IN /\ h.phase = "holding"
+       /\ NotLockedByOther(h)
+       /\ Matches(h, row[j])
+       /\ row[j].expires > now
+       /\ ~row[j].started
+       /\ row' = newRow
+       /\ staleWrite' = (staleWrite \/ h.claim \in dead)
+       /\ Book(newRow, now, nextClaim)
+       /\ UNCHANGED <<now, handles, lockedBy, nextClaim, reaperNextAt, passes>>
+
+\* lifecycle/success.rs:71 (and lifecycle/failure.rs:68 for handler failure,
+\* which carries the same fence): the worker settles its live lease.
+Finish(h) ==
+    LET j == h.job
+        newRow == [row EXCEPT ![j].status = "SUCCEEDED", ![j].owner = NoOwner,
+                              ![j].expires = NoTime, ![j].claim = 0]
+    IN /\ h.phase = "holding"
+       /\ NotLockedByOther(h)
+       /\ Matches(h, row[j])
+       /\ row[j].expires > now
+       /\ row' = newRow
+       /\ handles' = handles \ {h}
+       /\ staleWrite' = (staleWrite \/ h.claim \in dead)
+       /\ Book(newRow, now, nextClaim)
+       /\ UNCHANGED <<now, lockedBy, nextClaim, reaperNextAt, passes>>
+
+\* release.rs:53-152 lock_and_classify_unstarted_claim_tx: SELECT ... FOR NO
+\* KEY UPDATE by id and run_number, then decode and compare owner, attempt and
+\* AttemptExecution::PrestartUnstarted. No expiry check at d5a44143.
+ReleaseClassifies(h, r) ==
+    /\ r.status = "LEASED" /\ r.owner = h.worker /\ r.attempt = h.attempt
+    /\ IdentityNamesClaim => r.claim = h.claim
+    /\ DecodesOk(h.job, r)
+    /\ r.origin = "PRESTART" /\ ~r.started
+
+\* Called from runtime worker.rs:242 (stop overtook a claim) and
+\* worker/execution.rs:259 (running-progress persist failed).
+ReleaseLock(h) ==
+    LET j == h.job IN
+    /\ h.phase = "holding"
+    /\ lockedBy[j] = 0
+    /\ IF ReleaseClassifies(h, row[j])
+       THEN /\ lockedBy' = [lockedBy EXCEPT ![j] = h.claim]
+            /\ handles' = (handles \ {h}) \cup {[h EXCEPT !.phase = "releasing"]}
+       ELSE /\ handles' = handles \ {h}     \* NotApplicable / OwnerMismatch: rollback
+            /\ UNCHANGED lockedBy
+    /\ Book(row, now, nextClaim)
+    /\ UNCHANGED <<row, now, nextClaim, staleWrite, reaperNextAt, passes>>
+
+\* release.rs:159-213 release_unstarted_job_queue_row_tx WHERE clause, then
+\* release.rs:254-277 (attempt row deleted, requeued event), then commit.
+ReleaseUpdateMatches(h, r) ==
+    /\ r.attempt = h.attempt /\ r.status = "LEASED" /\ r.owner = h.worker
+    /\ IdentityNamesClaim => r.claim = h.claim
+    /\ r.origin = "PRESTART" /\ ~r.started
+    /\ ReleaseFenced => r.expires > now
+
+ReleasedToPending(r, delay) ==
+    [r EXCEPT !.status = "PENDING", !.attempt = @ - 1, !.owner = NoOwner,
+              !.expires = NoTime, !.nextRun = now + delay, !.origin = "none",
+              !.started = FALSE, !.claim = 0]
+
+ReleaseUpdate(h) ==
+    LET j == h.job
+        newRow == IF ReleaseUpdateMatches(h, row[j])
+                  THEN [row EXCEPT ![j] = ReleasedToPending(row[j], 0)]
+                  ELSE row
+    IN /\ h.phase = "releasing"
+       /\ row' = newRow
+       /\ staleWrite' = (staleWrite \/ (ReleaseUpdateMatches(h, row[j]) /\ h.claim \in dead))
+       /\ lockedBy' = [lockedBy EXCEPT ![j] = 0]
+       /\ handles' = handles \ {h}
+       /\ Book(newRow, now, nextClaim)
+       /\ UNCHANGED <<now, nextClaim, reaperNextAt, passes>>
+
+\* A task can end at any time without another statement (crash, lost lease).
+DropHandle(h) ==
+    /\ h.phase = "holding"
+    /\ handles' = handles \ {h}
+    /\ UNCHANGED <<row, now, lockedBy, nextClaim, dead, staleWrite, reaperNextAt,
+                   passes, waitPasses, served, silentPasses>>
+
+(* ------------------------------ Reaper --------------------------------- *)
+\* reaper.rs:71-113 batch lookup WHERE: LEASED, expired, next_run_at <= now(),
+\* SKIP LOCKED. The proposal ReaperSelectsNonFinite also selects 'infinity'.
+ReaperCandidates ==
+    {j \in Jobs : /\ Expired(row[j], now)
+                  /\ lockedBy[j] = 0
+                  /\ \/ row[j].nextRun <= now
+                     \/ ReaperSelectsNonFinite /\ row[j].nextRun = Inf}
+
+\* reaper.rs:111 ORDER BY lease_expires_at ASC, LIMIT $1. "due_at" is the
+\* proposal GREATEST(lease_expires_at, next_run_at). Ties are unordered.
+SortKey(r) == IF ReaperOrder = "lease_expires_at" THEN r.expires ELSE Max(r.expires, r.nextRun)
+
+Batches ==
+    {S \in SUBSET ReaperCandidates :
+        /\ Cardinality(S) = Min(BatchSize, Cardinality(ReaperCandidates))
+        /\ \A a \in S, b \in ReaperCandidates \ S : SortKey(row[a]) <= SortKey(row[b])}
+
+\* reaper.rs:222-252 defer_failed_row.
+Deferred(r) ==
+    IF DeferColumn = "next_run_at"
+    THEN [r EXCEPT !.nextRun = now + RetryDelay]
+    ELSE [r EXCEPT !.expires = now + RetryDelay]
+
+\* reaper.rs:650-695 reap_expired_lease_row_tx: an unstarted WORKER_PRESTART
+\* attempt goes back to PENDING through the shared release UPDATE with delay 0
+\* (that path is never fenced); otherwise dead-letter when exhausted
+\* (failure_transition.rs:386-415) or schedule a retry (failure_transition.rs:653-684).
+Reaped(r) ==
+    IF r.origin = "PRESTART" /\ ~r.started
+    THEN ReleasedToPending(r, 0)
+    ELSE IF r.attempt >= MaxAttempts
+         THEN [r EXCEPT !.status = "DEAD_LETTERED", !.owner = NoOwner, !.expires = NoTime, !.claim = 0]
+         ELSE [r EXCEPT !.status = "PENDING", !.owner = NoOwner, !.expires = NoTime,
+                        !.nextRun = now + RetryDelay, !.claim = 0]
+
+\* One committed batch (reaper.rs:61-174 with reaper/batch.rs:17-82). A
+\* contended row is one whose workflow-run lock preparation failed.
+ReaperPass ==
+    /\ passes < MaxPasses
+    /\ now >= reaperNextAt
+    /\ \E S \in Batches : \E contended \in SUBSET S :
+        LET deferred == {j \in S : ~DecodesOk(j, row[j])} \cup contended
+            reaped == S \ deferred
+            newRow == [j \in Jobs |-> IF j \in deferred THEN Deferred(row[j])
+                                      ELSE IF j \in reaped THEN Reaped(row[j])
+                                      ELSE row[j]]
+            hidden == {j \in Jobs : Expired(row[j], now)} \ ReaperCandidates
+        IN /\ AllowContention \/ contended = {}
+           /\ contended \cap {j \in S : ~DecodesOk(j, row[j])} = {}
+           /\ row' = newRow
+           \* runtime reaper/cadence.rs:38-51: immediately only after a whole
+           \* batch that reaped at least one lease.
+           /\ reaperNextAt' = IF Cardinality(reaped) > 0 /\ Cardinality(S) >= BatchSize
+                              THEN now ELSE now + ReaperInterval
+           /\ passes' = passes + 1
+           /\ dead' = dead \cup ((1..nextClaim) \ LiveClaims(newRow, now))
+           /\ waitPasses' = [j \in Jobs |-> IF Expired(newRow[j], now) THEN waitPasses[j] + 1 ELSE 0]
+           /\ served' = [j \in Jobs |-> IF Expired(newRow[j], now) THEN served[j] \/ j \in deferred ELSE FALSE]
+           /\ silentPasses' = [j \in Jobs |->
+                                 IF ~Expired(newRow[j], now) THEN 0
+                                 ELSE IF j \in hidden /\ ~served[j] THEN silentPasses[j] + 1
+                                 ELSE silentPasses[j]]
+    /\ UNCHANGED <<now, handles, lockedBy, nextClaim, staleWrite>>
+
+HeartbeatStep == \E h \in handles : Heartbeat(h)
+MarkRunningStep == \E h \in handles : MarkRunning(h)
+FinishStep == \E h \in handles : Finish(h)
+ReleaseLockStep == \E h \in handles : ReleaseLock(h)
+ReleaseUpdateStep == \E h \in handles : ReleaseUpdate(h)
+DropHandleStep == \E h \in handles : DropHandle(h)
+ClaimStep == \E w \in ActiveWorkers, j \in Jobs, origin \in {"DIRECT", "PRESTART"} : Claim(w, j, origin)
+
+\* The clock bound is the model's end: no real state. Stuttering here keeps
+\* deadlock checks (and /statechart's NoDeadlock rule) from reporting it.
+BoundReached == now = MaxTime /\ UNCHANGED vars
+
+Next ==
+    \/ BoundReached
+    \/ Tick
+    \/ ReaperPass
+    \/ ClaimStep
+    \/ HeartbeatStep
+    \/ MarkRunningStep
+    \/ FinishStep
+    \/ ReleaseLockStep
+    \/ ReleaseUpdateStep
+    \/ DropHandleStep
+
+Spec == Init /\ [][Next]_vars
+
+(* ---------------------------- Properties ------------------------------- *)
+Bound == Cardinality(Jobs)
+
+TypeOK ==
+    /\ \A j \in Jobs :
+        /\ row[j].status \in {"PENDING", "LEASED", "SUCCEEDED", "DEAD_LETTERED"}
+        /\ row[j].origin \in Origins
+        /\ row[j].started \in BOOLEAN
+    /\ now \in 0..MaxTime
+    /\ staleWrite \in BOOLEAN
+
+\* Once a worker's lease has expired, or its claim was replaced, no statement
+\* that worker sends under that claim changes the row.
+ExpiredWorkerFenced == ~staleWrite
+
+\* A claim never leases an attempt beyond max_attempts.
+AttemptBudget == \A j \in Jobs : row[j].status = "LEASED" => row[j].attempt <= MaxAttempts
+
+\* With a batch of one, a lease that decodes is reaped within Bound passes of
+\* expiring, even beside a row the decoder rejects on every pass. Bound is the
+\* number of rows: when a deferred row moves behind every row already due,
+\* each other row can take the batch at most once before this one.
+EventualReap ==
+    \A j \in Jobs : (j \notin Malformed /\ row[j].nextRun # Inf) => waitPasses[j] <= Bound
+
+\* An expired lease is never hidden by the batch filter for more than Bound
+\* passes without being reaped or reported with a deferred-row error.
+NoSilentSkip == \A j \in Jobs : silentPasses[j] <= Bound
+=============================================================================
