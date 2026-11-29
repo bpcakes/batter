@@ -91,7 +91,7 @@ pub use schedules::{
 pub use types::{
     CanceledJobLease, CompareAndRequeueJob, CompareAndRequeueJobOutcome, DecodedJobEventPayload,
     DecodedRequeuedEventPayload, JOB_LIST_PAGE_LIMIT_MAX, JOB_SCHEDULE_MAX_JITTER_SECONDS,
-    JobCancellationScope, JobCompletionUpdate, JobContinuationMetricsRecord,
+    JobAttemptNumber, JobCancellationScope, JobCompletionUpdate, JobContinuationMetricsRecord,
     JobContinuationOutcome, JobContinuationUpdate, JobDefinitionListFilter, JobDefinitionRecord,
     JobDefinitionUpdate, JobDefinitionUpsert, JobEnqueue, JobEnqueueDisposition, JobEnqueueIntent,
     JobEnqueueIntentDisposition, JobEnqueueIntentListFilter, JobEnqueueIntentMetricsFilter,
@@ -100,7 +100,7 @@ pub use types::{
     JobEnqueueIntentReadListFilter, JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord,
     JobEnqueueIntentState, JobEnqueueIntentStatus, JobEnqueueOutcome, JobEventRecord,
     JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureUpdate,
-    JobLeaseIdentity, JobLeaseState, JobListFilter, JobLogRecord, JobLogRecordInput,
+    JobLeaseIdentity, JobLeaseOwner, JobLeaseState, JobListFilter, JobLogRecord, JobLogRecordInput,
     JobMetricsRecord, JobOrdinaryProgressUpdate, JobPriorAttempt, JobProgressUpdate,
     JobQueueRecord, JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
     JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,

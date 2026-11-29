@@ -47,27 +47,34 @@ PostgreSQL persistence for durable execution: queue lifecycle, workflow DAG stat
   never rely on step-id order alone to prevent cycles, and never take the run
   row `FOR SHARE` first and upgrade it later in the same transaction.
 - Keep app/domain logic out of this crate.
-- Every `job_queue` lease read (`JobQueueRow`, reaper batch lookup, direct payload
-  UUID-array mutation, and unstarted-claim release miss classification) must
-  decode through `jobs/rows/lease.rs::JobLeaseStateRow` into exhaustive
-  `JobLeaseState` (or `LeasedJobState`), rejecting contradictory persisted rows
-  with typed redacted `JobLeaseDecodeError` (`QueryError::lease_decode_error`,
-  code `"job.invalid_persisted_lease_state"`). Never reintroduce independent
-  nullable lease columns on `JobQueueRecord` or optional `worker_id` on
-  `ReapedLeaseRecord`.
+- Every `job_queue` lease read (`JobQueueRow`, reaper batch lookup, cancellation
+  pre-update lock, direct payload UUID-array mutation, and unstarted-claim
+  release miss classification) must decode through
+  `jobs/rows/lease.rs::JobLeaseStateRow` into exhaustive `JobLeaseState` (using
+  validated `JobLeaseOwner` and `JobAttemptNumber`) or `LeasedJobState`,
+  rejecting contradictory persisted rows with typed redacted
+  `JobLeaseDecodeError` (`QueryError::lease_decode_error`, code
+  `"job.invalid_persisted_lease_state"`). Never reintroduce independent nullable
+  lease columns on `JobQueueRecord` or optional `worker_id` on
+  `ReapedLeaseRecord`. Validate blank `worker_id` upfront at every `claim_*`
+  entrypoint (`QueryErrorCategory::Validation`, `"job.invalid_worker_id"`).
 - Reaper started/unstarted classification uses one exhaustive
-  `AttemptExecution::decode` in `jobs/queue/attempts.rs`, replacing separate
-  `claim_origin` string compares, `Option` inference, and ad-hoc legacy-event
-  fallbacks.
+  `AttemptExecution::decode` in `jobs/queue/attempts.rs`, rejecting missing
+  `job_attempts` rows (`JobLeaseDecodeError::MissingAttemptRow`) and keeping the
+  legacy running-event fallback for existing `DIRECT` attempts only. Per-row
+  decode failures in the reaper are isolated and deferred onto
+  `ReapExpiredLeaseDeferredError::lease_decode_error` without aborting healthy
+  leases in the same batch or post-commit coordination cleanup.
 - Compare-and-requeue (`jobs/admin/requeue_candidate.rs`, `recovery.rs`) and
   compare-and-replay (`jobs/replay/candidate.rs`, `replay.rs`) evaluate one
-  shared SQL `CASE` classification per operation, decode exhaustively into
-  `RequeueCandidateClass` / `ReplayCandidateClass`, gate mutation/enqueue on
-  lock-only witnesses (`LockedEligibleRequeueCandidate` /
-  `LockedEligibleReplaySource`), bound lock/classification retries to a fixed
-  limit returning `QueryErrorCategory::Conflict`, and use keyless
-  `ReplayedJobEnqueue` + `InsertedJob` for replay inserts. Never guard candidate
-  invariants with `debug_assert!`.
+  shared SQL `CASE` classification per operation inside their candidate module;
+  unlocked reads return payload-free `UnlockedRequeueClassification` /
+  `UnlockedReplayClassification` (`BecameEligible`), while lock-only witnesses
+  (`LockedEligibleRequeueCandidate` / `LockedEligibleReplaySource`) have no
+  constructor outside their locking query. Lock/classification retries are
+  bounded to a fixed limit returning `QueryErrorCategory::Conflict`, replay
+  inserts use keyless `ReplayedJobEnqueue` + `InsertedJob`, and candidate
+  invariants never rely on `debug_assert!`.
 - Scoped cancellation preserves original SQLx begin/commit errors. Explicit
   rollback failure retains the operation error and rollback error together;
   neither default formatting nor automatic logging prints their contents. A

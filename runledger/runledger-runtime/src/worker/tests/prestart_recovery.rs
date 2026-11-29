@@ -73,14 +73,15 @@ async fn malformed_leased_row_without_owner_fails_decode_and_non_leased_record_d
     );
 
     expire_job_lease(&pool, job_id).await;
-    let reap_error = reap_expired_leases(&pool, 1, 1_000)
+    let reaped = runledger_postgres::jobs::reap_expired_leases_with_diagnostics(&pool, 1, 1_000)
         .await
-        .expect_err("reaper must fail decode on malformed leased row without owner");
-    let runledger_postgres::Error::QueryError(reap_error) = reap_error else {
-        panic!("expected query decode error from reaper");
-    };
+        .expect("reaper must isolate malformed leased row without aborting the batch");
+    assert_eq!(reaped.summary.processed, 0);
+    assert_eq!(reaped.deferred_row_error_count, 1);
+    assert_eq!(reaped.deferred_row_errors.len(), 1);
+    assert_eq!(reaped.deferred_row_errors[0].job_id, job_id);
     assert_eq!(
-        reap_error.lease_decode_error(),
+        reaped.deferred_row_errors[0].lease_decode_error,
         Some(runledger_postgres::JobLeaseDecodeError::LeasedMissingOwner)
     );
 

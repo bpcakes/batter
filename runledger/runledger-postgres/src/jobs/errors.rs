@@ -85,6 +85,19 @@ pub(super) fn validate_positive_lease_duration(lease_duration_seconds: i32) -> R
     )))
 }
 
+pub(super) fn validate_worker_id(worker_id: &str) -> Result<()> {
+    if !worker_id.trim().is_empty() {
+        return Ok(());
+    }
+
+    Err(Error::QueryError(QueryError::from_classified(
+        QueryErrorCategory::Validation,
+        "job.invalid_worker_id",
+        "Worker ID must not be blank.",
+        "worker_id must not be blank",
+    )))
+}
+
 fn invalid_retry_delay_error(detail: String) -> Error {
     Error::QueryError(QueryError::from_classified(
         QueryErrorCategory::Validation,

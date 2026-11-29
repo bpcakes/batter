@@ -74,7 +74,7 @@ async fn classify_unstarted_release_not_applicable_tx(
     let lease = row.map(JobLeaseStateRow::into_state).transpose()?;
     let lease_owned_by_other_worker = matches!(
         lease,
-        Some(JobLeaseState::Leased { ref owner, .. }) if owner != identity.worker_id
+        Some(JobLeaseState::Leased { ref owner, .. }) if owner.as_str() != identity.worker_id
     );
 
     Ok(if lease_owned_by_other_worker {

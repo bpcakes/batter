@@ -3,46 +3,9 @@ use runledger_core::jobs::{JobStage, JobStatus, JobTypeName};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
-/// Positive attempt count and first-claim timestamp retained on a `PENDING` or
-/// `CANCELED` job run after at least one attempt has been claimed.
-///
-/// An unattempted run (`attempt == 0`) has no `started_at` timestamp and
-/// therefore carries `None` rather than a `JobPriorAttempt`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct JobPriorAttempt {
-    attempt: i32,
-    started_at: DateTime<Utc>,
-}
+mod validated;
 
-impl JobPriorAttempt {
-    /// Constructs a validated prior-attempt summary.
-    ///
-    /// Returns `None` unless `attempt > 0`.
-    #[must_use]
-    pub const fn new(attempt: i32, started_at: DateTime<Utc>) -> Option<Self> {
-        if attempt > 0 {
-            Some(Self {
-                attempt,
-                started_at,
-            })
-        } else {
-            None
-        }
-    }
-
-    /// Positive 1-based attempt count recorded on this run before it returned
-    /// to `PENDING` or became `CANCELED`.
-    #[must_use]
-    pub const fn attempt(self) -> i32 {
-        self.attempt
-    }
-
-    /// Timestamp of the first claim in this run.
-    #[must_use]
-    pub const fn started_at(self) -> DateTime<Utc> {
-        self.started_at
-    }
-}
+pub use self::validated::{JobAttemptNumber, JobLeaseOwner, JobPriorAttempt};
 
 /// Pre-cancellation lease and attempt provenance recorded on a
 /// [`JobLeaseState::Canceled`] row.
@@ -124,18 +87,19 @@ impl CanceledJobLease {
 /// ```
 /// use chrono::Utc;
 /// use runledger_core::jobs::JobStatus;
-/// use runledger_postgres::jobs::JobLeaseState;
+/// use runledger_postgres::jobs::{JobAttemptNumber, JobLeaseOwner, JobLeaseState};
 ///
 /// let now = Utc::now();
 /// let state = JobLeaseState::Leased {
-///     owner: "worker-1".to_owned(),
+///     owner: JobLeaseOwner::new("worker-1").expect("non-blank owner"),
 ///     expiry: now,
 ///     heartbeat: now,
 ///     started_at: now,
-///     attempt: 1,
+///     attempt: JobAttemptNumber::new(1).expect("positive attempt"),
 /// };
 /// assert_eq!(state.status(), JobStatus::Leased);
 /// assert_eq!(state.owner(), Some("worker-1"));
+/// assert_eq!(state.attempt(), 1);
 /// assert_eq!(state.quiescence_until(), None);
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -150,21 +114,21 @@ pub enum JobLeaseState {
     },
     /// Actively leased by a worker for the current attempt.
     Leased {
-        /// Non-blank worker identifier holding the lease.
-        owner: String,
+        /// Validated non-blank worker identifier holding the lease.
+        owner: JobLeaseOwner,
         /// Lease expiry deadline.
         expiry: DateTime<Utc>,
         /// Most recent heartbeat timestamp (initialized at claim time).
         heartbeat: DateTime<Utc>,
         /// Timestamp of the first claim in this run.
         started_at: DateTime<Utc>,
-        /// Positive 1-based attempt number for this lease.
-        attempt: i32,
+        /// Validated positive 1-based attempt number for this lease.
+        attempt: JobAttemptNumber,
     },
     /// Completed successfully.
     Succeeded {
-        /// Positive 1-based attempt number that completed this run.
-        attempt: i32,
+        /// Validated positive 1-based attempt number that completed this run.
+        attempt: JobAttemptNumber,
         /// Timestamp of the first claim in this run.
         started_at: DateTime<Utc>,
         /// Timestamp when the job succeeded.
@@ -172,8 +136,8 @@ pub enum JobLeaseState {
     },
     /// Exhausted or non-retryably failed and moved to dead-letter.
     DeadLettered {
-        /// Positive 1-based attempt number that dead-lettered this run.
-        attempt: i32,
+        /// Validated positive 1-based attempt number that dead-lettered this run.
+        attempt: JobAttemptNumber,
         /// Timestamp of the first claim in this run.
         started_at: DateTime<Utc>,
         /// Timestamp when the job was dead-lettered.
@@ -216,7 +180,7 @@ impl JobLeaseState {
             } => 0,
             Self::Leased { attempt, .. }
             | Self::Succeeded { attempt, .. }
-            | Self::DeadLettered { attempt, .. } => *attempt,
+            | Self::DeadLettered { attempt, .. } => attempt.get(),
             Self::Canceled { canceled_lease, .. } => canceled_lease.attempt(),
         }
     }

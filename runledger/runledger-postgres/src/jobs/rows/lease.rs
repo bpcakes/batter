@@ -4,7 +4,9 @@ use runledger_core::jobs::JobStatus;
 use crate::{Error, JobLeaseDecodeError, QueryError, Result};
 
 use super::super::row_decode::parse_job_status;
-use super::super::types::{CanceledJobLease, JobLeaseState, JobPriorAttempt};
+use super::super::types::{
+    CanceledJobLease, JobAttemptNumber, JobLeaseOwner, JobLeaseState, JobPriorAttempt,
+};
 
 /// Raw correlated status, attempt, lease, and lifecycle columns read from one
 /// `job_queue` row.
@@ -26,7 +28,7 @@ pub(in crate::jobs) struct JobLeaseStateRow {
 
 /// Validated active lease columns decoded through [`JobLeaseStateRow::into_leased`].
 pub(in crate::jobs) struct LeasedJobState {
-    pub(in crate::jobs) owner: String,
+    pub(in crate::jobs) owner: JobLeaseOwner,
     #[allow(
         dead_code,
         reason = "kept on the decoded lease snapshot for callers that inspect expiry alongside owner and heartbeat"
@@ -38,7 +40,7 @@ pub(in crate::jobs) struct LeasedJobState {
         reason = "kept on the decoded lease snapshot for callers that inspect started_at alongside owner and heartbeat"
     )]
     pub(in crate::jobs) started_at: DateTime<Utc>,
-    pub(in crate::jobs) attempt: i32,
+    pub(in crate::jobs) attempt: JobAttemptNumber,
 }
 
 fn decode_error(error: JobLeaseDecodeError) -> Error {
@@ -151,20 +153,20 @@ fn decode_pending(row: LeaseColumns) -> Result<JobLeaseState> {
 }
 
 fn decode_leased(row: LeaseColumns) -> Result<JobLeaseState> {
-    if row.attempt <= 0 {
+    let Some(attempt) = JobAttemptNumber::new(row.attempt) else {
         return Err(decode_error(JobLeaseDecodeError::NonPositiveAttempt {
             status: JobStatus::Leased,
         }));
-    }
+    };
     if row.finished_at.is_some() {
         return Err(decode_error(JobLeaseDecodeError::LeasedHasFinishedAt));
     }
-    let Some(owner) = row.worker_id else {
+    let Some(raw_owner) = row.worker_id else {
         return Err(decode_error(JobLeaseDecodeError::LeasedMissingOwner));
     };
-    if owner.trim().is_empty() {
+    let Some(owner) = JobLeaseOwner::new(raw_owner) else {
         return Err(decode_error(JobLeaseDecodeError::LeasedBlankOwner));
-    }
+    };
     let Some(expiry) = row.lease_expires_at else {
         return Err(decode_error(JobLeaseDecodeError::LeasedMissingExpiry));
     };
@@ -179,16 +181,16 @@ fn decode_leased(row: LeaseColumns) -> Result<JobLeaseState> {
         expiry,
         heartbeat,
         started_at,
-        attempt: row.attempt,
+        attempt,
     })
 }
 
 fn decode_completed(status: JobStatus, row: LeaseColumns) -> Result<JobLeaseState> {
-    if row.attempt <= 0 {
+    let Some(attempt) = JobAttemptNumber::new(row.attempt) else {
         return Err(decode_error(JobLeaseDecodeError::NonPositiveAttempt {
             status,
         }));
-    }
+    };
     if row.worker_id.is_some() {
         return Err(decode_error(JobLeaseDecodeError::TerminalHasLeaseOwner {
             status,
@@ -216,12 +218,12 @@ fn decode_completed(status: JobStatus, row: LeaseColumns) -> Result<JobLeaseStat
     };
     match status {
         JobStatus::Succeeded => Ok(JobLeaseState::Succeeded {
-            attempt: row.attempt,
+            attempt,
             started_at,
             finished_at,
         }),
         JobStatus::DeadLettered => Ok(JobLeaseState::DeadLettered {
-            attempt: row.attempt,
+            attempt,
             started_at,
             finished_at,
         }),

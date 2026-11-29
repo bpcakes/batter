@@ -59,6 +59,9 @@ pub enum JobLeaseDecodeError {
     },
     /// A `job_attempts.claim_origin` value was not a recognized claim origin.
     InvalidAttemptClaimOrigin,
+    /// A `LEASED` row observed by the reaper had no matching `job_attempts` row
+    /// for `(job_id, run_number, attempt)`.
+    MissingAttemptRow,
     /// A reaper join saw `execution_started_persisted_at` without a joined
     /// `job_attempts.claim_origin`.
     AttemptStartWithoutClaimOrigin,
@@ -152,6 +155,9 @@ impl fmt::Display for JobLeaseDecodeError {
             ),
             Self::InvalidAttemptClaimOrigin => {
                 f.write_str("job_attempts row contains an unrecognized claim_origin")
+            }
+            Self::MissingAttemptRow => {
+                f.write_str("LEASED job_queue row has no matching job_attempts row")
             }
             Self::AttemptStartWithoutClaimOrigin => f.write_str(
                 "reaper row has execution_started_persisted_at without a job_attempts claim_origin",

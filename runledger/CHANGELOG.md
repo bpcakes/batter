@@ -12,13 +12,16 @@ All notable changes to this workspace are documented here.
 independent lease and lifecycle fields (`status`, `attempt`, `next_run_at`,
 `lease_expires_at`, `last_heartbeat_at`, `worker_id`, `started_at`,
 `finished_at`) with one exhaustive `pub lease: JobLeaseState` field and
-delegating accessors (`batter-grnu.1`). `JobLeaseState`, `JobPriorAttempt`,
-`CanceledJobLease`, and `JobLeaseDecodeError` are exported from
-`runledger_postgres` / `runledger_postgres::jobs` and `runledger_postgres::prelude`.
+delegating accessors (`batter-grnu.1`). `JobLeaseState`, `JobLeaseOwner`,
+`JobAttemptNumber`, `JobPriorAttempt`, `CanceledJobLease`, and
+`JobLeaseDecodeError` are exported from `runledger_postgres` /
+`runledger_postgres::jobs` and `runledger_postgres::prelude`.
 
-Each variant carries only the columns valid for that status: scheduling
-`next_run_at` exists only on `Pending`; active `owner`, `expiry`, and
-`heartbeat` exist only on `Leased`; `finished_at` exists only on terminal
+Each variant carries only the columns valid for that status, with validated
+non-blank `JobLeaseOwner` and positive `JobAttemptNumber` field types so
+invalid lease values cannot be constructed in public Rust code either:
+scheduling `next_run_at` exists only on `Pending`; active `owner`, `expiry`,
+and `heartbeat` exist only on `Leased`; `finished_at` exists only on terminal
 states; and cancellation quiescence (`quiescence_until`) exists only on
 `Canceled` via `CanceledJobLease::Leased`.
 
@@ -28,33 +31,56 @@ assert_eq!(record.status, JobStatus::Leased);
 let worker = record.worker_id.as_deref();
 let expiry = record.lease_expires_at;
 let attempt = record.attempt;
+let scheduled_for: DateTime<Utc> = record.next_run_at;
 
 // After (accessors)
 assert_eq!(record.status(), JobStatus::Leased);
 let worker = record.owner();
 let expiry = record.lease_expiry(); // or record.quiescence_until() for Canceled
 let attempt = record.attempt();
+// next_run_at() returns Option<DateTime<Utc>> and is Some only for Pending rows.
+if let Some(scheduled_for) = record.next_run_at() {
+    /* use pending schedule timestamp */
+}
 
 // After (exhaustive match)
 match &record.lease {
-    JobLeaseState::Pending { next_run_at, prior_attempt } => { /* ... */ }
-    JobLeaseState::Leased { owner, expiry, heartbeat, started_at, attempt } => { /* ... */ }
-    JobLeaseState::Succeeded { attempt, started_at, finished_at } => { /* ... */ }
-    JobLeaseState::DeadLettered { attempt, started_at, finished_at } => { /* ... */ }
+    JobLeaseState::Pending { next_run_at, prior_attempt } => {
+        /* next_run_at is DateTime<Utc> only when Pending */
+    }
+    JobLeaseState::Leased { owner, expiry, heartbeat, started_at, attempt } => {
+        let _owner: &str = owner.as_str();
+        let _attempt: i32 = attempt.get();
+    }
+    JobLeaseState::Succeeded { attempt, started_at, finished_at } => {
+        let _attempt: i32 = attempt.get();
+    }
+    JobLeaseState::DeadLettered { attempt, started_at, finished_at } => {
+        let _attempt: i32 = attempt.get();
+    }
     JobLeaseState::Canceled { finished_at, canceled_lease } => { /* ... */ }
 }
 ```
 
 **Breaking:** Every `job_queue` lease reader (`JobQueueRow`, the lease reaper,
-direct payload UUID-array mutation, and unstarted-claim release classification)
-now decodes through one exhaustive `JobLeaseState` decoder and rejects
-contradictory persisted rows (such as a `LEASED` row missing `worker_id` or
-`last_heartbeat_at`, a `PENDING` row carrying a lease owner/expiry, or a
-`WORKER_PRESTART` attempt lacking `execution_started_persisted_at` alongside a
-legacy running event) with `QueryErrorCategory::Internal`, code
-`"job.invalid_persisted_lease_state"`, and a typed `JobLeaseDecodeError`
-reachable through `QueryError::lease_decode_error()`. Previously, those readers
-returned silently malformed records or skipped missing owners.
+cancellation pre-update validation, direct payload UUID-array mutation, and
+unstarted-claim release classification) now decodes through one exhaustive
+`JobLeaseState` decoder and rejects contradictory persisted rows (such as a
+`LEASED` row missing `worker_id`, `lease_expires_at`, or `last_heartbeat_at`, a
+`PENDING` row carrying a lease owner/expiry, a leased reaper row missing its
+`job_attempts` row, or a `WORKER_PRESTART` attempt lacking
+`execution_started_persisted_at` alongside a legacy running event) with
+`QueryErrorCategory::Internal`, code `"job.invalid_persisted_lease_state"`, and
+a typed `JobLeaseDecodeError` reachable through
+`QueryError::lease_decode_error()`. In `reap_expired_leases_with_diagnostics`,
+per-row decode failures are isolated and deferred onto
+`ReapExpiredLeaseDeferredError` (with `lease_decode_error: Option<JobLeaseDecodeError>`)
+so healthy leases in the same batch and post-commit coordination cleanup still
+commit. In `claim_jobs`, `claim_jobs_for_types`, `claim_prestart_jobs`, and
+`claim_prestart_jobs_for_types`, blank/whitespace-only `worker_id` inputs are
+now rejected upfront with `QueryErrorCategory::Validation` (`"job.invalid_worker_id"`)
+before selecting jobs. Previously, malformed rows decoded silently, skipped
+missing owners, or erased pre-update lease columns on cancel.
 
 **Breaking:** `runledger_postgres::jobs::ReapedLeaseRecord::worker_id` changes
 from `Option<String>` to `String`, and the `test-support` fixture helpers

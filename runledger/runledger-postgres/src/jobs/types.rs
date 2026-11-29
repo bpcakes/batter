@@ -24,7 +24,10 @@ pub use self::events::{
     DecodedJobEventPayload, DecodedRequeuedEventPayload, JobEventRecord,
     SuccessfulReplayEnqueuedEventPayload,
 };
-pub use self::lease::{CanceledJobLease, JobLeaseState, JobPriorAttempt, JobQueueRecord};
+pub use self::lease::{
+    CanceledJobLease, JobAttemptNumber, JobLeaseOwner, JobLeaseState, JobPriorAttempt,
+    JobQueueRecord,
+};
 #[allow(
     deprecated,
     reason = "the deprecated stage-bearing progress input remains publicly available during migration"

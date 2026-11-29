@@ -300,6 +300,85 @@ async fn claim_rolls_back_all_phase_writes_when_event_recording_fails() {
     teardown_ephemeral_pool(pool, database).await;
 }
 
+fn assert_invalid_worker_id_error(error: Error) {
+    match error {
+        Error::QueryError(query_error) => {
+            assert_eq!(query_error.category(), QueryErrorCategory::Validation);
+            assert_eq!(query_error.code(), "job.invalid_worker_id");
+            assert_eq!(query_error.client_message(), "Worker ID must not be blank.");
+            assert_eq!(query_error.lease_decode_error(), None);
+        }
+        other => panic!("expected validation query error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn claim_entrypoints_reject_blank_worker_id_before_selecting_jobs() {
+    let (pool, database) = setup_ephemeral_pool("postgres_claim_worker_id_validation", 4).await;
+    register_test_job_definition(&pool, JOB_TYPE).await;
+
+    let blank_ids = ["", "   ", "\t", "\n\r"];
+    let job_types = [JobType::new(JOB_TYPE)];
+
+    // Even when the queue is empty (or allowed_job_types is empty), blank
+    // worker IDs must fail upfront with a validation error.
+    for worker_id in blank_ids {
+        assert_invalid_worker_id_error(
+            claim_jobs(&pool, worker_id, 30, 1)
+                .await
+                .expect_err("blank worker_id must be rejected on empty queue"),
+        );
+        assert_invalid_worker_id_error(
+            claim_jobs_for_types(&pool, worker_id, 30, 1, &[])
+                .await
+                .expect_err("blank worker_id must be rejected before empty-types short-circuit"),
+        );
+        assert_invalid_worker_id_error(
+            claim_prestart_jobs(&pool, worker_id, 30, 1)
+                .await
+                .expect_err("blank worker_id must be rejected on empty prestart queue"),
+        );
+        assert_invalid_worker_id_error(
+            claim_prestart_jobs_for_types(&pool, worker_id, 30, 1, &[])
+                .await
+                .expect_err("blank worker_id must be rejected on empty prestart types"),
+        );
+    }
+
+    // With pending work available, a tab-only worker ID (which would pass
+    // PostgreSQL's space-only trim check) must still fail upfront with a
+    // validation error instead of mutating the row or surfacing LeasedBlankOwner.
+    let job_id = enqueue_test_job(&pool, "claim_blank_worker_id").await;
+    let before = assert_pending_unclaimed(&pool, job_id).await;
+    let pending_jobs = vec![(job_id, before)];
+
+    for worker_id in blank_ids {
+        assert_invalid_worker_id_error(
+            claim_jobs(&pool, worker_id, 30, 1)
+                .await
+                .expect_err("claim_jobs must reject blank worker_id"),
+        );
+        assert_invalid_worker_id_error(
+            claim_jobs_for_types(&pool, worker_id, 30, 1, &job_types)
+                .await
+                .expect_err("claim_jobs_for_types must reject blank worker_id"),
+        );
+        assert_invalid_worker_id_error(
+            claim_prestart_jobs(&pool, worker_id, 30, 1)
+                .await
+                .expect_err("claim_prestart_jobs must reject blank worker_id"),
+        );
+        assert_invalid_worker_id_error(
+            claim_prestart_jobs_for_types(&pool, worker_id, 30, 1, &job_types)
+                .await
+                .expect_err("claim_prestart_jobs_for_types must reject blank worker_id"),
+        );
+        assert_jobs_unchanged(&pool, &pending_jobs).await;
+    }
+
+    teardown_ephemeral_pool(pool, database).await;
+}
+
 #[tokio::test]
 async fn heartbeat_rejects_non_positive_lease_duration_without_mutating_lease() {
     let (pool, database) = setup_ephemeral_pool("postgres_heartbeat_lease_validation", 4).await;

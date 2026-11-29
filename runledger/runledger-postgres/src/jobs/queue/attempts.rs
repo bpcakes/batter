@@ -59,43 +59,38 @@ impl AttemptExecution {
         legacy_execution_started_persisted_at: Option<DateTime<Utc>>,
         heartbeat: DateTime<Utc>,
     ) -> Result<Self> {
-        let claim_origin = attempt_claim_origin
-            .as_deref()
-            .map(AttemptClaimOrigin::from_db_value)
-            .transpose()?;
+        let Some(raw_claim_origin) = attempt_claim_origin.as_deref() else {
+            return Err(decode_error(if execution_started_persisted_at.is_some() {
+                JobLeaseDecodeError::AttemptStartWithoutClaimOrigin
+            } else {
+                JobLeaseDecodeError::MissingAttemptRow
+            }));
+        };
+        let claim_origin = AttemptClaimOrigin::from_db_value(raw_claim_origin)?;
 
         let started_at = match (
             claim_origin,
             execution_started_persisted_at,
             legacy_execution_started_persisted_at,
         ) {
-            (None, Some(_), _) => {
-                return Err(decode_error(
-                    JobLeaseDecodeError::AttemptStartWithoutClaimOrigin,
-                ));
-            }
-            (Some(AttemptClaimOrigin::WorkerPrestart), None, Some(_)) => {
+            (AttemptClaimOrigin::WorkerPrestart, None, Some(_)) => {
                 return Err(decode_error(
                     JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent,
                 ));
             }
-            (Some(AttemptClaimOrigin::WorkerPrestart), None, None) => {
+            (AttemptClaimOrigin::WorkerPrestart, None, None) => {
                 return Ok(Self::PrestartUnstarted);
             }
-            (Some(AttemptClaimOrigin::Direct) | None, None, None) => {
+            (AttemptClaimOrigin::Direct, None, None) => {
                 return Ok(Self::UnstartedOrNonRunning);
             }
             // Older direct-claim workers persisted the RUNNING event without
             // populating `execution_started_persisted_at`. The event was
             // written in the same transaction as the stage transition, so its
-            // timestamp serves as an exact rolling-deploy fallback for direct
-            // and legacy claims only.
-            (
-                Some(AttemptClaimOrigin::WorkerPrestart | AttemptClaimOrigin::Direct),
-                Some(ts),
-                _,
-            )
-            | (Some(AttemptClaimOrigin::Direct) | None, None, Some(ts)) => ts,
+            // timestamp serves as an exact rolling-deploy fallback for an
+            // existing DIRECT `job_attempts` row only.
+            (AttemptClaimOrigin::WorkerPrestart | AttemptClaimOrigin::Direct, Some(ts), _)
+            | (AttemptClaimOrigin::Direct, None, Some(ts)) => ts,
         };
 
         if stage != JobStage::Running {
@@ -197,42 +192,40 @@ mod tests {
     #[test]
     fn decodes_legacy_direct_fallback_and_non_running_stages() {
         let t = base_time();
+        let direct = Some(ATTEMPT_CLAIM_ORIGIN_DIRECT.to_owned());
 
-        for origin in [Some(ATTEMPT_CLAIM_ORIGIN_DIRECT.to_owned()), None] {
-            let unstarted =
-                AttemptExecution::decode(JobStage::Running, origin.clone(), None, None, t)
-                    .expect("unstarted direct/legacy claim must decode");
-            assert_eq!(unstarted, AttemptExecution::UnstartedOrNonRunning);
-            assert!(!unstarted.started_without_renewal_heartbeat());
+        let unstarted = AttemptExecution::decode(JobStage::Running, direct.clone(), None, None, t)
+            .expect("unstarted direct claim must decode");
+        assert_eq!(unstarted, AttemptExecution::UnstartedOrNonRunning);
+        assert!(!unstarted.started_without_renewal_heartbeat());
 
-            let legacy_no_renewal =
-                AttemptExecution::decode(JobStage::Running, origin.clone(), None, Some(t), t)
-                    .expect("legacy start fallback must decode");
-            assert_eq!(
-                legacy_no_renewal,
-                AttemptExecution::StartedWithoutRenewalHeartbeat { started_at: t }
-            );
-            assert!(legacy_no_renewal.started_without_renewal_heartbeat());
+        let legacy_no_renewal =
+            AttemptExecution::decode(JobStage::Running, direct.clone(), None, Some(t), t)
+                .expect("legacy start fallback must decode");
+        assert_eq!(
+            legacy_no_renewal,
+            AttemptExecution::StartedWithoutRenewalHeartbeat { started_at: t }
+        );
+        assert!(legacy_no_renewal.started_without_renewal_heartbeat());
 
-            let legacy_renewed = AttemptExecution::decode(
-                JobStage::Running,
-                origin.clone(),
-                None,
-                Some(t),
-                t + Duration::seconds(2),
-            )
-            .expect("legacy start fallback with renewal must decode");
-            assert_eq!(
-                legacy_renewed,
-                AttemptExecution::StartedWithRenewalHeartbeat { started_at: t }
-            );
-            assert!(!legacy_renewed.started_without_renewal_heartbeat());
+        let legacy_renewed = AttemptExecution::decode(
+            JobStage::Running,
+            direct.clone(),
+            None,
+            Some(t),
+            t + Duration::seconds(2),
+        )
+        .expect("legacy start fallback with renewal must decode");
+        assert_eq!(
+            legacy_renewed,
+            AttemptExecution::StartedWithRenewalHeartbeat { started_at: t }
+        );
+        assert!(!legacy_renewed.started_without_renewal_heartbeat());
 
-            let non_running = AttemptExecution::decode(JobStage::Queued, origin, None, Some(t), t)
-                .expect("non-running stage must decode");
-            assert_eq!(non_running, AttemptExecution::UnstartedOrNonRunning);
-            assert!(!non_running.started_without_renewal_heartbeat());
-        }
+        let non_running = AttemptExecution::decode(JobStage::Queued, direct, None, Some(t), t)
+            .expect("non-running stage must decode");
+        assert_eq!(non_running, AttemptExecution::UnstartedOrNonRunning);
+        assert!(!non_running.started_without_renewal_heartbeat());
 
         let prestart_non_running = AttemptExecution::decode(
             JobStage::Queued,
@@ -256,6 +249,16 @@ mod tests {
         assert_decode_error(
             AttemptExecution::decode(JobStage::Running, Some("BOGUS".into()), None, None, t),
             JobLeaseDecodeError::InvalidAttemptClaimOrigin,
+        );
+
+        assert_decode_error(
+            AttemptExecution::decode(JobStage::Running, None, None, None, t),
+            JobLeaseDecodeError::MissingAttemptRow,
+        );
+
+        assert_decode_error(
+            AttemptExecution::decode(JobStage::Running, None, None, Some(t), t),
+            JobLeaseDecodeError::MissingAttemptRow,
         );
 
         assert_decode_error(

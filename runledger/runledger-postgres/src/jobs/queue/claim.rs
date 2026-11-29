@@ -3,7 +3,7 @@ use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, Result};
 
-use super::super::errors::validate_positive_lease_duration;
+use super::super::errors::{validate_positive_lease_duration, validate_worker_id};
 use super::super::rows::JobQueueRow;
 use super::super::types::JobQueueRecord;
 use super::super::workflows::on_claimed;
@@ -27,6 +27,7 @@ pub async fn claim_jobs(
     lease_duration_seconds: i32,
     limit: i64,
 ) -> Result<Vec<JobQueueRecord>> {
+    validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
     claim_jobs_inner(
@@ -49,6 +50,7 @@ pub async fn claim_jobs_for_types(
     limit: i64,
     allowed_job_types: &[JobType<'_>],
 ) -> Result<Vec<JobQueueRecord>> {
+    validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
     if allowed_job_types.is_empty() {
@@ -74,6 +76,7 @@ pub async fn claim_prestart_jobs(
     lease_duration_seconds: i32,
     limit: i64,
 ) -> Result<Vec<JobQueueRecord>> {
+    validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
     claim_jobs_inner(
@@ -96,6 +99,7 @@ pub async fn claim_prestart_jobs_for_types(
     limit: i64,
     allowed_job_types: &[JobType<'_>],
 ) -> Result<Vec<JobQueueRecord>> {
+    validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
     if allowed_job_types.is_empty() {

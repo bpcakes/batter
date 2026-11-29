@@ -1,9 +1,11 @@
+use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobFailureKind, JobStatus, JobType};
 use runledger_postgres::jobs::{
-    CompareAndReplaySucceededJob, CompareAndRequeueJob, JobFailureUpdate, JobLeaseIdentity,
-    JobListFilter, JobRequeueStatePolicy, JobScope, RequeueableJobStatus, cancel_job,
-    claim_prestart_jobs, compare_and_replay_succeeded_job, compare_and_requeue_job,
-    complete_job_failure, complete_job_success, get_job_by_id, list_jobs,
+    CanceledJobLease, CompareAndReplaySucceededJob, CompareAndRequeueJob, JobEnqueue,
+    JobFailureUpdate, JobLeaseIdentity, JobLeaseState, JobListFilter, JobRequeueStatePolicy,
+    JobScope, RequeueableJobStatus, cancel_job, claim_prestart_jobs,
+    compare_and_replay_succeeded_job, compare_and_requeue_job, complete_job_failure,
+    complete_job_success, enqueue_job_with_execution_resource, get_job_by_id, list_jobs,
     reap_expired_leases_with_diagnostics, release_unstarted_job_claim,
     update_job_payload_uuid_array_field,
 };
@@ -116,9 +118,9 @@ async fn assert_pending_contradictions(pool: &sqlx::PgPool, payload: &serde_json
 }
 
 async fn assert_leased_contradictions(pool: &sqlx::PgPool, payload: &serde_json::Value) {
-    // Blank worker_id is already blocked by chk_job_queue_worker_id_not_blank in
-    // PostgreSQL and covered by unit tests.
-    let leased_cases: [(&str, JobLeaseDecodeError); 6] = [
+    // PostgreSQL's trim(worker_id) strips ASCII spaces only, so E'\t' persists
+    // past chk_job_queue_worker_id_not_blank and exercises LeasedBlankOwner.
+    let leased_cases: [(&str, JobLeaseDecodeError); 7] = [
         (
             "UPDATE job_queue SET attempt = 0 WHERE id = $1",
             JobLeaseDecodeError::NonPositiveAttempt {
@@ -128,6 +130,10 @@ async fn assert_leased_contradictions(pool: &sqlx::PgPool, payload: &serde_json:
         (
             "UPDATE job_queue SET worker_id = NULL WHERE id = $1",
             JobLeaseDecodeError::LeasedMissingOwner,
+        ),
+        (
+            "UPDATE job_queue SET worker_id = E'\\t' WHERE id = $1",
+            JobLeaseDecodeError::LeasedBlankOwner,
         ),
         (
             "UPDATE job_queue SET lease_expires_at = NULL WHERE id = $1",
@@ -322,51 +328,162 @@ async fn job_queue_reads_reject_every_contradictory_persisted_lease_shape() {
     teardown_ephemeral_pool(pool, database).await;
 }
 
+async fn enqueue_and_expire_healthy_resource_job(
+    pool: &DbPool,
+    payload: &serde_json::Value,
+    resource_key: &str,
+) -> Uuid {
+    // Seed a quiesced canceled execution-resource claim that is released only
+    // by post-commit coordination cleanup after the reaper batch commits.
+    let canceled_id = enqueue_job_with_execution_resource(
+        pool,
+        &JobEnqueue {
+            job_type: JobType::new(JOB_TYPE),
+            organization_id: None,
+            payload,
+            priority: None,
+            max_attempts: None,
+            timeout_seconds: None,
+            next_run_at: None,
+            idempotency_key: None,
+            stage: None,
+        },
+        resource_key,
+    )
+    .await
+    .expect("enqueue quiesced resource job")
+    .job_id;
+    let canceled_claim = claim_one_job(pool, "worker-quiesced-resource").await;
+    assert_eq!(canceled_claim.id, canceled_id);
+    let _ = cancel_job(pool, None, canceled_id, Some("seed quiesced resource"))
+        .await
+        .expect("cancel live resource job");
+    run_update(
+        pool,
+        "UPDATE job_execution_resource_claims
+         SET release_after = now() - interval '10 seconds'
+         WHERE job_id = $1",
+        canceled_id,
+    )
+    .await;
+
+    let job_id = enqueue_test_job(pool, JOB_TYPE, None, payload).await;
+    let claim = claim_one_job(pool, "worker-healthy-reap").await;
+    assert_eq!(claim.id, job_id);
+    run_update(
+        pool,
+        "UPDATE job_queue SET lease_expires_at = now() - interval '10 seconds' WHERE id = $1",
+        job_id,
+    )
+    .await;
+    job_id
+}
+
+async fn assert_reaper_isolates_corrupt_and_recovers_healthy(
+    pool: &DbPool,
+    corrupt_job_id: Uuid,
+    healthy_job_id: Uuid,
+    expected: JobLeaseDecodeError,
+) {
+    let result = reap_expired_leases_with_diagnostics(pool, 10, 60_000)
+        .await
+        .expect("malformed row must be deferred without failing healthy rows");
+
+    assert_eq!(result.summary.processed, 1);
+    assert_eq!(result.reaped_leases.len(), 1);
+    assert_eq!(result.reaped_leases[0].job_id, healthy_job_id);
+    assert_eq!(result.reaped_leases[0].worker_id, "worker-healthy-reap");
+    assert_eq!(
+        result.execution_resource_claims_released, 1,
+        "post-commit coordination cleanup must still run"
+    );
+
+    assert_eq!(result.deferred_row_error_count, 1);
+    assert_eq!(result.deferred_row_errors.len(), 1);
+    let deferred = &result.deferred_row_errors[0];
+    assert_eq!(deferred.job_id, corrupt_job_id);
+    assert_eq!(deferred.error_code, "job.invalid_persisted_lease_state");
+    assert_eq!(deferred.lease_decode_error, Some(expected));
+    assert!(!deferred.error_message.contains(SECRET_MARKER));
+
+    let (status, lease_expires_at): (String, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT status::text, lease_expires_at FROM job_queue WHERE id = $1")
+            .bind(corrupt_job_id)
+            .fetch_one(pool)
+            .await
+            .expect("load deferred corrupt row");
+    assert_eq!(status, "LEASED");
+    assert!(
+        lease_expires_at.expect("deferred lease_expires_at") > Utc::now(),
+        "deferred corrupt row must be postponed out of the expired window"
+    );
+}
+
 #[tokio::test]
-async fn reaper_rejects_corrupt_leased_rows_and_preserves_non_optional_owner() {
+async fn reaper_isolates_malformed_leases_and_recovers_healthy_rows_in_same_batch() {
     let (pool, database) = setup_ephemeral_pool("postgres_job_lease_decode_reaper", 4).await;
     register_test_job_definition(&pool, JOB_TYPE).await;
 
     let payload = json!({ "secret": SECRET_MARKER });
 
-    let reaper_cases: [(&str, JobLeaseDecodeError); 4] = [
+    let reaper_cases: [(&str, JobLeaseDecodeError); 6] = [
         (
-            "UPDATE job_queue SET worker_id = NULL, lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
+            "UPDATE job_queue SET worker_id = NULL, lease_expires_at = now() - interval '20 seconds' WHERE id = $1",
             JobLeaseDecodeError::LeasedMissingOwner,
         ),
         (
-            "UPDATE job_queue SET last_heartbeat_at = NULL, lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
+            "UPDATE job_queue SET worker_id = E'\\t', lease_expires_at = now() - interval '20 seconds' WHERE id = $1",
+            JobLeaseDecodeError::LeasedBlankOwner,
+        ),
+        (
+            "UPDATE job_queue SET last_heartbeat_at = NULL, lease_expires_at = now() - interval '20 seconds' WHERE id = $1",
             JobLeaseDecodeError::LeasedMissingHeartbeat,
         ),
         (
-            "UPDATE job_queue SET started_at = NULL, lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
+            "UPDATE job_queue SET started_at = NULL, lease_expires_at = now() - interval '20 seconds' WHERE id = $1",
             JobLeaseDecodeError::LeasedMissingStartedAt,
         ),
         (
-            "UPDATE job_queue SET finished_at = now(), lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
+            "UPDATE job_queue SET finished_at = now(), lease_expires_at = now() - interval '20 seconds' WHERE id = $1",
             JobLeaseDecodeError::LeasedHasFinishedAt,
+        ),
+        (
+            "DELETE FROM job_attempts WHERE job_id = $1",
+            JobLeaseDecodeError::MissingAttemptRow,
         ),
     ];
 
-    for (sql, expected) in reaper_cases {
-        let job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
-        let _claim = claim_one_job(&pool, "worker-reaper-corrupt").await;
-        run_update(&pool, sql, job_id).await;
-        assert_lease_decode_error(
-            reap_expired_leases_with_diagnostics(&pool, 10, 1_000)
-                .await
-                .expect_err("reaper must reject corrupt expired lease"),
+    for (idx, (sql, expected)) in reaper_cases.into_iter().enumerate() {
+        let corrupt_job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
+        let _corrupt_claim = claim_one_job(&pool, SECRET_MARKER).await;
+        run_update(&pool, sql, corrupt_job_id).await;
+        run_update(
+            &pool,
+            "UPDATE job_queue SET lease_expires_at = now() - interval '20 seconds' WHERE id = $1",
+            corrupt_job_id,
+        )
+        .await;
+
+        let healthy_job_id = enqueue_and_expire_healthy_resource_job(
+            &pool,
+            &payload,
+            &format!("reaper-isolate-case-{idx}"),
+        )
+        .await;
+        assert_reaper_isolates_corrupt_and_recovers_healthy(
+            &pool,
+            corrupt_job_id,
+            healthy_job_id,
             expected,
-        );
-        sqlx::query("DELETE FROM job_queue WHERE id = $1")
-            .bind(job_id)
-            .execute(&pool)
-            .await
-            .expect("clean up corrupt row");
+        )
+        .await;
+        delete_job_row(&pool, healthy_job_id).await;
+        delete_job_row(&pool, corrupt_job_id).await;
     }
 
-    // Contradictory WORKER_PRESTART attempt without execution_started_persisted_at
-    // that also has a legacy STAGE_CHANGED (running) event.
+    // Contradictory WORKER_PRESTART attempt with a legacy running event is
+    // also isolated while a healthy lease in the same batch commits, and a
+    // subsequent pass recovers another healthy lease without deleting it.
     let prestart_job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
     let prestart_claim = claim_prestart_jobs(&pool, "worker-prestart-corrupt", 30, 1)
         .await
@@ -385,36 +502,125 @@ async fn reaper_rejects_corrupt_leased_rows_and_preserves_non_optional_owner() {
     .expect("inject legacy running event on unstarted prestart attempt");
     run_update(
         &pool,
-        "UPDATE job_queue SET lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
+        "UPDATE job_queue SET lease_expires_at = now() - interval '20 seconds' WHERE id = $1",
         prestart_job_id,
     )
     .await;
-    assert_lease_decode_error(
-        reap_expired_leases_with_diagnostics(&pool, 10, 1_000)
-            .await
-            .expect_err("reaper must reject contradictory prestart legacy running event"),
-        JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent,
-    );
-    sqlx::query("DELETE FROM job_queue WHERE id = $1")
-        .bind(prestart_job_id)
-        .execute(&pool)
-        .await
-        .expect("clean up contradictory prestart row");
 
-    // Healthy expired lease reaps cleanly with non-optional String worker_id.
-    let healthy_job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
-    let _claim = claim_one_job(&pool, "worker-healthy-reap").await;
-    run_update(
+    let healthy_first =
+        enqueue_and_expire_healthy_resource_job(&pool, &payload, "reaper-isolate-prestart-1").await;
+    assert_reaper_isolates_corrupt_and_recovers_healthy(
         &pool,
-        "UPDATE job_queue SET lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
-        healthy_job_id,
+        prestart_job_id,
+        healthy_first,
+        JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent,
     )
     .await;
-    let reaped = reap_expired_leases_with_diagnostics(&pool, 10, 1_000)
+
+    // Without deleting the deferred malformed row, a subsequent pass recovers
+    // a new healthy expired lease cleanly.
+    let healthy_second =
+        enqueue_and_expire_healthy_resource_job(&pool, &payload, "reaper-isolate-prestart-2").await;
+    let second_pass = reap_expired_leases_with_diagnostics(&pool, 10, 60_000)
         .await
-        .expect("reap healthy expired lease");
-    assert_eq!(reaped.reaped_leases.len(), 1);
-    assert_eq!(reaped.reaped_leases[0].worker_id, "worker-healthy-reap");
+        .expect("subsequent pass must recover healthy lease while bad row is deferred");
+    assert_eq!(second_pass.summary.processed, 1);
+    assert_eq!(second_pass.reaped_leases[0].job_id, healthy_second);
+    assert_eq!(second_pass.deferred_row_error_count, 0);
+    assert_eq!(second_pass.execution_resource_claims_released, 1);
+
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn cancel_validates_source_lease_before_erasing_evidence() {
+    let (pool, database) = setup_ephemeral_pool("postgres_job_lease_decode_cancel", 4).await;
+    register_test_job_definition(&pool, JOB_TYPE).await;
+
+    let payload = json!({ "secret": SECRET_MARKER });
+
+    // A LEASED row that lost its lease_expires_at must return
+    // LeasedMissingExpiry instead of silently becoming PendingAfterAttempt.
+    let leased_cases: [(&str, JobLeaseDecodeError); 5] = [
+        (
+            "UPDATE job_queue SET lease_expires_at = NULL WHERE id = $1",
+            JobLeaseDecodeError::LeasedMissingExpiry,
+        ),
+        (
+            "UPDATE job_queue SET worker_id = NULL WHERE id = $1",
+            JobLeaseDecodeError::LeasedMissingOwner,
+        ),
+        (
+            "UPDATE job_queue SET worker_id = E'\\t' WHERE id = $1",
+            JobLeaseDecodeError::LeasedBlankOwner,
+        ),
+        (
+            "UPDATE job_queue SET last_heartbeat_at = NULL WHERE id = $1",
+            JobLeaseDecodeError::LeasedMissingHeartbeat,
+        ),
+        (
+            "UPDATE job_queue SET started_at = NULL WHERE id = $1",
+            JobLeaseDecodeError::LeasedMissingStartedAt,
+        ),
+    ];
+
+    for (sql, expected) in leased_cases {
+        let job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
+        let _claim = claim_one_job(&pool, SECRET_MARKER).await;
+        run_update(&pool, sql, job_id).await;
+        assert_lease_decode_error(
+            cancel_job(&pool, None, job_id, Some("cancel corrupt leased"))
+                .await
+                .expect_err("cancel must reject contradictory LEASED row before updating it"),
+            expected,
+        );
+        let status: String = sqlx::query_scalar("SELECT status::text FROM job_queue WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load uncanceled corrupt row");
+        assert_eq!(status, "LEASED");
+        let canceled_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM job_events WHERE job_id = $1 AND event_type = 'CANCELED'",
+        )
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count canceled events");
+        assert_eq!(canceled_events, 0);
+        delete_job_row(&pool, job_id).await;
+    }
+
+    // A PENDING row carrying an active lease owner must also fail before
+    // cancellation clears worker_id.
+    let pending_job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
+    run_update(
+        &pool,
+        "UPDATE job_queue SET worker_id = 'secret-lease-decode-sentinel' WHERE id = $1",
+        pending_job_id,
+    )
+    .await;
+    assert_lease_decode_error(
+        cancel_job(&pool, None, pending_job_id, Some("cancel corrupt pending"))
+            .await
+            .expect_err("cancel must reject contradictory PENDING row before updating it"),
+        JobLeaseDecodeError::PendingHasLeaseOwner,
+    );
+    delete_job_row(&pool, pending_job_id).await;
+
+    // Healthy leased cancellation still preserves the live quiescence deadline.
+    let healthy_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
+    let healthy_claim = claim_one_job(&pool, "worker-cancel-healthy").await;
+    let canceled = cancel_job(&pool, None, healthy_id, Some("healthy cancel"))
+        .await
+        .expect("healthy leased cancel succeeds");
+    assert!(matches!(
+        canceled.lease,
+        JobLeaseState::Canceled {
+            canceled_lease: CanceledJobLease::Leased { quiescence_until, .. },
+            ..
+        } if Some(quiescence_until) == healthy_claim.lease_expiry()
+    ));
 
     teardown_ephemeral_pool(pool, database).await;
 }

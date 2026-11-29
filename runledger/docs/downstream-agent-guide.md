@@ -202,7 +202,7 @@ use runledger_postgres::jobs::{
 let lease = JobLeaseIdentity::new(
     job.id,
     job.run_number,
-    job.attempt,
+    job.attempt(),
     worker_id,
 );
 

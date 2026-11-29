@@ -528,39 +528,50 @@ The canonical `JobQueueRecord` now stores one exhaustive `pub lease: JobLeaseSta
 field with five variants (`Pending`, `Leased`, `Succeeded`, `DeadLettered`,
 `Canceled`) and delegating accessors (`status()`, `attempt()`, `next_run_at()`,
 `owner()`, `lease_expiry()`, `last_heartbeat_at()`, `started_at()`,
-`finished_at()`, `quiescence_until()`). `JobPriorAttempt` enforces positive
-prior attempts and `CanceledJobLease` restricts cancellation quiescence markers
-to rows canceled while `Leased`. Every `job_queue` lease reader (`JobQueueRow`,
-reaper batch lookup, direct payload UUID-array update, and unstarted-claim
-release miss classification) decodes through one `JobLeaseStateRow` decoder in
-`jobs/rows/lease.rs` and rejects contradictory rows with a redacted typed
-`JobLeaseDecodeError` (`QueryError::lease_decode_error()`, code
-`"job.invalid_persisted_lease_state"`). `ReapedLeaseRecord::worker_id` becomes
-non-optional `String`, eliminating the `"unknown-worker"` sentinel and
-missing-owner hook skip; the reaper replaces `claim_origin` string compares,
-`Option` inference, and ad-hoc legacy-event fallbacks with one exhaustive
-`AttemptExecution` enum. Compare-and-requeue and compare-and-replay each share
-one SQL `CASE` expression decoded into `RequeueCandidateClass` /
-`ReplayCandidateClass`, gate mutation/replay on private lock witnesses
-(`LockedEligibleRequeueCandidate` / `LockedEligibleReplaySource`), cap
-lock/classification retries to eight attempts returning
-`QueryErrorCategory::Conflict`, and use keyless `ReplayedJobEnqueue` +
-`InsertedJob` with no `debug_assert!` guards.
+`finished_at()`, `quiescence_until()`). `JobLeaseOwner`, `JobAttemptNumber`,
+`JobPriorAttempt`, and `CanceledJobLease` enforce non-blank owners, positive
+attempts, and live-lease-only cancellation quiescence at construction time as
+well as on database reads. Every `job_queue` lease reader (`JobQueueRow`,
+reaper batch lookup, pre-update cancellation lock, direct payload UUID-array
+update, and unstarted-claim release miss classification) decodes through one
+`JobLeaseStateRow` decoder in `jobs/rows/lease.rs` and rejects contradictory
+rows with a redacted typed `JobLeaseDecodeError` (`QueryError::lease_decode_error()`,
+code `"job.invalid_persisted_lease_state"`). Claim entrypoints reject blank
+`worker_id` upfront with `QueryErrorCategory::Validation` (`"job.invalid_worker_id"`).
+`ReapedLeaseRecord::worker_id` becomes non-optional `String`, eliminating the
+`"unknown-worker"` sentinel and missing-owner hook skip; the reaper replaces
+`claim_origin` string compares, `Option` inference, and ad-hoc legacy-event
+fallbacks with one exhaustive `AttemptExecution` enum (rejecting missing
+`job_attempts` rows with `JobLeaseDecodeError::MissingAttemptRow` while
+retaining the legacy running-event fallback for existing `DIRECT` attempts
+only), and isolates per-row decode failures onto
+`ReapExpiredLeaseDeferredError::lease_decode_error` so healthy rows and
+post-commit coordination cleanup still commit. Compare-and-requeue and
+compare-and-replay each share one SQL `CASE` expression inside their candidate
+module; unlocked reads return payload-free `UnlockedRequeueClassification` /
+`UnlockedReplayClassification` (`BecameEligible`), lock witnesses
+(`LockedEligibleRequeueCandidate` / `LockedEligibleReplaySource`) are
+constructible only by their locking queries, lock/classification retries are
+capped at eight attempts returning `QueryErrorCategory::Conflict`, and replay
+inserts use keyless `ReplayedJobEnqueue` + `InsertedJob` with no `debug_assert!`
+guards.
 
-Against ADR-010's review questions: invalid lease/status combinations (such as
-an active owner on `PENDING`, a missing owner on `LEASED`, or cancellation
-quiescence on an unattempted row) are unrepresentable in `JobLeaseState` and
-rejected at decode time across all readers; `ReapedLeaseRecord` cannot omit a
-lease owner; no deprecated shims or compatibility aliases are kept (hard cuts
-carry `Breaking:` changelog entries with before/after snippets and `Migration:`
-rustdoc sentences). Two residual boundaries remain deliberately explicit:
-(1) `JobLeaseState::Leased` keeps public struct-variant fields (`owner: String`,
-`attempt: i32`) for ergonomic exhaustive matching, mirroring
-`JobEnqueueIntentState`, while the database decoder validates non-blank owner
-and positive attempt; (2) no database `CHECK` migration ships in `.1` (tracked
-separately as decision task `batter-grnu.2`) and prestart/started consuming
-typestates stay in `batter-grnu.3`. Unit tests cover every valid and
-contradictory lease shape, `AttemptExecution` variant, and candidate
-classification; live PostgreSQL 18 tests verify decode rejection on every reader
-path, non-optional reaped owners, and bounded retry exhaustion. Fresh-agent
+Against ADR-010's review questions: invalid lease/status combinations, empty or
+whitespace owners, zero/negative active or terminal attempts, and cancellation
+quiescence on unattempted rows are unrepresentable in `JobLeaseState` (even for
+public Rust callers constructing values directly, enforced by `compile_fail`
+controls on `JobLeaseOwner` and `JobAttemptNumber`) and rejected at decode time
+across all readers; `ReapedLeaseRecord` cannot omit a lease owner; unlocked
+requeue/replay classifications cannot be passed to mutation; no deprecated
+shims or compatibility aliases are kept (hard cuts carry `Breaking:` changelog
+entries with before/after snippets including `Option`-returning `next_run_at()`
+and `Migration:` rustdoc sentences). No database `CHECK` migration ships in `.1`
+(tracked separately as decision task `batter-grnu.2`) and prestart/started
+consuming typestates stay in `batter-grnu.3`. Unit tests cover every valid and
+contradictory lease shape, `JobLeaseOwner`/`JobAttemptNumber` validation,
+`AttemptExecution` variant, and candidate classification; live PostgreSQL 18
+tests verify decode rejection on every reader path, per-row reaper isolation
+with healthy rows and coordination cleanup in the same batch, pre-update
+cancellation validation, upfront claim `worker_id` validation, non-optional
+reaped owners, and bounded retry exhaustion. Fresh-agent
 implementation/modification evaluation remains unexecuted.

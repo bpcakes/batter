@@ -3,6 +3,8 @@ use runledger_core::jobs::{JobFailure, JobTypeName};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
+use crate::JobLeaseDecodeError;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReapedTerminalLeaseRecord {
     pub job_id: Uuid,
@@ -60,6 +62,9 @@ pub struct ReapExpiredLeaseDeferredError {
     pub error_code: String,
     pub error_message: String,
     pub sqlstate: Option<String>,
+    /// Typed lease or attempt decode error retained when deferral was caused
+    /// by a malformed persisted `job_queue` or `job_attempts` row.
+    pub lease_decode_error: Option<JobLeaseDecodeError>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

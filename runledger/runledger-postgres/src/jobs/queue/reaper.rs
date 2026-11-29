@@ -116,42 +116,54 @@ async fn reap_expired_lease_batch(
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("reap expired lease lookup", error))?;
 
-    let mut batch_rows = Vec::with_capacity(rows.len());
-    for db_row in rows {
-        let lease = JobLeaseStateRow {
-            status: db_row.status,
-            attempt: db_row.attempt,
-            next_run_at: db_row.next_run_at,
-            lease_expires_at: db_row.lease_expires_at,
-            last_heartbeat_at: db_row.last_heartbeat_at,
-            worker_id: db_row.worker_id,
-            started_at: db_row.started_at,
-            finished_at: db_row.finished_at,
-        }
-        .into_leased()?;
-        let stage = parse_job_stage(db_row.stage)?;
-        let attempt_execution = AttemptExecution::decode(
-            stage,
-            db_row.attempt_claim_origin,
-            db_row.execution_started_persisted_at,
-            db_row.legacy_execution_started_persisted_at,
-            lease.heartbeat,
-        )?;
-        let row = ReapExpiredLeaseRow {
-            job_id: db_row.id,
-            run_number: db_row.run_number,
-            attempt: lease.attempt,
-            max_attempts: db_row.max_attempts,
-            job_type: parse_job_type_name(db_row.job_type)?,
-            organization_id: db_row.organization_id,
-            payload_snapshot: db_row.payload,
-            checkpoint_snapshot: db_row.checkpoint,
-            lease_owner: lease.owner,
-            attempt_execution,
-        };
-        batch_rows.push(row);
-    }
-    let outcome = batch::reap_rows(&mut tx, batch_rows, default_retry_delay_ms).await?;
+    let entries = rows
+        .into_iter()
+        .map(|db_row| {
+            let identity = ReapRowIdentity {
+                job_id: db_row.id,
+                run_number: db_row.run_number,
+                attempt: db_row.attempt,
+            };
+            let decoded = (|| -> Result<ReapExpiredLeaseRow> {
+                let lease = JobLeaseStateRow {
+                    status: db_row.status,
+                    attempt: db_row.attempt,
+                    next_run_at: db_row.next_run_at,
+                    lease_expires_at: db_row.lease_expires_at,
+                    last_heartbeat_at: db_row.last_heartbeat_at,
+                    worker_id: db_row.worker_id,
+                    started_at: db_row.started_at,
+                    finished_at: db_row.finished_at,
+                }
+                .into_leased()?;
+                let stage = parse_job_stage(db_row.stage)?;
+                let attempt_execution = AttemptExecution::decode(
+                    stage,
+                    db_row.attempt_claim_origin,
+                    db_row.execution_started_persisted_at,
+                    db_row.legacy_execution_started_persisted_at,
+                    lease.heartbeat,
+                )?;
+                Ok(ReapExpiredLeaseRow {
+                    job_id: db_row.id,
+                    run_number: db_row.run_number,
+                    attempt: lease.attempt.get(),
+                    max_attempts: db_row.max_attempts,
+                    job_type: parse_job_type_name(db_row.job_type)?,
+                    organization_id: db_row.organization_id,
+                    payload_snapshot: db_row.payload,
+                    checkpoint_snapshot: db_row.checkpoint,
+                    lease_owner: lease.owner.into_inner(),
+                    attempt_execution,
+                })
+            })();
+            match decoded {
+                Ok(row) => ReapBatchEntry::Ready(row),
+                Err(error) => ReapBatchEntry::Malformed { identity, error },
+            }
+        })
+        .collect();
+    let outcome = batch::reap_rows(&mut tx, entries, default_retry_delay_ms).await?;
 
     tx.commit()
         .await
@@ -190,7 +202,8 @@ async fn reap_expired_lease_row_with_savepoint_tx(
                     rollback,
                 })));
             }
-            return defer_failed_row(tx, row, default_retry_delay_ms, outcome, &error).await;
+            return defer_failed_row(tx, row.identity(), default_retry_delay_ms, outcome, &error)
+                .await;
         }
     };
 
@@ -207,14 +220,16 @@ async fn reap_expired_lease_row_with_savepoint_tx(
 
 async fn defer_failed_row(
     tx: &mut DbTx<'_>,
-    row: &ReapExpiredLeaseRow,
+    identity: ReapRowIdentity,
     default_retry_delay_ms: i32,
     outcome: &mut ReapExpiredLeaseBatchOutcome,
     error: &Error,
 ) -> Result<()> {
-    log_sanitized_deferred_row_error(row, error);
-    // No workflow-step writes occur for a failed preparation. Keep the same
-    // per-row postponement and evidence as a rolled-back processing failure.
+    log_sanitized_deferred_row_error(identity, error);
+    // No workflow-step writes occur for a failed decode or preparation. Keep
+    // the same per-row postponement and evidence as a rolled-back processing
+    // failure so malformed rows cannot block healthy leases or coordination
+    // cleanup.
     sqlx::query!(
         "UPDATE job_queue
                      SET lease_expires_at = now() + ($3::bigint * interval '1 millisecond'),
@@ -222,14 +237,14 @@ async fn defer_failed_row(
                      WHERE id = $1
                        AND run_number = $2
                        AND status = 'LEASED'",
-        row.job_id,
-        row.run_number,
+        identity.job_id,
+        identity.run_number,
         i64::from(default_retry_delay_ms),
     )
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("reap defer failed row", error))?;
-    outcome.record_deferred_row_error(row, error);
+    outcome.record_deferred_row_error(identity, error);
     Ok(())
 }
 
@@ -290,22 +305,23 @@ impl ReapExpiredLeaseBatchOutcome {
             .push(reaped_lease_record(row, disposition));
     }
 
-    fn record_deferred_row_error(&mut self, row: &ReapExpiredLeaseRow, error: &Error) {
+    fn record_deferred_row_error(&mut self, identity: ReapRowIdentity, error: &Error) {
         self.deferred_row_error_count += 1;
 
         if self.deferred_row_errors.len() >= MAX_DEFERRED_ROW_ERRORS {
             return;
         }
 
-        let (error_code, error_message, sqlstate) = sanitized_deferred_row_error(error);
+        let sanitized = sanitized_deferred_row_error(error);
         self.deferred_row_errors
             .push(ReapExpiredLeaseDeferredError {
-                job_id: row.job_id,
-                run_number: row.run_number,
-                attempt: row.attempt,
-                error_code,
-                error_message,
-                sqlstate,
+                job_id: identity.job_id,
+                run_number: identity.run_number,
+                attempt: identity.attempt,
+                error_code: sanitized.error_code,
+                error_message: sanitized.error_message,
+                sqlstate: sanitized.sqlstate,
+                lease_decode_error: sanitized.lease_decode_error,
             });
     }
 
@@ -382,6 +398,21 @@ impl ReapExpiredLeaseCleanupOutcome {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReapRowIdentity {
+    job_id: Uuid,
+    run_number: i32,
+    attempt: i32,
+}
+
+enum ReapBatchEntry {
+    Ready(ReapExpiredLeaseRow),
+    Malformed {
+        identity: ReapRowIdentity,
+        error: Error,
+    },
+}
+
 struct ReapExpiredLeaseRow {
     job_id: Uuid,
     run_number: i32,
@@ -393,6 +424,23 @@ struct ReapExpiredLeaseRow {
     checkpoint_snapshot: Option<Value>,
     lease_owner: String,
     attempt_execution: AttemptExecution,
+}
+
+impl ReapExpiredLeaseRow {
+    const fn identity(&self) -> ReapRowIdentity {
+        ReapRowIdentity {
+            job_id: self.job_id,
+            run_number: self.run_number,
+            attempt: self.attempt,
+        }
+    }
+}
+
+struct SanitizedDeferredRowError {
+    error_code: String,
+    error_message: String,
+    sqlstate: Option<String>,
+    lease_decode_error: Option<crate::JobLeaseDecodeError>,
 }
 
 const MAX_DEFERRED_ROW_ERRORS: usize = 16;
@@ -485,16 +533,16 @@ fn failure_transition_for(row: &ReapExpiredLeaseRow) -> ExpiredLeaseTransition<'
     )
 }
 
-fn log_sanitized_deferred_row_error(row: &ReapExpiredLeaseRow, error: &Error) {
+fn log_sanitized_deferred_row_error(identity: ReapRowIdentity, error: &Error) {
     match error {
         Error::RollbackFailure(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "RollbackFailure",
             "db.rollback_failed",
             "reaper row operation and rollback both failed",
         ),
         Error::CommitUnconfirmed(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "CommitUnconfirmed",
             crate::CommitUnconfirmed::CODE,
             "reaper row processing observed an unconfirmed transaction commit",
@@ -502,29 +550,30 @@ fn log_sanitized_deferred_row_error(row: &ReapExpiredLeaseRow, error: &Error) {
         Error::QueryError(query_error) => {
             let diagnostics = query_error.sanitized_diagnostics();
             tracing::warn!(
-                job_id = %row.job_id,
-                run_number = row.run_number,
-                attempt = row.attempt,
+                job_id = %identity.job_id,
+                run_number = identity.run_number,
+                attempt = identity.attempt,
                 error_code = diagnostics.code(),
                 error_sqlstate = diagnostics.sqlstate().unwrap_or(""),
                 error_constraint = diagnostics.constraint().unwrap_or(""),
+                lease_decode_error = ?query_error.lease_decode_error(),
                 "reaper deferred expired leased job after row-level query error"
             );
         }
         Error::ConfigError(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "ConfigError",
             "reaper.config_error",
             "reaper row processing failed with a configuration error",
         ),
         Error::ConnectionError(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "ConnectionError",
             "db.connection_failed",
             "reaper row processing failed with a database connection error",
         ),
         Error::MigrationError(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "MigrationError",
             "db.migration_failed",
             "reaper row processing failed with a database migration error",
@@ -533,15 +582,15 @@ fn log_sanitized_deferred_row_error(row: &ReapExpiredLeaseRow, error: &Error) {
 }
 
 fn log_sanitized_deferred_row_non_query_error(
-    row: &ReapExpiredLeaseRow,
+    identity: ReapRowIdentity,
     variant: &'static str,
     error_code: &'static str,
     message: &'static str,
 ) {
     tracing::warn!(
-        job_id = %row.job_id,
-        run_number = row.run_number,
-        attempt = row.attempt,
+        job_id = %identity.job_id,
+        run_number = identity.run_number,
+        attempt = identity.attempt,
         error_code,
         error_sqlstate = "",
         error_variant = variant,
@@ -550,38 +599,44 @@ fn log_sanitized_deferred_row_non_query_error(
     );
 }
 
-fn sanitized_deferred_row_error(error: &Error) -> (String, String, Option<String>) {
+fn sanitized_deferred_row_error(error: &Error) -> SanitizedDeferredRowError {
     match error {
-        Error::RollbackFailure(_) => (
-            "db.rollback_failed".to_owned(),
-            "Database operation and rollback failed.".to_owned(),
-            None,
-        ),
-        Error::CommitUnconfirmed(unconfirmed) => (
-            crate::CommitUnconfirmed::CODE.to_owned(),
-            crate::CommitUnconfirmed::CLIENT_MESSAGE.to_owned(),
-            unconfirmed.sqlstate(),
-        ),
-        Error::QueryError(query_error) => (
-            query_error.code().to_owned(),
-            query_error.client_message().to_owned(),
-            query_error.sqlstate().map(ToOwned::to_owned),
-        ),
-        Error::ConfigError(_) => (
-            "reaper.config_error".to_owned(),
-            "Reaper configuration is invalid.".to_owned(),
-            None,
-        ),
-        Error::ConnectionError(_) => (
-            "db.connection_failed".to_owned(),
-            "Database connection failed.".to_owned(),
-            None,
-        ),
-        Error::MigrationError(_) => (
-            "db.migration_failed".to_owned(),
-            "Database migration failed.".to_owned(),
-            None,
-        ),
+        Error::RollbackFailure(_) => SanitizedDeferredRowError {
+            error_code: "db.rollback_failed".to_owned(),
+            error_message: "Database operation and rollback failed.".to_owned(),
+            sqlstate: None,
+            lease_decode_error: None,
+        },
+        Error::CommitUnconfirmed(unconfirmed) => SanitizedDeferredRowError {
+            error_code: crate::CommitUnconfirmed::CODE.to_owned(),
+            error_message: crate::CommitUnconfirmed::CLIENT_MESSAGE.to_owned(),
+            sqlstate: unconfirmed.sqlstate(),
+            lease_decode_error: None,
+        },
+        Error::QueryError(query_error) => SanitizedDeferredRowError {
+            error_code: query_error.code().to_owned(),
+            error_message: query_error.client_message().to_owned(),
+            sqlstate: query_error.sqlstate().map(ToOwned::to_owned),
+            lease_decode_error: query_error.lease_decode_error(),
+        },
+        Error::ConfigError(_) => SanitizedDeferredRowError {
+            error_code: "reaper.config_error".to_owned(),
+            error_message: "Reaper configuration is invalid.".to_owned(),
+            sqlstate: None,
+            lease_decode_error: None,
+        },
+        Error::ConnectionError(_) => SanitizedDeferredRowError {
+            error_code: "db.connection_failed".to_owned(),
+            error_message: "Database connection failed.".to_owned(),
+            sqlstate: None,
+            lease_decode_error: None,
+        },
+        Error::MigrationError(_) => SanitizedDeferredRowError {
+            error_code: "db.migration_failed".to_owned(),
+            error_message: "Database migration failed.".to_owned(),
+            sqlstate: None,
+            lease_decode_error: None,
+        },
     }
 }
 

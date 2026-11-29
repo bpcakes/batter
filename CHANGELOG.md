@@ -13,25 +13,33 @@ contracts, capability facts and validation history.
   `runledger_postgres`) replaces its eight independent lease and lifecycle
   fields (`status`, `attempt`, `next_run_at`, `lease_expires_at`,
   `last_heartbeat_at`, `worker_id`, `started_at`, `finished_at`) with one
-  exhaustive `lease: JobLeaseState` field and delegating accessors, and
+  exhaustive `lease: JobLeaseState` field (using validated `JobLeaseOwner` and
+  `JobAttemptNumber` types) and delegating accessors, and
   `ReapedLeaseRecord::worker_id` changes from `Option<String>` to `String`
   (`batter-grnu.1`; full details in [runledger/CHANGELOG.md](runledger/CHANGELOG.md)).
-  Every `job_queue` lease reader and the reaper's attempt-execution decode now
-  reject contradictory persisted rows with `JobLeaseDecodeError`
-  (`QueryError::lease_decode_error()`, code `"job.invalid_persisted_lease_state"`)
-  instead of returning malformed records or substituting `"unknown-worker"`.
+  Every `job_queue` lease reader, pre-update cancellation validation, and the
+  reaper's attempt-execution decode reject contradictory persisted rows (and
+  missing `job_attempts` rows) with `JobLeaseDecodeError`
+  (`QueryError::lease_decode_error()`, code `"job.invalid_persisted_lease_state"`),
+  with per-row isolation onto `ReapExpiredLeaseDeferredError::lease_decode_error`
+  in the reaper. Claim entrypoints also validate non-blank `worker_id` upfront
+  with `QueryErrorCategory::Validation` (`"job.invalid_worker_id"`).
 
   ```rust,ignore
   // Before
   let status = record.status;
   let worker = record.worker_id.as_deref();
   let expiry = record.lease_expires_at;
+  let scheduled_for: DateTime<Utc> = record.next_run_at;
   let reaped_owner = reaped.worker_id.as_deref().unwrap_or("unknown-worker");
 
   // After
   let status = record.status();
   let worker = record.owner();
   let expiry = record.lease_expiry(); // or record.quiescence_until() on Canceled
+  if let Some(scheduled_for) = record.next_run_at() {
+      /* scheduled_for is present only on Pending rows */
+  }
   let reaped_owner: &str = &reaped.worker_id;
   ```
 

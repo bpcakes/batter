@@ -70,7 +70,7 @@ impl ClaimedJobExecution {
             );
             return None;
         };
-        let worker_id = owner.clone();
+        let worker_id = owner.as_str().to_owned();
 
         Some(Self {
             pool,

@@ -6,8 +6,8 @@
 use runledger_core::jobs::{JobStatus, JobType};
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    CanceledJobLease, JobDefinitionUpsert, JobEnqueue, JobLeaseState, JobQueueRecord, claim_jobs,
-    enqueue_job, upsert_job_definition_tx,
+    CanceledJobLease, JobAttemptNumber, JobDefinitionUpsert, JobEnqueue, JobLeaseOwner,
+    JobLeaseState, JobQueueRecord, claim_jobs, enqueue_job, upsert_job_definition_tx,
 };
 use serde_json::Value;
 use sqlx::types::Uuid;
@@ -104,25 +104,26 @@ pub async fn claim_one_job(pool: &DbPool, worker_id: &str) -> JobQueueRecord {
 
 pub fn test_lease_for_status(status: JobStatus) -> JobLeaseState {
     let now = chrono::Utc::now();
+    let attempt = JobAttemptNumber::new(1).expect("positive attempt");
     match status {
         JobStatus::Pending => JobLeaseState::Pending {
             next_run_at: now,
             prior_attempt: None,
         },
         JobStatus::Leased => JobLeaseState::Leased {
-            owner: "worker-test".to_owned(),
+            owner: JobLeaseOwner::new("worker-test").expect("non-blank owner"),
             expiry: now,
             heartbeat: now,
             started_at: now,
-            attempt: 1,
+            attempt,
         },
         JobStatus::Succeeded => JobLeaseState::Succeeded {
-            attempt: 1,
+            attempt,
             started_at: now,
             finished_at: now,
         },
         JobStatus::DeadLettered => JobLeaseState::DeadLettered {
-            attempt: 1,
+            attempt,
             started_at: now,
             finished_at: now,
         },

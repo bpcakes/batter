@@ -6,29 +6,27 @@ use sqlx::types::Uuid;
 use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, QueryErrorKind, Result};
 
 use super::super::errors::{
-    compare_and_requeue_retry_exhausted_error, invalid_candidate_classification_error,
-    invalid_job_state_error, job_not_found_error, workflow_requeue_not_supported_error,
+    compare_and_requeue_retry_exhausted_error, invalid_job_state_error, job_not_found_error,
+    workflow_requeue_not_supported_error,
 };
-use super::super::queue::advance::{
-    AdvanceJobToNextRun, JOB_QUEUE_COLUMNS_SQL, advance_locked_job_to_next_run_tx,
-};
+use super::super::queue::advance::{AdvanceJobToNextRun, advance_locked_job_to_next_run_tx};
 use super::super::queue::events::{
     RequeuedEventPayload, RequeuedJobEvent, insert_requeued_event_tx,
 };
-use super::super::rows::JobQueueRow;
+use super::super::rows::{JobLeaseStateRow, JobQueueRow};
 use super::super::transaction_isolation::{
     ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_tx,
     finish_owned_transaction,
 };
 use super::super::types::{
-    CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobCancellationScope, JobLeaseState,
-    JobQueueRecord,
+    CanceledJobLease, CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobCancellationScope,
+    JobLeaseState, JobPriorAttempt, JobQueueRecord,
 };
 use super::super::workflows::on_terminal;
 use super::requeue_candidate::{
     LockedEligibleRequeueCandidate, MAX_REQUEUE_LOCK_CLASSIFICATION_ATTEMPTS,
-    REQUEUE_CANDIDATE_CLASS_LATERAL_SQL, RequeueCandidateClass, RequeueCandidateRow,
-    decode_requeue_candidate,
+    UnlockedRequeueClassification, classify_unlocked_requeue_candidate_tx,
+    lock_compare_and_requeue_candidate_tx,
 };
 
 async fn rollback_cancellation(tx: DbTx<'_>, operation: Error) -> Error {
@@ -137,12 +135,89 @@ pub async fn cancel_job(
     cancel_job_with_scope(pool, scope, job_id, reason).await
 }
 
+async fn lock_cancel_source_lease_tx(
+    tx: &mut DbTx<'_>,
+    scope: JobCancellationScope,
+    job_id: Uuid,
+) -> Result<Option<CanceledJobLease>> {
+    let (is_admin, organization_id) = cancellation_scope_predicate(scope);
+    // Lock and validate the pre-update lease row before cancellation clears
+    // status, worker_id, and last_heartbeat_at so contradictory LEASED/PENDING
+    // rows (such as a LEASED row missing lease_expires_at) cannot be erased
+    // into a valid-looking CanceledJobLease::PendingAfterAttempt.
+    let row = sqlx::query_as!(
+        JobLeaseStateRow,
+        "SELECT
+            status::text AS \"status!\",
+            attempt,
+            next_run_at,
+            lease_expires_at,
+            last_heartbeat_at,
+            worker_id,
+            started_at,
+            finished_at
+         FROM job_queue
+         WHERE id = $1
+           AND ($2 OR organization_id IS NOT DISTINCT FROM $3)
+           AND status IN ('PENDING', 'LEASED')
+         FOR NO KEY UPDATE",
+        job_id,
+        is_admin,
+        organization_id,
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| Error::from_query_sqlx_with_context("lock job for cancellation", error))?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let expected_canceled_lease = match row.into_state()? {
+        JobLeaseState::Pending {
+            prior_attempt: None,
+            ..
+        } => CanceledJobLease::PendingUnstarted,
+        JobLeaseState::Pending {
+            prior_attempt: Some(prior_attempt),
+            ..
+        } => CanceledJobLease::PendingAfterAttempt(prior_attempt),
+        JobLeaseState::Leased {
+            expiry,
+            started_at,
+            attempt,
+            ..
+        } => {
+            let prior_attempt = JobPriorAttempt::new(attempt.get(), started_at)
+                .expect("validated JobAttemptNumber is positive");
+            CanceledJobLease::Leased {
+                prior_attempt,
+                quiescence_until: expiry,
+            }
+        }
+        other => {
+            return Err(Error::QueryError(QueryError::from_lease_decode_error(
+                JobLeaseDecodeError::UnexpectedStatus {
+                    expected: JobStatus::Pending,
+                    actual: other.status(),
+                },
+            )));
+        }
+    };
+
+    Ok(Some(expected_canceled_lease))
+}
+
 pub(crate) async fn cancel_job_with_scope_tx(
     tx: &mut DbTx<'_>,
     scope: JobCancellationScope,
     job_id: Uuid,
     reason: Option<&str>,
 ) -> Result<Option<JobQueueRecord>> {
+    let Some(expected_canceled_lease) = lock_cancel_source_lease_tx(tx, scope, job_id).await?
+    else {
+        return Ok(None);
+    };
     let Some(record) = update_canceled_job_tx(tx, scope, job_id, reason).await? else {
         return Ok(None);
     };
@@ -154,6 +229,14 @@ pub(crate) async fn cancel_job_with_scope_tx(
             },
         )));
     };
+    if canceled_lease != expected_canceled_lease {
+        return Err(Error::QueryError(QueryError::from_classified(
+            crate::QueryErrorCategory::Internal,
+            "job.cancel_lease_transition_mismatch",
+            "Job cancellation observed an unexpected lease state transition.",
+            "post-update CANCELED lease provenance did not match locked source lease",
+        )));
+    }
     let attempt = canceled_lease.attempt();
     let quiescence_until = canceled_lease.quiescence_until();
 
@@ -280,84 +363,6 @@ async fn update_canceled_job_tx(
     row.map(JobQueueRow::into_record).transpose()
 }
 
-async fn lock_compare_and_requeue_candidate_tx(
-    tx: &mut DbTx<'_>,
-    request: &CompareAndRequeueJob<'_>,
-) -> Result<Option<LockedEligibleRequeueCandidate>> {
-    // Requeue never changes the job's identity, so NO KEY UPDATE is sufficient
-    // and composes with the legacy keyed-enqueue path's KEY SHARE lock.
-    let sql = format!(
-        "SELECT
-            {JOB_QUEUE_COLUMNS_SQL},
-            cls.candidate_class
-         FROM job_queue
-         {REQUEUE_CANDIDATE_CLASS_LATERAL_SQL}
-         WHERE job_queue.id = $1
-           AND job_queue.organization_id IS NOT DISTINCT FROM $2::uuid
-           AND cls.candidate_class = 'ELIGIBLE'
-         FOR NO KEY UPDATE OF job_queue"
-    );
-    // Only fixed SQL fragments are interpolated; request values are bound.
-    let row = sqlx::query_as::<_, RequeueCandidateRow>(sqlx::AssertSqlSafe(sql))
-        .bind(request.job_id)
-        .bind(request.scope.organization_id())
-        .bind(request.expected_status.as_db_value())
-        .bind(request.expected_run_number)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| {
-            Error::from_query_sqlx_with_context("lock compare-and-requeue job", error)
-        })?;
-
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    match decode_requeue_candidate(row, request.expected_status, request.expected_run_number)? {
-        RequeueCandidateClass::Eligible(eligible) => Ok(Some(
-            LockedEligibleRequeueCandidate::from_locked_eligible(eligible),
-        )),
-        RequeueCandidateClass::WorkflowManaged
-        | RequeueCandidateClass::NotQuiesced { .. }
-        | RequeueCandidateClass::Mismatch { .. } => Err(invalid_candidate_classification_error(
-            "compare-and-requeue lock query returned a non-eligible row",
-        )),
-    }
-}
-
-async fn load_compare_and_requeue_candidate_for_classification_tx(
-    tx: &mut DbTx<'_>,
-    request: &CompareAndRequeueJob<'_>,
-) -> Result<Option<RequeueCandidateClass>> {
-    // A mismatch/no-mutation read deliberately omits row locking so a
-    // caller-owned transaction cannot stall a live worker or an operator
-    // acting on a rejected row.
-    let sql = format!(
-        "SELECT
-            {JOB_QUEUE_COLUMNS_SQL},
-            cls.candidate_class
-         FROM job_queue
-         {REQUEUE_CANDIDATE_CLASS_LATERAL_SQL}
-         WHERE job_queue.id = $1
-           AND job_queue.organization_id IS NOT DISTINCT FROM $2::uuid"
-    );
-    // Only fixed SQL fragments are interpolated; request values are bound.
-    let row = sqlx::query_as::<_, RequeueCandidateRow>(sqlx::AssertSqlSafe(sql))
-        .bind(request.job_id)
-        .bind(request.scope.organization_id())
-        .bind(request.expected_status.as_db_value())
-        .bind(request.expected_run_number)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| {
-            Error::from_query_sqlx_with_context("read compare-and-requeue mismatch", error)
-        })?;
-
-    row.map(|row| {
-        decode_requeue_candidate(row, request.expected_status, request.expected_run_number)
-    })
-    .transpose()
-}
-
 async fn update_compare_and_requeue_candidate_tx(
     tx: &mut DbTx<'_>,
     locked: &LockedEligibleRequeueCandidate,
@@ -473,22 +478,21 @@ where
             }
 
             after_lock_miss().await?;
-            let Some(classification) =
-                load_compare_and_requeue_candidate_for_classification_tx(tx, &request).await?
+            let Some(classification) = classify_unlocked_requeue_candidate_tx(tx, &request).await?
             else {
                 return Ok(CompareAndRequeueJobOutcome::NotFound);
             };
             match classification {
-                RequeueCandidateClass::Eligible(_) => {
+                UnlockedRequeueClassification::BecameEligible => {
                     // READ COMMITTED gives each statement a fresh snapshot. The
                     // row became eligible after the locking read missed it, so
                     // retry within the bounded attempt limit.
                     continue;
                 }
-                RequeueCandidateClass::WorkflowManaged => {
+                UnlockedRequeueClassification::WorkflowManaged => {
                     return Err(workflow_requeue_not_supported_error());
                 }
-                RequeueCandidateClass::NotQuiesced {
+                UnlockedRequeueClassification::NotQuiesced {
                     actual,
                     retry_after,
                 } => {
@@ -497,7 +501,7 @@ where
                         retry_after,
                     });
                 }
-                RequeueCandidateClass::Mismatch { actual } => {
+                UnlockedRequeueClassification::Mismatch { actual } => {
                     return Ok(CompareAndRequeueJobOutcome::ExpectationMismatch {
                         actual: Box::new(actual),
                     });

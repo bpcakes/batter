@@ -56,11 +56,12 @@ fn leased_job() -> runledger_postgres::jobs::JobQueueRecord {
         max_attempts: 3,
         timeout_seconds: 30,
         lease: runledger_postgres::jobs::JobLeaseState::Leased {
-            owner: "worker-redaction".to_owned(),
+            owner: runledger_postgres::jobs::JobLeaseOwner::new("worker-redaction")
+                .expect("non-blank owner"),
             expiry: now,
             heartbeat: now,
             started_at: now,
-            attempt: 3,
+            attempt: runledger_postgres::jobs::JobAttemptNumber::new(3).expect("positive attempt"),
         },
         stage: JobStage::Running,
         progress_done: None,

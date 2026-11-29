@@ -1,17 +1,19 @@
 use runledger_core::jobs::JobStatus;
 
-use crate::Result;
+use crate::{DbTx, Error, Result};
 
 use super::super::errors::invalid_candidate_classification_error;
+use super::super::queue::advance::JOB_QUEUE_COLUMNS_SQL;
 use super::super::rows::JobQueueRow;
 use super::super::types::JobQueueRecord;
+use super::CompareAndReplaySucceededJob;
 
 /// Single SQL `CASE` classification shared by the locking query and the
 /// read-only mismatch/rejection query for compare-and-replay.
 ///
 /// Bind position:
 /// - `$3::int4`: expected `run_number`
-pub(super) const REPLAY_CANDIDATE_CLASS_LATERAL_SQL: &str = "CROSS JOIN LATERAL (
+const REPLAY_CANDIDATE_CLASS_LATERAL_SQL: &str = "CROSS JOIN LATERAL (
             SELECT CASE
                 WHEN job_queue.status <> 'SUCCEEDED'
                   OR job_queue.run_number <> $3::int4
@@ -29,37 +31,24 @@ pub(super) const REPLAY_CANDIDATE_CLASS_LATERAL_SQL: &str = "CROSS JOIN LATERAL 
 pub(super) const MAX_REPLAY_LOCK_CLASSIFICATION_ATTEMPTS: usize = 8;
 
 #[derive(sqlx::FromRow)]
-pub(super) struct ReplayCandidateRow {
+struct ReplayCandidateRow {
     #[sqlx(flatten)]
-    pub(super) job: JobQueueRow,
-    pub(super) execution_resource_key: Option<String>,
-    pub(super) candidate_class: String,
-}
-
-/// Decoded source row that matched every compare-and-replay precondition.
-pub(super) struct EligibleReplaySource {
-    job: JobQueueRecord,
+    job: JobQueueRow,
     execution_resource_key: Option<String>,
+    candidate_class: String,
 }
 
 /// Witness proving the replay source row was locked via `FOR NO KEY UPDATE`
 /// under `cls.candidate_class = 'ELIGIBLE'`.
 ///
-/// Only the lock path may construct this value, and only from
-/// [`ReplayCandidateClass::Eligible`].
+/// No constructor is exposed outside this module; only
+/// [`lock_eligible_replay_source_tx`] can produce a value.
 pub(super) struct LockedEligibleReplaySource {
-    job: JobQueueRecord,
+    job: Box<JobQueueRecord>,
     execution_resource_key: Option<String>,
 }
 
 impl LockedEligibleReplaySource {
-    pub(super) fn from_locked_eligible(eligible: EligibleReplaySource) -> Self {
-        Self {
-            job: eligible.job,
-            execution_resource_key: eligible.execution_resource_key,
-        }
-    }
-
     pub(super) const fn job(&self) -> &JobQueueRecord {
         &self.job
     }
@@ -69,17 +58,124 @@ impl LockedEligibleReplaySource {
     }
 }
 
-/// Exhaustive classification decoded from one compare-and-replay candidate row.
-pub(super) enum ReplayCandidateClass {
-    Eligible(EligibleReplaySource),
+/// Exhaustive classification decoded from an unlocked compare-and-replay read.
+///
+/// [`Self::BecameEligible`] intentionally carries no source payload so callers
+/// cannot pass an unlocked observation to replay enqueue and must retry
+/// [`lock_eligible_replay_source_tx`].
+pub(super) enum UnlockedReplayClassification {
+    BecameEligible,
     WorkflowManaged,
-    Mismatch { actual: JobQueueRecord },
+    Mismatch { actual: Box<JobQueueRecord> },
 }
 
-pub(super) fn decode_replay_candidate(
+enum DecodedReplayCandidate {
+    Eligible {
+        job: Box<JobQueueRecord>,
+        execution_resource_key: Option<String>,
+    },
+    WorkflowManaged,
+    Mismatch {
+        actual: Box<JobQueueRecord>,
+    },
+}
+
+impl UnlockedReplayClassification {
+    fn from_decoded(decoded: DecodedReplayCandidate) -> Self {
+        match decoded {
+            DecodedReplayCandidate::Eligible { .. } => Self::BecameEligible,
+            DecodedReplayCandidate::WorkflowManaged => Self::WorkflowManaged,
+            DecodedReplayCandidate::Mismatch { actual } => Self::Mismatch { actual },
+        }
+    }
+}
+
+pub(super) async fn lock_eligible_replay_source_tx(
+    tx: &mut DbTx<'_>,
+    request: &CompareAndReplaySucceededJob<'_>,
+) -> Result<Option<LockedEligibleReplaySource>> {
+    // Replay does not change the source's key, so NO KEY UPDATE composes with
+    // the replay-lineage foreign-key insert.
+    let sql = format!(
+        "SELECT
+            {JOB_QUEUE_COLUMNS_SQL},
+            job_queue.execution_resource_key,
+            cls.candidate_class
+         FROM job_queue
+         {REPLAY_CANDIDATE_CLASS_LATERAL_SQL}
+         WHERE job_queue.id = $1
+           AND job_queue.organization_id IS NOT DISTINCT FROM $2::uuid
+           AND cls.candidate_class = 'ELIGIBLE'
+         FOR NO KEY UPDATE OF job_queue"
+    );
+    // Only fixed SQL fragments are interpolated; request values are bound.
+    let row = sqlx::query_as::<_, ReplayCandidateRow>(sqlx::AssertSqlSafe(sql))
+        .bind(request.source_job_id)
+        .bind(request.scope.organization_id())
+        .bind(request.expected_run_number)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| {
+            Error::from_query_sqlx_with_context("lock successful job replay source", error)
+        })?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    match decode_replay_candidate(row, request.expected_run_number)? {
+        DecodedReplayCandidate::Eligible {
+            job,
+            execution_resource_key,
+        } => Ok(Some(LockedEligibleReplaySource {
+            job,
+            execution_resource_key,
+        })),
+        DecodedReplayCandidate::WorkflowManaged | DecodedReplayCandidate::Mismatch { .. } => {
+            Err(invalid_candidate_classification_error(
+                "compare-and-replay lock query returned a non-eligible source row",
+            ))
+        }
+    }
+}
+
+pub(super) async fn classify_unlocked_replay_source_tx(
+    tx: &mut DbTx<'_>,
+    request: &CompareAndReplaySucceededJob<'_>,
+) -> Result<Option<UnlockedReplayClassification>> {
+    // A rejected or stale observation is read without retaining a row lock in
+    // the caller transaction.
+    let sql = format!(
+        "SELECT
+            {JOB_QUEUE_COLUMNS_SQL},
+            job_queue.execution_resource_key,
+            cls.candidate_class
+         FROM job_queue
+         {REPLAY_CANDIDATE_CLASS_LATERAL_SQL}
+         WHERE job_queue.id = $1
+           AND job_queue.organization_id IS NOT DISTINCT FROM $2::uuid"
+    );
+    // Only fixed SQL fragments are interpolated; request values are bound.
+    let row = sqlx::query_as::<_, ReplayCandidateRow>(sqlx::AssertSqlSafe(sql))
+        .bind(request.source_job_id)
+        .bind(request.scope.organization_id())
+        .bind(request.expected_run_number)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| {
+            Error::from_query_sqlx_with_context("read successful job replay mismatch", error)
+        })?;
+
+    row.map(|row| {
+        decode_replay_candidate(row, request.expected_run_number)
+            .map(UnlockedReplayClassification::from_decoded)
+    })
+    .transpose()
+}
+
+fn decode_replay_candidate(
     row: ReplayCandidateRow,
     expected_run_number: i32,
-) -> Result<ReplayCandidateClass> {
+) -> Result<DecodedReplayCandidate> {
     let job = row.job.into_record()?;
     let matches_expectation =
         job.status() == JobStatus::Succeeded && job.run_number == expected_run_number;
@@ -91,10 +187,10 @@ pub(super) fn decode_replay_candidate(
                     "compare-and-replay classified a mismatched row as ELIGIBLE",
                 ));
             }
-            Ok(ReplayCandidateClass::Eligible(EligibleReplaySource {
-                job,
+            Ok(DecodedReplayCandidate::Eligible {
+                job: Box::new(job),
                 execution_resource_key: row.execution_resource_key,
-            }))
+            })
         }
         "WORKFLOW_MANAGED" => {
             if !matches_expectation {
@@ -102,7 +198,7 @@ pub(super) fn decode_replay_candidate(
                     "compare-and-replay classified a mismatched row as WORKFLOW_MANAGED",
                 ));
             }
-            Ok(ReplayCandidateClass::WorkflowManaged)
+            Ok(DecodedReplayCandidate::WorkflowManaged)
         }
         "MISMATCH" => {
             if matches_expectation {
@@ -110,7 +206,9 @@ pub(super) fn decode_replay_candidate(
                     "compare-and-replay classified a matching row as MISMATCH",
                 ));
             }
-            Ok(ReplayCandidateClass::Mismatch { actual: job })
+            Ok(DecodedReplayCandidate::Mismatch {
+                actual: Box::new(job),
+            })
         }
         _ => Err(invalid_candidate_classification_error(
             "compare-and-replay returned an unknown candidate_class",
@@ -167,7 +265,7 @@ mod tests {
         }
     }
 
-    fn assert_inconsistent(result: Result<ReplayCandidateClass>) {
+    fn assert_inconsistent(result: Result<DecodedReplayCandidate>) {
         let Err(Error::QueryError(error)) = result else {
             panic!("expected inconsistent classification query error");
         };
@@ -186,12 +284,22 @@ mod tests {
             2,
         )
         .expect("decode eligible replay source");
-        let ReplayCandidateClass::Eligible(eligible) = eligible else {
+        let DecodedReplayCandidate::Eligible {
+            job,
+            execution_resource_key,
+        } = eligible
+        else {
             panic!("expected Eligible");
         };
-        let locked = LockedEligibleReplaySource::from_locked_eligible(eligible);
-        assert_eq!(locked.job().status(), JobStatus::Succeeded);
-        assert_eq!(locked.execution_resource_key(), Some("resource-a"));
+        assert_eq!(job.status(), JobStatus::Succeeded);
+        assert_eq!(execution_resource_key.as_deref(), Some("resource-a"));
+        assert!(matches!(
+            UnlockedReplayClassification::from_decoded(DecodedReplayCandidate::Eligible {
+                job,
+                execution_resource_key,
+            }),
+            UnlockedReplayClassification::BecameEligible
+        ));
 
         let workflow = decode_replay_candidate(
             ReplayCandidateRow {
@@ -202,7 +310,10 @@ mod tests {
             2,
         )
         .expect("decode workflow-managed replay source");
-        assert!(matches!(workflow, ReplayCandidateClass::WorkflowManaged));
+        assert!(matches!(
+            UnlockedReplayClassification::from_decoded(workflow),
+            UnlockedReplayClassification::WorkflowManaged
+        ));
 
         let mismatch = decode_replay_candidate(
             ReplayCandidateRow {
@@ -213,7 +324,9 @@ mod tests {
             2,
         )
         .expect("decode mismatched replay source");
-        let ReplayCandidateClass::Mismatch { actual } = mismatch else {
+        let UnlockedReplayClassification::Mismatch { actual } =
+            UnlockedReplayClassification::from_decoded(mismatch)
+        else {
             panic!("expected Mismatch");
         };
         assert_eq!(actual.status(), JobStatus::DeadLettered);
