@@ -1,9 +1,9 @@
 //! Where the last-good file lives, and the directory opened for it.
 
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{ErrorKind, Read},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -84,14 +84,33 @@ impl SnapshotFilePath {
 const PROBE_ATTEMPTS: usize = 4;
 
 /// What the directory held at startup.
-#[derive(Clone)]
 pub(crate) enum Initial {
     /// No file: nothing to publish.
     Absent,
     /// The file's bytes, at most one byte over the limit.
-    Read(Vec<u8>),
+    Read { bytes: Vec<u8>, file: File },
     /// The path exists but is not a readable regular file.
     Unreadable,
+}
+
+impl Initial {
+    /// Compare both the observed contents and the underlying regular file.
+    /// Keeping the startup descriptor open prevents inode reuse after unlink.
+    pub(super) fn still_names(&self, file: &File, bytes: &[u8]) -> std::io::Result<bool> {
+        let Self::Read {
+            bytes: initial,
+            file: startup,
+        } = self
+        else {
+            return Ok(false);
+        };
+        if bytes != initial {
+            return Ok(false);
+        }
+        let then = startup.metadata()?;
+        let now = file.metadata()?;
+        Ok((then.dev(), then.ino()) == (now.dev(), now.ino()))
+    }
 }
 
 /// A directory opened for the last-good file, with what it held at startup.
@@ -166,7 +185,7 @@ impl std::fmt::Debug for SnapshotDirectory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let initial = match &self.initial {
             Initial::Absent => "absent".to_owned(),
-            Initial::Read(bytes) => format!("{} bytes", bytes.len()),
+            Initial::Read { bytes, .. } => format!("{} bytes", bytes.len()),
             Initial::Unreadable => "unreadable".to_owned(),
         };
         f.debug_struct("SnapshotDirectory")
@@ -199,8 +218,8 @@ pub(crate) fn read_bounded(path: &Path) -> Initial {
         Ok(_) | Err(_) => return Initial::Unreadable,
     }
     let mut bytes = Vec::new();
-    match file.take(LIMIT as u64 + 1).read_to_end(&mut bytes) {
-        Ok(_) => Initial::Read(bytes),
+    match (&file).take(LIMIT as u64 + 1).read_to_end(&mut bytes) {
+        Ok(_) => Initial::Read { bytes, file },
         Err(_) => Initial::Unreadable,
     }
 }

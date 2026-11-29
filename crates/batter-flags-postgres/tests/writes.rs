@@ -31,7 +31,7 @@ async fn all_write_and_archive_outcomes_preserve_counter_and_audit() {
                 Write::explicit(
                     key("explicit"),
                     ExplicitValue::ReleaseToggle(Toggle::On),
-                    change(Some(0))
+                    change(Some(RevisionGuard::Initial))
                 ),
                 deadline()
             )
@@ -52,28 +52,31 @@ async fn all_write_and_archive_outcomes_preserve_counter_and_audit() {
         // and no Live declarer is needed to say so.
         assert!(matches!(
             f.store
-                .write(set(name, "express", Some(0)), deadline())
+                .write(
+                    set(name, "express", Some(RevisionGuard::Initial)),
+                    deadline()
+                )
                 .await
                 .unwrap(),
             WriteOutcome::Refused(Refusal::NotAToggleVariant)
         ));
         assert!(
-            matches!(f.store.write(set(name,"on",Some(0)),deadline()).await.unwrap(),WriteOutcome::WrittenUndeclared { basis: b, .. } if b == basis)
+            matches!(f.store.write(set(name,"on",Some(RevisionGuard::Initial)),deadline()).await.unwrap(),WriteOutcome::WrittenUndeclared { basis: b, .. } if b == basis)
         );
     }
     f.seed("live_flag", "release", "toggle", "live").await;
     assert!(
-        matches!(f.store.write(set("live_flag","on",Some(0)),deadline()).await.unwrap(),WriteOutcome::Written { write_id, previous: None, live_declaring: 1, .. } if write_id.version() == Version::new(5))
+        matches!(f.store.write(set("live_flag","on",Some(RevisionGuard::Initial)),deadline()).await.unwrap(),WriteOutcome::Written { write_id, previous: None, live_declaring: 1, .. } if write_id.version() == Version::new(5))
     );
     let before = f.head().await;
     assert!(
-        matches!(f.store.write(set("live_flag","on",Some(0)),deadline()).await.unwrap(),WriteOutcome::Unchanged { version } if version == Version::new(5))
+        matches!(f.store.write(set("live_flag","on",Some(RevisionGuard::Initial)),deadline()).await.unwrap(),WriteOutcome::Unchanged { version } if version == Version::new(5))
     );
     assert!(
-        matches!(f.store.write(set("live_flag","off",Some(0)),deadline()).await.unwrap(),WriteOutcome::RevisionMismatch { current, head } if current == Version::new(5) && head == Version::new(5))
+        matches!(f.store.write(set("live_flag","off",Some(RevisionGuard::Initial)),deadline()).await.unwrap(),WriteOutcome::RevisionMismatch { current, head } if current == Version::new(5) && head == Version::new(5))
     );
     assert!(
-        matches!(f.store.write(set("live_flag","off",Some(99)),deadline()).await.unwrap(),WriteOutcome::Refused(Refusal::RevisionAboveHead { head, .. }) if head == Version::new(5))
+        matches!(f.store.write(set("live_flag","off",Some(missing_event(99))),deadline()).await.unwrap(),WriteOutcome::Refused(Refusal::RevisionAboveHead { head, .. }) if head == Version::new(5))
     );
     assert!(matches!(
         f.store
@@ -130,7 +133,10 @@ async fn all_write_and_archive_outcomes_preserve_counter_and_audit() {
     assert!(matches!(
         f.store
             .restore(
-                Archive::new(key("stopped_flag"), change(Some(5))),
+                Archive::new(
+                    key("stopped_flag"),
+                    change(Some(f.revision("live_flag").await))
+                ),
                 deadline()
             )
             .await
@@ -138,7 +144,7 @@ async fn all_write_and_archive_outcomes_preserve_counter_and_audit() {
         WriteOutcome::RevisionMismatch { .. }
     ));
     assert!(
-        matches!(f.store.restore(Archive::new(key("stopped_flag"),change(Some(6))),deadline()).await.unwrap(),WriteOutcome::WrittenUndeclared { write_id, .. } if write_id.version() == Version::new(7))
+        matches!(f.store.restore(Archive::new(key("stopped_flag"),change(Some(f.revision("stopped_flag").await))),deadline()).await.unwrap(),WriteOutcome::WrittenUndeclared { write_id, .. } if write_id.version() == Version::new(7))
     );
     assert!(matches!(
         f.store
@@ -244,8 +250,10 @@ async fn concurrent_first_writes_and_poller_observe_commit_order() {
     let f = Fixture::migrated().await;
     f.seed("race", "mode", "toggle", "live").await;
     let (a, b) = tokio::join!(
-        f.store.write(set("race", "on", Some(0)), deadline()),
-        f.store.write(set("race", "off", Some(0)), deadline())
+        f.store
+            .write(set("race", "on", Some(RevisionGuard::Initial)), deadline()),
+        f.store
+            .write(set("race", "off", Some(RevisionGuard::Initial)), deadline())
     );
     let results = [a.unwrap(), b.unwrap()];
     assert_eq!(
@@ -271,7 +279,7 @@ async fn concurrent_first_writes_and_poller_observe_commit_order() {
                     Write::explicit(
                         key(&format!("concurrent_{n}")),
                         ExplicitValue::ModeToggle(Toggle::On),
-                        change(Some(0)),
+                        change(Some(RevisionGuard::Initial)),
                     ),
                     deadline(),
                 )
@@ -328,10 +336,10 @@ async fn absent_row_cas_and_lower_encoding_declarers_are_refused_without_consumi
         .unwrap();
     for name in ["older_live", "older_silent"] {
         assert!(
-            matches!(f.store.write(set(name,"on",Some(0)),deadline()).await.unwrap(), WriteOutcome::Refused(Refusal::UndecodableByLiveDeclaration { builds }) if builds.len()==1)
+            matches!(f.store.write(set(name,"on",Some(RevisionGuard::Initial)),deadline()).await.unwrap(), WriteOutcome::Refused(Refusal::UndecodableByLiveDeclaration { builds }) if builds.len()==1)
         );
         assert!(
-            matches!(f.store.write(set(name,"on",Some(u64::MAX)),deadline()).await.unwrap(), WriteOutcome::Refused(Refusal::RevisionAboveHead { head, .. }) if head.get()==0)
+            matches!(f.store.write(set(name,"on",Some(missing_event(i64::MAX))),deadline()).await.unwrap(), WriteOutcome::Refused(Refusal::RevisionAboveHead { head, .. }) if head.get()==0)
         );
     }
     assert_eq!(f.head().await, 0);
@@ -349,7 +357,10 @@ async fn absent_row_cas_and_lower_encoding_declarers_are_refused_without_consumi
         .unwrap();
     assert!(matches!(
         f.store
-            .write(set("older_silent", "on", Some(0)), deadline())
+            .write(
+                set("older_silent", "on", Some(RevisionGuard::Initial)),
+                deadline()
+            )
             .await
             .unwrap(),
         WriteOutcome::WrittenUndeclared { .. }
@@ -384,11 +395,11 @@ async fn restore_retains_archived_value_until_incompatible_declarers_stop() {
         let f = Fixture::migrated().await;
         f.seed("archived_flag", "mode", "enum", "stopped").await;
         assert!(matches!(
-            f.store.write(set("archived_flag", "express", Some(0)), deadline()).await.unwrap(),
+            f.store.write(set("archived_flag", "express", Some(RevisionGuard::Initial)), deadline()).await.unwrap(),
             WriteOutcome::WrittenUndeclared { write_id, .. } if write_id.version().get() == 1
         ));
         assert!(matches!(
-            f.store.archive(Archive::new(key("archived_flag"), change(Some(1))), deadline()).await.unwrap(),
+            f.store.archive(Archive::new(key("archived_flag"), change(Some(f.revision("archived_flag").await))), deadline()).await.unwrap(),
             WriteOutcome::WrittenUndeclared { write_id, .. } if write_id.version().get() == 2
         ));
         // A new build declares a narrower catalog after the old build stops.
@@ -408,7 +419,7 @@ async fn restore_retains_archived_value_until_incompatible_declarers_stop() {
             .entries;
         assert_eq!(before.len(), 2);
         assert!(matches!(
-            f.store.restore(Archive::new(key("archived_flag"), change(Some(2))), deadline()).await.unwrap(),
+            f.store.restore(Archive::new(key("archived_flag"), change(Some(f.revision("archived_flag").await))), deadline()).await.unwrap(),
             WriteOutcome::Refused(Refusal::UndecodableByLiveDeclaration { builds })
                 if builds.len() == 1 && builds[0].build == build && builds[0].presence == presence
         ));
@@ -434,7 +445,7 @@ async fn restore_retains_archived_value_until_incompatible_declarers_stop() {
             .await
             .unwrap();
         assert!(matches!(
-            f.store.restore(Archive::new(key("archived_flag"), change(Some(2))), deadline()).await.unwrap(),
+            f.store.restore(Archive::new(key("archived_flag"), change(Some(f.revision("archived_flag").await))), deadline()).await.unwrap(),
             WriteOutcome::WrittenUndeclared { write_id, basis: UndeclaredBasis::NoLiveDeclarer, .. }
                 if write_id.version().get() == 3
         ));

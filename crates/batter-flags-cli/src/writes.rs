@@ -67,6 +67,18 @@ fn outcome_report(name: &'static str, key: &FlagKey, outcome: WriteOutcome) -> R
     }
 }
 
+fn blocking_builds(builds: &[batter_flags_postgres::BlockingBuild]) -> Value {
+    builds
+        .iter()
+        .map(|b| {
+            json!({"build": b.build, "presence": match b.presence {
+                batter_flags_postgres::Presence::Live => "live",
+                batter_flags_postgres::Presence::Silent => "silent",
+            }})
+        })
+        .collect()
+}
+
 fn refused(name: &'static str, key: &FlagKey, refusal: Refusal) -> Report {
     let report = |code: &str, message: String, extra: Value| {
         let mut data = json!({"refusal": code});
@@ -80,17 +92,6 @@ fn refused(name: &'static str, key: &FlagKey, refusal: Refusal) -> Report {
             format!("nothing written: {message}"),
         )
         .with_data(data)
-    };
-    let builds = |builds: &[batter_flags_postgres::BlockingBuild]| -> Value {
-        builds
-            .iter()
-            .map(|b| {
-                json!({"build": b.build, "presence": match b.presence {
-                    batter_flags_postgres::Presence::Live => "live",
-                    batter_flags_postgres::Presence::Silent => "silent",
-                }})
-            })
-            .collect()
     };
     match refusal {
         Refusal::UnknownRowEncoding => report(
@@ -116,7 +117,7 @@ fn refused(name: &'static str, key: &FlagKey, refusal: Refusal) -> Report {
         Refusal::StillDeclared { builds: blocking } => report(
             "still_declared",
             "Live or Silent processes still declare the key".into(),
-            json!({"builds": builds(&blocking)}),
+            json!({"builds": blocking_builds(&blocking)}),
         ),
         Refusal::EnvironmentRestricted => report(
             "environment_restricted",
@@ -134,7 +135,12 @@ fn refused(name: &'static str, key: &FlagKey, refusal: Refusal) -> Report {
                 "a Live or Silent build cannot decode it; see `batter-flags fleet --flag {}`; a block by Silent builds only clears when prune deletes their rows, at their expiry plus their retention",
                 key.as_str()
             ),
-            json!({"builds": builds(&blocking)}),
+            json!({"builds": blocking_builds(&blocking)}),
+        ),
+        Refusal::RevisionHistoryMismatch => report(
+            "revision_history_mismatch",
+            format!("the revision guard names a write absent from this history. Read `batter-flags show {}` and inspect the current state before another write", key.as_str()),
+            Value::Null,
         ),
         Refusal::RevisionAboveHead { current, head } => report(
             "revision_above_head",

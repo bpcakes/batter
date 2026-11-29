@@ -2,7 +2,7 @@
 //! the test binary (re-executed with a marker, so no executable root is
 //! added): the protected path from `pool_in` to readiness.
 
-use std::{process::Command, time::Duration};
+use std::process::Command;
 
 use batter_flags_core::SwitchState;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -40,8 +40,7 @@ fn child() {
             "flags",
             "flags",
             vec!["public".into()],
-            Duration::ZERO,
-            Duration::ZERO,
+            batter_sqlx::PgSessionTimeouts::disabled(),
         )
         .unwrap();
         let pool = batter_sqlx::pool_in(

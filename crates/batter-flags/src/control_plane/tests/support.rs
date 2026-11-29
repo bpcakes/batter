@@ -111,8 +111,7 @@ pub(super) fn unreachable_store() -> ServingStore {
             "flags",
             "flags",
             vec!["public".into()],
-            Duration::ZERO,
-            Duration::ZERO,
+            batter_sqlx::PgSessionTimeouts::disabled(),
         )
         .unwrap(),
         sqlx::postgres::PgPoolOptions::new().max_connections(2),

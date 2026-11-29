@@ -9,26 +9,17 @@ use tokio::time::Instant;
 /// The immutable audit event at a loaded snapshot's head. Only a coherent
 /// primary read can produce this value. The initial empty store has no event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Publication(Event);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Event {
-    Initial,
-    Write(crate::WriteId),
-}
+pub struct Publication(crate::RevisionGuard);
 
 impl Publication {
     /// The counter read with this event.
     pub fn version(self) -> Version {
-        match self.0 {
-            Event::Initial => Version::new(0),
-            Event::Write(write) => write.version(),
-        }
+        self.0.version()
     }
     pub(crate) fn id(self) -> uuid::Uuid {
         match self.0 {
-            Event::Initial => uuid::Uuid::nil(),
-            Event::Write(write) => write.event,
+            crate::RevisionGuard::Initial => uuid::Uuid::nil(),
+            crate::RevisionGuard::At(write) => write.event,
         }
     }
 }
@@ -89,12 +80,12 @@ impl ServingStore {
                 return Err(StoreError::schema_behind(schema_revision));
             }
             let publication = Publication(if head == 0 {
-                Event::Initial
+                crate::RevisionGuard::Initial
             } else {
                 let id = sqlx::query_scalar("SELECT publication_id FROM flags.flag_audit WHERE version = $1")
                     .bind(head)
                     .fetch_one(sql.executor()).await?;
-                Event::Write(crate::WriteId { version: version(head)?, event: id })
+                crate::RevisionGuard::At(crate::WriteId { version: version(head)?, event: id })
             });
             let rows = sqlx::query("SELECT name, kind, value_type, updated_version, state::text FROM flags.flag_state WHERE archived_version IS NULL ORDER BY name")
                 .fetch_all(sql.executor()).await?

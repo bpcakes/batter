@@ -234,26 +234,67 @@ with `admissions.get(&policy)`.
 
 ## HTTP response metadata
 
-`runlimit-http` encodes caller-selected policy and decision metadata using the
-versioned `draft_11` module. The active Internet-Draft uses the Structured
-Field values `RateLimit-Policy: "name";q=N;w=S` and
-`RateLimit: "name";r=N;t=S`.
+`runlimit-http` encodes caller-selected policy and decision metadata. The
+`RateLimit-Policy` and `RateLimit` fields are still defined by an IETF
+Internet-Draft, so each revision is its own module and every call site names the
+wire format it emits:
+
+| Module | Revision | `RateLimit-Policy` | `RateLimit` |
+| --- | --- | --- | --- |
+| `draft_12` (use this) | `draft-ietf-httpapi-ratelimit-headers-12`, 2026-11-20, current | `"name";q=N;w=S` | `"name";a=N` |
+| `draft_11` | `draft-ietf-httpapi-ratelimit-headers-11`, 2026-05-23, expired 2026-11-24 | `"name";q=N;w=S` | `"name";r=N;t=S` |
+
+New code uses `draft_12`. `draft_11` still emits exactly the `-11` fields, so an
+application whose clients parse `r` and `t` can switch them to `-12` as a
+staged rollout; its removal is tracked as `batter-6u2p` and announced in the
+[changelog](CHANGELOG.md). Both modules share one validation at the crate root:
+a policy name, policy or available quota fails with the same
+`runlimit_http::EncodingError` whichever revision is selected. Only `-11`
+encodes a window, so only it can reject one.
 
 The helpers return typed HTTP header names and values. They do not select a
 response status or body, emit `Retry-After`, expose partition keys, or decide
-which policies an application should disclose. Policy periods advertised in
+which policies an application should disclose. `draft_12` also omits the
+optional `c` (request cost) parameter, because a decision does not carry the
+cost of its check, and the `RateLimit-Partition` field, whose partition
+dimensions and request applicability a Runlimit policy does not record. Each call encodes one list member; `-12` compares policy names
+case-insensitively, so the members of one field must differ by more than case.
+Use the same name for a policy in `RateLimit-Policy` and for its allowance in
+`RateLimit`, so a client can match them. Policy periods advertised in
 `RateLimit-Policy` must be exact whole seconds; dynamic service durations are
 rounded up. Encoding also rejects quota values outside RFC 9651's Structured
 Field integer range.
 
-`draft_11::service_limit` accepts only the states a `RateLimit` field can
-describe: an `Allowance`, a `QuotaDenial`, or an `Admitted` outcome, each of
-which converts into `draft_11::QuotaState`. A handler passes
-`admission.decision()` straight through; a shadow denial then exposes the
-service value that enforcement would have applied. A rejection mapper matches
-its `Denial` and passes the `QuotaDenial` from the `QuotaExceeded` arm. A
-storage-capacity denial has no quota service metadata and is not accepted, so
-it cannot become an encoding error in the response path.
+`draft_12::service_limit` accepts only an `Allowance` and states its exact
+available quota, `a`. It sends no effective window `w`, because an allowance's
+delay is the time until its policy's full capacity returns, which is the window
+within which no more than `a` can be used only when the whole quota returns at
+once, as at a fixed window's reset. It encodes no denial, because a denial
+proves only that the requested cost did not fit, not how many units remain;
+a rejection mapper sends `Retry-After` from `QuotaDenial::retry_after` instead.
+A handler holding an `Admitted` outcome encodes the allowance of its `Allowed`
+view. A storage-capacity denial has no quota service metadata at all.
+`draft_11::service_limit` keeps its `-11` behaviour: it accepts a
+`draft_11::QuotaState` built from an `Allowance`, a `QuotaDenial` or an
+`Admitted` outcome, and reports `r` and `t` for each.
+
+```rust
+use std::time::Duration;
+
+use runlimit_core::{Allowance, Capacity, QuotaDenial};
+use runlimit_http::draft_12;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let allowance = Allowance::new(Capacity::new(100)?, 99, Duration::from_secs(50))?;
+let (name, value) = draft_12::service_limit("default", allowance)?;
+assert_eq!(name.as_str(), "ratelimit");
+assert_eq!(value, "\"default\";a=99");
+// A denial's retry delay goes into Retry-After, rounded up to whole seconds.
+let denial = QuotaDenial::new(Capacity::new(100)?, Duration::from_millis(4_200));
+assert_eq!(denial.retry_after().seconds(), 5);
+# Ok(())
+# }
+```
 
 ## Optional Serde support
 
@@ -357,7 +398,7 @@ fixed-window contract.
 
 ### Durable GCRA
 
-`PostgresGcraLimiter::new(pool)` implements `Limiter<Policy = GcraPolicy>` and
+`PostgresGcraLimiter::new(pool, schema)` implements `Limiter<Policy = GcraPolicy>` and
 accepts the same policy-bound checks as `GcraStore`. Call its `migrate()` before
 serving traffic and schedule `cleanup_expired(maximum_rows)` to reclaim expired
 storage. Its separate `gcra-migrations` stream installs only GCRA tables;
@@ -463,10 +504,17 @@ quota.
 Applications normalize subjects before passing them to Runlimit. Construct
 stored keys with `KeyHasher::hash_for`, which uses HMAC-SHA-256 domain-separated
 by the policy the key will be checked against and requires a secret of at
-least 32 bytes. It is the only derivation method and returns a `PolicySubject`
-that retains the exact policy reference. `Check::new` accepts only that bound
-value, so the normal derivation-to-check path has no second policy argument
-that can disagree with the derivation namespace. Adapter and backend APIs can
+least 32 bytes. It is the only quota-subject derivation and returns a
+`PolicySubject` that retains the exact policy reference. `Check::new` accepts
+only that bound value, so the normal derivation-to-check path has no second
+policy argument that can disagree with the derivation namespace. Attempt
+policies have the one counterpart, `KeyHasher::hash_attempt_for`, which shares
+the same keyed encoding behind a fixed attempt prefix and returns an
+`AttemptSubject` bound the same way; its `counter_key` is the storage identity
+by which both attempt backends find a subject's state. PostgreSQL also derives
+the capacity shard it locks from that key; the memory backend serializes every
+admission on one store lock. Both encodings are persistent
+protocols pinned by golden vectors. Adapter and backend APIs can
 deliberately expose an unbound key: `PolicySubject::into_unbound_subject_key`,
 `Check::subject`, and `CounterKey::subject` all return a `SubjectKey` that can
 then be explicitly rebound. Those are escape hatches, not part of the normal
@@ -553,7 +601,22 @@ lease expires as a failure, evaluated at the lease deadline. A late success
 cannot reset a newer reservation. PostgreSQL samples its authoritative clock
 after locks; process-local storage clamps backwards clock readings. PostgreSQL
 uses server wall time, so a server clock correction can extend or shorten
-waiting periods; deploy with disciplined database time.
+waiting periods; deploy with disciplined database time. A backwards correction
+behind a lease deadline also makes a lease that was already reported expired
+live again until that deadline: admission reports `Busy` again, and the lease's
+own outstanding receipt can complete (`batter-ctk7.22`).
+
+Both backends evaluate one lifecycle, `runlimit_core::attempts::AttemptState`:
+a subject is `Clear`, `Leased` or `Failed`, and that type's pure `settle`,
+`admit` and `complete` own expiry, the quiet-period reset, the denials and the
+delay. A backend author decodes storage into the state and persists what the
+evaluation returns, as `gcra::evaluate` works for GCRA. PostgreSQL completion
+applies its failure inside one statement, so it binds
+`AttemptPolicy::delay_schedule` rather than restating the backoff formula. A
+receipt first presented after its lease expired is `Stale` in both backends; the
+expiry itself is the failure. A PostgreSQL claim is the one extension: it
+validates the lease while taking the row lock, so its transaction may finish
+past the deadline.
 
 The policy validates nonzero whole-millisecond initial delay, delay cap, quiet
 period, and admission lease. The cap must be at least the initial delay, and
@@ -613,9 +676,31 @@ process restarts. `PostgresLimiter` uses PostgreSQL time as its authority,
 locks batch keys in deterministic order, and commits an allowed batch in one
 transaction. Atomic batches use set-based lock, preflight, and update phases,
 so the number of SQL phases stays fixed as the bounded batch size grows.
-Authoritative time calls are explicitly resolved as
-`pg_catalog.clock_timestamp()`, so a caller-controlled `search_path` cannot
-substitute another clock function.
+Each limiter owns one `PostgresSchema`, the schema its tables live in, and
+pins every transaction's `search_path` to it. A transaction's first statement
+sets its timeouts, checks that the schema exists, that the limiter's role
+holds `USAGE` on it and that `PUBLIC` does not hold `CREATE` on it, and only
+then sets `search_path` to `"<schema>", pg_temp`; a check, cleanup or
+migration against a schema that fails refuses with `InvalidSchema` before any
+work. Functions, operators, types and tables then resolve in `pg_catalog`
+and that schema, then in the session's own temporary objects, and in no
+other schema on the path the pool's sessions use, so an
+object another role creates elsewhere on that path, such as a better-matching
+`unnest` or `*` overload or a table named like the limiter's, cannot replace
+the limiter's own. `migrate` installs the tables and their `_sqlx_migrations`
+history in the same schema under the same pin, on one connection it always
+closes afterwards. The statements also name catalog functions by their
+`pg_catalog` names. On a database created before PostgreSQL 15, or upgraded
+from one, `public` still lets every role create objects: run
+`REVOKE CREATE ON SCHEMA public FROM PUBLIC` or use a dedicated schema.
+Revoking `CREATE` does not remove what other roles already created there:
+before trusting such a schema, list its functions, operators, types and tables
+owned by a role other than the limiter's owner, under
+`SET LOCAL search_path = pg_catalog, pg_temp`, and drop the untrusted ones.
+The limiter does not inspect a session's temporary objects, so the pool's
+sessions must not hold a temporary table named like a limiter table.
+`attempts::low_level` runs in a transaction its caller owns, which must pin
+the same path itself.
 
 `PostgresConfig::pool_acquire_timeout` bounds waiting for a pooled connection.
 After acquisition, the check or cleanup receives a fresh
@@ -633,7 +718,7 @@ ensure unrelated roles cannot execute the advisory-lock functions.
 Version 0.2 hard-bounds PostgreSQL cardinality with 256 persistent capacity
 shards. `PostgresConfig::maximum_rows_per_shard` defaults to 4,096 and can be
 lowered or raised through the database-enforced maximum of 65,536; apply it
-with `PostgresLimiter::new(pool).with_config(config)`. Admission locks the
+with `PostgresLimiter::new(pool, schema).with_config(config)`. Admission locks the
 affected ledger shards and reserves all missing batch keys in the same
 transaction as quota consumption. A full shard denies new keys with
 `Denial::StorageCapacity`; existing keys remain usable and active rows are
@@ -775,8 +860,9 @@ work admitted during a time window.
 
 Run from the Batter repository root. Rust 1.100.0, the default workspace
 toolchain, is also the minimum. Root `scripts/verify.sh` includes all native tests,
-default-feature tests/lint, strict all-feature lint, doctests, and the release-mode
-memory corruption/fail-closed regression. Use the root Beads tracker and
+default-feature tests/lint, strict all-feature lint and doctests; the memory
+corrupt-state test evaluates the same way in every build profile, so it needs
+no separate release run. Use the root Beads tracker and
 [testing guide](../docs/testing.md#native-runlimit-workspace-verification).
 
 ```sh

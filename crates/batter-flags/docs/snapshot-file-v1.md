@@ -95,8 +95,14 @@ and test state MUST NOT be written.
 
 A writer writes whenever the published control-plane version differs from the
 version it last wrote, and retries a waiting write every run, whatever that
-run read. Its first write replaces any file; later writes skip a file whose
-version is newer. A failure before the rename leaves the file unchanged
+run read. The first write can replace an inherited file at any version while
+the destination still names the same opened file and holds the bytes read at
+startup. This lets an authoritative read after a database restore supersede a
+higher inherited version. The writer checks under the directory lock and pins
+the startup inode with an open descriptor until that authority is spent.
+For every other valid file, a writer preserves an equal or higher version.
+A missing file can be created. An unreadable destination keeps the write
+pending for retry. A failure before the rename leaves the file unchanged
 (`Io`); a failed directory sync after it leaves the new file in place with
 unconfirmed durability (`NotDurable`), and the write is retried.
 

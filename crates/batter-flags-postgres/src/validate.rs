@@ -6,7 +6,7 @@ use crate::{
     relations::Written,
     request::RequestedValue,
     state::{ExistingRow, Shape, StoredRow},
-    write::{Mutation, WritePolicy},
+    write::{Request, WritePolicy},
 };
 use batter_flags_core::Version;
 use batter_sqlx::PgScopedSql;
@@ -90,7 +90,7 @@ impl ChangePlan {
 
 pub(crate) async fn apply(
     sql: &mut PgScopedSql<'_>,
-    mutation: &Mutation,
+    mutation: &Request,
     policy: WritePolicy,
     head: i64,
 ) -> Result<Prepared, StoreError> {
@@ -105,7 +105,7 @@ pub(crate) async fn apply(
     // version the write is numbered with, sees the same fleet.
     let declared = Declared::read(sql, key, head).await?;
     let declarations = &declared.declarations;
-    let plan = match preflight(mutation, policy.flip, head, stored, &declared)? {
+    let plan = match preflight(sql, mutation, policy.flip, head, stored, &declared).await? {
         ControlFlow::Break(decision) => return Ok(Prepared::Rollback(decision)),
         ControlFlow::Continue(plan) => plan,
     };
@@ -234,8 +234,9 @@ fn shape(stored: &StoredRow, declared: &Declared) -> Result<Option<Shape>, Store
     }
 }
 
-fn preflight(
-    mutation: &Mutation,
+async fn preflight(
+    sql: &mut PgScopedSql<'_>,
+    mutation: &Request,
     flip: FlipPolicy,
     head: i64,
     stored: StoredRow,
@@ -245,7 +246,7 @@ fn preflight(
     let refuse = |r| Ok(ControlFlow::Break(RollbackDecision::Refused(r)));
     let row_version = stored.version();
     let shape = shape(&stored, declared)?;
-    if let Mutation::Write(w) = mutation
+    if let Request::Write(w) = mutation
         && let Some(shape) = shape
         && !shape.accepts(&w.value)
     {
@@ -266,35 +267,41 @@ fn preflight(
             requested: requested.into(),
         });
     }
-    if let Mutation::Write(w) = mutation
+    if let Request::Write(w) = mutation
         && let Some(shape) = shape
         && !shape.closed_vocabulary_admits(&w.value)
     {
         return refuse(Refusal::NotAToggleVariant);
     }
     match (mutation, &stored) {
-        (Mutation::Write(_), StoredRow::Archived(_)) => return refuse(Refusal::Archived),
-        (Mutation::Write(w), StoredRow::Active(row)) if row.state == w.value.state() => {
+        (Request::Write(_), StoredRow::Archived(_)) => return refuse(Refusal::Archived),
+        (Request::Write(w), StoredRow::Active(row)) if row.state == w.value.state() => {
             return Ok(ControlFlow::Break(RollbackDecision::Unchanged(
                 crate::load::version(row_version)?,
             )));
         }
-        (Mutation::Archive(_), StoredRow::Absent | StoredRow::Archived(_))
-        | (Mutation::Restore(_), StoredRow::Absent | StoredRow::Active(_)) => {
+        (Request::Archive(_), StoredRow::Absent | StoredRow::Archived(_))
+        | (Request::Restore(_), StoredRow::Absent | StoredRow::Active(_)) => {
             return Ok(ControlFlow::Break(RollbackDecision::Unchanged(
                 crate::load::version(row_version)?,
             )));
         }
-        (Mutation::Write(_), StoredRow::Absent | StoredRow::Active(_))
-        | (Mutation::Archive(_), StoredRow::Active(_))
-        | (Mutation::Restore(_), StoredRow::Archived(_)) => {}
+        (Request::Write(_), StoredRow::Absent | StoredRow::Active(_))
+        | (Request::Archive(_), StoredRow::Active(_))
+        | (Request::Restore(_), StoredRow::Archived(_)) => {}
     }
-    if let Precondition::UnchangedSince(v) = mutation.change().precondition {
+    if let Precondition::UnchangedSince(guard) = mutation.change().precondition {
+        let v = guard.version();
         if v.get() > head as u64 {
             return refuse(Refusal::RevisionAboveHead {
                 current: Version::new(row_version as u64),
                 head: Version::new(head as u64),
             });
+        }
+        if let crate::RevisionGuard::At(write) = guard
+            && !write.present(sql.executor()).await?
+        {
+            return refuse(Refusal::RevisionHistoryMismatch);
         }
         if row_version as u64 > v.get() {
             return Ok(ControlFlow::Break(RollbackDecision::RevisionMismatch {
@@ -307,7 +314,7 @@ fn preflight(
         return refuse(refusal);
     }
     Ok(ControlFlow::Continue(match (mutation, stored) {
-        (Mutation::Write(w), StoredRow::Absent) => {
+        (Request::Write(w), StoredRow::Absent) => {
             let shape = match (&w.value, shape) {
                 (RequestedValue::Explicit(v), None) => Shape::explicit(v),
                 (_, Some(shape)) => shape,
@@ -320,15 +327,15 @@ fn preflight(
                 state: w.value.state(),
             }
         }
-        (Mutation::Write(w), StoredRow::Active(previous)) => ChangePlan::Replace {
+        (Request::Write(w), StoredRow::Active(previous)) => ChangePlan::Replace {
             previous,
             state: w.value.state(),
         },
-        (Mutation::Archive(_), StoredRow::Active(row)) => ChangePlan::Archive(row),
-        (Mutation::Restore(_), StoredRow::Archived(row)) => ChangePlan::Restore(row),
-        (Mutation::Write(_), StoredRow::Archived(_))
-        | (Mutation::Archive(_), StoredRow::Absent | StoredRow::Archived(_))
-        | (Mutation::Restore(_), StoredRow::Absent | StoredRow::Active(_)) => {
+        (Request::Archive(_), StoredRow::Active(row)) => ChangePlan::Archive(row),
+        (Request::Restore(_), StoredRow::Archived(row)) => ChangePlan::Restore(row),
+        (Request::Write(_), StoredRow::Archived(_))
+        | (Request::Archive(_), StoredRow::Absent | StoredRow::Archived(_))
+        | (Request::Restore(_), StoredRow::Absent | StoredRow::Active(_)) => {
             return Err(StoreError::classified(ErrorClass::InvalidData));
         }
     }))
@@ -339,7 +346,7 @@ fn preflight(
 /// write, then a coordinated flip the request did not accept. A restore is a
 /// flip too: declaring processes move to the restored value poll by poll.
 fn declaration_refusal(
-    mutation: &Mutation,
+    mutation: &Request,
     flip: FlipPolicy,
     declarations: &[Declaration],
 ) -> Option<Refusal> {
@@ -347,11 +354,11 @@ fn declaration_refusal(
         return Some(Refusal::EnvironmentRestricted);
     }
     if declarations.is_empty()
-        && matches!(mutation, Mutation::Write(w) if matches!(w.value, RequestedValue::DeclaredFlag(_) | RequestedValue::DeclaredSwitch(_)))
+        && matches!(mutation, Request::Write(w) if matches!(w.value, RequestedValue::DeclaredFlag(_) | RequestedValue::DeclaredSwitch(_)))
     {
         return Some(Refusal::Undeclared);
     }
-    if let (Mutation::Write(_) | Mutation::Restore(_), FlipPolicy::RefuseCoordinated) =
+    if let (Request::Write(_) | Request::Restore(_), FlipPolicy::RefuseCoordinated) =
         (mutation, flip)
         && declarations.iter().any(|d| d.coordinated)
     {

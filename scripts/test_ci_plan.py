@@ -76,6 +76,20 @@ class ClosureTests(unittest.TestCase):
         self.assertTrue(touches(["test-support/process/watchdog.rs"], inputs))
         self.assertFalse(touches(["test-support/README.md"], inputs))
 
+    @unittest.skipUnless(shutil.which("cargo"), "cargo is required for workspace metadata")
+    def test_runlimit_package_inputs_resolve_on_this_tree(self):
+        # The plan's skip proof needs these inputs; an include the planner
+        # cannot resolve here would select the full run for every change.
+        inputs = package_inputs(cargo_metadata(), (RUNLIMIT_PACKAGE,))
+        self.assertIn("runlimit/runlimit-postgres/", inputs)
+
+    @unittest.skipUnless(shutil.which("cargo"), "cargo is required for workspace metadata")
+    def test_package_inputs_include_shared_process_sources_loaded_outside_closure(self):
+        inputs = package_inputs(cargo_metadata(), ("batter-axum",))
+        self.assertIn("test-support/process/launch.rs", inputs)
+        self.assertTrue(touches(["test-support/process/watchdog.rs"], inputs))
+        self.assertFalse(touches(["test-support/README.md"], inputs))
+
 
 class ReferenceTests(unittest.TestCase):
     def setUp(self):

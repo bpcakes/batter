@@ -6,9 +6,9 @@ stores audited writes, catalogs, process presence and the fleet view; it does no
 publish snapshots or register process tasks, which `batter-flags` owns.
 
 ```rust
-use batter_flags_core::{FlagKey, SwitchState, Version};
+use batter_flags_core::{FlagKey, SwitchState};
 use batter_flags_postgres::{Actor, Change, ChangeReason, ExplicitValue,
-    PooledStore, Precondition, StoreTiming, Write, WriteOutcome};
+    PooledStore, Precondition, RevisionGuard, StoreTiming, Write, WriteOutcome};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -19,7 +19,7 @@ let store = PooledStore::new(pool, timing);
 store.migrate(Instant::now() + Duration::from_secs(30)).await?;
 let change = Change::new(Actor::new("operator")?,
     ChangeReason::new("contain outbound failures")?,
-    Precondition::UnchangedSince(Version::new(0)));
+    Precondition::UnchangedSince(RevisionGuard::Initial));
 let request = Write::explicit(FlagKey::new("outbound_halt")?,
     ExplicitValue::Switch(SwitchState::Engaged), change);
 match store.write(request, Instant::now() + Duration::from_secs(3)).await? {
@@ -89,9 +89,15 @@ One counter row serializes first writes and updates. The store locks and bumps i
 reads the row and catalogs, checks (in order) stored encoding, requested kind,
 archive status, unchanged state, CAS, environment restrictions, declaration and
 live/silent decodability, then changes one row. Refusals and
-no-ops roll back the bump. `UnchangedSince(v)` uses zero for an absent row;
-above-head requests are refused. Equality is tested before CAS, so an already
-satisfied request is unchanged even with an old CAS revision.
+no-ops roll back the bump. `UnchangedSince(guard)` takes the revision returned
+by `key` or `keys`. An absent key has guard `0`. A nonzero guard is
+`VERSION/UUID` and must name a retained audit event in the current history.
+This prevents a change authorized before a restore from overwriting a
+different event that later reused its counter. The key's latest version must
+be at or below that watermark. An already satisfied request remains unchanged
+even with an old guard. The committed audit's `unchanged_since:N` text
+keeps its original format, with N identifying the checked event in that history.
+Logins holding `CatalogRead` need SELECT on `flag_audit(version, publication_id)`.
 
 Live means not stopped and not expired by the server clock. Silent means expired
 but not stopped/pruned. Every row is classified at one server instant that

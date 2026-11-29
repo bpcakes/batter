@@ -18,19 +18,32 @@ a SQLSTATE at most.
 
 | Command | Does |
 | --- | --- |
-| `list [--expired \| --orphaned \| --declared-only]` | every stored or declared key, with its `revision` |
-| `show <key>` | one key; an absent key is revision 0, and a key neither stored nor declared reports `kind` and `value_type` as `null` |
+| `list [--expired \| --orphaned \| --declared-only]` | every stored or declared key, with its numeric `revision` and its `revision_guard` |
+| `show <key>` | one key; an absent key has revision 0 and guard `"0"`, and a key neither stored nor declared reports `kind` and `value_type` as `null` |
 | `set <key> <variant>` | sets a release or mode flag |
 | `kill <switch> engage\|release` | engages or releases a kill switch |
 | `archive <key>`, `restore <key>` | archives or restores a key |
 | `history <key> [--after V]` | the key's newest page of audited events in one bounded read, with a warning when older events are retained; `--after V` reads the page after version V instead (`0` starts from the first event) and warns with the next `--after` when more follow; each event carries `recorded_at`, the database's time of the write |
 | `fleet [--write VERSION/UUID \| --flag KEY]` | the fleet, a rollout check, or a key's declarers |
 
-`--if-revision N` is a store-version watermark. A change requires the key’s
-last revision to be at most N and N to be at most the store head. The revision
-from `show` is a suitable watermark. An already satisfied write is unchanged.
+Pass the `revision_guard` string from `show` or `list` to `--if-revision`.
+An absent key has guard `0`. A stored key has guard `VERSION/UUID`, naming the
+audit event that last changed it. A changing write requires that event in
+the current history and the key’s revision at or below the watermark. A
+missing or replaced event within the current head returns exit 3 with
+`data.refusal = "revision_history_mismatch"`. Read the key again and inspect
+the restored value before considering a new write. An already satisfied
+request returns `unchanged` even with a stale guard.
 
-Writes require `--actor`, `--reason` and exactly one of `--if-revision N` or
+Scripts that used the numeric `.data.revision` from `show` must read
+`.data.revision_guard`. A bare positive number now exits 2 before connecting.
+
+```sh
+guard=$(batter-flags --output json show outbound_halt | jq -er '.data.revision_guard')
+batter-flags kill outbound_halt engage --if-revision "$guard" --actor ops --reason "contain failures"
+```
+
+Writes require `--actor`, `--reason` and exactly one of `--if-revision GUARD` or
 `--yes`; every argument is validated before the command connects. `set` and
 `kill` write only keys a retained catalog declares. `archive` and `restore`
 also act on a key no retained catalog declares any more, because archiving a

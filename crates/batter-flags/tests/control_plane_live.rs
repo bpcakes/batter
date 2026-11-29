@@ -66,8 +66,7 @@ async fn a_registered_process_heartbeats_loads_and_records_its_stop_before_the_p
         login.clone(),
         serving.clone(),
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        batter_sqlx::PgSessionTimeouts::disabled(),
     )
     .unwrap();
     let pool = pool_in(

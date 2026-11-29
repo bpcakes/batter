@@ -349,3 +349,45 @@ async fn a_toggle_variant_other_than_on_or_off_is_refused() {
     assert_eq!(db.head().await, 0);
     db.close().await;
 }
+
+/// Two stores have the same numeric head but different audit events for the key.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn guard_from_another_history_at_the_same_version_refuses_the_write() {
+    let original = Database::seeded().await;
+    let restored = Database::seeded().await;
+    let set = |db: &Database, variant: &str, guard: &str| {
+        db.cli_args(&[
+            "set",
+            "fast_path",
+            variant,
+            "--actor",
+            "ops",
+            "--reason",
+            "change",
+            "--if-revision",
+            guard,
+        ])
+    };
+    assert_eq!(set(&original, "off", "0").code, 0);
+    assert_eq!(set(&restored, "on", "0").code, 0);
+    let show = |db: &Database| db.cli_args(&["show", "fast_path"]).json()["data"].clone();
+    let from_original = show(&original);
+    let from_restored = show(&restored);
+    assert_eq!(from_original["revision"], from_restored["revision"]);
+    let old_guard = from_original["revision_guard"].as_str().unwrap();
+    let current_guard = from_restored["revision_guard"].as_str().unwrap();
+    assert_ne!(old_guard, current_guard);
+    let refused = set(&restored, "off", old_guard);
+    assert_eq!(refused.code, 3, "{refused:?}");
+    assert_eq!(
+        refused.json()["data"]["refusal"],
+        "revision_history_mismatch"
+    );
+    assert_eq!(show(&restored), from_restored);
+    assert_eq!(restored.audits().await, 1);
+    assert_eq!(set(&restored, "off", current_guard).code, 0);
+    assert_eq!(restored.audits().await, 2);
+    original.close().await;
+    restored.close().await;
+}

@@ -124,8 +124,7 @@ pub(crate) async fn run(options: PgConnectOptions) -> Outcome {
         &login,
         &login,
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        batter::sqlx::PgSessionTimeouts::disabled(),
     )?;
     let shared = batter::sqlx::pool_in(
         supervisor.reserve_cleanup("database")?,

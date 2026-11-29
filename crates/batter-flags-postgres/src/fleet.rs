@@ -242,11 +242,15 @@ impl PooledStore {
         deadline: Instant,
     ) -> Result<(Fleet, Rollout), StoreError> {
         self.read_fleet(None, deadline, async |fleet, sql| {
-            let present: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM flags.flag_audit WHERE version = $1 AND publication_id = $2)")
-                .bind(write.version.get() as i64).bind(write.event).fetch_one(sql.executor()).await?;
-            let result = if present { fleet.confirmed_rollout(write.version) } else { Rollout::WriteAbsent };
+            let present = write.present(sql.executor()).await?;
+            let result = if present {
+                fleet.confirmed_rollout(write.version)
+            } else {
+                Rollout::WriteAbsent
+            };
             Ok((fleet, result))
-        }).await
+        })
+        .await
     }
 
     async fn read_fleet<T>(

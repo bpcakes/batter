@@ -57,7 +57,9 @@ that target through component registration, lending only fresh reborrows. Persis
 its writing phase, numbered by selection, under one lock; the selected owner
 lives in the blocking task, records its outcome and releases admission in one
 critical section, and a later destruction releases only its own selection.
-`RegisteredFlags::last_good` reads that state; never keep a failure apart from
+Under the directory lock a first write can supersede a higher startup version only
+while the same inode and startup bytes remain. Preserve concurrent replacements at
+an equal or higher version. `RegisteredFlags::last_good` reads that state; never keep a failure apart from
 the publication it failed. The queue names the version it holds or has
 settled, and an offer replaces it only with a newer one. A fetch keeps the
 store's `Loaded` whole and candidate conversion consumes it; a refresh asks

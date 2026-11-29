@@ -50,32 +50,55 @@ impl From<Duration> for Delay {
     }
 }
 
-/// An invalid decision or batch construction.
+/// The one failure of [`Allowance::new`]: more available quota than the
+/// capacity.
+///
+/// Migration: this replaces `DecisionError::AvailableExceedsCapacity`; match
+/// `AvailableExceedsCapacity { capacity, available }` instead.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum DecisionError {
-    /// An allowance reported more available quota than its capacity.
-    #[error("available quota {available} exceeds decision capacity {capacity}")]
-    AvailableExceedsCapacity {
-        /// Decision capacity.
-        capacity: Capacity,
-        /// Invalid available quota.
-        available: u64,
-    },
-    /// A batch denial named an input index at or beyond its batch size.
-    #[error("denied batch index {index} is out of range for a batch of {batch_size} checks")]
-    DeniedIndexOutOfRange {
-        /// Index of the denied input supplied by the caller.
-        index: usize,
-        /// Batch size supplied by the caller.
-        batch_size: usize,
-    },
-    /// An allowed batch carried no allowances.
-    ///
-    /// Backends reject empty batches before evaluation, so an allowed batch
-    /// always describes at least one consumed check.
-    #[error("an allowed batch must carry at least one allowance")]
-    EmptyBatch,
+#[error("available quota {available} exceeds decision capacity {capacity}")]
+pub struct AvailableExceedsCapacity {
+    /// Decision capacity.
+    pub capacity: Capacity,
+    /// Invalid available quota.
+    pub available: u64,
 }
+
+/// The one failure of [`BatchDecision::denied`] and
+/// [`BatchDecision::shadow_denied`]: an input index at or beyond the batch
+/// size, which also rejects an empty batch.
+///
+/// Migration: this replaces `DecisionError::DeniedIndexOutOfRange`; match
+/// `DeniedIndexOutOfRange { index, batch_size }` instead.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("denied batch index {index} is out of range for a batch of {batch_size} checks")]
+pub struct DeniedIndexOutOfRange {
+    /// Index of the denied input supplied by the caller.
+    pub index: usize,
+    /// Batch size supplied by the caller.
+    pub batch_size: usize,
+}
+
+/// The one failure of [`Allowance::from_usage`]: stored usage above the
+/// capacity, which leaves no valid allowance.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("stored usage {used} exceeds capacity {capacity}")]
+pub struct UsageExceedsCapacity {
+    /// Policy capacity.
+    pub capacity: Capacity,
+    /// Invalid stored usage.
+    pub used: u64,
+}
+
+/// The one failure of [`BatchDecision::allowed`]: no allowances.
+///
+/// Backends reject empty batches before evaluation, so an allowed batch
+/// always describes at least one consumed check.
+///
+/// Migration: this replaces `DecisionError::EmptyBatch`.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("an allowed batch must carry at least one allowance")]
+pub struct EmptyAllowedBatch;
 
 /// Validated details for quota exhaustion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -169,15 +192,15 @@ impl Allowance {
     ///
     /// # Errors
     ///
-    /// Returns [`DecisionError::AvailableExceedsCapacity`] when `available`
-    /// exceeds `capacity`.
+    /// Returns [`AvailableExceedsCapacity`] when `available` exceeds
+    /// `capacity`.
     pub const fn new(
         capacity: Capacity,
         available: u64,
         replenishes_after: Duration,
-    ) -> Result<Self, DecisionError> {
+    ) -> Result<Self, AvailableExceedsCapacity> {
         if available > capacity.get() {
-            return Err(DecisionError::AvailableExceedsCapacity {
+            return Err(AvailableExceedsCapacity {
                 capacity,
                 available,
             });
@@ -187,6 +210,44 @@ impl Allowance {
             available,
             replenishes_after: Delay::new(replenishes_after),
         })
+    }
+
+    /// The allowance left after `used` units of `capacity`.
+    ///
+    /// A backend that stores usage, such as a fixed window's count, derives
+    /// its allowance with this instead of subtracting and re-validating. The
+    /// caller supplies the delay, since only it knows when its capacity
+    /// returns. Usage equal to the capacity leaves a valid allowance with
+    /// nothing available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageExceedsCapacity`] when `used` exceeds `capacity`.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use runlimit_core::{Allowance, Capacity, UsageExceedsCapacity};
+    /// let capacity = Capacity::new(3).unwrap();
+    /// let left = Allowance::from_usage(capacity, 2, Duration::from_secs(60)).unwrap();
+    /// assert_eq!(left.available(), 1);
+    /// assert_eq!(
+    ///     Allowance::from_usage(capacity, 4, Duration::from_secs(60)),
+    ///     Err(UsageExceedsCapacity { capacity, used: 4 })
+    /// );
+    /// ```
+    pub const fn from_usage(
+        capacity: Capacity,
+        used: u64,
+        replenishes_after: Duration,
+    ) -> Result<Self, UsageExceedsCapacity> {
+        match capacity.get().checked_sub(used) {
+            Some(available) => Ok(Self {
+                capacity,
+                available,
+                replenishes_after: Delay::new(replenishes_after),
+            }),
+            None => Err(UsageExceedsCapacity { capacity, used }),
+        }
     }
 
     /// Returns the maximum immediately available policy allowance.
@@ -202,6 +263,29 @@ impl Allowance {
     /// Returns the delay until the policy's full capacity is next available.
     pub const fn replenishes_after(self) -> Delay {
         self.replenishes_after
+    }
+
+    /// Replaces the replenishment delay, keeping the validated capacity and
+    /// availability.
+    ///
+    /// A backend that measured the delay at an earlier instant than it
+    /// reports, such as before its last database statement, uses this to
+    /// shorten it without re-validating the quota numbers.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use runlimit_core::{Allowance, Capacity};
+    /// let sampled = Allowance::new(Capacity::new(8).unwrap(), 3, Duration::from_secs(10)).unwrap();
+    /// let reported = sampled.with_replenishes_after(Duration::from_secs(9));
+    /// assert_eq!(reported.available(), 3);
+    /// assert_eq!(reported.replenishes_after().duration(), Duration::from_secs(9));
+    /// ```
+    #[must_use]
+    pub const fn with_replenishes_after(self, replenishes_after: Duration) -> Self {
+        Self {
+            replenishes_after: Delay::new(replenishes_after),
+            ..self
+        }
     }
 }
 
@@ -468,10 +552,10 @@ pub enum BatchDecisionView<'a> {
 const fn validate_batch_index(
     index: usize,
     batch_size: usize,
-) -> Result<NonZeroUsize, DecisionError> {
+) -> Result<NonZeroUsize, DeniedIndexOutOfRange> {
     match NonZeroUsize::new(batch_size) {
         Some(batch_size) if index < batch_size.get() => Ok(batch_size),
-        _ => Err(DecisionError::DeniedIndexOutOfRange { index, batch_size }),
+        _ => Err(DeniedIndexOutOfRange { index, batch_size }),
     }
 }
 
@@ -480,10 +564,10 @@ impl BatchDecision {
     ///
     /// # Errors
     ///
-    /// Returns [`DecisionError::EmptyBatch`] when `allowances` is empty.
-    pub fn allowed(allowances: Vec<Allowance>) -> Result<Self, DecisionError> {
+    /// Returns [`EmptyAllowedBatch`] when `allowances` is empty.
+    pub fn allowed(allowances: Vec<Allowance>) -> Result<Self, EmptyAllowedBatch> {
         if allowances.is_empty() {
-            return Err(DecisionError::EmptyBatch);
+            return Err(EmptyAllowedBatch);
         }
         Ok(Self {
             outcome: BatchOutcome::Allowed(allowances),
@@ -494,13 +578,13 @@ impl BatchDecision {
     ///
     /// # Errors
     ///
-    /// Returns [`DecisionError::DeniedIndexOutOfRange`] when `index` is not
-    /// below `batch_size`, which also rejects an empty batch.
+    /// Returns [`DeniedIndexOutOfRange`] when `index` is not below
+    /// `batch_size`, which also rejects an empty batch.
     pub fn denied(
         index: usize,
         batch_size: usize,
         denial: impl Into<Denial>,
-    ) -> Result<Self, DecisionError> {
+    ) -> Result<Self, DeniedIndexOutOfRange> {
         let batch_size = validate_batch_index(index, batch_size)?;
         Ok(Self {
             outcome: BatchOutcome::Denied {
@@ -515,13 +599,13 @@ impl BatchDecision {
     ///
     /// # Errors
     ///
-    /// Returns [`DecisionError::DeniedIndexOutOfRange`] when `index` is not
-    /// below `batch_size`, which also rejects an empty batch.
+    /// Returns [`DeniedIndexOutOfRange`] when `index` is not below
+    /// `batch_size`, which also rejects an empty batch.
     pub const fn shadow_denied(
         index: usize,
         batch_size: usize,
         denial: QuotaDenial,
-    ) -> Result<Self, DecisionError> {
+    ) -> Result<Self, DeniedIndexOutOfRange> {
         let batch_size = match validate_batch_index(index, batch_size) {
             Ok(batch_size) => batch_size,
             Err(error) => return Err(error),
@@ -885,263 +969,4 @@ impl<'de> serde::Deserialize<'de> for BatchDecision {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{num::NonZeroUsize, time::Duration};
-
-    use super::{
-        Admitted, AdmittedView, Allowance, BatchDecision, BatchDecisionView, Decision,
-        DecisionError, DecisionView, Delay, Denial, QuotaDenial,
-    };
-    use crate::Capacity;
-
-    fn capacity(value: u64) -> Capacity {
-        Capacity::new(value).unwrap()
-    }
-
-    fn allowance(capacity_value: u64, available: u64, replenishes_after: Duration) -> Allowance {
-        Allowance::new(capacity(capacity_value), available, replenishes_after).unwrap()
-    }
-
-    fn quota(capacity_value: u64, retry_after: Duration) -> QuotaDenial {
-        QuotaDenial::new(capacity(capacity_value), retry_after)
-    }
-
-    #[test]
-    fn allowed_decision_exposes_its_allowance() {
-        let allowance = allowance(8, 7, Duration::from_millis(59_999));
-        let decision = Decision::allowed(allowance);
-
-        assert!(decision.permits_request());
-        assert_eq!(decision, Decision::from(allowance));
-        assert_eq!(decision.view(), DecisionView::Allowed { allowance });
-        assert_eq!(allowance.capacity().get(), 8);
-        assert_eq!(allowance.available(), 7);
-        assert_eq!(
-            allowance.replenishes_after().duration(),
-            Duration::from_millis(59_999)
-        );
-        assert_eq!(allowance.replenishes_after().seconds(), 60);
-    }
-
-    #[test]
-    fn quota_denial_exposes_exact_and_ceiling_retry_duration() {
-        let quota = quota(8, Duration::from_millis(1_001));
-        let decision = Decision::denied(quota);
-
-        assert!(!decision.permits_request());
-        assert_eq!(decision, Decision::denied(Denial::QuotaExceeded(quota)));
-        assert_eq!(
-            decision.view(),
-            DecisionView::Denied {
-                denial: Denial::QuotaExceeded(quota),
-            }
-        );
-        assert_eq!(quota.capacity().get(), 8);
-        assert_eq!(quota.retry_after().duration(), Duration::from_millis(1_001));
-        assert_eq!(quota.retry_after().seconds(), 2);
-    }
-
-    #[test]
-    fn delay_seconds_preserves_exact_seconds() {
-        assert_eq!(Delay::new(Duration::ZERO).seconds(), 0);
-        assert_eq!(Delay::new(Duration::from_secs(3)).seconds(), 3);
-        assert_eq!(Delay::new(Duration::from_nanos(1)).seconds(), 1);
-    }
-
-    #[test]
-    fn delay_seconds_saturates_without_losing_exact_duration() {
-        let duration = Duration::new(u64::MAX, 1);
-        let delay = Delay::from(duration);
-
-        assert_eq!(delay.duration(), duration);
-        assert_eq!(delay.seconds(), u64::MAX);
-    }
-
-    #[test]
-    fn storage_capacity_retry_can_be_unknown() {
-        let unknown = Denial::StorageCapacity { retry_after: None };
-        let known = Denial::StorageCapacity {
-            retry_after: Some(Delay::new(Duration::from_millis(1))),
-        };
-
-        assert_eq!(
-            Decision::denied(unknown).view(),
-            DecisionView::Denied { denial: unknown }
-        );
-        assert_eq!(
-            Decision::denied(known).view(),
-            DecisionView::Denied { denial: known }
-        );
-        assert_eq!(Decision::denied(known).admit(), Err(known));
-    }
-
-    #[test]
-    fn admit_splits_every_outcome_consistently_with_the_predicate() {
-        let allowance = allowance(8, 7, Duration::from_mins(1));
-        let quota = quota(8, Duration::from_secs(30));
-        let capacity = Denial::StorageCapacity { retry_after: None };
-
-        for (decision, expected) in [
-            (
-                Decision::allowed(allowance),
-                Ok(Admitted::allowed(allowance)),
-            ),
-            (
-                Decision::shadow_denied(quota),
-                Ok(Admitted::shadow_denied(quota)),
-            ),
-            (Decision::denied(quota), Err(Denial::QuotaExceeded(quota))),
-            (Decision::denied(capacity), Err(capacity)),
-        ] {
-            assert_eq!(decision.admit(), expected);
-            assert_eq!(decision.permits_request(), expected.is_ok());
-            if let Ok(admitted) = expected {
-                assert_eq!(Decision::from(admitted), decision);
-            }
-        }
-    }
-
-    #[test]
-    fn admitted_views_discriminate_allowances_from_shadow_denials() {
-        let allowance = allowance(8, 7, Duration::from_mins(1));
-        let quota = quota(8, Duration::from_secs(30));
-
-        assert_eq!(
-            Admitted::allowed(allowance).view(),
-            AdmittedView::Allowed { allowance }
-        );
-        assert_eq!(Admitted::from(allowance), Admitted::allowed(allowance));
-        assert_eq!(
-            Admitted::shadow_denied(quota).view(),
-            AdmittedView::ShadowDenied { denial: quota }
-        );
-    }
-
-    #[test]
-    fn allowed_batches_are_never_empty() {
-        assert_eq!(
-            BatchDecision::allowed(Vec::new()),
-            Err(DecisionError::EmptyBatch)
-        );
-    }
-
-    #[test]
-    fn batch_denial_index_must_be_below_the_batch_size() {
-        let denial = quota(8, Duration::from_mins(1));
-
-        assert_eq!(
-            BatchDecision::denied(1, 1, denial),
-            Err(DecisionError::DeniedIndexOutOfRange {
-                index: 1,
-                batch_size: 1,
-            })
-        );
-        assert_eq!(
-            BatchDecision::denied(0, 0, denial),
-            Err(DecisionError::DeniedIndexOutOfRange {
-                index: 0,
-                batch_size: 0,
-            })
-        );
-        assert_eq!(
-            BatchDecision::shadow_denied(3, 2, denial),
-            Err(DecisionError::DeniedIndexOutOfRange {
-                index: 3,
-                batch_size: 2,
-            })
-        );
-        assert!(BatchDecision::denied(1, 2, denial).is_ok());
-        assert!(BatchDecision::shadow_denied(1, 2, denial).is_ok());
-    }
-
-    #[test]
-    fn shadow_denial_permits_the_request_without_claiming_consumption() {
-        let denial = quota(8, Duration::from_millis(30_001));
-        let decision = Decision::shadow_denied(denial);
-
-        assert!(decision.permits_request());
-        assert_eq!(decision.view(), DecisionView::ShadowDenied { denial });
-        assert_eq!(denial.retry_after().seconds(), 31);
-        assert!(
-            BatchDecision::shadow_denied(0, 1, denial)
-                .unwrap()
-                .permits_request()
-        );
-        assert!(
-            !BatchDecision::denied(0, 1, denial)
-                .unwrap()
-                .permits_request()
-        );
-    }
-
-    #[test]
-    fn decision_views_outlive_the_decision() {
-        fn view_of_temporary() -> DecisionView {
-            Decision::denied(Denial::StorageCapacity { retry_after: None }).view()
-        }
-
-        assert_eq!(
-            view_of_temporary(),
-            DecisionView::Denied {
-                denial: Denial::StorageCapacity { retry_after: None },
-            }
-        );
-    }
-
-    #[test]
-    fn batch_views_preserve_allowed_order_and_denial_indices() {
-        let first = allowance(8, 7, Duration::from_mins(1));
-        let second = allowance(4, 2, Duration::from_secs(30));
-        let allowed_batch = BatchDecision::allowed(vec![first, second]).unwrap();
-        assert_eq!(
-            allowed_batch.view(),
-            BatchDecisionView::Allowed {
-                allowances: &[first, second],
-            }
-        );
-
-        let quota = quota(8, Duration::from_secs(30));
-        let denied = BatchDecision::denied(1, 2, quota).unwrap();
-        assert_eq!(
-            denied.view(),
-            BatchDecisionView::Denied {
-                index: 1,
-                batch_size: NonZeroUsize::new(2).unwrap(),
-                denial: Denial::QuotaExceeded(quota),
-            }
-        );
-
-        let capacity =
-            BatchDecision::denied(2, 3, Denial::StorageCapacity { retry_after: None }).unwrap();
-        assert_eq!(
-            capacity.view(),
-            BatchDecisionView::Denied {
-                index: 2,
-                batch_size: NonZeroUsize::new(3).unwrap(),
-                denial: Denial::StorageCapacity { retry_after: None },
-            }
-        );
-
-        let shadow = BatchDecision::shadow_denied(2, 3, quota).unwrap();
-        assert_eq!(
-            shadow.view(),
-            BatchDecisionView::ShadowDenied {
-                index: 2,
-                batch_size: NonZeroUsize::new(3).unwrap(),
-                denial: quota,
-            }
-        );
-    }
-
-    #[test]
-    fn invalid_metadata_is_rejected_at_construction() {
-        assert_eq!(
-            Allowance::new(capacity(8), 9, Duration::ZERO),
-            Err(DecisionError::AvailableExceedsCapacity {
-                capacity: capacity(8),
-                available: 9,
-            })
-        );
-        assert!(Allowance::new(capacity(8), 8, Duration::ZERO).is_ok());
-    }
-}
+mod tests;

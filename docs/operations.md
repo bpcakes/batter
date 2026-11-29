@@ -248,7 +248,7 @@ nothing and skips its heartbeat until the migration runs, each skip counted in
 `Gate::Published` it never becomes ready.
 
 Schema revision 2 assigns an immutable identity to each audit event. Apply the
-migration first, then apply the updated serving, audited-write and fleet-read grants before
+migration first, then apply the updated serving, audited-write, catalog-read and fleet-read grants before
 upgrading processes or the CLI. During a rolling upgrade, the new fleet reader
 lists a Live process with a version-only heartbeat under `behind` until it
 reports an accepted primary read with its event identity.
@@ -256,8 +256,8 @@ reports an accepted primary read with its event identity.
 ### Engage a kill switch
 
 ```sh
-batter-flags show outbound_halt                 # note its revision
-batter-flags kill outbound_halt engage --actor ops --reason "contain failures" --if-revision N
+guard=$(batter-flags --output json show outbound_halt | jq -er .data.revision_guard) || exit 1
+batter-flags kill outbound_halt engage --actor ops --reason "contain failures" --if-revision "$guard"
 batter-flags fleet --write VERSION/UUID         # data.write_id from the write report
 ```
 
@@ -317,7 +317,7 @@ fleet has applied, and it learns that from heartbeats:
    processes refuse it as `Regressed`, and they keep serving their pre-restore
    state; write again once the reports are in.
 2. Make an audited write (`kill` or `set` with `--if-revision` from
-   `batter-flags show`). It is numbered above the highest version a Live
+   the current `batter-flags show` report’s `data.revision_guard`). It is numbered above the highest version a Live
    control-plane process reports, so running processes apply the whole
    restored state at their next refresh without a restart.
 3. If the command answers `unchanged`, the restored store already holds that

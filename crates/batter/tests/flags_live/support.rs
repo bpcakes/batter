@@ -203,8 +203,7 @@ pub async fn start(
         &login,
         &login,
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        batter::sqlx::PgSessionTimeouts::disabled(),
     )
     .unwrap();
     let pool = batter::sqlx::pool_in(

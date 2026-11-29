@@ -1,10 +1,29 @@
 //! Outcome-aware, consecutive-failure throttling, separate from request quotas.
-use std::time::Duration;
+use std::{
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{Delay, PolicyFingerprint, PolicyId, QuotaPeriod, ScopeId, SubjectKey};
+use crate::{CounterKey, Delay, PolicyFingerprint, PolicyId, QuotaPeriod, ScopeId, SubjectKey};
+
+// This domain string and the byte layout in `AttemptPolicy::new` are a
+// persistent cross-replica protocol: PostgreSQL stores attempt rows under the
+// fingerprint. Changing any byte strands stored attempt state during a rolling
+// deployment. A deliberate incompatible change requires a new domain version
+// and a storage migration, never an in-place rewrite of the v1 encoding.
+const ATTEMPT_FINGERPRINT_DOMAIN: &[u8] = b"runlimit/attempt-policy/v1\0";
+
+mod evaluation;
+mod state;
+
+pub use evaluation::{
+    AdmitEvaluation, AppliedCompletion, CompleteEvaluation, DeniedAdmission, HeldAttempt,
+    LeaseDenial, PendingLease, UnleasedAttempt,
+};
+pub use state::{AttemptLease, AttemptState, FailedAttempts, StorageFenced};
 
 /// Validated exponential-backoff policy with exactly one in-flight attempt.
 /// Every failure doubles the previous delay, up to the cap. Success resets
@@ -52,7 +71,7 @@ impl AttemptPolicy {
             return Err(AttemptPolicyError::QuietBelowMaximum);
         }
         let mut hash = Sha256::new();
-        hash.update(b"runlimit/attempt-policy/v1\0");
+        hash.update(ATTEMPT_FINGERPRINT_DOMAIN);
         hash.update(id.as_str().as_bytes());
         hash.update([0]);
         hash.update(scope.as_str().as_bytes());
@@ -99,16 +118,73 @@ impl AttemptPolicy {
         self.fingerprint
     }
     /// Delay after this many consecutive failures; zero means no delay.
+    ///
+    /// This is the only derivation of the backoff schedule. [`AttemptState`]
+    /// transitions call it, and [`Self::delay_schedule`] tabulates it for
+    /// storage that cannot.
     pub fn delay(&self, failures: u32) -> Duration {
-        if failures == 0 {
-            return Duration::ZERO;
-        }
-        Duration::from_millis(
-            self.initial_delay
-                .millis()
-                .saturating_mul(1_u64.checked_shl(failures - 1).unwrap_or(u64::MAX))
-                .min(self.maximum_delay.millis()),
+        NonZeroU32::new(failures).map_or(Duration::ZERO, |failures| {
+            self.failure_delay(failures).duration()
+        })
+    }
+
+    /// The delay after `failures` consecutive failures: the initial delay
+    /// doubled per earlier failure, saturating, and capped at the maximum.
+    fn failure_delay(&self, failures: NonZeroU32) -> QuotaPeriod {
+        const DOUBLING: NonZeroU64 = NonZeroU64::MIN.saturating_add(1);
+        self.initial_delay.scaled(
+            DOUBLING.saturating_pow(failures.get() - 1),
+            self.maximum_delay,
         )
+    }
+    /// [`Self::delay`] tabulated for storage that applies a failure where this
+    /// crate cannot run, such as inside one database statement.
+    ///
+    /// Element `n - 1` is `delay(n)`. The table ends at the first failure count
+    /// that reaches the cap, so it is never empty and has at most 65 elements;
+    /// every larger count waits the last element. Bind the table instead of
+    /// writing the formula a second time. Each element is a [`QuotaPeriod`],
+    /// a nonzero whole-millisecond delay no longer than the maximum delay, so
+    /// storage converts it with [`QuotaPeriod::millis_i64`] without failing.
+    ///
+    /// Migration: `delay_schedule` returned `Vec<Duration>`; call
+    /// [`QuotaPeriod::duration`] on an element for the former value.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use runlimit_core::{PolicyId, QuotaPeriod, ScopeId, attempts::AttemptPolicy};
+    /// let millis = |value| QuotaPeriod::new(Duration::from_millis(value)).unwrap();
+    /// let policy = AttemptPolicy::new(
+    ///     PolicyId::new("sign-in").unwrap(),
+    ///     ScopeId::new("account").unwrap(),
+    ///     millis(10),
+    ///     millis(40),
+    ///     millis(100),
+    ///     millis(20),
+    /// )
+    /// .unwrap();
+    /// let schedule = policy.delay_schedule();
+    /// assert_eq!(schedule, [millis(10), millis(20), millis(40)]);
+    /// // Storage holds the count before this failure. Count the failure first,
+    /// // saturating as the state does, then look its delay up; past the table
+    /// // every count waits the last one.
+    /// for stored_failures in [0_u32, 1, 2, 9, u32::MAX] {
+    ///     let failures = stored_failures.saturating_add(1);
+    ///     let position = usize::try_from(failures)
+    ///         .map_or(schedule.len(), |count| count.min(schedule.len()));
+    ///     assert_eq!(schedule[position - 1].duration(), policy.delay(failures));
+    /// }
+    /// ```
+    pub fn delay_schedule(&self) -> Vec<QuotaPeriod> {
+        let mut schedule = Vec::new();
+        for failures in (1..=u32::MAX).filter_map(NonZeroU32::new) {
+            let delay = self.failure_delay(failures);
+            schedule.push(delay);
+            if delay >= self.maximum_delay {
+                break;
+            }
+        }
+        schedule
     }
 }
 
@@ -123,6 +199,15 @@ impl AttemptSubject<'_> {
     /// Exact policy reference retained by derivation.
     pub const fn policy(&self) -> &AttemptPolicy {
         self.policy
+    }
+    /// The storage identity: this policy's fingerprint and the subject key.
+    ///
+    /// Backends identify stored attempt state by this value, as quota backends
+    /// use [`Check::counter_key`](crate::Check::counter_key). It names a
+    /// subject, not a lock: how a backend serializes admissions is its own
+    /// choice.
+    pub const fn counter_key(&self) -> CounterKey {
+        CounterKey::new(self.policy.fingerprint, self.subject)
     }
     /// Opaque digest for backend storage. This explicitly leaves policy binding.
     pub const fn into_unbound_subject_key(self) -> SubjectKey {

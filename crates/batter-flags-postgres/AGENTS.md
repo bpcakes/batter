@@ -39,8 +39,10 @@ ownership; do not expose `PgConnection` or add a caller rollback protocol.
 One locked counter, one row change, one audit row. A write notifies nobody;
 processes poll.
 No-op/refusal rolls back the counter. Refusals are judged inside the write's
-transaction, after the counter lock; a kill switch is never refused for the
-flags engaging it holds. Silent declarers still block incompatible
+transaction, after the counter lock. A nonzero CAS watermark must name its
+immutable audit event in that history before any change. An already satisfied
+request remains a no-op. Catalog listings return the event with the revision.
+A kill switch is never refused for the flags engaging it holds. Silent declarers still block incompatible
 writes/archive. Heartbeats do not take the counter lock, so everything a write
 judges about the fleet, the version it is numbered with included, comes from
 one statement (`declared.rs`); a heartbeat

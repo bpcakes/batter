@@ -10,25 +10,6 @@ use tokio::time::Instant;
 mod interrupt;
 pub use interrupt::WriteInterrupt;
 
-pub(crate) enum Mutation {
-    Write(Write),
-    Archive(Archive),
-    Restore(Archive),
-}
-impl Mutation {
-    pub(crate) fn key(&self) -> &FlagKey {
-        match self {
-            Self::Write(w) => &w.key,
-            Self::Archive(a) | Self::Restore(a) => &a.key,
-        }
-    }
-    pub(crate) fn change(&self) -> &Change {
-        match self {
-            Self::Write(w) => &w.change,
-            Self::Archive(a) | Self::Restore(a) => &a.change,
-        }
-    }
-}
 /// The furthest one audited write may move the version counter.
 ///
 /// A write is numbered above the highest version a Live control-plane process
@@ -109,6 +90,21 @@ pub enum Request {
     Restore(Archive),
 }
 
+impl Request {
+    pub(crate) fn key(&self) -> &FlagKey {
+        match self {
+            Self::Write(w) => &w.key,
+            Self::Archive(a) | Self::Restore(a) => &a.key,
+        }
+    }
+    pub(crate) fn change(&self) -> &Change {
+        match self {
+            Self::Write(w) => &w.change,
+            Self::Archive(a) | Self::Restore(a) => &a.change,
+        }
+    }
+}
+
 impl PooledStore {
     /// Runs one audited mutation that `interrupt` may stop before COMMIT is
     /// sent: a signal while a connection is acquired or the transaction
@@ -148,12 +144,7 @@ impl PooledStore {
         deadline: Instant,
         interrupt: &mut WriteInterrupt,
     ) -> Result<WriteOutcome, StoreError> {
-        let mutation = match request {
-            Request::Write(write) => Mutation::Write(write),
-            Request::Archive(archive) => Mutation::Archive(archive),
-            Request::Restore(restore) => Mutation::Restore(restore),
-        };
-        self.mutate_until(mutation, policy, deadline, interrupt)
+        self.mutate_until(request, policy, deadline, interrupt)
             .await
     }
 
@@ -162,7 +153,7 @@ impl PooledStore {
     /// [`WritePolicy::STRICT`] does. Every refusal and no-op
     /// acknowledges rollback. No transport or timeout result triggers retry.
     pub async fn write(&self, write: Write, deadline: Instant) -> Result<WriteOutcome, StoreError> {
-        self.mutate(Mutation::Write(write), deadline).await
+        self.mutate(Request::Write(write), deadline).await
     }
     /// Archive an existing key only after all Live/Silent declarers disappear.
     /// Already archived or absent keys are unchanged; ordinary writes never restore.
@@ -171,7 +162,7 @@ impl PooledStore {
         archive: Archive,
         deadline: Instant,
     ) -> Result<WriteOutcome, StoreError> {
-        self.mutate(Mutation::Archive(archive), deadline).await
+        self.mutate(Request::Archive(archive), deadline).await
     }
     /// Clear an existing key's archive marker after fleet/CAS validation.
     pub async fn restore(
@@ -179,11 +170,11 @@ impl PooledStore {
         restore: Archive,
         deadline: Instant,
     ) -> Result<WriteOutcome, StoreError> {
-        self.mutate(Mutation::Restore(restore), deadline).await
+        self.mutate(Request::Restore(restore), deadline).await
     }
     async fn mutate(
         &self,
-        mutation: Mutation,
+        mutation: Request,
         deadline: Instant,
     ) -> Result<WriteOutcome, StoreError> {
         self.mutate_until(
@@ -197,7 +188,7 @@ impl PooledStore {
 
     async fn mutate_until(
         &self,
-        mutation: Mutation,
+        mutation: Request,
         policy: WritePolicy,
         deadline: Instant,
         interrupt: &mut WriteInterrupt,
@@ -268,7 +259,7 @@ impl PooledStore {
     async fn prepare(
         &self,
         sql: &mut PgScopedSql<'_>,
-        mutation: &Mutation,
+        mutation: &Request,
         policy: WritePolicy,
         deadline: Instant,
     ) -> Result<Prepared, StoreError> {

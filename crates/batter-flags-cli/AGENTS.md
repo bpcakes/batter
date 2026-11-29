@@ -31,7 +31,10 @@ A new flag on writes goes on `Guard` in `src/commands.rs`.
 Exit codes are 0 ok, 1 failed with nothing written, 2 usage, 3 precondition, 4
 commit outcome unknown and 101 panic; under `--output json` every exit except
 the argument parser's own and a panic writes exactly one document whose field
-names are a public contract. No operation is retried. A signal during the
+names are a public contract. `show` and `list` return the store’s
+`revision_guard` for writes and its numeric `revision` for reporting.
+A guarded write passes the guard to the store for validation under the counter lock.
+No operation is retried. A signal during the
 preflight or a read ends the command with `interrupted`; during a write, one
 before COMMIT rolls back and one during COMMIT waits for the outcome. An
 interrupted post-release fleet read preserves that outcome with a warning. The command never prints a

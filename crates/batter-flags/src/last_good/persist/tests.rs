@@ -7,6 +7,8 @@
 use super::*;
 use std::time::Duration;
 
+mod concurrent;
+
 struct Directory(std::path::PathBuf);
 
 impl Directory {
@@ -14,6 +16,10 @@ impl Directory {
         let path = std::env::temp_dir().join(format!("batter-persist-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
+    }
+
+    fn open(&self) -> Arc<SnapshotDirectory> {
+        Arc::new(SnapshotDirectory::open(self.path()).unwrap())
     }
 
     fn path(&self) -> SnapshotFilePath {
@@ -43,7 +49,7 @@ fn deadline() -> Instant {
 
 fn write_selected(selected: Selected, path: &SnapshotFilePath) {
     let bytes = format::encode(&selected.file).unwrap();
-    let outcome = write(path, &bytes, selected.written, selected.file.version);
+    let outcome = write(path, &bytes, &selected.written, selected.file.version);
     assert_eq!(selected.finish(outcome), Ok(Persisted::Written));
 }
 
@@ -51,7 +57,7 @@ fn write_selected(selected: Selected, path: &SnapshotFilePath) {
 async fn abandoned_write_keeps_admission_until_completion_and_next_selection_sees_its_history() {
     let directory = Directory::new();
     let path = directory.path();
-    let persister = Persister::new(path.clone());
+    let persister = Persister::new(directory.open());
     persister.offer(snapshot(1));
     let selected = persister.select().unwrap().unwrap();
     let (release, wait) = std::sync::mpsc::channel();
@@ -80,7 +86,7 @@ async fn abandoned_write_keeps_admission_until_completion_and_next_selection_see
         .unwrap();
     assert_eq!(
         persister.attempt(deadline()).await,
-        Ok(Persisted::NewerOnDisk)
+        Ok(Persisted::Preserved)
     );
     assert_eq!(
         format::decode(&std::fs::read(directory.path().file()).unwrap())
@@ -94,7 +100,7 @@ async fn abandoned_write_keeps_admission_until_completion_and_next_selection_see
 #[tokio::test]
 async fn dropped_selection_retains_the_latest_offer_for_retry() {
     let directory = Directory::new();
-    let persister = Persister::new(directory.path());
+    let persister = Persister::new(directory.open());
     persister.offer(snapshot(1));
     let selected = persister.select().unwrap().unwrap();
     persister.offer(snapshot(2));
@@ -113,7 +119,7 @@ async fn failed_selection_is_retryable_and_the_first_write_may_replace_pre_resto
     let directory = Directory::new();
     let path = directory.path();
     std::fs::write(path.file(), format::encode(&snapshot(99)).unwrap()).unwrap();
-    let persister = Persister::new(path);
+    let persister = Persister::new(directory.open());
     persister.offer(snapshot(1));
     let selected = persister.select().unwrap().unwrap();
     assert_eq!(
@@ -155,13 +161,13 @@ async fn settled(persister: &Persister) {
 async fn an_unconfirmed_replacement_spends_the_first_write_so_its_retry_keeps_a_newer_file() {
     let directory = Directory::new();
     let path = directory.path();
-    let persister = Persister::new(path.clone());
+    let persister = Persister::new(directory.open());
     persister.offer(snapshot(1));
     let selected = persister.select().unwrap().unwrap();
     // The rename replaced the file, then syncing the directory failed.
     let bytes = format::encode(&selected.file).unwrap();
     assert_eq!(
-        write(&path, &bytes, selected.written, 1),
+        write(&path, &bytes, &selected.written, 1),
         Ok(Persisted::Written)
     );
     assert_eq!(
@@ -172,7 +178,7 @@ async fn an_unconfirmed_replacement_spends_the_first_write_so_its_retry_keeps_a_
     std::fs::write(path.file(), format::encode(&snapshot(99)).unwrap()).unwrap();
     assert_eq!(
         persister.attempt(deadline()).await,
-        Ok(Persisted::NewerOnDisk)
+        Ok(Persisted::Preserved)
     );
     assert_eq!(on_disk(&directory), 99);
     assert_eq!(persister.attempt(deadline()).await, Ok(Persisted::Idle));
@@ -182,12 +188,12 @@ async fn an_unconfirmed_replacement_spends_the_first_write_so_its_retry_keeps_a_
 async fn an_unconfirmed_replacement_stays_queued_and_is_retried_over_its_own_file() {
     let directory = Directory::new();
     let path = directory.path();
-    let persister = Persister::new(path.clone());
+    let persister = Persister::new(directory.open());
     persister.offer(snapshot(1));
     let selected = persister.select().unwrap().unwrap();
     let bytes = format::encode(&selected.file).unwrap();
     assert_eq!(
-        write(&path, &bytes, selected.written, 1),
+        write(&path, &bytes, &selected.written, 1),
         Ok(Persisted::Written)
     );
     assert_eq!(
@@ -205,7 +211,7 @@ async fn an_unconfirmed_replacement_stays_queued_and_is_retried_over_its_own_fil
 async fn a_write_the_deadline_abandons_through_attempt_holds_admission_and_records_its_outcome() {
     let directory = Directory::new();
     let path = directory.path();
-    let (persister, release) = Persister::held(path.clone());
+    let (persister, release) = Persister::held(directory.open());
     persister.offer(snapshot(1));
     assert_eq!(
         persister
@@ -226,7 +232,7 @@ async fn a_write_the_deadline_abandons_through_attempt_holds_admission_and_recor
     std::fs::write(path.file(), format::encode(&snapshot(99)).unwrap()).unwrap();
     assert_eq!(
         persister.attempt(deadline()).await,
-        Ok(Persisted::NewerOnDisk)
+        Ok(Persisted::Preserved)
     );
     assert_eq!(on_disk(&directory), 99);
     assert_eq!(persister.attempt(deadline()).await, Ok(Persisted::Idle));
@@ -236,7 +242,7 @@ async fn a_write_the_deadline_abandons_through_attempt_holds_admission_and_recor
 async fn an_attempt_during_an_in_flight_write_is_refused_before_it_can_hold_stale_history() {
     let directory = Directory::new();
     let path = directory.path();
-    let (persister, release_first) = Persister::held(path.clone());
+    let (persister, release_first) = Persister::held(directory.open());
     persister.offer(snapshot(1));
     assert_eq!(
         persister
@@ -276,7 +282,7 @@ async fn an_attempt_during_an_in_flight_write_is_refused_before_it_can_hold_stal
     assert_eq!(on_disk(&directory), 99);
     assert_eq!(
         bounded(persister.attempt(deadline())).await,
-        Ok(Persisted::NewerOnDisk)
+        Ok(Persisted::Preserved)
     );
     assert_eq!(on_disk(&directory), 99);
 }
@@ -296,13 +302,13 @@ async fn bounded<F: std::future::Future>(future: F) -> F::Output {
 #[test]
 fn a_stale_selection_cannot_release_a_newer_one() {
     let directory = Directory::new();
-    let persister = Persister::new(directory.path());
+    let persister = Persister::new(directory.open());
     persister.offer(snapshot(1));
     let first = persister.select().unwrap().unwrap();
     let stale = Selected {
         state: first.state.clone(),
         file: first.file.clone(),
-        written: first.written,
+        written: first.written.clone(),
         selection: first.selection,
     };
     assert_eq!(first.finish(Ok(Persisted::Written)), Ok(Persisted::Written));
@@ -336,7 +342,7 @@ fn a_stale_selection_cannot_release_a_newer_one() {
 #[tokio::test]
 async fn a_publication_too_large_for_the_file_is_not_retried() {
     let directory = Directory::new();
-    let persister = Persister::new(directory.path());
+    let persister = Persister::new(directory.open());
     let mut large = snapshot(4);
     large.entries.push(format::FileEntry {
         key: "huge".into(),
@@ -375,7 +381,7 @@ async fn a_publication_too_large_for_the_file_is_not_retried() {
 #[tokio::test]
 async fn a_publication_dropped_for_a_newer_file_is_not_attempted_again() {
     let directory = Directory::new();
-    let persister = Persister::new(directory.path());
+    let persister = Persister::new(directory.open());
     assert!(persister.wants(1), "an empty queue takes any version");
     persister.offer(snapshot(1));
     assert!(!persister.wants(1), "a waiting version is not copied again");
@@ -390,7 +396,7 @@ async fn a_publication_dropped_for_a_newer_file_is_not_attempted_again() {
     persister.offer(snapshot(3));
     assert_eq!(
         persister.attempt(deadline()).await,
-        Ok(Persisted::NewerOnDisk)
+        Ok(Persisted::Preserved)
     );
     assert!(!persister.wants(3));
     persister.offer(snapshot(3));
@@ -406,7 +412,7 @@ async fn a_publication_dropped_for_a_newer_file_is_not_attempted_again() {
 async fn a_failure_is_reported_while_its_publication_waits_and_cleared_by_a_write() {
     let directory = Directory::new();
     let path = directory.path();
-    let persister = Persister::new(path.clone());
+    let persister = Persister::new(directory.open());
     persister.offer(snapshot(7));
     // Another holder of the directory lock makes the write busy.
     let lock = std::fs::File::open(path.directory()).unwrap();
@@ -438,7 +444,7 @@ async fn a_failure_is_reported_while_its_publication_waits_and_cleared_by_a_writ
 async fn expiry_before_submission_keeps_the_publication_queued() {
     let directory = Directory::new();
     let path = directory.path();
-    let persister = Persister::new(path.clone());
+    let persister = Persister::new(directory.open());
     persister.offer(snapshot(4));
     assert_eq!(
         persister.attempt(Instant::now()).await,
@@ -472,7 +478,7 @@ async fn expiry_before_submission_keeps_the_publication_queued() {
 async fn inability_to_compare_the_existing_file_keeps_the_retry_and_destination() {
     let directory = Directory::new();
     let path = directory.path();
-    let persister = Persister::new(path.clone());
+    let persister = Persister::new(directory.open());
     persister.offer(snapshot(1));
     assert_eq!(persister.attempt(deadline()).await, Ok(Persisted::Written));
 
@@ -494,7 +500,7 @@ async fn inability_to_compare_the_existing_file_keeps_the_retry_and_destination(
     std::fs::write(path.file(), format::encode(&snapshot(3)).unwrap()).unwrap();
     assert_eq!(
         persister.attempt(deadline()).await,
-        Ok(Persisted::NewerOnDisk)
+        Ok(Persisted::Preserved)
     );
     assert_eq!(on_disk(&directory), 3);
 }

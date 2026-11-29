@@ -12,21 +12,28 @@ use batter_flags_core::Version;
 use tokio::time::Instant;
 
 use super::{
-    LastGoodStatus, PersistFailure, SnapshotFilePath,
+    LastGoodStatus, PersistFailure, SnapshotDirectory, SnapshotFilePath,
     format::{self, FileSnapshot},
     path::{Initial, read_bounded},
 };
 
-/// The version this process last wrote, which decides whether a newer file
-/// on disk is replaced.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The special first-write authority is tied to the opened startup file.
+#[derive(Clone)]
 enum Written {
-    /// Nothing yet: the first write replaces even an equal or newer file,
-    /// which may hold pre-restore state.
-    Never,
-    /// This version replaced the file, durably or not: a later write skips a
-    /// file newer than it.
+    Startup(Arc<SnapshotDirectory>),
+    /// The first publication preserved another writer's file.
+    Preserved,
+    /// The last version this process replaced, even if syncing failed.
     At(u64),
+}
+
+impl Written {
+    fn last(&self) -> Option<u64> {
+        match self {
+            Self::Startup(_) | Self::Preserved => None,
+            Self::At(version) => Some(*version),
+        }
+    }
 }
 
 /// The latest publication offered, and what became of it. Every variant but
@@ -105,7 +112,12 @@ impl Selected {
                 state.written = Written::At(self.file.version);
                 self.settle(&mut state, self.settled());
             }
-            Ok(Persisted::NewerOnDisk) => self.settle(&mut state, self.settled()),
+            Ok(Persisted::Preserved) => {
+                if matches!(state.written, Written::Startup(_)) {
+                    state.written = Written::Preserved;
+                }
+                self.settle(&mut state, self.settled());
+            }
             // The rename replaced the file and only its durability is in
             // doubt, so the first-write authority is spent: the retry, which
             // stays queued, must not replace a newer file another process
@@ -183,8 +195,8 @@ pub(crate) enum Persisted {
     /// Nothing was waiting.
     Idle,
     Written,
-    /// The file on disk is newer than the publication, which is dropped.
-    NewerOnDisk,
+    /// Another file already holds this version or a newer one.
+    Preserved,
 }
 
 pub(crate) struct Persister {
@@ -214,11 +226,11 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl Persister {
-    pub(crate) fn new(path: SnapshotFilePath) -> Self {
+    pub(crate) fn new(directory: Arc<SnapshotDirectory>) -> Self {
         Self {
-            path,
+            path: directory.path().clone(),
             state: Arc::new(Mutex::new(State {
-                written: Written::Never,
+                written: Written::Startup(directory),
                 queue: Queue::Empty,
                 phase: Phase::Ready,
                 selections: 0,
@@ -248,9 +260,9 @@ impl Persister {
     /// A persister whose next blocking write waits until the returned sender
     /// sends or is dropped.
     #[cfg(test)]
-    fn held(path: SnapshotFilePath) -> (Self, std::sync::mpsc::Sender<()>) {
+    fn held(directory: Arc<SnapshotDirectory>) -> (Self, std::sync::mpsc::Sender<()>) {
         let (release, hold) = std::sync::mpsc::channel();
-        let persister = Self::new(path);
+        let persister = Self::new(directory);
         *persister
             .hold
             .lock()
@@ -313,7 +325,7 @@ impl Persister {
         Ok(Some(Selected {
             state: self.state.clone(),
             file,
-            written: state.written,
+            written: state.written.clone(),
             selection,
         }))
     }
@@ -364,7 +376,7 @@ impl Persister {
                 // A dropped sender releases the write too.
                 let _ = hold.recv();
             }
-            let outcome = write(&path, &bytes, selected.written, selected.file.version);
+            let outcome = write(&path, &bytes, &selected.written, selected.file.version);
             selected.finish(outcome)
         });
         match tokio::time::timeout_at(deadline, task).await {
@@ -394,10 +406,7 @@ impl StatusReader {
 }
 
 fn status(state: &State) -> LastGoodStatus {
-    let written = match state.written {
-        Written::Never => None,
-        Written::At(version) => Some(Version::new(version)),
-    };
+    let written = state.written.last().map(Version::new);
     match (&state.phase, &state.queue) {
         (Phase::Writing { version, .. }, _) => LastGoodStatus::Writing {
             version: Version::new(*version),
@@ -423,7 +432,7 @@ fn status(state: &State) -> LastGoodStatus {
 fn write(
     path: &SnapshotFilePath,
     bytes: &[u8],
-    written: Written,
+    written: &Written,
     version: u64,
 ) -> Result<Persisted, PersistFailure> {
     let directory = File::open(path.directory()).map_err(|_| PersistFailure::Io)?;
@@ -432,15 +441,30 @@ fn write(
         Err(std::fs::TryLockError::WouldBlock) => return Err(PersistFailure::Busy),
         Err(std::fs::TryLockError::Error(_)) => return Err(PersistFailure::Io),
     }
-    if let Written::At(_) = written {
-        match read_bounded(&path.file()) {
-            Initial::Unreadable => return Err(PersistFailure::Io),
-            Initial::Read(bytes)
-                if format::decode(&bytes).is_ok_and(|file| file.version > version) =>
-            {
-                return Ok(Persisted::NewerOnDisk);
+    match read_bounded(&path.file()) {
+        Initial::Unreadable => return Err(PersistFailure::Io),
+        Initial::Absent => {}
+        Initial::Read {
+            bytes: current,
+            file,
+        } => {
+            let inherited = match written {
+                Written::Startup(directory) => directory
+                    .initial()
+                    .still_names(&file, &current)
+                    .map_err(|_| PersistFailure::Io)?,
+                Written::Preserved | Written::At(_) => false,
+            };
+            if !inherited && format::decode(&current).is_ok_and(|f| f.version >= version) {
+                if written.last() == Some(version) && current == bytes {
+                    // The earlier rename succeeded but syncing the directory failed.
+                    directory
+                        .sync_all()
+                        .map_err(|_| PersistFailure::NotDurable)?;
+                    return Ok(Persisted::Written);
+                }
+                return Ok(Persisted::Preserved);
             }
-            Initial::Read(_) | Initial::Absent => {}
         }
     }
     // Residue of an abandoned write is ours to remove: only a holder of the

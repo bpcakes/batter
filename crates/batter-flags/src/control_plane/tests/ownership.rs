@@ -2,15 +2,13 @@ use super::super::{ControlPlaneStore, LoadPolicy, RegisterError, register_in};
 use super::support::*;
 use batter_sqlx::{PgProfiledPool, PgSessionProfile};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::time::Duration;
 
 fn profile() -> PgSessionProfile {
     PgSessionProfile::new(
         "serving",
         "serving",
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        batter_sqlx::PgSessionTimeouts::disabled(),
     )
     .unwrap()
 }

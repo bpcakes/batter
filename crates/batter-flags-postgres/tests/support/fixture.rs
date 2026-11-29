@@ -1,5 +1,5 @@
 #![allow(dead_code, reason = "shared by independently compiled test targets")]
-use batter_flags_core::{FlagKey, Version};
+use batter_flags_core::FlagKey;
 use batter_flags_postgres::*;
 use postgres_test_harness::{DatabaseLease, HarnessConfig, PostgresHarness};
 use sqlx::{
@@ -21,19 +21,22 @@ pub fn timing() -> StoreTiming {
     )
     .unwrap()
 }
-pub fn change(v: Option<u64>) -> Change {
+pub fn change(guard: Option<RevisionGuard>) -> Change {
     Change::new(
         Actor::new("test-actor").unwrap(),
         ChangeReason::new("test reason").unwrap(),
-        v.map_or(Precondition::Unconditional, |v| {
-            Precondition::UnchangedSince(Version::new(v))
-        }),
+        guard.map_or(Precondition::Unconditional, Precondition::UnchangedSince),
     )
+}
+pub fn missing_event(version: i64) -> RevisionGuard {
+    format!("{version}/00000000-0000-0000-0000-000000000000")
+        .parse()
+        .unwrap()
 }
 pub fn key(value: &str) -> FlagKey {
     FlagKey::new(value).unwrap()
 }
-pub fn set(name: &str, variant: &str, v: Option<u64>) -> Write {
+pub fn set(name: &str, variant: &str, v: Option<RevisionGuard>) -> Write {
     Write::set(key(name), Variant::new(variant).unwrap(), change(v))
 }
 pub struct Fixture {
@@ -65,7 +68,7 @@ impl Fixture {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert!(version >= 180000);
+        assert!(version >= 180000, "fixture requires PostgreSQL 18 or later");
         let store = PooledStore::new(pool.clone(), timing());
         Self {
             pool,
@@ -105,6 +108,13 @@ impl Fixture {
             .bind(name).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
     }
+    pub async fn revision(&self, name: &str) -> RevisionGuard {
+        self.store
+            .key(&key(name), deadline())
+            .await
+            .unwrap()
+            .revision
+    }
     pub async fn head(&self) -> i64 {
         sqlx::query_scalar("SELECT version FROM flags.flag_control")
             .fetch_one(&self.pool)
@@ -113,7 +123,10 @@ impl Fixture {
     }
     pub async fn writer(&self, role: &str) -> PgPool {
         // Identifiers come only from local fixture constants, never environment or requests.
-        assert!(role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        assert!(
+            role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "fixture role must be a simple SQL identifier"
+        );
         let sql = format!(
             "CREATE ROLE {role} LOGIN NOSUPERUSER; GRANT USAGE ON SCHEMA flags TO {role}; GRANT SELECT ON ALL TABLES IN SCHEMA flags TO {role}; GRANT UPDATE(version) ON flags.flag_control TO {role}; GRANT INSERT, UPDATE ON flags.flag_state TO {role};"
         );
@@ -129,7 +142,10 @@ impl Fixture {
             .unwrap()
     }
     pub async fn drop_role(&self, role: &str) {
-        assert!(role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        assert!(
+            role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "fixture role must be a simple SQL identifier"
+        );
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP OWNED BY {role}; DROP ROLE {role}"
         )))

@@ -171,8 +171,7 @@ async fn serving(options: PgConnectOptions) -> (RegisteredFlags, RunningSupervis
         &login,
         &login,
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        batter_sqlx::PgSessionTimeouts::disabled(),
     )
     .unwrap();
     let pool = pool_in(

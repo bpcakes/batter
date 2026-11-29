@@ -4,10 +4,138 @@ mod validation;
 use sqlx::{Connection, PgConnection};
 use std::{collections::BTreeMap, fmt, time::Duration};
 
+/// Validated set of all four PostgreSQL server session timeouts.
+///
+/// Each duration must be an exact whole number of milliseconds in
+/// `0..=i32::MAX`. Zero explicitly disables that timeout, even over a nonzero
+/// startup or role/database default. Use [`Self::new`] to declare all four
+/// bounds or [`Self::disabled`] to explicitly disable all four (`0ms`).
+///
+/// `idle_in_transaction_session_timeout` bounds each idle interval inside a
+/// transaction; `transaction_timeout` bounds the entire transaction.
+/// PostgreSQL ignores a statement or idle timeout when a nonzero transaction
+/// timeout is shorter or equal; relative values are application policy, not
+/// parent/child operation deadlines.
+///
+/// There is deliberately no `Default` implementation, so a caller cannot omit
+/// timeouts silently:
+///
+/// ```compile_fail,E0599
+/// use batter_sqlx::PgSessionTimeouts;
+///
+/// let _ = PgSessionTimeouts::default();
+/// ```
+///
+/// Fields are private so unvalidated durations cannot bypass construction:
+///
+/// ```compile_fail,E0451
+/// use batter_sqlx::PgSessionTimeouts;
+///
+/// let _ = PgSessionTimeouts {
+///     statement_ms: 0,
+///     lock_ms: 0,
+///     idle_in_transaction_ms: 0,
+///     transaction_ms: 0,
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PgSessionTimeouts {
+    statement_ms: u32,
+    lock_ms: u32,
+    idle_in_transaction_ms: u32,
+    transaction_ms: u32,
+}
+
+impl PgSessionTimeouts {
+    /// Declare all four PostgreSQL server timeouts in exact whole milliseconds
+    /// within `0..=i32::MAX`.
+    ///
+    /// Zero explicitly disables that timeout, even over a nonzero startup
+    /// default. All four values are applied after session reset and verified at
+    /// scope boundaries.
+    pub const fn new(
+        statement: Duration,
+        lock: Duration,
+        idle_in_transaction: Duration,
+        transaction: Duration,
+    ) -> Result<Self, PgProfileError> {
+        let statement_ms = match timeout_ms(statement) {
+            Ok(ms) => ms,
+            Err(error) => return Err(error),
+        };
+        let lock_ms = match timeout_ms(lock) {
+            Ok(ms) => ms,
+            Err(error) => return Err(error),
+        };
+        let idle_in_transaction_ms = match timeout_ms(idle_in_transaction) {
+            Ok(ms) => ms,
+            Err(error) => return Err(error),
+        };
+        let transaction_ms = match timeout_ms(transaction) {
+            Ok(ms) => ms,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            statement_ms,
+            lock_ms,
+            idle_in_transaction_ms,
+            transaction_ms,
+        })
+    }
+
+    /// Explicitly disable all four PostgreSQL server timeouts (`0ms`).
+    ///
+    /// This still applies and verifies `0ms` for all four settings after
+    /// session reset, overriding any nonzero startup or role/database defaults.
+    /// Use this only when cooperative operation contexts or application policy
+    /// bound execution instead of server timeouts.
+    #[must_use = "pass the declared timeouts to PgSessionProfile::new"]
+    pub const fn disabled() -> Self {
+        Self {
+            statement_ms: 0,
+            lock_ms: 0,
+            idle_in_transaction_ms: 0,
+            transaction_ms: 0,
+        }
+    }
+
+    /// Declared `statement_timeout`.
+    pub const fn statement(self) -> Duration {
+        Duration::from_millis(self.statement_ms as u64)
+    }
+
+    /// Declared `lock_timeout`.
+    pub const fn lock(self) -> Duration {
+        Duration::from_millis(self.lock_ms as u64)
+    }
+
+    /// Declared `idle_in_transaction_session_timeout`.
+    pub const fn idle_in_transaction(self) -> Duration {
+        Duration::from_millis(self.idle_in_transaction_ms as u64)
+    }
+
+    /// Declared `transaction_timeout`.
+    pub const fn transaction(self) -> Duration {
+        Duration::from_millis(self.transaction_ms as u64)
+    }
+
+    pub(crate) const fn as_pairs(self) -> [(&'static str, u32); 4] {
+        [
+            ("statement_timeout", self.statement_ms),
+            ("lock_timeout", self.lock_ms),
+            (
+                "idle_in_transaction_session_timeout",
+                self.idle_in_transaction_ms,
+            ),
+            ("transaction_timeout", self.transaction_ms),
+        ]
+    }
+}
+
 /// Explicit policy re-established after session reset. Names are quoted as
 /// identifiers; setting values are bound parameters. No setup callback can run
 /// application SQL before the policy is checked.
-/// PostgreSQL 18 is the minimum supported server for both constructors.
+/// PostgreSQL 18 is the minimum supported server.
 ///
 /// Search-path schemas are a trust declaration: only include schemas whose
 /// object creators you trust. `pg_catalog` is implicitly searched first and
@@ -16,12 +144,21 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 ///
 /// ```no_run
 /// # async fn example(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-/// use batter_sqlx::{PgSessionProfile, run_atomic_profiled};
+/// use batter_sqlx::{PgSessionProfile, PgSessionTimeouts, run_atomic_profiled};
 /// use std::time::Duration;
-/// let profile = PgSessionProfile::with_timeouts("login", "serving", vec!["application".into()],
-///     Duration::from_secs(30), Duration::from_secs(5),
-///     Duration::from_secs(10), Duration::from_secs(60))?
-///     .with_setting("app.tenant", "tenant-one")?;
+/// let timeouts = PgSessionTimeouts::new(
+///     Duration::from_secs(30),
+///     Duration::from_secs(5),
+///     Duration::from_secs(10),
+///     Duration::from_secs(60),
+/// )?;
+/// let profile = PgSessionProfile::new(
+///     "login",
+///     "serving",
+///     vec!["application".into()],
+///     timeouts,
+/// )?
+/// .with_setting("app.tenant", "tenant-one")?;
 /// let value = run_atomic_profiled(pool, &profile, async |scope| {
 ///     scope.application(async |sql| {
 ///         sqlx::query_scalar::<_, i64>("SELECT 1::bigint").fetch_one(sql.executor()).await
@@ -35,34 +172,8 @@ pub struct PgSessionProfile {
     effective_role: String,
     schemas: Vec<String>,
     search_path: String,
-    statement_timeout_ms: u32,
-    lock_timeout_ms: u32,
-    idle_timeout: IdleTimeout,
-    transaction_timeout_ms: Option<u32>,
+    timeouts: PgSessionTimeouts,
     settings: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Copy)]
-enum IdleTimeout {
-    Inherit,
-    Exact(u32),
-    CapReset(u32),
-}
-
-impl IdleTimeout {
-    async fn milliseconds(self, connection: &mut PgConnection) -> Result<Option<u32>, sqlx::Error> {
-        match self {
-            Self::Inherit => Ok(None),
-            Self::Exact(ms) => Ok(Some(ms)),
-            Self::CapReset(cap) => {
-                // reset_val is the session's RESET value, in this GUC's native milliseconds.
-                let reset: i32 = sqlx::query_scalar("SELECT reset_val::int FROM pg_catalog.pg_settings WHERE name = 'idle_in_transaction_session_timeout' AND unit = 'ms'")
-                    .fetch_one(connection).await?;
-                let reset = u32::try_from(reset).map_err(|_| mismatch())?;
-                Ok(Some(if reset == 0 { cap } else { cap.min(reset) }))
-            }
-        }
-    }
 }
 
 /// Redacted invalid declaration or effective-session mismatch.
@@ -83,60 +194,67 @@ impl fmt::Debug for PgSessionProfile {
 }
 
 impl PgSessionProfile {
-    /// Declare all four server timeouts, roles and an ordered trusted schema path.
-    /// Each timeout must be an exact number of milliseconds in `0..=i32::MAX`.
-    /// Zero explicitly disables that timeout, even over a nonzero startup default.
-    /// All four values are applied after reset and checked at scope boundaries.
-    /// See the type's example for the canonical construction path.
+    /// Declare roles, an ordered trusted schema path, and all four validated
+    /// server timeouts.
     ///
-    /// `idle_in_transaction_session_timeout` bounds each idle interval inside a
-    /// transaction; `transaction_timeout` bounds the entire transaction. The
-    /// minimum supported server is PostgreSQL 18. Unsupported settings fail
+    /// All four timeout values in `timeouts` are applied after reset and
+    /// checked at scope boundaries, including explicit zeros from
+    /// [`PgSessionTimeouts::disabled`] or [`PgSessionTimeouts::new`]. No policy
+    /// is inferred from SQLx hooks or the authenticated user's privileges.
+    ///
+    /// The minimum supported server is PostgreSQL 18. Unsupported settings fail
     /// setup before application access, including when set to zero.
-    /// PostgreSQL ignores a statement or idle timeout when a
-    /// nonzero transaction timeout is shorter or equal; relative values are
-    /// application policy, not parent/child operation deadlines.
     ///
     /// Server termination does not cancel Rust work or release a held pool lease.
     /// Use [`crate::run_atomic_profiled_in`] for a cooperative operation budget.
     /// Arbitrary SQL can alter settings before revalidation; this is not a sandbox.
-    pub fn with_timeouts(
-        login_role: impl Into<String>,
-        effective_role: impl Into<String>,
-        schemas: Vec<String>,
-        statement_timeout: Duration,
-        lock_timeout: Duration,
-        idle_in_transaction_session_timeout: Duration,
-        transaction_timeout: Duration,
-    ) -> Result<Self, PgProfileError> {
-        let mut profile = Self::new(
-            login_role,
-            effective_role,
-            schemas,
-            statement_timeout,
-            lock_timeout,
-        )?;
-        profile.idle_timeout = IdleTimeout::Exact(timeout_ms(idle_in_transaction_session_timeout)?);
-        profile.transaction_timeout_ms = Some(timeout_ms(transaction_timeout)?);
-        Ok(profile)
-    }
-
-    /// Compatibility constructor declaring only statement and lock timeouts.
-    /// Prefer [`Self::with_timeouts`] to declare and verify all four timeouts.
     ///
-    /// This weaker path leaves both transaction timeouts at their reset defaults
-    /// and never verifies them. Startup connection options and role/database
-    /// defaults survive reset; later `SET` values and pool hooks are not retained.
-    /// PostgreSQL 18 remains the minimum; compatibility refers to the timeout
-    /// declaration, not support for older servers.
-    /// A zero statement or lock timeout explicitly disables that timeout. No
-    /// policy is inferred from SQLx hooks or the authenticated user's privileges.
+    /// Migration: `PgSessionProfile::with_timeouts` has been removed and
+    /// `PgSessionProfile::new` now takes a validated [`PgSessionTimeouts`] as
+    /// its fourth argument instead of raw timeout durations. Replace
+    /// `PgSessionProfile::with_timeouts(..., statement, lock, idle, transaction)`
+    /// with `PgSessionProfile::new(..., PgSessionTimeouts::new(statement, lock, idle, transaction)?)`,
+    /// and replace former five-argument `PgSessionProfile::new(..., statement, lock)`
+    /// calls with explicit [`PgSessionTimeouts::new`] bounds or
+    /// [`PgSessionTimeouts::disabled`] when all four timeouts are intentionally
+    /// disabled.
+    ///
+    /// Passing raw statement and lock timeouts to `new` does not compile:
+    ///
+    /// ```compile_fail,E0061
+    /// use batter_sqlx::PgSessionProfile;
+    /// use std::time::Duration;
+    ///
+    /// let _ = PgSessionProfile::new(
+    ///     "login",
+    ///     "serving",
+    ///     vec!["application".into()],
+    ///     Duration::from_secs(30),
+    ///     Duration::from_secs(5),
+    /// );
+    /// ```
+    ///
+    /// The former `with_timeouts` spelling has been removed:
+    ///
+    /// ```compile_fail,E0599
+    /// use batter_sqlx::PgSessionProfile;
+    /// use std::time::Duration;
+    ///
+    /// let _ = PgSessionProfile::with_timeouts(
+    ///     "login",
+    ///     "serving",
+    ///     vec!["application".into()],
+    ///     Duration::from_secs(30),
+    ///     Duration::from_secs(5),
+    ///     Duration::from_secs(10),
+    ///     Duration::from_secs(60),
+    /// );
+    /// ```
     pub fn new(
         login_role: impl Into<String>,
         effective_role: impl Into<String>,
         schemas: Vec<String>,
-        statement_timeout: Duration,
-        lock_timeout: Duration,
+        timeouts: PgSessionTimeouts,
     ) -> Result<Self, PgProfileError> {
         let login_role = login_role.into();
         let effective_role = effective_role.into();
@@ -166,10 +284,7 @@ impl PgSessionProfile {
             effective_role,
             schemas,
             search_path,
-            statement_timeout_ms: timeout_ms(statement_timeout)?,
-            lock_timeout_ms: timeout_ms(lock_timeout)?,
-            idle_timeout: IdleTimeout::Inherit,
-            transaction_timeout_ms: None,
+            timeouts,
             settings: BTreeMap::new(),
         })
     }
@@ -229,13 +344,10 @@ impl PgSessionProfile {
             Ok(if current == 0 { cap } else { current.min(cap) })
         }
         let mut profile = self.clone();
-        profile.statement_timeout_ms = capped(self.statement_timeout_ms, statement)?;
-        profile.lock_timeout_ms = capped(self.lock_timeout_ms, lock)?;
-        profile.idle_timeout = match self.idle_timeout {
-            IdleTimeout::Inherit => IdleTimeout::CapReset(capped(0, idle)?),
-            IdleTimeout::CapReset(ms) => IdleTimeout::CapReset(capped(ms, idle)?),
-            IdleTimeout::Exact(ms) => IdleTimeout::Exact(capped(ms, idle)?),
-        };
+        let timeouts = &mut profile.timeouts;
+        timeouts.statement_ms = capped(timeouts.statement_ms, statement)?;
+        timeouts.lock_ms = capped(timeouts.lock_ms, lock)?;
+        timeouts.idle_in_transaction_ms = capped(timeouts.idle_in_transaction_ms, idle)?;
         Ok(profile)
     }
 
@@ -247,6 +359,11 @@ impl PgSessionProfile {
     /// Ordered trusted schemas, excluding the implicit catalog and final temp schema.
     pub fn trusted_schemas(&self) -> &[String] {
         &self.schemas
+    }
+
+    /// Declared PostgreSQL server timeouts.
+    pub const fn timeouts(&self) -> PgSessionTimeouts {
+        self.timeouts
     }
 
     /// Reset an exclusively owned idle session, then establish and verify policy.
@@ -309,7 +426,7 @@ impl PgSessionProfile {
         // Verification checks the complete session, login included, before work.
         let mut assignments: Vec<(&str, String)> = Vec::with_capacity(9 + self.settings.len());
         assignments.push(("search_path", self.search_path.clone()));
-        for (key, value) in self.timeouts(self.idle_timeout.milliseconds(connection).await?) {
+        for (key, value) in self.timeouts.as_pairs() {
             assignments.push((key, format!("{value}ms")));
         }
         for (key, value) in [
@@ -331,19 +448,6 @@ impl PgSessionProfile {
             .await?;
         self.verify(connection).await
     }
-
-    fn timeouts(&self, idle_ms: Option<u32>) -> impl Iterator<Item = (&'static str, u32)> {
-        [
-            ("statement_timeout", self.statement_timeout_ms),
-            ("lock_timeout", self.lock_timeout_ms),
-        ]
-        .into_iter()
-        .chain(idle_ms.map(|ms| ("idle_in_transaction_session_timeout", ms)))
-        .chain(
-            self.transaction_timeout_ms
-                .map(|ms| ("transaction_timeout", ms)),
-        )
-    }
 }
 
 fn quote(name: &str) -> String {
@@ -354,9 +458,9 @@ fn mismatch() -> sqlx::Error {
         "PostgreSQL session does not match declared profile",
     )))
 }
-fn timeout_ms(value: Duration) -> Result<u32, PgProfileError> {
+const fn timeout_ms(value: Duration) -> Result<u32, PgProfileError> {
     let ms = value.as_millis();
-    if ms > i32::MAX as u128 || Duration::from_millis(ms as u64) != value {
+    if ms > i32::MAX as u128 || value.as_nanos() != ms * 1_000_000 {
         return Err(PgProfileError(
             "profile timeout must be whole milliseconds within PostgreSQL range",
         ));

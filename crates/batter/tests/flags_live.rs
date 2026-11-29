@@ -13,8 +13,6 @@
 #[path = "flags_live/support.rs"]
 mod support;
 
-use std::time::Duration;
-
 use batter::flags::{
     control_plane::LatestRead,
     core::{Source, SwitchState, Version},
@@ -36,8 +34,7 @@ async fn runledger_runlimit_and_flags_migrate_in_that_order_into_one_database() 
                 &login,
                 &login,
                 vec!["public".into()],
-                Duration::ZERO,
-                Duration::ZERO,
+                batter::sqlx::PgSessionTimeouts::disabled(),
             )
             .unwrap();
             let runledger = batter::runledger::native::postgres::low_level::connect_database_lazy(
@@ -50,10 +47,11 @@ async fn runledger_runlimit_and_flags_migrate_in_that_order_into_one_database() 
                 .await
                 .unwrap();
             let pool = database.pool().await;
-            batter::runlimit::postgres::PostgresLimiter::new(pool.clone())
-                .migrate()
-                .await
-                .unwrap();
+            let limiter = batter::runlimit::postgres::PostgresLimiter::new(
+                pool.clone(),
+                batter::runlimit::postgres::PostgresSchema::new("public").unwrap(),
+            );
+            limiter.migrate().await.unwrap();
             let store = PooledStore::new(pool.clone(), timing());
             store.migrate(deadline()).await.unwrap();
             // Every package's ledger tolerates the others' rows, in either rerun.
@@ -61,10 +59,7 @@ async fn runledger_runlimit_and_flags_migrate_in_that_order_into_one_database() 
             batter::runledger::native::postgres::migrate_after_idempotency_cutover(&runledger)
                 .await
                 .unwrap();
-            batter::runlimit::postgres::PostgresLimiter::new(pool.clone())
-                .migrate()
-                .await
-                .unwrap();
+            limiter.migrate().await.unwrap();
             assert_eq!(
                 store.load(deadline()).await.unwrap().version(),
                 Version::new(0)

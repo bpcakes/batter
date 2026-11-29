@@ -94,7 +94,7 @@ async fn refused_writes_exit_3_and_write_nothing() {
         "--reason",
         "test",
         "--if-revision",
-        "5",
+        "5/7c283f7b-b368-49a2-9b2d-34bdda935609",
     ]);
     assert_eq!(stale.code, 3);
     assert_eq!(stale.json()["data"]["refusal"], "revision_above_head");
@@ -107,7 +107,7 @@ async fn refused_writes_exit_3_and_write_nothing() {
         "--reason",
         "test",
         "--if-revision",
-        "1",
+        accepted["data"]["write_id"].as_str().unwrap(),
         "--accept-rolling-flip",
     ]);
     assert_eq!(unchanged.code, 0);
@@ -132,7 +132,7 @@ async fn releasing_a_switch_a_settings_floor_holds_warns_with_the_count() {
         "--reason",
         "recovered",
         "--if-revision",
-        "1",
+        engaged.json()["data"]["write_id"].as_str().unwrap(),
     ]);
     assert_eq!(released.code, 0, "{released:?}");
     let warnings = released.json()["warnings"].clone();
@@ -166,6 +166,7 @@ async fn the_read_commands_report_revisions_filters_history_and_the_fleet() {
     assert_eq!(unknown["data"]["kind"], Value::Null, "{unknown}");
     assert_eq!(unknown["data"]["value_type"], Value::Null, "{unknown}");
     assert_eq!(unknown["data"]["revision"], 0);
+    assert_eq!(unknown["data"]["revision_guard"], "0");
     let rolling = db
         .cli_args(&[
             "set",
@@ -367,6 +368,29 @@ fn arguments_are_validated_before_any_connection() {
         "BATTER_FLAGS_DATABASE_URL",
         "postgres://ops@127.0.0.1:1/flags?sslmode=disable",
     )];
+    let numeric = run_cli(
+        &unreachable,
+        &[
+            "--output",
+            "json",
+            "set",
+            "fast_path",
+            "on",
+            "--actor",
+            "ops",
+            "--reason",
+            "test",
+            "--if-revision",
+            "1",
+        ],
+    );
+    assert_eq!(numeric.code, 2);
+    assert!(
+        numeric.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("revision_guard")
+    );
     for args in [
         vec![
             "--output",
@@ -391,7 +415,7 @@ fn arguments_are_validated_before_any_connection() {
             "x",
             "--yes",
             "--if-revision",
-            "1",
+            "0",
         ],
         vec!["--output", "json", "show", "Not A Key"],
     ] {

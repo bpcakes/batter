@@ -354,7 +354,7 @@ fn register_with<T: RegistrationTarget + ?Sized>(
         ),
         LastGood::File(directory) => {
             let (publisher, startup_file) = restore_file(&base, &scope, registered, directory);
-            let persister = Persister::new(directory.path().clone());
+            let persister = Persister::new(directory.clone());
             let reader = LastGoodReader::File(persister.reader());
             (
                 Persistence::File(persister),
@@ -430,7 +430,7 @@ fn restore_file(
     let bytes = match directory.initial() {
         Initial::Absent => return (Publisher::new(scope, registered), StartupFile::Missing),
         Initial::Unreadable => return unusable(FileProblem::Unreadable),
-        Initial::Read(bytes) => bytes,
+        Initial::Read { bytes, .. } => bytes,
     };
     match last_good::read_file(base, bytes) {
         Ok(file) => {

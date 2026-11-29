@@ -1894,11 +1894,13 @@ The declared login is compared with `session_user`, independently of the effecti
 role. A mismatch fails setup before protected application or inspection callbacks
 receive SQL access.
 PostgreSQL 18 is the minimum supported server for all PostgreSQL integration
-paths, including both profile constructors.
-`PgSessionProfile::with_timeouts` requires all four server timeout selections,
+paths, including `PgSessionProfile`.
+`PgSessionProfile::new` requires a validated `PgSessionTimeouts` value
+(`PgSessionTimeouts::new` for all four server timeout selections, or
+`PgSessionTimeouts::disabled` when all four are explicitly zero),
 including idle-in-transaction and total-transaction limits. The adapter validates
 exact bounded milliseconds before I/O, applies explicit zero as disable, and
-revalidates both settings alongside the existing policy. The shared validation
+revalidates all four settings alongside the existing policy. The shared validation
 also checks the login's current SET permission for the effective role. Ordinary
 profiled-pool acquisition verifies this and schema USAGE without repeating the
 reset performed before idle admission. It also reassigns declared custom settings
@@ -1912,9 +1914,9 @@ native `SET ROLE`, then two bound arrays for the remaining settings. Both functi
 EXECUTE and parameter assignment checks therefore use the effective role;
 the login need not inherit its function grants. Accepted large declarations do
 not become a wide SELECT target list. Unsupported parameters
-fail setup. The compatibility `new` constructor leaves those two settings
-undeclared and preserves their reset defaults without checking them. Startup
-options survive `DISCARD ALL`; subsequent session `SET` values do not. Server
+fail setup. Startup options survive `DISCARD ALL` while subsequent session `SET`
+values do not; profile application then explicitly applies all four declared
+timeouts over both. Server
 timeout termination cannot release a held Rust lease or cancel arbitrary callback
 work; context-owned runners retain cooperative local deadline responsibility.
 Setting keys are ASCII-lowercased before validation and duplicate detection;
@@ -3719,8 +3721,9 @@ columns, including canonical submitted requests for intent submission.
 
 Registered serving operations re-establish the pool’s declared session profile
 after reset, before reading or changing flags data. Store budgets cap the
-statement, lock and idle waits. Bounded SQLx phases check the absolute clock
-before polling SQL work, including each time a pending phase resumes. An inherited idle timeout resolves against the PostgreSQL session’s reset value when the store caps the profile.
+declared statement, lock and idle-in-transaction waits and preserve the
+profile’s total transaction timeout. Bounded SQLx phases check the absolute
+clock before polling SQL work, including each time a pending phase resumes.
 
 A heartbeat from a registered process reports the audit event identity of its
 accepted primary read. Fleet confirmation checks this identity at the reported
@@ -3750,6 +3753,12 @@ incompatible states and archive. These database guards assume writer logins are
 non-owner, non-superuser and cannot set `session_replication_role`; owners,
 superusers and replica mode are outside the claim. Audit actor/reason are supplied
 text; `recorded_by` independently records the session login.
+
+A key listing returns `RevisionGuard::Initial` for an absent row or the
+immutable audit ID of its last change. A changing guarded write checks the
+ID against the current history while holding the counter lock, then checks
+the row watermark. A reused counter cannot authorize a change after restore.
+A no-op still returns `Unchanged` without allocating a version.
 
 The transaction owner checks the absolute deadline after continuity validation
 and immediately before native COMMIT submission. Expiry before submission is
@@ -3855,7 +3864,10 @@ is judged from one status (`control_plane/tests/status.rs`).
 The last-good file is written by the refresh after it publishes, only for
 values this process published from the control plane, under a directory lock,
 synced and renamed into place within the directory, and never changes a run's
-outcome or narrows readiness. A replacement whose directory sync fails counts
+outcome or narrows readiness. Only the file opened at startup, with matching
+contents, can be replaced by a first publication with a lower version. A
+concurrent replacement at an equal or higher version is preserved. A
+replacement whose directory sync fails counts
 as this process's write for the rule that a later write keeps a newer file, and
 is retried. A subsequent comparison that encounters an I/O failure leaves the destination in place and the publication queued. Expiry after selection and before disk submission records a deadline on that selection if it is still the queued version. A publication too large for the file is reported as
 `LastGoodStatus::TooLarge` and not retried. Every confirming read offers the

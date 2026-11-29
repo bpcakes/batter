@@ -16,8 +16,8 @@ pub enum FlagsOperation {
     PresencePrune,
     /// Audited set, kill, archive and restore.
     AuditedWrite,
-    /// Catalogs, their entries and the state rows. Like every operator read,
-    /// it first reads the installed schema revision.
+    /// Catalogs, their entries, state rows and each row's audited revision.
+    /// Like every operator read, it first reads the installed schema revision.
     CatalogRead,
     /// The audit history, after the installed schema revision.
     HistoryRead,
@@ -53,14 +53,17 @@ pub(super) const fn requirements(operation: FlagsOperation) -> &'static [Require
     }
 }
 
+/// The immutable event identity used by snapshots, CAS, listings and rollout.
+const AUDIT_EVENT: Requirement = Requirement {
+    relation: AUDIT,
+    relation_privileges: &[],
+    select: &["publication_id", "version"],
+    insert: &[],
+    update: &[],
+};
+
 const SNAPSHOT_READ: &[Requirement] = &[
-    Requirement {
-        relation: AUDIT,
-        relation_privileges: &[],
-        select: &["publication_id", "version"],
-        insert: &[],
-        update: &[],
-    },
+    AUDIT_EVENT,
     Requirement {
         relation: CONTROL,
         relation_privileges: &[],
@@ -194,13 +197,7 @@ const PRESENCE_PRUNE: &[Requirement] = &[
 ];
 
 const AUDITED_WRITE: &[Requirement] = &[
-    Requirement {
-        relation: AUDIT,
-        relation_privileges: &[],
-        select: &["publication_id", "version"],
-        insert: &[],
-        update: &[],
-    },
+    AUDIT_EVENT,
     // `UPDATE(version)` also authorizes the counter's `FOR UPDATE`.
     Requirement {
         relation: CONTROL,
@@ -284,6 +281,7 @@ const READ_GUARD: Requirement = Requirement {
 
 const CATALOG_READ: &[Requirement] = &[
     READ_GUARD,
+    AUDIT_EVENT,
     Requirement {
         relation: CATALOGS,
         relation_privileges: &[ObjectPrivilege::Select],
@@ -328,13 +326,7 @@ const HISTORY_READ: &[Requirement] = &[
 ];
 
 const FLEET_READ: &[Requirement] = &[
-    Requirement {
-        relation: AUDIT,
-        relation_privileges: &[],
-        select: &["publication_id", "version"],
-        insert: &[],
-        update: &[],
-    },
+    AUDIT_EVENT,
     Requirement {
         relation: PROCESSES,
         relation_privileges: &[ObjectPrivilege::Select],

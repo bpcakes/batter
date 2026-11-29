@@ -39,8 +39,7 @@ pub async fn connect() -> Result<batter_runledger::RunledgerDatabase> {
         login,
         login,
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        batter_runledger::PgSessionTimeouts::disabled(),
     )?;
     let database = postgres::low_level::connect_database_lazy(
         options,

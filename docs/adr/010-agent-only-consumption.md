@@ -142,6 +142,9 @@ The links below retain this ADR's existing assessment anchors.
 - <a id="flags-control-plane-fresh-agent-evaluation-t-24-batter-jkw624"></a>[Flags control-plane fresh-agent evaluation (T-24, batter-jkw6.24)](../evidence/api-assessments/flags.md#flags-control-plane-fresh-agent-evaluation-t-24-batter-jkw624)
 - <a id="branch-state-protocol-repairs-batter-jkw636"></a>[Branch state-protocol repairs (batter-jkw6.36)](../evidence/api-assessments/flags.md#branch-state-protocol-repairs-batter-jkw636)
 - <a id="search-path-refusal-batter-jkw634"></a>[Search-path refusal (batter-jkw6.34)](../evidence/api-assessments/flags.md#search-path-refusal-batter-jkw634)
+- [Guarded changes across restored histories](../evidence/api-assessments/flags.md#guarded-changes-across-restored-histories-batter-jkw665)
+
+- <a id="session-profile-timeout-requirement-assessment-batter-ndpi"></a>[Session profile timeout requirement assessment (batter-ndpi)](../evidence/api-assessments/postgresql.md#session-profile-timeout-requirement-assessment-batter-ndpi)
 
 ## Recurring example review defects
 

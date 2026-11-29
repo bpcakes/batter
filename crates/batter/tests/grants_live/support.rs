@@ -70,6 +70,11 @@ pub(crate) fn both(first: Result, second: Result) -> Result {
     }
 }
 
+/// The quota schema `name` as the native limiters' schema.
+pub(crate) fn limiter_schema(name: &str) -> batter::runlimit::postgres::PostgresSchema {
+    batter::runlimit::postgres::PostgresSchema::new(name).expect("fixture schema names are valid")
+}
+
 pub(crate) fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }

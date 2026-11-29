@@ -2,10 +2,11 @@
 //! declares, and the guard every read runs inside its own snapshot.
 
 use crate::{
-    ErrorClass, PooledStore, REQUIRED_SCHEMA_REVISION, StoreError, StoredState,
+    ErrorClass, PooledStore, REQUIRED_SCHEMA_REVISION, RevisionGuard, StoreError, StoredState,
+    WriteId,
     load::{snapshot_error, version},
 };
-use batter_flags_core::{FlagKey, Version};
+use batter_flags_core::FlagKey;
 use batter_sqlx::{PgReadOnlySnapshot, PgReadOnlySql};
 use sqlx::{Row, postgres::PgRow};
 use tokio::time::Instant;
@@ -78,9 +79,10 @@ pub struct KeyListing {
     /// The stored value type, else the newest declaring catalog's; `None` for
     /// a key neither stored nor declared.
     pub value_type: Option<String>,
-    /// The row's `updated_version`, 0 for an absent row; the value
-    /// `UnchangedSince` takes.
-    pub revision: Version,
+    /// The guard accepted by [`Precondition::UnchangedSince`](crate::Precondition::UnchangedSince).
+    /// Migration: pass `KeyListing::revision` directly as the guard or read
+    /// its numeric counter through `listing.revision.version()`.
+    pub revision: RevisionGuard,
     /// What the store holds.
     pub stored: Stored,
     /// What the retained catalogs say.
@@ -140,7 +142,7 @@ impl PooledStore {
             key: key.as_str().to_owned(),
             kind: None,
             value_type: None,
-            revision: Version::new(0),
+            revision: RevisionGuard::Initial,
             stored: Stored::Absent,
             declaration: Declaration::Undeclared,
         }))
@@ -164,10 +166,11 @@ impl PooledStore {
                     FROM flags.flag_catalog_entries e JOIN flags.flag_catalogs c USING (manifest_digest) \
                     WHERE $1::text IS NULL OR e.key = $1 GROUP BY e.key) \
                 SELECT coalesce(s.name, d.key) AS key, coalesce(s.kind, d.kind) AS kind, coalesce(s.value_type, d.value_type) AS value_type, \
-                  s.state, coalesce(s.updated_version, 0) AS revision, s.archived_version IS NOT NULL AS archived, s.name IS NOT NULL AS stored, \
+                  s.state, s.updated_version, a.publication_id, s.archived_version IS NOT NULL AS archived, s.name IS NOT NULL AS stored, \
                   d.key IS NOT NULL AS declared, coalesce(d.coordinated, false) AS coordinated, d.expiry::text AS expiry, \
                   coalesce(d.expiry < current_date, false) AS expired, coalesce(d.referenced, false) AS referenced \
                 FROM (SELECT * FROM flags.flag_state WHERE $1::text IS NULL OR name = $1) s FULL OUTER JOIN declared d ON d.key = s.name \
+                LEFT JOIN flags.flag_audit a ON a.version = s.updated_version \
                 ORDER BY 1")
                 .bind(key).fetch_all(sql.executor()).await?
                 .iter().map(listing).collect::<Result<Vec<_>, StoreError>>()
@@ -222,7 +225,15 @@ fn listing(row: &PgRow) -> Result<KeyListing, StoreError> {
             .ok_or_else(invalid)?,
         kind: row.try_get("kind")?,
         value_type: row.try_get("value_type")?,
-        revision: version(row.try_get("revision")?)?,
+        revision: match &stored {
+            Stored::Absent => RevisionGuard::Initial,
+            Stored::Active(_) | Stored::Archived(_) => RevisionGuard::At(WriteId {
+                version: version(row.try_get("updated_version")?)?,
+                event: row
+                    .try_get::<Option<_>, _>("publication_id")?
+                    .ok_or_else(invalid)?,
+            }),
+        },
         stored,
         declaration,
     })

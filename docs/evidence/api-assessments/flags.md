@@ -599,3 +599,23 @@ acknowledgement. A PostgreSQL 18 case in `atomic_live` lets an abandoned
 COMMIT finish after `AcknowledgementDeadline` and observes the committed row.
 The walker omits enum variant fields. Manual comparison identified one field replacement,
 `WriteOutcome::Uncertain::proposed_version`, documented in the changelog.
+
+## Guarded changes across restored histories (`batter-jkw6.65`)
+
+Two databases can both report revision 1 for different writes. A caller
+retaining just the counter could authorize a write after the history changed.
+`KeyListing::revision` now carries either the initial guard or an audited
+`WriteId`. The store checks event membership under the same counter lock
+as the row watermark and mutation. CLI arguments parse to the same type.
+Already-satisfied changes roll back before the guard and add no audit event.
+An authorized unconditional change remains an explicit operator choice.
+
+The CLI and store regressions exercise independent database histories. The
+file writer has a separate race after directory open. It retains the startup
+file descriptor and bounded contents so that a delayed write can distinguish
+the inherited snapshot from a concurrent rename, even with identical bytes.
+The comparison takes place under the writers’ directory lock. Concurrent
+writers and retry after an unreadable file are exercised in the persistence
+suite. These tests cover cooperating writers and do not establish durability
+after power loss. A fresh external application authoring exercise for this
+change remains unexecuted.

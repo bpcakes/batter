@@ -2,37 +2,72 @@
 //! per policy/subject; crashed or abandoned attempts advance failure state.
 //! Standalone calls own bounded transactions. Host transactions use the explicit
 //! [`low_level`] seam and must publish results only after acknowledged commit.
+//!
+//! Admission decodes the locked row once into `runlimit_core`'s `AttemptState`
+//! and evaluates it with that type's `admit`, the transition the memory backend
+//! also calls. Completion has to lock the row, sample the clock and check its
+//! fence in one statement, so that statement applies the live-lease case of
+//! `AttemptState::complete` in SQL and looks its delay up in the bound
+//! `AttemptPolicy::delay_schedule`. Neither path restates expiry, the quiet
+//! period or the backoff formula. A [`PgAttemptClaim`] is this backend's one
+//! extension of that transition: it validated the lease while taking the row
+//! lock, which hides the row from admission until its transaction ends, so its
+//! completion applies even after the lease deadline.
+//!
+//! Every evaluation samples the server clock. A `Busy` or `Backoff` denial
+//! rolls back and a stale completion matches no row, so neither changes the
+//! subject's row; a `StorageCapacity` denial has no row for the subject and
+//! commits only the bounded cleanup of expired rows. Of the two choices
+//! `AttemptState` gives a backend for a regressing clock, this one re-evaluates
+//! the stored row at the earlier instant: after a backwards step behind a
+//! lease deadline, a lease already reported expired is live again until that
+//! deadline, for admission and for its own receipt. Earlier releases behave
+//! the same; `batter-ctk7.22` tracks evaluating against an instant that never
+//! decreases.
 use crate::{
-    CheckError, CheckPhase, ConnectionCancellationGuard, ConnectionOutcome, PostgresConfig,
-    admission::{CheckTransaction, acquire_check_connection},
+    CheckError, CheckPhase, MigrateError, PostgresConfig, PostgresSchema,
+    base::{BundledHistory, PgLimiterBase},
+    protocol::{ATTEMPT_LOCK_NAMESPACE, capacity_shard, shard_admits_new_row},
+    statements::attempts as sql,
+    transaction::{Bound, BoundedConnection, Check, CheckTransaction, ConnectionOutcome},
 };
+use row::StoredAttempt;
 use runlimit_core::{
     Delay,
     attempts::{
-        AttemptAdmission, AttemptCompletion, AttemptCompletionResult, AttemptDenial,
-        AttemptObservation, AttemptObserver, AttemptOutcome, AttemptPolicy, AttemptSubject,
-        StagedAttemptCompletion, observe_attempt_safely,
+        AdmitEvaluation, AttemptAdmission, AttemptCompletion, AttemptCompletionResult,
+        AttemptDenial, AttemptObservation, AttemptObserver, AttemptOutcome, AttemptPolicy,
+        AttemptState, AttemptSubject, StagedAttemptCompletion, observe_attempt_safely,
     },
 };
-use sqlx::{
-    PgPool, Postgres, Row,
-    migrate::{MigrateError, Migrator},
-    postgres::{PgArguments, PgRow},
-    query::Query,
-};
-use std::{sync::Arc, time::Duration};
-use tokio::time::Instant;
+use sqlx::{PgPool, Row, migrate::Migrator, postgres::PgRow};
+use std::{fmt, sync::Arc, time::Duration};
+
+mod row;
 
 /// Isolated migration history; install only when opting into attempt policies.
+///
+/// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
+#[expect(
+    clippy::disallowed_types,
+    reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
+)]
 pub static ATTEMPTS_MIGRATOR: Migrator = sqlx::migrate!("./attempts-migrations");
 /// SQL suitable for a new forward-only application-owned migration.
+///
+/// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
+/// it on a connection whose `search_path` is the schema the limiters take as
+/// their [`PostgresSchema`], then `pg_temp` (for example
+/// `SET search_path = "quotas", pg_temp`), so the tables are created where
+/// they read.
 pub const CREATE_RUNLIMIT_ATTEMPTS_SQL: &str =
     include_str!("../attempts-migrations/20260921000001_create_runlimit_attempts.sql");
-const COMPLETE_SQL: &str = include_str!("attempt_complete.sql");
-const CLEANUP_SQL: &str = include_str!("attempt_cleanup.sql");
+const DEADLINE_RANGE: &str = "attempt lease expiry exceeds the storage range";
 const PHASE: CheckPhase = CheckPhase::AcquiringCounterRowLocks;
-// Stable protocol: a distinct two-integer namespace and 256 capacity shards.
-const LOCK_NAMESPACE: i32 = 0x524c_4154;
 
 /// Consuming opaque lease; no clone, serialization, public constructor, or raw token access.
 pub struct PgAttemptReceipt {
@@ -71,54 +106,90 @@ impl std::fmt::Debug for PgAttemptReceipt {
 /// Replica-safe attempt limiter with bounded acquisition and transaction budgets.
 #[derive(Clone)]
 pub struct PostgresAttemptLimiter {
-    pool: PgPool,
-    config: PostgresConfig,
-    observer: Option<Arc<dyn AttemptObserver>>,
+    base: PgLimiterBase<dyn AttemptObserver>,
+}
+impl fmt::Debug for PostgresAttemptLimiter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.base.fmt_debug("PostgresAttemptLimiter", formatter)
+    }
 }
 impl PostgresAttemptLimiter {
-    /// Creates a limiter; install its isolated migration before serving requests.
-    pub fn new(pool: PgPool) -> Self {
+    /// Creates a limiter over the tables in `schema`; install its isolated
+    /// migration before serving requests. Every operation the limiter owns
+    /// runs under a `search_path` pinned to `schema`; see [`PostgresSchema`].
+    ///
+    /// Migration: `PostgresAttemptLimiter::new(pool)` became `PostgresAttemptLimiter::new(pool, schema)`.
+    /// Pass the schema the limiter's tables already live in: the one
+    /// [`Self::migrate`] previously ran in under the pool's `search_path`
+    /// (often `public`); a different schema starts from empty tables.
+    pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
-            pool,
-            config: PostgresConfig::new(),
-            observer: None,
+            base: PgLimiterBase::new(pool, schema),
         }
     }
     /// Sets timeouts and the operational per-shard row bound.
     #[must_use]
     pub const fn with_config(mut self, config: PostgresConfig) -> Self {
-        self.config = config;
+        self.base.set_config(config);
         self
     }
     /// Installs a panic-isolated lifecycle observer.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn AttemptObserver>) -> Self {
-        self.observer = Some(observer);
+        self.base.set_observer(observer);
         self
     }
     /// Pool that transaction-owning application adapters must use for completion.
     pub const fn pool(&self) -> &PgPool {
-        &self.pool
+        self.base.pool()
+    }
+    /// Returns the runtime configuration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use runlimit_postgres::{PostgresConfig, PostgresSchema, attempts::PostgresAttemptLimiter};
+    /// use sqlx::postgres::PgPoolOptions;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// // A lazy pool opens no connection until the limiter is used.
+    /// let pool = PgPoolOptions::new().connect_lazy("postgresql://localhost/app")?;
+    /// let config = PostgresConfig::new().with_operation_timeout(Duration::from_secs(1))?;
+    ///
+    /// let schema = PostgresSchema::new("public")?;
+    /// let limiter = PostgresAttemptLimiter::new(pool, schema).with_config(config);
+    ///
+    /// assert_eq!(limiter.config(), config);
+    /// assert_eq!(limiter.config().operation_timeout(), Duration::from_secs(1));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub const fn config(&self) -> PostgresConfig {
+        self.base.config()
     }
     /// Installs attempt tables. Shared application migrators must also ignore
     /// missing migrations, or vendor [`CREATE_RUNLIMIT_ATTEMPTS_SQL`] instead.
     ///
+    /// The migration runs in the limiter's [`PostgresSchema`] on one
+    /// connection pinned to it, which is always closed afterwards, so neither
+    /// the pinned path nor a migration advisory lock reaches the pool.
+    ///
     /// # Errors
-    /// Returns database or migration errors. The migration connection is always
-    /// retired so cancellation cannot leak migration advisory locks to the pool.
+    /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
+    /// check, and [`MigrateError::Migration`] for database or migration
+    /// errors.
+    ///
+    /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
+    /// that error is now [`MigrateError::Migration`].
     pub async fn migrate(&self) -> Result<(), MigrateError> {
-        let mut connection = self.pool.acquire().await?;
-        connection.close_on_drop();
-        let mut migrator = Migrator {
-            migrations: ATTEMPTS_MIGRATOR.migrations.clone(),
-            ..Migrator::DEFAULT
-        };
-        migrator.set_ignore_missing(true);
-        migrator.run(&mut *connection).await
+        self.base.migrate(BundledHistory::Attempts).await
     }
     fn observe(&self, event: AttemptObservation) {
-        if let Some(observer) = &self.observer {
-            observe_attempt_safely(observer.as_ref(), event);
+        if let Some(observer) = self.base.observer() {
+            observe_attempt_safely(observer, event);
         }
     }
     /// Admits one bounded verification lease, using database time after locks.
@@ -137,21 +208,14 @@ impl PostgresAttemptLimiter {
         &self,
         subject: AttemptSubject<'_>,
     ) -> Result<AttemptAdmission<PgAttemptReceipt>, CheckError> {
-        let connection =
-            acquire_check_connection(&self.pool, self.config.pool_acquire_timeout()).await?;
-        let mut guard = ConnectionCancellationGuard::new(connection);
-        let deadline = Instant::now() + self.config.operation_timeout();
+        let mut connection = self.base.check_connection().await?;
         let result = admit_transaction(
-            guard.connection(),
+            &mut connection,
             subject,
-            self.config.maximum_rows_per_shard(),
-            deadline,
+            self.base.config().maximum_rows_per_shard(),
         )
         .await;
-        let result = guard.finish(match result {
-            Ok(value) => value.map(Ok),
-            Err(error) => error.map(Err),
-        });
+        let result = connection.finish(result);
         match &result {
             Ok(AttemptAdmission::Admitted(_)) => self.observe(AttemptObservation::Admitted),
             Ok(AttemptAdmission::Denied(denial)) => {
@@ -177,27 +241,21 @@ impl PostgresAttemptLimiter {
         receipt: PgAttemptReceipt,
         outcome: AttemptOutcome,
     ) -> Result<AttemptCompletionResult, CheckError> {
-        let connection =
-            acquire_check_connection(&self.pool, self.config.pool_acquire_timeout()).await?;
-        let mut guard = ConnectionCancellationGuard::new(connection);
-        let deadline = Instant::now() + self.config.operation_timeout();
+        let mut connection = self.base.check_connection().await?;
         let result = async {
-            let mut transaction = CheckTransaction::begin(guard.connection(), deadline).await?;
+            let mut transaction = connection.begin().await?;
             let rows = transaction
                 .fetch_all(PHASE, completion_query(&receipt, outcome, None))
                 .await?;
             let result = completion_result(&rows, outcome).map_err(ConnectionOutcome::Reusable)?;
             transaction.commit().await?;
-            Ok::<_, ConnectionOutcome<CheckError>>(match result {
+            Ok::<_, ConnectionOutcome<CheckError>>(ConnectionOutcome::Reusable(match result {
                 StagedAttemptCompletion::Applied(done) => AttemptCompletionResult::Applied(done),
                 StagedAttemptCompletion::Stale => AttemptCompletionResult::Stale,
-            })
+            }))
         }
         .await;
-        let result = guard.finish(match result {
-            Ok(value) => ConnectionOutcome::Reusable(Ok(value)),
-            Err(error) => error.map(Err),
-        });
+        let result = connection.finish(result);
         match &result {
             Ok(AttemptCompletionResult::Applied(completion)) => {
                 self.observe(AttemptObservation::Completed(*completion));
@@ -215,98 +273,99 @@ impl PostgresAttemptLimiter {
 }
 
 async fn admit_transaction(
-    connection: &mut sqlx::pool::PoolConnection<Postgres>,
+    connection: &mut BoundedConnection<Check>,
     subject: AttemptSubject<'_>,
     maximum: u32,
-    deadline: Instant,
 ) -> Result<ConnectionOutcome<AttemptAdmission<PgAttemptReceipt>>, ConnectionOutcome<CheckError>> {
     let policy = subject.policy().clone();
-    let fingerprint = policy.fingerprint().into_bytes();
-    let subject = subject.into_unbound_subject_key().into_bytes();
-    let shard = i16::from(fingerprint[0] ^ subject[0]);
-    let mut tx = CheckTransaction::begin(connection, deadline).await?;
+    let key = subject.counter_key();
+    let shard = i16::from(capacity_shard(key));
+    let fingerprint = key.fingerprint().into_bytes();
+    let subject = key.subject().into_bytes();
+    let mut tx = connection.begin().await?;
     tx.execute(
         PHASE,
-        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1, $2)")
-            .bind(LOCK_NAMESPACE)
+        sql::SHARD_LOCK_SQL
+            .query()
+            .bind(ATTEMPT_LOCK_NAMESPACE)
             .bind(i32::from(shard)),
     )
     .await?;
-    tx.execute(PHASE, sqlx::query(CLEANUP_SQL).bind(shard))
+    tx.execute(PHASE, sql::CLEANUP_SQL.query().bind(shard))
         .await?;
-    let rows = tx.fetch_all(PHASE, sqlx::query("SELECT failures,last_failure_ms,retry_at_ms,lease_until_ms FROM runlimit_attempts WHERE config_fingerprint=$1 AND subject_key=$2 FOR UPDATE").bind(fingerprint.as_slice()).bind(subject.as_slice())).await?;
-    let time = tx.fetch_one(PHASE, sqlx::query("SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp())*1000)::bigint AS now_ms")).await?;
+    let rows = tx
+        .fetch_all(
+            PHASE,
+            sql::ROW_LOCK_SQL
+                .query()
+                .bind(fingerprint.as_slice())
+                .bind(subject.as_slice()),
+        )
+        .await?;
+    let time = tx.fetch_one(PHASE, sql::SAMPLE_TIME_SQL.query()).await?;
     let decode = |error| {
         ConnectionOutcome::Reusable(CheckError::storage_decode_invariant(
             "decode attempt admission response",
             error,
         ))
     };
-    let now: i64 = time.try_get("now_ms").map_err(decode)?;
-    let mut failures = 0_u32;
-    let mut last_failure = now;
-    if let Some(row) = rows.first() {
-        failures =
-            u32::try_from(row.try_get::<i64, _>("failures").map_err(decode)?).map_err(|_| {
-                ConnectionOutcome::Reusable(CheckError::storage_invariant(
-                    "invalid attempt failure count",
-                ))
-            })?;
-        last_failure = row.try_get("last_failure_ms").map_err(decode)?;
-        let mut retry: i64 = row.try_get("retry_at_ms").map_err(decode)?;
-        let lease: Option<i64> = row.try_get("lease_until_ms").map_err(decode)?;
-        if let Some(until) = lease {
-            if now < until {
-                return finish_denial(
-                    tx,
-                    AttemptDenial::Busy {
-                        retry_after: delay(until - now),
-                    },
-                )
-                .await;
-            }
-            failures = failures.saturating_add(1);
-            last_failure = until;
-            retry = until.saturating_add(millis(policy.delay(failures)));
-        }
-        if now >= last_failure.saturating_add(integer(policy.quiet_period().millis())) {
-            failures = 0;
-            retry = now;
-        }
-        if now < retry {
-            return finish_denial(
-                tx,
-                AttemptDenial::Backoff {
-                    retry_after: delay(retry - now),
-                },
-            )
-            .await;
-        }
-    }
-    let token_row = if rows.is_empty() {
-        // A lower runtime bound counts every retained row, including slots
-        // allocated by replicas using a higher bound. A hole in the new slot
-        // interval is not proof that total shard occupancy is below the cap.
-        let occupancy = tx
-            .fetch_one(
+    let invariant = |detail| ConnectionOutcome::Reusable(CheckError::storage_invariant(detail));
+    let now_ms: i64 = time.try_get("now_ms").map_err(decode)?;
+    let now = row::instant(now_ms);
+    // `None` is a subject without a row: it is `Clear` and needs a capacity slot.
+    let stored = match rows.first() {
+        Some(row) => Some(
+            StoredAttempt::read(row)
+                .map_err(decode)?
+                .state()
+                .map_err(invariant)?,
+        ),
+        None => None,
+    };
+    let pending = match stored.unwrap_or(AttemptState::Clear).admit(&policy, now) {
+        AdmitEvaluation::Grant(pending) => pending,
+        // The held state is left unstored: see the module's clock note.
+        AdmitEvaluation::Denied(denied) => return finish_denial(tx, denied.denial().into()).await,
+        // The same refusal as a deadline past the storage range below. A
+        // `BIGINT` millisecond clock ends long before the state's time does.
+        AdmitEvaluation::DeadlineOverflow(_) => return Err(invariant(DEADLINE_RANGE)),
+    };
+    let failures = i64::from(pending.failures());
+    let until_ms = row::stored_instant(pending.until()).ok_or_else(|| invariant(DEADLINE_RANGE))?;
+    // A held lease leaves both failure timestamps unread until it ends, so
+    // every reservation stores the admission instant in them.
+    let token_row = match stored {
+        None => {
+            let Some(slot) = free_slot(&mut tx, shard, maximum).await? else {
+                return Ok(finish_capacity_denial(tx).await);
+            };
+            tx.fetch_one(
                 PHASE,
-                sqlx::query(
-                    "SELECT count(*) AS row_count FROM runlimit_attempts WHERE capacity_shard=$1",
-                )
-                .bind(shard),
+                sql::INSERT_SQL
+                    .query()
+                    .bind(fingerprint.as_slice())
+                    .bind(subject.as_slice())
+                    .bind(slot)
+                    .bind(failures)
+                    .bind(now_ms)
+                    .bind(policy.quiet_period().millis_i64())
+                    .bind(until_ms),
             )
-            .await?;
-        let row_count: i64 = occupancy.try_get("row_count").map_err(decode)?;
-        if row_count >= i64::from(maximum) {
-            return Ok(finish_capacity_denial(tx).await);
+            .await?
         }
-        let slot = tx.fetch_one(PHASE, sqlx::query("SELECT min(slot)::integer AS slot FROM generate_series(0, $2::integer-1) AS slot WHERE NOT EXISTS (SELECT 1 FROM runlimit_attempts WHERE capacity_shard=$1 AND capacity_slot=slot)").bind(shard).bind(i64::from(maximum))).await?;
-        let Some(slot) = slot.try_get::<Option<i32>, _>("slot").map_err(decode)? else {
-            return Ok(finish_capacity_denial(tx).await);
-        };
-        tx.fetch_one(PHASE, sqlx::query("INSERT INTO runlimit_attempts (config_fingerprint,subject_key,capacity_slot,failures,last_failure_ms,retry_at_ms,quiet_ms,lease_until_ms,lease_token) VALUES ($1,$2,$3,0,$4,$4,$5,$6,pg_catalog.gen_random_uuid()::text) RETURNING lease_token").bind(fingerprint.as_slice()).bind(subject.as_slice()).bind(slot).bind(now).bind(integer(policy.quiet_period().millis())).bind(now.saturating_add(integer(policy.lease().millis())))).await?
-    } else {
-        tx.fetch_one(PHASE, sqlx::query("UPDATE runlimit_attempts SET failures=$3,last_failure_ms=$4,retry_at_ms=$5,lease_until_ms=$6,lease_token=pg_catalog.gen_random_uuid()::text WHERE config_fingerprint=$1 AND subject_key=$2 RETURNING lease_token").bind(fingerprint.as_slice()).bind(subject.as_slice()).bind(i64::from(failures)).bind(last_failure).bind(now).bind(now.saturating_add(integer(policy.lease().millis())))).await?
+        Some(_) => {
+            tx.fetch_one(
+                PHASE,
+                sql::LEASE_SQL
+                    .query()
+                    .bind(fingerprint.as_slice())
+                    .bind(subject.as_slice())
+                    .bind(failures)
+                    .bind(now_ms)
+                    .bind(until_ms),
+            )
+            .await?
+        }
     };
     let token = token_row.try_get("lease_token").map_err(decode)?;
     tx.commit().await?;
@@ -318,6 +377,45 @@ async fn admit_transaction(
         },
     )))
 }
+/// The lowest free capacity slot of `shard`, or `None` when the shard is full.
+async fn free_slot(
+    tx: &mut CheckTransaction<'_>,
+    shard: i16,
+    maximum: u32,
+) -> Result<Option<i32>, ConnectionOutcome<CheckError>> {
+    let decode = |error| {
+        ConnectionOutcome::Reusable(CheckError::storage_decode_invariant(
+            "decode attempt admission response",
+            error,
+        ))
+    };
+    // A lower runtime bound counts every retained row, including slots
+    // allocated by replicas using a higher bound. A hole in the new slot
+    // interval is not proof that total shard occupancy is below the cap.
+    let occupancy = tx
+        .fetch_one(PHASE, sql::OCCUPANCY_SQL.query().bind(shard))
+        .await?;
+    let row_count: i64 = occupancy.try_get("row_count").map_err(decode)?;
+    let row_count = u64::try_from(row_count).map_err(|_| {
+        ConnectionOutcome::Reusable(CheckError::storage_invariant(
+            "attempt shard occupancy is negative",
+        ))
+    })?;
+    if !shard_admits_new_row(row_count, 0, maximum) {
+        return Ok(None);
+    }
+    let slot = tx
+        .fetch_one(
+            PHASE,
+            sql::FREE_SLOT_SQL
+                .query()
+                .bind(shard)
+                .bind(i64::from(maximum)),
+        )
+        .await?;
+    slot.try_get::<Option<i32>, _>("slot").map_err(decode)
+}
+
 async fn finish_denial(
     tx: CheckTransaction<'_>,
     denial: AttemptDenial,
@@ -340,12 +438,6 @@ async fn finish_capacity_denial(
         Err(outcome) => outcome.map(|_| denial),
     }
 }
-fn integer(value: u64) -> i64 {
-    i64::try_from(value).expect("validated policy duration fits i64")
-}
-fn millis(value: Duration) -> i64 {
-    i64::try_from(value.as_millis()).expect("validated delay fits i64")
-}
 fn delay(value: i64) -> Delay {
     Delay::new(Duration::from_millis(value.unsigned_abs()))
 }
@@ -353,14 +445,19 @@ fn completion_query<'a>(
     receipt: &'a PgAttemptReceipt,
     outcome: AttemptOutcome,
     transaction_id: Option<&'a str>,
-) -> Query<'a, Postgres, PgArguments> {
-    sqlx::query(COMPLETE_SQL)
+) -> Bound<'a> {
+    // A success applies no delay, and the statement never reads the schedule.
+    let schedule = match outcome {
+        AttemptOutcome::Success => Vec::new(),
+        AttemptOutcome::Failure | AttemptOutcome::Abandoned => row::delay_schedule(&receipt.policy),
+    };
+    sql::COMPLETE_SQL
+        .query()
         .bind(receipt.policy.fingerprint().into_bytes().to_vec())
         .bind(receipt.subject.to_vec())
         .bind(&receipt.token)
         .bind(outcome == AttemptOutcome::Success)
-        .bind(integer(receipt.policy.initial_delay().millis()))
-        .bind(integer(receipt.policy.maximum_delay().millis()))
+        .bind(schedule)
         .bind(transaction_id)
 }
 fn completion_result(
@@ -385,82 +482,4 @@ fn completion_result(
         })
 }
 
-/// Explicit integration seam for a transaction owner such as Batter.
-/// Calling this with an autocommit executor breaks application atomicity.
-/// The owner must reject stale completion, rollback on every error/cancellation,
-/// and publish application output only after acknowledged commit. Claim before
-/// application writes, then finish with their final authentication outcome in
-/// the same transaction. No await follows
-/// query decoding; transaction disposition belongs exclusively to the caller.
-pub mod low_level {
-    use super::{
-        PgAttemptClaim, PgAttemptClaimResult, PgAttemptReceipt, completion_query, completion_result,
-    };
-    use runlimit_core::attempts::{AttemptOutcome, StagedAttemptCompletion};
-    use sqlx::{Executor, Postgres, Row};
-    /// Locks and fences a live reservation before application writes. The lease
-    /// is validated after acquiring the lock, against authoritative server time.
-    /// Hold the same transaction through [`finish_in`] and final commit. An
-    /// autocommit executor produces a claim unusable in subsequent transactions.
-    /// Rolling back the savepoint containing this operation invalidates the
-    /// claim by reverting its private token rotation; releasing that savepoint
-    /// retains the lock and the claim remains valid in the outer transaction.
-    ///
-    /// # Errors
-    /// Returns database/decode failures; the transaction owner must rollback.
-    pub async fn claim_in<'e, E: Executor<'e, Database = Postgres>>(
-        executor: E,
-        mut receipt: PgAttemptReceipt,
-    ) -> Result<PgAttemptClaimResult, sqlx::Error> {
-        let row = sqlx::query("WITH locked AS MATERIALIZED (SELECT config_fingerprint,subject_key,lease_token,lease_until_ms FROM runlimit_attempts WHERE config_fingerprint=$1 AND subject_key=$2 FOR UPDATE), sampled AS MATERIALIZED (SELECT *, floor(extract(epoch FROM pg_catalog.clock_timestamp())*1000)::bigint AS now_ms FROM locked) UPDATE runlimit_attempts AS attempts SET lease_token=pg_catalog.gen_random_uuid()::text FROM sampled WHERE attempts.config_fingerprint=sampled.config_fingerprint AND attempts.subject_key=sampled.subject_key AND sampled.lease_token=$3 AND sampled.lease_until_ms>sampled.now_ms RETURNING attempts.lease_token,pg_catalog.pg_current_xact_id()::text AS transaction_id")
-            .bind(receipt.policy.fingerprint().into_bytes().to_vec()).bind(receipt.subject.to_vec()).bind(&receipt.token).fetch_optional(executor).await?;
-        let decode = |error| {
-            sqlx::Error::Decode(Box::new(crate::CheckError::storage_decode_invariant(
-                "decode attempt claim response",
-                error,
-            )))
-        };
-        match row {
-            Some(row) => {
-                receipt.token = row.try_get("lease_token").map_err(decode)?;
-                Ok(PgAttemptClaimResult::Claimed(PgAttemptClaim {
-                    receipt,
-                    transaction_id: row.try_get("transaction_id").map_err(decode)?,
-                }))
-            }
-            None => Ok(PgAttemptClaimResult::Stale),
-        }
-    }
-    /// Stages the final outcome after application checks, in the claim's exact
-    /// transaction. Time elapsed since claim does not invalidate its held lock.
-    /// A different transaction returns `Stale` without changing state. The owner
-    /// must rollback on `Stale` and publish only after acknowledged commit.
-    ///
-    /// # Errors
-    /// Returns database/decode failures; the transaction owner must rollback.
-    pub async fn finish_in<'e, E: Executor<'e, Database = Postgres>>(
-        executor: E,
-        claim: PgAttemptClaim,
-        outcome: AttemptOutcome,
-    ) -> Result<StagedAttemptCompletion, sqlx::Error> {
-        let rows = completion_query(&claim.receipt, outcome, Some(&claim.transaction_id))
-            .fetch_all(executor)
-            .await?;
-        completion_result(&rows, outcome).map_err(|error| sqlx::Error::Decode(Box::new(error)))
-    }
-    /// Stages one fenced completion in a caller-owned transaction, in one SQL statement.
-    ///
-    /// # Errors
-    /// Returns database/decode errors. The transaction owner must rollback;
-    /// an error does not authorize retrying or publishing application output.
-    pub async fn complete_in<'e, E: Executor<'e, Database = Postgres>>(
-        executor: E,
-        receipt: PgAttemptReceipt,
-        outcome: AttemptOutcome,
-    ) -> Result<StagedAttemptCompletion, sqlx::Error> {
-        let rows = completion_query(&receipt, outcome, None)
-            .fetch_all(executor)
-            .await?;
-        completion_result(&rows, outcome).map_err(|error| sqlx::Error::Decode(Box::new(error)))
-    }
-}
+pub mod low_level;

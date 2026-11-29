@@ -1,10 +1,10 @@
 //! The commands: what each reads or writes, and the report it ends with.
 
-use batter_flags_core::{FlagKey, Version};
+use batter_flags_core::FlagKey;
 use batter_flags_postgres::{
     Actor, Change, ChangeReason, Continuation, Coordination, Declaration, Earlier, Expiry,
     FlipPolicy, HistoryEntry, InvariantPolicy, KeyListing, PooledStore, Precondition, ProcessState,
-    Reference, SnapshotReport, StoreError, Stored, WriteInterrupt, WritePolicy,
+    Reference, RevisionGuard, SnapshotReport, StoreError, Stored, WriteInterrupt, WritePolicy,
 };
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::Instant};
@@ -23,7 +23,7 @@ pub(crate) enum Command {
         #[command(flatten)]
         filter: ListFilter,
     },
-    /// Shows one key; `revision` is the value `--if-revision` takes.
+    /// Shows one key and the `revision_guard` accepted by `--if-revision`.
     Show { key: String },
     /// Sets a release or mode flag to a variant.
     Set {
@@ -90,18 +90,16 @@ pub(crate) enum KillState {
 }
 
 /// What every write requires: an actor, a reason, and exactly one of
-/// `--if-revision N` or `--yes`, which [`Guard::change`] checks.
+/// `--if-revision GUARD` or `--yes`, which [`Guard::change`] checks.
 #[derive(Debug, clap::Args)]
 pub(crate) struct Guard {
     #[arg(long)]
     actor: String,
     #[arg(long)]
     reason: String,
-    /// Store-version watermark. Change the key only if its revision is at or
-    /// below N and N is at or below the store head.
-    #[arg(long)]
-    #[arg(value_name = "N")]
-    if_revision: Option<u64>,
+    /// Use the revision_guard from show: 0 for an absent key or VERSION/UUID.
+    #[arg(long, value_name = "GUARD")]
+    if_revision: Option<String>,
     /// Write whatever the key's revision is.
     #[arg(long)]
     yes: bool,
@@ -200,7 +198,7 @@ async fn execute(
                     "show",
                     Exit::Ok,
                     "ok",
-                    format!("revision {}", listing.revision.get()),
+                    format!("revision guard {}", listing.revision),
                 )
                 .with_data(listed(&listing)))
             })
@@ -334,11 +332,16 @@ impl Guard {
         let reason = ChangeReason::new(&self.reason).map_err(|_| {
             "--reason must be 1 to 1024 bytes without control characters".to_owned()
         })?;
-        let precondition = match (self.if_revision, self.yes) {
-            (Some(revision), false) => Precondition::UnchangedSince(Version::new(revision)),
+        let precondition = match (self.if_revision.as_deref(), self.yes) {
+            (Some(text), false) => {
+                let guard = text.parse::<RevisionGuard>().map_err(|_| {
+                    "--if-revision requires 0 or VERSION/UUID from the revision_guard field of show".to_owned()
+                })?;
+                Precondition::UnchangedSince(guard)
+            }
             (None, true) => Precondition::Unconditional,
             _ => {
-                return Err("pass exactly one of --if-revision N or --yes".to_owned());
+                return Err("pass exactly one of --if-revision GUARD or --yes".to_owned());
             }
         };
         Ok(Change::new(actor, reason, precondition))
@@ -402,7 +405,8 @@ fn listed(listing: &KeyListing) -> Value {
         "key": listing.key,
         "kind": listing.kind,
         "value_type": listing.value_type,
-        "revision": listing.revision.get(),
+        "revision": listing.revision.version().get(),
+        "revision_guard": listing.revision.to_string(),
         "stored": stored,
         "state": state,
         "declaration": declaration,

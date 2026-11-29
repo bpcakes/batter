@@ -8,6 +8,32 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- Breaking: guarded flags writes now require the identity of an observed
+  audit event. Replace `Precondition::UnchangedSince(version)` with
+  `Precondition::UnchangedSince(listing.revision)` after reading the key.
+  For an absent row, replace `UnchangedSince(Version::new(0))` with
+  `UnchangedSince(RevisionGuard::Initial)`. Read the display counter with
+  `listing.revision.version().get()` in place of `listing.revision.get()`.
+  Add `Refusal::RevisionHistoryMismatch` to exhaustive refusal matches.
+  Already-satisfied requests still return `Unchanged`.
+
+- Breaking: for a positive revision, replace CLI argument
+  `--if-revision "$revision"` (from `data.revision`) with
+  `--if-revision "$guard"` (from `data.revision_guard` in `show` or `list`).
+  The absent-row argument remains `--if-revision 0`. A bare positive counter
+  exits 2 with `--if-revision requires 0 or VERSION/UUID from the revision_guard field of show`.
+  A guard naming a missing event exits 3 with `data.refusal = "revision_history_mismatch"`.
+  Before running `list` or `show` under an existing catalog-read login,
+  apply the updated grant fragment. An old grant can return SQLSTATE
+  `42501` until the login has `SELECT (version, publication_id) ON flags.flag_audit`.
+
+- Breaking: a first last-good write can replace the inherited cache at a
+  lower version while the destination is still the file observed at startup.
+  Previously, opening on version 7 and later publishing version 2 could
+  replace a concurrent writer's version 8. The same sequence now keeps 8.
+  When the destination cannot be read, the pending write reports
+  `LastGoodStatus::Waiting` with `PersistFailure::Io` and retries.
+
 - Breaking: `WriteOutcome::Uncertain` carries the proposed audit identity.
   Replace `Uncertain { proposed_version, .. } => proposed_version` with
   `Uncertain { proposed_write_id, .. } => proposed_write_id.version()`.
@@ -46,6 +72,219 @@ contracts, capability facts and validation history.
   fleet reader keeps older version-only heartbeats pending. Registered flags
   operations use the pool’s effective role after reset, and unreadable rows
   are isolated during write-side invariant checks.
+
+- **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the
+  `KeyHasher` as its third argument, and the subject selector receives a
+  `SubjectDeriver` for the policy it checks instead of `&L::Policy` and
+  returns the `DerivedSubject` that `deriver.derive(material)` makes instead
+  of a `SubjectKey` (`batter-39wm.8`). Only the boundary creates a deriver,
+  with its hasher and that policy, so a protected route can no longer check
+  an unbound key, an opaque `SubjectKey::from_digest` value or a key derived
+  for another policy, which the old signature accepted and rebound. Every
+  caller previously reached the native escape hatch
+  `into_unbound_subject_key` here. The material may borrow from the
+  principal; `deriver.policy()` reads the policy.
+
+  ```rust
+  // Before:
+  HttpQuota::new(quota, policies, authenticate, move |principal, _peer, policy| {
+      hasher.hash_for(policy, principal.id()).into_unbound_subject_key()
+  })?;
+  // After:
+  HttpQuota::new(quota, policies, hasher, authenticate, |principal, _peer, subject| {
+      subject.derive(principal.id())
+  })?;
+  ```
+
+  A generic helper that calls `prepare` on a built `HttpQuota` names the new
+  higher-ranked selector bound:
+
+  ```rust
+  // Before:
+  K: Fn(&P, DirectPeer, &L::Policy) -> SubjectKey + Send + Sync + 'static,
+  // After:
+  K: for<'a> Fn(&P, DirectPeer, SubjectDeriver<'a, L::Policy>) -> DerivedSubject<'a, L::Policy>
+      + Send
+      + Sync
+      + 'static,
+  ```
+
+  Stored counters: a selector that returned
+  `hasher.hash_for(policy, material).into_unbound_subject_key()` and now
+  returns `deriver.derive(material)`, with the same secret and normalized
+  input, derives the same keys, so existing counters carry over. A selector
+  that returned some other `SubjectKey`, such as
+  `SubjectKey::from_digest(bytes)`, gets a new key once its bytes are
+  hashed, and its counters restart. A counter is named by its policy
+  fingerprint and subject key, not by its route, so with PostgreSQL storage
+  the old and new keys are separate counters wherever both are charged:
+  replicas on the old and new code during a rolling deploy, and any other
+  route or native client that charges the same policy and subject with the old
+  key. Where a subject must not regain its allowance at the cutover, stop
+  every writer that charges the affected counters, wait from the last possible
+  charge until their fixed windows expire or their GCRA buckets fully refill,
+  and resume all of them with the new derivation.
+
+  The `quota_service` example now awaits the supervisor's shutdown before
+  returning any body error, as `process_owned` does, through the shared
+  `examples/support.rs` `complete`, and imports native types through
+  `batter::runlimit::{native, memory}` only.
+
+- **Breaking:** `batter::runlimit::native_transport::http` (feature
+  `runlimit-native-http`) reexports the reorganized `runlimit-http`, so its
+  version-neutral items move out of `draft_11` to the namespace root:
+  `HeaderField`, `EncodingError`, `MAX_POLICY_NAME_LENGTH` and
+  `MAX_STRUCTURED_FIELD_INTEGER`, with no alias at the old paths. `QuotaState`
+  stays at `draft_11::QuotaState`. The new `native_transport::http::draft_12`
+  encodes the current `draft-ietf-httpapi-ratelimit-headers-12` fields and is
+  the recommended module: its `service_limit` takes an `Allowance` and states
+  only its exact available quota, so a denial has no `-12` `RateLimit` field
+  and carries `Retry-After` instead. `draft_11` keeps byte-identical output for
+  clients that still parse the expired `-11` revision. The facade's own
+  documentation example, the native transport consumer test and the
+  single-facade consumer now use `draft_12`. See the
+  [native changelog](runlimit/CHANGELOG.md) for every call shape
+  (`batter-39wm.9`).
+
+  ```rust,ignore
+  // Before:
+  use batter::runlimit::native_transport::http::draft_11::{EncodingError, HeaderField, QuotaState};
+  let (name, value) = batter::runlimit::native_transport::http::draft_11::service_limit("reads", denial)?;
+  // RateLimit: "reads";r=0;t=60
+
+  // After: shared items at the namespace root, the -12 wire format by module.
+  use batter::runlimit::native_transport::http::{EncodingError, HeaderField, draft_11::QuotaState};
+  let (name, value) = batter::runlimit::native_transport::http::draft_12::service_limit("reads", allowance)?;
+  // RateLimit: "reads";a=4
+  let retry_after = denial.retry_after().seconds(); // Retry-After: 60
+  // Clients that still parse -11 keep `draft_11::service_limit`, unchanged.
+  ```
+
+- **Breaking:** the native PostgreSQL limiters reached through
+  `batter::runlimit::postgres` and `batter_runlimit::postgres` take the schema
+  their tables live in and pin every transaction's `search_path` to it
+  (`batter-39wm.4`; details in `runlimit/CHANGELOG.md`). Pass the schema
+  `migrate` previously ran in; another schema starts from empty counters.
+  `AttemptRunner::new` passes its profile's one trusted schema itself:
+
+  ```rust
+  // Before
+  let limiter = batter::runlimit::postgres::PostgresLimiter::new(pool);
+  // After
+  use batter::runlimit::postgres::{PostgresLimiter, PostgresSchema};
+  let limiter = PostgresLimiter::new(pool, PostgresSchema::new("public")?);
+  ```
+
+  A check, cleanup or migration whose schema is missing, lacks `USAGE` or lets
+  `PUBLIC` create in it now fails closed with `InvalidSchema` before any work,
+  and `migrate` returns `runlimit_postgres::MigrateError`.
+
+  A check, an attempt admission, a cleanup or a migration whose schema is
+  missing, lacks `USAGE` or lets `PUBLIC` create in it now fails closed with
+  `InvalidSchema` before any work; `AttemptRunner` reports a refused
+  admission as `AttemptError::Admission(CheckError::InvalidSchema(_))`.
+  `migrate` returns `runlimit_postgres::MigrateError`, and each limiter
+  transaction costs one more round trip for the check and pin.
+- **Breaking:** require a validated `PgSessionTimeouts` in
+  `PgSessionProfile::new` and remove `PgSessionProfile::with_timeouts`
+  (`batter-ndpi`;
+  [ADR-010 assessment](docs/evidence/api-assessments/postgresql.md#session-profile-timeout-requirement-assessment-batter-ndpi)).
+  `PgSessionProfile` previously stored `transaction_timeouts_ms: Option<(u32, u32)>`
+  behind two constructors: the default-named five-argument `new` silently left
+  `idle_in_transaction_session_timeout` and `transaction_timeout` undeclared
+  and unverified, while `with_timeouts` enforced all four. The four server
+  timeouts now live in the opaque validated `PgSessionTimeouts` value
+  (`PgSessionTimeouts::new` for explicit bounds, `PgSessionTimeouts::disabled`
+  when all four are explicitly `0ms`, with no `Default`), and
+  `PgSessionProfile::new` takes `PgSessionTimeouts` as its fourth argument.
+  `with_timeouts` is removed without a deprecated shim. Both `PgSessionProfile`
+  and `PgSessionTimeouts` are exposed identically through `batter_sqlx`,
+  `batter::sqlx`, `batter::runledger`, and `runledger_postgres`.
+
+  **Breaking:** `runledger-tui` and the database-backed examples in
+  `runledger-postgres` and `runledger-runtime` now set a 10s idle-in-transaction
+  limit and a 60s total transaction limit. Earlier versions inherited both
+  limits from PostgreSQL startup, role or database settings. The new values
+  override tighter limits as well as longer or disabled ones.
+
+  ```sh
+  # Before, with both limits disabled, the startup schema check could succeed
+  # even when its statements took more than 60s in total.
+  runledger-tui --database-url "$DATABASE_URL"
+  cargo run -p runledger-postgres --example enqueue_job
+  cargo run -p runledger-runtime --example worker_binary
+
+  # After, the same check can time out at 60s, before the TUI opens,
+  # the example enqueues a job or the worker starts.
+  runledger-tui --database-url "$DATABASE_URL"
+  cargo run -p runledger-postgres --example enqueue_job
+  cargo run -p runledger-runtime --example worker_binary
+  ```
+
+  PostgreSQL's English server log reports `terminating connection due to
+  transaction timeout` or `terminating connection due to idle-in-transaction
+  timeout`. See the [operator guide](runledger/README.md#operator-tui).
+
+  ```rust,ignore
+  // Before: five-argument `new` left both transaction timeouts undeclared.
+  let profile = PgSessionProfile::new(
+      "login",
+      "serving",
+      vec!["application".into()],
+      Duration::from_secs(30),
+      Duration::from_secs(5),
+  )?;
+
+  // After: declare all four bounds in `PgSessionTimeouts::new`, or use
+  // `PgSessionTimeouts::disabled()` when all four are intentionally disabled.
+  let timeouts = PgSessionTimeouts::new(
+      Duration::from_secs(30),
+      Duration::from_secs(5),
+      Duration::from_secs(10),
+      Duration::from_secs(60),
+  )?;
+  let profile = PgSessionProfile::new(
+      "login",
+      "serving",
+      vec!["application".into()],
+      timeouts,
+  )?;
+
+  // Or, when all four server timeouts are explicitly disabled (`0ms`):
+  let profile = PgSessionProfile::new(
+      "login",
+      "serving",
+      vec!["application".into()],
+      PgSessionTimeouts::disabled(),
+  )?;
+  ```
+
+  ```rust,ignore
+  // Before: seven-argument `with_timeouts`.
+  let profile = PgSessionProfile::with_timeouts(
+      "login",
+      "serving",
+      vec!["application".into()],
+      Duration::from_secs(30),
+      Duration::from_secs(5),
+      Duration::from_secs(10),
+      Duration::from_secs(60),
+  )?;
+
+  // After: build `PgSessionTimeouts::new` and pass it to `PgSessionProfile::new`.
+  let timeouts = PgSessionTimeouts::new(
+      Duration::from_secs(30),
+      Duration::from_secs(5),
+      Duration::from_secs(10),
+      Duration::from_secs(60),
+  )?;
+  let profile = PgSessionProfile::new(
+      "login",
+      "serving",
+      vec!["application".into()],
+      timeouts,
+  )?;
+  ```
 
 - Add `crates/batter/tests/process_environment_ownership.rs`, which refuses a
   library read of the process environment outside the one declared seam, share

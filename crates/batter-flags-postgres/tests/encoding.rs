@@ -101,6 +101,7 @@ async fn stored_writer_vectors_validate_against_core_candidate() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn opposite_kind_reader_vectors_refuse_every_mutation_before_other_checks() {
+    let future = Some(missing_event(999));
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../batter-flags-core/tests/support/state_encoding_1.json"
     ))
@@ -123,17 +124,13 @@ async fn opposite_kind_reader_vectors_refuse_every_mutation_before_other_checks(
                 "fast_path",
                 "release",
                 "toggle",
-                set("fast_path", "on", Some(999)),
+                set("fast_path", "on", future),
             ),
             "switch" => (
                 "checkout_halt",
                 "switch",
                 "switch",
-                Write::kill(
-                    key("checkout_halt"),
-                    SwitchState::Engaged,
-                    change(Some(999)),
-                ),
+                Write::kill(key("checkout_halt"), SwitchState::Engaged, change(future)),
             ),
             _ => panic!("unexpected shared vector shape"),
         };
@@ -165,11 +162,11 @@ async fn opposite_kind_reader_vectors_refuse_every_mutation_before_other_checks(
             let outcomes = [
                 f.store.write(request.clone(), deadline()).await.unwrap(),
                 f.store
-                    .archive(Archive::new(key(key_name), change(Some(999))), deadline())
+                    .archive(Archive::new(key(key_name), change(future)), deadline())
                     .await
                     .unwrap(),
                 f.store
-                    .restore(Archive::new(key(key_name), change(Some(999))), deadline())
+                    .restore(Archive::new(key(key_name), change(future)), deadline())
                     .await
                     .unwrap(),
             ];

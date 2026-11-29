@@ -266,8 +266,7 @@ async fn run_control_plane(
                 &login,
                 &login,
                 vec!["public".into()],
-                Duration::ZERO,
-                Duration::ZERO,
+                batter::sqlx::PgSessionTimeouts::disabled(),
             )?;
             // Registered first, so the pool closes after the flags stop marker.
             let pool = batter::sqlx::pool_in(

@@ -1,4 +1,4 @@
-use crate::ValidationError;
+use crate::{ValidationError, WriteId};
 use batter_flags_core::{FlagKey, SwitchState, Toggle, Version};
 
 /// Audit actor, validated and redacted in formatting.
@@ -32,19 +32,70 @@ macro_rules! audit_text {
 audit_text!(Actor, 128);
 audit_text!(ChangeReason, 1024);
 
+/// A store watermark suitable for a conditional mutation. The numeric counter
+/// can repeat after a database restore, so a nonzero guard includes its event.
+///
+/// ```
+/// use batter_flags_postgres::RevisionGuard;
+/// let initial: RevisionGuard = "0".parse().unwrap();
+/// assert_eq!(initial, RevisionGuard::Initial);
+/// assert!("4".parse::<RevisionGuard>().is_err());
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RevisionGuard {
+    /// Require a key that has never been written.
+    Initial,
+    /// Require the audit event to exist in this history and the key to have
+    /// stayed unchanged since that event.
+    At(WriteId),
+}
+
+impl RevisionGuard {
+    /// The numeric store watermark carried by this guard.
+    pub fn version(self) -> Version {
+        match self {
+            Self::Initial => Version::new(0),
+            Self::At(write) => write.version(),
+        }
+    }
+}
+
+impl std::fmt::Display for RevisionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Initial => f.write_str("0"),
+            Self::At(write) => std::fmt::Display::fmt(write, f),
+        }
+    }
+}
+
+impl std::str::FromStr for RevisionGuard {
+    type Err = ValidationError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "0" => Ok(Self::Initial),
+            _ => text.parse().map(Self::At),
+        }
+    }
+}
+
 /// Compare against a row's last change; an absent row has version zero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Precondition {
     /// Explicitly authorize replacement regardless of the last version.
     Unconditional,
-    /// Reject a changed row, or a revision above the store head.
-    UnchangedSince(Version),
+    /// Reject a changed row, an event missing from this history, or a revision
+    /// above the store head. An already satisfied request stays unchanged.
+    /// Migration: pass `KeyListing::revision` to `Precondition::UnchangedSince`;
+    /// replace `UnchangedSince(Version::new(0))` with `UnchangedSince(RevisionGuard::Initial)`.
+    UnchangedSince(RevisionGuard),
 }
 impl Precondition {
     pub(crate) fn label(self) -> String {
         match self {
             Self::Unconditional => "unconditional".into(),
-            Self::UnchangedSince(v) => format!("unchanged_since:{}", v.get()),
+            Self::UnchangedSince(v) => format!("unchanged_since:{}", v.version().get()),
         }
     }
 }

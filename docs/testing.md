@@ -65,7 +65,7 @@ Use a focused part while developing; it does not replace a required complete run
 | `no-default-features` | Minimal core/facade, standalone outbound leaf, the shipped outbound example without dev-only reqwest features, and declared-only `batter-flags`. |
 | `doctests` | Workspace all-feature rustdoc examples, including compilation failures for invalid compositions. |
 | `consumers` | Facade feature checks, native/source-copy consumers and graph/tool controls. |
-| `runlimit` | Native default-feature tests, optimized corrupt-state regression and workspace graph checks. |
+| `runlimit` | Native default-feature tests, which include the profile-independent corrupt-state test, and workspace graph checks. |
 | `flags` | The flags store and operator command with default features, the bare `batter-flags-core` without `serde`, and the [flags workspace checker](../scripts/check_flags_workspace.py). |
 | `scripts` | Bounded process, smoke, live-runner, consumer and flags graph controls. |
 
@@ -423,9 +423,9 @@ population-wide agent-usability result.
 ## Native Runlimit workspace verification
 
 Native tests cover policy validation, bounded memory behavior, PostgreSQL
-storage and transport. The matrix includes default-feature tests and the
-optimized corrupt-state regression; graph/consumer checks reject unwanted
-dependencies. Adapter tests cover quota-before-work, authenticated attempts and
+storage and transport. The matrix includes default-feature tests, among them
+the corrupt-state test, which evaluates the same way in every build profile;
+graph/consumer checks reject unwanted dependencies. Adapter tests cover quota-before-work, authenticated attempts and
 registered expiry maintenance. See [native guidance](../runlimit/AGENTS.md).
 
 ## Enqueue-intent reconciliation
@@ -554,3 +554,10 @@ blocking writer, and registration tests for foreign, unregistered and extracted
 pool cleanup. Catalog tests compare policy/ownership ordering and first-error
 retention; compile-fail doctests reject repeated set-once policies. The existing
 encoding-1 parser cases cover member order, duplicates and missing fields.
+
+The [store revision-guard suite](../crates/batter-flags-postgres/tests/revision_guard.rs)
+and [live command tests](../crates/batter-flags-cli/tests/live_writes.rs) cover
+two database histories with the same counter. The [concurrent last-good
+tests](../crates/batter-flags/src/last_good/persist/tests/concurrent.rs) cover a
+delayed first write, replacement by rename with identical bytes, and an
+in-place change before retry.

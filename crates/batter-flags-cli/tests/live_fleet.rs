@@ -124,7 +124,7 @@ async fn an_overflowing_floor_sample_is_reported_as_unknown_not_engaged() {
         "--reason",
         "recovered",
         "--if-revision",
-        "1",
+        engaged.json()["data"]["write_id"].as_str().unwrap(),
     ]);
     assert_eq!(released.code, 0, "{released:?}");
     let warnings: Vec<String> = released.json()["warnings"]

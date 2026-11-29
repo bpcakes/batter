@@ -68,6 +68,10 @@ pub enum Refusal {
         /// Blocking builds, with presence classifications.
         builds: Vec<BlockingBuild>,
     },
+    /// The guard's counter was reused by a different event or is absent from
+    /// this history. Read the key again before choosing a new mutation.
+    /// Migration: exhaustive `Refusal` matches must handle `RevisionHistoryMismatch`.
+    RevisionHistoryMismatch,
     /// The caller's CAS revision exceeds the database head.
     RevisionAboveHead {
         /// The key's current revision, 0 for an absent row.
@@ -137,6 +141,14 @@ pub struct WriteId {
 }
 
 impl WriteId {
+    pub(crate) async fn present<'e>(
+        self,
+        executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM flags.flag_audit WHERE version = $1 AND publication_id = $2)")
+            .bind(self.version.get() as i64).bind(self.event).fetch_one(executor).await
+    }
+
     /// Counter allocated to this audit event.
     pub fn version(self) -> Version {
         self.version
