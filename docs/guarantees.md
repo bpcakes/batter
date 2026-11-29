@@ -826,16 +826,27 @@ for live supervisors and closures, plus runtime task-count observations.
 
 `ShutdownReport.managed` freezes each component's observed initialization,
 original typed native report, `ManagedDisposition`, additional failures and pending settlement at the
-end of bounded observation. `ManagedSettlement::disposition` classifies native
+end of bounded observation, after reconciling every component's retained
+prior-interruption timestamp against the coordinator's final earliest stop clock.
+`ManagedSettlement::disposition` classifies native
 settlement into one exhaustive `ManagedDisposition` (`Clean`,
-`CleanupPermittedAfterEarlierInterruptions { count }`,
-`CleanupSkippedAfterEarlierInterruptions { count }`,
-`FailedWithCleanupPermitted`, or `Unsettled`), without separate boolean methods.
+`CleanupPermittedAfterEarlierInterruptions { count, latest_at }`,
+`CleanupSkippedAfterEarlierInterruptions { count, latest_at }`,
+`FailedWithCleanupPermitted { latest_prior_interruption_at }`, or `Unsettled`),
+without separate boolean methods; `ManagedDisposition::reconcile_stop_clock`
+downgrades any disposition whose prior interruption occurred at or after an
+earlier peer stop timestamp to `Unsettled`.
 A managed component that initialized and settled into `Clean` or either
 earlier-interruption disposition completes its direct wrapper task as
 `TaskOutcome::Stopped`, keeping active `ProcessScope` child admission open
-during drain and stopping `PeriodicShutdown::SupportThroughDrain` components
-cooperatively before cleanup runs or is skipped. Wrapper abortion cannot discard the only native driver.
+during drain. `PeriodicShutdown::SupportThroughDrain` closes during drain only
+when every managed outcome also permits dependency cleanup after stop-clock
+reconciliation (`Clean`, `CleanupPermittedAfterEarlierInterruptions`, or
+`FailedWithCleanupPermitted`); under conservative
+`CleanupSkippedAfterEarlierInterruptions`, an initialized `SupportThroughDrain`
+component stays active until `forced_cancellation` (because untracked callback
+descendants remain unproved), skipping finalizers and classifying overall
+`ShutdownOutcome` as `Failed`. Wrapper abortion cannot discard the only native driver.
 Any pending settlement, native refusal of cooperative dependency release, or
 panic prevents finalizer execution. Default `batter_runledger::register_in`
 classifies historical callback interruptions through

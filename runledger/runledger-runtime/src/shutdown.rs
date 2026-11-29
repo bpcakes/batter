@@ -11,12 +11,55 @@ pub(crate) struct ShutdownSignal {
     state: Arc<Mutex<ShutdownState>>,
 }
 
+#[derive(Clone, Copy)]
+enum EnclosingClock {
+    Absent,
+    Since(tokio::time::Instant),
+}
+
+struct ShutdownRequest {
+    started_at: tokio::time::Instant,
+    enclosing: EnclosingClock,
+    cause: crate::RuntimeShutdownCause,
+}
+
 #[derive(Default)]
 struct ShutdownState {
-    request: Option<(tokio::time::Instant, crate::RuntimeShutdownCause)>,
-    enclosing_request_at: Option<tokio::time::Instant>,
+    request: Option<ShutdownRequest>,
     signal_error: Option<crate::RuntimeShutdownSignalError>,
     signal_panic: Option<crate::RuntimeShutdownSignalPanic>,
+}
+
+impl ShutdownState {
+    fn record_request(
+        &mut self,
+        started: tokio::time::Instant,
+        cause: crate::RuntimeShutdownCause,
+        enclosing: EnclosingClock,
+    ) -> tokio::time::Instant {
+        match &mut self.request {
+            Some(request) => {
+                request.started_at = request.started_at.min(started);
+                if let EnclosingClock::Since(parent_started) = enclosing {
+                    request.enclosing = match request.enclosing {
+                        EnclosingClock::Absent => EnclosingClock::Since(parent_started),
+                        EnclosingClock::Since(current) => {
+                            EnclosingClock::Since(current.min(parent_started))
+                        }
+                    };
+                }
+                request.started_at
+            }
+            None => {
+                self.request = Some(ShutdownRequest {
+                    started_at: started,
+                    enclosing,
+                    cause,
+                });
+                started
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -83,7 +126,7 @@ impl ShutdownSignal {
         };
         if state.request.is_none() {
             task_state.mark_initiating();
-            state.request = Some((tokio::time::Instant::now(), cause));
+            state.record_request(tokio::time::Instant::now(), cause, EnclosingClock::Absent);
         }
         drop(state);
         self.publish_request();
@@ -129,15 +172,10 @@ impl ShutdownSignal {
         started: tokio::time::Instant,
         cause: crate::RuntimeShutdownCause,
     ) {
-        let started = started.min(tokio::time::Instant::now());
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            match &mut state.request {
-                Some((earliest, _)) => *earliest = (*earliest).min(started),
-                None => {
-                    state.request = Some((started, cause));
-                }
-            }
+            let clamped = started.min(tokio::time::Instant::now());
+            state.record_request(clamped, cause, EnclosingClock::Absent);
         }
         self.publish_request();
     }
@@ -159,38 +197,35 @@ impl ShutdownSignal {
             .unwrap_or_else(|error| error.into_inner())
             .request
             .as_ref()
-            .map(|(instant, _)| *instant)
+            .map(|request| request.started_at)
     }
 
     pub(crate) fn enclosing_requested_at(&self) -> Option<tokio::time::Instant> {
-        self.state
+        match self
+            .state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .enclosing_request_at
+            .request
+            .as_ref()?
+            .enclosing
+        {
+            EnclosingClock::Absent => None,
+            EnclosingClock::Since(started) => Some(started),
+        }
     }
 
     pub(crate) fn request_enclosing_since(
         &self,
         started: tokio::time::Instant,
     ) -> tokio::time::Instant {
-        let started = started.min(tokio::time::Instant::now());
         let earliest = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.enclosing_request_at = Some(
-                state
-                    .enclosing_request_at
-                    .map_or(started, |current| current.min(started)),
-            );
-            match &mut state.request {
-                Some((earliest, _)) => {
-                    *earliest = (*earliest).min(started);
-                    *earliest
-                }
-                None => {
-                    state.request = Some((started, crate::RuntimeShutdownCause::Requested));
-                    started
-                }
-            }
+            let clamped = started.min(tokio::time::Instant::now());
+            state.record_request(
+                clamped,
+                crate::RuntimeShutdownCause::Requested,
+                EnclosingClock::Since(clamped),
+            )
         };
         self.publish_request();
         earliest
@@ -202,8 +237,8 @@ impl ShutdownSignal {
             .unwrap_or_else(|error| error.into_inner())
             .request
             .as_ref()
-            .map_or(crate::RuntimeShutdownCause::Requested, |(_, cause)| {
-                cause.clone()
+            .map_or(crate::RuntimeShutdownCause::Requested, |request| {
+                request.cause.clone()
             })
     }
 

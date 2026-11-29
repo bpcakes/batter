@@ -491,10 +491,12 @@ async fn shutdown_outcome_distinguishes_clean_earlier_interruptions_and_failure(
     }
 
     let count = std::num::NonZeroU64::new(2).unwrap();
+    let latest_at = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1)).await;
     for disposition in [
         ManagedDisposition::Clean,
-        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count },
-        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count },
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count, latest_at },
+        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count, latest_at },
         ManagedDisposition::Unsettled,
     ] {
         let mut supervisor = Supervisor::new(budget());

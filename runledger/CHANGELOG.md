@@ -22,10 +22,15 @@ All notable changes to this workspace are documented here.
   `RuntimeShutdownReport::classify()` remains conservative by default.
 - Reconcile callback interruptions and best-effort descendant aborts against an
   enclosing stop timestamp supplied via
-  `SupervisorShutdownHandle::request_shutdown_since`, so an interruption that
-  overlaps the parent stop before the stop request reaches Runledger is recorded
-  as a stop-time failure rather than counted solely in
-  `prior_callback_interruptions()` (`batter-32o6`).
+  `SupervisorShutdownHandle::request_shutdown_since`, sampling callback
+  timestamps under the registry lock so an interruption that overlaps the parent
+  stop before the stop request reaches Runledger is recorded as a stop-time
+  failure rather than counted in `prior_callback_interruptions()`, expose
+  `RuntimeShutdownReport::latest_prior_callback_interruption_at()` for late
+  process-wide clock tightening, and expose
+  `RuntimeShutdownReport::truncated_stop_interruptions()` when the bounded
+  pre-forwarding ring wraps across the stop boundary rather than presenting
+  evicted boundary interruptions as historical (`batter-32o6`).
 - **Breaking:** `RuntimeShutdownReport::failure()` now orders a drain-time
   `LoopJoin`, `DescendantJoin`, or `SignalPanicked` ahead of
   `RuntimeShutdownFailure::EarlierCallbackInterruptions` when `cause()` is

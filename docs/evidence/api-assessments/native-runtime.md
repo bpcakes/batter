@@ -590,16 +590,25 @@ non-clean.
 `allows_dependency_cleanup`, which permitted the contradictory `(true, false)`
 pair and lost historical-interruption counts) to one exhaustive
 `ManagedDisposition`: `Clean`,
-`CleanupPermittedAfterEarlierInterruptions { count }`,
-`CleanupSkippedAfterEarlierInterruptions { count }`,
-`FailedWithCleanupPermitted`, and `Unsettled`. `SettlementEvidence` stores
-`ManagedDisposition` directly rather than a boolean pair. A managed component
-that initialized and settled into one of the three clean-stop dispositions
-returns `Ok(ComponentExit::managed())` (`TaskOutcome::Stopped`) from its direct
-wrapper task, so active `ProcessScope` child admission stays open during drain
-and `TaskRecord::log_observation` emits `"task exit observed"` at `DEBUG` rather
+`CleanupPermittedAfterEarlierInterruptions { count, latest_at }`,
+`CleanupSkippedAfterEarlierInterruptions { count, latest_at }`,
+`FailedWithCleanupPermitted { latest_prior_interruption_at }`, and `Unsettled`.
+`SettlementEvidence` stores `ManagedDisposition` directly rather than a boolean
+pair, and `ManagedObserver` plus `managed::freeze` reconcile `latest_at` /
+`latest_prior_interruption_at` against the coordinator's final earliest stop
+clock across all managed components so a component that settled early against
+a later timestamp still downgrades to `Unsettled` if a peer component reveals
+stop began at or before its interruption. A managed component that initialized
+and settled into one of the three clean-stop dispositions returns
+`Ok(ComponentExit::managed())` (`TaskOutcome::Stopped`) from its direct wrapper
+task, so active `ProcessScope` child admission stays open during drain and
+`TaskRecord::log_observation` emits `"task exit observed"` at `DEBUG` rather
 than `"task failure observed"` at `WARN` while the managed outcome still records
-the historical interruptions.
+the historical interruptions. `PeriodicShutdown::SupportThroughDrain` closes
+during drain only when every managed outcome also permits dependency cleanup;
+under conservative `CleanupSkippedAfterEarlierInterruptions`, an initialized
+`SupportThroughDrain` component stays active until `forced_cancellation` and
+classifies overall `ShutdownOutcome` as `Failed`.
 
 Option 2 keeps `batter_runledger::register_in` conservative by default and adds
 the explicit root escape hatch
@@ -609,11 +618,13 @@ the explicit root escape hatch
 exposes a root alias (`compile_fail` doctests enforce module placement, single
 classification of a consumed `RuntimeShutdownReport`, and rejection of live
 supervisors or closures). `SupervisorShutdownHandle::request_shutdown_since`
-records the enclosing parent stop timestamp, and `TaskRegistry` reconciles any
-callback interruption or best-effort abort recorded at or after that timestamp
-into stop-time failures before report construction, preventing a handler that
-requests parent shutdown and panics in the same poll from counting as a
-historical interruption. `classify_assuming_owned_callbacks` produces
+records the enclosing parent stop timestamp inside one explicit
+`ShutdownRequest` state, and `TaskRegistry` samples `Instant::now()` under its
+state mutex and reconciles any callback interruption or best-effort abort
+recorded at or after that timestamp into stop-time failures before report
+construction, reporting `truncated_stop_interruptions()` explicitly rather than
+counting evicted boundary interruptions as historical if the bounded
+pre-forwarding ring wraps. `classify_assuming_owned_callbacks` produces
 `RuntimeSettlement::StoppedWithFailures` carrying a genuine
 `RuntimeShutdownCleanupPermit` and
 `RuntimeShutdownFailure::EarlierCallbackInterruptions { count }` only when prior

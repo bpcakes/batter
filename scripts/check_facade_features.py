@@ -601,12 +601,13 @@ def run_checked_completion_case(cargo: list[str], host: str, root_lock: bytes,
             "fn fabricate(cleanup: CleanupReport) -> ShutdownReport {\n"
             "    ShutdownReport {\n"
             "        cause: ShutdownCause::Requested,\n"
-            "        forced_cancellation: false,\n"
-            "        abort_requested: false,\n"
-            "        completed_process_tasks: 0,\n"
             "        tasks: Vec::new(),\n"
-            "        unjoined: Vec::new(),\n"
             "        managed: Vec::new(),\n"
+            "        periodic: Vec::new(),\n"
+            "        completed_process_tasks: 0,\n"
+            "        forced_cancellation: false,\n"
+            "        abort_requested: Vec::new(),\n"
+            "        unjoined: Vec::new(),\n"
             "        cleanup,\n"
             "    }\n}\nfn main() {}\n",
             ("error[E0639]", "non-exhaustive"),

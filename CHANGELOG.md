@@ -20,13 +20,16 @@ contracts, capability facts and validation history.
   leaving `(true, false)` representable and erasing whether cleanup was skipped
   or permitted after historical callback interruptions before shutdown began.
   `ManagedDisposition` (`Clean`,
-  `CleanupPermittedAfterEarlierInterruptions { count }`,
-  `CleanupSkippedAfterEarlierInterruptions { count }`,
-  `FailedWithCleanupPermitted`, `Unsettled`) replaces both trait methods
-  without deprecated shims; `SettlementEvidence` (reached through
-  `ManagedOutcome.settlement`) and `batter_runledger::NativeReport` expose
-  `disposition()` alongside retained `is_success()` and
-  `allows_dependency_cleanup()` helpers.
+  `CleanupPermittedAfterEarlierInterruptions { count, latest_at }`,
+  `CleanupSkippedAfterEarlierInterruptions { count, latest_at }`,
+  `FailedWithCleanupPermitted { latest_prior_interruption_at }`, `Unsettled`)
+  replaces both trait methods without deprecated shims; `SettlementEvidence`
+  (reached through `ManagedOutcome.settlement`) and
+  `batter_runledger::NativeReport` expose `disposition()` alongside retained
+  `is_success()` and `allows_dependency_cleanup()` helpers, and
+  `ManagedObserver` / `ShutdownReport.managed` reconcile retained
+  prior-interruption timestamps against the coordinator's final earliest stop
+  clock across all managed components (`ManagedDisposition::reconcile_stop_clock`).
 
   `batter::lifecycle::ShutdownOutcome` (`Clean(ShutdownSuccess)`,
   `CleanedUpAfterEarlierInterruptions(CleanedUpAfterEarlierInterruptions)`,
@@ -41,20 +44,21 @@ contracts, capability facts and validation history.
   dependency cleanup. `ShutdownReport` is now `#[non_exhaustive]` so external
   callers cannot fabricate a report and only coordinator-published
   `SharedShutdownReport`s can mint shutdown witnesses; callers that destructure
-  `ShutdownReport` add `..` to the pattern. Both earlier-interruption witnesses
-  also require `!forced_cancellation`, and `wait_checked`, `shutdown_checked`,
-  and `ShutdownReport::is_success` stay `Err` / `false` for both variants.
-  Default `batter::runledger::register_in` stays conservative and skips
-  registered finalizers after earlier callback interruptions; roots whose main
-  handlers, dead-letter hooks, lifecycle observers, and
-  `JobInvocation::on_end` hooks/wakers detach no shared-resource work can opt in
-  explicitly via
+  `ShutdownReport` add `..` to the pattern, and test fixtures obtain reports by
+  driving a `Supervisor` rather than writing a struct literal. Both
+  earlier-interruption witnesses also require `!forced_cancellation`, and
+  `wait_checked`, `shutdown_checked`, and `ShutdownReport::is_success` stay
+  `Err` / `false` for both variants. Default `batter::runledger::register_in`
+  stays conservative and skips registered finalizers after earlier callback
+  interruptions; roots whose main handlers, dead-letter hooks, lifecycle
+  observers, and `JobInvocation::on_end` hooks/wakers detach no shared-resource
+  work can opt in explicitly via
   `batter::runledger::low_level::register_in_assuming_owned_callbacks` (or
   `runledger_runtime::low_level::classify_assuming_owned_callbacks`).
 
   ```rust,ignore
-  // Before: two boolean trait methods on `ManagedSettlement` and exhaustive
-  // `ShutdownReport` struct patterns.
+  // Before: two boolean trait methods on `ManagedSettlement`, exhaustive
+  // `ShutdownReport` struct patterns, and test `ShutdownReport` struct literals.
   impl ManagedSettlement for AdapterReport {
       fn is_success(&self) -> bool {
           self.clean
@@ -63,22 +67,55 @@ contracts, capability facts and validation history.
           self.settled
       }
   }
-  let ShutdownReport { cause, forced_cancellation, abort_requested, completed_process_tasks, tasks, unjoined, managed, cleanup } = &*report;
+  let ShutdownReport {
+      cause,
+      tasks,
+      managed,
+      periodic,
+      completed_process_tasks,
+      forced_cancellation,
+      abort_requested,
+      unjoined,
+      cleanup,
+  } = &*report;
+  let fixture = ShutdownReport {
+      cause: ShutdownCause::Requested,
+      tasks: Vec::new(),
+      managed: Vec::new(),
+      periodic: Vec::new(),
+      completed_process_tasks: 0,
+      forced_cancellation: false,
+      abort_requested: Vec::new(),
+      unjoined: Vec::new(),
+      cleanup,
+  };
 
-  // After: one exhaustive `ManagedDisposition` preserving cleanup denials, and
-  // `..` on `#[non_exhaustive] ShutdownReport` patterns.
-  use batter::lifecycle::{ManagedDisposition, ManagedSettlement, ShutdownReport};
+  // After: one exhaustive `ManagedDisposition` preserving cleanup denials, `..`
+  // on `#[non_exhaustive] ShutdownReport` patterns, and supervisor-driven test
+  // reports.
+  use batter::lifecycle::{ManagedDisposition, ManagedSettlement, ShutdownReport, Supervisor};
 
   impl ManagedSettlement for AdapterReport {
       fn disposition(&self) -> ManagedDisposition {
           match (self.clean, self.settled) {
               (true, true) => ManagedDisposition::Clean,
-              (false, true) => ManagedDisposition::FailedWithCleanupPermitted,
+              (false, true) => ManagedDisposition::FailedWithCleanupPermitted {
+                  latest_prior_interruption_at: None,
+              },
               (_, false) => ManagedDisposition::Unsettled,
           }
       }
   }
   let ShutdownReport { cause, cleanup, .. } = &*report;
+  let mut supervisor = Supervisor::new(budget);
+  supervisor.register("fixture", |startup| async move {
+      let shutdown = startup.acknowledge_started();
+      shutdown.draining().await;
+      Ok::<_, batter::BoxError>(shutdown.stopped())
+  })?;
+  let running = supervisor.start();
+  running.status().wait_ready().await.unwrap();
+  let fixture = running.shutdown_report().await?;
   ```
 
   **Breaking:** `runledger_runtime::RuntimeShutdownReport::failure()`

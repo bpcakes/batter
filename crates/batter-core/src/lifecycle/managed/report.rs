@@ -2,7 +2,7 @@ use super::ManagedSettlement;
 use crate::{BoxError, PanicPayload, operation::Interruption};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{any::Any, fmt, num::NonZeroU64, sync::Arc};
-use tokio::{sync::watch, task::JoinError};
+use tokio::{sync::watch, task::JoinError, time::Instant};
 
 /// Exhaustive native termination and dependency-cleanup classification.
 ///
@@ -16,20 +16,30 @@ use tokio::{sync::watch, task::JoinError};
 pub enum ManagedDisposition {
     /// Complete native shutdown succeeded and dependency cleanup is permitted.
     Clean,
-    /// This stop settled cooperatively after `count` earlier callback interruptions,
-    /// and an explicit caller obligation permits dependency cleanup.
+    /// This stop settled cooperatively after `count` earlier callback interruptions
+    /// (most recently at `latest_at`), and an explicit caller obligation permits
+    /// dependency cleanup unless an enclosing component reveals an earlier stop clock.
     CleanupPermittedAfterEarlierInterruptions {
-        /// Total callback interruptions observed before shutdown began.
+        /// Total callback interruptions observed before native shutdown began.
         count: NonZeroU64,
+        /// Monotonic timestamp of the most recent prior callback interruption.
+        latest_at: Instant,
     },
-    /// This stop settled cooperatively after `count` earlier callback interruptions,
-    /// and conservative policy disqualifies dependency cleanup.
+    /// This stop settled cooperatively after `count` earlier callback interruptions
+    /// (most recently at `latest_at`), and conservative policy disqualifies dependency cleanup.
     CleanupSkippedAfterEarlierInterruptions {
-        /// Total callback interruptions observed before shutdown began.
+        /// Total callback interruptions observed before native shutdown began.
         count: NonZeroU64,
+        /// Monotonic timestamp of the most recent prior callback interruption.
+        latest_at: Instant,
     },
-    /// Native shutdown failed after cooperative termination that still permits dependency cleanup.
-    FailedWithCleanupPermitted,
+    /// Native shutdown failed after cooperative termination that permits dependency
+    /// cleanup unless `latest_prior_interruption_at` overlaps an earlier enclosing
+    /// process stop clock.
+    FailedWithCleanupPermitted {
+        /// Most recent prior callback interruption when caller policy permitted cleanup, if any.
+        latest_prior_interruption_at: Option<Instant>,
+    },
     /// Native termination could not authorize dependency cleanup.
     Unsettled,
 }
@@ -48,8 +58,38 @@ impl ManagedDisposition {
             self,
             Self::Clean
                 | Self::CleanupPermittedAfterEarlierInterruptions { .. }
-                | Self::FailedWithCleanupPermitted
+                | Self::FailedWithCleanupPermitted { .. }
         )
+    }
+
+    /// Reclassify retained prior-interruption timing against an enclosing
+    /// process stop timestamp. Any interruption at or after `stop_started`
+    /// overlapped process shutdown and downgrades to [`Self::Unsettled`].
+    #[must_use]
+    pub fn reconcile_stop_clock(self, stop_started: Instant) -> Self {
+        match self {
+            Self::Clean | Self::Unsettled => self,
+            Self::CleanupPermittedAfterEarlierInterruptions { latest_at, .. }
+            | Self::CleanupSkippedAfterEarlierInterruptions { latest_at, .. } => {
+                if latest_at >= stop_started {
+                    Self::Unsettled
+                } else {
+                    self
+                }
+            }
+            Self::FailedWithCleanupPermitted {
+                latest_prior_interruption_at: Some(latest_at),
+            } => {
+                if latest_at >= stop_started {
+                    Self::Unsettled
+                } else {
+                    self
+                }
+            }
+            Self::FailedWithCleanupPermitted {
+                latest_prior_interruption_at: None,
+            } => self,
+        }
     }
 
     /// Whether this stop itself settled cooperatively without stop-time failures.
@@ -93,10 +133,15 @@ impl SettlementEvidence {
         }
     }
 
-    /// Exhaustive termination and cleanup classification for this native report.
+    /// Exhaustive termination and cleanup classification for this native report,
+    /// reconciled against any earlier process stop clock observed by the coordinator.
     #[must_use]
     pub fn disposition(&self) -> ManagedDisposition {
         self.disposition
+    }
+
+    pub(super) fn reconcile_stop_clock(&mut self, stop_started: Instant) {
+        self.disposition = self.disposition.reconcile_stop_clock(stop_started);
     }
 
     /// Whether complete native shutdown succeeded with no earlier interruptions.
@@ -258,6 +303,12 @@ impl ManagedOutcome {
         disposition.stopped_cooperatively().then_some(disposition)
     }
 
+    pub(crate) fn reconcile_stop_clock(&mut self, stop_started: Instant) {
+        if let Some(settlement) = &mut self.settlement {
+            settlement.reconcile_stop_clock(stop_started);
+        }
+    }
+
     /// Whether dependency cleanup is permitted by the retained evidence.
     /// An initialization error may still permit cleanup after native cooperation;
     /// a panic or uncertain coordinator/native termination never does.
@@ -282,15 +333,29 @@ impl ManagedOutcome {
 
 /// Retained observation of the independently driven native component. Waiting
 /// never owns or cancels it. A runtime must remain alive to finish settlement.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ManagedObserver {
     pub(super) completion: watch::Receiver<ManagedOutcome>,
+    pub(super) shared: Arc<super::super::state::Shared>,
+}
+
+impl fmt::Debug for ManagedObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedObserver")
+            .field("completion", &self.completion)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ManagedObserver {
-    /// Snapshot without waiting or changing native ownership.
+    /// Snapshot without waiting or changing native ownership, reconciled
+    /// against the coordinator's earliest observed stop clock.
     pub fn snapshot(&self) -> ManagedOutcome {
-        self.completion.borrow().clone()
+        let mut snapshot = self.completion.borrow().clone();
+        if let Some(started) = self.shared.stop_started() {
+            snapshot.reconcile_stop_clock(started);
+        }
+        snapshot
     }
 
     /// Wait for final settlement, including after a supervisor's bounded report
@@ -299,11 +364,17 @@ impl ManagedObserver {
     pub async fn wait(&self) -> ManagedOutcome {
         let mut completion = self.completion.clone();
         loop {
-            let snapshot = completion.borrow_and_update().clone();
+            let mut snapshot = completion.borrow_and_update().clone();
             if snapshot.finished {
+                if let Some(started) = self.shared.stop_started() {
+                    snapshot.reconcile_stop_clock(started);
+                }
                 return snapshot;
             }
             if completion.changed().await.is_err() {
+                if let Some(started) = self.shared.stop_started() {
+                    snapshot.reconcile_stop_clock(started);
+                }
                 return snapshot;
             }
         }

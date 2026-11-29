@@ -25,18 +25,19 @@ pub(super) async fn freeze(
     coordinator: &super::LifecycleCoordinator,
     allowance: Duration,
 ) -> Vec<ManagedRecord> {
-    let mut records = Vec::with_capacity(observers.len());
-    for (name, observer) in observers {
+    for (_, observer) in &observers {
         observer
             .until(coordinator.shared.phase_elapsed(allowance))
             .await;
-        records.push(ManagedRecord {
+    }
+    observers
+        .into_iter()
+        .map(|(name, observer)| ManagedRecord {
             name,
             outcome: observer.snapshot(),
             observer,
-        });
-    }
-    records
+        })
+        .collect()
 }
 
 /// Native adapter evidence about all work owned by its runtime, including its
@@ -221,7 +222,10 @@ impl Registration {
         let registration = PreparedRegistration { context, factory };
         // Completion observation exists only once the supervisor driver starts.
         let (publication, completion) = tokio::sync::watch::channel(ManagedOutcome::default());
-        let observer = ManagedObserver { completion };
+        let observer = ManagedObserver {
+            completion,
+            shared: lifecycle.coordinator.shared.clone(),
+        };
         let waiter = observer.clone();
         let component = Component {
             name,

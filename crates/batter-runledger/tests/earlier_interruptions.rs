@@ -8,6 +8,7 @@ use batter_core::{
     cleanup::{CleanupBudget, CleanupOutcome, SkipReason},
     lifecycle::{ShutdownBudget, ShutdownFailure, ShutdownHandle, ShutdownOutcome, Supervisor},
     operation::OperationOwner,
+    periodic::{PeriodicPolicy, PeriodicShutdown, PeriodicStartup, register_periodic_in},
     startup::{ApplicationError, Startup},
 };
 use batter_runledger::{
@@ -149,12 +150,18 @@ async fn enqueue(pool: &sqlx::PgPool, timeout_seconds: i32) {
     .unwrap();
 }
 
+#[derive(Default)]
+struct WorkerExtras {
+    drain_observed: Option<Arc<Notify>>,
+    periodic_support: bool,
+}
+
 async fn start_worker(
     url: String,
     drain: Duration,
     handler: ScriptedHandler,
     mode: RegistrationMode,
-    drain_observed: Option<Arc<Notify>>,
+    extras: WorkerExtras,
 ) -> (batter_core::lifecycle::RunningSupervisor, sqlx::PgPool) {
     let starting = Startup::protected(
         Supervisor::new(shutdown_budget(drain)),
@@ -211,7 +218,19 @@ async fn start_worker(
                     register_in_assuming_owned_callbacks(scope, "worker", startup_ctx, prepared)?;
                 }
             }
-            if let Some(observed) = drain_observed {
+            if extras.periodic_support {
+                let policy = PeriodicPolicy::new(
+                    Duration::from_millis(200),
+                    Duration::from_millis(50),
+                    PeriodicStartup::immediate(),
+                    PeriodicShutdown::SupportThroughDrain,
+                )
+                .map_err(ApplicationError::from)?;
+                let _reader = register_periodic_in(scope, "quota.expiry", policy, |_| async {
+                    Ok::<(), batter_core::periodic::PeriodicFailure<std::io::Error>>(())
+                })?;
+            }
+            if let Some(observed) = extras.drain_observed {
                 scope
                     .registration()
                     .register("drain.probe", move |startup| async move {
@@ -351,7 +370,7 @@ async fn run_earlier_timeout_then_clean_stop(mode: RegistrationMode) {
         Duration::from_secs(5),
         handler,
         mode,
-        None,
+        WorkerExtras::default(),
     )
     .await;
 
@@ -397,6 +416,61 @@ async fn assumed_owned_callbacks_closes_pool_and_classifies_clean_stop_after_ear
 }
 
 #[tokio::test]
+async fn conservative_register_in_with_active_periodic_support_escalates_and_fails() {
+    let ephemeral = create_ephemeral_database("conservative_periodic_support")
+        .await
+        .unwrap();
+    let started = Arc::new(Notify::new());
+    let completed = Arc::new(Notify::new());
+    let handler = ScriptedHandler {
+        started: started.clone(),
+        completed: completed.clone(),
+        invocations: Arc::new(AtomicUsize::new(0)),
+        behavior: HandlerBehavior::HangFirstThenSucceed,
+    };
+
+    let (running, pool) = start_worker(
+        ephemeral.url().to_owned(),
+        Duration::from_secs(1),
+        handler,
+        RegistrationMode::Conservative,
+        WorkerExtras {
+            drain_observed: None,
+            periodic_support: true,
+        },
+    )
+    .await;
+
+    let first_started = started.notified();
+    tokio::pin!(first_started);
+    first_started.as_mut().enable();
+    enqueue(&pool, 1).await;
+    tokio::time::timeout(Duration::from_secs(10), first_started)
+        .await
+        .unwrap();
+
+    let done = completed.notified();
+    tokio::pin!(done);
+    done.as_mut().enable();
+    enqueue(&pool, 10).await;
+    tokio::time::timeout(Duration::from_secs(15), done)
+        .await
+        .unwrap();
+
+    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
+    else {
+        panic!("active SupportThroughDrain under conservative register_in must escalate and fail");
+    };
+    assert!(report.forced_cancellation);
+    assert!(!pool.is_closed());
+    assert_eq!(report.cleanup.skipped.len(), 1);
+    assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
+
+    pool.close().await;
+    ephemeral.teardown().await.unwrap();
+}
+
+#[tokio::test]
 async fn callback_interrupted_during_stop_still_skips_pool_close_with_assumed_owned_callbacks() {
     let ephemeral = create_ephemeral_database("during_stop_interruption")
         .await
@@ -416,7 +490,10 @@ async fn callback_interrupted_during_stop_still_skips_pool_close_with_assumed_ow
         Duration::from_secs(10),
         handler,
         RegistrationMode::AssumeOwnedCallbacks,
-        Some(drain_observed.clone()),
+        WorkerExtras {
+            drain_observed: Some(drain_observed.clone()),
+            periodic_support: false,
+        },
     )
     .await;
 
@@ -464,7 +541,7 @@ async fn same_poll_stop_request_and_handler_panic_skips_pool_close_in_both_modes
             Duration::from_secs(10),
             handler,
             mode,
-            None,
+            WorkerExtras::default(),
         )
         .await;
         assert!(shutdown.set(running.handle()).is_ok());

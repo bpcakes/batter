@@ -23,6 +23,7 @@ mod callbacks;
 mod report;
 mod task_set;
 use callbacks::CallbackHistory;
+pub(crate) use callbacks::{CallbackObservations, PriorInterruptions};
 pub(crate) use report::RuntimeShutdownObservations;
 pub use report::{
     RuntimeCallbackFailure, RuntimeCleanSettlement, RuntimeLoopRecord, RuntimeSettlement,
@@ -281,11 +282,11 @@ impl TaskRegistry {
         }
     }
     pub(crate) fn record_callback(&self, failure: RuntimeCallbackFailure) {
-        let now = tokio::time::Instant::now();
         let mut state = self.0.state.lock().expect("task registry is not poisoned");
         let Some(shutdown) = &state.shutdown else {
             return;
         };
+        let now = tokio::time::Instant::now();
         let stopping = shutdown.is_requested();
         state.callbacks.record_callback(stopping, now, failure);
     }
@@ -667,7 +668,7 @@ impl TaskRegistry {
 
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> (Vec<RuntimeTaskRecord>, Vec<UnsettledRuntimeTask>) {
-        let (descendants, pending, _, _) = self.settlement_snapshot(None);
+        let (descendants, pending, _) = self.settlement_snapshot(None);
         (descendants, pending)
     }
 
@@ -677,8 +678,7 @@ impl TaskRegistry {
     ) -> (
         Vec<RuntimeTaskRecord>,
         Vec<UnsettledRuntimeTask>,
-        Vec<RuntimeCallbackFailure>,
-        u64,
+        CallbackObservations,
     ) {
         self.collect(true);
         let state = self.0.state.lock().expect("task registry is not poisoned");
@@ -691,15 +691,10 @@ impl TaskRegistry {
                 abort_requested: entry.aborted,
             })
             .collect();
-        let reconciled = state
+        let (descendants, observations) = state
             .callbacks
             .reconcile(enclosing_stop_started, &state.records);
-        (
-            reconciled.descendants,
-            pending,
-            reconciled.callback_failures,
-            reconciled.prior_callback_interruptions,
-        )
+        (descendants, pending, observations)
     }
 }
 

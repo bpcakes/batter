@@ -1,4 +1,4 @@
-use super::{RuntimeTaskRecord, UnsettledRuntimeTask};
+use super::{CallbackObservations, PriorInterruptions, RuntimeTaskRecord, UnsettledRuntimeTask};
 
 /// A handler, observer or hook interrupted by native timeout, panic or lease
 /// maintenance handling. A completed handler result rejected by deadline or
@@ -46,7 +46,12 @@ use crate::{RuntimeError, RuntimeLoopExit, RuntimeShutdownSignalError};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::{task::JoinError, time::Instant};
 
+mod classified;
 mod failure;
+pub use classified::{
+    RuntimeCleanSettlement, RuntimeSettlement, RuntimeShutdownCleanupPermit,
+    RuntimeStoppedWithFailures, RuntimeUnsettled,
+};
 pub use failure::RuntimeShutdownFailure;
 
 /// Validated graceful and abort/join intervals. Both consume one first-stop clock.
@@ -240,172 +245,6 @@ impl RuntimeShutdownSettlement {
     }
 }
 
-/// The consuming, report-derived classification of shutdown and cleanup authority.
-///
-/// Match all three outcomes at the application shutdown boundary. The distinct,
-/// opaque payloads cannot be constructed, relabeled, or separated from their
-/// evidence by downstream code. Only the two cleanup-safe payloads can yield a
-/// permit, and doing so consumes the payload. Neither reports nor payloads clone.
-///
-/// ```compile_fail
-/// use runledger_runtime::{RuntimeSettlement, RuntimeStoppedWithFailures};
-/// fn relabel(failed: RuntimeStoppedWithFailures) -> RuntimeSettlement {
-///     RuntimeSettlement::Clean(failed)
-/// }
-/// ```
-#[derive(Debug)]
-#[must_use = "match the settlement before releasing dependencies or choosing process status"]
-pub enum RuntimeSettlement {
-    /// Shutdown succeeded and dependency cleanup is permitted.
-    Clean(RuntimeCleanSettlement),
-    /// Shutdown failed, but dependency cleanup is permitted.
-    StoppedWithFailures(RuntimeStoppedWithFailures),
-    /// Cleanup cannot be proven safe. Tracked tasks may all have joined, but an
-    /// earlier interrupted callback can have left untracked application children.
-    Unsettled(RuntimeUnsettled),
-}
-
-impl RuntimeSettlement {
-    /// Retained evidence for diagnostics. Borrowing cannot reclassify the report
-    /// or issue additional permits.
-    pub fn report(&self) -> &RuntimeShutdownReport {
-        match self {
-            Self::Clean(outcome) => outcome.report(),
-            Self::StoppedWithFailures(outcome) => outcome.report(),
-            Self::Unsettled(outcome) => outcome.report(),
-        }
-    }
-}
-
-/// Proof of successful shutdown, with one owned cleanup capability.
-///
-/// ```compile_fail
-/// use runledger_runtime::RuntimeCleanSettlement;
-/// fn extract_twice(clean: RuntimeCleanSettlement) {
-///     let first = clean.into_cleanup_permit();
-///     let second = clean.into_cleanup_permit();
-/// }
-/// ```
-///
-/// ```compile_fail
-/// use runledger_runtime::{RuntimeCleanSettlement, RuntimeShutdownReport, RuntimeShutdownCleanupPermit};
-/// fn forge(report: RuntimeShutdownReport, cleanup: RuntimeShutdownCleanupPermit) -> RuntimeCleanSettlement {
-///     RuntimeCleanSettlement { report, cleanup }
-/// }
-/// ```
-#[derive(Debug)]
-#[must_use = "consume the clean settlement at the dependency cleanup boundary"]
-pub struct RuntimeCleanSettlement {
-    report: RuntimeShutdownReport,
-    cleanup: RuntimeShutdownCleanupPermit,
-}
-
-impl RuntimeCleanSettlement {
-    pub fn report(&self) -> &RuntimeShutdownReport {
-        &self.report
-    }
-
-    /// Transfer the sole cleanup capability for this report to an application
-    /// adapter. Inspect or log the borrowed evidence before consuming this value.
-    pub fn into_cleanup_permit(self) -> RuntimeShutdownCleanupPermit {
-        self.cleanup
-    }
-}
-
-/// A failed shutdown whose dependency cleanup has nevertheless been proven safe.
-///
-/// ```compile_fail
-/// use runledger_runtime::RuntimeStoppedWithFailures;
-/// fn duplicate(stopped: RuntimeStoppedWithFailures) {
-///     let copy = stopped.clone();
-/// }
-/// ```
-#[derive(Debug)]
-#[must_use = "retain the failure and consume the cleanup capability"]
-pub struct RuntimeStoppedWithFailures {
-    report: RuntimeShutdownReport,
-    failure: RuntimeShutdownFailure,
-    cleanup: RuntimeShutdownCleanupPermit,
-}
-
-impl RuntimeStoppedWithFailures {
-    pub fn report(&self) -> &RuntimeShutdownReport {
-        &self.report
-    }
-
-    /// The primary process failure; inspect the report for all retained evidence.
-    #[must_use]
-    pub fn failure(&self) -> &RuntimeShutdownFailure {
-        &self.failure
-    }
-
-    /// Consume this outcome into its cleanup authority and process failure.
-    /// The required failure cannot be lost through a success-shaped return value.
-    pub fn into_parts(self) -> (RuntimeShutdownCleanupPermit, RuntimeShutdownFailure) {
-        (self.cleanup, self.failure)
-    }
-}
-
-/// Evidence insufficient to authorize dependency cleanup. No operation on this
-/// payload yields a cleanup permit or an owned report that could be reclassified.
-///
-/// ```compile_fail
-/// use runledger_runtime::RuntimeUnsettled;
-/// fn release(outcome: RuntimeUnsettled) {
-///     let permit = outcome.into_cleanup_permit();
-/// }
-/// ```
-#[derive(Debug)]
-#[must_use = "inspect the unsettled evidence and retain dependencies"]
-pub struct RuntimeUnsettled {
-    report: RuntimeShutdownReport,
-    failure: RuntimeShutdownFailure,
-}
-
-impl RuntimeUnsettled {
-    pub fn report(&self) -> &RuntimeShutdownReport {
-        &self.report
-    }
-
-    #[must_use]
-    pub fn failure(&self) -> &RuntimeShutdownFailure {
-        &self.failure
-    }
-
-    /// Consume the evidence into its primary process failure, without authorizing
-    /// dependency cleanup.
-    #[must_use]
-    pub fn into_failure(self) -> RuntimeShutdownFailure {
-        self.failure
-    }
-}
-
-/// An externally unforgeable capability to release dependencies after shutdown.
-///
-/// Values originate only from consuming [`RuntimeShutdownReport::classify`]
-/// and extracting a cleanup-safe outcome. This type is neither `Clone` nor
-/// `Copy`. An application cleanup adapter must require and consume the permit.
-/// The permit proves this runtime's settlement; it does not identify a pool,
-/// prove other runtimes stopped, or prevent direct calls to external resources.
-///
-/// ```compile_fail
-/// use runledger_runtime::RuntimeShutdownCleanupPermit;
-///
-/// let _ = RuntimeShutdownCleanupPermit { _private: () };
-/// ```
-///
-/// ```compile_fail
-/// use runledger_runtime::RuntimeShutdownCleanupPermit;
-/// fn duplicate(permit: RuntimeShutdownCleanupPermit) {
-///     let copy = permit.clone();
-/// }
-/// ```
-#[derive(Debug)]
-#[must_use = "pass the cleanup permit to the dependency-release boundary"]
-pub struct RuntimeShutdownCleanupPermit {
-    _private: (),
-}
-
 /// Bounded native settlement evidence, explicitly partial when interrupted.
 /// This is an internal report, not
 /// a wire payload. Retains every loop outcome and descendant failure observed in
@@ -419,11 +258,13 @@ pub struct RuntimeShutdownReport {
     observations: RuntimeShutdownObservations,
     /// Callback interruptions observed after stopping began, with every cause retained.
     callback_failures: Vec<RuntimeCallbackFailure>,
-    /// Earlier handler/observer/hook interruption facts, not unique callbacks.
-    /// One callback can contribute several observed causes. This count bounds
-    /// retained history; it never expires and permanently disqualifies cooperative
-    /// cleanup for this runtime instance.
-    prior_callback_interruptions: u64,
+    /// Earlier handler/observer/hook interruption count and latest monotonic
+    /// timestamp. This count never expires and permanently disqualifies
+    /// cooperative cleanup on [`Self::classify`].
+    prior_interruptions: Option<PriorInterruptions>,
+    /// Stop-time callback or best-effort-abort interruptions evicted from the
+    /// bounded pre-forwarding ring before an enclosing stop timestamp arrived.
+    truncated_stop_interruptions: u64,
 }
 
 /// Owner-held observations shared by every report path. Requiring the bundle
@@ -451,7 +292,7 @@ impl RuntimeShutdownObservations {
 
 impl RuntimeShutdownReport {
     pub(crate) fn unavailable(shutdown: &crate::shutdown::ShutdownSignal) -> Self {
-        Self::new(
+        Self::from_observations(
             shutdown.cause(),
             Vec::new(),
             Vec::new(),
@@ -459,11 +300,31 @@ impl RuntimeShutdownReport {
                 unjoined: Vec::new(),
             },
             RuntimeShutdownObservations::from_shutdown(shutdown, None),
-            Vec::new(),
-            0,
+            CallbackObservations::default(),
         )
     }
 
+    pub(crate) fn from_observations(
+        cause: RuntimeShutdownCause,
+        loops: Vec<RuntimeLoopRecord>,
+        descendants: Vec<RuntimeTaskRecord>,
+        settlement: RuntimeShutdownSettlement,
+        observations: RuntimeShutdownObservations,
+        callbacks: CallbackObservations,
+    ) -> Self {
+        Self {
+            cause,
+            loops,
+            descendants,
+            settlement,
+            observations,
+            callback_failures: callbacks.callback_failures,
+            prior_interruptions: callbacks.prior,
+            truncated_stop_interruptions: callbacks.truncated_stop_interruptions,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(
         cause: RuntimeShutdownCause,
         loops: Vec<RuntimeLoopRecord>,
@@ -480,7 +341,13 @@ impl RuntimeShutdownReport {
             settlement,
             observations,
             callback_failures,
-            prior_callback_interruptions,
+            prior_interruptions: std::num::NonZeroU64::new(prior_callback_interruptions).map(
+                |count| PriorInterruptions {
+                    count,
+                    latest_at: Instant::now(),
+                },
+            ),
+            truncated_stop_interruptions: 0,
         }
     }
 
@@ -564,7 +431,31 @@ impl RuntimeShutdownReport {
     /// Number of callback interruptions observed before shutdown began.
     #[must_use]
     pub fn prior_callback_interruptions(&self) -> u64 {
-        self.prior_callback_interruptions
+        self.prior_interruptions
+            .map_or(0, |prior| prior.count.get())
+    }
+
+    /// Monotonic timestamp of the most recent prior callback or best-effort
+    /// descendant-abort interruption, when [`Self::prior_callback_interruptions`]
+    /// is nonzero.
+    ///
+    /// Enclosing supervisors use this to recheck historical classification if
+    /// another component later reveals an earlier process-wide stop timestamp.
+    #[must_use]
+    pub fn latest_prior_callback_interruption_at(&self) -> Option<Instant> {
+        self.prior_interruptions.map(|prior| prior.latest_at)
+    }
+
+    /// Stop-time callback or best-effort-abort interruptions evicted from the
+    /// bounded pre-forwarding ring before an enclosing stop timestamp reached
+    /// this supervisor.
+    ///
+    /// Evicted boundary interruptions are reported here rather than counted in
+    /// [`Self::prior_callback_interruptions`], and always disqualify dependency
+    /// cleanup.
+    #[must_use]
+    pub fn truncated_stop_interruptions(&self) -> u64 {
+        self.truncated_stop_interruptions
     }
 
     /// Consume this report into the single authoritative shutdown outcome.
@@ -671,7 +562,15 @@ impl RuntimeShutdownReport {
                 .settlement_failure()
                 .or_else(|| self.triggering_failure()),
         };
-        during_stop.or_else(|| self.earlier_callback_failure())
+        during_stop
+            .or_else(|| {
+                (self.truncated_stop_interruptions > 0).then_some(
+                    RuntimeShutdownFailure::CallbackInterrupted {
+                        callback: "truncated_stop_history",
+                    },
+                )
+            })
+            .or_else(|| self.earlier_callback_failure())
     }
 
     /// A loop or descendant outcome that was itself a failure, independent of
@@ -765,9 +664,9 @@ impl RuntimeShutdownReport {
     }
 
     fn earlier_callback_failure(&self) -> Option<RuntimeShutdownFailure> {
-        (self.prior_callback_interruptions > 0).then_some(
-            RuntimeShutdownFailure::EarlierCallbackInterruptions {
-                count: self.prior_callback_interruptions,
+        self.prior_interruptions.map(
+            |prior| RuntimeShutdownFailure::EarlierCallbackInterruptions {
+                count: prior.count.get(),
             },
         )
     }
@@ -801,8 +700,9 @@ impl RuntimeShutdownReport {
 
     fn permits_cleanup_under(&self, policy: PriorInterruptionsPolicy) -> bool {
         (matches!(policy, PriorInterruptionsPolicy::AssumeOwnedCallbacks)
-            || self.prior_callback_interruptions == 0)
+            || self.prior_interruptions.is_none())
             && self.callback_failures.is_empty()
+            && self.truncated_stop_interruptions == 0
             && self.signal_panic().is_none()
             && matches!(
                 self.settlement,
@@ -832,7 +732,11 @@ impl std::fmt::Debug for RuntimeShutdownReport {
             .field("callback_failures", &self.callback_failures)
             .field(
                 "prior_callback_interruptions",
-                &self.prior_callback_interruptions,
+                &self.prior_callback_interruptions(),
+            )
+            .field(
+                "truncated_stop_interruptions",
+                &self.truncated_stop_interruptions,
             )
             .finish()
     }

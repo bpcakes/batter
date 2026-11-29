@@ -1,5 +1,5 @@
-//! Exhaustive `ShutdownOutcome` classification and conservative vs assumed
-//! callback-ownership cleanup behavior.
+//! Exhaustive `ShutdownOutcome` classification, conservative vs assumed
+//! callback-ownership cleanup, and late process stop-clock reconciliation.
 #![deny(unused_must_use)]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
@@ -21,15 +21,16 @@ use batter_core::{
 };
 use std::{
     fmt,
-    future::pending,
+    future::{pending, poll_fn},
     num::NonZeroU64,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::Instant};
 use tracing_subscriber::prelude::*;
 
 struct Dispositions(ManagedDisposition);
@@ -148,7 +149,10 @@ fn register_managed_disposition(
 #[tokio::test(start_paused = true)]
 async fn conservative_earlier_interruptions_skip_cleanup_and_classify_across_every_surface() {
     let count = NonZeroU64::new(3).unwrap();
-    let disposition = ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count };
+    let latest_at = Instant::now();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let disposition =
+        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count, latest_at };
 
     let mut supervisor = Supervisor::new(shutdown_budget());
     register_managed_disposition(&mut supervisor, "worker", disposition);
@@ -211,7 +215,10 @@ async fn conservative_earlier_interruptions_skip_cleanup_and_classify_across_eve
 #[tokio::test(start_paused = true)]
 async fn permitted_earlier_interruptions_run_lifo_cleanup_stop_support_early_and_report_coverage() {
     let count = NonZeroU64::new(2).unwrap();
-    let disposition = ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count };
+    let latest_at = Instant::now();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let disposition =
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count, latest_at };
     let order = Arc::new(Mutex::new(Vec::new()));
 
     let process = Supervisor::new(shutdown_budget());
@@ -289,10 +296,198 @@ async fn permitted_earlier_interruptions_run_lifo_cleanup_stop_support_early_and
 }
 
 #[tokio::test(start_paused = true)]
+async fn conservative_earlier_interruptions_keep_periodic_support_running_until_forced_cancel() {
+    let count = NonZeroU64::new(1).unwrap();
+    let latest_at = Instant::now();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let disposition =
+        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count, latest_at };
+    let closed = Arc::new(AtomicBool::new(false));
+    let closing = closed.clone();
+
+    let process = Supervisor::new(shutdown_budget());
+    let status = process.status();
+    let startup = Startup::protected(process, context(), cleanup_budget(), async move |scope| {
+        scope
+            .reserve_cleanup("postgres.pool")?
+            .register(move || async move {
+                closing.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+        let policy = PeriodicPolicy::new(
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            PeriodicStartup::immediate(),
+            PeriodicShutdown::SupportThroughDrain,
+        )?;
+        let _reader = register_periodic_in(scope, "quota.expiry", policy, |_| async {
+            Ok::<(), batter_core::periodic::PeriodicFailure<std::io::Error>>(())
+        })?;
+        scope
+            .registration()
+            .register_managed("worker", context(), move |_| {
+                let (stop, stopped) = oneshot::channel();
+                let mut stop = Some(stop);
+                Ok(ManagedComponent::new(
+                    async { Ok(()) },
+                    pending(),
+                    move |started| {
+                        if let Some(stop) = stop.take() {
+                            let _ = stop.send(());
+                        }
+                        started
+                    },
+                    async move {
+                        let _ = stopped.await;
+                        Dispositions(disposition)
+                    },
+                ))
+            })?;
+        Ok::<(), batter_core::startup::ApplicationError>(())
+    });
+
+    let running = startup.start().finish().await.unwrap();
+    status.wait_ready().await.unwrap();
+    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
+    else {
+        panic!("active SupportThroughDrain under conservative skip must escalate and fail");
+    };
+    assert!(report.forced_cancellation);
+    assert!(!closed.load(Ordering::SeqCst));
+    assert_eq!(report.cleanup.skipped.len(), 1);
+    assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
+}
+
+async fn assert_peer_stop_clock_reclassifies(
+    disposition_at_t2: ManagedDisposition,
+    t1_peer_stop: Instant,
+) {
+    let mut supervisor = Supervisor::new(shutdown_budget());
+    let a_stopped = Arc::new(AtomicBool::new(false));
+    let a_stopped_poll = a_stopped.clone();
+    let a_settled = Arc::new(AtomicBool::new(false));
+    let a_settled_set = a_settled.clone();
+    let a_settled_check = a_settled.clone();
+
+    supervisor
+        .register_managed("worker_a", context(), move |_| {
+            Ok(ManagedComponent::new(
+                async { Ok(()) },
+                pending(),
+                move |started| {
+                    a_stopped.store(true, Ordering::SeqCst);
+                    started
+                },
+                poll_fn(move |_| {
+                    if a_stopped_poll.load(Ordering::SeqCst) {
+                        a_settled_set.store(true, Ordering::SeqCst);
+                        Poll::Ready(Dispositions(disposition_at_t2))
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            ))
+        })
+        .unwrap();
+
+    supervisor
+        .register_managed("worker_b", context(), move |_| {
+            let (stop, stopped) = oneshot::channel();
+            let mut stop = Some(stop);
+            Ok(ManagedComponent::new(
+                async { Ok(()) },
+                pending(),
+                move |_started| {
+                    assert!(
+                        a_settled_check.load(Ordering::SeqCst),
+                        "worker_a must settle before worker_b tightens the clock"
+                    );
+                    if let Some(stop) = stop.take() {
+                        let _ = stop.send(());
+                    }
+                    t1_peer_stop
+                },
+                async move {
+                    let _ = stopped.await;
+                    Dispositions(ManagedDisposition::Clean)
+                },
+            ))
+        })
+        .unwrap();
+
+    let closed = Arc::new(AtomicBool::new(false));
+    let closing = closed.clone();
+    supervisor
+        .on_cleanup("postgres.pool", move || async move {
+            closing.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+
+    let running = supervisor.start();
+    running.status().wait_ready().await.unwrap();
+    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
+    else {
+        panic!("interruption overlapping tightened process clock must fail shutdown");
+    };
+    assert!(!closed.load(Ordering::SeqCst));
+    assert_eq!(report.cleanup.skipped.len(), 1);
+    assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
+    assert_eq!(
+        report.managed[0]
+            .outcome
+            .settlement
+            .as_ref()
+            .unwrap()
+            .disposition(),
+        ManagedDisposition::Unsettled
+    );
+    assert_eq!(
+        report.managed[0]
+            .observer
+            .snapshot()
+            .settlement
+            .as_ref()
+            .unwrap()
+            .disposition(),
+        ManagedDisposition::Unsettled
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn earlier_peer_stop_clock_reclassifies_settled_component_and_skips_cleanup() {
+    let count = NonZeroU64::new(1).unwrap();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let t1_peer_stop = Instant::now();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let t2_interrupted = Instant::now();
+    tokio::time::advance(Duration::from_millis(10)).await;
+
+    for disposition_at_t2 in [
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions {
+            count,
+            latest_at: t2_interrupted,
+        },
+        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions {
+            count,
+            latest_at: t2_interrupted,
+        },
+        ManagedDisposition::FailedWithCleanupPermitted {
+            latest_prior_interruption_at: Some(t2_interrupted),
+        },
+    ] {
+        assert_peer_stop_clock_reclassifies(disposition_at_t2, t1_peer_stop).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_cleanup_or_sibling_failure_after_earlier_interruptions_remains_failed() {
     let count = NonZeroU64::new(1).unwrap();
-    let permitted = ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count };
-    let skipped = ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count };
+    let latest_at = Instant::now();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let permitted =
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count, latest_at };
+    let skipped = ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count, latest_at };
 
     // 1. Permitted cleanup runs, and a finalizer returns an error -> Failed.
     let mut failing_cleanup = Supervisor::new(shutdown_budget());
@@ -335,6 +530,7 @@ async fn failed_cleanup_or_sibling_failure_after_earlier_interruptions_remains_f
         "worker_b",
         ManagedDisposition::CleanupSkippedAfterEarlierInterruptions {
             count: NonZeroU64::new(4).unwrap(),
+            latest_at,
         },
     );
     let closed = Arc::new(AtomicBool::new(false));
@@ -359,9 +555,11 @@ async fn failed_cleanup_or_sibling_failure_after_earlier_interruptions_remains_f
 #[tokio::test(start_paused = true)]
 async fn forced_cancellation_excludes_earlier_interruption_witnesses() {
     let count = NonZeroU64::new(2).unwrap();
+    let latest_at = Instant::now();
+    tokio::time::advance(Duration::from_millis(10)).await;
     for disposition in [
-        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count },
-        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count },
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count, latest_at },
+        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count, latest_at },
     ] {
         let mut supervisor = Supervisor::new(shutdown_budget());
         register_managed_disposition(&mut supervisor, "worker", disposition);
@@ -386,6 +584,8 @@ async fn forced_cancellation_excludes_earlier_interruption_witnesses() {
 #[tokio::test(start_paused = true)]
 async fn draining_finite_work_can_still_admit_descendants_after_managed_earlier_interruptions() {
     let count = NonZeroU64::new(1).unwrap();
+    let latest_at = Instant::now();
+    tokio::time::advance(Duration::from_millis(10)).await;
     let (worker_observed_tx, worker_observed_rx) = oneshot::channel();
     let worker_events = Arc::new(Mutex::new(Vec::new()));
     let dispatch = test_dispatch::new(tracing_subscriber::registry().with(TaskObservationLayer {
@@ -399,7 +599,7 @@ async fn draining_finite_work_can_still_admit_descendants_after_managed_earlier_
     register_managed_disposition(
         &mut supervisor,
         "worker",
-        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count },
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count, latest_at },
     );
     let process = supervisor.process_handle().unwrap();
     let running = tracing::dispatcher::with_default(&dispatch, || supervisor.start());

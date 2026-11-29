@@ -23,7 +23,9 @@ use std::num::NonZeroU64;
 /// can mint [`super::ShutdownSuccess`] or [`super::ShutdownOutcome`] witnesses.
 ///
 /// Migration: `ShutdownReport` is now `#[non_exhaustive]`; replace exhaustive
-/// struct patterns with `ShutdownReport { cause, .. }`.
+/// struct patterns with `ShutdownReport { cause, .. }`, and obtain test reports
+/// by driving a [`super::Supervisor`] (`run_until` or `shutdown_report`) rather
+/// than constructing a `ShutdownReport` literal.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -124,15 +126,21 @@ impl ShutdownReport {
         for record in managed {
             match record.outcome.clean_stop_disposition() {
                 Some(ManagedDisposition::Clean) => {}
-                Some(ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count }) => {
+                Some(ManagedDisposition::CleanupPermittedAfterEarlierInterruptions {
+                    count,
+                    ..
+                }) => {
                     earlier_interruptions = earlier_interruptions.saturating_add(count.get());
                 }
-                Some(ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count }) => {
+                Some(ManagedDisposition::CleanupSkippedAfterEarlierInterruptions {
+                    count, ..
+                }) => {
                     earlier_interruptions = earlier_interruptions.saturating_add(count.get());
                     any_skipped_policy = true;
                 }
                 Some(
-                    ManagedDisposition::FailedWithCleanupPermitted | ManagedDisposition::Unsettled,
+                    ManagedDisposition::FailedWithCleanupPermitted { .. }
+                    | ManagedDisposition::Unsettled,
                 )
                 | None => return ReportClassification::Failed,
             }

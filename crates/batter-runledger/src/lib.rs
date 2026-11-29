@@ -223,30 +223,45 @@ impl NativeReport {
     /// from [`Self::settlement`] without rescanning the report's task lists.
     #[must_use]
     pub fn disposition(&self) -> ManagedDisposition {
+        let report = self.settlement.report();
+        let latest_prior_interruption_at = report.latest_prior_callback_interruption_at();
         match &self.settlement {
             RuntimeSettlement::Clean(_) => ManagedDisposition::Clean,
             RuntimeSettlement::StoppedWithFailures(stopped) => {
-                match (stopped.report().cause(), stopped.failure()) {
+                match (report.cause(), stopped.failure()) {
                     (
                         RuntimeShutdownCause::Requested,
                         RuntimeShutdownFailure::EarlierCallbackInterruptions { count },
-                    ) => NonZeroU64::new(*count).map_or(
-                        ManagedDisposition::FailedWithCleanupPermitted,
-                        |count| ManagedDisposition::CleanupPermittedAfterEarlierInterruptions {
-                            count,
+                    ) => match (NonZeroU64::new(*count), latest_prior_interruption_at) {
+                        (Some(count), Some(latest_at)) => {
+                            ManagedDisposition::CleanupPermittedAfterEarlierInterruptions {
+                                count,
+                                latest_at,
+                            }
+                        }
+                        _ => ManagedDisposition::FailedWithCleanupPermitted {
+                            latest_prior_interruption_at,
                         },
-                    ),
-                    _ => ManagedDisposition::FailedWithCleanupPermitted,
+                    },
+                    _ => ManagedDisposition::FailedWithCleanupPermitted {
+                        latest_prior_interruption_at,
+                    },
                 }
             }
             RuntimeSettlement::Unsettled(unsettled) => {
-                match (unsettled.report().cause(), unsettled.failure()) {
+                match (report.cause(), unsettled.failure()) {
                     (
                         RuntimeShutdownCause::Requested,
                         RuntimeShutdownFailure::EarlierCallbackInterruptions { count },
-                    ) => NonZeroU64::new(*count).map_or(ManagedDisposition::Unsettled, |count| {
-                        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count }
-                    }),
+                    ) => match (NonZeroU64::new(*count), latest_prior_interruption_at) {
+                        (Some(count), Some(latest_at)) => {
+                            ManagedDisposition::CleanupSkippedAfterEarlierInterruptions {
+                                count,
+                                latest_at,
+                            }
+                        }
+                        _ => ManagedDisposition::Unsettled,
+                    },
                     _ => ManagedDisposition::Unsettled,
                 }
             }
