@@ -1,0 +1,1 @@
+{"v":1,"id":"01a2274a-1331-7910-8012-f3e74b123ef9","replica":"f33172a6","deps":["01a22749-b980-7687-b37e-3aaf8f681652"],"actor":{"agent":"human"},"op":"claim","issue":"01a22746-0752-76ea-8da0-3c67cc0e2ff9","data":{"mode":"online","generation":1},"where":{"branch":"worktree/rapid-stone-79f6","commit":"eb40a16c8cff092dac9e6106da045f2951f6757f"}}
