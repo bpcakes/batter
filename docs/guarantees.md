@@ -862,7 +862,7 @@ yields `RuntimeSettlement::StoppedWithFailures` carrying a cleanup permit and
 (`CleanupPermittedAfterEarlierInterruptions`) only when those prior
 interruptions strictly preceded the enclosing stop timestamp and are the sole
 cleanup blocker; callbacks or best-effort aborts at or after the enclosing stop
-timestamp (forwarded via `SupervisorShutdownHandle::request_shutdown_since`),
+timestamp (forwarded via `runledger_runtime::SupervisorShutdown::request_shutdown_since`),
 signal panics, failed loop or descendant joins, abort timeouts and interrupted
 settlement still deny cleanup (`Unsettled`), whereas cooperatively joined
 failures (such as a joined signal error, a sibling component returning an error

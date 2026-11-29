@@ -164,9 +164,14 @@ impl ShutdownSignal {
     }
 
     pub(crate) fn request_with(&self, cause: crate::RuntimeShutdownCause) {
-        self.request_since(tokio::time::Instant::now(), cause);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.record_request(tokio::time::Instant::now(), cause, EnclosingClock::Absent);
+        }
+        self.publish_request();
     }
 
+    #[cfg(test)]
     pub(crate) fn request_since(
         &self,
         started: tokio::time::Instant,
@@ -189,6 +194,13 @@ impl ShutdownSignal {
 
     pub(crate) fn is_requested(&self) -> bool {
         self.requested_at().is_some()
+    }
+
+    /// Sample a monotonic timestamp and whether shutdown has been requested at
+    /// one synchronization point under the shutdown state mutex.
+    pub(crate) fn sample_stopping_at(&self) -> (tokio::time::Instant, bool) {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        (tokio::time::Instant::now(), state.request.is_some())
     }
 
     pub(crate) fn requested_at(&self) -> Option<tokio::time::Instant> {

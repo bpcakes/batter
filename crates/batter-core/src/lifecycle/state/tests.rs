@@ -351,3 +351,28 @@ async fn closing_support_rejects_later_support_runs() {
         PeriodicAdmission::Stopped,
     );
 }
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "managed settlement prior interruption recorded before drain started")]
+async fn recording_prior_interruption_before_drain_panics() {
+    let mut clock = StopClock::default();
+    let _ = clock.record_prior_interruption(Instant::now());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_clock_transitions_and_detects_tightened_overlap() {
+    let mut clock = StopClock::default();
+    assert_eq!(clock.started(), None);
+
+    let t1 = Instant::now();
+    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+    let t2 = Instant::now();
+    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+    let t3 = Instant::now();
+
+    assert!(!clock.tighten(t3));
+    assert_eq!(clock.started(), Some(t3));
+    assert!(!clock.record_prior_interruption(t2));
+    assert!(clock.tighten(t1));
+    assert_eq!(clock.started(), Some(t1));
+}

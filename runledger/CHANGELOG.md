@@ -22,12 +22,13 @@ All notable changes to this workspace are documented here.
   `RuntimeShutdownReport::classify()` remains conservative by default.
 - Reconcile callback interruptions and best-effort descendant aborts against an
   enclosing stop timestamp supplied via
-  `SupervisorShutdownHandle::request_shutdown_since`, sampling callback
-  timestamps under the registry lock so an interruption that overlaps the parent
-  stop before the stop request reaches Runledger is recorded as a stop-time
-  failure rather than counted in `prior_callback_interruptions()`, expose
+  `SupervisorShutdown::request_shutdown_since`, sampling callback timestamps and
+  stop state together under the shutdown state lock so an interruption cannot
+  straddle a concurrent stop request, bounding retained pre-forwarding panic
+  messages with explicit byte-truncation reporting via
+  `RuntimeShutdownReport::truncated_callback_panic_bytes()`, exposing
   `RuntimeShutdownReport::latest_prior_callback_interruption_at()` for late
-  process-wide clock tightening, and expose
+  process-wide clock tightening, and exposing
   `RuntimeShutdownReport::callback_history() -> RuntimeCallbackHistory`
   (`None`, `Exact`, or `UncertainBoundary` with proven inclusive bounds when
   three or more evicted entries span the stop timestamp) rather than fabricating

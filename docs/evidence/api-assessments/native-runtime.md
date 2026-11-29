@@ -622,15 +622,19 @@ the explicit root escape hatch
 `runledger_runtime::low_level::classify_assuming_owned_callbacks`. Neither crate
 exposes a root alias (`compile_fail` doctests enforce module placement, single
 classification of a consumed `RuntimeShutdownReport`, and rejection of live
-supervisors or closures). `SupervisorShutdownHandle::request_shutdown_since`
+supervisors or closures). `SupervisorShutdown::request_shutdown_since`
 records the enclosing parent stop timestamp inside one explicit
-`ShutdownRequest` state, and `TaskRegistry` samples `Instant::now()` under its
-state mutex and reconciles any callback interruption or best-effort abort
-recorded at or after that timestamp into stop-time failures before report
-construction, exposing `RuntimeShutdownReport::callback_history()`
-(`RuntimeCallbackHistory::None`, `Exact`, or `UncertainBoundary` with proven
-inclusive bounds when three or more evicted entries span the stop boundary)
-rather than fabricating exact counts or timestamps after mixed ring eviction. `classify_assuming_owned_callbacks` produces
+`ShutdownRequest` state, and `TaskRegistry` samples `Instant::now()` and the
+stopping phase together under `ShutdownSignal`'s state mutex while bounding
+pre-forwarding callback panic messages (`MAX_PRIOR_PANIC_MESSAGE_BYTES = 1024`)
+and reconciling any callback interruption or best-effort abort recorded at or
+after that timestamp into stop-time failures before report construction,
+exposing `RuntimeShutdownReport::callback_history()` (`RuntimeCallbackHistory::None`,
+`Exact`, or `UncertainBoundary` with proven inclusive bounds when three or more
+evicted entries span the stop boundary) and
+`RuntimeShutdownReport::truncated_callback_panic_bytes()` rather than
+retaining unbounded messages or fabricating exact counts or timestamps after
+mixed ring eviction. `classify_assuming_owned_callbacks` produces
 `RuntimeSettlement::StoppedWithFailures` carrying a genuine
 `RuntimeShutdownCleanupPermit` and
 `RuntimeShutdownFailure::EarlierCallbackInterruptions { count }` only when prior

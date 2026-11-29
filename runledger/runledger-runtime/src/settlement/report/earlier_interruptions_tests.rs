@@ -1,5 +1,5 @@
 use super::*;
-use crate::settlement::callbacks::MAX_RECENT_PRIOR_RECORDS;
+use crate::settlement::callbacks::{MAX_PRIOR_PANIC_MESSAGE_BYTES, MAX_RECENT_PRIOR_RECORDS};
 use std::time::Duration;
 
 fn clean_report(prior_callback_interruptions: u64) -> RuntimeShutdownReport {
@@ -647,4 +647,116 @@ async fn shutdown_request_state_tightens_clocks_monotonically_and_preserves_firs
         shutdown.cause(),
         RuntimeShutdownCause::LoopFailure("worker")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_prior_callback_panics_bound_retained_bytes_and_report_promoted_truncation() {
+    let (shutdown, _rx) = crate::shutdown::ShutdownSignal::channel();
+    let registry = crate::settlement::TaskRegistry::supervised(shutdown.clone());
+    let earliest_at = tokio::time::Instant::now();
+    // Place a 4-byte UTF-8 character across `MAX_PRIOR_PANIC_MESSAGE_BYTES` (bytes 1022..1026).
+    let mut payload = "x".repeat(MAX_PRIOR_PANIC_MESSAGE_BYTES - 2);
+    payload.push('\u{1f980}');
+    payload.push_str(&"y".repeat(1_048_576 - payload.len()));
+    let expected_kept = MAX_PRIOR_PANIC_MESSAGE_BYTES - 2;
+    let expected_omitted_per_entry = (payload.len() - expected_kept) as u64;
+
+    for _ in 0..MAX_RECENT_PRIOR_RECORDS {
+        registry.record_callback(RuntimeCallbackFailure::Panicked {
+            callback: "dead_letter_hook",
+            message: payload.clone(),
+        });
+    }
+    let latest_at = tokio::time::Instant::now();
+    assert!(
+        registry.prior_callback_retained_bytes()
+            <= MAX_RECENT_PRIOR_RECORDS * MAX_PRIOR_PANIC_MESSAGE_BYTES
+    );
+
+    // 1. Historical stop after `latest_at`: messages stay unpromoted, omitted bytes = 0.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let after_all = tokio::time::Instant::now();
+    let (_, _, hist_obs) = registry.settlement_snapshot(Some(after_all));
+    let hist_report = RuntimeShutdownReport::from_observations(
+        RuntimeShutdownCause::Requested,
+        Vec::new(),
+        Vec::new(),
+        RuntimeShutdownSettlement::Settled,
+        RuntimeShutdownObservations::default(),
+        hist_obs,
+    );
+    assert_eq!(
+        hist_report.prior_callback_interruptions(),
+        MAX_RECENT_PRIOR_RECORDS as u64
+    );
+    assert_eq!(
+        hist_report.latest_prior_callback_interruption_at(),
+        Some(latest_at)
+    );
+    assert_eq!(hist_report.truncated_callback_panic_bytes(), 0);
+
+    // 2. Enclosing stop at `earliest_at`: all 64 promote with bounded UTF-8 messages and exact omitted byte total.
+    let (_, _, prom_obs) = registry.settlement_snapshot(Some(earliest_at));
+    let prom_report = RuntimeShutdownReport::from_observations(
+        RuntimeShutdownCause::Requested,
+        Vec::new(),
+        Vec::new(),
+        RuntimeShutdownSettlement::Settled,
+        RuntimeShutdownObservations::default(),
+        prom_obs,
+    );
+    assert_eq!(
+        prom_report.callback_failures().len(),
+        MAX_RECENT_PRIOR_RECORDS
+    );
+    assert_eq!(
+        prom_report.truncated_callback_panic_bytes(),
+        expected_omitted_per_entry * (MAX_RECENT_PRIOR_RECORDS as u64)
+    );
+    assert!(prom_report.callback_failures().iter().all(|entry| matches!(
+        entry,
+        RuntimeCallbackFailure::Panicked { message, .. } if message.len() == expected_kept
+    )));
+}
+
+#[test]
+fn concurrent_callback_recording_and_stop_request_serialize_stopping_phase() {
+    use std::sync::{Arc, Barrier};
+
+    for _ in 0..256 {
+        let (shutdown, _rx) = crate::shutdown::ShutdownSignal::channel();
+        let registry = crate::settlement::TaskRegistry::supervised(shutdown.clone());
+        let barrier = Arc::new(Barrier::new(3));
+
+        let cb1_reg = registry.clone();
+        let cb1_bar = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            cb1_bar.wait();
+            cb1_reg.record_callback(RuntimeCallbackFailure::TimedOut {
+                callback: "dead_letter_hook",
+            });
+        });
+
+        let cb2_reg = registry.clone();
+        let cb2_bar = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            cb2_bar.wait();
+            cb2_reg.record_callback(RuntimeCallbackFailure::TimedOut {
+                callback: "dead_letter_hook",
+            });
+        });
+
+        barrier.wait();
+        shutdown.request();
+        t1.join().expect("callback thread 1");
+        t2.join().expect("callback thread 2");
+
+        let requested_at = shutdown.requested_at().expect("shutdown requested");
+        let (during_stop, prior_count) = registry.callback_snapshot();
+        assert_eq!(during_stop.len() as u64 + prior_count, 2);
+        let (_, _, observations) = registry.settlement_snapshot(None);
+        if let Some(latest_prior) = observations.history.exact_latest_prior_at() {
+            assert!(latest_prior <= requested_at);
+        }
+    }
 }

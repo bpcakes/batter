@@ -616,7 +616,7 @@ async fn same_poll_stop_request_and_handler_panic_skips_pool_close_in_both_modes
         let fixture = SchemaFixture::create().await?;
         let url = fixture.url.clone();
         let schema = fixture.schema.clone();
-        let body: Result = async move {
+        let body = tokio::spawn(async move {
             let shutdown = Arc::new(OnceLock::new());
             let handler = ScriptedHandler {
                 started: Arc::new(Notify::new()),
@@ -641,8 +641,9 @@ async fn same_poll_stop_request_and_handler_panic_skips_pool_close_in_both_modes
                 .unwrap();
             assert_stop_time_callback_skipped(outcome, &pool).await;
             Ok(())
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
         fixture.finish(body).await?;
     }
     Ok(())

@@ -74,7 +74,10 @@ impl RuntimeCleanSettlement {
     }
 }
 
-/// A failed shutdown whose dependency cleanup has nevertheless been proven safe.
+/// A failed shutdown whose dependency cleanup is authorized either by
+/// conservative [`RuntimeShutdownReport::classify`] or by
+/// [`crate::low_level::classify_assuming_owned_callbacks`] under the caller's
+/// callback-ownership obligation.
 ///
 /// ```compile_fail
 /// use runledger_runtime::RuntimeStoppedWithFailures;
@@ -145,10 +148,16 @@ impl RuntimeUnsettled {
 /// An externally unforgeable capability to release dependencies after shutdown.
 ///
 /// Values originate only from consuming [`RuntimeShutdownReport::classify`]
-/// and extracting a cleanup-safe outcome. This type is neither `Clone` nor
-/// `Copy`. An application cleanup adapter must require and consume the permit.
-/// The permit proves this runtime's settlement; it does not identify a pool,
-/// prove other runtimes stopped, or prevent direct calls to external resources.
+/// (conservative settlement) or
+/// [`crate::low_level::classify_assuming_owned_callbacks`] (which authorizes
+/// cleanup after strictly historical callback interruptions under the caller's
+/// explicit callback-ownership promise) and extracting a cleanup-permitting
+/// outcome. This type is neither `Clone` nor `Copy`. An application cleanup
+/// adapter must require and consume the permit. When issued through
+/// [`crate::low_level::classify_assuming_owned_callbacks`], its validity relies
+/// on that caller-verified callback-ownership obligation rather than
+/// conservative runtime proof alone; the permit never identifies a pool, proves
+/// other runtimes stopped, or prevents direct calls to external resources.
 ///
 /// ```compile_fail
 /// use runledger_runtime::RuntimeShutdownCleanupPermit;

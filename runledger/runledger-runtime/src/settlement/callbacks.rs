@@ -6,6 +6,9 @@ use std::{collections::VecDeque, num::NonZeroU64};
 use tokio::time::Instant;
 
 pub(crate) const MAX_RECENT_PRIOR_RECORDS: usize = 64;
+/// Maximum UTF-8 bytes retained per pre-stop callback panic message in the
+/// 64-entry reconciliation ring (at most 64 KiB across the entire ring).
+pub(crate) const MAX_PRIOR_PANIC_MESSAGE_BYTES: usize = 1024;
 
 /// Pre-forwarding callback and best-effort-abort interruption accounting after
 /// reconciling any enclosing process stop clock.
@@ -110,6 +113,58 @@ struct PriorInterruptions {
 pub(crate) struct CallbackObservations {
     pub(crate) callback_failures: Vec<RuntimeCallbackFailure>,
     pub(crate) history: RuntimeCallbackHistory,
+    pub(crate) truncated_callback_panic_bytes: u64,
+}
+
+#[derive(Clone)]
+struct PriorCallback {
+    failure: RuntimeCallbackFailure,
+    truncated_message_bytes: u64,
+}
+
+impl PriorCallback {
+    fn new(failure: RuntimeCallbackFailure) -> Self {
+        match failure {
+            RuntimeCallbackFailure::Panicked {
+                callback,
+                mut message,
+            } => {
+                if message.len() > MAX_PRIOR_PANIC_MESSAGE_BYTES {
+                    let kept = message.floor_char_boundary(MAX_PRIOR_PANIC_MESSAGE_BYTES);
+                    let truncated_message_bytes = (message.len() - kept) as u64;
+                    let mut bounded = String::with_capacity(kept);
+                    bounded.push_str(&message[..kept]);
+                    drop(message);
+                    Self {
+                        failure: RuntimeCallbackFailure::Panicked {
+                            callback,
+                            message: bounded,
+                        },
+                        truncated_message_bytes,
+                    }
+                } else {
+                    message.shrink_to_fit();
+                    Self {
+                        failure: RuntimeCallbackFailure::Panicked { callback, message },
+                        truncated_message_bytes: 0,
+                    }
+                }
+            }
+            other => Self {
+                failure: other,
+                truncated_message_bytes: 0,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn message_capacity(&self) -> usize {
+        match &self.failure {
+            RuntimeCallbackFailure::Panicked { message, .. } => message.capacity(),
+            RuntimeCallbackFailure::TimedOut { .. }
+            | RuntimeCallbackFailure::LeaseMaintenance { .. } => 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -353,7 +408,7 @@ fn merge_prior(
 #[derive(Default)]
 pub(super) struct CallbackHistory {
     during_stop: Vec<RuntimeCallbackFailure>,
-    prior_callbacks: PriorRing<RuntimeCallbackFailure>,
+    prior_callbacks: PriorRing<PriorCallback>,
     prior_aborts: PriorRing<RuntimeTaskRecord>,
 }
 
@@ -367,7 +422,7 @@ impl CallbackHistory {
         if stopping {
             self.during_stop.push(failure);
         } else {
-            self.prior_callbacks.push(now, failure);
+            self.prior_callbacks.push(now, PriorCallback::new(failure));
         }
     }
 
@@ -385,6 +440,15 @@ impl CallbackHistory {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn retained_panic_capacity(&self) -> usize {
+        self.prior_callbacks
+            .retained
+            .iter()
+            .map(|(_, entry)| entry.message_capacity())
+            .sum()
+    }
+
     pub(super) fn reconcile(
         &self,
         enclosing_stop_started: Option<Instant>,
@@ -393,7 +457,18 @@ impl CallbackHistory {
         let callbacks = self.prior_callbacks.reconcile(enclosing_stop_started);
         let aborts = self.prior_aborts.reconcile(enclosing_stop_started);
 
-        let mut callback_failures = callbacks.promoted;
+        let mut truncated_callback_panic_bytes = 0_u64;
+        let mut callback_failures = Vec::with_capacity(
+            callbacks
+                .promoted
+                .len()
+                .saturating_add(self.during_stop.len()),
+        );
+        for entry in callbacks.promoted {
+            truncated_callback_panic_bytes =
+                truncated_callback_panic_bytes.saturating_add(entry.truncated_message_bytes);
+            callback_failures.push(entry.failure);
+        }
         callback_failures.extend(self.during_stop.iter().cloned());
 
         let mut descendants = aborts.promoted;
@@ -404,6 +479,7 @@ impl CallbackHistory {
             CallbackObservations {
                 callback_failures,
                 history: callbacks.accounting.combine(aborts.accounting),
+                truncated_callback_panic_bytes,
             },
         )
     }

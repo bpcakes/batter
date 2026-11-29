@@ -263,6 +263,9 @@ pub struct RuntimeShutdownReport {
     /// Pre-stop callback and best-effort-abort interruption accounting,
     /// reconciled against any enclosing process stop clock.
     callback_history: RuntimeCallbackHistory,
+    /// UTF-8 bytes omitted from promoted `callback_failures` panic messages by
+    /// bounded pre-forwarding storage.
+    truncated_callback_panic_bytes: u64,
 }
 
 /// Owner-held observations shared by every report path. Requiring the bundle
@@ -318,6 +321,7 @@ impl RuntimeShutdownReport {
             observations,
             callback_failures: callbacks.callback_failures,
             callback_history: callbacks.history,
+            truncated_callback_panic_bytes: callbacks.truncated_callback_panic_bytes,
         }
     }
 
@@ -348,6 +352,7 @@ impl RuntimeShutdownReport {
                     truncated_during_stop: 0,
                 },
             },
+            truncated_callback_panic_bytes: 0,
         }
     }
 
@@ -466,6 +471,20 @@ impl RuntimeShutdownReport {
     #[must_use]
     pub fn callback_history(&self) -> RuntimeCallbackHistory {
         self.callback_history
+    }
+
+    /// Total UTF-8 bytes omitted from [`Self::callback_failures`] panic
+    /// messages that were promoted out of the bounded pre-forwarding ring when
+    /// an enclosing stop timestamp arrived.
+    ///
+    /// ```no_run
+    /// # fn had_truncated_panic_bytes(report: &runledger_runtime::RuntimeShutdownReport) -> bool {
+    /// report.truncated_callback_panic_bytes() > 0
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn truncated_callback_panic_bytes(&self) -> u64 {
+        self.truncated_callback_panic_bytes
     }
 
     /// Consume this report into the single authoritative shutdown outcome.
@@ -753,6 +772,10 @@ impl std::fmt::Debug for RuntimeShutdownReport {
                 &self.prior_callback_interruptions(),
             )
             .field("callback_history", &self.callback_history)
+            .field(
+                "truncated_callback_panic_bytes",
+                &self.truncated_callback_panic_bytes,
+            )
             .finish()
     }
 }

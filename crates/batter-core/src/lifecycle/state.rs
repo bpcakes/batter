@@ -42,38 +42,64 @@ impl PendingComponentStart {
     }
 }
 
-/// Earliest observed process-stop timestamp and latest historical interruption
-/// timestamp reported by a settled managed component.
-#[derive(Clone, Copy, Default)]
-struct StopClock {
-    started: Option<Instant>,
-    latest_prior_interruption: Option<Instant>,
+/// Process-wide stop timestamp and any latest historical interruption reported
+/// by settled managed components once drain has begun.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum StopClock {
+    #[default]
+    NotStopping,
+    Stopping {
+        started: Instant,
+        latest_prior_interruption: Option<Instant>,
+    },
 }
 
 impl StopClock {
+    const fn started(self) -> Option<Instant> {
+        match self {
+            Self::NotStopping => None,
+            Self::Stopping { started, .. } => Some(started),
+        }
+    }
+
     /// Record or tighten the process stop timestamp; returns `true` when any
     /// settled managed component's prior interruption now overlaps the stop window.
     fn tighten(&mut self, candidate: Instant) -> bool {
-        let started = self.started.map_or(candidate, |old| old.min(candidate));
-        self.started = Some(started);
-        self.overlaps_interruption()
+        match self {
+            Self::NotStopping => {
+                *self = Self::Stopping {
+                    started: candidate,
+                    latest_prior_interruption: None,
+                };
+                false
+            }
+            Self::Stopping {
+                started,
+                latest_prior_interruption,
+            } => {
+                *started = (*started).min(candidate);
+                latest_prior_interruption.is_some_and(|interruption| interruption >= *started)
+            }
+        }
     }
 
-    /// Record a settled managed component's latest prior interruption; returns
-    /// `true` when it overlaps an already recorded process stop window.
+    /// Record a settled managed component's latest prior interruption after
+    /// drain has begun; returns `true` when it overlaps the recorded stop window.
     fn record_prior_interruption(&mut self, latest_at: Instant) -> bool {
-        self.latest_prior_interruption = Some(
-            self.latest_prior_interruption
-                .map_or(latest_at, |old| old.max(latest_at)),
-        );
-        self.overlaps_interruption()
-    }
-
-    fn overlaps_interruption(self) -> bool {
-        matches!(
-            (self.started, self.latest_prior_interruption),
-            (Some(started), Some(interruption)) if interruption >= started
-        )
+        match self {
+            Self::NotStopping => {
+                panic!("managed settlement prior interruption recorded before drain started")
+            }
+            Self::Stopping {
+                started,
+                latest_prior_interruption,
+            } => {
+                let updated =
+                    latest_prior_interruption.map_or(latest_at, |previous| previous.max(latest_at));
+                *latest_prior_interruption = Some(updated);
+                updated >= *started
+            }
+        }
     }
 }
 
@@ -245,7 +271,7 @@ impl Shared {
     }
 
     pub(super) fn stop_started(&self) -> Option<Instant> {
-        self.lock().stop_clock.started
+        self.lock().stop_clock.started()
     }
 
     pub(super) fn record_managed_prior_interruption(&self, latest_at: Instant) {
@@ -346,7 +372,7 @@ impl Shared {
         }
         PeriodicAdmission::Admitted {
             forced_at: draining.then(|| {
-                let started = state.stop_clock.started.unwrap_or_else(Instant::now);
+                let started = state.stop_clock.started().unwrap_or_else(Instant::now);
                 started.checked_add(graceful).unwrap_or(started)
             }),
         }

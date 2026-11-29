@@ -287,9 +287,18 @@ impl TaskRegistry {
         let Some(shutdown) = &state.shutdown else {
             return;
         };
-        let now = tokio::time::Instant::now();
-        let stopping = shutdown.is_requested();
+        let (now, stopping) = shutdown.sample_stopping_at();
         state.callbacks.record_callback(stopping, now, failure);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prior_callback_retained_bytes(&self) -> usize {
+        self.0
+            .state
+            .lock()
+            .expect("task registry is not poisoned")
+            .callbacks
+            .retained_panic_capacity()
     }
 
     #[cfg(test)]
@@ -535,28 +544,26 @@ impl TaskRegistry {
                 .remove(&id)
                 .expect("completed task is registered");
             let classification = entry.kind.classify(entry.aborted, &result);
-            if classification.requests_shutdown
-                && let Some(shutdown) = &state.shutdown
-            {
+            let Some(shutdown) = &state.shutdown else {
+                continue;
+            };
+            if classification.requests_shutdown {
                 shutdown.request_with(crate::RuntimeShutdownCause::DescendantFailure {
                     task: entry.task,
                     id,
                 });
             }
-            let stopping = state
-                .shutdown
-                .as_ref()
-                .is_some_and(ShutdownSignal::is_requested);
+            let (now, stopping) = shutdown.sample_stopping_at();
             let record_error = match classification.disposition {
                 RuntimeTaskDisposition::OwnerCancelled => None,
                 RuntimeTaskDisposition::Observed => result.err(),
             };
-            if state.shutdown.is_some() && !stopping && entry.aborted && record_error.is_some() {
+            if !stopping && entry.aborted && record_error.is_some() {
                 // Routine best-effort aborts must neither stop processing nor
                 // accumulate an unbounded history. They still forbid claiming
                 // that application descendants settled cooperatively.
                 state.callbacks.record_prior_abort(
-                    tokio::time::Instant::now(),
+                    now,
                     RuntimeTaskRecord {
                         task: entry.task,
                         id,
@@ -565,7 +572,7 @@ impl TaskRegistry {
                         disposition: classification.disposition,
                     },
                 );
-            } else if state.shutdown.is_some() && (stopping || record_error.is_some()) {
+            } else if stopping || record_error.is_some() {
                 state.records.push(RuntimeTaskRecord {
                     task: entry.task,
                     id,
