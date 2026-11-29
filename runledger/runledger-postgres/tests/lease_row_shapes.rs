@@ -22,6 +22,8 @@ use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 mod baseline;
 #[path = "lease_row_shapes/cells.rs"]
 mod cells;
+#[path = "lease_row_shapes/controls.rs"]
+mod controls;
 #[path = "lease_row_shapes/describe.rs"]
 mod describe;
 #[path = "lease_row_shapes/domain.rs"]
@@ -32,6 +34,8 @@ mod invoke;
 mod observe;
 #[path = "lease_row_shapes/oracle.rs"]
 mod oracle;
+#[path = "lease_row_shapes/oracle_tests.rs"]
+mod oracle_tests;
 #[path = "lease_row_shapes/report.rs"]
 mod report;
 #[path = "lease_row_shapes/seed.rs"]
@@ -39,13 +43,19 @@ mod seed;
 mod support;
 
 use baseline::BaselineComparison;
-use cells::{EntryPoint, Factor, RowSpec, base_spec, factors_for, row_scope};
+use cells::{EntryPoint, Factor, RowSpec, base_spec, factors_for};
 use describe::{describe_invocation, describe_reporting};
 use oracle::{Evidence, evaluate};
 use report::{CellOutcome, CellRecord, CellRole, Summary};
 use seed::{CellRows, SeedOutcome};
 
-async fn observe(pool: &DbPool, entry: EntryPoint, spec: RowSpec, rows: CellRows) -> CellOutcome {
+async fn observe(
+    pool: &DbPool,
+    entry: EntryPoint,
+    spec: RowSpec,
+    rows: CellRows,
+    role: CellRole,
+) -> CellOutcome {
     let odd = rows.odd();
     let before = observe::snapshot(pool, odd).await;
     let pre = observe::read_back(pool, odd).await;
@@ -53,14 +63,20 @@ async fn observe(pool: &DbPool, entry: EntryPoint, spec: RowSpec, rows: CellRows
     let after = observe::snapshot(pool, odd).await;
     let post = observe::read_back(pool, odd).await;
     let delta = observe::delta(&before, &after);
-    let (verdict, reporting) = evaluate(&Evidence {
-        scope: row_scope(entry, &spec),
+    let evidence = Evidence {
+        entry,
+        spec: &spec,
         rows,
         invocation: &invocation,
         pre: &pre,
         delta: &delta,
         post: &post,
-    });
+    };
+    let (verdict, reporting) = evaluate(&evidence);
+    let verdict = match role {
+        CellRole::Control => controls::check(verdict, &evidence, &after),
+        CellRole::Probe => verdict,
+    };
     let observed = format!(
         "pre={} | {} | {} | {} | post={}",
         pre.describe(),
@@ -90,7 +106,7 @@ async fn run_cell(pool: &DbPool, entry: EntryPoint, factor: Factor, index: u128)
             sqlstate,
             constraint,
         },
-        SeedOutcome::Seeded => Box::pin(observe(pool, entry, spec, rows)).await,
+        SeedOutcome::Seeded => Box::pin(observe(pool, entry, spec, rows, role)).await,
     };
     CellRecord {
         entry,
@@ -105,6 +121,11 @@ async fn run_cell(pool: &DbPool, entry: EntryPoint, factor: Factor, index: u128)
 async fn lease_entry_points_handle_every_persisted_row_shape() {
     let started = Instant::now();
     let (pool, database) = setup_ephemeral_pool("lease_row_shapes", 4).await;
+    let version: String = sqlx::query_scalar("SHOW server_version")
+        .fetch_one(&pool)
+        .await
+        .expect("read PostgreSQL server version");
+    println!("lease row shapes on PostgreSQL {version}");
     support::register_test_job_definition(&pool, seed::JOB_TYPE).await;
 
     let mut summary = Summary::default();
@@ -124,7 +145,7 @@ async fn lease_entry_points_handle_every_persisted_row_shape() {
     println!("elapsed: {:.1?}", started.elapsed());
     assert!(
         summary.failed_controls.is_empty(),
-        "{} control cell(s) failed: the harness itself is wrong; see FAILED CONTROLS",
+        "{} valid control cell(s) failed to seed or complete the expected transition; see FAILED CONTROLS",
         summary.failed_controls.len()
     );
     match baseline::compare(&summary.violation_lines) {

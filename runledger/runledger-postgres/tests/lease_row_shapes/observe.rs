@@ -2,7 +2,7 @@
 
 use runledger_core::jobs::JobStatus;
 use runledger_postgres::jobs::get_job_by_id;
-use runledger_postgres::{DbPool, Error};
+use runledger_postgres::{DbPool, Error, JobLeaseDecodeError};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
@@ -147,10 +147,7 @@ pub enum ReadBack {
         attempt: i32,
         max_attempts: i32,
     },
-    Rejected {
-        code: String,
-        detail: String,
-    },
+    Rejected(ObservedError),
     Missing,
     Panicked(String),
 }
@@ -163,15 +160,29 @@ impl ReadBack {
                 attempt,
                 max_attempts,
             } => format!("decodes({status:?} a={attempt}/{max_attempts})"),
-            Self::Rejected { code, detail } => format!("rejected({code} {detail})"),
+            Self::Rejected(error) => format!("rejected({error})"),
             Self::Missing => "missing".to_owned(),
             Self::Panicked(message) => format!("read panicked({message})"),
         }
     }
 }
 
-pub fn error_detail(error: &Error) -> (String, String) {
-    match error {
+/// Preserve the typed decode cause alongside the bounded diagnostics used in reports.
+#[derive(Clone, Debug)]
+pub struct ObservedError {
+    pub code: String,
+    pub decode: Option<JobLeaseDecodeError>,
+    detail: String,
+}
+
+impl std::fmt::Display for ObservedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.code, self.detail)
+    }
+}
+
+pub fn error_detail(error: &Error) -> ObservedError {
+    let (code, detail, decode) = match error {
         Error::QueryError(query) => {
             let detail = match (query.lease_decode_error(), query.sqlstate()) {
                 (Some(decode), _) => format!("{decode:?}"),
@@ -187,13 +198,18 @@ pub fn error_detail(error: &Error) -> (String, String) {
                 }
                 (None, None) => "-".to_owned(),
             };
-            (query.code().to_owned(), detail)
+            (query.code(), detail, query.lease_decode_error())
         }
-        Error::CommitUnconfirmed(_) => ("CommitUnconfirmed".to_owned(), "-".to_owned()),
-        Error::RollbackFailure(_) => ("RollbackFailure".to_owned(), "-".to_owned()),
-        Error::ConnectionError(_) => ("ConnectionError".to_owned(), "-".to_owned()),
-        Error::ConfigError(_) => ("ConfigError".to_owned(), "-".to_owned()),
-        Error::MigrationError(_) => ("MigrationError".to_owned(), "-".to_owned()),
+        Error::CommitUnconfirmed(_) => ("CommitUnconfirmed", "-".to_owned(), None),
+        Error::RollbackFailure(_) => ("RollbackFailure", "-".to_owned(), None),
+        Error::ConnectionError(_) => ("ConnectionError", "-".to_owned(), None),
+        Error::ConfigError(_) => ("ConfigError", "-".to_owned(), None),
+        Error::MigrationError(_) => ("MigrationError", "-".to_owned(), None),
+    };
+    ObservedError {
+        code: code.to_owned(),
+        decode,
+        detail,
     }
 }
 
@@ -207,10 +223,7 @@ pub async fn read_back(pool: &DbPool, id: Uuid) -> ReadBack {
             max_attempts: record.max_attempts,
         },
         Ok(Ok(None)) => ReadBack::Missing,
-        Ok(Err(error)) => {
-            let (code, detail) = error_detail(&error);
-            ReadBack::Rejected { code, detail }
-        }
+        Ok(Err(error)) => ReadBack::Rejected(error_detail(&error)),
         Err(join) => ReadBack::Panicked(super::invoke::panic_text(join)),
     }
 }

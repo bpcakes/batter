@@ -22,7 +22,7 @@ The model cannot see value domains, and the harness cannot see interleavings. Ru
 | `AttemptBudget` | A claim never leases an attempt beyond `max_attempts`. | A job runs past its attempt budget. |
 | Row-shape oracle | Every entry point, given any persisted value class, either moves the row to a state that decodes, or leaves it unchanged and reports it. A healthy row in the same batch still progresses. | Panics, batch-wide rollbacks, or rows that are silently skipped forever. |
 
-N is the number of rows in the scenario. When a deferred row moves behind every row that is already due, each other row can take a batch of one at most once before a given row.
+N is the number of rows in the scenario. The Nth pass that leaves a healthy expired row waiting breaks `EventualReap`. A row that becomes decodable through deferral starts counting healthy passes on the following pass. For `NoSilentSkip`, each report resets the count of hidden passes. When a deferred row moves behind every row that is already due, each other row can take a batch of one at most once before a given row.
 
 ## Run
 
@@ -50,12 +50,16 @@ Each `current_*` config is the code at the sync commit. A `current_*` config tha
 
 | Config | Finding | Counterexample in the code's terms |
 |---|---|---|
-| `current_fencing` | Round-3 #4: worker unstarted release is not fenced at mutation time | 1. `claim_prestart_jobs`. 2. The clock reaches `lease_expires_at`. 3. The same worker calls `release_unstarted_job_claim`; `release.rs:159-198` has no `lease_expires_at > clock_timestamp()`, so it resets the row to `PENDING`. No reaper deferral is needed. |
+| `current_fencing`, `isolated_failure_settlement` | Handler failure can settle an expired lease | The worker locks and checks a live lease. While it holds the lock the clock reaches expiry. Both the retry and dead-letter UPDATEs still match and can commit. |
+| `isolated_release` | Round-3 #4: worker unstarted release is not fenced at mutation time | 1. `claim_prestart_jobs`. 2. The clock reaches `lease_expires_at`. 3. The same worker calls `release_unstarted_job_claim`; `release.rs:159-198` has no `lease_expires_at > clock_timestamp()`, so it resets the row to `PENDING`. No reaper deferral is needed. |
 | `current_reaper_progress` | Round-3 #1: reaper starvation | 1. An older expired row fails decode and is deferred via `next_run_at` (`reaper.rs:236-246`). 2. With `reaper_interval >= reaper_retry_delay_ms`, it is due again on the next pass. 3. It wins `ORDER BY lease_expires_at` (`reaper.rs:111`) every time. 4. The younger healthy lease is never reaped. |
 | `current_reaper_progress_late_pass` | Round-3 #1, under a weaker condition | The same starvation with interval < retry delay, when one pass starts late (a pass takes time). What matters is the gap between pass starts, not the configured interval. |
 | `current_silent_skip` | Round-3 #2 | An expired `LEASED` row with `next_run_at = 'infinity'` never passes `jq.next_run_at <= now()` (`reaper.rs:110`), so it is neither reaped nor reported. |
+| `current_silent_after_deferral` | One deferral can be followed by excessive silence | An older malformed row receives a typed deferral. With an eight-tick retry delay and a one-tick interval, the filter hides it for three further passes. The second row is reaped during this gap. |
 | `current_attempt_budget` | Round-3 #5 (budget half) | A `PENDING` row with `attempt = max_attempts` passes `claim_ids.sql:60-75`. The claim leases `attempt + 1` (`claim.rs:186-195`). |
 | `isolated_reclaim_identity` | New (N1): a claim instance's identity repeats | 1. `claim_prestart_jobs` by worker W (attempt 1). 2. The lease expires. 3. The reaper's prestart release decrements `attempt` (`release.rs:159-166` via `reaper.rs:650-680`). 4. W claims again, producing attempt 1 again. 5. The first task's `JobLeaseIdentity` (job, run, attempt, worker) now matches the new lease, so its heartbeat and `mark_job_running_for_lease` succeed. Replayed at library level on PostgreSQL 18; the runtime path (a stalled task surviving its lost lease) was not replayed. |
+
+The `isolated_repeat_running` config follows the same reclaim through the new worker's mark-running call. A repeated mark from the stale handle then writes another `STAGE_CHANGED` event. This config restricts stale worker calls to that repeat so the earlier heartbeat cannot end the check first.
 
 A known-failing `current_*` config can still hide a new break of the same invariant whose shortest counterexample is longer than the known one. The isolating configs (`isolated_*`, and the `mutant_*` configs, which turn the known gaps' proposal switches on) are how to see past a known finding. When you fix a code path, add an isolating config for the next one.
 
@@ -75,8 +79,9 @@ Harness findings at the sync commit are listed under "Row-shape harness" below.
 |---|---|
 | `Claim` | `src/jobs/queue/claim_ids.sql:50-95` candidate lock (`FOR UPDATE SKIP LOCKED`), `src/jobs/queue/claim.rs:186-195` lease UPDATE, `claim.rs:438-450` `job_attempts` insert with `claim_origin` |
 | `Heartbeat` | `src/jobs/queue/lifecycle/heartbeat.rs:43-60` |
-| `MarkRunning` | `src/jobs/queue/lifecycle/progress.rs:67-78` and `:153-175` (one transaction) |
-| `Finish` | `src/jobs/queue/lifecycle/success.rs:71`, `lifecycle/failure.rs:68` (same fence) |
+| `MarkRunning` | `src/jobs/queue/lifecycle/progress.rs:67-78` and `:153-175` and the stage event at `:218-220`, including repeated calls |
+| `Finish` | `src/jobs/queue/lifecycle/success.rs:71` checks expiry in the success UPDATE |
+| `FailureLookup`, `FailureSettle` | `src/jobs/queue/lifecycle/failure.rs:41-81` locks and checks the row and samples the retry base time. `failure_transition.rs:349-384` dead-letters or `:615-651` schedules a retry using that locked identity. |
 | `ReleaseLock`, `ReleaseUpdate` | `src/jobs/queue/release.rs:53-152` classify under `FOR NO KEY UPDATE`, then `release.rs:159-213` UPDATE and `:254-277` cleanup. Callers: `runledger-runtime/src/worker.rs:242`, `worker/execution.rs:259` |
 | `ReaperPass` | `src/jobs/queue/reaper.rs:61-174` batch, `:71-113` lookup, `:111` order, `:222-252` deferral, `:650-695` per-row disposition, `reaper/batch.rs:17-82` (contention defer at `:64`), `failure_transition.rs:386-415` dead-letter, `:653-684` retry |
 | Reaper cadence | `runledger-runtime/src/reaper/cadence.rs:38-51` |
@@ -90,6 +95,7 @@ Code-shape switches; the value at the sync commit is used in every `current_*` c
 | `ReaperOrder` | `"lease_expires_at"` | `"due_at"` = proposal `GREATEST(lease_expires_at, next_run_at)` |
 | `ReaperSelectsNonFinite` | `FALSE` | proposal |
 | `ReleaseFenced` | `FALSE` | proposal: worker UPDATE rechecks expiry; the reaper path stays unfenced |
+| `FailureFenced` | `FALSE` | proposal: enforce expiry at either handler failure UPDATE and reject the whole settlement on mismatch |
 | `HeartbeatFenced` | `TRUE` | `FALSE` only as a mutant |
 | `ClaimChecksBudget` | `FALSE` | proposal |
 | `IdentityNamesClaim` | `FALSE` | proposal: a lease identity names its claim instance |
@@ -134,8 +140,8 @@ If every step can happen, it is a bug. Report the steps in the code's words and 
 Granularity rules the model relies on:
 - A claim is one step: candidate rows stay locked through the UPDATE and the `job_attempts` insert.
 - A reaper pass is one step: every row it writes is locked by its own batch lookup until commit, and it uses the transaction's `now()`.
-- Heartbeat, mark-running and finish are one step each.
-- Worker release is two steps, and the clock may pass expiry between them.
+- Heartbeat, mark-running and successful completion each check expiry at their write.
+- Worker release and handler failure each hold a row lock across two steps. The clock can reach expiry after lookup and before mutation.
 - A statement that waits for a row lock evaluates its `WHERE` against the row as it is after the wait (READ COMMITTED).
 
 ## Moving the sync commit
@@ -181,14 +187,14 @@ Never move it for a check that could not be brought back in line. Use `/maintain
 - a legacy `STAGE_CHANGED(running)` event;
 - `stage`.
 
-**Oracle.** The call never panics, and a batch companion still progresses. The odd row must end in exactly one of these clauses:
-- **(a)** moved to a state that decodes through `get_job_by_id`, with a LEASED attempt at or below `max_attempts`;
-- **(b)** byte-for-byte unchanged and reported: a typed `Err` for single-row calls; a captured warning naming the job for claim; a `deferred_row_errors` entry for the reaper;
+**Oracle.** Both library read-backs and the entry point must complete without panicking. The batch companion must progress. With a reaper limit of one, either row can take the first slot, so the harness uses both calls. Valid reaper controls put the healthy companion first. The odd row must end in exactly one of these clauses:
+- **(a)** an eligible candidate moved without a deferral report to a state that decodes through `get_job_by_id`, with a LEASED attempt at or below `max_attempts`;
+- **(b)** byte-for-byte unchanged and reported: a row-specific error for single-row calls, including the required lease or attempt decode cause on malformed release; a captured WARN naming the job for claim; a `deferred_row_errors` entry for the reaper;
 - **ReportedDeferral** (reaper only): reported with a typed `lease_decode_error`, and only `next_run_at`/`updated_at` changed. Evidence: the documented contract in `runledger/runledger-postgres/AGENTS.md` ("isolated and deferred via `job_queue.next_run_at`");
 - **NotEligible**: decodes, unchanged, and outside the entry point's documented eligibility. That is a future `next_run_at`, or a live lease;
 - **OutOfScope**: unchanged, and the status is one this entry point does not act on.
 
-A schema-rejected insert is recorded as "unrepresentable", not as a pass.
+A schema-rejected probe is recorded as "unrepresentable". Every control must seed and decode, then complete its expected transition. Claim returns the job and persists its claim origin, reaping the base DIRECT attempt schedules a retry, release returns it to attempt zero and deletes the attempt row, and heartbeat renews the existing lease.
 
 Known violating cells at the sync commit (64 lines in `known_violations.txt`):
 
@@ -209,7 +215,7 @@ Values such as year 270000, ±infinity and a `job_attempts` row ahead of the que
 
 ## How this verification was shown to fail
 
-Its author ran these at the sync commit, against the real code, following this skill. A trial by an agent reading the skill cold is proposed and has not been run.
+Its author ran these with the original verification model at the sync commit, against the real code, following this skill. A trial by an agent reading the skill cold is proposed and has not been run.
 
 - **Removing `AND job_queue.lease_expires_at > clock_timestamp()` from `lifecycle/heartbeat.rs`.** The change touches `heartbeat.rs`, so the skill says to set `HeartbeatFenced = FALSE` in the `current_*` configs. `check.sh` then reported `UNEXPECTED` on `current_fencing` (`HeartbeatStep#5` instead of `ReleaseUpdateStep#6`) and on `isolated_reclaim_identity` (`#5` instead of `#8`).
 - **Replacing the deferral of rows that fail decode in `reaper/batch.rs` with a no-op.** The harness reported 38 `BASELINE NEW` cells: the reported-deferral cells became silently skipped.

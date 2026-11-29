@@ -9,8 +9,11 @@ pub const PAST: &str = "2001-02-03 04:05:06+00";
 pub const FUTURE: &str = "2100-01-01 00:00:00+00";
 /// Finite PostgreSQL timestamp beyond chrono's maximum year (+262142).
 pub const BEYOND_CHRONO: &str = "270000-01-01 00:00:00+00";
-/// Expired lease of the reaper's healthy companion; later than [`PAST`] so the
-/// odd row always sorts first in the reaper's `lease_expires_at` order.
+/// Both companion expiry orders follow its claim and last heartbeat.
+pub const HEALTHY_STARTED: &str = "1999-01-01 00:00:00+00";
+pub const HEALTHY_FIRST_EXPIRY: &str = "2000-01-01 00:00:00+00";
+/// Expired lease of the reaper's healthy companion in probe cells; later than a finite past
+/// odd expiry, but earlier than NULL or infinity under ascending expiry order.
 pub const HEALTHY_EXPIRY: &str = "2005-06-07 08:09:10+00";
 
 pub const MAX_ATTEMPTS: i32 = 3;

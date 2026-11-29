@@ -17,7 +17,7 @@ fn role(id: Uuid, rows: CellRows) -> &'static str {
 fn describe_outcome<T>(outcome: &CallOutcome<T>, ok: impl FnOnce(&T) -> String) -> String {
     match outcome {
         CallOutcome::Returned(value) => ok(value),
-        CallOutcome::Failed { code, detail } => format!("Err({code} {detail})"),
+        CallOutcome::Failed(error) => format!("Err({error})"),
         CallOutcome::Panicked(message) => format!("PANIC({message})"),
     }
 }
@@ -92,7 +92,7 @@ pub fn describe_reporting(reporting: &Reporting) -> String {
                         format!("deferred({code}/{})", cause.describe())
                     }
                     OddReport::Reaped(disposition) => format!("reaped({disposition:?})"),
-                    OddReport::TypedErr { code } => format!("Err({code})"),
+                    OddReport::TypedErr(error) => format!("Err({error})"),
                 })
                 .collect();
             format!("reported[{}]", reports.join(","))
@@ -103,6 +103,7 @@ pub fn describe_reporting(reporting: &Reporting) -> String {
 impl PassClause {
     pub fn describe(self) -> String {
         match self {
+            Self::ControlTransition => "PASS expected control transition".to_owned(),
             Self::MovedAndDecodes => "PASS (a) moved and decodes".to_owned(),
             Self::UnchangedAndReported => "PASS (b) unchanged and reported".to_owned(),
             Self::ReportedDeferral => "PASS reported deferral".to_owned(),
@@ -113,6 +114,7 @@ impl PassClause {
 
     pub const fn key(self) -> &'static str {
         match self {
+            Self::ControlTransition => "pass_control_transition",
             Self::MovedAndDecodes => "pass_a_moved_and_decodes",
             Self::UnchangedAndReported => "pass_b_unchanged_and_reported",
             Self::ReportedDeferral => "pass_reported_deferral",
@@ -125,6 +127,14 @@ impl PassClause {
 impl Clause {
     pub const fn describe(self) -> &'static str {
         match self {
+            Self::MutatedNotEligible => "row outside the eligibility predicate was mutated",
+            Self::ForbiddenDeferralWrite => {
+                "reaper deferral changed columns outside its permitted delta"
+            }
+            Self::WrongRejection => "expected row-specific rejection and cause",
+            Self::WrongControlTransition => {
+                "valid control did not complete its expected transition"
+            }
             Self::CallPanicked => "call must not panic",
             Self::CompanionBlockedByBatchError => "batch Err blocked the healthy companion",
             Self::CompanionStarved => "healthy companion made no progress within the call budget",
@@ -140,9 +150,9 @@ impl Clause {
                 "silently skipped: unchanged, unreported, pre-call row decodes"
             }
             Self::RowVanished => "odd row deleted",
-            Self::ReadPathPanicked => "library read path panicked after the call",
+            Self::ReadPathPanicked => "library read path panicked",
             Self::DeferredWithoutTypedDecode => {
-                "decode deferral missing lease_decode_error: Some(_)"
+                "expected a lease decode code and cause for the deferred row"
             }
         }
     }
@@ -150,6 +160,10 @@ impl Clause {
     /// Stable identifier used by the known-violations baseline.
     pub const fn key(self) -> &'static str {
         match self {
+            Self::MutatedNotEligible => "mutated_not_eligible",
+            Self::ForbiddenDeferralWrite => "forbidden_deferral_write",
+            Self::WrongRejection => "wrong_rejection",
+            Self::WrongControlTransition => "wrong_control_transition",
             Self::CallPanicked => "call_panicked",
             Self::CompanionBlockedByBatchError => "companion_blocked_by_batch_error",
             Self::CompanionStarved => "companion_starved",

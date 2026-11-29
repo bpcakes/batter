@@ -4,9 +4,10 @@ use runledger_postgres::DbPool;
 use sqlx::types::Uuid;
 use sqlx::{Postgres, Transaction};
 
-use super::cells::{EntryPoint, RowSpec};
+use super::cells::{EntryPoint, RowSpec, base_spec};
 use super::domain::{
-    AttemptRowClass, AttemptRowKey, CALLER, HEALTHY_EXPIRY, HEALTHY_OWNER, LegacyEventClass, PAST,
+    AttemptRowClass, AttemptRowKey, CALLER, HEALTHY_EXPIRY, HEALTHY_FIRST_EXPIRY, HEALTHY_OWNER,
+    HEALTHY_STARTED, LegacyEventClass, PAST,
 };
 
 pub const JOB_TYPE: &str = "jobs.test.lease_row_shape";
@@ -160,11 +161,12 @@ async fn insert_legacy_event(
 async fn insert_healthy(
     tx: &mut Transaction<'_, Postgres>,
     entry: EntryPoint,
+    odd_spec: &RowSpec,
     healthy: Uuid,
 ) -> Result<(), sqlx::Error> {
     match entry {
         EntryPoint::Claim(..) => {
-            let spec = super::cells::base_spec(entry);
+            let spec = base_spec(entry);
             insert_job(tx, healthy, 100, &spec).await
         }
         EntryPoint::Reaper(_) => {
@@ -181,8 +183,14 @@ async fn insert_healthy(
             )
             .bind(healthy)
             .bind(JOB_TYPE)
-            .bind(PAST)
-            .bind(HEALTHY_EXPIRY)
+            .bind(HEALTHY_STARTED)
+            // Make a valid control exercise the companion-first order. A
+            // limit-one reaper must use its second call to reap the odd row.
+            .bind(if *odd_spec == base_spec(entry) {
+                HEALTHY_FIRST_EXPIRY
+            } else {
+                HEALTHY_EXPIRY
+            })
             .bind(HEALTHY_OWNER)
             .execute(&mut **tx)
             .await?;
@@ -190,7 +198,7 @@ async fn insert_healthy(
                 .bind(healthy)
                 .bind(1_i32)
                 .bind(HEALTHY_OWNER)
-                .bind(PAST)
+                .bind(HEALTHY_STARTED)
                 .bind("DIRECT")
                 .bind(None::<&str>)
                 .execute(&mut **tx)
@@ -212,7 +220,7 @@ async fn write_cell(
     insert_attempt_row(tx, odd, spec).await?;
     insert_legacy_event(tx, odd, spec).await?;
     match rows {
-        CellRows::Batch { healthy, .. } => insert_healthy(tx, entry, healthy).await,
+        CellRows::Batch { healthy, .. } => insert_healthy(tx, entry, spec, healthy).await,
         CellRows::Single { .. } => Ok(()),
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::cells::{EntryPoint, Factor};
-use super::oracle::{Clause, Verdict};
+use super::oracle::{Clause, PassClause, Verdict};
 
 /// Whether a cell's materialized row equals its entry point's base row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,17 +97,16 @@ pub struct Summary {
 
 impl Summary {
     pub fn record(&mut self, cell: CellRecord) {
-        match (&cell.outcome, cell.role) {
-            (
+        if cell.role == CellRole::Control
+            && !matches!(
+                cell.outcome,
                 CellOutcome::Evaluated {
-                    verdict: Verdict::Violation(_),
+                    verdict: Verdict::Pass(PassClause::ControlTransition),
                     ..
-                },
-                CellRole::Control,
-            ) => {
-                self.failed_controls.push(cell.clone());
-            }
-            (_, CellRole::Control | CellRole::Probe) => {}
+                }
+            )
+        {
+            self.failed_controls.push(cell.clone());
         }
         match &cell.outcome {
             CellOutcome::Unrepresentable { .. } => self.unrepresentable.push(cell),

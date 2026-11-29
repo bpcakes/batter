@@ -18,7 +18,7 @@ use tracing::{Event, Metadata, Subscriber};
 
 use super::cells::{BatchLimit, ClaimEntry, EntryPoint};
 use super::domain::CALLER;
-use super::observe::error_detail;
+use super::observe::{ObservedError, error_detail};
 use super::seed::CellRows;
 
 const CLAIM_SKIP_MESSAGE: &str =
@@ -75,7 +75,8 @@ impl Visit for FieldRecorder {
 
 impl Subscriber for CapturedLogs {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.target().starts_with("runledger_postgres")
+        metadata.level() == &tracing::Level::WARN
+            && metadata.target().starts_with("runledger_postgres")
     }
 
     fn new_span(&self, _span: &Attributes<'_>) -> Id {
@@ -116,7 +117,7 @@ pub fn panic_text(join: JoinError) -> String {
 #[derive(Clone, Debug)]
 pub enum CallOutcome<T> {
     Returned(T),
-    Failed { code: String, detail: String },
+    Failed(ObservedError),
     Panicked(String),
 }
 
@@ -214,10 +215,7 @@ fn outcome_of<T, U>(
 ) -> CallOutcome<U> {
     match joined {
         Ok(Ok(value)) => CallOutcome::Returned(map(value)),
-        Ok(Err(error)) => {
-            let (code, detail) = error_detail(&error);
-            CallOutcome::Failed { code, detail }
-        }
+        Ok(Err(error)) => CallOutcome::Failed(error_detail(&error)),
         Err(join) => CallOutcome::Panicked(panic_text(join)),
     }
 }
@@ -255,18 +253,7 @@ enum BatchStep {
 fn claim_step(call: &ClaimCall, healthy: Uuid) -> BatchStep {
     match &call.outcome {
         CallOutcome::Returned(ids) if !ids.contains(&healthy) => BatchStep::Continue,
-        CallOutcome::Returned(_) | CallOutcome::Failed { .. } | CallOutcome::Panicked(_) => {
-            BatchStep::Stop
-        }
-    }
-}
-
-fn reap_step(call: &CallOutcome<ReapSummary>, healthy: Uuid) -> BatchStep {
-    match call {
-        CallOutcome::Returned(summary) if !summary.reaped.iter().any(|(id, _)| *id == healthy) => {
-            BatchStep::Continue
-        }
-        CallOutcome::Returned(_) | CallOutcome::Failed { .. } | CallOutcome::Panicked(_) => {
+        CallOutcome::Returned(_) | CallOutcome::Failed(_) | CallOutcome::Panicked(_) => {
             BatchStep::Stop
         }
     }
@@ -291,15 +278,16 @@ async fn claim_calls(
     Invocation::Claim(calls)
 }
 
-async fn reap_calls(pool: &DbPool, limit: BatchLimit, healthy: Uuid) -> Invocation {
+async fn reap_calls(pool: &DbPool, limit: BatchLimit) -> Invocation {
     let mut calls = Vec::new();
     for _ in 0..limit.call_budget() {
         let call = reap_once(pool, limit).await;
-        let step = reap_step(&call, healthy);
+        // Either row may sort first. A second successful pass at limit one
+        // gives the other row its slot even if the companion was reaped first.
+        let returned = matches!(call, CallOutcome::Returned(_));
         calls.push(call);
-        match step {
-            BatchStep::Continue => {}
-            BatchStep::Stop => break,
+        if !returned {
+            break;
         }
     }
     Invocation::Reaper(calls)
@@ -329,12 +317,30 @@ pub async fn invoke(pool: &DbPool, entry: EntryPoint, rows: CellRows, attempt: i
         (EntryPoint::Claim(origin, limit), CellRows::Batch { healthy, .. }) => {
             claim_calls(pool, origin, limit, healthy).await
         }
-        (EntryPoint::Reaper(limit), CellRows::Batch { healthy, .. }) => {
-            reap_calls(pool, limit, healthy).await
-        }
+        (EntryPoint::Reaper(limit), CellRows::Batch { .. }) => reap_calls(pool, limit).await,
         (EntryPoint::ReleaseUnstarted | EntryPoint::Heartbeat, CellRows::Single { odd }) => {
             single_call(pool, entry, odd, attempt).await
         }
         (_, _) => panic!("cell rows do not match entry point {entry:?}"),
     }
+}
+
+#[test]
+fn claim_skip_capture_requires_warn_level() {
+    let job_id = Uuid::from_u128(1);
+    let logs = CapturedLogs::default();
+    tracing::subscriber::with_default(logs.clone(), || {
+        tracing::debug!(target: "runledger_postgres", %job_id, "{CLAIM_SKIP_MESSAGE}");
+        assert!(
+            logs.take()
+                .iter()
+                .all(|event| event.claim_skip_for(job_id).is_none())
+        );
+        tracing::warn!(target: "runledger_postgres", %job_id, "{CLAIM_SKIP_MESSAGE}");
+        assert!(
+            logs.take()
+                .iter()
+                .any(|event| event.claim_skip_for(job_id).is_some())
+        );
+    });
 }

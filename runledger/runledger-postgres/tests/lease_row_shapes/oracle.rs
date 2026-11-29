@@ -1,13 +1,15 @@
 //! The single oracle applied to every cell.
 
 use runledger_core::jobs::JobStatus;
+use runledger_postgres::JobLeaseDecodeError;
 use sqlx::types::Uuid;
 
-use super::cells::{Ineligibility, RowScope};
+use super::cells::{EntryPoint, Ineligibility, RowScope, RowSpec, row_scope};
+use super::domain::{AttemptRowClass, LegacyEventClass};
 use super::invoke::{
     CallOutcome, ClaimCall, DeferralCause, Invocation, ReapSummary, ReapedDisposition,
 };
-use super::observe::{ReadBack, RowDelta};
+use super::observe::{ObservedError, ReadBack, RowDelta};
 use super::seed::CellRows;
 
 const LEASE_DECODE_CODE: &str = "job.invalid_persisted_lease_state";
@@ -18,7 +20,7 @@ pub enum OddReport {
     ClaimWarning { decode: String },
     Deferred { code: String, cause: DeferralCause },
     Reaped(ReapedDisposition),
-    TypedErr { code: String },
+    TypedErr(ObservedError),
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +40,8 @@ enum SingleResult {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PassClause {
+    /// A base row completed the successful transition for its own entry point.
+    ControlTransition,
     /// (a) moved to a new state that decodes through the library read path.
     MovedAndDecodes,
     /// (b) byte-for-byte unchanged and reported.
@@ -71,6 +75,10 @@ pub enum Clause {
     CompanionStarved,
     MutatedIntoUndecodable,
     MutatedOutOfScope,
+    MutatedNotEligible,
+    ForbiddenDeferralWrite,
+    WrongRejection,
+    WrongControlTransition,
     LeasedAttemptAboveMax,
     MutatedThenErr,
     OkWithoutChange,
@@ -88,7 +96,8 @@ pub enum Verdict {
 }
 
 pub struct Evidence<'a> {
-    pub scope: RowScope,
+    pub entry: EntryPoint,
+    pub spec: &'a RowSpec,
     pub rows: CellRows,
     pub invocation: &'a Invocation,
     pub pre: &'a ReadBack,
@@ -135,8 +144,8 @@ fn reporting(invocation: &Invocation, odd: Uuid) -> Reporting {
     let reports = match invocation {
         Invocation::Claim(calls) => claim_reports(calls, odd),
         Invocation::Reaper(calls) => reaper_reports(calls, odd),
-        Invocation::Single(CallOutcome::Failed { code, .. }) => {
-            vec![OddReport::TypedErr { code: code.clone() }]
+        Invocation::Single(CallOutcome::Failed(error)) => {
+            vec![OddReport::TypedErr(error.clone())]
         }
         Invocation::Single(CallOutcome::Returned(()) | CallOutcome::Panicked(_)) => Vec::new(),
     };
@@ -151,7 +160,7 @@ const fn single_result(invocation: &Invocation) -> SingleResult {
     match invocation {
         Invocation::Claim(_) | Invocation::Reaper(_) => SingleResult::Batch,
         Invocation::Single(CallOutcome::Returned(())) => SingleResult::Succeeded,
-        Invocation::Single(CallOutcome::Failed { .. }) => SingleResult::Failed,
+        Invocation::Single(CallOutcome::Failed(_)) => SingleResult::Failed,
         Invocation::Single(CallOutcome::Panicked(_)) => SingleResult::Panicked,
     }
 }
@@ -198,7 +207,7 @@ enum CallOutcomeKind {
 const fn kind<T>(outcome: &CallOutcome<T>) -> CallOutcomeKind {
     match outcome {
         CallOutcome::Returned(_) => CallOutcomeKind::Returned,
-        CallOutcome::Failed { .. } => CallOutcomeKind::Failed,
+        CallOutcome::Failed(_) => CallOutcomeKind::Failed,
         CallOutcome::Panicked(_) => CallOutcomeKind::Panicked,
     }
 }
@@ -253,67 +262,41 @@ fn call_clauses(invocation: &Invocation, rows: CellRows) -> Vec<Clause> {
     clauses
 }
 
-fn deferral_clauses(reporting: &Reporting) -> Vec<Clause> {
-    match reporting {
-        Reporting::Reported(reports) => reports
-            .iter()
-            .filter(|report| {
-                matches!(report, OddReport::Deferred { code, cause: DeferralCause::Other }
-                    if code == LEASE_DECODE_CODE)
-            })
-            .map(|_| Clause::DeferredWithoutTypedDecode)
-            .take(1)
-            .collect(),
-        Reporting::Unreported => Vec::new(),
-    }
-}
-
-/// Whether the reaper reported the odd row as a typed lease-decode deferral.
-fn typed_deferral(reporting: &Reporting) -> bool {
-    match reporting {
-        Reporting::Reported(reports) => reports.iter().any(|report| {
-            matches!(
-                report,
-                OddReport::Deferred {
-                    cause: DeferralCause::LeaseDecode(_),
-                    ..
-                }
-            )
-        }),
-        Reporting::Unreported => false,
-    }
-}
-
 fn changed_clause(evidence: &Evidence<'_>, reporting: &Reporting) -> Result<PassClause, Clause> {
     match single_result(evidence.invocation) {
         SingleResult::Failed => return Err(Clause::MutatedThenErr),
         SingleResult::Batch | SingleResult::Succeeded | SingleResult::Panicked => {}
     }
-    match evidence.scope {
+    match row_scope(evidence.entry, evidence.spec) {
         RowScope::OutOfScope => return Err(Clause::MutatedOutOfScope),
-        RowScope::NotEligible(_) | RowScope::Candidate => {}
+        RowScope::NotEligible(_) => return Err(Clause::MutatedNotEligible),
+        RowScope::Candidate => {}
+    }
+    if matches!(reporting, Reporting::Reported(reports)
+        if reports.iter().any(|r| matches!(r, OddReport::Deferred { .. })))
+    {
+        return if evidence.delta.only_deferral_columns() {
+            Ok(PassClause::ReportedDeferral)
+        } else {
+            Err(Clause::ForbiddenDeferralWrite)
+        };
     }
     match evidence.post {
         ReadBack::Panicked(_) => Err(Clause::ReadPathPanicked),
-        ReadBack::Decodes { .. } | ReadBack::Rejected { .. } | ReadBack::Missing
-            if typed_deferral(reporting) && evidence.delta.only_deferral_columns() =>
-        {
-            Ok(PassClause::ReportedDeferral)
-        }
         ReadBack::Decodes {
             status: JobStatus::Leased,
             attempt,
             max_attempts,
         } if attempt > max_attempts => Err(Clause::LeasedAttemptAboveMax),
         ReadBack::Decodes { .. } => Ok(PassClause::MovedAndDecodes),
-        ReadBack::Rejected { .. } | ReadBack::Missing => Err(Clause::MutatedIntoUndecodable),
+        ReadBack::Rejected(_) | ReadBack::Missing => Err(Clause::MutatedIntoUndecodable),
     }
 }
 
 fn unchanged_clause(evidence: &Evidence<'_>, reporting: &Reporting) -> Result<PassClause, Clause> {
     match (
         single_result(evidence.invocation),
-        evidence.scope,
+        row_scope(evidence.entry, evidence.spec),
         reporting,
         evidence.pre,
     ) {
@@ -330,14 +313,75 @@ fn unchanged_clause(evidence: &Evidence<'_>, reporting: &Reporting) -> Result<Pa
     }
 }
 
+// Release first decodes the queue row, then classifies its current attempt.
+fn required_release_decode(evidence: &Evidence<'_>) -> Option<JobLeaseDecodeError> {
+    if evidence.entry != EntryPoint::ReleaseUnstarted {
+        return None;
+    }
+    match evidence.pre {
+        ReadBack::Rejected(error) => error.decode,
+        ReadBack::Decodes {
+            status: JobStatus::Leased,
+            ..
+        } => match (evidence.spec.attempt_row.class, evidence.spec.legacy_event) {
+            (AttemptRowClass::Absent, _) => Some(JobLeaseDecodeError::MissingAttemptRow),
+            (AttemptRowClass::PrestartUnstarted, LegacyEventClass::Present) => {
+                Some(JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn check_reports(evidence: &Evidence<'_>, reporting: &Reporting, clauses: &mut Vec<Clause>) {
+    if matches!(reporting, Reporting::Reported(reports) if reports.iter().any(|r| {
+        matches!(r, OddReport::Deferred { code, cause }
+            if code != LEASE_DECODE_CODE || matches!(cause, DeferralCause::Other))
+    })) {
+        clauses.push(Clause::DeferredWithoutTypedDecode);
+    }
+    if let Some(required) = required_release_decode(evidence) {
+        if !matches!((evidence.delta, evidence.invocation),
+            (RowDelta::Unchanged, Invocation::Single(CallOutcome::Failed(error)))
+                if error.code == LEASE_DECODE_CODE && error.decode == Some(required))
+        {
+            clauses.push(Clause::WrongRejection);
+        }
+    } else if let Invocation::Single(CallOutcome::Failed(error)) = evidence.invocation {
+        // These are the row-specific refusals in this domain. Transaction and
+        // connection failures say nothing about the row under examination.
+        let expected = match evidence.entry {
+            EntryPoint::ReleaseUnstarted => matches!(
+                error.code.as_str(),
+                "job.lease_owner_mismatch" | "job.unstarted_claim_release_not_applicable"
+            ),
+            EntryPoint::Heartbeat => {
+                (error.code == LEASE_DECODE_CODE && error.decode.is_some())
+                    || matches!(
+                        error.code.as_str(),
+                        "job.lease_owner_mismatch" | "db.business_rule_violation"
+                    )
+            }
+            EntryPoint::Claim(..) | EntryPoint::Reaper(_) => unreachable!("single-row call"),
+        };
+        if !expected {
+            clauses.push(Clause::WrongRejection);
+        }
+    }
+}
+
 pub fn evaluate(evidence: &Evidence<'_>) -> (Verdict, Reporting) {
     let reporting = reporting(evidence.invocation, evidence.rows.odd());
     let mut clauses = call_clauses(evidence.invocation, evidence.rows);
-    clauses.extend(deferral_clauses(&reporting));
-    let odd = match evidence.delta {
-        RowDelta::Vanished => Err(Clause::RowVanished),
-        RowDelta::Changed(_) => changed_clause(evidence, &reporting),
-        RowDelta::Unchanged => unchanged_clause(evidence, &reporting),
+    check_reports(evidence, &reporting, &mut clauses);
+    let odd = match (evidence.pre, evidence.post, evidence.delta) {
+        (ReadBack::Panicked(_), _, _) | (_, ReadBack::Panicked(_), _) => {
+            Err(Clause::ReadPathPanicked)
+        }
+        (_, _, RowDelta::Vanished) => Err(Clause::RowVanished),
+        (_, _, RowDelta::Changed(_)) => changed_clause(evidence, &reporting),
+        (_, _, RowDelta::Unchanged) => unchanged_clause(evidence, &reporting),
     };
     let verdict = match (odd, clauses.is_empty()) {
         (Ok(pass), true) => Verdict::Pass(pass),

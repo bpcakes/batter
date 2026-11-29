@@ -1,12 +1,16 @@
 # config	expected outcome at the sync commit (pass | violates:<Invariant>@<last step>#<states in the shortest counterexample>)
 # A current_* row that violates is a known finding; see the verify skill.
-current_fencing	violates:ExpiredWorkerFenced@ReleaseUpdateStep#6
-current_reaper_progress	violates:EventualReap@ReaperPass#6
+current_fencing	violates:ExpiredWorkerFenced@FailureSettleStep#6
+current_reaper_progress	violates:EventualReap@ReaperPass#4
 current_reaper_progress_short_interval	pass
-current_reaper_progress_late_pass	violates:EventualReap@ReaperPass#8
+current_reaper_progress_late_pass	violates:EventualReap@ReaperPass#5
 current_silent_skip	violates:NoSilentSkip@ReaperPass#5
 current_attempt_budget	violates:AttemptBudget@Claim#2
+current_silent_after_deferral	violates:NoSilentSkip@ReaperPass#7
+isolated_release	violates:ExpiredWorkerFenced@ReleaseUpdateStep#6
+isolated_failure_settlement	violates:ExpiredWorkerFenced@FailureSettleStep#6
 isolated_reclaim_identity	violates:ExpiredWorkerFenced@HeartbeatStep#8
+isolated_repeat_running	violates:ExpiredWorkerFenced@RepeatRunningStep#9
 mutant_r1_deferral	violates:ExpiredWorkerFenced@HeartbeatStep#7
 mutant_heartbeat_unfenced	violates:ExpiredWorkerFenced@HeartbeatStep#5
 proposed_fencing	pass

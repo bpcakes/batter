@@ -19,8 +19,8 @@ impl BatchLimit {
         }
     }
 
-    /// Calls allowed for the healthy companion to progress. With limit 1 the
-    /// odd row sorts first and may legitimately take the first call's slot.
+    /// Calls allowed for both rows to be observed. With limit 1 either row
+    /// can take the first slot.
     pub const fn call_budget(self) -> usize {
         match self {
             Self::One => 2,
