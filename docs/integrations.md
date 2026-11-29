@@ -830,9 +830,11 @@ callbacks, and `JobInvocation::on_end` hooks or custom wakers leave no detached
 tasks accessing shared resources can opt into dependency cleanup after
 historical interruptions via
 `batter_runledger::low_level::register_in_assuming_owned_callbacks` (backed by
-`runledger_runtime::low_level::classify_assuming_owned_callbacks`); stop-time
-callback interruptions, signal panics, failed joins and unsettled stops still
-skip cleanup. Absolute phase
+`runledger_runtime::low_level::classify_assuming_owned_callbacks`); unproved
+termination — callbacks or best-effort aborts at or after the enclosing stop
+timestamp, signal panics, failed joins, abort timeouts and interrupted
+settlement — still denies cleanup, while cooperatively joined failures still run
+finalizers and classify overall `ShutdownOutcome` as `Failed`. Absolute phase
 budgets exchange the earliest native/parent stop time, including tightening an
 already-active wait. No application termination gate or independent join driver
 is required. In-flight claims can still dispatch after stop; arbitrary detached

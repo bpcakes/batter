@@ -4,6 +4,9 @@
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
+#[path = "../../../test-support/dispatch.rs"]
+mod test_dispatch;
+
 use batter_core::{
     BoxError,
     cleanup::{CleanupBudget, CleanupOutcome, SkipReason},
@@ -17,6 +20,7 @@ use batter_core::{
     startup::Startup,
 };
 use std::{
+    fmt,
     future::pending,
     num::NonZeroU64,
     sync::{
@@ -26,6 +30,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::oneshot;
+use tracing_subscriber::prelude::*;
 
 struct Dispositions(ManagedDisposition);
 
@@ -42,6 +47,58 @@ impl Diagnostics for CoverageDiagnostics {
 
     async fn install(self, completion: DiagnosticCompletion) -> Self::Report {
         completion.wait().await.coverage()
+    }
+}
+
+#[derive(Default)]
+struct EventCapture {
+    task: Option<String>,
+    message: Option<String>,
+}
+
+impl tracing::field::Visit for EventCapture {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "task" {
+            self.task = Some(value.to_owned());
+        } else if field.name() == "message" {
+            self.message = Some(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" && self.message.is_none() {
+            self.message = Some(format!("{value:?}"));
+        }
+    }
+}
+
+struct TaskObservationLayer {
+    watched_task: &'static str,
+    observed: Mutex<Option<oneshot::Sender<()>>>,
+    events: Arc<Mutex<Vec<(tracing::Level, String)>>>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TaskObservationLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() != "batter" {
+            return;
+        }
+        let mut capture = EventCapture::default();
+        event.record(&mut capture);
+        if capture.task.as_deref() == Some(self.watched_task) {
+            let message = capture.message.unwrap_or_default();
+            self.events
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), message));
+            if let Some(notify) = self.observed.lock().unwrap().take() {
+                let _ = notify.send(());
+            }
+        }
     }
 }
 
@@ -130,12 +187,12 @@ async fn conservative_earlier_interruptions_skip_cleanup_and_classify_across_eve
         );
     }
 
-    // Even with zero registered cleanup hooks, conservative disposition classifies as skipped.
-    let mut hookless = Supervisor::new(shutdown_budget());
-    register_managed_disposition(&mut hookless, "worker", disposition);
-    let outcome = hookless.run_until(std::future::ready(())).await;
-    // Direct drain before readiness leaves initialization Draining -> Failed; test after readiness:
-    assert!(matches!(outcome.into_outcome(), ShutdownOutcome::Failed(_)));
+    // Drain before readiness leaves initialization Draining -> Failed; after readiness,
+    // even a hookless supervisor reports CleanupSkippedAfterEarlierInterruptions.
+    let mut pre_ready = Supervisor::new(shutdown_budget());
+    register_managed_disposition(&mut pre_ready, "worker", disposition);
+    let pre_ready_report = pre_ready.run_until(std::future::ready(())).await;
+    assert!(!pre_ready_report.is_success());
 
     let mut hookless_ready = Supervisor::new(shutdown_budget());
     register_managed_disposition(&mut hookless_ready, "worker", disposition);
@@ -300,8 +357,43 @@ async fn failed_cleanup_or_sibling_failure_after_earlier_interruptions_remains_f
 }
 
 #[tokio::test(start_paused = true)]
+async fn forced_cancellation_excludes_earlier_interruption_witnesses() {
+    let count = NonZeroU64::new(2).unwrap();
+    for disposition in [
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count },
+        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count },
+    ] {
+        let mut supervisor = Supervisor::new(shutdown_budget());
+        register_managed_disposition(&mut supervisor, "worker", disposition);
+        supervisor
+            .register("http", |startup| async move {
+                let shutdown = startup.acknowledge_started();
+                shutdown.cancelled().await;
+                Ok::<_, BoxError>(shutdown.stopped())
+            })
+            .unwrap();
+        let running = supervisor.start();
+        running.status().wait_ready().await.unwrap();
+        let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) =
+            running.shutdown_outcome().await
+        else {
+            panic!("forced cancellation must never mint an earlier-interruption witness");
+        };
+        assert!(report.forced_cancellation);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn draining_finite_work_can_still_admit_descendants_after_managed_earlier_interruptions() {
     let count = NonZeroU64::new(1).unwrap();
+    let (worker_observed_tx, worker_observed_rx) = oneshot::channel();
+    let worker_events = Arc::new(Mutex::new(Vec::new()));
+    let dispatch = test_dispatch::new(tracing_subscriber::registry().with(TaskObservationLayer {
+        watched_task: "worker",
+        observed: Mutex::new(Some(worker_observed_tx)),
+        events: worker_events.clone(),
+    }));
+
     let mut supervisor =
         Supervisor::with_process_capacity(shutdown_budget(), ProcessCapacity::new(4).unwrap());
     register_managed_disposition(
@@ -310,7 +402,7 @@ async fn draining_finite_work_can_still_admit_descendants_after_managed_earlier_
         ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count },
     );
     let process = supervisor.process_handle().unwrap();
-    let running = supervisor.start();
+    let running = tracing::dispatcher::with_default(&dispatch, || supervisor.start());
     running.status().wait_ready().await.unwrap();
 
     let (entered, entering) = oneshot::channel();
@@ -318,10 +410,8 @@ async fn draining_finite_work_can_still_admit_descendants_after_managed_earlier_
         .try_spawn("parent.step", move |scope| async move {
             entered.send(()).unwrap();
             scope.signal().draining().await;
-            // Let the managed component finish settling first during drain.
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
+            // Synchronize strictly after the coordinator harvests the managed wrapper exit.
+            worker_observed_rx.await.unwrap();
             let child = scope
                 .try_spawn("child.step", |_| async {
                     Ok::<_, Fatal<std::io::Error>>(42_u64)
@@ -339,4 +429,9 @@ async fn draining_finite_work_can_still_admit_descendants_after_managed_earlier_
         panic!("expected CleanedUpAfterEarlierInterruptions, got {outcome:?}");
     };
     assert_eq!(cleaned.report().completed_process_tasks, 2);
+    assert_eq!(
+        *worker_events.lock().unwrap(),
+        vec![(tracing::Level::DEBUG, "task exit observed".to_owned())],
+        "cooperative managed exit after earlier interruptions must log DEBUG task exit observed"
+    );
 }

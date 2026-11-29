@@ -596,6 +596,29 @@ def run_checked_completion_case(cargo: list[str], host: str, root_lock: bytes,
             ("error[E0451]", "fields `report` and `interruptions`"),
         ),
         (
+            "non-exhaustive-shutdown-report",
+            "use batter::{cleanup::CleanupReport, lifecycle::{ShutdownCause, ShutdownReport}};\n"
+            "fn fabricate(cleanup: CleanupReport) -> ShutdownReport {\n"
+            "    ShutdownReport {\n"
+            "        cause: ShutdownCause::Requested,\n"
+            "        forced_cancellation: false,\n"
+            "        abort_requested: false,\n"
+            "        completed_process_tasks: 0,\n"
+            "        tasks: Vec::new(),\n"
+            "        unjoined: Vec::new(),\n"
+            "        managed: Vec::new(),\n"
+            "        cleanup,\n"
+            "    }\n}\nfn main() {}\n",
+            ("error[E0639]", "non-exhaustive"),
+        ),
+        (
+            "removed-shutdown-report-into-outcome",
+            "use batter::lifecycle::{ShutdownOutcome, ShutdownReport};\n"
+            "fn classify_owned(report: ShutdownReport) -> ShutdownOutcome {\n"
+            "    report.into_outcome()\n}\nfn main() {}\n",
+            ("error[E0599]", "into_outcome"),
+        ),
+        (
             "raw-discard",
             "#![deny(unused_must_use)]\n"
             "use batter::lifecycle::RunningSupervisor;\n"
@@ -618,7 +641,7 @@ def run_checked_completion_case(cargo: list[str], host: str, root_lock: bytes,
             raise RuntimeError(f"checked completion {label} did not fail at the intended API")
     if (ROOT / "Cargo.lock").read_bytes() != root_lock:
         raise RuntimeError("repository Cargo.lock changed during checked completion consumer checks")
-    print(f"facade checked completion: {result.group(1)} external runtime tests and four negative controls passed", flush=True)
+    print(f"facade checked completion: {result.group(1)} external runtime tests and six negative controls passed", flush=True)
 
 
 COMPOSED_FEATURES = ("axum", "runlimit-memory", "sqlx")

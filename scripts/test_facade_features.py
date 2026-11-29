@@ -40,6 +40,10 @@ if 'interruptions' in source:
     print('error[E0451]: fields `report` and `interruptions` are private', file=sys.stderr)
 elif 'fn forge(' in source:
     print('error[E0451]: field `report` is private', file=sys.stderr)
+elif 'fn fabricate(' in source:
+    print('error[E0639]: cannot create non-exhaustive struct `ShutdownReport`', file=sys.stderr)
+elif 'fn classify_owned(' in source:
+    print('error[E0599]: no method named `into_outcome` found for struct `ShutdownReport`', file=sys.stderr)
 elif 'fn discard(' in source:
     print('unused_must_use: SharedShutdownReport', file=sys.stderr)
 else:
@@ -47,7 +51,7 @@ else:
 sys.exit(101)
 """
         root_lock = (facade.ROOT / "Cargo.lock").read_bytes()
-        for kind, count in (("feature", 1), ("checked-completion", 5)):
+        for kind, count in (("feature", 1), ("checked-completion", 7)):
             with self.subTest(kind=kind), \
                     tempfile.TemporaryDirectory(prefix="facade-negative-environment-") as directory, \
                     patch.dict(os.environ, inherited), \

@@ -697,18 +697,21 @@ shutdown. Cancelling a waiter leaves cleanup owned by the coordinator while its
 Tokio runtime remains alive.
 
 Owned-driver `wait_outcome` and `shutdown_outcome`, observer `wait_outcome`,
-`classify_shutdown`, `ShutdownReport::into_outcome`,
+`classify_shutdown`, `ShutdownOutcome::from_checked`,
 `SharedShutdownReport::classify`, and `ServiceOutcome::shutdown_outcome` return
 the exhaustive `#[must_use] ShutdownOutcome`: `Clean(ShutdownSuccess)`,
 `CleanedUpAfterEarlierInterruptions(CleanedUpAfterEarlierInterruptions)`,
 `CleanupSkippedAfterEarlierInterruptions(CleanupSkippedAfterEarlierInterruptions)`,
-or `Failed(ShutdownFailure)`. Both earlier-interruption witnesses have private
+or `Failed(ShutdownFailure)`. `ShutdownReport` is `#[non_exhaustive]` and has no
+outcome-minting method on an owned mutable report, so only coordinator-published
+`SharedShutdownReport`s can issue `ShutdownSuccess` or either
+earlier-interruption witness. Both earlier-interruption witnesses have private
 fields and expose `count() -> NonZeroU64` plus the retained report. They arise
-only when `cause == ShutdownCause::Requested`, no direct or finite task failed,
-was force-cancelled, had abort requested or remained unjoined, every managed
+only when `cause == ShutdownCause::Requested`, `!forced_cancellation`, no direct
+or finite task failed, had abort requested or remained unjoined, every managed
 component initialized cleanly and settled cooperatively without stop-callback
 failures, and at least one managed component reported historical callback
-interruptions before shutdown began. When every component permitted dependency
+interruptions strictly before the enclosing stop began. When every component permitted dependency
 cleanup and every registered finalizer succeeded, the outcome is
 `CleanedUpAfterEarlierInterruptions`; when any managed component conservatively
 disqualified cleanup for those earlier interruptions and no other fault occurred,
@@ -846,9 +849,14 @@ dependencies can opt in explicitly via
 yields `RuntimeSettlement::StoppedWithFailures` carrying a cleanup permit and
 `EarlierCallbackInterruptions { count }`
 (`CleanupPermittedAfterEarlierInterruptions`) only when those prior
-interruptions are the sole cleanup blocker; stop-time callback interruptions,
+interruptions strictly preceded the enclosing stop timestamp and are the sole
+cleanup blocker; callbacks or best-effort aborts at or after the enclosing stop
+timestamp (forwarded via `SupervisorShutdownHandle::request_shutdown_since`),
 signal panics, failed loop or descendant joins, abort timeouts and interrupted
-settlement still deny cleanup (`Unsettled`). On `RuntimeShutdownCause::Requested`,
+settlement still deny cleanup (`Unsettled`), whereas cooperatively joined
+failures (such as a joined signal error, a sibling component returning an error
+during drain, or a failed finalizer) still run finalizers while classifying
+overall `ShutdownOutcome` as `Failed`. On `RuntimeShutdownCause::Requested`,
 `RuntimeShutdownReport::failure()` orders drain-time loop, descendant and signal
 failures ahead of `EarlierCallbackInterruptions`. A component observer can retain a late report;
 it never changes the frozen process outcome or runs skipped finalizers afterward.

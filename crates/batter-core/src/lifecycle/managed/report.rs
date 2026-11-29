@@ -9,7 +9,9 @@ use tokio::{sync::watch, task::JoinError};
 /// Migration: `ManagedSettlement::is_success` and
 /// `ManagedSettlement::allows_dependency_cleanup` were replaced by
 /// [`ManagedSettlement::disposition`] returning this enum, so a native report
-/// cannot claim success while denying dependency cleanup.
+/// cannot claim success while denying dependency cleanup; map any unproved
+/// termination (`!allows_dependency_cleanup`) to [`Self::Unsettled`] and only
+/// `(true, true)` to [`Self::Clean`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManagedDisposition {
     /// Complete native shutdown succeeded and dependency cleanup is permitted.

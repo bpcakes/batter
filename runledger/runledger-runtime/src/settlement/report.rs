@@ -43,11 +43,7 @@ impl std::fmt::Debug for RuntimeCallbackFailure {
     }
 }
 use crate::{RuntimeError, RuntimeLoopExit, RuntimeShutdownSignalError};
-use std::{
-    num::{NonZeroU64, NonZeroUsize},
-    sync::Arc,
-    time::Duration,
-};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::{task::JoinError, time::Instant};
 
 mod failure;
@@ -569,23 +565,6 @@ impl RuntimeShutdownReport {
     #[must_use]
     pub fn prior_callback_interruptions(&self) -> u64 {
         self.prior_callback_interruptions
-    }
-
-    /// Returns the nonzero count of earlier callback interruptions when this stop
-    /// itself settled cleanly and those earlier interruptions are the sole reason
-    /// the report is not [`RuntimeSettlement::Clean`].
-    #[must_use]
-    pub fn clean_stop_earlier_interruptions(&self) -> Option<NonZeroU64> {
-        let count = NonZeroU64::new(self.prior_callback_interruptions)?;
-        let stop_succeeded = matches!(self.cause, RuntimeShutdownCause::Requested)
-            && matches!(self.settlement, RuntimeShutdownSettlement::Settled)
-            && self.deadline_error().is_none()
-            && self.signal_error().is_none()
-            && self.signal_panic().is_none()
-            && self.callback_failures.is_empty()
-            && self.loops.iter().all(|record| !record.failed())
-            && self.descendants.iter().all(|record| record.error.is_none());
-        stop_succeeded.then_some(count)
     }
 
     /// Consume this report into the single authoritative shutdown outcome.

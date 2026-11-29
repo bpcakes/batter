@@ -8,24 +8,24 @@ All notable changes to this workspace are documented here.
 
 ### Shutdown after earlier callback interruptions
 
-- Add `RuntimeShutdownReport::clean_stop_earlier_interruptions() -> Option<NonZeroU64>`,
-  which returns the nonzero `prior_callback_interruptions()` count if and only
-  if the stop was requested, settled within its budget with no signal, loop,
-  descendant or stop-time callback failure, and those historical callback
-  interruptions are the sole reason `classify()` is not
-  `RuntimeSettlement::Clean` (`batter-32o6`).
 - Add `runledger_runtime::low_level::classify_assuming_owned_callbacks(RuntimeShutdownReport) -> RuntimeSettlement`,
   which consumes the report under the caller's explicit promise that main job
   handlers, `on_dead_letter` hooks, `JobLifecycleObserver` callbacks, and
   `JobInvocation::on_end` hooks or custom wakers leave no detached work
-  accessing shared dependencies after interruption. When historical callback
-  interruptions are the sole cleanup blocker, it returns
+  accessing shared dependencies after interruption (`batter-32o6`). When
+  historical callback interruptions are the sole cleanup blocker, it returns
   `RuntimeSettlement::StoppedWithFailures` carrying a
   `RuntimeShutdownCleanupPermit` and
   `RuntimeShutdownFailure::EarlierCallbackInterruptions { count }`; stop-time
   callback interruptions, signal panics, failed joins, abort timeouts and
   interrupted settlement still return `RuntimeSettlement::Unsettled`. Ordinary
   `RuntimeShutdownReport::classify()` remains conservative by default.
+- Reconcile callback interruptions and best-effort descendant aborts against an
+  enclosing stop timestamp supplied via
+  `SupervisorShutdownHandle::request_shutdown_since`, so an interruption that
+  overlaps the parent stop before the stop request reaches Runledger is recorded
+  as a stop-time failure rather than counted solely in
+  `prior_callback_interruptions()` (`batter-32o6`).
 - **Breaking:** `RuntimeShutdownReport::failure()` now orders a drain-time
   `LoopJoin`, `DescendantJoin`, or `SignalPanicked` ahead of
   `RuntimeShutdownFailure::EarlierCallbackInterruptions` when `cause()` is
@@ -46,7 +46,7 @@ All notable changes to this workspace are documented here.
   // After:
   assert!(matches!(
       report.failure(),
-      Some(RuntimeShutdownFailure::LoopJoin { loop_kind: RuntimeLoopKind::Worker, .. })
+      Some(RuntimeShutdownFailure::LoopJoin { task: "worker", .. })
   ));
   ```
 

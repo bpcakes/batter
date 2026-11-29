@@ -6,7 +6,7 @@
 
 use batter_core::{
     cleanup::{CleanupBudget, CleanupOutcome, SkipReason},
-    lifecycle::{ShutdownBudget, ShutdownFailure, ShutdownOutcome, Supervisor},
+    lifecycle::{ShutdownBudget, ShutdownFailure, ShutdownHandle, ShutdownOutcome, Supervisor},
     operation::OperationOwner,
     startup::{ApplicationError, Startup},
 };
@@ -23,8 +23,8 @@ use batter_runledger::{
             migrate_after_idempotency_cutover,
         },
         runtime::{
-            RuntimeSettlement, RuntimeShutdownFailure, Supervisor as NativeSupervisor,
-            catalog::JobCatalog, config::JobsConfig,
+            RuntimeSettlement, RuntimeShutdownFailure, RuntimeShutdownSettlement,
+            Supervisor as NativeSupervisor, catalog::JobCatalog, config::JobsConfig,
         },
         test_support::create_ephemeral_database,
     },
@@ -35,7 +35,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{
     future::pending,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -50,16 +50,21 @@ enum RegistrationMode {
     AssumeOwnedCallbacks,
 }
 
-struct ScriptedTimeoutHandler {
+enum HandlerBehavior {
+    HangFirstThenSucceed,
+    WaitThenPanic(Arc<Notify>),
+    RequestStopAndPanic(Arc<OnceLock<ShutdownHandle>>),
+}
+
+struct ScriptedHandler {
     started: Arc<Notify>,
     completed: Arc<Notify>,
     invocations: Arc<AtomicUsize>,
-    hang_first: bool,
-    hang_all: bool,
+    behavior: HandlerBehavior,
 }
 
 #[async_trait]
-impl JobHandler for ScriptedTimeoutHandler {
+impl JobHandler for ScriptedHandler {
     fn job_type(&self) -> JobType<'static> {
         JOB_TYPE
     }
@@ -71,11 +76,23 @@ impl JobHandler for ScriptedTimeoutHandler {
     ) -> Result<JobCompletion, JobFailure> {
         let index = self.invocations.fetch_add(1, Ordering::SeqCst);
         self.started.notify_waiters();
-        if self.hang_all || (self.hang_first && index == 0) {
-            pending::<()>().await;
+        match &self.behavior {
+            HandlerBehavior::HangFirstThenSucceed => {
+                if index == 0 {
+                    pending::<()>().await;
+                }
+                self.completed.notify_waiters();
+                Ok(JobCompletion::success())
+            }
+            HandlerBehavior::WaitThenPanic(release) => {
+                release.notified().await;
+                panic!("stop-time handler panic");
+            }
+            HandlerBehavior::RequestStopAndPanic(shutdown) => {
+                shutdown.get().unwrap().request();
+                panic!("same-poll stop and handler panic");
+            }
         }
-        self.completed.notify_waiters();
-        Ok(JobCompletion::success())
     }
 }
 
@@ -104,7 +121,9 @@ fn jobs_config() -> JobsConfig {
         poll_interval: Duration::from_millis(25),
         claim_batch_size: 1,
         lease_ttl_seconds: 15,
-        max_global_concurrency: 2,
+        // Concurrency 1 makes a second job's execution a strict causal barrier
+        // after the first job's timeout recording and slot release.
+        max_global_concurrency: 1,
         reaper_interval: Duration::from_secs(30),
         schedule_poll_interval: Duration::from_secs(30),
         reaper_retry_delay_ms: 1_000,
@@ -133,8 +152,9 @@ async fn enqueue(pool: &sqlx::PgPool, timeout_seconds: i32) {
 async fn start_worker(
     url: String,
     drain: Duration,
-    handler: ScriptedTimeoutHandler,
+    handler: ScriptedHandler,
     mode: RegistrationMode,
+    drain_observed: Option<Arc<Notify>>,
 ) -> (batter_core::lifecycle::RunningSupervisor, sqlx::PgPool) {
     let starting = Startup::protected(
         Supervisor::new(shutdown_budget(drain)),
@@ -190,6 +210,16 @@ async fn start_worker(
                 RegistrationMode::AssumeOwnedCallbacks => {
                     register_in_assuming_owned_callbacks(scope, "worker", startup_ctx, prepared)?;
                 }
+            }
+            if let Some(observed) = drain_observed {
+                scope
+                    .registration()
+                    .register("drain.probe", move |startup| async move {
+                        let shutdown = startup.acknowledge_started();
+                        shutdown.draining().await;
+                        observed.notify_waiters();
+                        Ok::<_, batter_core::BoxError>(shutdown.stopped())
+                    })?;
             }
             Ok::<sqlx::PgPool, ApplicationError>(pool)
         },
@@ -262,18 +292,58 @@ async fn assert_assumed_cleaned(outcome: ShutdownOutcome, pool: &sqlx::PgPool) {
     ));
 }
 
+async fn assert_stop_time_callback_skipped(outcome: ShutdownOutcome, pool: &sqlx::PgPool) {
+    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = outcome else {
+        panic!("callback interrupted during stop must classify as Failed: {outcome:?}");
+    };
+    assert!(
+        !pool.is_closed(),
+        "stop-time callback interruption must skip pool close"
+    );
+    assert!(report.cleanup.records.is_empty());
+    assert_eq!(report.cleanup.skipped.len(), 1);
+    assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
+
+    let native = report.managed[0]
+        .outcome
+        .settlement
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<NativeReport>()
+        .unwrap();
+    assert!(matches!(
+        native.native().settlement(),
+        RuntimeShutdownSettlement::Settled
+    ));
+    assert_eq!(native.native().prior_callback_interruptions(), 0);
+    assert_eq!(native.native().callback_failures().len(), 1);
+    assert_eq!(
+        native.native().callback_failures()[0].callback(),
+        "job_handler"
+    );
+    let RuntimeSettlement::Unsettled(unsettled) = native.settlement() else {
+        panic!("stop-time callback failure must leave native settlement Unsettled");
+    };
+    assert!(matches!(
+        unsettled.failure(),
+        RuntimeShutdownFailure::CallbackInterrupted {
+            callback: "job_handler"
+        }
+    ));
+    pool.close().await;
+}
+
 async fn run_earlier_timeout_then_clean_stop(mode: RegistrationMode) {
     let ephemeral = create_ephemeral_database("earlier_interruption")
         .await
         .unwrap();
     let started = Arc::new(Notify::new());
     let completed = Arc::new(Notify::new());
-    let handler = ScriptedTimeoutHandler {
+    let handler = ScriptedHandler {
         started: started.clone(),
         completed: completed.clone(),
         invocations: Arc::new(AtomicUsize::new(0)),
-        hang_first: true,
-        hang_all: false,
+        behavior: HandlerBehavior::HangFirstThenSucceed,
     };
 
     let (running, pool) = start_worker(
@@ -281,11 +351,13 @@ async fn run_earlier_timeout_then_clean_stop(mode: RegistrationMode) {
         Duration::from_secs(5),
         handler,
         mode,
+        None,
     )
     .await;
 
-    // First job times out after 1s before shutdown is requested; second job succeeds,
-    // proving the worker already finished handling the earlier timeout before stop.
+    // Enqueue the hanging 1s job first; once it enters `execute`, enqueue the
+    // second job. At concurrency 1, the second job cannot run until the worker
+    // records the first job's timeout and releases its sole concurrency slot.
     let first_started = started.notified();
     tokio::pin!(first_started);
     first_started.as_mut().enable();
@@ -293,13 +365,12 @@ async fn run_earlier_timeout_then_clean_stop(mode: RegistrationMode) {
     tokio::time::timeout(Duration::from_secs(10), first_started)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
 
     let done = completed.notified();
     tokio::pin!(done);
     done.as_mut().enable();
     enqueue(&pool, 10).await;
-    tokio::time::timeout(Duration::from_secs(10), done)
+    tokio::time::timeout(Duration::from_secs(15), done)
         .await
         .unwrap();
 
@@ -331,43 +402,78 @@ async fn callback_interrupted_during_stop_still_skips_pool_close_with_assumed_ow
         .await
         .unwrap();
     let started = Arc::new(Notify::new());
-    let handler = ScriptedTimeoutHandler {
+    let release_panic = Arc::new(Notify::new());
+    let drain_observed = Arc::new(Notify::new());
+    let handler = ScriptedHandler {
         started: started.clone(),
         completed: Arc::new(Notify::new()),
         invocations: Arc::new(AtomicUsize::new(0)),
-        hang_first: false,
-        hang_all: true,
+        behavior: HandlerBehavior::WaitThenPanic(release_panic.clone()),
     };
 
     let (running, pool) = start_worker(
         ephemeral.url().to_owned(),
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         handler,
         RegistrationMode::AssumeOwnedCallbacks,
+        Some(drain_observed.clone()),
     )
     .await;
 
     let entered = started.notified();
     tokio::pin!(entered);
     entered.as_mut().enable();
-    enqueue(&pool, 1).await;
+    enqueue(&pool, 30).await;
     tokio::time::timeout(Duration::from_secs(10), entered)
         .await
         .unwrap();
 
-    // Request shutdown BEFORE the 1s handler timeout fires so the interruption
-    // happens during shutdown rather than prior to it.
-    let outcome = running.shutdown_outcome().await;
-    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = outcome else {
-        panic!("callback interrupted during stop must classify as Failed: {outcome:?}");
-    };
-    assert!(
-        !pool.is_closed(),
-        "stop-time callback interruption must skip pool close"
-    );
-    assert_eq!(report.cleanup.skipped.len(), 1);
-    assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
+    let draining = drain_observed.notified();
+    tokio::pin!(draining);
+    draining.as_mut().enable();
+    running.handle().request();
+    tokio::time::timeout(Duration::from_secs(5), draining)
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    release_panic.notify_waiters();
 
-    pool.close().await;
+    let outcome = running.wait_outcome().await;
+    assert_stop_time_callback_skipped(outcome, &pool).await;
+    ephemeral.teardown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn same_poll_stop_request_and_handler_panic_skips_pool_close_in_both_modes() {
+    let ephemeral = create_ephemeral_database("same_poll_stop_panic")
+        .await
+        .unwrap();
+    for mode in [
+        RegistrationMode::Conservative,
+        RegistrationMode::AssumeOwnedCallbacks,
+    ] {
+        let shutdown = Arc::new(OnceLock::new());
+        let handler = ScriptedHandler {
+            started: Arc::new(Notify::new()),
+            completed: Arc::new(Notify::new()),
+            invocations: Arc::new(AtomicUsize::new(0)),
+            behavior: HandlerBehavior::RequestStopAndPanic(shutdown.clone()),
+        };
+        let (running, pool) = start_worker(
+            ephemeral.url().to_owned(),
+            Duration::from_secs(10),
+            handler,
+            mode,
+            None,
+        )
+        .await;
+        assert!(shutdown.set(running.handle()).is_ok());
+        enqueue(&pool, 30).await;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(15), running.wait_outcome())
+            .await
+            .unwrap();
+        assert_stop_time_callback_skipped(outcome, &pool).await;
+    }
     ephemeral.teardown().await.unwrap();
 }

@@ -1,25 +1,29 @@
-use super::{
-    ManagedDisposition, ManagedRecord, SharedShutdownReport, ShutdownCause, ShutdownOutcome,
-    TaskOutcome, TaskRecord,
-};
+use super::{ManagedDisposition, ManagedRecord, ShutdownCause, TaskOutcome, TaskRecord};
 use crate::{
     cleanup::{CleanupReport, SkipReason},
     periodic::PeriodicRecord,
 };
-use std::{num::NonZeroU64, sync::Arc};
+use std::num::NonZeroU64;
 
 /// Complete process report, including teardown failures and unreaped work.
 /// Awaiting a raw driver outcome does not by itself establish successful shutdown.
 /// Owned drivers expose checked completion for ordinary applications through
 /// [`super::RunningSupervisor::wait_checked`] and
-/// [`super::RunningSupervisor::shutdown_checked`]. Their raw report methods
+/// [`super::RunningSupervisor::shutdown_checked`], and exhaustive classification
+/// through [`super::RunningSupervisor::wait_outcome`] and
+/// [`super::RunningSupervisor::shutdown_outcome`]. Their raw report methods
 /// return a [`super::SharedShutdownReport`] on coordinator success; binding or
 /// explicitly dropping that raw report bypasses the `must_use` lint.
 /// Debug and Display are redacted: retained task and cleanup errors are reachable
 /// only through the public fields, never through formatting.
 ///
 /// This struct gains fields as the foundation grows and is constructed only by
-/// the coordinator; match it with `..` rather than exhaustively.
+/// the coordinator; match it with `..` rather than exhaustively. Only an
+/// immutable [`super::SharedShutdownReport`] published by an owned coordinator
+/// can mint [`super::ShutdownSuccess`] or [`super::ShutdownOutcome`] witnesses.
+///
+/// Migration: `ShutdownReport` is now `#[non_exhaustive]`; replace exhaustive
+/// struct patterns with `ShutdownReport { cause, .. }`.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -28,6 +32,31 @@ use std::{num::NonZeroU64, sync::Arc};
 ///     supervisor.run_until(async {}).await;
 /// }
 /// ```
+///
+/// ```compile_fail,E0639
+/// use batter_core::{cleanup::CleanupReport, lifecycle::{ShutdownCause, ShutdownReport}};
+/// fn forge(cleanup: CleanupReport) -> ShutdownReport {
+///     ShutdownReport {
+///         cause: ShutdownCause::Requested,
+///         tasks: Vec::new(),
+///         managed: Vec::new(),
+///         periodic: Vec::new(),
+///         completed_process_tasks: 0,
+///         forced_cancellation: false,
+///         abort_requested: Vec::new(),
+///         unjoined: Vec::new(),
+///         cleanup,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use batter_core::lifecycle::{ShutdownOutcome, ShutdownReport};
+/// fn witness_from_mutable(report: ShutdownReport) -> ShutdownOutcome {
+///     report.into_outcome()
+/// }
+/// ```
+#[non_exhaustive]
 #[must_use = "inspect the report for failures and incomplete cleanup"]
 pub struct ShutdownReport {
     /// Trigger selected by the coordinator; inspect task/cleanup outcomes for all failures.
@@ -69,11 +98,6 @@ impl ShutdownReport {
         matches!(self.classification(), ReportClassification::Clean)
     }
 
-    /// Consume this report into an exhaustive [`ShutdownOutcome`].
-    pub fn into_outcome(self) -> ShutdownOutcome {
-        SharedShutdownReport(Arc::new(self)).classify()
-    }
-
     pub(super) fn classification(&self) -> ReportClassification {
         let Self {
             cause,
@@ -81,7 +105,7 @@ impl ShutdownReport {
             managed,
             periodic: _,
             completed_process_tasks: _,
-            forced_cancellation: _,
+            forced_cancellation,
             abort_requested,
             unjoined,
             cleanup,
@@ -120,7 +144,7 @@ impl ShutdownReport {
                 ReportClassification::Failed
             };
         };
-        if *cause != ShutdownCause::Requested {
+        if *cause != ShutdownCause::Requested || *forced_cancellation {
             return ReportClassification::Failed;
         }
         if any_skipped_policy {

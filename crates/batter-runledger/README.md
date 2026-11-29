@@ -23,8 +23,13 @@ requested stop. Application roots whose main handlers, `on_dead_letter` hooks,
 wakers detach no work accessing shared dependencies may opt into
 `low_level::register_in_assuming_owned_callbacks` (or
 `low_level::register_assuming_owned_callbacks`), which runs registered
-finalizers and reports `ShutdownOutcome::CleanedUpAfterEarlierInterruptions`
-while still skipping cleanup on any active stop failure.
+finalizers and reports `ShutdownOutcome::CleanedUpAfterEarlierInterruptions` on
+a clean requested stop. Unproved termination — callbacks interrupted at or after
+the enclosing stop timestamp, panics, requested aborts, unjoined tasks, abort
+timeouts or interrupted settlement — still denies cleanup, whereas cooperatively
+joined failures (such as a sibling component returning an error during drain, a
+joined signal error, or a failing finalizer) still run finalizers while
+classifying overall `ShutdownOutcome` as `Failed`.
 
 For feature handlers with work and finalization, implement `PhasedJobHandler`
 and register `PhasedJob::new(handler, reserve)?`. Work receives `JobWork`;

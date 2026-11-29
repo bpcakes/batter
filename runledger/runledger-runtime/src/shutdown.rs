@@ -14,6 +14,7 @@ pub(crate) struct ShutdownSignal {
 #[derive(Default)]
 struct ShutdownState {
     request: Option<(tokio::time::Instant, crate::RuntimeShutdownCause)>,
+    enclosing_request_at: Option<tokio::time::Instant>,
     signal_error: Option<crate::RuntimeShutdownSignalError>,
     signal_panic: Option<crate::RuntimeShutdownSignalPanic>,
 }
@@ -161,6 +162,40 @@ impl ShutdownSignal {
             .map(|(instant, _)| *instant)
     }
 
+    pub(crate) fn enclosing_requested_at(&self) -> Option<tokio::time::Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enclosing_request_at
+    }
+
+    pub(crate) fn request_enclosing_since(
+        &self,
+        started: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let started = started.min(tokio::time::Instant::now());
+        let earliest = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.enclosing_request_at = Some(
+                state
+                    .enclosing_request_at
+                    .map_or(started, |current| current.min(started)),
+            );
+            match &mut state.request {
+                Some((earliest, _)) => {
+                    *earliest = (*earliest).min(started);
+                    *earliest
+                }
+                None => {
+                    state.request = Some((started, crate::RuntimeShutdownCause::Requested));
+                    started
+                }
+            }
+        };
+        self.publish_request();
+        earliest
+    }
+
     pub(crate) fn cause(&self) -> crate::RuntimeShutdownCause {
         self.state
             .lock()
@@ -207,11 +242,7 @@ impl ShutdownHandle {
     }
 
     pub(crate) fn request_since(&self, started: tokio::time::Instant) -> tokio::time::Instant {
-        self.signal
-            .request_since(started, crate::RuntimeShutdownCause::Requested);
-        self.signal
-            .requested_at()
-            .expect("request records its clock")
+        self.signal.request_enclosing_since(started)
     }
 
     pub(crate) async fn requested(&self) {

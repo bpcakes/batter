@@ -555,29 +555,36 @@ Option 3 was rejected for four reasons:
 Option 1 gives consumers one exhaustive library enum,
 `batter::lifecycle::ShutdownOutcome` (`RunningSupervisor::wait_outcome`,
 `shutdown_outcome`, `SupervisorObserver::wait_outcome`, `classify_shutdown`,
-`ShutdownReport::into_outcome`, `SharedShutdownReport::classify`, and
+`ShutdownOutcome::from_checked`, `SharedShutdownReport::classify`, and
 `ServiceOutcome::shutdown_outcome`):
 
 - `Clean(ShutdownSuccess)` when every component and finalizer succeeded with no
   retained historical interruptions;
 - `CleanedUpAfterEarlierInterruptions(CleanedUpAfterEarlierInterruptions)` when
-  the stop itself was requested, settled cooperatively and ran every registered
-  finalizer cleanly under an explicit root callback-ownership promise, carrying
-  the `NonZeroU64` interruption count and shared report;
+  the stop itself was requested without forced cancellation, settled
+  cooperatively and ran every registered finalizer cleanly under an explicit
+  root callback-ownership promise, carrying the `NonZeroU64` interruption count
+  and shared report;
 - `CleanupSkippedAfterEarlierInterruptions(CleanupSkippedAfterEarlierInterruptions)`
-  when the stop itself was requested and settled cooperatively, no sibling task
-  failed, and dependency cleanup was conservatively skipped solely because
-  earlier callback interruptions disqualified it;
-- `Failed(ShutdownFailure)` for every non-requested cause, active stop failure,
-  unjoined or aborted task, cleanup failure or coordinator join error.
+  when the stop itself was requested without forced cancellation and settled
+  cooperatively, no sibling task failed, and dependency cleanup was
+  conservatively skipped solely because earlier callback interruptions
+  disqualified it;
+- `Failed(ShutdownFailure)` for every non-requested cause, forced cancellation,
+  active stop failure, unjoined or aborted task, cleanup failure or coordinator
+  join error.
 
 Keeping `CleanedUpAfterEarlierInterruptions` and
 `CleanupSkippedAfterEarlierInterruptions` as distinct variants prevents one
-match arm from conflating closed pools with skipped finalizers. Both witnesses
-have private fields (`compile_fail` doctests reject caller construction), and
+match arm from conflating closed pools with skipped finalizers. `ShutdownReport`
+is `#[non_exhaustive]` with no outcome-minting method on an owned mutable
+report, and all three non-failure witnesses have private fields (`compile_fail`
+doctests and checked-consumer controls reject caller construction or mutation),
+so only coordinator-published `SharedShutdownReport`s can mint them.
 `wait_checked` / `shutdown_checked` / `ShutdownReport::is_success` remain
-`Err` / `false` for both so callers that do not match `ShutdownOutcome` still
-treat retained callback interruptions as non-clean.
+`Err` / `false` for both earlier-interruption witnesses so callers that do not
+match `ShutdownOutcome` still treat retained callback interruptions as
+non-clean.
 
 `ManagedSettlement` is hard-cut from two independent booleans (`is_success` and
 `allows_dependency_cleanup`, which permitted the contradictory `(true, false)`
@@ -590,26 +597,34 @@ pair and lost historical-interruption counts) to one exhaustive
 that initialized and settled into one of the three clean-stop dispositions
 returns `Ok(ComponentExit::managed())` (`TaskOutcome::Stopped`) from its direct
 wrapper task, so active `ProcessScope` child admission stays open during drain
-and no false direct-task failure warning is emitted while the managed outcome
-still records the historical interruptions.
+and `TaskRecord::log_observation` emits `"task exit observed"` at `DEBUG` rather
+than `"task failure observed"` at `WARN` while the managed outcome still records
+the historical interruptions.
 
 Option 2 keeps `batter_runledger::register_in` conservative by default and adds
 the explicit root escape hatch
 `batter_runledger::low_level::register_in_assuming_owned_callbacks` (and
 `register_assuming_owned_callbacks`), backed by
-`runledger_runtime::low_level::classify_assuming_owned_callbacks` and
-`RuntimeShutdownReport::clean_stop_earlier_interruptions`. Neither crate exposes
-a root alias (`compile_fail` doctests enforce module placement, single
+`runledger_runtime::low_level::classify_assuming_owned_callbacks`. Neither crate
+exposes a root alias (`compile_fail` doctests enforce module placement, single
 classification of a consumed `RuntimeShutdownReport`, and rejection of live
-supervisors or closures). `classify_assuming_owned_callbacks` produces
+supervisors or closures). `SupervisorShutdownHandle::request_shutdown_since`
+records the enclosing parent stop timestamp, and `TaskRegistry` reconciles any
+callback interruption or best-effort abort recorded at or after that timestamp
+into stop-time failures before report construction, preventing a handler that
+requests parent shutdown and panics in the same poll from counting as a
+historical interruption. `classify_assuming_owned_callbacks` produces
 `RuntimeSettlement::StoppedWithFailures` carrying a genuine
 `RuntimeShutdownCleanupPermit` and
 `RuntimeShutdownFailure::EarlierCallbackInterruptions { count }` only when prior
 callback interruptions are the sole reason cleanup would be denied; callbacks
-interrupted during shutdown, signal panics, loop or descendant join failures,
-abort timeouts and interrupted settlement still return
-`RuntimeSettlement::Unsettled`. `NativeReport` continues to derive its
-`ManagedDisposition` exclusively from `self.settlement: RuntimeSettlement`.
+interrupted at or after the enclosing stop timestamp, signal panics, loop or
+descendant join failures, abort timeouts and interrupted settlement still return
+`RuntimeSettlement::Unsettled`, while cooperatively joined failures still run
+finalizers and classify overall `ShutdownOutcome` as `Failed`. `NativeReport`
+projects `ManagedDisposition`, `is_success()`, and `allows_dependency_cleanup()`
+directly in O(1) from `self.settlement: RuntimeSettlement` and its retained
+`failure()` without rescanning loops or descendants.
 Review of `RuntimeShutdownReport::failure()` also uncovered and fixed a
 precedence defect on `RuntimeShutdownCause::Requested`: `earlier_callback_failure`
 previously ran inside `settlement_failure` before `triggering_failure`, masking

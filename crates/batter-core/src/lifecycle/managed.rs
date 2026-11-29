@@ -47,7 +47,10 @@ pub(super) async fn freeze(
 ///
 /// Migration: replace separate `ManagedSettlement::is_success` and
 /// `ManagedSettlement::allows_dependency_cleanup` methods with one exhaustive
-/// [`Self::disposition`] returning [`ManagedDisposition`].
+/// [`Self::disposition`] returning [`ManagedDisposition`]; map any report that
+/// did not establish dependency cleanup (`!allows_dependency_cleanup`) to
+/// [`ManagedDisposition::Unsettled`], and return [`ManagedDisposition::Clean`]
+/// only when both `is_success` and `allows_dependency_cleanup` held.
 pub trait ManagedSettlement: Send + Sync + 'static {
     /// Exhaustive termination and dependency-cleanup classification for this native report.
     fn disposition(&self) -> ManagedDisposition;

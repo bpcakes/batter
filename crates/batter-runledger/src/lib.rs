@@ -80,11 +80,12 @@ use batter_core::{
     registration::{Registration, RegistrationTarget},
 };
 use runledger_runtime::{
-    PreparedSupervisor, RuntimeSettlement, RuntimeShutdownBudget, RuntimeShutdownReport,
-    RuntimeShutdownSignal,
+    PreparedSupervisor, RuntimeSettlement, RuntimeShutdownBudget, RuntimeShutdownCause,
+    RuntimeShutdownFailure, RuntimeShutdownReport, RuntimeShutdownSignal,
 };
 use std::{
     future::Future,
+    num::NonZeroU64,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -219,23 +220,34 @@ impl NativeReport {
     }
 
     /// Exhaustive managed termination and cleanup disposition derived solely
-    /// from [`Self::settlement`].
+    /// from [`Self::settlement`] without rescanning the report's task lists.
     #[must_use]
     pub fn disposition(&self) -> ManagedDisposition {
         match &self.settlement {
             RuntimeSettlement::Clean(_) => ManagedDisposition::Clean,
             RuntimeSettlement::StoppedWithFailures(stopped) => {
-                if let Some(count) = stopped.report().clean_stop_earlier_interruptions() {
-                    ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count }
-                } else {
-                    ManagedDisposition::FailedWithCleanupPermitted
+                match (stopped.report().cause(), stopped.failure()) {
+                    (
+                        RuntimeShutdownCause::Requested,
+                        RuntimeShutdownFailure::EarlierCallbackInterruptions { count },
+                    ) => NonZeroU64::new(*count).map_or(
+                        ManagedDisposition::FailedWithCleanupPermitted,
+                        |count| ManagedDisposition::CleanupPermittedAfterEarlierInterruptions {
+                            count,
+                        },
+                    ),
+                    _ => ManagedDisposition::FailedWithCleanupPermitted,
                 }
             }
             RuntimeSettlement::Unsettled(unsettled) => {
-                if let Some(count) = unsettled.report().clean_stop_earlier_interruptions() {
-                    ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count }
-                } else {
-                    ManagedDisposition::Unsettled
+                match (unsettled.report().cause(), unsettled.failure()) {
+                    (
+                        RuntimeShutdownCause::Requested,
+                        RuntimeShutdownFailure::EarlierCallbackInterruptions { count },
+                    ) => NonZeroU64::new(*count).map_or(ManagedDisposition::Unsettled, |count| {
+                        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count }
+                    }),
+                    _ => ManagedDisposition::Unsettled,
                 }
             }
         }
@@ -244,13 +256,16 @@ impl NativeReport {
     /// Whether complete native shutdown succeeded with no earlier interruptions.
     #[must_use]
     pub fn is_success(&self) -> bool {
-        self.disposition().is_success()
+        matches!(self.settlement, RuntimeSettlement::Clean(_))
     }
 
     /// Whether [`Self::settlement`] permits dependency cleanup.
     #[must_use]
     pub fn allows_dependency_cleanup(&self) -> bool {
-        self.disposition().allows_dependency_cleanup()
+        matches!(
+            self.settlement,
+            RuntimeSettlement::Clean(_) | RuntimeSettlement::StoppedWithFailures(_)
+        )
     }
 }
 

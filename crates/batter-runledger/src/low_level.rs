@@ -29,13 +29,16 @@ use runledger_runtime::PreparedSupervisor;
 /// callback future returns, panics, or is dropped on timeout or lease loss.
 ///
 /// With this obligation accepted, historical callback interruptions observed
-/// before shutdown began remain retained on [`crate::NativeReport`] and
-/// classify a clean stop as
+/// strictly before the enclosing stop began remain retained on
+/// [`crate::NativeReport`] and classify a clean cooperative stop as
 /// [`batter_core::lifecycle::ShutdownOutcome::CleanedUpAfterEarlierInterruptions`],
 /// while permitting dependency cleanup (such as closing database pools) to run.
-/// Callbacks interrupted *while* stopping, panics, unjoined tasks, abort
-/// timeouts and failed finalizers still skip cleanup or classify as
-/// [`batter_core::lifecycle::ShutdownOutcome::Failed`].
+/// Unproved termination — callbacks interrupted at or after the enclosing stop
+/// timestamp, panics, requested aborts, unjoined tasks, abort timeouts or
+/// interrupted settlement — still denies cleanup; cooperatively joined failures
+/// (such as a sibling returning an error during drain, a joined signal error,
+/// or a failed finalizer) still run finalizers while classifying overall
+/// shutdown as [`batter_core::lifecycle::ShutdownOutcome::Failed`].
 ///
 /// Live supervisors and closures still cannot cross this boundary:
 ///

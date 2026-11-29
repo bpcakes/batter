@@ -10,8 +10,9 @@ contracts, capability facts and validation history.
 
 - **Breaking:** replace `ManagedSettlement::is_success` and
   `ManagedSettlement::allows_dependency_cleanup` with one exhaustive
-  `ManagedSettlement::disposition() -> ManagedDisposition`, add exhaustive
-  `ShutdownOutcome` classification, and add the explicit root escape hatch
+  `ManagedSettlement::disposition() -> ManagedDisposition`, mark
+  `ShutdownReport` `#[non_exhaustive]`, add exhaustive `ShutdownOutcome`
+  classification, and add the explicit root escape hatch
   `batter::runledger::low_level::register_in_assuming_owned_callbacks`
   (`batter-32o6`;
   [ADR-010 assessment](docs/evidence/api-assessments/native-runtime.md#shutdown-after-earlier-callback-interruptions-batter-32o6)).
@@ -22,8 +23,9 @@ contracts, capability facts and validation history.
   `CleanupPermittedAfterEarlierInterruptions { count }`,
   `CleanupSkippedAfterEarlierInterruptions { count }`,
   `FailedWithCleanupPermitted`, `Unsettled`) replaces both trait methods
-  without deprecated shims; `ManagedOutcome` and `batter_runledger::NativeReport`
-  expose `disposition()` alongside retained `is_success()` and
+  without deprecated shims; `SettlementEvidence` (reached through
+  `ManagedOutcome.settlement`) and `batter_runledger::NativeReport` expose
+  `disposition()` alongside retained `is_success()` and
   `allows_dependency_cleanup()` helpers.
 
   `batter::lifecycle::ShutdownOutcome` (`Clean(ShutdownSuccess)`,
@@ -33,21 +35,26 @@ contracts, capability facts and validation history.
   after earlier job-callback interruptions from every failed stop through one
   exhaustive match (`RunningSupervisor::wait_outcome`, `shutdown_outcome`,
   `SupervisorObserver::wait_outcome`, `UnapprovedSupervisor::{wait_outcome,
-  shutdown_outcome}`, `classify_shutdown`, `ShutdownReport::into_outcome`,
+  shutdown_outcome}`, `classify_shutdown`, `ShutdownOutcome::from_checked`,
   `SharedShutdownReport::classify`, and `ServiceOutcome::shutdown_outcome`),
   without reading `ShutdownReport` fields or conflating skipped and completed
-  dependency cleanup. `wait_checked`, `shutdown_checked`, and
-  `ShutdownReport::is_success` stay `Err` / `false` for both
-  earlier-interruption variants. Default `batter::runledger::register_in` stays
-  conservative and skips registered finalizers after earlier callback
-  interruptions; roots whose main handlers, dead-letter hooks, lifecycle
-  observers, and `JobInvocation::on_end` hooks/wakers detach no shared-resource
-  work can opt in explicitly via
+  dependency cleanup. `ShutdownReport` is now `#[non_exhaustive]` so external
+  callers cannot fabricate a report and only coordinator-published
+  `SharedShutdownReport`s can mint shutdown witnesses; callers that destructure
+  `ShutdownReport` add `..` to the pattern. Both earlier-interruption witnesses
+  also require `!forced_cancellation`, and `wait_checked`, `shutdown_checked`,
+  and `ShutdownReport::is_success` stay `Err` / `false` for both variants.
+  Default `batter::runledger::register_in` stays conservative and skips
+  registered finalizers after earlier callback interruptions; roots whose main
+  handlers, dead-letter hooks, lifecycle observers, and
+  `JobInvocation::on_end` hooks/wakers detach no shared-resource work can opt in
+  explicitly via
   `batter::runledger::low_level::register_in_assuming_owned_callbacks` (or
   `runledger_runtime::low_level::classify_assuming_owned_callbacks`).
 
   ```rust,ignore
-  // Before: two boolean trait methods on `ManagedSettlement`.
+  // Before: two boolean trait methods on `ManagedSettlement` and exhaustive
+  // `ShutdownReport` struct patterns.
   impl ManagedSettlement for AdapterReport {
       fn is_success(&self) -> bool {
           self.clean
@@ -56,19 +63,22 @@ contracts, capability facts and validation history.
           self.settled
       }
   }
+  let ShutdownReport { cause, forced_cancellation, abort_requested, completed_process_tasks, tasks, unjoined, managed, cleanup } = &*report;
 
-  // After: one exhaustive `ManagedDisposition`.
-  use batter::lifecycle::{ManagedDisposition, ManagedSettlement};
+  // After: one exhaustive `ManagedDisposition` preserving cleanup denials, and
+  // `..` on `#[non_exhaustive] ShutdownReport` patterns.
+  use batter::lifecycle::{ManagedDisposition, ManagedSettlement, ShutdownReport};
 
   impl ManagedSettlement for AdapterReport {
       fn disposition(&self) -> ManagedDisposition {
           match (self.clean, self.settled) {
-              (true, _) => ManagedDisposition::Clean,
+              (true, true) => ManagedDisposition::Clean,
               (false, true) => ManagedDisposition::FailedWithCleanupPermitted,
-              (false, false) => ManagedDisposition::Unsettled,
+              (_, false) => ManagedDisposition::Unsettled,
           }
       }
   }
+  let ShutdownReport { cause, cleanup, .. } = &*report;
   ```
 
   **Breaking:** `runledger_runtime::RuntimeShutdownReport::failure()`
@@ -81,9 +91,10 @@ contracts, capability facts and validation history.
   requested stop. Cleanup remains denied in both cases. Separately, a managed
   component that initialized and settled cooperatively with earlier callback
   interruptions now records `TaskOutcome::Stopped` rather than
-  `TaskOutcome::Failed` on its direct wrapper task, so Batter no longer emits
-  the `"supervised task exited with error"` `WARN` event for that clean drain
-  while `ShutdownReport::is_success()` remains `false`.
+  `TaskOutcome::Failed` on its direct wrapper task, so Batter emits `"task exit
+  observed"` at `DEBUG` (`target: "batter"`, `outcome = Stopped`) instead of
+  `"task failure observed"` at `WARN` (`outcome = Failed`) for that cooperative
+  drain while `ShutdownReport::is_success()` remains `false`.
 
   ```rust,ignore
   // Requested stop with `prior_callback_interruptions() == 1` and a worker loop
@@ -97,7 +108,7 @@ contracts, capability facts and validation history.
   // After:
   assert!(matches!(
       report.failure(),
-      Some(RuntimeShutdownFailure::LoopJoin { loop_kind: RuntimeLoopKind::Worker, .. })
+      Some(RuntimeShutdownFailure::LoopJoin { task: "worker", .. })
   ));
   ```
 

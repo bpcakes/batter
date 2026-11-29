@@ -1,9 +1,8 @@
 //! Shared observation of native-owned descendant joins.
 
 use futures_util::{
-    FutureExt, StreamExt,
+    FutureExt,
     future::{BoxFuture, Shared},
-    stream::FuturesUnordered,
     task::{ArcWake, noop_waker_ref, waker_ref},
 };
 use std::{
@@ -20,7 +19,10 @@ use tokio::task::{AbortHandle, Id, JoinError, JoinHandle};
 
 use crate::shutdown::ShutdownSignal;
 
+mod callbacks;
 mod report;
+mod task_set;
+use callbacks::CallbackHistory;
 pub(crate) use report::RuntimeShutdownObservations;
 pub use report::{
     RuntimeCallbackFailure, RuntimeCleanSettlement, RuntimeLoopRecord, RuntimeSettlement,
@@ -28,6 +30,7 @@ pub use report::{
     RuntimeShutdownFailure, RuntimeShutdownReport, RuntimeShutdownSettlement,
     RuntimeStoppedWithFailures, RuntimeUnsettled, UnjoinedRuntimeTasks,
 };
+pub(crate) use task_set::TaskSet;
 
 /// One observed native task exit. Error contents are available only by explicit access.
 #[derive(Clone)]
@@ -212,8 +215,7 @@ struct State {
     records: Vec<RuntimeTaskRecord>,
     shutdown: Option<ShutdownSignal>,
     abort_mode: AbortMode,
-    callback_failures: Vec<RuntimeCallbackFailure>,
-    prior_callback_interruptions: u64,
+    callbacks: CallbackHistory,
 }
 
 /// The supervisor retains this registry independently of individual loop futures.
@@ -279,24 +281,23 @@ impl TaskRegistry {
         }
     }
     pub(crate) fn record_callback(&self, failure: RuntimeCallbackFailure) {
+        let now = tokio::time::Instant::now();
         let mut state = self.0.state.lock().expect("task registry is not poisoned");
         let Some(shutdown) = &state.shutdown else {
             return;
         };
-        if shutdown.is_requested() {
-            state.callback_failures.push(failure);
-        } else {
-            state.prior_callback_interruptions =
-                state.prior_callback_interruptions.saturating_add(1);
-        }
+        let stopping = shutdown.is_requested();
+        state.callbacks.record_callback(stopping, now, failure);
     }
 
+    #[cfg(test)]
     pub(crate) fn callback_snapshot(&self) -> (Vec<RuntimeCallbackFailure>, u64) {
-        let state = self.0.state.lock().expect("task registry is not poisoned");
-        (
-            state.callback_failures.clone(),
-            state.prior_callback_interruptions,
-        )
+        self.0
+            .state
+            .lock()
+            .expect("task registry is not poisoned")
+            .callbacks
+            .unreconciled_snapshot()
     }
     pub(crate) fn supervised(shutdown: ShutdownSignal) -> Self {
         Self(Arc::new(RegistryInner {
@@ -544,21 +545,30 @@ impl TaskRegistry {
                 .shutdown
                 .as_ref()
                 .is_some_and(ShutdownSignal::is_requested);
-            if state.shutdown.is_some() && !stopping && entry.aborted && result.is_err() {
+            let record_error = match classification.disposition {
+                RuntimeTaskDisposition::OwnerCancelled => None,
+                RuntimeTaskDisposition::Observed => result.err(),
+            };
+            if state.shutdown.is_some() && !stopping && entry.aborted && record_error.is_some() {
                 // Routine best-effort aborts must neither stop processing nor
                 // accumulate an unbounded history. They still forbid claiming
                 // that application descendants settled cooperatively.
-                state.prior_callback_interruptions =
-                    state.prior_callback_interruptions.saturating_add(1);
-            } else if state.shutdown.is_some() && (stopping || result.is_err()) {
+                state.callbacks.record_prior_abort(
+                    tokio::time::Instant::now(),
+                    RuntimeTaskRecord {
+                        task: entry.task,
+                        id,
+                        abort_requested: entry.aborted,
+                        error: record_error,
+                        disposition: classification.disposition,
+                    },
+                );
+            } else if state.shutdown.is_some() && (stopping || record_error.is_some()) {
                 state.records.push(RuntimeTaskRecord {
                     task: entry.task,
                     id,
                     abort_requested: entry.aborted,
-                    error: match classification.disposition {
-                        RuntimeTaskDisposition::OwnerCancelled => None,
-                        RuntimeTaskDisposition::Observed => result.err(),
-                    },
+                    error: record_error,
                     disposition: classification.disposition,
                 });
             }
@@ -655,7 +665,21 @@ impl TaskRegistry {
             >= AbortMode::AfterGracefulTimeout
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> (Vec<RuntimeTaskRecord>, Vec<UnsettledRuntimeTask>) {
+        let (descendants, pending, _, _) = self.settlement_snapshot(None);
+        (descendants, pending)
+    }
+
+    pub(crate) fn settlement_snapshot(
+        &self,
+        enclosing_stop_started: Option<tokio::time::Instant>,
+    ) -> (
+        Vec<RuntimeTaskRecord>,
+        Vec<UnsettledRuntimeTask>,
+        Vec<RuntimeCallbackFailure>,
+        u64,
+    ) {
         self.collect(true);
         let state = self.0.state.lock().expect("task registry is not poisoned");
         let pending = state
@@ -667,7 +691,15 @@ impl TaskRegistry {
                 abort_requested: entry.aborted,
             })
             .collect();
-        (state.records.clone(), pending)
+        let reconciled = state
+            .callbacks
+            .reconcile(enclosing_stop_started, &state.records);
+        (
+            reconciled.descendants,
+            pending,
+            reconciled.callback_failures,
+            reconciled.prior_callback_interruptions,
+        )
     }
 }
 
@@ -714,110 +746,6 @@ impl<T: Clone> Future for SharedJoin<T> {
             TaskRegistry(registry).collect_ready();
         }
         result
-    }
-}
-
-type Joined<T> = (Id, Result<T, Arc<JoinError>>);
-
-struct TaskWait<T: Clone> {
-    id: Id,
-    join: SharedJoin<T>,
-}
-impl<T: Clone> Future for TaskWait<T> {
-    type Output = Joined<T>;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let id = self.id;
-        Pin::new(&mut self.join).poll(cx).map(|result| (id, result))
-    }
-}
-
-/// Native loop-local admission and waiting, with joins independently retained above it.
-pub(crate) struct TaskSet<T: Clone + Send + Sync + 'static> {
-    registry: TaskRegistry,
-    name: &'static str,
-    pending: FuturesUnordered<TaskWait<T>>,
-    aborts: HashMap<Id, AbortHandle>,
-}
-
-impl<T: Clone + Send + Sync + 'static> TaskSet<T> {
-    pub(crate) fn new() -> Self {
-        Self::with_registry(TaskRegistry::default(), "native_task")
-    }
-    pub(crate) fn with_registry(registry: TaskRegistry, name: &'static str) -> Self {
-        Self {
-            registry,
-            name,
-            pending: FuturesUnordered::new(),
-            aborts: HashMap::new(),
-        }
-    }
-    pub(crate) fn registry(&self) -> TaskRegistry {
-        self.registry.clone()
-    }
-    pub(crate) fn spawn<F>(&mut self, future: F) -> AbortHandle
-    where
-        F: Future<Output = T> + Send + 'static,
-    {
-        let join = self.registry.spawn(self.name, future);
-        let abort = join.abort.clone();
-        let id = abort.id();
-        self.pending.push(TaskWait { id, join });
-        self.aborts.insert(id, abort.clone());
-        abort
-    }
-    pub(crate) fn len(&self) -> usize {
-        self.aborts.len()
-    }
-    pub(crate) fn is_empty(&self) -> bool {
-        self.aborts.is_empty()
-    }
-    pub(crate) fn abort_all(&self) {
-        let mut state = self
-            .registry
-            .0
-            .state
-            .lock()
-            .expect("task registry is not poisoned");
-        for (id, abort) in &self.aborts {
-            if !abort.is_finished() {
-                if let Some(entry) = state.entries.get_mut(id) {
-                    entry.aborted = true;
-                }
-                abort.abort();
-            }
-        }
-    }
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Joined<T>>> {
-        let result = self.pending.poll_next_unpin(cx);
-        if let Poll::Ready(Some((id, _))) = &result {
-            self.aborts.remove(id);
-        }
-        result
-    }
-    pub(crate) async fn join_next(&mut self) -> Option<Result<T, Arc<JoinError>>> {
-        std::future::poll_fn(|cx| self.poll_next(cx))
-            .await
-            .map(|(_, result)| result)
-    }
-    pub(crate) async fn join_next_with_id(&mut self) -> Option<Result<(Id, T), Arc<JoinError>>> {
-        std::future::poll_fn(|cx| self.poll_next(cx))
-            .await
-            .map(|(id, result)| result.map(|value| (id, value)))
-    }
-    pub(crate) fn try_join_next(&mut self) -> Option<Result<T, Arc<JoinError>>> {
-        let next = std::future::poll_fn(|cx| self.poll_next(cx));
-        let next = tokio::task::unconstrained(next);
-        tokio::pin!(next);
-        match next.poll(&mut Context::from_waker(noop_waker_ref())) {
-            Poll::Ready(result) => result.map(|(_, result)| result),
-            Poll::Pending => None,
-        }
-    }
-}
-
-impl<T: Clone + Send + Sync + 'static> Drop for TaskSet<T> {
-    fn drop(&mut self) {
-        self.abort_all();
     }
 }
 
