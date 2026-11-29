@@ -13,9 +13,10 @@ independent lease and lifecycle fields (`status`, `attempt`, `next_run_at`,
 `lease_expires_at`, `last_heartbeat_at`, `worker_id`, `started_at`,
 `finished_at`) with one exhaustive `pub lease: JobLeaseState` field and
 delegating accessors (`batter-grnu.1`). `JobLeaseState`, `JobLeaseOwner`,
-`JobAttemptNumber`, `JobPriorAttempt`, `CanceledJobLease`, and
-`JobLeaseDecodeError` are exported from `runledger_postgres` /
-`runledger_postgres::jobs` and `runledger_postgres::prelude`.
+`JobAttemptNumber`, `JobPriorAttempt`, `CanceledJobLease`,
+`JobLeaseDecodeError`, and `JobLeaseTimestampField` are exported from
+`runledger_postgres` / `runledger_postgres::jobs` and
+`runledger_postgres::prelude`.
 
 Each variant carries only the columns valid for that status, with validated
 non-blank `JobLeaseOwner` and positive `JobAttemptNumber` field types so
@@ -63,30 +64,43 @@ match &record.lease {
 ```
 
 **Breaking:** Every `job_queue` lease reader (`JobQueueRow`, the lease reaper,
-cancellation pre-update validation, direct payload UUID-array mutation, and
-unstarted-claim release classification) now decodes through one exhaustive
-`JobLeaseState` decoder and rejects contradictory persisted rows (such as a
-`LEASED` row missing `worker_id`, `lease_expires_at`, or `last_heartbeat_at`, a
-`PENDING` row carrying a lease owner/expiry, a leased reaper row missing its
+pre-update `PENDING` claim validation, cancellation pre-update validation,
+direct payload UUID-array mutation, and pre-update unstarted-claim release
+classification) now decodes through one exhaustive `JobLeaseState` decoder
+backed by range-checked PostgreSQL `TIMESTAMPTZ` decoding so out-of-range
+values (such as `-infinity`, `infinity`, or years beyond `chrono::DateTime<Utc>`)
+and contradictory persisted rows (such as a `LEASED` row missing `worker_id`,
+`lease_expires_at`, or `last_heartbeat_at`, a `PENDING` row carrying a lease
+owner/expiry/`finished_at`, a leased reaper or release row missing its
 `job_attempts` row, or a `WORKER_PRESTART` attempt lacking
-`execution_started_persisted_at` alongside a legacy running event) with
-`QueryErrorCategory::Internal`, code `"job.invalid_persisted_lease_state"`, and
-a typed `JobLeaseDecodeError` reachable through
-`QueryError::lease_decode_error()`. In `reap_expired_leases_with_diagnostics`,
-per-row decode failures are isolated and deferred onto
+`execution_started_persisted_at` alongside a legacy `STAGE_CHANGED(running)`
+event) fail with `QueryErrorCategory::Internal`, code
+`"job.invalid_persisted_lease_state"`, and a typed `JobLeaseDecodeError`
+(including `JobLeaseDecodeError::TimestampOutOfRange { field: JobLeaseTimestampField }`)
+reachable through `QueryError::lease_decode_error()`. In
+`reap_expired_leases_with_diagnostics`, per-row decode and row-processing
+failures are isolated and deferred via `job_queue.next_run_at`—never extending
+`lease_expires_at`, so expired worker identities remain strictly fenced—onto
 `ReapExpiredLeaseDeferredError` (with `lease_decode_error: Option<JobLeaseDecodeError>`)
 so healthy leases in the same batch and post-commit coordination cleanup still
 commit. In `claim_jobs`, `claim_jobs_for_types`, `claim_prestart_jobs`, and
 `claim_prestart_jobs_for_types`, blank/whitespace-only `worker_id` inputs are
-now rejected upfront with `QueryErrorCategory::Validation` (`"job.invalid_worker_id"`)
-before selecting jobs. Previously, malformed rows decoded silently, skipped
-missing owners, or erased pre-update lease columns on cancel.
+rejected upfront with `QueryErrorCategory::Validation`
+(`"job.invalid_worker_id"`), malformed `PENDING` candidates are identified and
+logged without consuming claim slots or mutating them, and locked healthy
+candidates are decoded before `UPDATE job_queue SET status = 'LEASED'`.
+Operators upgrading queues that could contain pre-cutover whitespace-only
+`worker_id` leases (such as `"\t"` accepted by PostgreSQL's space-only `trim()`)
+must follow the staged rollout and PostgreSQL 18 gate in the
+[strict job lease owner cutover runbook](docs/downstream-agent-guide.md#strict-job-lease-owner-cutover-runbook)
+before enabling strict readers.
 
 **Breaking:** `runledger_postgres::jobs::ReapedLeaseRecord::worker_id` changes
-from `Option<String>` to `String`, and the `test-support` fixture helpers
-`reaped_lease_record` and `reaped_lease_record_with_checkpoint` take
-`worker_id: String`. `runledger-runtime` removes the `"unknown-worker"`
-observer sentinel and the missing-owner terminal-hook skip branch.
+from `Option<String>` to validated `JobLeaseOwner`, and the `test-support`
+fixture helpers `reaped_lease_record` and
+`reaped_lease_record_with_checkpoint` take `worker_id: JobLeaseOwner`.
+`runledger-runtime` removes the `"unknown-worker"` observer sentinel and the
+missing-owner terminal-hook skip branch.
 
 ```rust,ignore
 // Before
@@ -96,9 +110,19 @@ let fixture = reaped_lease_record(
 );
 
 // After
-let owner: &str = &reaped.worker_id;
+use runledger_postgres::jobs::JobLeaseOwner;
+
+let owner: &str = reaped.worker_id.as_str();
 let fixture = reaped_lease_record(
-    job_id, job_type, None, 1, 1, 3, "worker-1".to_owned(), false, disposition,
+    job_id,
+    job_type,
+    None,
+    1,
+    1,
+    3,
+    JobLeaseOwner::new("worker-1").expect("valid owner"),
+    false,
+    disposition,
 );
 ```
 

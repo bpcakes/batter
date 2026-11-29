@@ -61,7 +61,7 @@ async fn terminal_hook_panic_logs_omit_the_payload() {
         let jobs = vec![reaped_terminal_lease(
             Uuid::now_v7(),
             None,
-            "worker-that-lost-the-lease".to_owned(),
+            "worker-that-lost-the-lease",
             None,
         )];
 

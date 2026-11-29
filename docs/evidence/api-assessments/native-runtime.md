@@ -531,22 +531,37 @@ field with five variants (`Pending`, `Leased`, `Succeeded`, `DeadLettered`,
 `finished_at()`, `quiescence_until()`). `JobLeaseOwner`, `JobAttemptNumber`,
 `JobPriorAttempt`, and `CanceledJobLease` enforce non-blank owners, positive
 attempts, and live-lease-only cancellation quiescence at construction time as
-well as on database reads. Every `job_queue` lease reader (`JobQueueRow`,
-reaper batch lookup, pre-update cancellation lock, direct payload UUID-array
-update, and unstarted-claim release miss classification) decodes through one
+well as on database reads. Every `job_queue` lease reader (`JobQueueRow`, reaper batch lookup, pre-update
+`PENDING` claim candidate check, pre-update cancellation lock, direct payload
+UUID-array update, and pre-update unstarted-claim release classification)
+decodes range-checked PostgreSQL timestamps (`RawPgTimestamp`, preventing SQLx
+panics on `-infinity`/`infinity` or out-of-range years) through one
 `JobLeaseStateRow` decoder in `jobs/rows/lease.rs` and rejects contradictory
-rows with a redacted typed `JobLeaseDecodeError` (`QueryError::lease_decode_error()`,
-code `"job.invalid_persisted_lease_state"`). Claim entrypoints reject blank
-`worker_id` upfront with `QueryErrorCategory::Validation` (`"job.invalid_worker_id"`).
-`ReapedLeaseRecord::worker_id` becomes non-optional `String`, eliminating the
-`"unknown-worker"` sentinel and missing-owner hook skip; the reaper replaces
-`claim_origin` string compares, `Option` inference, and ad-hoc legacy-event
-fallbacks with one exhaustive `AttemptExecution` enum (rejecting missing
-`job_attempts` rows with `JobLeaseDecodeError::MissingAttemptRow` while
-retaining the legacy running-event fallback for existing `DIRECT` attempts
-only), and isolates per-row decode failures onto
-`ReapExpiredLeaseDeferredError::lease_decode_error` so healthy rows and
-post-commit coordination cleanup still commit. Compare-and-requeue and
+rows or out-of-range timestamps with a redacted typed `JobLeaseDecodeError`
+(`QueryError::lease_decode_error()`, code `"job.invalid_persisted_lease_state"`,
+including `TimestampOutOfRange { field: JobLeaseTimestampField }`). Claim
+entrypoints reject blank `worker_id` upfront with
+`QueryErrorCategory::Validation` (`"job.invalid_worker_id"`), exclude malformed
+`PENDING` rows from claim slots and execution-resource claims while emitting
+bounded sanitized warnings, and decode locked healthy candidates before
+`UPDATE job_queue SET status = 'LEASED'`.
+`ReapedLeaseRecord::worker_id` preserves validated `JobLeaseOwner` (including
+on the `test-support` fixture constructors, enforced by a `compile_fail`
+control), eliminating the `"unknown-worker"` sentinel and missing-owner hook
+skip; the reaper and `release_unstarted_job_claim` share one exhaustive
+`AttemptExecution` enum (rejecting missing `job_attempts` rows with
+`JobLeaseDecodeError::MissingAttemptRow` and `WORKER_PRESTART` attempts with a
+legacy `STAGE_CHANGED(running)` event with
+`PrestartAttemptHasLegacyStartEvent`, while retaining the legacy running-event
+fallback for existing `DIRECT` attempts only). Per-row decode and processing
+failures in the reaper are isolated onto
+`ReapExpiredLeaseDeferredError::lease_decode_error` and deferred via
+`job_queue.next_run_at`—never extending `lease_expires_at`, so expired worker
+identities remain fenced—while healthy rows and post-commit coordination
+cleanup still commit. A documented and live-verified PostgreSQL 18 staged
+cutover runbook covers draining or safely remediating pre-cutover
+whitespace-only `worker_id` leases before enabling strict readers.
+Compare-and-requeue and
 compare-and-replay each share one SQL `CASE` expression inside their candidate
 module; unlocked reads return payload-free `UnlockedRequeueClassification` /
 `UnlockedReplayClassification` (`BecameEligible`), lock witnesses
@@ -558,20 +573,25 @@ guards.
 
 Against ADR-010's review questions: invalid lease/status combinations, empty or
 whitespace owners, zero/negative active or terminal attempts, and cancellation
-quiescence on unattempted rows are unrepresentable in `JobLeaseState` (even for
-public Rust callers constructing values directly, enforced by `compile_fail`
-controls on `JobLeaseOwner` and `JobAttemptNumber`) and rejected at decode time
-across all readers; `ReapedLeaseRecord` cannot omit a lease owner; unlocked
+quiescence on unattempted rows are unrepresentable in `JobLeaseState` and
+`ReapedLeaseRecord` (even for public Rust callers constructing values directly,
+enforced by `compile_fail` controls on `JobLeaseOwner`, `JobAttemptNumber`, and
+`ReapedLeaseRecord`) and rejected at decode time across all readers; unlocked
 requeue/replay classifications cannot be passed to mutation; no deprecated
 shims or compatibility aliases are kept (hard cuts carry `Breaking:` changelog
 entries with before/after snippets including `Option`-returning `next_run_at()`
-and `Migration:` rustdoc sentences). No database `CHECK` migration ships in `.1`
+and `JobLeaseOwner`, `Migration:` rustdoc sentences, and a staged whitespace
+owner cutover runbook). No database `CHECK` migration ships in `.1`
 (tracked separately as decision task `batter-grnu.2`) and prestart/started
 consuming typestates stay in `batter-grnu.3`. Unit tests cover every valid and
-contradictory lease shape, `JobLeaseOwner`/`JobAttemptNumber` validation,
-`AttemptExecution` variant, and candidate classification; live PostgreSQL 18
-tests verify decode rejection on every reader path, per-row reaper isolation
-with healthy rows and coordination cleanup in the same batch, pre-update
-cancellation validation, upfront claim `worker_id` validation, non-optional
-reaped owners, and bounded retry exhaustion. Fresh-agent
-implementation/modification evaluation remains unexecuted.
+contradictory lease shape, `RawPgTimestamp` binary/text range checks,
+`JobLeaseOwner`/`JobAttemptNumber` validation, `AttemptExecution` variants, and
+candidate classification; live PostgreSQL 18 tests verify decode rejection on
+every reader path, per-row reaper isolation (including `-infinity` and far-year
+timestamps) with preserved worker fencing and healthy rows/cleanup in the same
+batch, pre-update `PENDING` claim validation on mixed queues without starving
+healthy work, pre-update cancellation validation, pre-update unstarted-claim
+release start-evidence classification, upfront claim `worker_id` validation,
+staged whitespace-owner cutover and remediation, validated reaped owners, and
+bounded retry exhaustion. Fresh-agent implementation/modification evaluation
+remains unexecuted.

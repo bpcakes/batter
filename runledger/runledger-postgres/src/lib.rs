@@ -348,8 +348,8 @@ mod migrations;
 mod transaction_executor;
 
 pub use error::{
-    FrameworkConstraintSpec, JobLeaseDecodeError, QueryError, QueryErrorCategory, QueryErrorKind,
-    classify_framework_constraint, classify_query_error,
+    FrameworkConstraintSpec, JobLeaseDecodeError, JobLeaseTimestampField, QueryError,
+    QueryErrorCategory, QueryErrorKind, classify_framework_constraint, classify_query_error,
     classify_query_error_with_constraint_classifier, has_framework_constraint_classifier,
 };
 pub use migration_identity::{MigrationBundle, RUNLEDGER_POSTGRES_VERSION, migration_bundle};
@@ -464,8 +464,8 @@ pub mod prelude {
     pub use crate::{
         AcceptedIntentOutcome, AcceptedIntentState, CorrelatedDefinition, CorrelatedJob, DbPool,
         DbTx, FrameworkConstraintSpec, IntentCorrelationState, IntentReconciliation,
-        JobLeaseDecodeError, MIGRATOR, MigrationCleanupError, MigrationLockTimeout,
-        MigrationTimeoutSetting, OnlineIndexExecutionError, OnlineIndexPhase,
+        JobLeaseDecodeError, JobLeaseTimestampField, MIGRATOR, MigrationCleanupError,
+        MigrationLockTimeout, MigrationTimeoutSetting, OnlineIndexExecutionError, OnlineIndexPhase,
         OnlineIndexPreparation, OnlineIndexProblem, OnlineIndexRollbackError, PgAtomicError,
         PgAtomicUncertainty, PgFailurePolicy, PgIntentScope, PgPolicyIntentScope,
         PgPolicyQueueScope, PgQueueScope, PgScopeFailure, PgScopeLoss, PgSessionProfile,

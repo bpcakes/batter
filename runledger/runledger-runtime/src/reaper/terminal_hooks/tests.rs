@@ -5,7 +5,7 @@ use runledger_core::jobs::{
     JobFailure, JobType, JobTypeName,
 };
 use runledger_postgres::jobs::test_support::reaped_lease_record_with_checkpoint;
-use runledger_postgres::jobs::{ReapedLeaseDisposition, ReapedLeaseRecord};
+use runledger_postgres::jobs::{JobLeaseOwner, ReapedLeaseDisposition, ReapedLeaseRecord};
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 use tokio::sync::watch;
@@ -65,7 +65,7 @@ fn recording_registry() -> (JobRegistry, Deliveries) {
 fn reaped_terminal_lease(
     job_id: Uuid,
     organization_id: Option<Uuid>,
-    worker_id: String,
+    worker_id: &str,
     checkpoint: Option<Value>,
 ) -> ReapedLeaseRecord {
     reaped_lease_record_with_checkpoint(
@@ -76,7 +76,7 @@ fn reaped_terminal_lease(
         ATTEMPT,
         MAX_ATTEMPTS,
         checkpoint,
-        worker_id,
+        JobLeaseOwner::new(worker_id).expect("valid test lease owner"),
         false,
         ReapedLeaseDisposition::DeadLetteredTerminal {
             payload: json!({ "kind": "reaped-terminal-identity" }),
@@ -93,7 +93,7 @@ async fn terminal_hook_receives_the_durable_attempts_worker_identity() {
     let jobs = vec![reaped_terminal_lease(
         job_id,
         organization_id,
-        "worker-that-lost-the-lease".to_owned(),
+        "worker-that-lost-the-lease",
         Some(checkpoint.clone()),
     )];
 

@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::JobStage;
 
-use crate::{Error, JobLeaseDecodeError, QueryError, Result};
+use crate::{Error, JobLeaseDecodeError, JobLeaseTimestampField, QueryError, Result};
+
+use super::super::rows::RawPgTimestamp;
 
 pub(super) const ATTEMPT_CLAIM_ORIGIN_DIRECT: &str = "DIRECT";
 pub(super) const ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART: &str = "WORKER_PRESTART";
@@ -55,8 +57,8 @@ impl AttemptExecution {
     pub(super) fn decode(
         stage: JobStage,
         attempt_claim_origin: Option<String>,
-        execution_started_persisted_at: Option<DateTime<Utc>>,
-        legacy_execution_started_persisted_at: Option<DateTime<Utc>>,
+        execution_started_persisted_at: Option<RawPgTimestamp>,
+        legacy_execution_started_persisted_at: Option<RawPgTimestamp>,
         heartbeat: DateTime<Utc>,
     ) -> Result<Self> {
         let Some(raw_claim_origin) = attempt_claim_origin.as_deref() else {
@@ -90,7 +92,9 @@ impl AttemptExecution {
             // timestamp serves as an exact rolling-deploy fallback for an
             // existing DIRECT `job_attempts` row only.
             (AttemptClaimOrigin::WorkerPrestart | AttemptClaimOrigin::Direct, Some(ts), _)
-            | (AttemptClaimOrigin::Direct, None, Some(ts)) => ts,
+            | (AttemptClaimOrigin::Direct, None, Some(ts)) => {
+                ts.into_finite(JobLeaseTimestampField::ExecutionStartedAt)?
+            }
         };
 
         if stage != JobStage::Running {
@@ -154,6 +158,7 @@ mod tests {
     #[test]
     fn decodes_started_with_and_without_renewal_heartbeat() {
         let t = base_time();
+        let raw_t = RawPgTimestamp::from(t);
         let before = t - Duration::seconds(1);
         let after = t + Duration::seconds(1);
 
@@ -162,7 +167,7 @@ mod tests {
             Some(ATTEMPT_CLAIM_ORIGIN_DIRECT.to_owned()),
         ] {
             let equal =
-                AttemptExecution::decode(JobStage::Running, origin.clone(), Some(t), None, t)
+                AttemptExecution::decode(JobStage::Running, origin.clone(), Some(raw_t), None, t)
                     .expect("equal heartbeat must decode");
             assert_eq!(
                 equal,
@@ -170,17 +175,23 @@ mod tests {
             );
             assert!(equal.started_without_renewal_heartbeat());
 
-            let earlier =
-                AttemptExecution::decode(JobStage::Running, origin.clone(), Some(t), None, before)
-                    .expect("earlier heartbeat must decode");
+            let earlier = AttemptExecution::decode(
+                JobStage::Running,
+                origin.clone(),
+                Some(raw_t),
+                None,
+                before,
+            )
+            .expect("earlier heartbeat must decode");
             assert_eq!(
                 earlier,
                 AttemptExecution::StartedWithoutRenewalHeartbeat { started_at: t }
             );
             assert!(earlier.started_without_renewal_heartbeat());
 
-            let renewed = AttemptExecution::decode(JobStage::Running, origin, Some(t), None, after)
-                .expect("renewed heartbeat must decode");
+            let renewed =
+                AttemptExecution::decode(JobStage::Running, origin, Some(raw_t), None, after)
+                    .expect("renewed heartbeat must decode");
             assert_eq!(
                 renewed,
                 AttemptExecution::StartedWithRenewalHeartbeat { started_at: t }
@@ -192,6 +203,7 @@ mod tests {
     #[test]
     fn decodes_legacy_direct_fallback_and_non_running_stages() {
         let t = base_time();
+        let raw_t = RawPgTimestamp::from(t);
         let direct = Some(ATTEMPT_CLAIM_ORIGIN_DIRECT.to_owned());
 
         let unstarted = AttemptExecution::decode(JobStage::Running, direct.clone(), None, None, t)
@@ -200,7 +212,7 @@ mod tests {
         assert!(!unstarted.started_without_renewal_heartbeat());
 
         let legacy_no_renewal =
-            AttemptExecution::decode(JobStage::Running, direct.clone(), None, Some(t), t)
+            AttemptExecution::decode(JobStage::Running, direct.clone(), None, Some(raw_t), t)
                 .expect("legacy start fallback must decode");
         assert_eq!(
             legacy_no_renewal,
@@ -212,7 +224,7 @@ mod tests {
             JobStage::Running,
             direct.clone(),
             None,
-            Some(t),
+            Some(raw_t),
             t + Duration::seconds(2),
         )
         .expect("legacy start fallback with renewal must decode");
@@ -222,7 +234,7 @@ mod tests {
         );
         assert!(!legacy_renewed.started_without_renewal_heartbeat());
 
-        let non_running = AttemptExecution::decode(JobStage::Queued, direct, None, Some(t), t)
+        let non_running = AttemptExecution::decode(JobStage::Queued, direct, None, Some(raw_t), t)
             .expect("non-running stage must decode");
         assert_eq!(non_running, AttemptExecution::UnstartedOrNonRunning);
         assert!(!non_running.started_without_renewal_heartbeat());
@@ -230,7 +242,7 @@ mod tests {
         let prestart_non_running = AttemptExecution::decode(
             JobStage::Queued,
             Some(ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART.into()),
-            Some(t),
+            Some(raw_t),
             None,
             t,
         )
@@ -245,6 +257,7 @@ mod tests {
     #[test]
     fn rejects_invalid_and_contradictory_attempt_execution_states() {
         let t = base_time();
+        let raw_t = RawPgTimestamp::from(t);
 
         assert_decode_error(
             AttemptExecution::decode(JobStage::Running, Some("BOGUS".into()), None, None, t),
@@ -257,12 +270,12 @@ mod tests {
         );
 
         assert_decode_error(
-            AttemptExecution::decode(JobStage::Running, None, None, Some(t), t),
+            AttemptExecution::decode(JobStage::Running, None, None, Some(raw_t), t),
             JobLeaseDecodeError::MissingAttemptRow,
         );
 
         assert_decode_error(
-            AttemptExecution::decode(JobStage::Running, None, Some(t), None, t),
+            AttemptExecution::decode(JobStage::Running, None, Some(raw_t), None, t),
             JobLeaseDecodeError::AttemptStartWithoutClaimOrigin,
         );
 
@@ -271,10 +284,36 @@ mod tests {
                 JobStage::Running,
                 Some(ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART.into()),
                 None,
-                Some(t),
+                Some(raw_t),
                 t,
             ),
             JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent,
+        );
+
+        assert_decode_error(
+            AttemptExecution::decode(
+                JobStage::Running,
+                Some(ATTEMPT_CLAIM_ORIGIN_DIRECT.into()),
+                Some(RawPgTimestamp::OutOfRange),
+                None,
+                t,
+            ),
+            JobLeaseDecodeError::TimestampOutOfRange {
+                field: JobLeaseTimestampField::ExecutionStartedAt,
+            },
+        );
+
+        assert_decode_error(
+            AttemptExecution::decode(
+                JobStage::Queued,
+                Some(ATTEMPT_CLAIM_ORIGIN_DIRECT.into()),
+                None,
+                Some(RawPgTimestamp::OutOfRange),
+                t,
+            ),
+            JobLeaseDecodeError::TimestampOutOfRange {
+                field: JobLeaseTimestampField::ExecutionStartedAt,
+            },
         );
     }
 }

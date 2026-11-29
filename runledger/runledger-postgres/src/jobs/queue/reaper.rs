@@ -7,11 +7,11 @@ use crate::{DbPool, DbTx, Error, Result};
 
 use super::super::errors::validate_positive_retry_delay;
 use super::super::row_decode::{parse_job_stage, parse_job_type_name};
-use super::super::rows::JobLeaseStateRow;
+use super::super::rows::{JobLeaseStateRow, RawPgTimestamp};
 use super::super::types::{
-    ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
-    ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult, ReapedLeaseDisposition,
-    ReapedLeaseRecord, ReapedTerminalLeaseRecord,
+    JobLeaseOwner, ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation,
+    ReapExpiredLeaseDeferredError, ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult,
+    ReapedLeaseDisposition, ReapedLeaseRecord, ReapedTerminalLeaseRecord,
 };
 use super::super::workflows::release_quiesced_workflow_active_claims_tx;
 use super::attempts::AttemptExecution;
@@ -75,11 +75,11 @@ async fn reap_expired_lease_batch(
             jq.status::text AS \"status!\",
             jq.attempt,
             jq.max_attempts,
-            jq.next_run_at,
-            jq.lease_expires_at,
-            jq.last_heartbeat_at,
-            jq.started_at,
-            jq.finished_at,
+            jq.next_run_at AS \"next_run_at: RawPgTimestamp\",
+            jq.lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            jq.last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
+            jq.started_at AS \"started_at: RawPgTimestamp\",
+            jq.finished_at AS \"finished_at: RawPgTimestamp\",
             jq.job_type,
             jq.organization_id,
             jq.payload,
@@ -87,7 +87,7 @@ async fn reap_expired_lease_batch(
             jq.stage,
             jq.worker_id,
             ja.claim_origin AS \"attempt_claim_origin?\",
-            ja.execution_started_persisted_at AS \"execution_started_persisted_at?\",
+            ja.execution_started_persisted_at AS \"execution_started_persisted_at?: RawPgTimestamp\",
             (
                 SELECT je.occurred_at
                 FROM job_events je
@@ -98,7 +98,7 @@ async fn reap_expired_lease_batch(
                   AND je.stage = 'running'
                 ORDER BY je.id ASC
                 LIMIT 1
-            ) AS \"legacy_execution_started_persisted_at?\"
+            ) AS \"legacy_execution_started_persisted_at?: RawPgTimestamp\"
          FROM job_queue jq
          LEFT JOIN job_attempts ja
            ON ja.job_id = jq.id
@@ -107,6 +107,7 @@ async fn reap_expired_lease_batch(
          WHERE jq.status = 'LEASED'
            AND jq.lease_expires_at IS NOT NULL
            AND jq.lease_expires_at < now()
+           AND jq.next_run_at <= now()
          ORDER BY jq.lease_expires_at ASC
          FOR UPDATE OF jq SKIP LOCKED
          LIMIT $1",
@@ -153,7 +154,7 @@ async fn reap_expired_lease_batch(
                     organization_id: db_row.organization_id,
                     payload_snapshot: db_row.payload,
                     checkpoint_snapshot: db_row.checkpoint,
-                    lease_owner: lease.owner.into_inner(),
+                    lease_owner: lease.owner,
                     attempt_execution,
                 })
             })();
@@ -226,17 +227,19 @@ async fn defer_failed_row(
     error: &Error,
 ) -> Result<()> {
     log_sanitized_deferred_row_error(identity, error);
-    // No workflow-step writes occur for a failed decode or preparation. Keep
-    // the same per-row postponement and evidence as a rolled-back processing
-    // failure so malformed rows cannot block healthy leases or coordination
-    // cleanup.
+    // Defer the reaper's own retry schedule on `next_run_at` without touching
+    // `lease_expires_at`. Extending `lease_expires_at` would restore the
+    // expired worker's write authority on live-lease checks (heartbeat,
+    // progress, completion) and extend any execution resource claim. Keeping
+    // `lease_expires_at` unchanged preserves fencing while preventing malformed
+    // or lock-contended rows from starving healthy leases or cleanup.
     sqlx::query!(
         "UPDATE job_queue
-                     SET lease_expires_at = now() + ($3::bigint * interval '1 millisecond'),
-                         updated_at = now()
-                     WHERE id = $1
-                       AND run_number = $2
-                       AND status = 'LEASED'",
+         SET next_run_at = now() + ($3::bigint * interval '1 millisecond'),
+             updated_at = now()
+         WHERE id = $1
+           AND run_number = $2
+           AND status = 'LEASED'",
         identity.job_id,
         identity.run_number,
         i64::from(default_retry_delay_ms),
@@ -422,7 +425,7 @@ struct ReapExpiredLeaseRow {
     organization_id: Option<Uuid>,
     payload_snapshot: Value,
     checkpoint_snapshot: Option<Value>,
-    lease_owner: String,
+    lease_owner: JobLeaseOwner,
     attempt_execution: AttemptExecution,
 }
 
@@ -660,7 +663,7 @@ async fn reap_expired_lease_row_tx(
                     job_id: row.job_id,
                     run_number: row.run_number,
                     attempt: row.attempt,
-                    worker_id: &row.lease_owner,
+                    worker_id: row.lease_owner.as_str(),
                 },
                 "LEASE_EXPIRED_BEFORE_RUNNING_PERSISTED",
                 0,

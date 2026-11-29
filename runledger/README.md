@@ -1166,7 +1166,10 @@ above, and keep wildcard arms when matching non-exhaustive recovery outcomes.
 The next section summarizes the current transition. The
 [downstream activation and rollback runbook](docs/downstream-agent-guide.md#07-to-08-activation-and-rollback-runbook)
 contains the PostgreSQL 18 gates and the earlier direct-job recovery migration
-details.
+details, and the
+[strict job lease owner cutover runbook](docs/downstream-agent-guide.md#strict-job-lease-owner-cutover-runbook)
+details the staged rollout for queues that may contain pre-cutover whitespace-only
+`worker_id` leases.
 
 ### 0.7 to 0.8 activation and rollback
 

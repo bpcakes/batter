@@ -291,9 +291,33 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
     assert_eq!(deferred_job.attempt(), failed_claim.attempt());
     assert_eq!(deferred_job.owner(), failed_claim.owner());
     assert!(
-        deferred_job.lease_expiry().expect("deferred lease") > Utc::now(),
-        "failed row should be pushed out of the immediate expired-lease window"
+        deferred_job.lease_expiry().expect("deferred lease") < Utc::now(),
+        "deferring a failed row must keep its expired lease fenced instead of restoring worker authority"
     );
+    let deferred_reaper_retry_in_future: bool =
+        sqlx::query_scalar("SELECT next_run_at > now() FROM job_queue WHERE id = $1")
+            .bind(failed_job_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load deferred reaper retry timestamp");
+    assert!(
+        deferred_reaper_retry_in_future,
+        "failed row should be deferred via next_run_at out of the immediate reaper window"
+    );
+    let heartbeat_err = runledger_postgres::jobs::heartbeat_job(
+        &pool,
+        failed_job_id,
+        failed_claim.run_number,
+        failed_claim.attempt(),
+        failed_claim.owner().expect("deferred lease owner"),
+        30,
+    )
+    .await
+    .expect_err("deferred expired worker must stay fenced");
+    let runledger_postgres::Error::QueryError(query_err) = heartbeat_err else {
+        panic!("expected query error for fenced worker heartbeat, got {heartbeat_err:?}");
+    };
+    assert_eq!(query_err.code(), "job.lease_owner_mismatch");
     assert_eq!(
         event_types(&pool, failed_job_id).await,
         [JobEventType::Enqueued, JobEventType::Leased]

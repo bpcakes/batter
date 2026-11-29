@@ -16,12 +16,13 @@ Result:
   delegating accessors.
 - Manually checked type changes (surface.py compares path/kind, not field or
   parameter types): `ReapedLeaseRecord::worker_id` changed from `Option<String>`
-  to `String`, and `jobs::test_support::{reaped_lease_record,
+  to `JobLeaseOwner`, and `jobs::test_support::{reaped_lease_record,
   reaped_lease_record_with_checkpoint}` changed `worker_id` from
-  `Option<String>` to `String`.
+  `Option<String>` to `JobLeaseOwner`.
 - Additions: `JobLeaseState`, `JobLeaseOwner`, `JobAttemptNumber`,
   `JobPriorAttempt`, `CanceledJobLease`, `JobLeaseDecodeError` (including
-  `MissingAttemptRow`), `ReapExpiredLeaseDeferredError::lease_decode_error`,
+  `MissingAttemptRow` and `TimestampOutOfRange`), `JobLeaseTimestampField`,
+  `ReapExpiredLeaseDeferredError::lease_decode_error`,
   `JobQueueRecord::lease`, delegating accessors, and
   `QueryError::lease_decode_error`.
 - Every public cut carries a `Breaking:` entry with before/after snippets in
@@ -32,14 +33,14 @@ Result:
   zero removed or added top-level entries; `batter-runledger::native::postgres`
   and `batter::runledger::native::postgres` re-export `runledger_postgres`.
 
-Created At: 2026-11-29T17:26:45+01:00
-Completed At: 2026-11-29T17:26:45+01:00
+Created At: 2026-11-29T18:36:41+01:00
+Completed At: 2026-11-29T18:36:41+01:00
 Command exited with code 0.
 
 Command output:
 ## runledger-core: 1571 -> 1571 entries; 0 removed, 0 added
 
-## runledger-postgres: 3400 -> 3630 entries; 16 removed, 246 added
+## runledger-postgres: 3400 -> 3662 entries; 16 removed, 278 added
 - REMOVED field runledger_postgres::jobs::JobQueueRecord.attempt
 - REMOVED field runledger_postgres::jobs::JobQueueRecord.finished_at
 - REMOVED field runledger_postgres::jobs::JobQueueRecord.last_heartbeat_at
@@ -57,11 +58,13 @@ Command output:
 - REMOVED field runledger_postgres::prelude::JobQueueRecord.status
 - REMOVED field runledger_postgres::prelude::JobQueueRecord.worker_id
 + ADDED   enum runledger_postgres::JobLeaseDecodeError
++ ADDED   enum runledger_postgres::JobLeaseTimestampField
 + ADDED   enum runledger_postgres::jobs::CanceledJobLease
 + ADDED   enum runledger_postgres::jobs::JobLeaseState
 + ADDED   enum runledger_postgres::prelude::CanceledJobLease
 + ADDED   enum runledger_postgres::prelude::JobLeaseDecodeError
 + ADDED   enum runledger_postgres::prelude::JobLeaseState
++ ADDED   enum runledger_postgres::prelude::JobLeaseTimestampField
 + ADDED   field runledger_postgres::jobs::JobQueueRecord.lease
 + ADDED   field runledger_postgres::jobs::ReapExpiredLeaseDeferredError.lease_decode_error
 + ADDED   field runledger_postgres::prelude::JobQueueRecord.lease
@@ -74,6 +77,12 @@ Command output:
 + ADDED   impl runledger_postgres::JobLeaseDecodeError: Error
 + ADDED   impl runledger_postgres::JobLeaseDecodeError: PartialEq
 + ADDED   impl runledger_postgres::JobLeaseDecodeError: StructuralPartialEq
++ ADDED   impl runledger_postgres::JobLeaseTimestampField: Clone
++ ADDED   impl runledger_postgres::JobLeaseTimestampField: Copy
++ ADDED   impl runledger_postgres::JobLeaseTimestampField: Debug
++ ADDED   impl runledger_postgres::JobLeaseTimestampField: Eq
++ ADDED   impl runledger_postgres::JobLeaseTimestampField: PartialEq
++ ADDED   impl runledger_postgres::JobLeaseTimestampField: StructuralPartialEq
 + ADDED   impl runledger_postgres::jobs::CanceledJobLease: Clone
 + ADDED   impl runledger_postgres::jobs::CanceledJobLease: Copy
 + ADDED   impl runledger_postgres::jobs::CanceledJobLease: Debug
@@ -150,12 +159,19 @@ Command output:
 + ADDED   impl runledger_postgres::prelude::JobLeaseState: Eq
 + ADDED   impl runledger_postgres::prelude::JobLeaseState: PartialEq
 + ADDED   impl runledger_postgres::prelude::JobLeaseState: StructuralPartialEq
++ ADDED   impl runledger_postgres::prelude::JobLeaseTimestampField: Clone
++ ADDED   impl runledger_postgres::prelude::JobLeaseTimestampField: Copy
++ ADDED   impl runledger_postgres::prelude::JobLeaseTimestampField: Debug
++ ADDED   impl runledger_postgres::prelude::JobLeaseTimestampField: Eq
++ ADDED   impl runledger_postgres::prelude::JobLeaseTimestampField: PartialEq
++ ADDED   impl runledger_postgres::prelude::JobLeaseTimestampField: StructuralPartialEq
 + ADDED   impl runledger_postgres::prelude::JobPriorAttempt: Clone
 + ADDED   impl runledger_postgres::prelude::JobPriorAttempt: Copy
 + ADDED   impl runledger_postgres::prelude::JobPriorAttempt: Debug
 + ADDED   impl runledger_postgres::prelude::JobPriorAttempt: Eq
 + ADDED   impl runledger_postgres::prelude::JobPriorAttempt: PartialEq
 + ADDED   impl runledger_postgres::prelude::JobPriorAttempt: StructuralPartialEq
++ ADDED   method runledger_postgres::JobLeaseTimestampField::as_column_name
 + ADDED   method runledger_postgres::QueryError::lease_decode_error
 + ADDED   method runledger_postgres::jobs::CanceledJobLease::attempt
 + ADDED   method runledger_postgres::jobs::CanceledJobLease::quiescence_until
@@ -204,6 +220,7 @@ Command output:
 + ADDED   method runledger_postgres::prelude::JobLeaseState::quiescence_until
 + ADDED   method runledger_postgres::prelude::JobLeaseState::started_at
 + ADDED   method runledger_postgres::prelude::JobLeaseState::status
++ ADDED   method runledger_postgres::prelude::JobLeaseTimestampField::as_column_name
 + ADDED   method runledger_postgres::prelude::JobPriorAttempt::attempt
 + ADDED   method runledger_postgres::prelude::JobPriorAttempt::attempt_number
 + ADDED   method runledger_postgres::prelude::JobPriorAttempt::new
@@ -225,6 +242,7 @@ Command output:
 + ADDED   struct runledger_postgres::prelude::JobLeaseOwner
 + ADDED   struct runledger_postgres::prelude::JobPriorAttempt
 + ADDED   use runledger_postgres::JobLeaseDecodeError <- error::JobLeaseDecodeError
++ ADDED   use runledger_postgres::JobLeaseTimestampField <- error::JobLeaseTimestampField
 + ADDED   use runledger_postgres::jobs::CanceledJobLease <- types::CanceledJobLease
 + ADDED   use runledger_postgres::jobs::JobAttemptNumber <- types::JobAttemptNumber
 + ADDED   use runledger_postgres::jobs::JobLeaseOwner <- types::JobLeaseOwner
@@ -235,6 +253,7 @@ Command output:
 + ADDED   use runledger_postgres::prelude::JobLeaseDecodeError <- crate::JobLeaseDecodeError
 + ADDED   use runledger_postgres::prelude::JobLeaseOwner <- crate::jobs::JobLeaseOwner
 + ADDED   use runledger_postgres::prelude::JobLeaseState <- crate::jobs::JobLeaseState
++ ADDED   use runledger_postgres::prelude::JobLeaseTimestampField <- crate::JobLeaseTimestampField
 + ADDED   use runledger_postgres::prelude::JobPriorAttempt <- crate::jobs::JobPriorAttempt
 + ADDED   variant runledger_postgres::JobLeaseDecodeError::AttemptStartWithoutClaimOrigin
 + ADDED   variant runledger_postgres::JobLeaseDecodeError::AttemptedRowMissingStartedAt
@@ -259,8 +278,15 @@ Command output:
 + ADDED   variant runledger_postgres::JobLeaseDecodeError::TerminalHasLeaseOwner
 + ADDED   variant runledger_postgres::JobLeaseDecodeError::TerminalMissingFinishedAt
 + ADDED   variant runledger_postgres::JobLeaseDecodeError::TerminalMissingStartedAt
++ ADDED   variant runledger_postgres::JobLeaseDecodeError::TimestampOutOfRange
 + ADDED   variant runledger_postgres::JobLeaseDecodeError::UnattemptedRowHasStartedAt
 + ADDED   variant runledger_postgres::JobLeaseDecodeError::UnexpectedStatus
++ ADDED   variant runledger_postgres::JobLeaseTimestampField::ExecutionStartedAt
++ ADDED   variant runledger_postgres::JobLeaseTimestampField::FinishedAt
++ ADDED   variant runledger_postgres::JobLeaseTimestampField::LastHeartbeatAt
++ ADDED   variant runledger_postgres::JobLeaseTimestampField::LeaseExpiresAt
++ ADDED   variant runledger_postgres::JobLeaseTimestampField::NextRunAt
++ ADDED   variant runledger_postgres::JobLeaseTimestampField::StartedAt
 + ADDED   variant runledger_postgres::jobs::CanceledJobLease::Leased
 + ADDED   variant runledger_postgres::jobs::CanceledJobLease::PendingAfterAttempt
 + ADDED   variant runledger_postgres::jobs::CanceledJobLease::PendingUnstarted
@@ -295,6 +321,7 @@ Command output:
 + ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::TerminalHasLeaseOwner
 + ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::TerminalMissingFinishedAt
 + ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::TerminalMissingStartedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::TimestampOutOfRange
 + ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::UnattemptedRowHasStartedAt
 + ADDED   variant runledger_postgres::prelude::JobLeaseDecodeError::UnexpectedStatus
 + ADDED   variant runledger_postgres::prelude::JobLeaseState::Canceled
@@ -302,6 +329,12 @@ Command output:
 + ADDED   variant runledger_postgres::prelude::JobLeaseState::Leased
 + ADDED   variant runledger_postgres::prelude::JobLeaseState::Pending
 + ADDED   variant runledger_postgres::prelude::JobLeaseState::Succeeded
++ ADDED   variant runledger_postgres::prelude::JobLeaseTimestampField::ExecutionStartedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseTimestampField::FinishedAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseTimestampField::LastHeartbeatAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseTimestampField::LeaseExpiresAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseTimestampField::NextRunAt
++ ADDED   variant runledger_postgres::prelude::JobLeaseTimestampField::StartedAt
 
 ## runledger-runtime: 1497 -> 1497 entries; 0 removed, 0 added
 

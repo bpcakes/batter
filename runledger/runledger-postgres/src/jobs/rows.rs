@@ -1,4 +1,5 @@
 mod lease;
+mod timestamp;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -7,6 +8,7 @@ use sqlx::types::Uuid;
 use crate::Result;
 
 pub(in crate::jobs) use self::lease::JobLeaseStateRow;
+pub(in crate::jobs) use self::timestamp::RawPgTimestamp;
 use super::row_decode::{
     parse_job_stage, parse_job_type_name, parse_step_key_name, parse_workflow_run_status,
     parse_workflow_step_execution_kind, parse_workflow_step_status, parse_workflow_type_name,
@@ -28,12 +30,12 @@ pub(in crate::jobs) struct JobQueueRow {
     pub(in crate::jobs) attempt: i32,
     pub(in crate::jobs) max_attempts: i32,
     pub(in crate::jobs) timeout_seconds: i32,
-    pub(in crate::jobs) next_run_at: DateTime<Utc>,
-    pub(in crate::jobs) lease_expires_at: Option<DateTime<Utc>>,
-    pub(in crate::jobs) last_heartbeat_at: Option<DateTime<Utc>>,
+    pub(in crate::jobs) next_run_at: RawPgTimestamp,
+    pub(in crate::jobs) lease_expires_at: Option<RawPgTimestamp>,
+    pub(in crate::jobs) last_heartbeat_at: Option<RawPgTimestamp>,
     pub(in crate::jobs) worker_id: Option<String>,
-    pub(in crate::jobs) started_at: Option<DateTime<Utc>>,
-    pub(in crate::jobs) finished_at: Option<DateTime<Utc>>,
+    pub(in crate::jobs) started_at: Option<RawPgTimestamp>,
+    pub(in crate::jobs) finished_at: Option<RawPgTimestamp>,
     pub(in crate::jobs) stage: String,
     pub(in crate::jobs) progress_done: Option<i64>,
     pub(in crate::jobs) progress_total: Option<i64>,

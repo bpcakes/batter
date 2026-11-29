@@ -42,7 +42,10 @@ async fn seed_batch(pool: &DbPool) {
         "WITH numbered AS (
             SELECT id, row_number() OVER (ORDER BY id)::int AS n FROM job_queue
          )
-         UPDATE job_queue j SET run_number = 1 + n % 3, attempt = n % 2
+         UPDATE job_queue j
+         SET run_number = 1 + n % 3,
+             attempt = n % 2,
+             started_at = CASE WHEN n % 2 = 1 THEN now() ELSE NULL END
          FROM numbered WHERE j.id = numbered.id;",
     )
     .execute(pool)

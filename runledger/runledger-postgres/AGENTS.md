@@ -47,24 +47,31 @@ PostgreSQL persistence for durable execution: queue lifecycle, workflow DAG stat
   never rely on step-id order alone to prevent cycles, and never take the run
   row `FOR SHARE` first and upgrade it later in the same transaction.
 - Keep app/domain logic out of this crate.
-- Every `job_queue` lease read (`JobQueueRow`, reaper batch lookup, cancellation
-  pre-update lock, direct payload UUID-array mutation, and unstarted-claim
-  release miss classification) must decode through
-  `jobs/rows/lease.rs::JobLeaseStateRow` into exhaustive `JobLeaseState` (using
-  validated `JobLeaseOwner` and `JobAttemptNumber`) or `LeasedJobState`,
-  rejecting contradictory persisted rows with typed redacted
-  `JobLeaseDecodeError` (`QueryError::lease_decode_error`, code
-  `"job.invalid_persisted_lease_state"`). Never reintroduce independent nullable
-  lease columns on `JobQueueRecord` or optional `worker_id` on
-  `ReapedLeaseRecord`. Validate blank `worker_id` upfront at every `claim_*`
-  entrypoint (`QueryErrorCategory::Validation`, `"job.invalid_worker_id"`).
-- Reaper started/unstarted classification uses one exhaustive
-  `AttemptExecution::decode` in `jobs/queue/attempts.rs`, rejecting missing
-  `job_attempts` rows (`JobLeaseDecodeError::MissingAttemptRow`) and keeping the
-  legacy running-event fallback for existing `DIRECT` attempts only. Per-row
-  decode failures in the reaper are isolated and deferred onto
-  `ReapExpiredLeaseDeferredError::lease_decode_error` without aborting healthy
-  leases in the same batch or post-commit coordination cleanup.
+- Every `job_queue` lease read (`JobQueueRow`, reaper batch lookup, pre-update
+  `PENDING` claim candidate check, cancellation pre-update lock, direct payload
+  UUID-array mutation, and pre-update unstarted-claim release classification)
+  must decode range-checked `jobs/rows/timestamp.rs::RawPgTimestamp` columns
+  through `jobs/rows/lease.rs::JobLeaseStateRow` into exhaustive `JobLeaseState`
+  (using validated `JobLeaseOwner` and `JobAttemptNumber`) or `LeasedJobState`,
+  rejecting contradictory persisted rows and out-of-range PostgreSQL timestamps
+  with typed redacted `JobLeaseDecodeError` (`QueryError::lease_decode_error`,
+  code `"job.invalid_persisted_lease_state"`). Never reintroduce independent
+  nullable lease columns on `JobQueueRecord` or downgrade
+  `ReapedLeaseRecord::worker_id` from `JobLeaseOwner`. Validate blank
+  `worker_id` upfront at every `claim_*` entrypoint
+  (`QueryErrorCategory::Validation`, `"job.invalid_worker_id"`), and exclude
+  malformed `PENDING` candidates from claim slots and resource claims while
+  logging bounded sanitized warnings before mutation.
+- Reaper and unstarted-claim release started/unstarted classification share one
+  exhaustive `AttemptExecution::decode` in `jobs/queue/attempts.rs`, rejecting
+  missing `job_attempts` rows (`JobLeaseDecodeError::MissingAttemptRow`) and
+  `WORKER_PRESTART` attempts with legacy `STAGE_CHANGED(running)` events
+  (`PrestartAttemptHasLegacyStartEvent`), while keeping the legacy running-event
+  fallback for existing `DIRECT` attempts only. Per-row decode and processing
+  failures in the reaper are isolated and deferred via `job_queue.next_run_at`
+  (never extending `lease_expires_at`, so expired worker identities remain
+  fenced) onto `ReapExpiredLeaseDeferredError::lease_decode_error` without
+  aborting healthy leases in the same batch or post-commit coordination cleanup.
 - Compare-and-requeue (`jobs/admin/requeue_candidate.rs`, `recovery.rs`) and
   compare-and-replay (`jobs/replay/candidate.rs`, `replay.rs`) evaluate one
   shared SQL `CASE` classification per operation inside their candidate module;

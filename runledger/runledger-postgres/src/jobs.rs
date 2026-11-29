@@ -147,14 +147,17 @@ pub mod test_support {
     use serde_json::Value;
     use sqlx::types::Uuid;
 
-    use super::types::{ReapedLeaseDisposition, ReapedLeaseRecord, ReapedTerminalLeaseRecord};
+    use super::types::{
+        JobLeaseOwner, ReapedLeaseDisposition, ReapedLeaseRecord, ReapedTerminalLeaseRecord,
+    };
 
     pub use super::workflows::test_support::workflow_run_release_lock_key;
 
     /// Constructs a [`ReapedLeaseRecord`] test fixture.
     ///
     /// Migration: `reaped_lease_record` previously took `worker_id: Option<String>`.
-    /// Pass the non-optional owner `String` directly.
+    /// Pass a validated [`JobLeaseOwner`] (for example,
+    /// `JobLeaseOwner::new("worker-1").expect("valid owner")`).
     #[expect(
         clippy::too_many_arguments,
         reason = "the test fixture mirrors the complete reaped lease record shape"
@@ -166,7 +169,7 @@ pub mod test_support {
         run_number: i32,
         attempt: i32,
         max_attempts: i32,
-        worker_id: String,
+        worker_id: JobLeaseOwner,
         started_without_renewal_heartbeat: bool,
         disposition: ReapedLeaseDisposition,
     ) -> ReapedLeaseRecord {
@@ -187,7 +190,8 @@ pub mod test_support {
     /// Constructs a [`ReapedLeaseRecord`] test fixture with a checkpoint.
     ///
     /// Migration: `reaped_lease_record_with_checkpoint` previously took
-    /// `worker_id: Option<String>`. Pass the non-optional owner `String` directly.
+    /// `worker_id: Option<String>`. Pass a validated [`JobLeaseOwner`] (for
+    /// example, `JobLeaseOwner::new("worker-1").expect("valid owner")`).
     #[expect(
         clippy::too_many_arguments,
         reason = "the test fixture mirrors the complete checkpoint-bearing reaped lease record shape"
@@ -200,7 +204,7 @@ pub mod test_support {
         attempt: i32,
         max_attempts: i32,
         checkpoint: Option<Value>,
-        worker_id: String,
+        worker_id: JobLeaseOwner,
         started_without_renewal_heartbeat: bool,
         disposition: ReapedLeaseDisposition,
     ) -> ReapedLeaseRecord {

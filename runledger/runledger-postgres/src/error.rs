@@ -8,7 +8,7 @@ mod commit;
 mod decode;
 mod rollback;
 pub use commit::CommitUnconfirmed;
-pub use decode::JobLeaseDecodeError;
+pub use decode::{JobLeaseDecodeError, JobLeaseTimestampField};
 pub use rollback::RollbackFailure;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

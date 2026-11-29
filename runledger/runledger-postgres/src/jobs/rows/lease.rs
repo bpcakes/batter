@@ -1,29 +1,30 @@
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::JobStatus;
 
-use crate::{Error, JobLeaseDecodeError, QueryError, Result};
+use crate::{Error, JobLeaseDecodeError, JobLeaseTimestampField, QueryError, Result};
 
 use super::super::row_decode::parse_job_status;
 use super::super::types::{
     CanceledJobLease, JobAttemptNumber, JobLeaseOwner, JobLeaseState, JobPriorAttempt,
 };
+use super::RawPgTimestamp;
 
 /// Raw correlated status, attempt, lease, and lifecycle columns read from one
 /// `job_queue` row.
 ///
 /// Every `job_queue` lease read decodes through [`Self::into_state`] or
-/// [`Self::into_leased`] so contradictory persisted rows always produce a typed
-/// [`JobLeaseDecodeError`].
+/// [`Self::into_leased`] so contradictory persisted rows and out-of-range
+/// PostgreSQL timestamps always produce a typed [`JobLeaseDecodeError`].
 #[derive(sqlx::FromRow)]
 pub(in crate::jobs) struct JobLeaseStateRow {
     pub(in crate::jobs) status: String,
     pub(in crate::jobs) attempt: i32,
-    pub(in crate::jobs) next_run_at: DateTime<Utc>,
-    pub(in crate::jobs) lease_expires_at: Option<DateTime<Utc>>,
-    pub(in crate::jobs) last_heartbeat_at: Option<DateTime<Utc>>,
+    pub(in crate::jobs) next_run_at: RawPgTimestamp,
+    pub(in crate::jobs) lease_expires_at: Option<RawPgTimestamp>,
+    pub(in crate::jobs) last_heartbeat_at: Option<RawPgTimestamp>,
     pub(in crate::jobs) worker_id: Option<String>,
-    pub(in crate::jobs) started_at: Option<DateTime<Utc>>,
-    pub(in crate::jobs) finished_at: Option<DateTime<Utc>>,
+    pub(in crate::jobs) started_at: Option<RawPgTimestamp>,
+    pub(in crate::jobs) finished_at: Option<RawPgTimestamp>,
 }
 
 /// Validated active lease columns decoded through [`JobLeaseStateRow::into_leased`].
@@ -49,12 +50,12 @@ fn decode_error(error: JobLeaseDecodeError) -> Error {
 
 struct LeaseColumns {
     attempt: i32,
-    next_run_at: DateTime<Utc>,
-    lease_expires_at: Option<DateTime<Utc>>,
-    last_heartbeat_at: Option<DateTime<Utc>>,
+    next_run_at: RawPgTimestamp,
+    lease_expires_at: Option<RawPgTimestamp>,
+    last_heartbeat_at: Option<RawPgTimestamp>,
     worker_id: Option<String>,
-    started_at: Option<DateTime<Utc>>,
-    finished_at: Option<DateTime<Utc>>,
+    started_at: Option<RawPgTimestamp>,
+    finished_at: Option<RawPgTimestamp>,
 }
 
 impl JobLeaseStateRow {
@@ -128,6 +129,9 @@ fn decode_pending(row: LeaseColumns) -> Result<JobLeaseState> {
             status: JobStatus::Pending,
         }));
     }
+    let next_run_at = row
+        .next_run_at
+        .into_finite(JobLeaseTimestampField::NextRunAt)?;
     let prior_attempt = match (row.attempt, row.started_at) {
         (0, None) => None,
         (0, Some(_)) => {
@@ -137,7 +141,10 @@ fn decode_pending(row: LeaseColumns) -> Result<JobLeaseState> {
                 },
             ));
         }
-        (attempt, Some(started_at)) => JobPriorAttempt::new(attempt, started_at),
+        (attempt, Some(started_at)) => {
+            let started_at = started_at.into_finite(JobLeaseTimestampField::StartedAt)?;
+            JobPriorAttempt::new(attempt, started_at)
+        }
         (_, None) => {
             return Err(decode_error(
                 JobLeaseDecodeError::AttemptedRowMissingStartedAt {
@@ -147,7 +154,7 @@ fn decode_pending(row: LeaseColumns) -> Result<JobLeaseState> {
         }
     };
     Ok(JobLeaseState::Pending {
-        next_run_at: row.next_run_at,
+        next_run_at,
         prior_attempt,
     })
 }
@@ -170,12 +177,18 @@ fn decode_leased(row: LeaseColumns) -> Result<JobLeaseState> {
     let Some(expiry) = row.lease_expires_at else {
         return Err(decode_error(JobLeaseDecodeError::LeasedMissingExpiry));
     };
+    let expiry = expiry.into_finite(JobLeaseTimestampField::LeaseExpiresAt)?;
     let Some(heartbeat) = row.last_heartbeat_at else {
         return Err(decode_error(JobLeaseDecodeError::LeasedMissingHeartbeat));
     };
+    let heartbeat = heartbeat.into_finite(JobLeaseTimestampField::LastHeartbeatAt)?;
     let Some(started_at) = row.started_at else {
         return Err(decode_error(JobLeaseDecodeError::LeasedMissingStartedAt));
     };
+    let started_at = started_at.into_finite(JobLeaseTimestampField::StartedAt)?;
+    let _ = row
+        .next_run_at
+        .into_finite(JobLeaseTimestampField::NextRunAt)?;
     Ok(JobLeaseState::Leased {
         owner,
         expiry,
@@ -211,11 +224,16 @@ fn decode_completed(status: JobStatus, row: LeaseColumns) -> Result<JobLeaseStat
             JobLeaseDecodeError::TerminalMissingStartedAt { status },
         ));
     };
+    let started_at = started_at.into_finite(JobLeaseTimestampField::StartedAt)?;
     let Some(finished_at) = row.finished_at else {
         return Err(decode_error(
             JobLeaseDecodeError::TerminalMissingFinishedAt { status },
         ));
     };
+    let finished_at = finished_at.into_finite(JobLeaseTimestampField::FinishedAt)?;
+    let _ = row
+        .next_run_at
+        .into_finite(JobLeaseTimestampField::NextRunAt)?;
     match status {
         JobStatus::Succeeded => Ok(JobLeaseState::Succeeded {
             attempt,
@@ -252,11 +270,15 @@ fn decode_canceled(row: LeaseColumns) -> Result<JobLeaseState> {
             },
         ));
     };
+    let finished_at = finished_at.into_finite(JobLeaseTimestampField::FinishedAt)?;
     if row.attempt < 0 {
         return Err(decode_error(JobLeaseDecodeError::NegativeAttempt {
             status: JobStatus::Canceled,
         }));
     }
+    let _ = row
+        .next_run_at
+        .into_finite(JobLeaseTimestampField::NextRunAt)?;
     let canceled_lease = match (row.attempt, row.started_at, row.lease_expires_at) {
         (0, None, None) => CanceledJobLease::PendingUnstarted,
         (0, Some(_), _) => {
@@ -272,6 +294,7 @@ fn decode_canceled(row: LeaseColumns) -> Result<JobLeaseState> {
             ));
         }
         (attempt, Some(started_at), None) => {
+            let started_at = started_at.into_finite(JobLeaseTimestampField::StartedAt)?;
             let Some(prior) = JobPriorAttempt::new(attempt, started_at) else {
                 return Err(decode_error(JobLeaseDecodeError::NegativeAttempt {
                     status: JobStatus::Canceled,
@@ -280,6 +303,9 @@ fn decode_canceled(row: LeaseColumns) -> Result<JobLeaseState> {
             CanceledJobLease::PendingAfterAttempt(prior)
         }
         (attempt, Some(started_at), Some(quiescence_until)) => {
+            let started_at = started_at.into_finite(JobLeaseTimestampField::StartedAt)?;
+            let quiescence_until =
+                quiescence_until.into_finite(JobLeaseTimestampField::LeaseExpiresAt)?;
             let Some(prior_attempt) = JobPriorAttempt::new(attempt, started_at) else {
                 return Err(decode_error(JobLeaseDecodeError::NegativeAttempt {
                     status: JobStatus::Canceled,
@@ -321,7 +347,7 @@ mod tests {
         JobLeaseStateRow {
             status: "PENDING".into(),
             attempt: 0,
-            next_run_at: base_time(),
+            next_run_at: RawPgTimestamp::from(base_time()),
             lease_expires_at: None,
             last_heartbeat_at: None,
             worker_id: None,
@@ -335,11 +361,11 @@ mod tests {
         JobLeaseStateRow {
             status: "LEASED".into(),
             attempt: 1,
-            next_run_at: t,
-            lease_expires_at: Some(t + Duration::seconds(30)),
-            last_heartbeat_at: Some(t),
+            next_run_at: RawPgTimestamp::from(t),
+            lease_expires_at: Some(RawPgTimestamp::from(t + Duration::seconds(30))),
+            last_heartbeat_at: Some(RawPgTimestamp::from(t)),
             worker_id: Some("worker-1".into()),
-            started_at: Some(t),
+            started_at: Some(RawPgTimestamp::from(t)),
             finished_at: None,
         }
     }
@@ -349,12 +375,12 @@ mod tests {
         JobLeaseStateRow {
             status: status.into(),
             attempt: 1,
-            next_run_at: t,
+            next_run_at: RawPgTimestamp::from(t),
             lease_expires_at: None,
             last_heartbeat_at: None,
             worker_id: None,
-            started_at: Some(t),
-            finished_at: Some(t + Duration::seconds(5)),
+            started_at: Some(RawPgTimestamp::from(t)),
+            finished_at: Some(RawPgTimestamp::from(t + Duration::seconds(5))),
         }
     }
 
@@ -385,7 +411,7 @@ mod tests {
 
         let mut retry_pending = pending_row();
         retry_pending.attempt = 2;
-        retry_pending.started_at = Some(t);
+        retry_pending.started_at = Some(RawPgTimestamp::from(t));
         let retry_pending = retry_pending.into_state().expect("decode retry pending");
         assert_eq!(retry_pending.status(), JobStatus::Pending);
         assert_eq!(retry_pending.attempt(), 2);
@@ -429,7 +455,7 @@ mod tests {
 
         let mut canceled_unstarted = pending_row();
         canceled_unstarted.status = "CANCELED".into();
-        canceled_unstarted.finished_at = Some(t + Duration::seconds(1));
+        canceled_unstarted.finished_at = Some(RawPgTimestamp::from(t + Duration::seconds(1)));
         let canceled_unstarted = canceled_unstarted
             .into_state()
             .expect("decode canceled unstarted");
@@ -447,7 +473,7 @@ mod tests {
         assert_eq!(canceled_after_retry.quiescence_until(), None);
 
         let mut canceled_leased = terminal_row("CANCELED");
-        canceled_leased.lease_expires_at = Some(t + Duration::seconds(30));
+        canceled_leased.lease_expires_at = Some(RawPgTimestamp::from(t + Duration::seconds(30)));
         let canceled_leased = canceled_leased
             .into_state()
             .expect("decode canceled from live lease");
@@ -461,7 +487,7 @@ mod tests {
 
     #[test]
     fn rejects_every_contradictory_pending_row() {
-        let t = base_time();
+        let t = RawPgTimestamp::from(base_time());
 
         let mut with_owner = pending_row();
         with_owner.worker_id = Some("worker-1".into());
@@ -505,11 +531,20 @@ mod tests {
                 status: JobStatus::Pending,
             },
         );
+
+        let mut out_of_range_next_run = pending_row();
+        out_of_range_next_run.next_run_at = RawPgTimestamp::OutOfRange;
+        assert_decode_error(
+            out_of_range_next_run,
+            JobLeaseDecodeError::TimestampOutOfRange {
+                field: JobLeaseTimestampField::NextRunAt,
+            },
+        );
     }
 
     #[test]
     fn rejects_every_contradictory_leased_row() {
-        let t = base_time();
+        let t = RawPgTimestamp::from(base_time());
 
         let mut zero_attempt = leased_row();
         zero_attempt.attempt = 0;
@@ -532,6 +567,15 @@ mod tests {
         missing_expiry.lease_expires_at = None;
         assert_decode_error(missing_expiry, JobLeaseDecodeError::LeasedMissingExpiry);
 
+        let mut out_of_range_expiry = leased_row();
+        out_of_range_expiry.lease_expires_at = Some(RawPgTimestamp::OutOfRange);
+        assert_decode_error(
+            out_of_range_expiry,
+            JobLeaseDecodeError::TimestampOutOfRange {
+                field: JobLeaseTimestampField::LeaseExpiresAt,
+            },
+        );
+
         let mut missing_heartbeat = leased_row();
         missing_heartbeat.last_heartbeat_at = None;
         assert_decode_error(
@@ -539,9 +583,27 @@ mod tests {
             JobLeaseDecodeError::LeasedMissingHeartbeat,
         );
 
+        let mut out_of_range_heartbeat = leased_row();
+        out_of_range_heartbeat.last_heartbeat_at = Some(RawPgTimestamp::OutOfRange);
+        assert_decode_error(
+            out_of_range_heartbeat,
+            JobLeaseDecodeError::TimestampOutOfRange {
+                field: JobLeaseTimestampField::LastHeartbeatAt,
+            },
+        );
+
         let mut missing_started = leased_row();
         missing_started.started_at = None;
         assert_decode_error(missing_started, JobLeaseDecodeError::LeasedMissingStartedAt);
+
+        let mut out_of_range_started = leased_row();
+        out_of_range_started.started_at = Some(RawPgTimestamp::OutOfRange);
+        assert_decode_error(
+            out_of_range_started,
+            JobLeaseDecodeError::TimestampOutOfRange {
+                field: JobLeaseTimestampField::StartedAt,
+            },
+        );
 
         let mut with_finished = leased_row();
         with_finished.finished_at = Some(t);
@@ -550,7 +612,7 @@ mod tests {
 
     #[test]
     fn rejects_every_contradictory_terminal_and_canceled_row() {
-        let t = base_time();
+        let t = RawPgTimestamp::from(base_time());
 
         for (raw, status) in [
             ("SUCCEEDED", JobStatus::Succeeded),

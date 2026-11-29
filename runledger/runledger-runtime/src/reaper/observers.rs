@@ -132,7 +132,7 @@ fn observed_reaped_job(job: &ReapedLeaseRecord) -> ObservedJob {
         run_number: job.run_number,
         attempt: job.attempt,
         max_attempts: job.max_attempts,
-        worker_id: job.worker_id.clone(),
+        worker_id: job.worker_id.as_str().to_owned(),
     }
 }
 

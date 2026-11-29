@@ -13,7 +13,7 @@ use super::super::queue::advance::{AdvanceJobToNextRun, advance_locked_job_to_ne
 use super::super::queue::events::{
     RequeuedEventPayload, RequeuedJobEvent, insert_requeued_event_tx,
 };
-use super::super::rows::{JobLeaseStateRow, JobQueueRow};
+use super::super::rows::{JobLeaseStateRow, JobQueueRow, RawPgTimestamp};
 use super::super::transaction_isolation::{
     ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_tx,
     finish_owned_transaction,
@@ -150,12 +150,12 @@ async fn lock_cancel_source_lease_tx(
         "SELECT
             status::text AS \"status!\",
             attempt,
-            next_run_at,
-            lease_expires_at,
-            last_heartbeat_at,
+            next_run_at AS \"next_run_at: RawPgTimestamp\",
+            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
-            started_at,
-            finished_at
+            started_at AS \"started_at: RawPgTimestamp\",
+            finished_at AS \"finished_at: RawPgTimestamp\"
          FROM job_queue
          WHERE id = $1
            AND ($2 OR organization_id IS NOT DISTINCT FROM $3)
@@ -333,12 +333,12 @@ async fn update_canceled_job_tx(
             attempt,
             max_attempts,
             timeout_seconds,
-            next_run_at,
-            lease_expires_at,
-            last_heartbeat_at,
+            next_run_at AS \"next_run_at: RawPgTimestamp\",
+            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
-            started_at,
-            finished_at,
+            started_at AS \"started_at: RawPgTimestamp\",
+            finished_at AS \"finished_at: RawPgTimestamp\",
             stage,
             progress_done,
             progress_total,

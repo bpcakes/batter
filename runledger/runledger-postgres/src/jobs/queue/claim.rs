@@ -1,17 +1,20 @@
-use runledger_core::jobs::JobType;
+use runledger_core::jobs::{JobStatus, JobType};
 use sqlx::types::Uuid;
 
-use crate::{DbPool, DbTx, Error, Result};
+use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, Result};
 
 use super::super::errors::{validate_positive_lease_duration, validate_worker_id};
-use super::super::rows::JobQueueRow;
-use super::super::types::JobQueueRecord;
+use super::super::rows::{JobLeaseStateRow, JobQueueRow, RawPgTimestamp};
+use super::super::types::{JobLeaseState, JobQueueRecord};
 use super::super::workflows::on_claimed;
 use super::attempts::AttemptClaimOrigin;
 
 const MIN_RESOURCE_HEAD_WINDOW: i64 = 1_024;
 const MAX_RESOURCE_HEAD_WINDOW: i64 = 16_384;
 const RESOURCE_HEAD_WINDOW_PER_CLAIM: i64 = 64;
+const MIN_MALFORMED_HEAD_WINDOW: i64 = 16;
+const MAX_MALFORMED_HEAD_WINDOW: i64 = 64;
+const MAX_MALFORMED_CLAIM_WARNINGS: usize = 16;
 
 struct ClaimRequest<'a> {
     worker_id: &'a str,
@@ -119,13 +122,30 @@ pub async fn claim_prestart_jobs_for_types(
     .await
 }
 
+async fn rollback_claim(tx: DbTx<'_>, operation: Error) -> Error {
+    match tx.rollback().await {
+        Ok(()) => operation,
+        Err(rollback) => Error::RollbackFailure(Box::new(crate::RollbackFailure {
+            operation,
+            rollback,
+        })),
+    }
+}
+
 async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Vec<JobQueueRecord>> {
+    if request.limit <= 0 {
+        return Ok(Vec::new());
+    }
+
     let mut tx = pool
         .begin()
         .await
         .map_err(|error| Error::ConnectionError(error.to_string()))?;
 
-    let claimed = lease_claimed_rows_tx(&mut tx, &request).await?;
+    let claimed = match lease_claimed_rows_tx(&mut tx, &request).await {
+        Ok(claimed) => claimed,
+        Err(error) => return Err(rollback_claim(tx, error).await),
+    };
     if claimed.is_empty() {
         tx.commit()
             .await
@@ -133,7 +153,9 @@ async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Ve
         return Ok(claimed);
     }
 
-    record_claim_side_effects_tx(&mut tx, &claimed, &request).await?;
+    if let Err(error) = record_claim_side_effects_tx(&mut tx, &claimed, &request).await {
+        return Err(rollback_claim(tx, error).await);
+    }
 
     tx.commit()
         .await
@@ -147,9 +169,17 @@ async fn lease_claimed_rows_tx(
     request: &ClaimRequest<'_>,
 ) -> Result<Vec<JobQueueRecord>> {
     let claim_ids = fetch_claim_ids(tx, request).await?;
+    let malformed_head_error = inspect_malformed_pending_head_tx(tx, request).await?;
     if claim_ids.is_empty() {
-        return Ok(Vec::new());
+        return match malformed_head_error {
+            Some(error) => Err(error),
+            None => Ok(Vec::new()),
+        };
     }
+
+    // Validate every locked PENDING candidate through the canonical lease
+    // decoder before mutating `status`, `worker_id`, `attempt`, or timestamps.
+    validate_locked_pending_candidates_tx(tx, &claim_ids).await?;
 
     let rows = sqlx::query_as!(
         JobQueueRow,
@@ -157,6 +187,7 @@ async fn lease_claimed_rows_tx(
          SET status = 'LEASED',
              attempt = attempt + 1,
              worker_id = $1,
+             next_run_at = LEAST(next_run_at, now()),
              lease_expires_at = now() + make_interval(secs => $2::int4),
              last_heartbeat_at = now(),
              started_at = COALESCE(started_at, now()),
@@ -173,12 +204,12 @@ async fn lease_claimed_rows_tx(
             attempt,
             max_attempts,
             timeout_seconds,
-            next_run_at,
-            lease_expires_at,
-            last_heartbeat_at,
+            next_run_at AS \"next_run_at: RawPgTimestamp\",
+            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
-            started_at,
-            finished_at,
+            started_at AS \"started_at: RawPgTimestamp\",
+            finished_at AS \"finished_at: RawPgTimestamp\",
             stage,
             progress_done,
             progress_total,
@@ -205,6 +236,191 @@ async fn lease_claimed_rows_tx(
         .collect::<Result<_>>()?;
 
     Ok(claimed)
+}
+
+async fn validate_locked_pending_candidates_tx(
+    tx: &mut DbTx<'_>,
+    claim_ids: &[Uuid],
+) -> Result<()> {
+    let rows = sqlx::query_as!(
+        JobLeaseStateRow,
+        "SELECT
+            status::text AS \"status!\",
+            attempt,
+            next_run_at AS \"next_run_at: RawPgTimestamp\",
+            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
+            worker_id,
+            started_at AS \"started_at: RawPgTimestamp\",
+            finished_at AS \"finished_at: RawPgTimestamp\"
+         FROM job_queue
+         WHERE id = ANY($1::uuid[])",
+        claim_ids,
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| {
+        Error::from_query_sqlx_with_context("validate pending claim candidates", error)
+    })?;
+
+    for row in rows {
+        match row.into_state()? {
+            JobLeaseState::Pending { .. } => {}
+            other => {
+                return Err(Error::QueryError(QueryError::from_lease_decode_error(
+                    JobLeaseDecodeError::UnexpectedStatus {
+                        expected: JobStatus::Pending,
+                        actual: other.status(),
+                    },
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(
+    clippy::allow_attributes_without_reason,
+    reason = "SQLx query macro expansion contains generated allow attributes without lint reasons"
+)]
+async fn inspect_malformed_pending_head_tx(
+    tx: &mut DbTx<'_>,
+    request: &ClaimRequest<'_>,
+) -> Result<Option<Error>> {
+    let head_window = malformed_head_window_limit(request.limit);
+    let allowed_job_types = request.allowed_job_types.map(|allowed_job_types| {
+        allowed_job_types
+            .iter()
+            .map(|job_type| job_type.as_str().to_owned())
+            .collect::<Vec<_>>()
+    });
+    // Bounded O(1) head inspection over the exact claim-priority order so
+    // malformed PENDING rows are identified and logged without mutating them,
+    // without letting them consume claim slots, and without scanning the full
+    // queue.
+    let rows = sqlx::query!(
+        "WITH head AS MATERIALIZED (
+            SELECT
+                jq.id,
+                jq.run_number,
+                jq.status::text AS status,
+                jq.attempt,
+                jq.next_run_at,
+                jq.lease_expires_at,
+                jq.last_heartbeat_at,
+                jq.worker_id,
+                jq.started_at,
+                jq.finished_at
+            FROM job_queue jq
+            WHERE jq.status = 'PENDING'
+              AND jq.next_run_at <= now()
+              AND ($1::text[] IS NULL OR jq.job_type = ANY($1::text[]))
+            ORDER BY
+                jq.priority DESC,
+                jq.next_run_at ASC,
+                jq.created_at ASC,
+                jq.id ASC
+            LIMIT $2
+         )
+         SELECT
+            id AS \"id!\",
+            run_number AS \"run_number!\",
+            status AS \"status!\",
+            attempt AS \"attempt!\",
+            next_run_at AS \"next_run_at!: RawPgTimestamp\",
+            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
+            worker_id,
+            started_at AS \"started_at: RawPgTimestamp\",
+            finished_at AS \"finished_at: RawPgTimestamp\"
+         FROM head
+         WHERE NOT (
+             isfinite(next_run_at)
+             AND worker_id IS NULL
+             AND lease_expires_at IS NULL
+             AND last_heartbeat_at IS NULL
+             AND finished_at IS NULL
+             AND (
+                 (attempt = 0 AND started_at IS NULL)
+                 OR (
+                     attempt > 0
+                     AND started_at IS NOT NULL
+                     AND isfinite(started_at)
+                     AND started_at <= '262142-12-31T23:59:59.999999Z'::timestamptz
+                 )
+             )
+         )",
+        allowed_job_types.as_deref(),
+        head_window,
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| {
+        Error::from_query_sqlx_with_context("inspect malformed pending claim candidates", error)
+    })?;
+
+    let mut first_error = None;
+    let mut logged_count = 0usize;
+    let mut omitted_count = 0usize;
+    for row in rows {
+        let job_id = row.id;
+        let run_number = row.run_number;
+        let attempt = row.attempt;
+        let decoded = JobLeaseStateRow {
+            status: row.status,
+            attempt,
+            next_run_at: row.next_run_at,
+            lease_expires_at: row.lease_expires_at,
+            last_heartbeat_at: row.last_heartbeat_at,
+            worker_id: row.worker_id,
+            started_at: row.started_at,
+            finished_at: row.finished_at,
+        }
+        .into_state();
+        if let Err(error) = decoded {
+            if logged_count < MAX_MALFORMED_CLAIM_WARNINGS {
+                log_sanitized_malformed_claim_candidate(job_id, run_number, attempt, &error);
+                logged_count += 1;
+            } else {
+                omitted_count += 1;
+            }
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    if omitted_count > 0 {
+        tracing::warn!(
+            omitted_malformed_pending_candidates = omitted_count,
+            "claim skipped additional malformed PENDING candidates beyond per-pass warning cap"
+        );
+    }
+
+    Ok(first_error)
+}
+
+fn log_sanitized_malformed_claim_candidate(
+    job_id: Uuid,
+    run_number: i32,
+    attempt: i32,
+    error: &Error,
+) {
+    if let Error::QueryError(query_error) = error {
+        let diagnostics = query_error.sanitized_diagnostics();
+        tracing::warn!(
+            job_id = %job_id,
+            run_number,
+            attempt,
+            error_code = diagnostics.code(),
+            lease_decode_error = ?query_error.lease_decode_error(),
+            "claim skipped malformed PENDING job candidate before lease update"
+        );
+    }
+}
+
+fn malformed_head_window_limit(claim_limit: i64) -> i64 {
+    claim_limit.clamp(MIN_MALFORMED_HEAD_WINDOW, MAX_MALFORMED_HEAD_WINDOW)
 }
 
 async fn record_claim_side_effects_tx(

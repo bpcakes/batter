@@ -246,6 +246,7 @@ mod tests {
     use runledger_core::jobs::JobStatus;
     use serde_json::json;
 
+    use super::super::super::rows::RawPgTimestamp;
     use super::*;
     use crate::{Error, QueryErrorCategory};
 
@@ -268,12 +269,12 @@ mod tests {
             attempt: 1,
             max_attempts: 3,
             timeout_seconds: 30,
-            next_run_at: t,
+            next_run_at: RawPgTimestamp::from(t),
             lease_expires_at: None,
             last_heartbeat_at: None,
             worker_id: None,
-            started_at: Some(t),
-            finished_at: Some(t + Duration::seconds(5)),
+            started_at: Some(RawPgTimestamp::from(t)),
+            finished_at: Some(RawPgTimestamp::from(t + Duration::seconds(5))),
             stage: "queued".into(),
             progress_done: None,
             progress_total: None,
@@ -336,7 +337,7 @@ mod tests {
 
         let mut quiescing_row = base_job_row("CANCELED", 2);
         let retry_after = t + Duration::seconds(45);
-        quiescing_row.lease_expires_at = Some(retry_after);
+        quiescing_row.lease_expires_at = Some(RawPgTimestamp::from(retry_after));
         let not_quiesced = decode_requeue_candidate(
             RequeueCandidateRow {
                 job: quiescing_row,

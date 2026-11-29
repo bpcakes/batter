@@ -955,6 +955,83 @@ Use these SQL statements only for diagnosis and rollout gates. Drain or mutate
 jobs through Runledger APIs; do not repair `job_queue` or `job_events` with
 ad-hoc SQL.
 
+### Strict Job Lease Owner Cutover Runbook
+
+Older direct `claim_jobs` / `claim_jobs_for_types` / `claim_prestart_jobs*`
+callers could persist a non-space whitespace `worker_id` (such as `"\t"`,
+`"\n"`, or `"\u{00A0}"`) because PostgreSQL's `trim(worker_id)` check removes
+ASCII spaces by default. After the exhaustive lease-decode cutover
+(`batter-grnu.1`), every `claim_*` entrypoint rejects whitespace-only
+`worker_id` values upfront with `QueryErrorCategory::Validation`
+(`"job.invalid_worker_id"`), while strict reapers defer expired blank-owner
+leases (`JobLeaseDecodeError::LeasedBlankOwner`, keeping their expired
+`lease_expires_at` fenced) and `cancel_job*` rejects them.
+
+Stage the cutover in three phases whenever an existing queue could contain
+leases written by pre-cutover direct-claim callers:
+
+1. **Stop whitespace-only claim writers first.** Deploy the upgraded claim
+   producers (or ensure no legacy direct caller passes a blank/whitespace
+   `worker_id`) while keeping pre-cutover reapers and cancellation handlers
+   running so any remaining whitespace-owned leases finish or expire and are
+   reaped normally.
+2. **Verify the read-only PostgreSQL 18 rollout gate returns `0`.** This query
+   matches the exact Unicode whitespace set rejected by Rust `str::trim()`:
+
+   ```sql
+   SELECT COUNT(*)
+   FROM job_queue
+   WHERE status = 'LEASED'
+     AND (
+         worker_id IS NULL
+         OR worker_id !~ U&'[^[:space:]\00A0\0085\1680\2000-\200A\2028\2029\202F\205F\3000]'
+     );
+   ```
+
+   If pre-cutover reapers were already stopped while expired whitespace-only
+   leases remained in `job_queue`, first confirm that no matching row has a
+   live lease (`lease_expires_at >= clock_timestamp()`), then run the audited
+   remediation statement below inside a single transaction to relabel ONLY
+   already-expired, fenced whitespace-only leases without extending
+   `lease_expires_at`:
+
+   ```sql
+   WITH repaired AS (
+       UPDATE job_queue
+       SET worker_id = 'legacy-blank-owner-remediation',
+           next_run_at = LEAST(next_run_at, now()),
+           updated_at = now()
+       WHERE status = 'LEASED'
+         AND lease_expires_at IS NOT NULL
+         AND lease_expires_at < clock_timestamp()
+         AND (
+             worker_id IS NULL
+             OR worker_id !~ U&'[^[:space:]\00A0\0085\1680\2000-\200A\2028\2029\202F\205F\3000]'
+         )
+       RETURNING id, run_number, attempt
+   )
+   UPDATE job_attempts ja
+   SET worker_id = 'legacy-blank-owner-remediation'
+   FROM repaired r
+   WHERE ja.job_id = r.id
+     AND ja.run_number = r.run_number
+     AND ja.attempt = r.attempt
+     AND ja.finished_at IS NULL
+     AND ja.worker_id !~ U&'[^[:space:]\00A0\0085\1680\2000-\200A\2028\2029\202F\205F\3000]';
+   ```
+
+   `job_execution_resource_claims` already enforced the stricter Unicode
+   non-whitespace check, so pre-cutover whitespace-only leases only exist on
+   ordinary jobs (`job_queue` and `job_attempts`). Because
+   `lease_expires_at < clock_timestamp()` is left untouched, the old worker
+   remains fenced while `next_run_at = LEAST(next_run_at, now())` makes each
+   remediated row immediately eligible for the strict reaper. Rerun the rollout
+   gate query and confirm it returns `0`.
+3. **Enable strict readers and reapers.** Deploy the strict-decoding reapers,
+   cancellation handlers, and admin readers; any remediated rows are reclaimed
+   on the next reaper pass with full attempt closure, events, and workflow
+   synchronization.
+
 ## Workflow Completion And Validation
 
 For external workflow steps, set

@@ -222,6 +222,7 @@ mod tests {
     use serde_json::json;
     use sqlx::types::Uuid;
 
+    use super::super::super::rows::RawPgTimestamp;
     use super::*;
     use crate::{Error, QueryErrorCategory};
 
@@ -244,12 +245,12 @@ mod tests {
             attempt: 1,
             max_attempts: 3,
             timeout_seconds: 30,
-            next_run_at: t,
+            next_run_at: RawPgTimestamp::from(t),
             lease_expires_at: None,
             last_heartbeat_at: None,
             worker_id: None,
-            started_at: Some(t),
-            finished_at: Some(t + Duration::seconds(5)),
+            started_at: Some(RawPgTimestamp::from(t)),
+            finished_at: Some(RawPgTimestamp::from(t + Duration::seconds(5))),
             stage: "queued".into(),
             progress_done: None,
             progress_total: None,

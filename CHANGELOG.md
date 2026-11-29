@@ -15,15 +15,23 @@ contracts, capability facts and validation history.
   `last_heartbeat_at`, `worker_id`, `started_at`, `finished_at`) with one
   exhaustive `lease: JobLeaseState` field (using validated `JobLeaseOwner` and
   `JobAttemptNumber` types) and delegating accessors, and
-  `ReapedLeaseRecord::worker_id` changes from `Option<String>` to `String`
-  (`batter-grnu.1`; full details in [runledger/CHANGELOG.md](runledger/CHANGELOG.md)).
-  Every `job_queue` lease reader, pre-update cancellation validation, and the
-  reaper's attempt-execution decode reject contradictory persisted rows (and
-  missing `job_attempts` rows) with `JobLeaseDecodeError`
-  (`QueryError::lease_decode_error()`, code `"job.invalid_persisted_lease_state"`),
-  with per-row isolation onto `ReapExpiredLeaseDeferredError::lease_decode_error`
-  in the reaper. Claim entrypoints also validate non-blank `worker_id` upfront
-  with `QueryErrorCategory::Validation` (`"job.invalid_worker_id"`).
+  `ReapedLeaseRecord::worker_id` changes from `Option<String>` to validated
+  `JobLeaseOwner` (`batter-grnu.1`; full details and staged whitespace-owner
+  cutover runbook in [runledger/CHANGELOG.md](runledger/CHANGELOG.md) and
+  [runledger/docs/downstream-agent-guide.md](runledger/docs/downstream-agent-guide.md#strict-job-lease-owner-cutover-runbook)).
+  Every `job_queue` lease reader, pre-update `PENDING` claim check, pre-update
+  cancellation lock, and pre-update unstarted-claim release / reaper
+  attempt-execution decode use range-checked PostgreSQL timestamp decoding and
+  reject contradictory rows, missing `job_attempts` rows, out-of-range
+  timestamps (`TimestampOutOfRange { field: JobLeaseTimestampField }`), and
+  prestart attempts with legacy `STAGE_CHANGED(running)` events via
+  `JobLeaseDecodeError` (`QueryError::lease_decode_error()`, code
+  `"job.invalid_persisted_lease_state"`). Reaper deferral postpones retries on
+  `job_queue.next_run_at` without renewing `lease_expires_at`, preserving
+  worker fencing alongside per-row isolation onto
+  `ReapExpiredLeaseDeferredError::lease_decode_error`. Claim entrypoints
+  validate non-blank `worker_id` upfront with `QueryErrorCategory::Validation`
+  (`"job.invalid_worker_id"`).
 
   ```rust,ignore
   // Before
@@ -40,7 +48,7 @@ contracts, capability facts and validation history.
   if let Some(scheduled_for) = record.next_run_at() {
       /* scheduled_for is present only on Pending rows */
   }
-  let reaped_owner: &str = &reaped.worker_id;
+  let reaped_owner: &str = reaped.worker_id.as_str();
   ```
 
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the

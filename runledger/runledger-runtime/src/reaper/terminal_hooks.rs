@@ -113,7 +113,7 @@ where
             run_number: job.run_number,
             attempt: job.attempt,
             organization_id: job.organization_id,
-            worker_id: job.worker_id.clone(),
+            worker_id: job.worker_id.as_str().to_owned(),
             checkpoint: job.checkpoint.clone(),
         };
         let payload = payload.clone();

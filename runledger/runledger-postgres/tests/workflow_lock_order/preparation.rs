@@ -36,8 +36,10 @@ async fn pair(pool: &DbPool, kind: JobType<'static>, max_attempts: i32) -> (Uuid
 async fn expire(pool: &DbPool, ids: &[Uuid]) {
     for (index, id) in ids.iter().enumerate() {
         sqlx::query(
-            "UPDATE job_queue SET lease_expires_at = now() -
-            ($2::bigint * interval '1 second') WHERE id = $1",
+            "UPDATE job_queue
+             SET lease_expires_at = now() - ($2::bigint * interval '1 second'),
+                 next_run_at = now() - interval '1 second'
+             WHERE id = $1",
         )
         .bind(id)
         .bind(100 - index as i64)
@@ -111,7 +113,7 @@ async fn busy_run_defers_only_its_rows_and_preserves_other_work() {
     }
     let untouched: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM job_queue WHERE id = ANY($1) AND status = 'LEASED'
-           AND attempt = 1 AND lease_expires_at > now()",
+           AND attempt = 1 AND lease_expires_at < now() AND next_run_at > now()",
     )
     .bind(&busy_jobs[..])
     .fetch_one(&pool)

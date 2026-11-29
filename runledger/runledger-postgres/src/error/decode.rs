@@ -2,6 +2,33 @@ use std::fmt;
 
 use runledger_core::jobs::JobStatus;
 
+/// Lease or attempt timestamp column whose persisted PostgreSQL value fell
+/// outside representable finite UTC timestamps (such as `-infinity` or
+/// `infinity`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobLeaseTimestampField {
+    NextRunAt,
+    LeaseExpiresAt,
+    LastHeartbeatAt,
+    StartedAt,
+    FinishedAt,
+    ExecutionStartedAt,
+}
+
+impl JobLeaseTimestampField {
+    #[must_use]
+    pub const fn as_column_name(self) -> &'static str {
+        match self {
+            Self::NextRunAt => "next_run_at",
+            Self::LeaseExpiresAt => "lease_expires_at",
+            Self::LastHeartbeatAt => "last_heartbeat_at",
+            Self::StartedAt => "started_at",
+            Self::FinishedAt => "finished_at",
+            Self::ExecutionStartedAt => "execution_started_persisted_at",
+        }
+    }
+}
+
 /// Typed structural error returned when a persisted `job_queue` or
 /// `job_attempts` row contradicts the invariants of its status or attempt
 /// phase.
@@ -68,6 +95,10 @@ pub enum JobLeaseDecodeError {
     /// A `WORKER_PRESTART` attempt had no `execution_started_persisted_at`
     /// marker while carrying a legacy `STAGE_CHANGED (running)` event.
     PrestartAttemptHasLegacyStartEvent,
+    /// A lease or attempt timestamp column held a PostgreSQL value outside
+    /// representable finite UTC range (such as `-infinity`, `infinity`, or an
+    /// out-of-range year).
+    TimestampOutOfRange { field: JobLeaseTimestampField },
 }
 
 impl fmt::Display for JobLeaseDecodeError {
@@ -164,6 +195,11 @@ impl fmt::Display for JobLeaseDecodeError {
             ),
             Self::PrestartAttemptHasLegacyStartEvent => f.write_str(
                 "WORKER_PRESTART attempt lacks execution_started_persisted_at but has a legacy running event",
+            ),
+            Self::TimestampOutOfRange { field } => write!(
+                f,
+                "persisted job timestamp column {} is outside representable UTC range",
+                field.as_column_name()
             ),
         }
     }

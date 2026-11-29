@@ -73,6 +73,24 @@ impl PartialEq<String> for JobLeaseOwner {
     }
 }
 
+impl PartialEq<JobLeaseOwner> for str {
+    fn eq(&self, other: &JobLeaseOwner) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<JobLeaseOwner> for &str {
+    fn eq(&self, other: &JobLeaseOwner) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<JobLeaseOwner> for String {
+    fn eq(&self, other: &JobLeaseOwner) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
 impl From<JobLeaseOwner> for String {
     fn from(owner: JobLeaseOwner) -> Self {
         owner.into_inner()
