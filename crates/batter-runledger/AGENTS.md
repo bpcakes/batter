@@ -24,6 +24,9 @@ ownership, durable job outcomes, registry/catalog policy and database provisioni
   in-memory `PersistedProgress`, for a fresh job (`new`) or a claimed job's
   context (`for_context`).
 - `tests/lifecycle.rs`: actual native-supervisor contracts without PostgreSQL.
+- `tests/earlier_interruptions_live.rs`: external-PostgreSQL pool-cleanup contracts
+  for historical vs stop-time callback interruptions, selected by `scripts/sqlx_live.py`
+  so `cargo test -p batter-runledger --features test-support --locked` stays database-free.
 - `src/phases/tests.rs`: paused-time bridge arithmetic, rejection, phase,
   observer and isolation contracts through the native invocation owner.
 - `src/test_support/invocation_tests.rs` and `tests/handler_progress.rs`: the drive's

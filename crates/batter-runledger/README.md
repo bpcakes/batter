@@ -25,8 +25,10 @@ wakers detach no work accessing shared dependencies may opt into
 `low_level::register_assuming_owned_callbacks`), which runs registered
 finalizers and reports `ShutdownOutcome::CleanedUpAfterEarlierInterruptions` on
 a clean requested stop. Unproved termination — callbacks interrupted at or after
-the enclosing stop timestamp, panics, requested aborts, unjoined tasks, abort
-timeouts or interrupted settlement — still denies cleanup, whereas cooperatively
+the enclosing stop timestamp, panics, cancelled joins (whereas a native abort
+request whose task still completes normally remains eligible), direct supervisor
+task aborts, unjoined tasks, abort timeouts or interrupted settlement — still
+denies cleanup, whereas cooperatively
 joined failures (such as a sibling component returning an error during drain, a
 joined signal error, or a failing finalizer) still run finalizers while
 classifying overall `ShutdownOutcome` as `Failed`.

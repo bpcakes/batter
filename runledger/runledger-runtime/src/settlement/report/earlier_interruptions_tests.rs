@@ -294,7 +294,14 @@ async fn classify_assuming_owned_callbacks_permits_cleanup_only_for_prior_interr
             .latest_prior_callback_interruption_at()
             .is_some()
     );
-    assert_eq!(stopped.report().truncated_stop_interruptions(), 0);
+    assert!(matches!(
+        stopped.report().callback_history(),
+        RuntimeCallbackHistory::Exact {
+            prior_count,
+            truncated_during_stop: 0,
+            ..
+        } if prior_count.get() == 2
+    ));
     let (_permit, failure) = stopped.into_parts();
     assert!(matches!(
         failure,
@@ -345,9 +352,14 @@ async fn enclosing_stop_clock_reclassifies_same_poll_callback_and_abort_out_of_p
     let (descendants, pending, observations) =
         registry.settlement_snapshot(shutdown.enclosing_requested_at());
     assert!(pending.is_empty());
-    assert_eq!(observations.prior.map(|p| p.count.get()), Some(1));
-    assert_eq!(observations.prior.map(|p| p.latest_at), Some(prior_at));
-    assert_eq!(observations.truncated_stop_interruptions, 0);
+    assert_eq!(
+        observations.history,
+        RuntimeCallbackHistory::Exact {
+            prior_count: std::num::NonZeroU64::MIN,
+            latest_prior_at: prior_at,
+            truncated_during_stop: 0,
+        }
+    );
     assert_eq!(observations.callback_failures.len(), 1);
     assert_eq!(observations.callback_failures[0].callback(), "job_handler");
     assert_eq!(descendants.len(), 1);
@@ -397,7 +409,12 @@ async fn ring_overflow_after_enclosing_stop_reports_truncation_without_claiming_
     assert_eq!(report.prior_callback_interruptions(), 0);
     assert!(report.latest_prior_callback_interruption_at().is_none());
     assert_eq!(report.callback_failures().len(), MAX_RECENT_PRIOR_RECORDS);
-    assert_eq!(report.truncated_stop_interruptions(), 1);
+    assert_eq!(
+        report.callback_history(),
+        RuntimeCallbackHistory::None {
+            truncated_during_stop: 1,
+        }
+    );
     assert!(matches!(
         crate::low_level::classify_assuming_owned_callbacks(report),
         RuntimeSettlement::Unsettled(unsettled)
@@ -430,7 +447,12 @@ async fn ring_overflow_after_enclosing_stop_reports_truncation_without_claiming_
     );
     assert_eq!(abort_report.prior_callback_interruptions(), 0);
     assert_eq!(abort_report.descendants().len(), MAX_RECENT_PRIOR_RECORDS);
-    assert_eq!(abort_report.truncated_stop_interruptions(), 1);
+    assert_eq!(
+        abort_report.callback_history(),
+        RuntimeCallbackHistory::None {
+            truncated_during_stop: 1,
+        }
+    );
     assert!(matches!(
         crate::low_level::classify_assuming_owned_callbacks(abort_report),
         RuntimeSettlement::Unsettled(unsettled)
@@ -477,7 +499,15 @@ async fn historical_ring_overflow_before_enclosing_stop_preserves_prior_count() 
         hist_report.latest_prior_callback_interruption_at(),
         Some(expected_latest)
     );
-    assert_eq!(hist_report.truncated_stop_interruptions(), 0);
+    assert_eq!(
+        hist_report.callback_history(),
+        RuntimeCallbackHistory::Exact {
+            prior_count: std::num::NonZeroU64::new((MAX_RECENT_PRIOR_RECORDS + 6) as u64)
+                .expect("nonzero test count"),
+            latest_prior_at: expected_latest,
+            truncated_during_stop: 0,
+        }
+    );
     assert!(matches!(
         crate::low_level::classify_assuming_owned_callbacks(hist_report),
         RuntimeSettlement::StoppedWithFailures(stopped)
@@ -486,6 +516,103 @@ async fn historical_ring_overflow_before_enclosing_stop_preserves_prior_count() 
                 RuntimeShutdownFailure::EarlierCallbackInterruptions { count }
                     if *count == (MAX_RECENT_PRIOR_RECORDS + 6) as u64
             )
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_entry_boundary_eviction_remains_exact() {
+    let (two_shutdown, _rx) = crate::shutdown::ShutdownSignal::channel();
+    let two_registry = crate::settlement::TaskRegistry::supervised(two_shutdown.clone());
+    let sole_prior_at = tokio::time::Instant::now();
+    two_registry.record_callback(RuntimeCallbackFailure::TimedOut {
+        callback: "dead_letter_hook",
+    });
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let two_started = tokio::time::Instant::now();
+    for _ in 0..=MAX_RECENT_PRIOR_RECORDS {
+        two_registry.record_callback(RuntimeCallbackFailure::TimedOut {
+            callback: "job_handler",
+        });
+    }
+    two_shutdown.handle().request_since(two_started);
+    let (two_desc, _, two_obs) =
+        two_registry.settlement_snapshot(two_shutdown.enclosing_requested_at());
+    let two_report = RuntimeShutdownReport::from_observations(
+        RuntimeShutdownCause::Requested,
+        Vec::new(),
+        two_desc,
+        RuntimeShutdownSettlement::Settled,
+        RuntimeShutdownObservations::default(),
+        two_obs,
+    );
+    assert_eq!(
+        two_report.callback_history(),
+        RuntimeCallbackHistory::Exact {
+            prior_count: std::num::NonZeroU64::MIN,
+            latest_prior_at: sole_prior_at,
+            truncated_during_stop: 1,
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_ring_eviction_across_stop_boundary_reports_uncertainty_bounds() {
+    // 2 prior callbacks + 65 post-stop callbacks (evicting 3 records across the
+    // stop timestamp), plus 1 exact prior abort -> 2..=3 prior, 1..=2 truncated.
+    let (mixed_shutdown, _rx) = crate::shutdown::ShutdownSignal::channel();
+    let mixed_registry = crate::settlement::TaskRegistry::supervised(mixed_shutdown.clone());
+    mixed_registry.record_callback(RuntimeCallbackFailure::TimedOut {
+        callback: "dead_letter_hook",
+    });
+    tokio::time::advance(Duration::from_secs(1)).await;
+    mixed_registry.record_callback(RuntimeCallbackFailure::TimedOut {
+        callback: "dead_letter_hook",
+    });
+    let abort_prior = mixed_registry.spawn("terminal_observer", std::future::pending::<()>());
+    abort_prior.abort();
+    let _ = abort_prior.await;
+    mixed_registry.collect_finished();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mixed_started = tokio::time::Instant::now();
+    for _ in 0..=MAX_RECENT_PRIOR_RECORDS {
+        mixed_registry.record_callback(RuntimeCallbackFailure::TimedOut {
+            callback: "job_handler",
+        });
+    }
+    mixed_shutdown.handle().request_since(mixed_started);
+    let (mixed_desc, _, mixed_obs) =
+        mixed_registry.settlement_snapshot(mixed_shutdown.enclosing_requested_at());
+    let mixed_report = RuntimeShutdownReport::from_observations(
+        RuntimeShutdownCause::Requested,
+        Vec::new(),
+        mixed_desc,
+        RuntimeShutdownSettlement::Settled,
+        RuntimeShutdownObservations::default(),
+        mixed_obs,
+    );
+    // Callback ring evicted 3 records (1..=2 prior, 1..=2 stop-time), plus 1 exact prior abort -> 2..=3 prior!
+    assert_eq!(
+        mixed_report.callback_history(),
+        RuntimeCallbackHistory::UncertainBoundary {
+            min_prior_count: std::num::NonZeroU64::new(2).expect("nonzero min prior"),
+            max_prior_count: std::num::NonZeroU64::new(3).expect("nonzero max prior"),
+            min_truncated_during_stop: std::num::NonZeroU64::MIN,
+            max_truncated_during_stop: std::num::NonZeroU64::new(2).expect("nonzero max truncated"),
+        }
+    );
+    assert_eq!(mixed_report.prior_callback_interruptions(), 2);
+    assert!(
+        mixed_report
+            .latest_prior_callback_interruption_at()
+            .is_none()
+    );
+    assert_eq!(
+        mixed_report.callback_failures().len(),
+        MAX_RECENT_PRIOR_RECORDS
+    );
+    assert!(matches!(
+        crate::low_level::classify_assuming_owned_callbacks(mixed_report),
+        RuntimeSettlement::Unsettled(_)
     ));
 }
 

@@ -42,6 +42,41 @@ impl PendingComponentStart {
     }
 }
 
+/// Earliest observed process-stop timestamp and latest historical interruption
+/// timestamp reported by a settled managed component.
+#[derive(Clone, Copy, Default)]
+struct StopClock {
+    started: Option<Instant>,
+    latest_prior_interruption: Option<Instant>,
+}
+
+impl StopClock {
+    /// Record or tighten the process stop timestamp; returns `true` when any
+    /// settled managed component's prior interruption now overlaps the stop window.
+    fn tighten(&mut self, candidate: Instant) -> bool {
+        let started = self.started.map_or(candidate, |old| old.min(candidate));
+        self.started = Some(started);
+        self.overlaps_interruption()
+    }
+
+    /// Record a settled managed component's latest prior interruption; returns
+    /// `true` when it overlaps an already recorded process stop window.
+    fn record_prior_interruption(&mut self, latest_at: Instant) -> bool {
+        self.latest_prior_interruption = Some(
+            self.latest_prior_interruption
+                .map_or(latest_at, |old| old.max(latest_at)),
+        );
+        self.overlaps_interruption()
+    }
+
+    fn overlaps_interruption(self) -> bool {
+        matches!(
+            (self.started, self.latest_prior_interruption),
+            (Some(started), Some(interruption)) if interruption >= started
+        )
+    }
+}
+
 struct AdmissionState {
     readiness: Readiness,
     progress: ReadinessProgress,
@@ -55,7 +90,7 @@ struct AdmissionState {
     /// Support-through-drain admission closes at its own stopping point, which
     /// is later than ordinary drain and no later than forced cancellation.
     support_closed: bool,
-    stop_started: Option<Instant>,
+    stop_clock: StopClock,
 }
 
 impl AdmissionState {
@@ -76,7 +111,9 @@ impl AdmissionState {
     fn request_drain(&mut self, started: Instant) {
         self.progress.stop();
         let started = started.min(Instant::now());
-        self.stop_started = Some(self.stop_started.map_or(started, |old| old.min(started)));
+        if self.stop_clock.tighten(started) {
+            self.failed = true;
+        }
         if self.readiness != Readiness::Stopped {
             self.readiness = Readiness::Draining;
         }
@@ -98,7 +135,7 @@ impl Shared {
                 forced: false,
                 failed: false,
                 support_closed: false,
-                stop_started: None,
+                stop_clock: StopClock::default(),
             }),
             published_readiness: AtomicU8::new(Readiness::Starting as u8),
             drain: CancellationToken::new(),
@@ -208,7 +245,14 @@ impl Shared {
     }
 
     pub(super) fn stop_started(&self) -> Option<Instant> {
-        self.lock().stop_started
+        self.lock().stop_clock.started
+    }
+
+    pub(super) fn record_managed_prior_interruption(&self, latest_at: Instant) {
+        let mut state = self.lock();
+        if state.stop_clock.record_prior_interruption(latest_at) {
+            state.failed = true;
+        }
     }
 
     pub(super) async fn stop_before(&self, known: Instant) -> Instant {
@@ -302,7 +346,7 @@ impl Shared {
         }
         PeriodicAdmission::Admitted {
             forced_at: draining.then(|| {
-                let started = state.stop_started.unwrap_or_else(Instant::now);
+                let started = state.stop_clock.started.unwrap_or_else(Instant::now);
                 started.checked_add(graceful).unwrap_or(started)
             }),
         }

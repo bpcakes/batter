@@ -11,8 +11,9 @@ use batter_core::{
     BoxError,
     cleanup::{CleanupBudget, CleanupOutcome, SkipReason},
     lifecycle::{
-        Fatal, ManagedComponent, ManagedDisposition, ManagedSettlement, ProcessCapacity,
-        ShutdownBudget, ShutdownFailure, ShutdownOutcome, Supervisor, classify_shutdown,
+        Fatal, ManagedComponent, ManagedDisposition, ManagedSettlement, ProcessAdmissionError,
+        ProcessCapacity, ShutdownBudget, ShutdownFailure, ShutdownOutcome, Supervisor,
+        classify_shutdown,
     },
     operation::OperationOwner,
     periodic::{PeriodicPolicy, PeriodicShutdown, PeriodicStartup, register_periodic_in},
@@ -75,7 +76,7 @@ impl tracing::field::Visit for EventCapture {
 
 struct TaskObservationLayer {
     watched_task: &'static str,
-    observed: Mutex<Option<oneshot::Sender<()>>>,
+    observed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     events: Arc<Mutex<Vec<(tracing::Level, String)>>>,
 }
 
@@ -97,7 +98,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TaskObservationLay
                 .unwrap()
                 .push((*event.metadata().level(), message));
             if let Some(notify) = self.observed.lock().unwrap().take() {
-                let _ = notify.send(());
+                notify();
             }
         }
     }
@@ -358,17 +359,21 @@ async fn conservative_earlier_interruptions_keep_periodic_support_running_until_
     assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
 }
 
-async fn assert_peer_stop_clock_reclassifies(
+fn peer_clock_budget() -> ShutdownBudget {
+    let generous = Duration::from_secs(5);
+    ShutdownBudget::new(generous, generous, generous, cleanup_budget()).unwrap()
+}
+
+fn register_peer_clock_workers(
+    supervisor: &mut Supervisor,
     disposition_at_t2: ManagedDisposition,
     t1_peer_stop: Instant,
+    a_wrapper_observed_rx: std::sync::mpsc::Receiver<()>,
+    b_tightened_tx: oneshot::Sender<()>,
+    parent_checked_rx: oneshot::Receiver<()>,
 ) {
-    let mut supervisor = Supervisor::new(shutdown_budget());
     let a_stopped = Arc::new(AtomicBool::new(false));
     let a_stopped_poll = a_stopped.clone();
-    let a_settled = Arc::new(AtomicBool::new(false));
-    let a_settled_set = a_settled.clone();
-    let a_settled_check = a_settled.clone();
-
     supervisor
         .register_managed("worker_a", context(), move |_| {
             Ok(ManagedComponent::new(
@@ -380,7 +385,6 @@ async fn assert_peer_stop_clock_reclassifies(
                 },
                 poll_fn(move |_| {
                     if a_stopped_poll.load(Ordering::SeqCst) {
-                        a_settled_set.store(true, Ordering::SeqCst);
                         Poll::Ready(Dispositions(disposition_at_t2))
                     } else {
                         Poll::Pending
@@ -390,30 +394,70 @@ async fn assert_peer_stop_clock_reclassifies(
         })
         .unwrap();
 
+    let mut a_wrapper_observed_rx = Some(a_wrapper_observed_rx);
+    let (b_stopped_tx, b_stopped_rx) = oneshot::channel();
+    let mut b_stopped_tx = Some(b_stopped_tx);
     supervisor
         .register_managed("worker_b", context(), move |_| {
-            let (stop, stopped) = oneshot::channel();
-            let mut stop = Some(stop);
             Ok(ManagedComponent::new(
                 async { Ok(()) },
                 pending(),
                 move |_started| {
-                    assert!(
-                        a_settled_check.load(Ordering::SeqCst),
-                        "worker_a must settle before worker_b tightens the clock"
-                    );
-                    if let Some(stop) = stop.take() {
-                        let _ = stop.send(());
+                    if let Some(rx) = a_wrapper_observed_rx.take() {
+                        rx.recv_timeout(Duration::from_secs(5)).expect(
+                            "coordinator must harvest worker_a wrapper before worker_b tightens clock",
+                        );
+                    }
+                    if let Some(tx) = b_stopped_tx.take() {
+                        let _ = tx.send(());
                     }
                     t1_peer_stop
                 },
                 async move {
-                    let _ = stopped.await;
+                    // During initialization this parks on `b_stopped_rx`; once `stop` sends on
+                    // `b_stopped_tx`, `drive` calls `request_since(t1_peer_stop)` before polling
+                    // `settlement` again.
+                    let _ = b_stopped_rx.await;
+                    let _ = b_tightened_tx.send(());
+                    let _ = parent_checked_rx.await;
                     Dispositions(ManagedDisposition::Clean)
                 },
             ))
         })
         .unwrap();
+}
+
+async fn assert_peer_stop_clock_reclassifies(
+    disposition_at_t2: ManagedDisposition,
+    t1_peer_stop: Instant,
+) {
+    let expected_cooperative_wrapper = matches!(
+        disposition_at_t2,
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { .. }
+            | ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { .. }
+    );
+    let (a_wrapper_observed_tx, a_wrapper_observed_rx) = std::sync::mpsc::sync_channel(1);
+    let worker_a_events = Arc::new(Mutex::new(Vec::new()));
+    let dispatch = test_dispatch::new(tracing_subscriber::registry().with(TaskObservationLayer {
+        watched_task: "worker_a",
+        observed: Mutex::new(Some(Box::new(move || {
+            let _ = a_wrapper_observed_tx.send(());
+        }))),
+        events: worker_a_events.clone(),
+    }));
+
+    let (b_tightened_tx, b_tightened_rx) = oneshot::channel();
+    let (parent_checked_tx, parent_checked_rx) = oneshot::channel();
+    let mut supervisor =
+        Supervisor::with_process_capacity(peer_clock_budget(), ProcessCapacity::new(4).unwrap());
+    register_peer_clock_workers(
+        &mut supervisor,
+        disposition_at_t2,
+        t1_peer_stop,
+        a_wrapper_observed_rx,
+        b_tightened_tx,
+        parent_checked_rx,
+    );
 
     let closed = Arc::new(AtomicBool::new(false));
     let closing = closed.clone();
@@ -424,13 +468,44 @@ async fn assert_peer_stop_clock_reclassifies(
         })
         .unwrap();
 
-    let running = supervisor.start();
+    let process = supervisor.process_handle().unwrap();
+    let running = tracing::dispatcher::with_default(&dispatch, || supervisor.start());
     running.status().wait_ready().await.unwrap();
+
+    let (entered, entering) = oneshot::channel();
+    let receipt = process
+        .try_spawn("parent.step", move |scope| async move {
+            entered.send(()).unwrap();
+            b_tightened_rx.await.unwrap();
+            let attempt = scope.try_spawn("child.step", |_| async {
+                Ok::<_, Fatal<std::io::Error>>(1_u64)
+            });
+            let closed_after_tightening = matches!(attempt, Err(ProcessAdmissionError::Closed));
+            let _ = parent_checked_tx.send(());
+            Ok::<_, Fatal<std::io::Error>>(closed_after_tightening)
+        })
+        .unwrap();
+    entering.await.unwrap();
+
     let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
     else {
         panic!("interruption overlapping tightened process clock must fail shutdown");
     };
+    assert!(
+        receipt.wait().await.unwrap(),
+        "descendant admission must close when a peer stop clock downgrades a settled component"
+    );
+    if expected_cooperative_wrapper {
+        assert_eq!(
+            *worker_a_events.lock().unwrap(),
+            vec![(tracing::Level::DEBUG, "task exit observed".to_owned())]
+        );
+    }
     assert!(!closed.load(Ordering::SeqCst));
+    assert_unsettled_peer_report(&report);
+}
+
+fn assert_unsettled_peer_report(report: &batter_core::lifecycle::ShutdownReport) {
     assert_eq!(report.cleanup.skipped.len(), 1);
     assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
     assert_eq!(
@@ -454,14 +529,13 @@ async fn assert_peer_stop_clock_reclassifies(
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn earlier_peer_stop_clock_reclassifies_settled_component_and_skips_cleanup() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn earlier_peer_stop_clock_reclassifies_settled_component_and_closes_admission() {
     let count = NonZeroU64::new(1).unwrap();
-    tokio::time::advance(Duration::from_millis(10)).await;
     let t1_peer_stop = Instant::now();
-    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
     let t2_interrupted = Instant::now();
-    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
 
     for disposition_at_t2 in [
         ManagedDisposition::CleanupPermittedAfterEarlierInterruptions {
@@ -590,7 +664,9 @@ async fn draining_finite_work_can_still_admit_descendants_after_managed_earlier_
     let worker_events = Arc::new(Mutex::new(Vec::new()));
     let dispatch = test_dispatch::new(tracing_subscriber::registry().with(TaskObservationLayer {
         watched_task: "worker",
-        observed: Mutex::new(Some(worker_observed_tx)),
+        observed: Mutex::new(Some(Box::new(move || {
+            let _ = worker_observed_tx.send(());
+        }))),
         events: worker_events.clone(),
     }));
 

@@ -192,6 +192,13 @@ TARGETS = {
         "maintained_limiters_clean_expired_rows_under_their_selections_until_drain",
         "maintenance_without_its_cleanup_selection_never_becomes_ready",
     },
+    "earlier_interruptions_live": {
+        "conservative_register_in_skips_pool_close_and_classifies_clean_stop_after_earlier_timeout",
+        "assumed_owned_callbacks_closes_pool_and_classifies_clean_stop_after_earlier_timeout",
+        "conservative_register_in_with_active_periodic_support_escalates_and_fails",
+        "callback_interrupted_during_stop_still_skips_pool_close_with_assumed_owned_callbacks",
+        "same_poll_stop_request_and_handler_panic_skips_pool_close_in_both_modes",
+    },
     "verification_live": {
         "verification_temporary_namespace_requests_are_incomplete",
         "verification_public_relation_overrides_control_column_defaults",
@@ -234,7 +241,10 @@ TARGETS = {
 
 
 # Targets outside the owned-PostgreSQL adapter and the exact features they need.
-PACKAGES = {"grants_live": ("batter", ["--features", "runledger,runlimit-postgres"])}
+PACKAGES = {
+    "grants_live": ("batter", ["--features", "runledger,runlimit-postgres"]),
+    "earlier_interruptions_live": ("batter-runledger", []),
+}
 
 
 def command(target):

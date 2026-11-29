@@ -156,8 +156,8 @@ pub use observer::{
     JobSucceededEvent, ObservedJob,
 };
 pub use settlement::{
-    RuntimeCallbackFailure, RuntimeCleanSettlement, RuntimeLoopRecord, RuntimeSettlement,
-    RuntimeShutdownBudget, RuntimeShutdownCause, RuntimeShutdownCleanupPermit,
+    RuntimeCallbackFailure, RuntimeCallbackHistory, RuntimeCleanSettlement, RuntimeLoopRecord,
+    RuntimeSettlement, RuntimeShutdownBudget, RuntimeShutdownCause, RuntimeShutdownCleanupPermit,
     RuntimeShutdownFailure, RuntimeShutdownReport, RuntimeShutdownSettlement,
     RuntimeStoppedWithFailures, RuntimeTaskRecord, RuntimeUnsettled, UnjoinedRuntimeTasks,
     UnsettledRuntimeTask,
@@ -196,10 +196,11 @@ pub mod prelude {
         SupervisorShutdown,
     };
     pub use crate::{
-        RuntimeCleanSettlement, RuntimeSettlement, RuntimeShutdownBudget, RuntimeShutdownCause,
-        RuntimeShutdownCleanupPermit, RuntimeShutdownFailure, RuntimeShutdownReport,
-        RuntimeShutdownSettlement, RuntimeShutdownSignal, RuntimeShutdownSignalError,
-        RuntimeShutdownSignalPanic, RuntimeStoppedWithFailures, RuntimeUnsettled,
+        RuntimeCallbackHistory, RuntimeCleanSettlement, RuntimeSettlement, RuntimeShutdownBudget,
+        RuntimeShutdownCause, RuntimeShutdownCleanupPermit, RuntimeShutdownFailure,
+        RuntimeShutdownReport, RuntimeShutdownSettlement, RuntimeShutdownSignal,
+        RuntimeShutdownSignalError, RuntimeShutdownSignalPanic, RuntimeStoppedWithFailures,
+        RuntimeUnsettled,
     };
 }
 

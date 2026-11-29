@@ -34,8 +34,10 @@ use runledger_runtime::PreparedSupervisor;
 /// [`batter_core::lifecycle::ShutdownOutcome::CleanedUpAfterEarlierInterruptions`],
 /// while permitting dependency cleanup (such as closing database pools) to run.
 /// Unproved termination — callbacks interrupted at or after the enclosing stop
-/// timestamp, panics, requested aborts, unjoined tasks, abort timeouts or
-/// interrupted settlement — still denies cleanup; cooperatively joined failures
+/// timestamp, panics, cancelled joins (whereas a native abort request whose
+/// task still completes normally remains eligible), direct supervisor task
+/// aborts, unjoined tasks, abort timeouts or interrupted settlement — still
+/// denies cleanup; cooperatively joined failures
 /// (such as a sibling returning an error during drain, a joined signal error,
 /// or a failed finalizer) still run finalizers while classifying overall
 /// shutdown as [`batter_core::lifecycle::ShutdownOutcome::Failed`].

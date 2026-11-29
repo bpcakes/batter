@@ -1,5 +1,10 @@
-//! Live PostgreSQL regressions for clean stops after earlier Runledger callback
-//! interruptions: conservative default skip versus root callback-ownership opt-in.
+//! Opt-in external PostgreSQL regressions for clean stops after earlier
+//! Runledger callback interruptions: conservative default skip versus root
+//! callback-ownership opt-in.
+//!
+//! Selected and enforced by `scripts/sqlx_live.py` (`scripts/test_sqlx_live.sh`)
+//! against `BATTER_SQLX_ADMIN_URL` so `cargo test -p batter-runledger --features test-support`
+//! remains worker-free and database-free.
 #![deny(unused_must_use)]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
@@ -27,23 +32,77 @@ use batter_runledger::{
             RuntimeSettlement, RuntimeShutdownFailure, RuntimeShutdownSettlement,
             Supervisor as NativeSupervisor, catalog::JobCatalog, config::JobsConfig,
         },
-        test_support::create_ephemeral_database,
     },
     register_in,
 };
 use serde_json::{Value, json};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{
+    Connection, PgConnection,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use std::{
     future::pending,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Notify;
 
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+static NEXT_SCHEMA: AtomicUsize = AtomicUsize::new(0);
 const JOB_TYPE: JobType<'static> = JobType::new("adapter.earlier_interruptions");
+
+struct SchemaFixture {
+    url: String,
+    schema: String,
+    control: PgConnection,
+}
+
+impl SchemaFixture {
+    async fn create() -> Result<Self> {
+        let url = std::env::var("BATTER_SQLX_ADMIN_URL")?;
+        let mut control = PgConnection::connect(&url).await?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_nanos()
+            % 1_000_000_000;
+        let seq = NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed);
+        let schema = format!("BatterEarlier_{}_{}_{}", std::process::id(), nanos, seq);
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&mut control)
+            .await?;
+        Ok(Self {
+            url,
+            schema,
+            control,
+        })
+    }
+
+    async fn finish(mut self, body: Result) -> Result {
+        let drop_schema = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+            self.schema
+        )))
+        .execute(&mut self.control)
+        .await
+        .map(|_| ())
+        .map_err(Into::into);
+        let close = self.control.close().await.map_err(Into::into);
+        combine(body, combine(drop_schema, close))
+    }
+}
+
+fn combine(first: Result, second: Result) -> Result {
+    batter_test_support::finish(
+        first.map_err(std::io::Error::other),
+        second.map_err(std::io::Error::other),
+    )
+    .map_err(Into::into)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RegistrationMode {
@@ -74,7 +133,7 @@ impl JobHandler for ScriptedHandler {
         &self,
         _context: JobContext,
         _payload: Value,
-    ) -> Result<JobCompletion, JobFailure> {
+    ) -> std::result::Result<JobCompletion, JobFailure> {
         let index = self.invocations.fetch_add(1, Ordering::SeqCst);
         self.started.notify_waiters();
         match &self.behavior {
@@ -158,6 +217,7 @@ struct WorkerExtras {
 
 async fn start_worker(
     url: String,
+    schema: String,
     drain: Duration,
     handler: ScriptedHandler,
     mode: RegistrationMode,
@@ -179,7 +239,7 @@ async fn start_worker(
                 Duration::from_secs(30),
             )
             .map_err(ApplicationError::from)?;
-            let profile = PgSessionProfile::new(&login, &login, vec!["public".into()], timeouts)
+            let profile = PgSessionProfile::new(&login, &login, vec![schema], timeouts)
                 .map_err(ApplicationError::from)?;
             let profiled = batter_sqlx::pool_in(
                 scope.reserve_cleanup("postgres.pool")?,
@@ -218,28 +278,7 @@ async fn start_worker(
                     register_in_assuming_owned_callbacks(scope, "worker", startup_ctx, prepared)?;
                 }
             }
-            if extras.periodic_support {
-                let policy = PeriodicPolicy::new(
-                    Duration::from_millis(200),
-                    Duration::from_millis(50),
-                    PeriodicStartup::immediate(),
-                    PeriodicShutdown::SupportThroughDrain,
-                )
-                .map_err(ApplicationError::from)?;
-                let _reader = register_periodic_in(scope, "quota.expiry", policy, |_| async {
-                    Ok::<(), batter_core::periodic::PeriodicFailure<std::io::Error>>(())
-                })?;
-            }
-            if let Some(observed) = extras.drain_observed {
-                scope
-                    .registration()
-                    .register("drain.probe", move |startup| async move {
-                        let shutdown = startup.acknowledge_started();
-                        shutdown.draining().await;
-                        observed.notify_waiters();
-                        Ok::<_, batter_core::BoxError>(shutdown.stopped())
-                    })?;
-            }
+            register_extras(scope, extras)?;
             Ok::<sqlx::PgPool, ApplicationError>(pool)
         },
     )
@@ -248,6 +287,35 @@ async fn start_worker(
     let (running, pool) = starting.finish_with_output().await.unwrap();
     running.status().wait_ready().await.unwrap();
     (running, pool)
+}
+
+fn register_extras(
+    scope: &mut batter_core::startup::ProtectedStartupScope,
+    extras: WorkerExtras,
+) -> std::result::Result<(), ApplicationError> {
+    if extras.periodic_support {
+        let policy = PeriodicPolicy::new(
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            PeriodicStartup::immediate(),
+            PeriodicShutdown::SupportThroughDrain,
+        )
+        .map_err(ApplicationError::from)?;
+        let _reader = register_periodic_in(scope, "quota.expiry", policy, |_| async {
+            Ok::<(), batter_core::periodic::PeriodicFailure<std::io::Error>>(())
+        })?;
+    }
+    if let Some(observed) = extras.drain_observed {
+        scope
+            .registration()
+            .register("drain.probe", move |startup| async move {
+                let shutdown = startup.acknowledge_started();
+                shutdown.draining().await;
+                observed.notify_waiters();
+                Ok::<_, batter_core::BoxError>(shutdown.stopped())
+            })?;
+    }
+    Ok(())
 }
 
 async fn assert_conservative_skipped(outcome: ShutdownOutcome, pool: &sqlx::PgPool) {
@@ -352,205 +420,230 @@ async fn assert_stop_time_callback_skipped(outcome: ShutdownOutcome, pool: &sqlx
     pool.close().await;
 }
 
-async fn run_earlier_timeout_then_clean_stop(mode: RegistrationMode) {
-    let ephemeral = create_ephemeral_database("earlier_interruption")
-        .await
-        .unwrap();
-    let started = Arc::new(Notify::new());
-    let completed = Arc::new(Notify::new());
-    let handler = ScriptedHandler {
-        started: started.clone(),
-        completed: completed.clone(),
-        invocations: Arc::new(AtomicUsize::new(0)),
-        behavior: HandlerBehavior::HangFirstThenSucceed,
-    };
-
-    let (running, pool) = start_worker(
-        ephemeral.url().to_owned(),
-        Duration::from_secs(5),
-        handler,
-        mode,
-        WorkerExtras::default(),
-    )
-    .await;
-
-    // Enqueue the hanging 1s job first; once it enters `execute`, enqueue the
-    // second job. At concurrency 1, the second job cannot run until the worker
-    // records the first job's timeout and releases its sole concurrency slot.
-    let first_started = started.notified();
-    tokio::pin!(first_started);
-    first_started.as_mut().enable();
-    enqueue(&pool, 1).await;
-    tokio::time::timeout(Duration::from_secs(10), first_started)
-        .await
-        .unwrap();
-
-    let done = completed.notified();
-    tokio::pin!(done);
-    done.as_mut().enable();
-    enqueue(&pool, 10).await;
-    tokio::time::timeout(Duration::from_secs(15), done)
-        .await
-        .unwrap();
-
-    assert!(running.shutdown_checked().await.is_err());
-    let outcome = running.wait_outcome().await;
-
-    match mode {
-        RegistrationMode::Conservative => assert_conservative_skipped(outcome, &pool).await,
-        RegistrationMode::AssumeOwnedCallbacks => assert_assumed_cleaned(outcome, &pool).await,
-    }
-
-    ephemeral.teardown().await.unwrap();
-}
-
-#[tokio::test]
-async fn conservative_register_in_skips_pool_close_and_classifies_clean_stop_after_earlier_timeout()
-{
-    run_earlier_timeout_then_clean_stop(RegistrationMode::Conservative).await;
-}
-
-#[tokio::test]
-async fn assumed_owned_callbacks_closes_pool_and_classifies_clean_stop_after_earlier_timeout() {
-    run_earlier_timeout_then_clean_stop(RegistrationMode::AssumeOwnedCallbacks).await;
-}
-
-#[tokio::test]
-async fn conservative_register_in_with_active_periodic_support_escalates_and_fails() {
-    let ephemeral = create_ephemeral_database("conservative_periodic_support")
-        .await
-        .unwrap();
-    let started = Arc::new(Notify::new());
-    let completed = Arc::new(Notify::new());
-    let handler = ScriptedHandler {
-        started: started.clone(),
-        completed: completed.clone(),
-        invocations: Arc::new(AtomicUsize::new(0)),
-        behavior: HandlerBehavior::HangFirstThenSucceed,
-    };
-
-    let (running, pool) = start_worker(
-        ephemeral.url().to_owned(),
-        Duration::from_secs(1),
-        handler,
-        RegistrationMode::Conservative,
-        WorkerExtras {
-            drain_observed: None,
-            periodic_support: true,
-        },
-    )
-    .await;
-
-    let first_started = started.notified();
-    tokio::pin!(first_started);
-    first_started.as_mut().enable();
-    enqueue(&pool, 1).await;
-    tokio::time::timeout(Duration::from_secs(10), first_started)
-        .await
-        .unwrap();
-
-    let done = completed.notified();
-    tokio::pin!(done);
-    done.as_mut().enable();
-    enqueue(&pool, 10).await;
-    tokio::time::timeout(Duration::from_secs(15), done)
-        .await
-        .unwrap();
-
-    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
-    else {
-        panic!("active SupportThroughDrain under conservative register_in must escalate and fail");
-    };
-    assert!(report.forced_cancellation);
-    assert!(!pool.is_closed());
-    assert_eq!(report.cleanup.skipped.len(), 1);
-    assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
-
-    pool.close().await;
-    ephemeral.teardown().await.unwrap();
-}
-
-#[tokio::test]
-async fn callback_interrupted_during_stop_still_skips_pool_close_with_assumed_owned_callbacks() {
-    let ephemeral = create_ephemeral_database("during_stop_interruption")
-        .await
-        .unwrap();
-    let started = Arc::new(Notify::new());
-    let release_panic = Arc::new(Notify::new());
-    let drain_observed = Arc::new(Notify::new());
-    let handler = ScriptedHandler {
-        started: started.clone(),
-        completed: Arc::new(Notify::new()),
-        invocations: Arc::new(AtomicUsize::new(0)),
-        behavior: HandlerBehavior::WaitThenPanic(release_panic.clone()),
-    };
-
-    let (running, pool) = start_worker(
-        ephemeral.url().to_owned(),
-        Duration::from_secs(10),
-        handler,
-        RegistrationMode::AssumeOwnedCallbacks,
-        WorkerExtras {
-            drain_observed: Some(drain_observed.clone()),
-            periodic_support: false,
-        },
-    )
-    .await;
-
-    let entered = started.notified();
-    tokio::pin!(entered);
-    entered.as_mut().enable();
-    enqueue(&pool, 30).await;
-    tokio::time::timeout(Duration::from_secs(10), entered)
-        .await
-        .unwrap();
-
-    let draining = drain_observed.notified();
-    tokio::pin!(draining);
-    draining.as_mut().enable();
-    running.handle().request();
-    tokio::time::timeout(Duration::from_secs(5), draining)
-        .await
-        .unwrap();
-    tokio::task::yield_now().await;
-    release_panic.notify_waiters();
-
-    let outcome = running.wait_outcome().await;
-    assert_stop_time_callback_skipped(outcome, &pool).await;
-    ephemeral.teardown().await.unwrap();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn same_poll_stop_request_and_handler_panic_skips_pool_close_in_both_modes() {
-    let ephemeral = create_ephemeral_database("same_poll_stop_panic")
-        .await
-        .unwrap();
-    for mode in [
-        RegistrationMode::Conservative,
-        RegistrationMode::AssumeOwnedCallbacks,
-    ] {
-        let shutdown = Arc::new(OnceLock::new());
+async fn run_earlier_timeout_then_clean_stop(mode: RegistrationMode) -> Result {
+    let fixture = SchemaFixture::create().await?;
+    let url = fixture.url.clone();
+    let schema = fixture.schema.clone();
+    let body = tokio::spawn(async move {
+        let started = Arc::new(Notify::new());
+        let completed = Arc::new(Notify::new());
         let handler = ScriptedHandler {
-            started: Arc::new(Notify::new()),
-            completed: Arc::new(Notify::new()),
+            started: started.clone(),
+            completed: completed.clone(),
             invocations: Arc::new(AtomicUsize::new(0)),
-            behavior: HandlerBehavior::RequestStopAndPanic(shutdown.clone()),
+            behavior: HandlerBehavior::HangFirstThenSucceed,
         };
         let (running, pool) = start_worker(
-            ephemeral.url().to_owned(),
-            Duration::from_secs(10),
+            url,
+            schema,
+            Duration::from_secs(5),
             handler,
             mode,
             WorkerExtras::default(),
         )
         .await;
-        assert!(shutdown.set(running.handle()).is_ok());
-        enqueue(&pool, 30).await;
 
-        let outcome = tokio::time::timeout(Duration::from_secs(15), running.wait_outcome())
+        let first_started = started.notified();
+        tokio::pin!(first_started);
+        first_started.as_mut().enable();
+        enqueue(&pool, 1).await;
+        tokio::time::timeout(Duration::from_secs(10), first_started)
             .await
             .unwrap();
+
+        let done = completed.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        enqueue(&pool, 10).await;
+        tokio::time::timeout(Duration::from_secs(15), done)
+            .await
+            .unwrap();
+
+        assert!(running.shutdown_checked().await.is_err());
+        let outcome = running.wait_outcome().await;
+        match mode {
+            RegistrationMode::Conservative => assert_conservative_skipped(outcome, &pool).await,
+            RegistrationMode::AssumeOwnedCallbacks => assert_assumed_cleaned(outcome, &pool).await,
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    fixture.finish(body).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn conservative_register_in_skips_pool_close_and_classifies_clean_stop_after_earlier_timeout()
+-> Result {
+    run_earlier_timeout_then_clean_stop(RegistrationMode::Conservative).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn assumed_owned_callbacks_closes_pool_and_classifies_clean_stop_after_earlier_timeout()
+-> Result {
+    run_earlier_timeout_then_clean_stop(RegistrationMode::AssumeOwnedCallbacks).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn conservative_register_in_with_active_periodic_support_escalates_and_fails() -> Result {
+    let fixture = SchemaFixture::create().await?;
+    let url = fixture.url.clone();
+    let schema = fixture.schema.clone();
+    let body = tokio::spawn(async move {
+        let started = Arc::new(Notify::new());
+        let completed = Arc::new(Notify::new());
+        let handler = ScriptedHandler {
+            started: started.clone(),
+            completed: completed.clone(),
+            invocations: Arc::new(AtomicUsize::new(0)),
+            behavior: HandlerBehavior::HangFirstThenSucceed,
+        };
+        let (running, pool) = start_worker(
+            url,
+            schema,
+            Duration::from_secs(1),
+            handler,
+            RegistrationMode::Conservative,
+            WorkerExtras {
+                drain_observed: None,
+                periodic_support: true,
+            },
+        )
+        .await;
+
+        let first_started = started.notified();
+        tokio::pin!(first_started);
+        first_started.as_mut().enable();
+        enqueue(&pool, 1).await;
+        tokio::time::timeout(Duration::from_secs(10), first_started)
+            .await
+            .unwrap();
+
+        let done = completed.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        enqueue(&pool, 10).await;
+        tokio::time::timeout(Duration::from_secs(15), done)
+            .await
+            .unwrap();
+
+        let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) =
+            running.shutdown_outcome().await
+        else {
+            panic!(
+                "active SupportThroughDrain under conservative register_in must escalate and fail"
+            );
+        };
+        assert!(report.forced_cancellation);
+        assert!(!pool.is_closed());
+        assert_eq!(report.cleanup.skipped.len(), 1);
+        assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
+        pool.close().await;
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    fixture.finish(body).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn callback_interrupted_during_stop_still_skips_pool_close_with_assumed_owned_callbacks()
+-> Result {
+    let fixture = SchemaFixture::create().await?;
+    let url = fixture.url.clone();
+    let schema = fixture.schema.clone();
+    let body = tokio::spawn(async move {
+        let started = Arc::new(Notify::new());
+        let release_panic = Arc::new(Notify::new());
+        let drain_observed = Arc::new(Notify::new());
+        let handler = ScriptedHandler {
+            started: started.clone(),
+            completed: Arc::new(Notify::new()),
+            invocations: Arc::new(AtomicUsize::new(0)),
+            behavior: HandlerBehavior::WaitThenPanic(release_panic.clone()),
+        };
+        let (running, pool) = start_worker(
+            url,
+            schema,
+            Duration::from_secs(10),
+            handler,
+            RegistrationMode::AssumeOwnedCallbacks,
+            WorkerExtras {
+                drain_observed: Some(drain_observed.clone()),
+                periodic_support: false,
+            },
+        )
+        .await;
+
+        let entered = started.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        enqueue(&pool, 30).await;
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .unwrap();
+
+        let draining = drain_observed.notified();
+        tokio::pin!(draining);
+        draining.as_mut().enable();
+        running.handle().request();
+        tokio::time::timeout(Duration::from_secs(5), draining)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        release_panic.notify_waiters();
+
+        let outcome = running.wait_outcome().await;
         assert_stop_time_callback_skipped(outcome, &pool).await;
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    fixture.finish(body).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn same_poll_stop_request_and_handler_panic_skips_pool_close_in_both_modes() -> Result {
+    for mode in [
+        RegistrationMode::Conservative,
+        RegistrationMode::AssumeOwnedCallbacks,
+    ] {
+        let fixture = SchemaFixture::create().await?;
+        let url = fixture.url.clone();
+        let schema = fixture.schema.clone();
+        let body: Result = async move {
+            let shutdown = Arc::new(OnceLock::new());
+            let handler = ScriptedHandler {
+                started: Arc::new(Notify::new()),
+                completed: Arc::new(Notify::new()),
+                invocations: Arc::new(AtomicUsize::new(0)),
+                behavior: HandlerBehavior::RequestStopAndPanic(shutdown.clone()),
+            };
+            let (running, pool) = start_worker(
+                url,
+                schema,
+                Duration::from_secs(10),
+                handler,
+                mode,
+                WorkerExtras::default(),
+            )
+            .await;
+            assert!(shutdown.set(running.handle()).is_ok());
+            enqueue(&pool, 30).await;
+
+            let outcome = tokio::time::timeout(Duration::from_secs(15), running.wait_outcome())
+                .await
+                .unwrap();
+            assert_stop_time_callback_skipped(outcome, &pool).await;
+            Ok(())
+        }
+        .await;
+        fixture.finish(body).await?;
     }
-    ephemeral.teardown().await.unwrap();
+    Ok(())
 }

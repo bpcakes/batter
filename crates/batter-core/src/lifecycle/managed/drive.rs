@@ -139,6 +139,15 @@ async fn drive(
         .await;
     }
     settlement.destroy(&mut outcome);
+    if let Some(latest_at) = outcome
+        .settlement
+        .as_ref()
+        .and_then(|report| report.disposition().latest_prior_interruption_at())
+    {
+        coordinator
+            .shared
+            .record_managed_prior_interruption(latest_at);
+    }
     drop(publication.send_replace(outcome));
 }
 

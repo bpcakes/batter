@@ -559,7 +559,10 @@ Option 1 gives consumers one exhaustive library enum,
 `ServiceOutcome::shutdown_outcome`):
 
 - `Clean(ShutdownSuccess)` when every component and finalizer succeeded with no
-  retained historical interruptions;
+  retained historical interruptions (a component awaiting
+  `ShutdownSignal::cancelled()` and exiting cooperatively within the
+  cancellation allowance still yields `Clean`; check `report.forced_cancellation`
+  when drain-budget compliance itself matters);
 - `CleanedUpAfterEarlierInterruptions(CleanedUpAfterEarlierInterruptions)` when
   the stop itself was requested without forced cancellation, settled
   cooperatively and ran every registered finalizer cleanly under an explicit
@@ -570,9 +573,10 @@ Option 1 gives consumers one exhaustive library enum,
   cooperatively, no sibling task failed, and dependency cleanup was
   conservatively skipped solely because earlier callback interruptions
   disqualified it;
-- `Failed(ShutdownFailure)` for every non-requested cause, forced cancellation,
-  active stop failure, unjoined or aborted task, cleanup failure or coordinator
-  join error.
+- `Failed(ShutdownFailure)` for every non-requested cause, forced cancellation
+  when retained earlier interruptions would otherwise select an
+  earlier-interruption witness, active stop failure, unjoined or aborted task,
+  cleanup failure or coordinator join error.
 
 Keeping `CleanedUpAfterEarlierInterruptions` and
 `CleanupSkippedAfterEarlierInterruptions` as distinct variants prevents one
@@ -597,8 +601,9 @@ pair and lost historical-interruption counts) to one exhaustive
 pair, and `ManagedObserver` plus `managed::freeze` reconcile `latest_at` /
 `latest_prior_interruption_at` against the coordinator's final earliest stop
 clock across all managed components so a component that settled early against
-a later timestamp still downgrades to `Unsettled` if a peer component reveals
-stop began at or before its interruption. A managed component that initialized
+a later timestamp still downgrades to `Unsettled` and closes `ProcessScope`
+descendant and ordinary periodic admission if a peer component reveals stop
+began at or before its interruption. A managed component that initialized
 and settled into one of the three clean-stop dispositions returns
 `Ok(ComponentExit::managed())` (`TaskOutcome::Stopped`) from its direct wrapper
 task, so active `ProcessScope` child admission stays open during drain and
@@ -622,9 +627,10 @@ records the enclosing parent stop timestamp inside one explicit
 `ShutdownRequest` state, and `TaskRegistry` samples `Instant::now()` under its
 state mutex and reconciles any callback interruption or best-effort abort
 recorded at or after that timestamp into stop-time failures before report
-construction, reporting `truncated_stop_interruptions()` explicitly rather than
-counting evicted boundary interruptions as historical if the bounded
-pre-forwarding ring wraps. `classify_assuming_owned_callbacks` produces
+construction, exposing `RuntimeShutdownReport::callback_history()`
+(`RuntimeCallbackHistory::None`, `Exact`, or `UncertainBoundary` with proven
+inclusive bounds when three or more evicted entries span the stop boundary)
+rather than fabricating exact counts or timestamps after mixed ring eviction. `classify_assuming_owned_callbacks` produces
 `RuntimeSettlement::StoppedWithFailures` carrying a genuine
 `RuntimeShutdownCleanupPermit` and
 `RuntimeShutdownFailure::EarlierCallbackInterruptions { count }` only when prior

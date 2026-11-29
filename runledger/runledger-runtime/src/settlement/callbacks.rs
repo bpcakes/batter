@@ -7,17 +7,109 @@ use tokio::time::Instant;
 
 pub(crate) const MAX_RECENT_PRIOR_RECORDS: usize = 64;
 
+/// Pre-forwarding callback and best-effort-abort interruption accounting after
+/// reconciling any enclosing process stop clock.
+///
+/// ```no_run
+/// use runledger_runtime::{RuntimeCallbackHistory, RuntimeShutdownReport};
+///
+/// fn has_uncertain_eviction(report: &RuntimeShutdownReport) -> bool {
+///     matches!(
+///         report.callback_history(),
+///         RuntimeCallbackHistory::UncertainBoundary { .. }
+///     )
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeCallbackHistory {
+    /// Zero interruptions occurred before shutdown; `truncated_during_stop`
+    /// records any stop-time interruptions evicted from the 64-entry ring before
+    /// an enclosing stop clock arrived.
+    None {
+        /// Exact count of stop-time interruptions evicted from the ring.
+        truncated_during_stop: u64,
+    },
+    /// Exact nonzero historical count and latest pre-stop timestamp;
+    /// `truncated_during_stop` records any stop-time interruptions evicted from
+    /// the ring before an enclosing stop clock arrived.
+    Exact {
+        /// Exact count of interruptions strictly before shutdown began.
+        prior_count: NonZeroU64,
+        /// Monotonic timestamp of the most recent pre-stop interruption.
+        latest_prior_at: Instant,
+        /// Exact count of stop-time interruptions evicted from the ring.
+        truncated_during_stop: u64,
+    },
+    /// Three or more evicted entries spanned an enclosing stop timestamp before
+    /// that clock arrived, so the exact split between historical and stop-time
+    /// evictions (and the latest pre-stop timestamp) cannot be recovered.
+    UncertainBoundary {
+        /// Proven inclusive lower bound on historical interruptions (`>= 1`).
+        min_prior_count: NonZeroU64,
+        /// Proven inclusive upper bound on historical interruptions (`> min_prior_count`).
+        max_prior_count: NonZeroU64,
+        /// Proven inclusive lower bound on evicted stop-time interruptions (`>= 1`).
+        min_truncated_during_stop: NonZeroU64,
+        /// Proven inclusive upper bound on evicted stop-time interruptions (`> min_truncated_during_stop`).
+        max_truncated_during_stop: NonZeroU64,
+    },
+}
+
+impl Default for RuntimeCallbackHistory {
+    fn default() -> Self {
+        Self::None {
+            truncated_during_stop: 0,
+        }
+    }
+}
+
+impl RuntimeCallbackHistory {
+    #[must_use]
+    pub(crate) const fn min_prior_count(self) -> u64 {
+        match self {
+            Self::None { .. } => 0,
+            Self::Exact { prior_count, .. } => prior_count.get(),
+            Self::UncertainBoundary {
+                min_prior_count, ..
+            } => min_prior_count.get(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn exact_latest_prior_at(self) -> Option<Instant> {
+        match self {
+            Self::Exact {
+                latest_prior_at, ..
+            } => Some(latest_prior_at),
+            Self::None { .. } | Self::UncertainBoundary { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn has_truncated_during_stop(self) -> bool {
+        match self {
+            Self::None {
+                truncated_during_stop,
+            }
+            | Self::Exact {
+                truncated_during_stop,
+                ..
+            } => truncated_during_stop > 0,
+            Self::UncertainBoundary { .. } => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PriorInterruptions {
-    pub(crate) count: NonZeroU64,
-    pub(crate) latest_at: Instant,
+struct PriorInterruptions {
+    count: NonZeroU64,
+    latest_at: Instant,
 }
 
 #[derive(Default)]
 pub(crate) struct CallbackObservations {
     pub(crate) callback_failures: Vec<RuntimeCallbackFailure>,
-    pub(crate) prior: Option<PriorInterruptions>,
-    pub(crate) truncated_stop_interruptions: u64,
+    pub(crate) history: RuntimeCallbackHistory,
 }
 
 #[derive(Clone, Copy)]
@@ -25,6 +117,92 @@ struct EvictedWindow {
     count: NonZeroU64,
     earliest_at: Instant,
     latest_at: Instant,
+}
+
+enum RingAccounting {
+    Exact {
+        prior: Option<PriorInterruptions>,
+        truncated_during_stop: u64,
+    },
+    UncertainBoundary {
+        min_prior: NonZeroU64,
+        max_prior: NonZeroU64,
+        min_truncated_during_stop: NonZeroU64,
+        max_truncated_during_stop: NonZeroU64,
+    },
+}
+
+impl RingAccounting {
+    fn prior_bounds(&self) -> (u64, u64) {
+        match self {
+            Self::Exact { prior, .. } => {
+                let count = prior.map_or(0, |prior| prior.count.get());
+                (count, count)
+            }
+            Self::UncertainBoundary {
+                min_prior,
+                max_prior,
+                ..
+            } => (min_prior.get(), max_prior.get()),
+        }
+    }
+
+    fn truncated_bounds(&self) -> (u64, u64) {
+        match self {
+            Self::Exact {
+                truncated_during_stop,
+                ..
+            } => (*truncated_during_stop, *truncated_during_stop),
+            Self::UncertainBoundary {
+                min_truncated_during_stop,
+                max_truncated_during_stop,
+                ..
+            } => (
+                min_truncated_during_stop.get(),
+                max_truncated_during_stop.get(),
+            ),
+        }
+    }
+
+    fn combine(self, other: Self) -> RuntimeCallbackHistory {
+        if let (
+            Self::Exact {
+                prior: first,
+                truncated_during_stop: first_trunc,
+            },
+            Self::Exact {
+                prior: second,
+                truncated_during_stop: second_trunc,
+            },
+        ) = (&self, &other)
+        {
+            let truncated_during_stop = first_trunc.saturating_add(*second_trunc);
+            return match merge_prior(*first, *second) {
+                None => RuntimeCallbackHistory::None {
+                    truncated_during_stop,
+                },
+                Some(prior) => RuntimeCallbackHistory::Exact {
+                    prior_count: prior.count,
+                    latest_prior_at: prior.latest_at,
+                    truncated_during_stop,
+                },
+            };
+        }
+        let (min_p1, max_p1) = self.prior_bounds();
+        let (min_p2, max_p2) = other.prior_bounds();
+        let (min_t1, max_t1) = self.truncated_bounds();
+        let (min_t2, max_t2) = other.truncated_bounds();
+        RuntimeCallbackHistory::UncertainBoundary {
+            min_prior_count: NonZeroU64::new(min_p1.saturating_add(min_p2))
+                .expect("uncertain boundary retains >= 1 prior interruption"),
+            max_prior_count: NonZeroU64::new(max_p1.saturating_add(max_p2))
+                .expect("uncertain boundary retains >= 2 upper-bound prior interruptions"),
+            min_truncated_during_stop: NonZeroU64::new(min_t1.saturating_add(min_t2))
+                .expect("uncertain boundary retains >= 1 truncated stop interruption"),
+            max_truncated_during_stop: NonZeroU64::new(max_t1.saturating_add(max_t2))
+                .expect("uncertain boundary retains >= 2 upper-bound truncated stop interruptions"),
+        }
+    }
 }
 
 struct PriorRing<T> {
@@ -43,8 +221,7 @@ impl<T> Default for PriorRing<T> {
 
 struct ReconciledRing<T> {
     promoted: Vec<T>,
-    prior: Option<PriorInterruptions>,
-    truncated_stop_interruptions: u64,
+    accounting: RingAccounting,
 }
 
 impl<T: Clone> PriorRing<T> {
@@ -94,8 +271,10 @@ impl<T: Clone> PriorRing<T> {
             });
             return ReconciledRing {
                 promoted: Vec::new(),
-                prior,
-                truncated_stop_interruptions: 0,
+                accounting: RingAccounting::Exact {
+                    prior,
+                    truncated_during_stop: 0,
+                },
             };
         };
 
@@ -111,33 +290,49 @@ impl<T: Clone> PriorRing<T> {
             }
         }
 
-        let (prior, truncated_stop_interruptions) = match self.evicted {
-            None => (
-                NonZeroU64::new(retained_prior_count).map(|count| PriorInterruptions {
+        let accounting = match self.evicted {
+            None => RingAccounting::Exact {
+                prior: NonZeroU64::new(retained_prior_count).map(|count| PriorInterruptions {
                     count,
                     latest_at: retained_prior_latest.expect("nonzero prior count has timestamp"),
                 }),
-                0,
-            ),
-            Some(window) if window.latest_at < started => {
-                let count = window.count.saturating_add(retained_prior_count);
-                let latest_at = retained_prior_latest.unwrap_or(window.latest_at);
-                (Some(PriorInterruptions { count, latest_at }), 0)
-            }
-            Some(window) if window.earliest_at >= started => (None, window.count.get()),
-            Some(window) => (
-                Some(PriorInterruptions {
+                truncated_during_stop: 0,
+            },
+            Some(window) if window.latest_at < started => RingAccounting::Exact {
+                prior: Some(PriorInterruptions {
+                    count: window.count.saturating_add(retained_prior_count),
+                    latest_at: retained_prior_latest.unwrap_or(window.latest_at),
+                }),
+                truncated_during_stop: 0,
+            },
+            Some(window) if window.earliest_at >= started => RingAccounting::Exact {
+                prior: None,
+                truncated_during_stop: window.count.get(),
+            },
+            // Exactly two evicted records (`earliest_at < started <= latest_at`)
+            // leave one historical record at `earliest_at` and one stop-time record.
+            Some(window) if window.count.get() == 2 => RingAccounting::Exact {
+                prior: Some(PriorInterruptions {
                     count: NonZeroU64::MIN,
                     latest_at: window.earliest_at,
                 }),
-                window.count.get().saturating_sub(1),
-            ),
+                truncated_during_stop: 1,
+            },
+            Some(window) => {
+                let upper =
+                    NonZeroU64::new(window.count.get() - 1).expect("mixed window has >= 3 entries");
+                RingAccounting::UncertainBoundary {
+                    min_prior: NonZeroU64::MIN,
+                    max_prior: upper,
+                    min_truncated_during_stop: NonZeroU64::MIN,
+                    max_truncated_during_stop: upper,
+                }
+            }
         };
 
         ReconciledRing {
             promoted,
-            prior,
-            truncated_stop_interruptions,
+            accounting,
         }
     }
 }
@@ -208,10 +403,7 @@ impl CallbackHistory {
             descendants,
             CallbackObservations {
                 callback_failures,
-                prior: merge_prior(callbacks.prior, aborts.prior),
-                truncated_stop_interruptions: callbacks
-                    .truncated_stop_interruptions
-                    .saturating_add(aborts.truncated_stop_interruptions),
+                history: callbacks.accounting.combine(aborts.accounting),
             },
         )
     }

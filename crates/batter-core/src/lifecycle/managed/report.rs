@@ -62,33 +62,32 @@ impl ManagedDisposition {
         )
     }
 
+    /// Most recent historical callback-interruption timestamp retained by this
+    /// disposition, when present.
+    #[must_use]
+    pub(crate) const fn latest_prior_interruption_at(self) -> Option<Instant> {
+        match self {
+            Self::CleanupPermittedAfterEarlierInterruptions { latest_at, .. }
+            | Self::CleanupSkippedAfterEarlierInterruptions { latest_at, .. } => Some(latest_at),
+            Self::FailedWithCleanupPermitted {
+                latest_prior_interruption_at,
+            } => latest_prior_interruption_at,
+            Self::Clean | Self::Unsettled => None,
+        }
+    }
+
     /// Reclassify retained prior-interruption timing against an enclosing
     /// process stop timestamp. Any interruption at or after `stop_started`
     /// overlapped process shutdown and downgrades to [`Self::Unsettled`].
     #[must_use]
     pub fn reconcile_stop_clock(self, stop_started: Instant) -> Self {
-        match self {
-            Self::Clean | Self::Unsettled => self,
-            Self::CleanupPermittedAfterEarlierInterruptions { latest_at, .. }
-            | Self::CleanupSkippedAfterEarlierInterruptions { latest_at, .. } => {
-                if latest_at >= stop_started {
-                    Self::Unsettled
-                } else {
-                    self
-                }
-            }
-            Self::FailedWithCleanupPermitted {
-                latest_prior_interruption_at: Some(latest_at),
-            } => {
-                if latest_at >= stop_started {
-                    Self::Unsettled
-                } else {
-                    self
-                }
-            }
-            Self::FailedWithCleanupPermitted {
-                latest_prior_interruption_at: None,
-            } => self,
+        if self
+            .latest_prior_interruption_at()
+            .is_some_and(|latest_at| latest_at >= stop_started)
+        {
+            Self::Unsettled
+        } else {
+            self
         }
     }
 

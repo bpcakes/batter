@@ -261,16 +261,48 @@ async fn assumed_owned_callbacks_registration_stays_inert_validated_and_clean_wi
         )
         .unwrap(),
         async move |scope| {
-            register_in_assuming_owned_callbacks(scope, "native", context(), prepare())?;
-            Ok::<(), batter_core::startup::ApplicationError>(())
+            let connect: sqlx::postgres::PgConnectOptions =
+                "postgres://app:unused@127.0.0.1:1/unused"
+                    .parse()
+                    .map_err(batter_core::startup::ApplicationError::from)?;
+            let profile = batter_runledger::PgSessionProfile::new(
+                "app",
+                "app",
+                vec!["public".into()],
+                batter_runledger::PgSessionTimeouts::disabled(),
+            )
+            .map_err(batter_core::startup::ApplicationError::from)?;
+            let profiled = batter_sqlx::pool_in(
+                scope.reserve_cleanup("postgres.pool")?,
+                PgPoolOptions::new().max_connections(1),
+                connect,
+                profile,
+            )
+            .map_err(batter_core::startup::ApplicationError::from)?;
+            let database = batter_runledger::RunledgerDatabase::from_profiled(profiled)
+                .map_err(batter_core::startup::ApplicationError::from)?;
+            let lazy_pool = database.pool().clone();
+            let prepared = runledger_runtime::Supervisor::builder(&lazy_pool, config())
+                .map_err(batter_core::startup::ApplicationError::from)?
+                .with_registry(JobRegistry::new())
+                .disable_scheduler()
+                .disable_reaper()
+                .prepare()
+                .map_err(batter_core::startup::ApplicationError::from)?;
+            register_in_assuming_owned_callbacks(scope, "native", context(), prepared)?;
+            Ok::<sqlx::PgPool, batter_core::startup::ApplicationError>(lazy_pool)
         },
     )
     .start();
-    let running = starting.finish().await.unwrap();
+    let (running, lazy_pool) = starting.finish_with_output().await.unwrap();
     running.status().wait_ready().await.unwrap();
+    assert!(!lazy_pool.is_closed());
     let ShutdownOutcome::Clean(success) = running.shutdown_outcome().await else {
         panic!("interruption-free stop must remain ShutdownOutcome::Clean");
     };
+    assert!(lazy_pool.is_closed());
+    assert_eq!(success.report().cleanup.records.len(), 1);
+    assert_eq!(success.report().cleanup.records[0].name, "postgres.pool");
     let native = success.report().managed[0]
         .outcome
         .settlement

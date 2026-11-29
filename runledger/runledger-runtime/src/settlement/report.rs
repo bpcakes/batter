@@ -1,4 +1,6 @@
-use super::{CallbackObservations, PriorInterruptions, RuntimeTaskRecord, UnsettledRuntimeTask};
+use super::{
+    CallbackObservations, RuntimeCallbackHistory, RuntimeTaskRecord, UnsettledRuntimeTask,
+};
 
 /// A handler, observer or hook interrupted by native timeout, panic or lease
 /// maintenance handling. A completed handler result rejected by deadline or
@@ -258,13 +260,9 @@ pub struct RuntimeShutdownReport {
     observations: RuntimeShutdownObservations,
     /// Callback interruptions observed after stopping began, with every cause retained.
     callback_failures: Vec<RuntimeCallbackFailure>,
-    /// Earlier handler/observer/hook interruption count and latest monotonic
-    /// timestamp. This count never expires and permanently disqualifies
-    /// cooperative cleanup on [`Self::classify`].
-    prior_interruptions: Option<PriorInterruptions>,
-    /// Stop-time callback or best-effort-abort interruptions evicted from the
-    /// bounded pre-forwarding ring before an enclosing stop timestamp arrived.
-    truncated_stop_interruptions: u64,
+    /// Pre-stop callback and best-effort-abort interruption accounting,
+    /// reconciled against any enclosing process stop clock.
+    callback_history: RuntimeCallbackHistory,
 }
 
 /// Owner-held observations shared by every report path. Requiring the bundle
@@ -319,8 +317,7 @@ impl RuntimeShutdownReport {
             settlement,
             observations,
             callback_failures: callbacks.callback_failures,
-            prior_interruptions: callbacks.prior,
-            truncated_stop_interruptions: callbacks.truncated_stop_interruptions,
+            callback_history: callbacks.history,
         }
     }
 
@@ -341,13 +338,16 @@ impl RuntimeShutdownReport {
             settlement,
             observations,
             callback_failures,
-            prior_interruptions: std::num::NonZeroU64::new(prior_callback_interruptions).map(
-                |count| PriorInterruptions {
-                    count,
-                    latest_at: Instant::now(),
+            callback_history: match std::num::NonZeroU64::new(prior_callback_interruptions) {
+                None => RuntimeCallbackHistory::None {
+                    truncated_during_stop: 0,
                 },
-            ),
-            truncated_stop_interruptions: 0,
+                Some(prior_count) => RuntimeCallbackHistory::Exact {
+                    prior_count,
+                    latest_prior_at: Instant::now(),
+                    truncated_during_stop: 0,
+                },
+            },
         }
     }
 
@@ -428,34 +428,44 @@ impl RuntimeShutdownReport {
         &self.callback_failures
     }
 
-    /// Number of callback interruptions observed before shutdown began.
+    /// Proven lower bound on callback interruptions observed before shutdown
+    /// began; exact unless [`Self::callback_history`] is
+    /// [`RuntimeCallbackHistory::UncertainBoundary`].
     #[must_use]
     pub fn prior_callback_interruptions(&self) -> u64 {
-        self.prior_interruptions
-            .map_or(0, |prior| prior.count.get())
+        self.callback_history.min_prior_count()
     }
 
     /// Monotonic timestamp of the most recent prior callback or best-effort
-    /// descendant-abort interruption, when [`Self::prior_callback_interruptions`]
-    /// is nonzero.
+    /// descendant-abort interruption, when [`Self::callback_history`] is
+    /// [`RuntimeCallbackHistory::Exact`].
     ///
-    /// Enclosing supervisors use this to recheck historical classification if
-    /// another component later reveals an earlier process-wide stop timestamp.
+    /// Returns `None` when no historical interruption occurred or when ring
+    /// eviction spanned an enclosing stop boundary so the latest pre-stop
+    /// timestamp is unrecoverable.
     #[must_use]
     pub fn latest_prior_callback_interruption_at(&self) -> Option<Instant> {
-        self.prior_interruptions.map(|prior| prior.latest_at)
+        self.callback_history.exact_latest_prior_at()
     }
 
-    /// Stop-time callback or best-effort-abort interruptions evicted from the
-    /// bounded pre-forwarding ring before an enclosing stop timestamp reached
-    /// this supervisor.
+    /// Exhaustive pre-forwarding callback and best-effort-abort history
+    /// accounting, including exact counts or inclusive bounds when ring eviction
+    /// spanned an enclosing stop timestamp.
     ///
-    /// Evicted boundary interruptions are reported here rather than counted in
-    /// [`Self::prior_callback_interruptions`], and always disqualify dependency
-    /// cleanup.
+    /// ```no_run
+    /// use runledger_runtime::{RuntimeCallbackHistory, RuntimeShutdownReport};
+    ///
+    /// fn exact_prior_count(report: &RuntimeShutdownReport) -> Option<u64> {
+    ///     match report.callback_history() {
+    ///         RuntimeCallbackHistory::None { .. } => Some(0),
+    ///         RuntimeCallbackHistory::Exact { prior_count, .. } => Some(prior_count.get()),
+    ///         RuntimeCallbackHistory::UncertainBoundary { .. } => None,
+    ///     }
+    /// }
+    /// ```
     #[must_use]
-    pub fn truncated_stop_interruptions(&self) -> u64 {
-        self.truncated_stop_interruptions
+    pub fn callback_history(&self) -> RuntimeCallbackHistory {
+        self.callback_history
     }
 
     /// Consume this report into the single authoritative shutdown outcome.
@@ -564,7 +574,7 @@ impl RuntimeShutdownReport {
         };
         during_stop
             .or_else(|| {
-                (self.truncated_stop_interruptions > 0).then_some(
+                self.callback_history.has_truncated_during_stop().then_some(
                     RuntimeShutdownFailure::CallbackInterrupted {
                         callback: "truncated_stop_history",
                     },
@@ -664,11 +674,8 @@ impl RuntimeShutdownReport {
     }
 
     fn earlier_callback_failure(&self) -> Option<RuntimeShutdownFailure> {
-        self.prior_interruptions.map(
-            |prior| RuntimeShutdownFailure::EarlierCallbackInterruptions {
-                count: prior.count.get(),
-            },
-        )
+        let count = self.callback_history.min_prior_count();
+        (count > 0).then_some(RuntimeShutdownFailure::EarlierCallbackInterruptions { count })
     }
 
     fn signal_failure(&self) -> Option<RuntimeShutdownFailure> {
@@ -699,10 +706,21 @@ impl RuntimeShutdownReport {
     }
 
     fn permits_cleanup_under(&self, policy: PriorInterruptionsPolicy) -> bool {
-        (matches!(policy, PriorInterruptionsPolicy::AssumeOwnedCallbacks)
-            || self.prior_interruptions.is_none())
+        let history_allows = match self.callback_history {
+            RuntimeCallbackHistory::None {
+                truncated_during_stop,
+            } => truncated_during_stop == 0,
+            RuntimeCallbackHistory::Exact {
+                truncated_during_stop,
+                ..
+            } => {
+                truncated_during_stop == 0
+                    && matches!(policy, PriorInterruptionsPolicy::AssumeOwnedCallbacks)
+            }
+            RuntimeCallbackHistory::UncertainBoundary { .. } => false,
+        };
+        history_allows
             && self.callback_failures.is_empty()
-            && self.truncated_stop_interruptions == 0
             && self.signal_panic().is_none()
             && matches!(
                 self.settlement,
@@ -734,10 +752,7 @@ impl std::fmt::Debug for RuntimeShutdownReport {
                 "prior_callback_interruptions",
                 &self.prior_callback_interruptions(),
             )
-            .field(
-                "truncated_stop_interruptions",
-                &self.truncated_stop_interruptions,
-            )
+            .field("callback_history", &self.callback_history)
             .finish()
     }
 }

@@ -28,9 +28,10 @@ All notable changes to this workspace are documented here.
   failure rather than counted in `prior_callback_interruptions()`, expose
   `RuntimeShutdownReport::latest_prior_callback_interruption_at()` for late
   process-wide clock tightening, and expose
-  `RuntimeShutdownReport::truncated_stop_interruptions()` when the bounded
-  pre-forwarding ring wraps across the stop boundary rather than presenting
-  evicted boundary interruptions as historical (`batter-32o6`).
+  `RuntimeShutdownReport::callback_history() -> RuntimeCallbackHistory`
+  (`None`, `Exact`, or `UncertainBoundary` with proven inclusive bounds when
+  three or more evicted entries span the stop timestamp) rather than fabricating
+  exact counts or timestamps after mixed ring eviction (`batter-32o6`).
 - **Breaking:** `RuntimeShutdownReport::failure()` now orders a drain-time
   `LoopJoin`, `DescendantJoin`, or `SignalPanicked` ahead of
   `RuntimeShutdownFailure::EarlierCallbackInterruptions` when `cause()` is

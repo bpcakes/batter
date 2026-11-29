@@ -23,7 +23,8 @@ mod callbacks;
 mod report;
 mod task_set;
 use callbacks::CallbackHistory;
-pub(crate) use callbacks::{CallbackObservations, PriorInterruptions};
+pub(crate) use callbacks::CallbackObservations;
+pub use callbacks::RuntimeCallbackHistory;
 pub(crate) use report::RuntimeShutdownObservations;
 pub use report::{
     RuntimeCallbackFailure, RuntimeCleanSettlement, RuntimeLoopRecord, RuntimeSettlement,
