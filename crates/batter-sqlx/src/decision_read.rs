@@ -1,31 +1,53 @@
 //! One autocommitted decision statement on a connection retired for every outcome.
 use crate::{
-    PgLease, PgNativeQuery, SendFuture, SqlxFailure,
+    PgLease, PgNativeQuery, PgProfiledPool, SendFuture, SqlxFailure,
     pooled_query::{Execute, FetchAll, FetchOne, FetchOptional, NativeCall},
 };
 use batter_core::{
     ConfigurationError,
     operation::{Interruption, OperationContext, OperationError},
 };
-use sqlx::{PgPool, postgres::PgQueryResult};
+use sqlx::postgres::PgQueryResult;
 use std::{error::Error, fmt, sync::Mutex, time::Duration};
 
 /// The canonical read for a last decision before an irreversible external
 /// effect: one autocommitted statement on a connection that is retired for
 /// every outcome, with nothing awaited after its result.
 ///
-/// [`Self::within`] derives one parent-clamped budget that bounds acquisition
-/// and the statement together. Each fetch method consumes the read and takes
-/// exactly one sealed [`PgNativeQuery`] value (SQLx `Query`, `Map` or
-/// `QueryScalar`), which SQLx always sends through the extended query protocol:
-/// one SQL command per statement. The read adds no `BEGIN`, savepoint or
-/// validation statement before or after it. In the poll that observes the
-/// statement's result, the connection is detached from the pool and dropped,
-/// and the result is returned: the connection never returns to the pool, no
-/// normalization handshake runs and nothing is awaited after the result.
-/// Acquisition work (SQLx's idle-connection ping, a profiled pool's checks)
-/// and SQLx's own statement preparation, including catalog lookups for custom
-/// types it has not cached, precede the statement; nothing follows it.
+/// [`Self::within`] takes a [`PgProfiledPool`] and derives one parent-clamped
+/// budget that bounds acquisition and the statement together. Each fetch
+/// method consumes the read and takes exactly one sealed [`PgNativeQuery`]
+/// value (SQLx `Query`, `Map` or `QueryScalar`), which SQLx always sends through
+/// the extended query protocol: one SQL command per statement. The read adds no
+/// `BEGIN`, savepoint or validation statement around it. In the poll that
+/// observes the statement's result, the connection is detached from the pool
+/// and dropped, and the result is returned: the connection never returns to
+/// the pool, no normalization handshake runs and nothing is awaited after the
+/// result. Acquisition (the pool's reset and profile checks, and SQLx's
+/// idle-connection ping when enabled) and SQLx's own statement preparation,
+/// including catalog lookups for custom types it has not cached, precede the
+/// statement; nothing follows it.
+///
+/// The statement starts in a session with no open transaction, under the
+/// pool's verified [`crate::PgSessionProfile`]. The read acquires only through
+/// a profiled pool, whose three library-owned SQLx hooks own every way a
+/// session reaches it (its constructors replace any caller hooks):
+///
+/// - a new connection runs `after_connect` before acquisition returns it:
+///   `ROLLBACK`, statement-cache clear, `DISCARD ALL`, `SET ROLE`, the declared
+///   settings and one verification;
+/// - an idle connection was admitted to the idle queue only after
+///   `after_release` ran that same reset and verification on the returned
+///   checkout, or after `after_connect` when SQLx opened it to keep
+///   `min_connections`; acquisition then runs `before_acquire`, which
+///   verifies the profile again.
+///
+/// A transaction that earlier work left open on the pool, raw `BEGIN`
+/// included, was therefore rolled back before its session became idle, and a
+/// failed hook discards the session instead. A plain [`sqlx::PgPool`] has no
+/// such owner: SQLx's release ping does not end a raw transaction, so a
+/// statement there could run inside it, and a write that `Ok` reported could
+/// roll back at retirement. The read does not accept one.
 ///
 /// Precedence: a result observed by the poll that completes the statement is
 /// returned even when cancellation or the deadline arrives during that poll,
@@ -61,15 +83,10 @@ use std::{error::Error, fmt, sync::Mutex, time::Duration};
 /// the server is still running nor proves that it stopped, and no outcome
 /// authorizes a retry.
 ///
-/// Pass a [`crate::PgProfiledPool`]'s [`pool`](crate::PgProfiledPool::pool) to
-/// run the statement under its declared profile: that pool's library-owned
-/// hooks verify an idle session at acquisition, or reset, apply and verify a
-/// new one when it connects, before this read sends its statement. On an
-/// unprofiled pool it runs under whatever session state that pool hands out,
-/// as [`crate::PgQueryHandle`] does. The implicit transaction closes at the
-/// statement's own `Sync`, before the server waits for another message, so a
-/// server `idle_in_transaction_session_timeout` has no idle transaction to end;
-/// `statement_timeout` and `transaction_timeout` still bound the statement.
+/// The implicit transaction closes at the statement's own `Sync`, before the
+/// server waits for another message, so a server
+/// `idle_in_transaction_session_timeout` has no idle transaction to end; the
+/// profile's `statement_timeout` and `transaction_timeout` still bound it.
 ///
 /// The name states the purpose. The disposition is that of
 /// [`PgLease::with_retiring_connection`] and the fetch vocabulary that of
@@ -82,9 +99,8 @@ use std::{error::Error, fmt, sync::Mutex, time::Duration};
 /// # async fn send_request() {}
 /// # async fn example(database: &PgProfiledPool, context: &OperationContext, id: i64)
 /// # -> Result<(), Box<dyn std::error::Error>> {
-/// let decision = PgDecisionRead::within(
-///     database.pool(), context, Duration::from_millis(500), "request.decide",
-/// )?;
+/// let decision =
+///     PgDecisionRead::within(database, context, Duration::from_millis(500), "request.decide")?;
 /// let pending: bool = decision
 ///     .fetch_one(
 ///         sqlx::query_scalar("SELECT state = 'pending' FROM requests WHERE id = $1").bind(id),
@@ -95,6 +111,17 @@ use std::{error::Error, fmt, sync::Mutex, time::Duration};
 ///     send_request().await;
 /// }
 /// # Ok(()) }
+/// ```
+///
+/// A plain pool, whose returned sessions may still hold a transaction, is not
+/// accepted:
+///
+/// ```compile_fail,E0308
+/// fn plain(pool: &sqlx::PgPool, context: &batter_core::operation::OperationContext) {
+///     let _ = batter_sqlx::PgDecisionRead::within(
+///         pool, context, std::time::Duration::from_secs(1), "plain",
+///     );
+/// }
 /// ```
 ///
 /// The read takes a query value, never a closure over a session:
@@ -144,13 +171,14 @@ use std::{error::Error, fmt, sync::Mutex, time::Duration};
 /// ```
 #[must_use = "a decision read sends nothing until one consuming fetch method is awaited"]
 pub struct PgDecisionRead<'pool> {
-    pool: &'pool PgPool,
+    database: &'pool PgProfiledPool,
     context: OperationContext,
     operation: &'static str,
 }
 
 impl<'pool> PgDecisionRead<'pool> {
-    /// Select a positive budget, clamped to the parent's deadline, for one decision.
+    /// Select a profiled pool and a positive budget, clamped to the parent's
+    /// deadline, for one decision.
     ///
     /// Acquisition and the statement share that absolute deadline and the
     /// parent's cancellation, as with [`crate::PgQueryHandle::within`]. A zero
@@ -158,13 +186,13 @@ impl<'pool> PgDecisionRead<'pool> {
     /// Construction and an unpolled fetch acquire nothing; the budget starts
     /// now, so derive the read just before the decision it bounds.
     pub fn within(
-        pool: &'pool PgPool,
+        database: &'pool PgProfiledPool,
         parent: &OperationContext,
         maximum: Duration,
         operation: &'static str,
     ) -> Result<Self, ConfigurationError> {
         Ok(Self {
-            pool,
+            database,
             context: parent.child(maximum)?.into_context(),
             operation,
         })
@@ -193,7 +221,7 @@ impl<'pool> PgDecisionRead<'pool> {
     /// #     context: &batter_core::operation::OperationContext, batch: i64)
     /// # -> Result<Vec<i64>, Box<dyn std::error::Error>> {
     /// let decision = batter_sqlx::PgDecisionRead::within(
-    ///     database.pool(), context, std::time::Duration::from_millis(500), "batch.decide",
+    ///     database, context, std::time::Duration::from_millis(500), "batch.decide",
     /// )?;
     /// let pending: Vec<i64> = decision
     ///     .fetch_all(
@@ -221,7 +249,7 @@ impl<'pool> PgDecisionRead<'pool> {
     /// #     context: &batter_core::operation::OperationContext, id: i64)
     /// # -> Result<bool, Box<dyn std::error::Error>> {
     /// let decision = batter_sqlx::PgDecisionRead::within(
-    ///     database.pool(), context, std::time::Duration::from_millis(500), "request.claim",
+    ///     database, context, std::time::Duration::from_millis(500), "request.claim",
     /// )?;
     /// let claimed = decision
     ///     .execute(
@@ -255,7 +283,7 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
     call: C,
 ) -> Result<C::Output, PgDecisionError> {
     let PgDecisionRead {
-        pool,
+        database,
         context,
         operation,
     } = read;
@@ -265,7 +293,10 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
     let progress = &reached;
     let boundary = context
         .run(operation, move |_| async move {
-            let connection = crate::acquire(pool).await.map_err(Native::Acquisition)?;
+            // The profiled pool's hooks own the session state acquisition hands out.
+            let connection = crate::acquire(database.pool())
+                .await
+                .map_err(Native::Acquisition)?;
             let mut lease = PgLease {
                 connection: Some(connection),
             };

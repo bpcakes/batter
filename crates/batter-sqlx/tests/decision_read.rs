@@ -1,27 +1,35 @@
 //! Decision reads against a scripted PostgreSQL protocol peer; no database.
 //!
-//! The peer records every frontend message on each connection and how the
-//! connection ended. Each case shows that nothing follows the decision
-//! statement on its session (the transcript ends at the statement's Sync and
-//! the socket closes without Terminate) and that the connection never returns
-//! to the pool (the pool holds nothing at once, and every read opens a new
-//! connection). A pooled-query control on the same peer shows that a
-//! pool-return handshake would appear in the transcript.
+//! Every read runs on the canonical path, a `PgProfiledPool`, and the peer
+//! answers the profile's reset, settings and verification statements as a
+//! session that satisfies it. The peer records every frontend message on each
+//! connection and how the connection ended. Each case shows that the profile
+//! was verified before the decision statement, that nothing follows that
+//! statement on its session (the transcript ends at its Sync and the socket
+//! closes without Terminate), and that the connection never returns to the pool
+//! (the pool holds nothing at once, and every read uses its own connection). A
+//! pooled-query control on the same peer shows that a pool-return handshake
+//! would appear in the transcript.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
 #[path = "decision_read/peer.rs"]
 mod peer;
+#[path = "decision_read/protocol.rs"]
+mod protocol;
 
 use batter_core::operation::{Interruption, OperationContext, OperationOwner, RootDeadline};
-use batter_sqlx::{FailureClass, PgDecisionError, PgDecisionRead, PgDecisionStage, PgQueryHandle};
-use peer::{End, Frontend, MARKER, Peer, Script};
+use batter_sqlx::{
+    FailureClass, PgDecisionError, PgDecisionRead, PgDecisionStage, PgProfiledPool, PgQueryHandle,
+};
+use peer::{End, MARKER, OBSERVE, Peer, Script};
+use protocol::{Frontend, VALIDATION};
 use sqlx::{
-    PgPool, Postgres, Row,
+    Postgres, Row,
     postgres::{PgArguments, PgRow},
     query::QueryScalar,
 };
-use std::{error::Error, fmt::Debug, future::Future, pin::pin, time::Duration};
+use std::{error::Error, fmt::Debug, future::Future, pin::Pin, pin::pin, time::Duration};
 
 const SQL: &str = "SELECT 42::bigint AS decision";
 const BUDGET: Duration = Duration::from_secs(5);
@@ -30,14 +38,16 @@ fn query() -> QueryScalar<'static, Postgres, i64, PgArguments> {
     sqlx::query_scalar(SQL)
 }
 
-fn read<'pool>(pool: &'pool PgPool, parent: &OperationContext) -> PgDecisionRead<'pool> {
-    PgDecisionRead::within(pool, parent, BUDGET, "decision.test").unwrap()
+fn read<'pool>(
+    database: &'pool PgProfiledPool,
+    parent: &OperationContext,
+) -> PgDecisionRead<'pool> {
+    PgDecisionRead::within(database, parent, BUDGET, "decision.test").unwrap()
 }
 
 /// Every frontend message SQLx sends for one first-time prepared statement.
 fn statement() -> Vec<Frontend> {
     vec![
-        Frontend::Startup,
         Frontend::Parse(SQL.into()),
         Frontend::Describe,
         Frontend::Sync,
@@ -48,15 +58,28 @@ fn statement() -> Vec<Frontend> {
     ]
 }
 
+fn sent_statement(messages: &[Frontend]) -> bool {
+    messages.ends_with(&statement())
+}
+
 /// The pool holds nothing as soon as the read returns, and connection `index`
-/// received the statement and nothing after it before its socket closed.
-async fn retired_after_statement(peer: &Peer, pool: &PgPool, index: usize) {
-    assert_eq!(pool.size(), 0, "the connection never returns to the pool");
-    let transcript = peer.ended(index).await;
+/// verified the profile, then received the decision statement and nothing
+/// after it before its socket closed.
+async fn retired_after_statement(peer: &Peer, database: &PgProfiledPool, index: usize) {
     assert_eq!(
-        transcript.messages,
-        statement(),
-        "nothing follows the statement"
+        database.pool().size(),
+        0,
+        "the connection never returns to the pool"
+    );
+    let transcript = peer.ended(index).await;
+    let messages = &transcript.messages;
+    assert!(sent_statement(messages), "nothing follows: {messages:?}");
+    let setup = &messages[..messages.len() - statement().len()];
+    let verification = Frontend::Parse(VALIDATION.into());
+    assert!(setup.contains(&verification), "profile verified first");
+    assert!(
+        !setup.contains(&Frontend::Parse(SQL.into())),
+        "one statement"
     );
     assert_eq!(
         transcript.end,
@@ -65,17 +88,31 @@ async fn retired_after_statement(peer: &Peer, pool: &PgPool, index: usize) {
     );
 }
 
-/// Poll `read` until connection `index` has recorded `count` messages.
-async fn drive_until<F>(read: std::pin::Pin<&mut F>, peer: &Peer, index: usize, count: usize)
-where
+/// Poll `read` until connection `index` has recorded messages satisfying `done`.
+async fn drive_until<F>(
+    read: Pin<&mut F>,
+    peer: &Peer,
+    index: usize,
+    done: impl Fn(&[Frontend]) -> bool,
+) where
     F: Future,
     F::Output: Debug,
 {
     tokio::select! {
         biased;
-        () = peer.recorded(index, count) => {}
+        () = peer.recorded(index, done) => {}
         result = read => panic!("decision read finished early: {result:?}"),
     }
+}
+
+async fn idle(database: &PgProfiledPool) {
+    tokio::time::timeout(OBSERVE, async {
+        while database.pool().num_idle() != 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 fn interrupted(error: &PgDecisionError, expected: Interruption, at: PgDecisionStage) {
@@ -88,70 +125,98 @@ fn interrupted(error: &PgDecisionError, expected: Interruption, at: PgDecisionSt
 #[tokio::test]
 async fn every_fetch_shape_returns_its_result_and_retires_after_the_statement() {
     let peer = Peer::start(Script::Row(42)).await;
-    let pool = peer.pool();
+    let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let context = owner.context();
-    assert_eq!(read(&pool, context).fetch_one(query()).await.unwrap(), 42);
-    retired_after_statement(&peer, &pool, 0).await;
-    let optional = read(&pool, context).fetch_optional(query()).await.unwrap();
-    assert_eq!(optional, Some(42));
-    retired_after_statement(&peer, &pool, 1).await;
-    assert_eq!(read(&pool, context).fetch_all(query()).await.unwrap(), [42]);
-    retired_after_statement(&peer, &pool, 2).await;
-    let executed = read(&pool, context)
-        .execute(sqlx::query(SQL))
-        .await
-        .unwrap();
-    assert_eq!(executed.rows_affected(), 1);
-    retired_after_statement(&peer, &pool, 3).await;
-    assert_eq!(peer.accepted(), 4, "every read opened its own connection");
+    assert_eq!(
+        read(&database, context).fetch_one(query()).await.unwrap(),
+        42
+    );
+    retired_after_statement(&peer, &database, 0).await;
+    let optional = read(&database, context).fetch_optional(query()).await;
+    assert_eq!(optional.unwrap(), Some(42));
+    retired_after_statement(&peer, &database, 1).await;
+    let all = read(&database, context).fetch_all(query()).await;
+    assert_eq!(all.unwrap(), [42]);
+    retired_after_statement(&peer, &database, 2).await;
+    let executed = read(&database, context).execute(sqlx::query(SQL)).await;
+    assert_eq!(executed.unwrap().rows_affected(), 1);
+    retired_after_statement(&peer, &database, 3).await;
+    assert_eq!(peer.accepted(), 4, "every read used its own connection");
     assert!(
         context.check().is_ok(),
         "completion leaves the parent running"
     );
-    pool.close().await;
+    database.pool().close().await;
 }
 
 #[tokio::test]
 async fn pooled_query_control_records_its_pool_return_handshake() {
     let peer = Peer::start(Script::Row(7)).await;
-    let pool = peer.pool();
+    let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let queries =
-        PgQueryHandle::within(&pool, owner.context(), BUDGET, "decision.control", |e| e).unwrap();
+        PgQueryHandle::within(database.pool(), owner.context(), BUDGET, "control", |e| e).unwrap();
     assert_eq!(queries.fetch_one(query()).await.unwrap(), 7);
-    let mut handshake = statement();
-    handshake.extend([
+    let handshake = [
         Frontend::Query("BEGIN".into()),
         Frontend::Query("ROLLBACK".into()),
-        Frontend::Sync,
-    ]);
-    peer.recorded(0, handshake.len()).await;
-    let transcript = peer.transcript(0);
-    assert_eq!(
-        transcript.messages, handshake,
-        "pool return follows the result"
-    );
-    assert_eq!(transcript.end, End::Open);
-    tokio::time::timeout(BUDGET, async {
-        while pool.num_idle() != 1 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap();
+    ];
+    let after_statement = |messages: &[Frontend]| {
+        let start = messages
+            .iter()
+            .position(|m| *m == Frontend::Parse(SQL.into()));
+        start.is_some_and(|start| messages[start + statement().len()..].starts_with(&handshake))
+    };
+    peer.recorded(0, after_statement).await;
+    assert_eq!(peer.transcript(0).end, End::Open, "returned, not retired");
+    idle(&database).await;
     assert_eq!(queries.fetch_one(query()).await.unwrap(), 7);
     assert_eq!(peer.accepted(), 1, "the returned connection was reused");
-    pool.close().await;
+    database.pool().close().await;
     assert_eq!(peer.ended(0).await.end, End::Terminated);
+}
+
+#[tokio::test]
+async fn a_raw_transaction_returned_to_the_pool_is_rolled_back_before_the_decision() {
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    let mut native = database.pool().acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut *native).await.unwrap();
+    drop(native);
+    idle(&database).await;
+    let owner = OperationOwner::new(BUDGET).unwrap();
+    assert_eq!(
+        read(&database, owner.context())
+            .fetch_one(query())
+            .await
+            .unwrap(),
+        42
+    );
+    retired_after_statement(&peer, &database, 0).await;
+    assert_eq!(
+        peer.accepted(),
+        1,
+        "the decision reused the returned session"
+    );
+    let messages = peer.transcript(0).messages;
+    let begin = messages
+        .iter()
+        .position(|m| *m == Frontend::Query("BEGIN".into()));
+    let decision = messages.len() - statement().len();
+    let reset = &messages[begin.unwrap()..decision];
+    assert!(
+        reset.contains(&Frontend::Query("ROLLBACK".into())),
+        "the release hook rolled the raw transaction back before the decision"
+    );
 }
 
 #[tokio::test]
 async fn native_statement_failure_is_redacted_and_retires() {
     let peer = Peer::start(Script::Error).await;
-    let pool = peer.pool();
+    let database = peer.database();
     let owner = OperationOwner::new(BUDGET).unwrap();
-    let error = read(&pool, owner.context())
+    let error = read(&database, owner.context())
         .fetch_one(query())
         .await
         .unwrap_err();
@@ -172,16 +237,16 @@ async fn native_statement_failure_is_redacted_and_retires() {
         "PostgreSQL decision statement failed PostgreSQL decision statement failed"
     );
     assert!(error.source().is_some());
-    retired_after_statement(&peer, &pool, 0).await;
-    pool.close().await;
+    retired_after_statement(&peer, &database, 0).await;
+    database.pool().close().await;
 }
 
 #[tokio::test]
 async fn acquisition_failures_never_send_the_statement() {
     let peer = Peer::start(Script::RejectLogin).await;
-    let pool = peer.pool();
+    let database = peer.database();
     let owner = OperationOwner::new(BUDGET).unwrap();
-    let error = read(&pool, owner.context())
+    let error = read(&database, owner.context())
         .fetch_one(query())
         .await
         .unwrap_err();
@@ -191,12 +256,12 @@ async fn acquisition_failures_never_send_the_statement() {
     let native = failure.native().as_database_error().unwrap();
     assert_eq!(native.code().as_deref(), Some("28P01"));
     assert!(!format!("{error} {error:?}").contains(MARKER));
-    assert_eq!(pool.size(), 0);
+    assert_eq!(database.pool().size(), 0);
     let transcript = peer.ended(0).await;
     assert_eq!(transcript.messages, [Frontend::Startup]);
     assert_eq!(transcript.end, End::Closed);
-    pool.close().await;
-    let error = read(&pool, owner.context())
+    database.pool().close().await;
+    let error = read(&database, owner.context())
         .fetch_one(query())
         .await
         .unwrap_err();
@@ -210,14 +275,13 @@ async fn acquisition_failures_never_send_the_statement() {
 #[tokio::test]
 async fn interruptions_before_the_read_starts_never_connect() {
     let peer = Peer::start(Script::Row(42)).await;
-    let pool = peer.pool();
+    let database = peer.database();
     let owner = OperationOwner::new(BUDGET).unwrap();
-    assert!(
-        PgDecisionRead::within(&pool, owner.context(), Duration::ZERO, "decision.zero").is_err()
-    );
-    drop(read(&pool, owner.context()).fetch_one(query()));
+    let zero = PgDecisionRead::within(&database, owner.context(), Duration::ZERO, "zero");
+    assert!(zero.is_err());
+    drop(read(&database, owner.context()).fetch_one(query()));
     let expired = OperationOwner::at(RootDeadline::at(tokio::time::Instant::now()));
-    let error = read(&pool, expired.context())
+    let error = read(&database, expired.context())
         .fetch_one(query())
         .await
         .unwrap_err();
@@ -231,7 +295,7 @@ async fn interruptions_before_the_read_starts_never_connect() {
         "PostgreSQL decision read exceeded its deadline before its statement was sent"
     );
     owner.cancel();
-    let error = read(&pool, owner.context())
+    let error = read(&database, owner.context())
         .execute(sqlx::query(SQL))
         .await
         .unwrap_err();
@@ -242,54 +306,63 @@ async fn interruptions_before_the_read_starts_never_connect() {
     );
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(peer.accepted(), 0, "no connection was attempted");
-    assert_eq!(pool.size(), 0);
+    assert_eq!(database.pool().size(), 0);
 }
 
 #[tokio::test]
 async fn interruption_while_acquiring_reports_the_acquisition_stage() {
-    let peer = Peer::start(Script::SilentStartup).await;
-    let pool = peer.pool();
-    let owner = OperationOwner::new(BUDGET).unwrap();
-    let mut pending = pin!(read(&pool, owner.context()).fetch_one(query()));
-    drive_until(pending.as_mut(), &peer, 0, 1).await;
-    owner.cancel();
-    let error = pending.await.unwrap_err();
-    interrupted(
-        &error,
-        Interruption::Cancelled,
-        PgDecisionStage::Acquisition,
-    );
-    assert_eq!(pool.size(), 0);
-    let owner = OperationOwner::new(BUDGET).unwrap();
-    let short = PgDecisionRead::within(
-        &pool,
-        owner.context(),
-        Duration::from_secs(2),
-        "decision.short",
-    );
-    let mut pending = pin!(short.unwrap().fetch_one(query()));
-    drive_until(pending.as_mut(), &peer, 1, 1).await;
-    let error = pending.await.unwrap_err();
-    interrupted(
-        &error,
-        Interruption::DeadlineExceeded,
-        PgDecisionStage::Acquisition,
-    );
-    assert_eq!(pool.size(), 0);
-    for index in 0..2 {
-        let transcript = peer.ended(index).await;
-        assert_eq!(transcript.messages, [Frontend::Startup]);
-        assert_eq!(transcript.end, End::Closed);
+    let started: fn(&[Frontend]) -> bool = |m| m.contains(&Frontend::Startup);
+    let verifying: fn(&[Frontend]) -> bool = |m| {
+        let verification = m
+            .iter()
+            .position(|m| *m == Frontend::Parse(VALIDATION.into()));
+        verification.is_some_and(|start| m[start..].contains(&Frontend::Execute))
+    };
+    // Silent before the greeting, then silent at the profile verification:
+    // both are acquisition, before the decision statement exists.
+    for (script, reached) in [
+        (Script::SilentStartup, started),
+        (Script::SilentVerification, verifying),
+    ] {
+        let peer = Peer::start(script).await;
+        let database = peer.database();
+        let owner = OperationOwner::new(BUDGET).unwrap();
+        let mut pending = pin!(read(&database, owner.context()).fetch_one(query()));
+        drive_until(pending.as_mut(), &peer, 0, reached).await;
+        owner.cancel();
+        let error = pending.await.unwrap_err();
+        interrupted(
+            &error,
+            Interruption::Cancelled,
+            PgDecisionStage::Acquisition,
+        );
+        let owner = OperationOwner::new(BUDGET).unwrap();
+        let short = Duration::from_secs(2);
+        let short = PgDecisionRead::within(&database, owner.context(), short, "short");
+        let mut pending = pin!(short.unwrap().fetch_one(query()));
+        drive_until(pending.as_mut(), &peer, 1, reached).await;
+        let error = pending.await.unwrap_err();
+        interrupted(
+            &error,
+            Interruption::DeadlineExceeded,
+            PgDecisionStage::Acquisition,
+        );
+        assert_eq!(database.pool().size(), 0);
+        for index in 0..2 {
+            let transcript = peer.ended(index).await;
+            assert!(!transcript.messages.contains(&Frontend::Parse(SQL.into())));
+            assert_eq!(transcript.end, End::Closed);
+        }
     }
 }
 
 #[tokio::test]
 async fn interruption_during_the_statement_reports_the_statement_stage() {
     let peer = Peer::start(Script::SilentExecution).await;
-    let pool = peer.pool();
+    let database = peer.database();
     let owner = OperationOwner::new(BUDGET).unwrap();
-    let mut pending = pin!(read(&pool, owner.context()).fetch_one(query()));
-    drive_until(pending.as_mut(), &peer, 0, statement().len()).await;
+    let mut pending = pin!(read(&database, owner.context()).fetch_one(query()));
+    drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
     owner.cancel();
     let error = pending.await.unwrap_err();
     interrupted(&error, Interruption::Cancelled, PgDecisionStage::Statement);
@@ -297,44 +370,39 @@ async fn interruption_during_the_statement_reports_the_statement_stage() {
         error.to_string(),
         "PostgreSQL decision read cancelled after its statement may have been sent"
     );
-    retired_after_statement(&peer, &pool, 0).await;
+    retired_after_statement(&peer, &database, 0).await;
     let owner = OperationOwner::new(BUDGET).unwrap();
     let short = PgDecisionRead::within(
-        &pool,
+        &database,
         owner.context(),
         Duration::from_secs(2),
         "decision.short",
     );
     let mut pending = pin!(short.unwrap().fetch_all(query()));
-    drive_until(pending.as_mut(), &peer, 1, statement().len()).await;
+    drive_until(pending.as_mut(), &peer, 1, sent_statement).await;
     let error = pending.await.unwrap_err();
     interrupted(
         &error,
         Interruption::DeadlineExceeded,
         PgDecisionStage::Statement,
     );
-    retired_after_statement(&peer, &pool, 1).await;
+    retired_after_statement(&peer, &database, 1).await;
 }
 
 #[tokio::test]
 async fn result_observed_in_the_poll_that_cancels_or_expires_is_returned() {
     let peer = Peer::start(Script::Row(42)).await;
-    let pool = peer.pool();
+    let database = peer.database();
     let owner = OperationOwner::new(BUDGET).unwrap();
     let cancelling = sqlx::query(SQL).map(|row: PgRow| {
         // SQLx has observed the whole result; cancel within this same poll.
         owner.cancel();
         row.get::<i64, _>(0)
     });
-    assert_eq!(
-        read(&pool, owner.context())
-            .fetch_one(cancelling)
-            .await
-            .unwrap(),
-        42
-    );
+    let value = read(&database, owner.context()).fetch_one(cancelling).await;
+    assert_eq!(value.unwrap(), 42);
     assert_eq!(owner.context().check(), Err(Interruption::Cancelled));
-    retired_after_statement(&peer, &pool, 0).await;
+    retired_after_statement(&peer, &database, 0).await;
     let owner = OperationOwner::new(Duration::from_secs(2)).unwrap();
     let context = owner.context();
     let deadline = context.deadline().into_std();
@@ -345,25 +413,25 @@ async fn result_observed_in_the_poll_that_cancels_or_expires_is_returned() {
         assert_eq!(context.check(), Err(Interruption::DeadlineExceeded));
         row.get::<i64, _>(0)
     });
-    let within = PgDecisionRead::within(&pool, context, Duration::from_secs(20), "decision.expiry");
+    let within = PgDecisionRead::within(&database, context, Duration::from_secs(20), "expiry");
     assert_eq!(within.unwrap().fetch_one(expiring).await.unwrap(), 42);
-    retired_after_statement(&peer, &pool, 1).await;
+    retired_after_statement(&peer, &database, 1).await;
 }
 
 #[tokio::test]
 async fn interruption_present_when_a_poll_begins_wins_over_an_unread_result() {
     let peer = Peer::start(Script::Withheld(42)).await;
-    let pool = peer.pool();
+    let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(2)).unwrap();
     let deadline = owner.context().deadline();
     let within = PgDecisionRead::within(
-        &pool,
+        &database,
         owner.context(),
         Duration::from_secs(20),
-        "decision.unread",
+        "unread",
     );
     let mut pending = pin!(within.unwrap().fetch_one(query()));
-    drive_until(pending.as_mut(), &peer, 0, statement().len()).await;
+    drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
     // Without polling the read, let the deadline pass and the result arrive.
     tokio::time::sleep_until(deadline + Duration::from_millis(20)).await;
     peer.release();
@@ -374,5 +442,5 @@ async fn interruption_present_when_a_poll_begins_wins_over_an_unread_result() {
         Interruption::DeadlineExceeded,
         PgDecisionStage::Statement,
     );
-    retired_after_statement(&peer, &pool, 0).await;
+    retired_after_statement(&peer, &database, 0).await;
 }

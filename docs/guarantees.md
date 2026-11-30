@@ -1853,10 +1853,16 @@ reset is claimed. Transaction workflows belong in atomic runners.
 `PgDecisionRead` is the canonical read for a last decision before an
 irreversible external effect; neither `PgLease::with_connection` nor
 `PgQueryHandle` is, because each awaits a pool-return handshake after its result.
-One parent-clamped budget bounds acquisition and exactly one sealed native
-statement, which runs in autocommit mode with no `BEGIN`, savepoint or validation
-statement; SQLx sends it through the extended query protocol, which admits one
-SQL command. The consuming fetch
+It takes only a `PgProfiledPool`: on a plain pool, SQLx's release ping leaves a
+raw transaction open, so the statement could run inside it. The profiled pool's
+`after_connect` resets, configures and verifies a new session; an idle session
+was admitted only after `after_release` did the same (`ROLLBACK` first), or
+after `after_connect` for minimum connections, and `before_acquire` verifies it
+again. The statement therefore starts with no open transaction, under the
+verified profile. One parent-clamped budget bounds acquisition and exactly one
+sealed native statement, which runs in autocommit mode with no `BEGIN`,
+savepoint or validation statement; SQLx sends it through the extended query
+protocol, which admits one SQL command. The consuming fetch
 method retires the connection in the poll that observes the result, for every
 outcome: no pool return, no normalization handshake and no await after the
 result. A result observed in the poll that cancels or expires the context wins;

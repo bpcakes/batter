@@ -1,17 +1,23 @@
-//! Decision reads on PostgreSQL 18: one statement, nothing after it on its
-//! session, and no pool return. SQLx's own statement events list what each
-//! read executed; `pg_stat_activity` shows the retired backend's last statement
-//! until it ends; pool size and a later backend show the connection never returned.
+//! Decision reads on PostgreSQL 18, always on a profiled pool: one statement,
+//! nothing after it on its session, and no pool return. SQLx's own statement
+//! events list what each read executed; `pg_stat_activity` shows the retired
+//! backend's last statement until it ends; pool size and a later backend show
+//! the connection never returned; a raw transaction left on the pool is rolled
+//! back before a decision reuses its session.
 use super::{
     fixture,
-    support::{OBSERVE, Result, bounded, require},
+    support::{Fixture, OBSERVE, Result, bounded, require},
 };
-use batter_core::operation::{Interruption, OperationOwner};
+use batter_core::{
+    cleanup::{CleanupBudget, CleanupStack},
+    operation::{Interruption, OperationOwner},
+};
 use batter_sqlx::{
-    PgDecisionError, PgDecisionRead, PgDecisionStage, PgSessionProfile, PgSessionTimeouts,
+    PgDecisionError, PgDecisionRead, PgDecisionStage, PgProfiledPool, PgSessionProfile,
+    PgSessionTimeouts, pool_in,
 };
 use sqlx::{
-    PgConnection, Row,
+    AssertSqlSafe, PgConnection, Row,
     postgres::{PgPoolOptions, PgRow},
 };
 use std::{
@@ -140,6 +146,40 @@ async fn waiting_backend(observer: &mut PgConnection, excluded: &[i32]) -> Resul
     }
 }
 
+/// A one-connection profiled pool on the fixture's database, closed through its
+/// registered cleanup; all four server timeouts are disabled.
+fn profiled(fixture: &Fixture) -> Result<(CleanupStack, PgProfiledPool)> {
+    let options = fixture.pool.connect_options();
+    let login = options.get_username();
+    let timeouts = PgSessionTimeouts::disabled();
+    let profile = PgSessionProfile::new(login, login, vec!["public".into()], timeouts)?;
+    let mut cleanup = CleanupStack::new();
+    let database = pool_in(
+        cleanup.reserve("decision.pool")?,
+        PgPoolOptions::new().max_connections(1),
+        (*options).clone(),
+        profile,
+    )?;
+    Ok((cleanup, database))
+}
+
+async fn close(cleanup: CleanupStack) -> Result {
+    let second = Duration::from_secs(1);
+    let budget = CleanupBudget::new(second, second, second)?;
+    require!(cleanup.close(budget).await.is_success(), "pool cleanup")
+}
+
+/// The decision was the last statement SQLx executed, and the only time it ran;
+/// whatever precedes it is the profiled pool's acquisition work.
+fn decided_last(executed: &[String], sql: &str) -> bool {
+    executed.last().map(String::as_str) == Some(sql)
+        && executed
+            .iter()
+            .filter(|statement| *statement == sql)
+            .count()
+            == 1
+}
+
 fn code(error: &PgDecisionError) -> Option<String> {
     match error {
         PgDecisionError::Statement(failure) => failure
@@ -154,17 +194,18 @@ fn code(error: &PgDecisionError) -> Option<String> {
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_retires_after_success_failure_and_completion_poll_cancellation() -> Result {
     let mut fixture = fixture().await?;
-    let pool = fixture.pool.clone();
     let body = async {
+        let (cleanup, database) = profiled(&fixture)?;
+        let pool = database.pool();
         let owner = OperationOwner::new(Duration::from_secs(30))?;
-        let read = || PgDecisionRead::within(&pool, owner.context(), BUDGET, "decision.live");
+        let read = || PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.live");
         let (first, executed) =
             statements(read()?.fetch_one(sqlx::query_scalar::<_, i32>(PID))).await;
         let first = first?;
-        require!(executed == [PID], "the read executes exactly its statement")?;
+        require!(decided_last(&executed, PID), "nothing follows the decision")?;
         require!(pool.size() == 0, "success never returns the connection")?;
         last_statement_then_gone(&mut fixture.observer, first, PID).await?;
-        let pooled: i32 = bounded(sqlx::query_scalar(PID).fetch_one(&pool)).await??;
+        let pooled: i32 = bounded(sqlx::query_scalar(PID).fetch_one(pool)).await??;
         require!(pooled != first, "a later acquisition gets a new backend")?;
         let failing = "SELECT 1 / 0";
         let (failed, executed) =
@@ -175,7 +216,7 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
             "native cause retained"
         )?;
         require!(
-            executed == [failing] && pool.size() == 0,
+            decided_last(&executed, failing) && pool.size() == 0,
             "failure retires at once"
         )?;
         // The idle pooled backend was acquired and retired after its failed statement.
@@ -190,7 +231,7 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
         )?;
         let cancelled = OperationOwner::new(BUDGET)?;
         let retained =
-            PgDecisionRead::within(&pool, cancelled.context(), BUDGET, "decision.retain")?
+            PgDecisionRead::within(&database, cancelled.context(), BUDGET, "decision.retain")?
                 .fetch_one(sqlx::query(PID).map(|row: PgRow| {
                     cancelled.cancel();
                     row.get::<i32, _>(0)
@@ -202,7 +243,7 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
         )?;
         last_statement_then_gone(&mut fixture.observer, retained, PID).await?;
         fixture.retired.extend([first, pooled, retained]);
-        Ok(())
+        close(cleanup).await
     }
     .await;
     fixture.finish(body).await
@@ -233,8 +274,7 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
         let owner = OperationOwner::new(Duration::from_secs(30))?;
         let observe = "SELECT pg_backend_pid(), current_user::text, current_schema()::text, \
             current_setting('statement_timeout'), current_setting('app.decision')";
-        let read =
-            PgDecisionRead::within(database.pool(), owner.context(), BUDGET, "decision.profile")?;
+        let read = PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.profile")?;
         let (observed, executed) =
             statements(read.fetch_one(sqlx::query(observe).map(|row: PgRow| {
                 let text = |index: usize| row.get::<String, _>(index);
@@ -247,7 +287,7 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
             "the statement ran under the verified profile"
         )?;
         require!(
-            executed.last().map(String::as_str) == Some(observe),
+            decided_last(&executed, observe),
             "profile setup precedes the decision; nothing follows it"
         )?;
         require!(
@@ -255,8 +295,7 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
             "the profiled connection retired"
         )?;
         last_statement_then_gone(&mut fixture.observer, pid, observe).await?;
-        let read =
-            PgDecisionRead::within(database.pool(), owner.context(), BUDGET, "decision.profile")?;
+        let read = PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.profile")?;
         let next = read.fetch_one(sqlx::query_scalar::<_, i32>(PID)).await?;
         require!(
             next != pid,
@@ -276,12 +315,13 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
     let mut fixture = fixture().await?;
-    let pool = fixture.pool.clone();
     let body = async {
+        let (cleanup, database) = profiled(&fixture)?;
+        let pool = database.pool();
         let mut held = bounded(pool.acquire()).await??;
         let owner = OperationOwner::new(Duration::from_secs(10))?;
         let mut waiting = Box::pin(
-            PgDecisionRead::within(&pool, owner.context(), BUDGET, "decision.acquire")?
+            PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.acquire")?
                 .fetch_one(sqlx::query_scalar::<_, i32>(PID)),
         );
         require!(futures_util::poll!(&mut waiting).is_pending(), "acquisition waits")?;
@@ -300,7 +340,7 @@ async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
                 Interruption::DeadlineExceeded => Duration::from_secs(1),
             };
             let mut blocked = Box::pin(
-                PgDecisionRead::within(&pool, owner.context(), budget, "decision.blocked")?
+                PgDecisionRead::within(&database, owner.context(), budget, "decision.blocked")?
                     .execute(sqlx::query(LOCK).bind(fixture.key)),
             );
             let pid = tokio::select! {
@@ -320,9 +360,75 @@ async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
             fixture.blocked(pid).await?;
             fixture.retired.push(pid);
         }
-        fixture.replacement_and_close().await?;
+        let next: i32 = bounded(sqlx::query_scalar(PID).fetch_one(pool)).await??;
+        require!(!fixture.retired.contains(&next), "a retired backend was reused")?;
+        // Local close completes while the retired sessions still wait on the lock.
+        close(cleanup).await?;
+        for pid in fixture.retired.clone() {
+            fixture.blocked(pid).await?;
+        }
         Ok(())
     }
     .await;
     fixture.finish(body).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_stale_rows() -> Result
+{
+    let mut fixture = fixture().await?;
+    let table = format!("public.batter_decision_{}", fixture.key);
+    let create = format!("CREATE TABLE {table}(marker text PRIMARY KEY, backend integer NOT NULL)");
+    bounded(sqlx::raw_sql(AssertSqlSafe(create)).execute(&mut fixture.observer)).await??;
+    let body = async {
+        let (cleanup, database) = profiled(&fixture)?;
+        // Through the native escape hatch, leave a raw transaction holding an
+        // uncommitted write on the pool's only session, then return it.
+        let mut abandoned = bounded(database.pool().acquire()).await??;
+        let stale: i32 = sqlx::query_scalar(PID).fetch_one(&mut *abandoned).await?;
+        let write = format!("BEGIN; INSERT INTO {table} VALUES ('stale', pg_backend_pid())");
+        sqlx::raw_sql(AssertSqlSafe(write))
+            .execute(&mut *abandoned)
+            .await?;
+        drop(abandoned);
+        bounded(async {
+            while database.pool().num_idle() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let owner = OperationOwner::new(Duration::from_secs(30))?;
+        let decide = format!(
+            "INSERT INTO {table} SELECT 'decided', pg_backend_pid() \
+             WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE marker = 'stale')"
+        );
+        let decided = PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.reset")?
+            .execute(sqlx::query(AssertSqlSafe(decide)))
+            .await?;
+        require!(
+            decided.rows_affected() == 1,
+            "the decision saw no stale row"
+        )?;
+        require!(
+            database.pool().size() == 0,
+            "the decision retired its session"
+        )?;
+        let read = format!("SELECT marker, backend FROM {table} ORDER BY marker");
+        let rows: Vec<(String, i32)> =
+            bounded(sqlx::query_as(AssertSqlSafe(read)).fetch_all(&mut fixture.observer)).await??;
+        require!(
+            rows == [("decided".to_owned(), stale)],
+            "the decision committed on the reset session; the stale write never did"
+        )?;
+        fixture.retired.push(stale);
+        close(cleanup).await
+    }
+    .await;
+    let drop_table = format!("DROP TABLE {table}");
+    let dropped = bounded(sqlx::raw_sql(AssertSqlSafe(drop_table)).execute(&mut fixture.observer))
+        .await
+        .and_then(|result| result.map(|_| ()).map_err(Into::into));
+    // A body failure stays the reported cause; otherwise a failed drop is.
+    fixture.finish(body.and(dropped)).await
 }

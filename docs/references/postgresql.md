@@ -18,7 +18,12 @@ documentation before adding `PgDecisionRead`:
   `fetch_all` and `execute` complete only after ReadyForQuery; type lookups for
   uncached custom types precede Bind. `sqlx-core/src/pool/connection.rs`:
   `PoolConnection::detach` releases pool accounting synchronously, and dropping
-  the raw connection closes its socket without Terminate.
+  the raw connection closes its socket without Terminate. Pool return runs
+  `after_release`, then `ping` (a lone Sync), which does not end a transaction
+  opened with raw `BEGIN`. Idle admission happens only after `after_release`
+  succeeds or, for `min_connections`, after `after_connect`, and acquisition runs
+  `before_acquire` on idle connections and `after_connect` on new ones
+  (`sqlx-core/src/pool/inner.rs`). A `PgProfiledPool` sets all three hooks.
 - [Message flow](https://www.postgresql.org/docs/18/protocol-flow.html): "The
   query string contained in a Parse message cannot include more than one SQL
   statement; else a syntax error is reported." Sync closes a transaction that is

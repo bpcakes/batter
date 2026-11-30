@@ -10,12 +10,14 @@ contracts, capability facts and validation history.
 
 - Add `batter_sqlx::PgDecisionRead`, reachable as `batter::sqlx::PgDecisionRead`
   (`batter-0naj.3`), the canonical read for a last decision before an
-  irreversible external effect. `PgDecisionRead::within(pool, &parent, maximum,
-  "operation")?` and one consuming `fetch_one`, `fetch_optional`, `fetch_all` or
-  `execute` run exactly one sealed native query value in autocommit mode under
-  one parent-clamped budget, then retire the connection in the poll that
-  observes the result, for every outcome, with no pool-return handshake and no
-  await after the result. `PgDecisionError` separates acquisition failure,
+  irreversible external effect. `PgDecisionRead::within(&database, &parent,
+  maximum, "operation")?` takes only a `PgProfiledPool`, whose hooks roll back
+  any raw transaction a returned session still holds and verify the profile
+  before the session is reused. One consuming `fetch_one`, `fetch_optional`,
+  `fetch_all` or `execute` then runs exactly one sealed native query value in
+  autocommit mode under one parent-clamped budget, and retires the connection
+  in the poll that observes the result, for every outcome, with no pool-return
+  handshake and no await after the result. `PgDecisionError` separates acquisition failure,
   interruption with its `PgDecisionStage` and the native statement failure.
   Additive: no existing item changes.
 

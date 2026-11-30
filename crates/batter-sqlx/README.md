@@ -111,12 +111,20 @@ rustdoc for a complete example; native macro cases live in
 ### Decision reads before irreversible effects
 
 For the last decision before an irreversible external effect, such as a
-provider request, construct `PgDecisionRead::within` with the pool (a
-`PgProfiledPool`'s `pool()` on the canonical path), the parent
-`OperationContext`, a positive maximum and a static operation label, then await
-exactly one consuming `fetch_one`, `fetch_optional`, `fetch_all` or `execute`
-with one sealed native query value. That one parent-clamped budget bounds
-acquisition and the statement. The statement runs in autocommit mode with no
+provider request, construct `PgDecisionRead::within` with the service's
+`PgProfiledPool` (from `pool_in`), the parent `OperationContext`, a positive
+maximum and a static operation label, then await exactly one consuming
+`fetch_one`, `fetch_optional`, `fetch_all` or `execute` with one sealed native
+query value. That one parent-clamped budget bounds acquisition and the
+statement. A plain `PgPool` is not accepted: SQLx's release ping does not end a
+raw transaction, so a session returned with one open would run the decision
+inside it, and a write that `Ok` reported would roll back at retirement. The
+profiled pool's library-owned hooks rule that out. A new session is reset,
+configured and verified by `after_connect` before acquisition returns it. An
+idle one was admitted only after `after_release` ran that reset (`ROLLBACK`
+first) and verification, or after `after_connect` for `min_connections`, and
+acquisition verifies it again. The statement therefore starts with no open
+transaction, under the verified profile. The statement runs in autocommit mode with no
 `BEGIN`, savepoint or validation statement; SQLx sends it through the extended
 query protocol, which admits one SQL command. In the poll that observes the
 result, the connection is detached and dropped for every outcome: it never
@@ -135,10 +143,11 @@ this read. A decision read gives no transaction beyond its statement's implicit
 one, no snapshot shared with a later statement, no lock after the statement
 ends and no proof about anything awaited after it returns. Each call consumes
 one physical connection, so it is not for hot read paths. Retirement does not
-cancel a statement the server is still running. On a profiled pool the
-statement runs under the profile its acquisition verified.
-`tests/decision_read.rs` records wire transcripts with a scripted protocol
-peer; the live PostgreSQL cases are in `tests/atomic_live/decision_read.rs`.
+cancel a statement the server is still running. `tests/decision_read.rs`
+records wire transcripts with a scripted protocol peer that answers the
+profile's statements; the live PostgreSQL cases, including a raw transaction
+abandoned on the pool before a decision, are in
+`tests/atomic_live/decision_read.rs`.
 
 ### Future size and composition depth
 
@@ -766,7 +775,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 67-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 68-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.

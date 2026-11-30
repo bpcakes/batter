@@ -490,8 +490,11 @@ the private return proof exists. It is not a general session reset. A lease
 retained outside a cancelled future remains the caller's responsibility.
 
 For the last decision before an irreversible external effect, use
-`PgDecisionRead::within(database.pool(), &context, maximum, "operation")?`, await
-one consuming fetch method with one SQLx query value, and act on its result.
+`PgDecisionRead::within(&database, &context, maximum, "operation")?` with the
+service's `PgProfiledPool`, await one consuming fetch method with one SQLx query
+value, and act on its result. A plain `PgPool` does not compile there: its
+returned sessions can still hold a raw transaction, which the profiled pool's
+release hook rolls back before the session is reused.
 The connection never returns to the pool and nothing is awaited after the
 result, so neither a pool-return handshake (as after `with_connection` and
 `PgQueryHandle`) nor a second statement (as a `with_retiring_connection`
