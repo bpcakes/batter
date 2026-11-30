@@ -12,8 +12,8 @@
 
 use batter_core::operation::{OperationContext, OperationOwner};
 use batter_sqlx::{
-    PgFailurePolicy, PgLease, PgProfiledPool, PgQueryHandle, PgScopeFailure, PgScopeLoss,
-    PgScopeRolledBack, PgSessionProfile, PgTransactionError,
+    PgDecisionRead, PgFailurePolicy, PgLease, PgProfiledPool, PgQueryHandle, PgScopeFailure,
+    PgScopeLoss, PgScopeRolledBack, PgSessionProfile, PgTransactionError,
 };
 use std::{future::Future, time::Duration};
 
@@ -120,6 +120,15 @@ async fn lease_and_pooled_query_futures_hold_only_arguments_and_one_allocation()
     );
     bounded("PgQueryHandle::fetch_all", queries.fetch_all(query()));
     bounded("PgQueryHandle::execute", queries.execute(query()));
+    let read =
+        || PgDecisionRead::within(pool, context, Duration::from_secs(1), "size.decide").unwrap();
+    bounded("PgDecisionRead::fetch_one", read().fetch_one(query()));
+    bounded(
+        "PgDecisionRead::fetch_optional",
+        read().fetch_optional(query()),
+    );
+    bounded("PgDecisionRead::fetch_all", read().fetch_all(query()));
+    bounded("PgDecisionRead::execute", read().execute(query()));
     assert_eq!(pool.size(), 0, "unpolled futures must not acquire");
 }
 

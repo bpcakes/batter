@@ -1850,6 +1850,24 @@ when no result was observed. A native result does not prove transaction disposit
 for arbitrary SQL; no automatic replay, remote cancellation or arbitrary-session
 reset is claimed. Transaction workflows belong in atomic runners.
 
+`PgDecisionRead` is the canonical read for a last decision before an
+irreversible external effect; neither `PgLease::with_connection` nor
+`PgQueryHandle` is, because each awaits a pool-return handshake after its result.
+One parent-clamped budget bounds acquisition and exactly one sealed native
+statement, which runs in autocommit mode with no `BEGIN`, savepoint or validation
+statement; SQLx sends it through the extended query protocol, which admits one
+SQL command. The consuming fetch
+method retires the connection in the poll that observes the result, for every
+outcome: no pool return, no normalization handshake and no await after the
+result. A result observed in the poll that cancels or expires the context wins;
+an interruption present when a poll begins wins over an unread result.
+`PgDecisionError` keeps acquisition failure, interruption with its
+`PgDecisionStage` (never sent, or may have run and, for a write, committed) and
+the native statement failure apart, with fixed diagnostics. It gives no
+transaction, snapshot or lock beyond the statement, no evidence about later
+awaits and no connection reuse. Retirement neither cancels nor proves the end
+of a statement still running on the server, and no outcome authorizes replay.
+
 Profile and atomic continuity validation share one statement. After successful
 recoverable work, validation precedes the acknowledged RELEASE; no redundant SELECT follows
 RELEASE. Unprofiled opening checks are omitted while ownership excludes intervening

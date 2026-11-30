@@ -145,7 +145,8 @@ async fn pooled<Q: PgNativeQuery, C: NativeCall<Q>>(
 
 // Selects the native helper without an async closure: the erased operation must
 // prove `Send`, which cannot be expressed for the future of an `AsyncFnOnce`.
-trait NativeCall<Q: PgNativeQuery>: Send {
+// Pooled queries and decision reads share these four fetch shapes.
+pub(crate) trait NativeCall<Q: PgNativeQuery>: Send {
     type Output: Send;
     fn call<'e>(self, query: Q, connection: &'e mut PgConnection) -> QueryFuture<'e, Self::Output>
     where
@@ -153,10 +154,10 @@ trait NativeCall<Q: PgNativeQuery>: Send {
         Self::Output: 'e;
 }
 
-struct FetchOne;
-struct FetchOptional;
-struct FetchAll;
-struct Execute;
+pub(crate) struct FetchOne;
+pub(crate) struct FetchOptional;
+pub(crate) struct FetchAll;
+pub(crate) struct Execute;
 
 impl<Q: PgNativeQuery> NativeCall<Q> for FetchOne {
     type Output = Q::Output;

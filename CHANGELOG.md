@@ -8,6 +8,17 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- Add `batter_sqlx::PgDecisionRead`, reachable as `batter::sqlx::PgDecisionRead`
+  (`batter-0naj.3`), the canonical read for a last decision before an
+  irreversible external effect. `PgDecisionRead::within(pool, &parent, maximum,
+  "operation")?` and one consuming `fetch_one`, `fetch_optional`, `fetch_all` or
+  `execute` run exactly one sealed native query value in autocommit mode under
+  one parent-clamped budget, then retire the connection in the poll that
+  observes the result, for every outcome, with no pool-return handshake and no
+  await after the result. `PgDecisionError` separates acquisition failure,
+  interruption with its `PgDecisionStage` and the native statement failure.
+  Additive: no existing item changes.
+
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the
   `KeyHasher` as its third argument, and the subject selector receives a
   `SubjectDeriver` for the policy it checks instead of `&L::Policy` and

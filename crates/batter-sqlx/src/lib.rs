@@ -39,6 +39,10 @@
 //! rollback. Detached server sessions can outlive [`PgPool::close`] and exceed
 //! the pool's `max_connections`. Applications own remote outcome reconciliation.
 //!
+//! For the last decision before an irreversible external effect, use
+//! [`PgDecisionRead`]: one autocommitted native statement whose connection is
+//! retired for every outcome, with nothing awaited after its result.
+//!
 #![forbid(unsafe_code)]
 
 use crate::managed::ConnectionDisposition;
@@ -47,6 +51,7 @@ mod atomic;
 mod atomic_context;
 mod atomic_policy;
 mod atomic_runner;
+mod decision_read;
 mod failure;
 mod native_query;
 mod pooled_query;
@@ -75,6 +80,7 @@ pub use atomic_runner::{
 /// Caller-owned transactions and pools. These entry points require explicit
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].
 pub mod low_level;
+pub use decision_read::{PgDecisionError, PgDecisionRead, PgDecisionStage};
 pub use failure::{FailureClass, SqlxFailure};
 pub use native_query::PgNativeQuery;
 pub use pooled_query::PgQueryHandle;

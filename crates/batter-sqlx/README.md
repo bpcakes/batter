@@ -108,15 +108,49 @@ atomic runners for multi-query transaction disposition. See `PgQueryHandle`
 rustdoc for a complete example; native macro cases live in
 `tests/atomic_live/{query_helpers,query_pool}.rs`.
 
+### Decision reads before irreversible effects
+
+For the last decision before an irreversible external effect, such as a
+provider request, construct `PgDecisionRead::within` with the pool (a
+`PgProfiledPool`'s `pool()` on the canonical path), the parent
+`OperationContext`, a positive maximum and a static operation label, then await
+exactly one consuming `fetch_one`, `fetch_optional`, `fetch_all` or `execute`
+with one sealed native query value. That one parent-clamped budget bounds
+acquisition and the statement. The statement runs in autocommit mode with no
+`BEGIN`, savepoint or validation statement; SQLx sends it through the extended
+query protocol, which admits one SQL command. In the poll that observes the
+result, the connection is detached and dropped for every outcome: it never
+returns to the pool, no normalization handshake runs and nothing is awaited
+after the result. A result observed in the poll that cancels or expires the
+context is still returned; an interruption already present when a poll begins
+wins over a result not yet read. `PgDecisionError` separates `Acquisition`
+(never sent), `Interrupted` with its reason and `PgDecisionStage`
+(`Acquisition`: never sent; `Statement`: may have run and, for a write,
+committed) and the native `Statement` failure, all with fixed diagnostics.
+
+`PgLease::with_connection` and `PgQueryHandle` await a `BEGIN`/`ROLLBACK`
+pool-return handshake after their result, and a `with_retiring_connection`
+closure can issue several statements or open a transaction, so none of them is
+this read. A decision read gives no transaction beyond its statement's implicit
+one, no snapshot shared with a later statement, no lock after the statement
+ends and no proof about anything awaited after it returns. Each call consumes
+one physical connection, so it is not for hot read paths. Retirement does not
+cancel a statement the server is still running. On a profiled pool the
+statement runs under the profile its acquisition verified.
+`tests/decision_read.rs` records wire transcripts with a scripted protocol
+peer; the live PostgreSQL cases are in `tests/atomic_live/decision_read.rs`.
+
 ### Future size and composition depth
 
-`PgLease::acquire`, the four `PgQueryHandle` helpers and all twelve `run_atomic*`
-runners heap-allocate their complete operation once, on first poll. The returned
+`PgLease::acquire`, the four `PgQueryHandle` helpers, the four `PgDecisionRead`
+methods and all twelve `run_atomic*` runners heap-allocate their complete
+operation once, on first poll. The returned
 future holds only its arguments and one pointer, so Axum handlers, finite tasks
 and tests compose them at rustc's default recursion limit and test-thread stack
 without a crate `recursion_limit`, `RUST_MIN_STACK` or consumer `Box::pin`. On
 Rust 1.98.1 (macOS arm64) runners measure 24-64 bytes and a pooled eight-bind
-query 376 bytes, unoptimized and optimized alike. Before, SQLx's unerased pool
+query 376 bytes, unoptimized and optimized alike; an eight-bind decision read
+measured 232 bytes on Rust 1.100.0. Before, SQLx's unerased pool
 acquisition, copied through each nested boundary, made them 2.6-79 KB and a
 quota-protected handler exceeded the default layout-query depth.
 
@@ -732,7 +766,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 64-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 67-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.

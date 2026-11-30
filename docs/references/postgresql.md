@@ -6,6 +6,38 @@ These source checks support current contracts. Each record names the
 version and date actually inspected; it is not a new dependency audit.
 Re-check the resolved dependency before changing an integration.
 
+## Decision read statement and retirement, 2026-11-30
+
+For `batter-0naj.3`, checked the locked SQLx 0.9.0 sources and PostgreSQL 18
+documentation before adding `PgDecisionRead`:
+
+- SQLx 0.9.0 `sqlx-core/src/query.rs` and `sqlx-postgres/src/connection/executor.rs`:
+  `query`, `query_scalar` and the query macros always carry arguments, so every
+  `PgNativeQuery` value is prepared (Parse, Describe, Sync) and executed (Bind,
+  Execute, Close, Sync) through the extended protocol. `fetch_optional`,
+  `fetch_all` and `execute` complete only after ReadyForQuery; type lookups for
+  uncached custom types precede Bind. `sqlx-core/src/pool/connection.rs`:
+  `PoolConnection::detach` releases pool accounting synchronously, and dropping
+  the raw connection closes its socket without Terminate.
+- [Message flow](https://www.postgresql.org/docs/18/protocol-flow.html): "The
+  query string contained in a Parse message cannot include more than one SQL
+  statement; else a syntax error is reported." Sync closes a transaction that is
+  not inside `BEGIN`/`COMMIT` ("commit if no error, or roll back if error")
+  before ReadyForQuery. "If a frontend disconnects while a non-`SELECT` query is
+  being processed, the backend will probably finish the query before noticing
+  the disconnection", and outside a transaction block "its results might be
+  committed before the disconnection is recognized".
+- [Client connection defaults](https://www.postgresql.org/docs/18/runtime-config-client.html):
+  `idle_in_transaction_session_timeout` ends a session "idle (that is, waiting
+  for a client query) within an open transaction"; `transaction_timeout` also
+  applies "to an implicitly started transaction corresponding to a single
+  statement".
+
+Executed against PostgreSQL 18.7: a two-command decision statement fails with
+SQLSTATE 42601, and an interrupted decision statement still waits on its server
+lock after local retirement. These describe one statement's protocol; they are
+not evidence about the external effect an application performs afterwards.
+
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 
 For `batter-1zoj`, checked PostgreSQL 18 semantics and the resolved SQLx 0.9.0

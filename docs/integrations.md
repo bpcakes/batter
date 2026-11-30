@@ -451,8 +451,9 @@ downstream code receives only `PgScopedSql::executor()`. `PgReadOnlySnapshot`
 owns generic coherent read-only inspections. See the
 [transaction contract](../crates/batter-sqlx/README.md#owned-transactions-and-snapshots).
 
-`PgLease::acquire`, `PgQueryHandle` helpers and every `run_atomic*` runner
-allocate their whole operation once on first poll, so their futures hold only
+`PgLease::acquire`, `PgQueryHandle` helpers, `PgDecisionRead` fetch methods and
+every `run_atomic*` runner allocate their whole operation once on first poll,
+so their futures hold only
 arguments and a pointer. Handlers, finite tasks and tests compose them at rustc's
 default recursion limit and test-thread stack without local limits, stack
 settings or boxing. Runners keep the callback's concrete type (stable Rust cannot
@@ -487,6 +488,17 @@ replaceable SQLx connection. Native execution can issue raw `BEGIN` without chan
 depth; the return-time rollback handles open and failed raw transactions before
 the private return proof exists. It is not a general session reset. A lease
 retained outside a cancelled future remains the caller's responsibility.
+
+For the last decision before an irreversible external effect, use
+`PgDecisionRead::within(database.pool(), &context, maximum, "operation")?`, await
+one consuming fetch method with one SQLx query value, and act on its result.
+The connection never returns to the pool and nothing is awaited after the
+result, so neither a pool-return handshake (as after `with_connection` and
+`PgQueryHandle`) nor a second statement (as a `with_retiring_connection`
+closure allows) sits between the decision and the effect. Treat an interruption
+at `PgDecisionStage::Statement` as an unknown outcome. The read is one
+statement, not a transaction, lock or fence: the application still owns the
+protocol that keeps its effect correct when the state changes after the read.
 
 SQLx 0.9 ordinary pool return pings before releasing capacity and can wait behind
 interrupted SQL. Retirement releases that local accounting immediately, but the
