@@ -432,11 +432,24 @@ failure that follows body SQL: a body `COMMIT` before an error or a swallowed
 failure stays uncertain with its rows visible, a swallowed failure without
 transaction control stays never-submitted, a runner savepoint released with the
 transaction open stays uncertain and commits nothing, and a session ended before
-recovery is never-submitted. Native Runledger's
-`atomic_runner` and `database_profile` Docker tests and the Runlimit adapter's
-ignored `attempts_live` case cover the re-exported outcomes. Session ends are
+recovery is never-submitted. The `probe_notifications` cases make a committed
+body listen for notifications, sent by its own session or concurrently by
+others, so probe statements end in client errors after the server ran them or
+are never sent behind a stale error; the outcome stays uncertain and the rerun
+entry point runs the body once. Offline tests in `atomic/continuity/tests.rs`
+read every `sqlx::Error` variant and walk every probe path, asserting that only
+an identification or `sqlx::Error::Io` yields no change. The `rerun_rules` cases
+pin that a propagated recovery loss after an operation's own rejection is rerun,
+that the same rejection returned as `Application` is final, and that a budget
+ending during the first attempt stops the rerun after its outcome is retained.
+Native Runledger's `atomic_runner` and `database_profile` Docker tests, the
+Runlimit adapter's `attempts_live` target (part of the live runner's exact
+inventory) and the reference service's lost-session submission probe (HTTP 503
+`submission_not_committed`) cover the downstream outcomes. Session ends are
 real `pg_terminate_backend` calls; no wire-level loss of a `COMMIT`
-acknowledgement is emulated by these cases.
+acknowledgement is emulated by these cases. Compile-fail doctest error codes
+are not checked by stable rustdoc; they were checked once on the pinned
+compiler with nightly behavior enabled for rustdoc only.
 
 ## Enqueue-intent reconciliation
 

@@ -101,7 +101,8 @@ stays uncertain. `PgAtomicUncertainty`
 retains the domain result/error and cause of an unconfirmed commit or rollback
 and of an observed transaction change. Caught terminal failures retain the first
 database poison cause; abandoned operations are classified separately.
-`PgScopeFailure` cannot contain an ordinary application rejection.
+`PgScopeFailure` never represents a recovered application rejection; its
+`Recovery` variant keeps an operation's own error only beside the failed recovery.
 Every completion retires the session, and acquisition resets inherited state.
 The runner has no `_in` variant. Bound the whole call with the caller's
 context, `context.run("records.create", |_| run_atomic(&database, ..))`, so the

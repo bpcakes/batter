@@ -19,17 +19,22 @@ contracts, capability facts and validation history.
   After body SQL, a native failure of validation or savepoint recovery is
   followed by that probe on the same session: a continuity `SELECT`, then if
   needed `ROLLBACK TO SAVEPOINT` on the runner's own savepoint, a second
-  `SELECT` and a `ROLLBACK`, none of which can commit. Reading no transaction,
-  another one or a changed isolation or access mode, or a session that still
-  answers from a block without the runner's savepoint, keeps the outcome
-  `ScopeLost` with the original native cause. Unless the body issued
-  transaction control itself and its session was lost, or its operation
-  abandoned, before the probe could read it, a `CommitNotSubmitted`
-  transaction did not and cannot commit.
+  `SELECT` and a `ROLLBACK`, none of which can commit. It leaves the outcome
+  never-submitted only when it identifies the original transaction, by its
+  XID or by a successful `ROLLBACK TO` the runner's savepoint, or when a probe
+  statement fails with `sqlx::Error::Io`, proving that nothing can answer on
+  the connection. Every other result keeps the outcome `ScopeLost` with the
+  original native cause: no transaction, another one or a changed isolation or
+  access mode, and any probe failure of another variant, which can be a stale
+  response to an earlier statement or a notification that reached the client
+  first. Unless the body issued transaction control itself and its connection
+  failed, or its operation was abandoned, before the probe could read it, a
+  `CommitNotSubmitted` transaction did not and cannot commit.
   `CommitUnconfirmed` is now only a submitted `COMMIT` without
   acknowledgement, and `PgAtomicUncertainty::ScopeLost` only an observed
-  change to the transaction (ended, replaced, isolation or access mode),
-  including one found by the validation before `COMMIT` or by the probe.
+  change to the transaction (ended, replaced, isolation or access mode, or
+  unidentified by the probe), including one found by the validation before
+  `COMMIT`.
   Every atomic runner, the low-level owner and native Runledger's
   `run_atomic`, `run_atomic_with` and `run_atomic_fail_fast_with` report the
   same split. Successful operations, successful recovery and completion keep
@@ -124,6 +129,19 @@ contracts, capability facts and validation history.
   transaction or a missing savepoint, and a `WARNING` that no transaction is
   in progress, for the session being retired.
 
+  Error source chains change without a compile error. The `source()` of
+  `PgAtomicUncertainty::CommitUnconfirmed`, and of the low-level
+  `CommitUnconfirmed`, is now the native `SqlxFailure` instead of a
+  `PgTransactionError`, so a downcast that found the transaction error now
+  returns `None`:
+
+  ```rust,ignore
+  // Before:
+  let found = uncertain.source().and_then(|cause| cause.downcast_ref::<PgTransactionError>());
+  // After: the native failure is the source; downcast to it instead.
+  let found = uncertain.source().and_then(|cause| cause.downcast_ref::<SqlxFailure>());
+  ```
+
   `runledger_postgres` and `batter_runledger` additionally re-export
   `PgCommitNotSubmitted` and `SqlxFailure`, so a policy can be implemented
   from their exports alone. `batter_runlimit::attempts::AttemptRunner::run`
@@ -143,8 +161,12 @@ contracts, capability facts and validation history.
   assertion (no `Default`, `Clone` or `Copy`) and an `AsyncFn` body returning
   `Result<T, PgScopeError<E>>`, and reruns at most once, on a fresh session
   under the same operation context: only when the body's retained result is
-  `Ok` or a propagated `PgScopeError::Terminal`, and the context is live.
-  It never reruns after success, rejection, begin failure, interruption or any
+  `Ok` or a propagated `PgScopeError::Terminal`, and the context is live when
+  the first outcome is decided. Only `PgScopeError::Application` is a
+  rejection. A propagated `PgScopeFailure::Recovery` can carry an operation's
+  own error after its savepoint recovery failed, and is rerun; a body keeps
+  such a rejection final by returning it as `Application`. It never reruns
+  after success, a returned rejection, begin failure, interruption or any
   uncertain outcome, including a body that ended its own transaction and then
   failed, which the probe reports uncertain. `PgRerunOutcome` keeps the first
   attempt's evidence when a rerun ran. No other runner reruns.

@@ -48,6 +48,25 @@ and the workspace-locked SQLx 0.9.0 registry source:
 - [ROLLBACK](https://www.postgresql.org/docs/18/sql-rollback.html): "Issuing
   ROLLBACK outside of a transaction block emits a warning and otherwise has no
   effect."
+- SQLx 0.9.0 `sqlx-postgres/src/connection/stream.rs::recv` (lines 121-140)
+  returns the first `ErrorResponse` as `Error::Database` at once and leaves the
+  rest of that response, its `ReadyForQuery` included, unread. A
+  `NotificationResponse` is consumed only when the connection has a listener
+  buffer, which only `PgListener` installs; otherwise it is returned to the
+  caller.
+- `connection/executor.rs::run` (lines 365-370) ends a statement on any message
+  it does not expect, such as that notification, with
+  `Error::Protocol("execute: unexpected message: …")`, even after the server
+  executed the statement.
+- `connection/mod.rs::wait_until_ready` (lines 94-108) first drains responses
+  still pending from earlier statements, and returns the first stale
+  `ErrorResponse` among them as the new statement's error without sending it.
+- `sqlx-core/src/net/socket/buffered.rs` (lines 286-293) reports end of stream
+  as `io::ErrorKind::UnexpectedEof`; socket read, write and flush failures are
+  `io::Error` as well, and all surface as `Error::Io`. `Error::Tls` is produced
+  only while TLS is set up (`net/tls/tls_rustls.rs`). SQLx's own `PgListener`
+  (`listener.rs`, lines 284-293) treats such `Error::Io` kinds as a dead
+  connection.
 
 Inference: a runner that never submitted `COMMIT` and retired its session
 leaves an open transaction block that the server rolls back when it ends the
@@ -63,12 +82,19 @@ original. When that also fails, a session that still answers `ROLLBACK` holds a
 block the probe cannot identify, which stays uncertain: once the runner's
 savepoint is gone, an aborted original and an aborted replacement after a body
 `COMMIT` look alike, the same limit the 2026-09-22 record below found for
-checking the original XID's status after a bare `ROLLBACK`. Only a session that
-answers nothing, or an operation abandoned before the probe could read it,
-leaves `CommitNotSubmitted` resting on the body issuing no transaction control. The 2026-09-22 fail-fast record below therefore still
+checking the original XID's status after a bare `ROLLBACK`. From the SQLx
+source, a failed probe statement is evidence of absence only as `Error::Io`:
+every other variant can come from a connection that still answers, as a stale
+response to an earlier statement or as a notification that reached the client
+before a statement's `ReadyForQuery`. The probe counts only `Error::Io` as
+proof that nothing can answer, and leaves every other failure unidentified and
+uncertain. Only such a failed connection, or an operation abandoned before the
+probe could read it, leaves `CommitNotSubmitted` resting on the body issuing no
+transaction control. The 2026-09-22 fail-fast record below therefore still
 holds: missing guards and replaced transactions retain uncertainty. The live
-`atomic_live` cases and mutation runs on a local PostgreSQL 18.7 cluster,
-recorded in the owning Bead, are the executed evidence.
+`atomic_live` cases, including both notification orders, and the mutation runs
+on a local PostgreSQL 18.7 cluster, recorded in the owning Bead, are the
+executed evidence.
 
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 

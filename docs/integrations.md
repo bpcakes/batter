@@ -462,8 +462,11 @@ observed transaction change, including a body `COMMIT` the probe found)
 still requires reconciliation and never authorizes replay. To have the library own
 that one rerun, use `run_atomic_profiled_rerun_in` with
 `PgRerunAuthorization::transaction_scoped_body()`: it reruns at most once, on
-a fresh session under the same context, only when the body did not reject.
-Keep provider requests, messages and other external effects out of such a body.
+a fresh session under the same context, only when the body returned no
+rejection. Only `PgScopeError::Application` counts as one; return an
+operation's own rejection that way when its savepoint recovery was lost, or it
+is rerun. Keep provider requests, messages and other external effects out of
+such a body.
 
 `PgLease::acquire`, `PgQueryHandle` helpers and every `run_atomic*` runner
 allocate their whole operation once on first poll, so their futures hold only

@@ -166,7 +166,8 @@ retired before `COMMIT` was submitted, with no observed change to the transactio
 `PgAtomicError::Uncertain(PgAtomicUncertainty)` retains
 provisional results/errors and the disposition cause. A caught terminal scope
 failure cannot erase the runner's original poison cause; an abandoned operation
-is classified separately. `PgScopeFailure` excludes ordinary application rejection.
+is classified separately. `PgScopeFailure` never represents a recovered
+application rejection; `Recovery` keeps one only beside its failed recovery.
 Cancellation returns no output and proves no rollback.
 All atomic/snapshot sessions are reset on acquisition and retired on completion.
 Known conflicted handoffs are typed rejections inside the callback; accepted

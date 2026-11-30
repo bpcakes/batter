@@ -388,12 +388,23 @@ Against the proactive review:
 4. The rerun is library-owned on the canonical profiled, context-bounded path.
    Policy and fail-fast runners have no rerun form: one consumer error type
    cannot tell a body rejection from a propagated loss, and a fail-fast SQL error
-   is itself a whole-transaction rejection.
+   is itself a whole-transaction rejection. Even on the rerun path a propagated
+   `PgScopeFailure::Recovery` can carry an operation's own rejection; its type
+   cannot be told from a statement failure of the same lost session without
+   removing the transport-loss case the rerun exists for. The enforced rule is
+   therefore stated exactly (only `Application` is a final rejection) and the
+   documented remedy is to return such a rejection as `Application`; both
+   behaviors are pinned by offline and live tests.
 5. The probe makes a body's own transaction control observable while the
-   session still answers: outside a transaction block, in a replacement block,
-   or in a failed block that no longer holds the runner's savepoint. It is not
-   provable when the session answers nothing or the operation is abandoned
-   before the probe reads it, which is the documented residual.
+   connection can still answer: outside a transaction block, in a replacement
+   block, or in a failed block that no longer holds the runner's savepoint. A
+   second review round found the first probe trusted any failed probe statement
+   as absence; SQLx returns errors for statements the server executed and stale
+   errors for statements never sent. Only `sqlx::Error::Io` now counts as proof
+   that nothing can answer (recurring-defect assessment recorded on the owning
+   Bead). Transaction control is not provable when the connection failed or the
+   operation is abandoned before the probe reads it, which is the documented
+   residual.
    A runner savepoint the body releases while the original block stays open is
    reported uncertain, because SQL cannot tell that aborted block from a
    replacement after a body `COMMIT`; a second savepoint made at birth would
@@ -401,9 +412,11 @@ Against the proactive review:
    transaction (proposed, not adopted). No SQLSTATE is classified. Server lock
    release after retirement is PostgreSQL behavior.
 
-Executed evidence: offline classifier and rerun-orchestration unit tests,
-compile-fail doctests, live `atomic_live` (`commit_submission`,
-`recovery_probe`, `rerun` and the reclassified existing cases), probe mutation
-runs, Runledger Docker and Runlimit `attempts_live` cases on PostgreSQL 18.7,
-recorded in the owning Bead. Fresh-agent usability evaluation remains proposed
-and unexecuted.
+Executed evidence: offline classifier, probe state-machine and
+rerun-orchestration unit tests, compile-fail doctests with their error codes
+checked on the pinned compiler, live `atomic_live` (`commit_submission`,
+`recovery_probe`, `probe_notifications`, `rerun`, `rerun_rules` and the
+reclassified existing cases), probe and rerun mutation runs, Runledger Docker
+and Runlimit `attempts_live` cases, and the reference service's lost-session
+probe on PostgreSQL 18.7, recorded in the owning Bead. Fresh-agent usability
+evaluation remains proposed and unexecuted.

@@ -144,6 +144,9 @@ The explicit PostgreSQL 18 acceptance command is:
 DATABASE_URL=... cargo test -p batter-runlimit --features postgres --test attempts_live -- --ignored
 ```
 
+`bash scripts/test_sqlx_live.sh` runs this target as part of its exact
+inventory, with its one ordinary case included.
+
 Tests cover failure audit, successful reset without audit deletion, final replay
 rejection, stale claims, operational rollback, one total budget, cancelled
 verification, acknowledged commit followed by cancellation, lease expiry during

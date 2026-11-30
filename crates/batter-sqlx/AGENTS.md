@@ -103,8 +103,11 @@ from text or SQLSTATE, and never from an uncertain outcome or an interruption.
 `CommitUnconfirmed` exists only after `COMMIT` was handed to the connection.
 The rerun runs at most once, only after `CommitNotSubmitted` whose body result is
 `Ok` or `PgScopeError::Terminal`, with a live context and the caller's explicit
-assertion; never add a rerun to a policy or fail-fast runner without a way to
-tell a rejection from a propagated loss.
+assertion. Only `PgScopeError::Application` is a final rejection: a propagated
+`Recovery` can carry an operation's own rejection and is rerun, so docs must say
+so; never add a rerun to a policy or fail-fast runner without a way to tell a
+rejection from a propagated loss. In the probe, only `sqlx::Error::Io` proves
+that nothing can answer; never let another failure variant end as no change.
 Commit validates immediately before COMMIT; no await follows its acknowledgement.
 Never equate retirement, commit cancellation or an unconfirmed commit with rollback.
 Public lease closures never receive a native connection or transaction and the

@@ -39,9 +39,11 @@ submitted `COMMIT`, with no observed change to the transaction, returns
 that ended a scope, or a native failure of the validation before `COMMIT`.
 After body SQL, a native failure of validation or savepoint recovery is first
 followed by a continuity probe of the same session (a `SELECT`, then if needed
-`ROLLBACK TO SAVEPOINT` on the runner's savepoint and `ROLLBACK`); if it finds
-the transaction ended, replaced or changed, or a session still answering from
-a block without that savepoint, the outcome stays uncertain. Its
+`ROLLBACK TO SAVEPOINT` on the runner's savepoint and `ROLLBACK`). It stays
+never-submitted only when the probe identifies the original transaction or a
+probe statement fails with `sqlx::Error::Io`, proving that nothing can answer;
+a changed transaction, or a block it cannot identify while the connection can
+still answer, keeps the outcome uncertain. Its
 opaque `PgCommitNotSubmitted` evidence retains the body result and first loss
 cause, has no public constructor, and means the transaction did not commit
 unless the body issued transaction control itself; it is not rollback
@@ -64,8 +66,12 @@ propagated `PgScopeError::Terminal`, and only while the context is live.
 `PgRerunOutcome::Rerun` keeps the first attempt's evidence. Policy and fail-fast
 runners have no rerun form: one consumer error type erases whether the body
 rejected, and a fail-fast SQL error is itself a whole-transaction rejection.
-`PgScopeError::Application` is a recovered operation rejection;
-`PgScopeError::Terminal(PgScopeFailure)` cannot contain a plain business rejection.
+`PgScopeError::Application` is a recovered operation rejection, and the only
+rejection the rerun treats as final. `PgScopeError::Terminal(PgScopeFailure)`
+is a lost transaction; its `Recovery` variant still carries the operation's own
+error when savepoint recovery failed after it, which can be a business
+rejection. A rerun body that must keep that rejection final returns it as
+`Application`.
 
 For one consumer error type across the entire workflow, use
 `run_atomic_with(&pool, &policy, async |mut scope| ...)` and `scope.sql(...)`.
@@ -761,8 +767,9 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 70-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
-verification cases, fourteen pool ownership cases and thirty-six authority-
+an exact 80-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+verification cases, fourteen pool ownership cases, the Runlimit adapter's
+sixteen attempt-runner cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.
 Cases can use up to six simultaneous server sessions, including retired sessions
