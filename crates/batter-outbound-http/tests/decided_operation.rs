@@ -77,6 +77,31 @@ async fn the_decision_context_ends_at_the_exchange_deadline_under_the_callers_ca
     peer.single_request().await;
 }
 
+/// The context form is Send, so a worker can spawn it with a cloned context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_context_form_runs_on_a_spawned_task() {
+    let peer = Peer::start([Step::Read, write(OK)]).await;
+    let request = effect(&peer);
+    let operation = owner(Duration::from_secs(5));
+    let context = operation.context().clone();
+    let exchange = tokio::spawn(async move {
+        let outcome = request
+            .send_decided_in(&context, limit(1024), async |decision| {
+                let read = decision
+                    .run("example.read", |_| async { Ok::<_, Infallible>(()) })
+                    .await;
+                match read {
+                    Ok(()) => Verdict::Allow(()),
+                    Err(_) => Verdict::Refuse(()),
+                }
+            })
+            .await;
+        outcome.label()
+    });
+    assert_eq!(exchange.await.unwrap(), "handed.responded");
+    peer.single_request().await;
+}
+
 #[tokio::test]
 async fn the_decisions_own_run_stops_at_the_exchange_deadline() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;

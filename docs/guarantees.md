@@ -573,8 +573,8 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
 - `tests/decided.rs` and `tests/decided_operation.rs` show against the loopback
   peer that entry refusal, a refused connection and a stalled TLS handshake
   never invoke the decision, that an allowed request is sent once with its
-  response kept, the decision context's deadline, cancellation and scope, and
-  that a decision panic propagates from a spawned exchange.
+  response kept, the decision context's deadline, cancellation and scope, that
+  both forms run on spawned tasks, and that a decision panic propagates.
 
 The facade feature runner checks type identity and `send_in`, rejects imports
 without `outbound-http`, and checks that both the normal leaf graph and the
