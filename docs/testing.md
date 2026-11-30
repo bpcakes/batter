@@ -90,7 +90,7 @@ Tests and the matrix own the executable inventory; contracts live in
 | Browser transport and HTTP composition | [Browser](../crates/batter-axum/tests/browser.rs), [route groups](../crates/batter-axum/tests/route_groups.rs), [operational](../crates/batter-axum/tests/operational.rs), and adapter rustdoc. |
 | HTTP/1.1 traffic, streaming and disconnect limits | [HTTP transport tests](../crates/batter-axum/tests/), [ADR-008](adr/008-http-transport-ownership.md) and [ADR-009](adr/009-http-lifetime-observations.md). |
 | Send bounds, future size and composed consumers | Core `send_futures`, [SQLx future sizes](../crates/batter-sqlx/tests/future_size.rs), Runlimit future sizes and facade consumer targets. |
-| Profiled SQLx scopes, query/transaction completion and uncertainty | [SQLx tests](../crates/batter-sqlx/tests/), including ignored `atomic_live`, profile and verification targets. |
+| Profiled SQLx scopes, query/transaction completion, commit submission and uncertainty | [SQLx tests](../crates/batter-sqlx/tests/), including ignored `atomic_live`, profile and verification targets; private completion-classifier and rerun-orchestration unit tests run offline. |
 | Managed routines/triggers, release fences and scoped application SQL | [Managed live tests](../crates/batter-sqlx/tests/managed_objects_live.rs). |
 | Native invocation phases, settlement and handler testing | [Runledger adapter tests](../crates/batter-runledger/tests/), native [runtime tests](../runledger/runledger-runtime/tests/). |
 | Quota, authenticated attempts and maintenance | [Runlimit adapter tests](../crates/batter-runlimit/tests/) and native package tests. |
@@ -414,6 +414,21 @@ storage and transport. The matrix includes default-feature tests, among them
 the corrupt-state test, which evaluates the same way in every build profile;
 graph/consumer checks reject unwanted dependencies. Adapter tests cover quota-before-work, authenticated attempts and
 registered expiry maintenance. See [native guidance](../runlimit/AGENTS.md).
+
+## Commit submission and the authorized rerun
+
+Offline unit tests in `batter-sqlx` (`atomic_runner/outcome/tests.rs`,
+`atomic_rerun/tests.rs`) classify every loss and commit failure by variant and
+drive the rerun orchestration with scripted attempts: no rerun after success,
+rejection, begin failure, interruption, uncertainty, a body rejection or an
+ended budget, exactly one rerun otherwise, and no third attempt. The ignored
+`atomic_live` cases `commit_submission` and `rerun` end real sessions before
+`COMMIT` through all twelve runners, check that a transaction change outranks
+profile drift, and exercise each rerun rule against PostgreSQL. Native Runledger's
+`atomic_runner` and `database_profile` Docker tests and the Runlimit adapter's
+ignored `attempts_live` case cover the re-exported outcomes. Session ends are
+real `pg_terminate_backend` calls; no wire-level loss of a `COMMIT`
+acknowledgement is emulated by these cases.
 
 ## Enqueue-intent reconciliation
 

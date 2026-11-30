@@ -955,7 +955,10 @@ deliberately instead of dropping diagnostics or printing the reports' derived
 
 Do not wrap an entire transaction/commit in a blanket retry. Use Batter's opaque
 transaction capability where application writes and Runledger enqueue must share
-the transaction. The
+the transaction. A rerun is safe only after `PgAtomicError::CommitNotSubmitted`
+for a body with no transaction control and no external effects; let
+`sqlx::run_atomic_profiled_rerun_in` own that one rerun instead of classifying
+causes by hand, and never rerun after `PgAtomicError::Uncertain`. The
 [reference delivery command](../examples/reference-service/README.md#staged-worker-and-atomic-delivery-command)
 shows the implemented boundary: validate before acquisition; pass one operation
 budget around `run_atomic` to compose application SQL with Runledger enqueue;

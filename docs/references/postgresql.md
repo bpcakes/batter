@@ -6,6 +6,38 @@ These source checks support current contracts. Each record names the
 version and date actually inspected; it is not a new dependency audit.
 Re-check the resolved dependency before changing an integration.
 
+## Commit submission evidence, 2026-11-30
+
+For `batter-0naj.2`, checked the PostgreSQL 18.7 documentation installed with
+the server binaries (the same sections as the version-18 pages linked below)
+and the workspace-locked SQLx 0.9.0 registry source:
+
+- [Protocol termination](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-TERMINATION):
+  "For either normal or abnormal termination, any open transaction is rolled
+  back, not committed." A query still running outside any transaction block
+  might commit before the disconnection is recognized; inside a block it cannot.
+- [BEGIN](https://www.postgresql.org/docs/18/sql-begin.html): statements after
+  `BEGIN` run in one transaction until an explicit `COMMIT` or `ROLLBACK`.
+  [PREPARE TRANSACTION](https://www.postgresql.org/docs/18/sql-prepare-transaction.html)
+  dissociates the transaction from the session; any session can commit it later.
+- SQLx 0.9.0 `sqlx-postgres/src/connection/executor.rs::run` (line 199) awaits
+  `wait_until_ready` before it queues the simple query and flushes the stream,
+  so an error can arrive before or after `COMMIT` reaches the server. The
+  adapter therefore counts handing `COMMIT` to the native connection as
+  submission, and any later failure as unconfirmed.
+
+Inference: a runner that never submitted `COMMIT` and retired its session
+leaves an open transaction block that the server rolls back when it ends the
+session, unless SQL the runner did not issue already ended the block with
+`COMMIT`, prepared it, or ran later statements outside it. No SQLSTATE is
+classified, so a failed savepoint statement after a body `COMMIT` cannot be
+told apart from transport loss; the no-commit conclusion of
+`CommitNotSubmitted` depends on the body issuing no transaction control. This
+supersedes the missing-guard sentence of the 2026-09-22 fail-fast record below:
+a missing guard is now `CommitNotSubmitted`, while a replaced transaction that
+validation observes stays uncertain. The live `atomic_live` cases on a local
+PostgreSQL 18.7 cluster, recorded in the owning Bead, are the executed evidence.
+
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 
 For `batter-1zoj`, checked PostgreSQL 18 semantics and the resolved SQLx 0.9.0

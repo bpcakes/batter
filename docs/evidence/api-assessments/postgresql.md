@@ -336,3 +336,59 @@ PostgreSQL 18 tests in `batter-sqlx` (`profile_timeouts.rs`, `profile_batch.rs`,
 `validation_drift.rs`) and `runledger-postgres` are updated and compile-checked,
 with live execution remaining separately selected against a PostgreSQL 18
 cluster. Fresh-agent usability evaluation remains proposed and unexecuted.
+
+## Commit submission evidence assessment (`batter-0naj.2`)
+
+`PgAtomicTransaction::commit` used to map a failed validation before `COMMIT`
+and a failed `COMMIT` to the same `CommitUnconfirmed`, and the runner returned
+the uncertain `PgAtomicUncertainty::ScopeLost` for an abandoned or natively
+failed scope without ever calling `commit`. A downstream consumer rebuilt
+"never committed" against "may have committed" by matching `PgAtomicError`,
+`PgAtomicUncertainty`, `PgScopeLoss`, `PgTransactionError::Query` and a
+SQLSTATE, after a hand-written retry replayed an uncertain commit; about 25 of
+its call sites repeat the mapping. Per this ADR's cause table that is a library
+design gap: the consumer reconstructs a classification the runner already owns.
+
+The runner now classifies once, at completion, by the cause's variant:
+`PgAtomicError::CommitNotSubmitted` carries opaque `PgCommitNotSubmitted`
+evidence; `CommitUnconfirmed` (runner variant and low-level struct) exists only
+after `COMMIT` was handed to the connection and carries the native
+`SqlxFailure`; `ScopeLost` keeps only observed transaction changes, including
+one found before `COMMIT`; the low-level owner returns the same three cases as
+`PgCommitError`. `PgFailurePolicy` gains the required `commit_not_submitted`.
+`run_atomic_profiled_rerun_in` owns the one authorized rerun.
+
+Against the proactive review:
+
+1. `PgCommitNotSubmitted` and the low-level `CommitNotSubmitted` have no public
+   constructor and no conversion from an uncertain outcome; `PgRerunAuthorization`
+   has no `Default`, `Clone` or `Copy` (compile-fail doctests). A consumer or a
+   policy cannot launder uncertainty into never-submitted evidence; forging an
+   uncertain value only over-reports uncertainty.
+2. No cause or SQLSTATE matching remains for the split: exhaustive
+   `PgAtomicError` matches and the sixth required policy method force handling.
+   The rerun's preconditions (outcome kind, body rejection, live budget, at most
+   one rerun) are library-owned; only the body's freedom from transaction control,
+   external effects and use of first-attempt outputs is asserted, as an explicit value.
+3. The unconfirmed-commit cause narrowed from `PgTransactionError` to
+   `SqlxFailure`. Classification and rerun decisions are private exhaustive
+   enums, and `PgRerunOutcome` is an exhaustive enum rather than an optional
+   field. Residual debt: `PgScopeLoss` inside the evidence, and the cause of
+   `ScopeLost`, still admit the other kind of loss by type. The package never
+   constructs those (unit-tested); narrowing them would change the
+   `PgScopeFailure` a body already receives.
+4. The rerun is library-owned on the canonical profiled, context-bounded path.
+   Policy and fail-fast runners have no rerun form: one consumer error type
+   cannot tell a body rejection from a propagated loss, and a fail-fast SQL error
+   is itself a whole-transaction rejection.
+5. Whether the body issued transaction control is not locally provable: a native
+   failure can hide a body `COMMIT`, and telling a missing savepoint from
+   transport loss would need SQLSTATE classification backed by a primary-source
+   record, which this change does not add. Server lock release after retirement
+   is PostgreSQL behavior.
+
+Executed evidence: offline classifier and rerun-orchestration unit tests,
+compile-fail doctests, and live `atomic_live` (`commit_submission`, `rerun` and
+the reclassified existing cases), Runledger Docker and Runlimit `attempts_live`
+cases on PostgreSQL 18.7, recorded in the owning Bead. Fresh-agent usability
+evaluation remains proposed and unexecuted.

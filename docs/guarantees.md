@@ -1794,11 +1794,51 @@ later calls cannot replace it or invoke new work. A dropped polled operation
 records `OperationAbandoned`, not a fabricated boundary-loss error. Ordinary
 application rejections and terminal scope failures use separate types.
 Recoverable operations use private savepoints and XID continuity.
+
+Every outcome states whether the runner submitted `COMMIT`, classified once at
+completion by the cause's variant, never by error text or SQLSTATE.
+`PgAtomicError::CommitNotSubmitted` is returned when the runner retired its
+session without submitting `COMMIT` and its continuity checks never observed a
+change to the transaction: an abandoned operation, a native failure that ended
+a scope (including a profile check that failed while the transaction was
+unchanged), or a native failure of the validation before `COMMIT`. Its opaque
+`PgCommitNotSubmitted` evidence has no public constructor and no conversion
+from an uncertain outcome. It proves that no command of the runner can commit
+that transaction and, when the body issued no transaction control, that the
+transaction did not and cannot commit: PostgreSQL rolls back an open
+transaction block when its session ends
+([primary sources](references/postgresql.md#commit-submission-evidence-2026-11-30)).
+It is not rollback acknowledgement;
+the server can hold locks until it notices the retired session, and a native
+failure can hide transaction control the body issued itself (a body `COMMIT`
+that removed a savepoint before the next library statement failed). Positive
+evidence of a change (`TransactionBoundaryLost`, `TransactionIsolationChanged`,
+`TransactionAccessChanged`) stays uncertain as `ScopeLost` wherever it is
+found, including in the validation before `COMMIT`, and profiled validation
+checks continuity before profile drift. `CommitUnconfirmed` is constructed only
+after `COMMIT` was handed to the connection; any failure from then on, a server
+error answering it included, leaves the commit unconfirmed. Interruption and
+cancellation are never classified as not submitted. The low-level owner's
+`commit` returns the same three cases as `PgCommitError`.
+
+`run_atomic_profiled_rerun_in` is the one library-owned rerun. It requires an
+explicit `PgRerunAuthorization::transaction_scoped_body()` assertion that the
+body's only effects are SQL its transaction controls, with no transaction
+control, no external effects and no use of first-attempt outputs; the library
+cannot check it. It reruns at most once, on a freshly acquired session under
+the same operation context, only when the first attempt ended
+`CommitNotSubmitted`, the body did not reject (its retained result is `Ok` or a
+propagated `PgScopeError::Terminal`) and the context is neither cancelled nor
+expired. Success, rejection, begin failure, interruption and every uncertain
+outcome are final, and so is the rerun's own outcome. `PgRerunOutcome::Rerun`
+retains the first attempt's evidence. No other runner reruns.
+
 The policy-based `run_atomic_with` / `run_atomic_profiled_with` entry points
 fix the consumer error type before entering SQL. They use the same owned runner;
-policy mapping cannot restore a lost owner or turn an uncertain disposition into
-`Ok(T)`. All five failure-policy methods are required, and receive concrete
-provisional output, rejection and native causes as applicable. Interpreting or
+policy mapping cannot restore a lost owner or turn an uncertain or
+never-submitted disposition into `Ok(T)`. All six failure-policy methods are
+required, and receive concrete provisional output, rejection, never-submitted
+evidence and native causes as applicable. Interpreting or
 discarding these values in consumer error mapping is application policy, not a
 remote-effect proof. The `_with_in` variants preserve an observed completion
 before local budget resolution. Cancellation triggered by a completion-mapping
@@ -1819,8 +1859,12 @@ guard at transaction birth, with no savepoint around each successful operation.
 The body and validation cost two statements for a one-query unprofiled call,
 three when profiled, excluding setup and completion. Ordinary rejection rolls
 back the guard, validates the original transaction, and acknowledges whole
-rollback before returning the original error. Missing guards, replaced transactions,
-validation/transport failures and abandonment retain uncertainty. A consumer
+rollback before returning the original error. Replaced transactions that
+validation observes retain uncertainty. A missing guard, a validation or
+transport failure and abandonment end as `CommitNotSubmitted`: a missing guard
+fails natively and, without SQLSTATE classification, cannot be told apart from
+transport loss, so that outcome's no-commit conclusion needs a body without
+transaction control. A consumer
 must implement `From<PgScopeRolledBack>`: catching a rejection cannot authorize
 later SQL or turn the closed transaction into successful completion. This marker
 retains rollback evidence, not a clone of a deliberately discarded application

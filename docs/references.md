@@ -51,6 +51,7 @@ have been removed; Git retains their history.
 
 ## PostgreSQL execution, managed objects and verification
 
+- [Commit submission evidence (2026-11-30)](references/postgresql.md#commit-submission-evidence-2026-11-30)
 - [PostgreSQL 18 GCRA response timing (2026-11-08)](references/postgresql.md#postgresql-18-gcra-response-timing-2026-11-08)
 
 - <a id="postgresql-18-guarded-index-removal-2026-10-27"></a>[PostgreSQL 18 guarded index removal, 2026-10-27](references/postgresql.md#postgresql-18-guarded-index-removal-2026-10-27)
