@@ -24,6 +24,7 @@ pub enum Caller {
     Current,
     PreviousRun,
     PreviousAttempt,
+    PreviousClaim,
 }
 
 impl Caller {
@@ -32,12 +33,17 @@ impl Caller {
         odd: Uuid,
         spec: &RowSpec,
     ) -> runledger_postgres::jobs::JobLeaseIdentity<'static> {
-        let (run, attempt) = match self {
-            Self::Current => (spec.run_number, spec.attempt),
-            Self::PreviousRun => (spec.run_number - 1, spec.attempt),
-            Self::PreviousAttempt => (spec.run_number, spec.attempt - 1),
+        // Each caller differs from the row in exactly one field. A real claim
+        // cannot leave every seeded shape behind, so this builds the identity.
+        let (run, attempt, generation) = match self {
+            Self::Current => (spec.run_number, spec.attempt, spec.claim_generation),
+            Self::PreviousRun => (spec.run_number - 1, spec.attempt, spec.claim_generation),
+            Self::PreviousAttempt => (spec.run_number, spec.attempt - 1, spec.claim_generation),
+            Self::PreviousClaim => (spec.run_number, spec.attempt, spec.claim_generation - 1),
         };
-        runledger_postgres::jobs::JobLeaseIdentity::new(odd, run, attempt, CALLER)
+        runledger_postgres::jobs::test_support::job_lease_identity(
+            odd, run, attempt, CALLER, generation,
+        )
     }
 }
 
@@ -49,6 +55,7 @@ impl CellRows {
                 caller: match factor {
                     Factor::PreviousRunCaller => Caller::PreviousRun,
                     Factor::PreviousAttemptCaller => Caller::PreviousAttempt,
+                    Factor::PreviousClaimCaller => Caller::PreviousClaim,
                     _ => Caller::Current,
                 },
             },
@@ -142,11 +149,11 @@ fn classify_setup_error(error: sqlx::Error, spec: &RowSpec) -> SeedOutcome {
 const INSERT_JOB_SQL: &str = "INSERT INTO job_queue (
         id, job_type, payload, checkpoint, organization_id, status, priority, run_number, attempt, max_attempts,
         timeout_seconds, next_run_at, lease_expires_at, last_heartbeat_at, worker_id,
-        started_at, finished_at, stage
+        started_at, finished_at, stage, claim_generation
      ) VALUES (
         $1, $2, jsonb_build_object('job', $1::uuid), CASE WHEN $14 > 1 THEN 'null'::jsonb ELSE jsonb_build_object('offset', 2) END, $15, ($3::text)::job_status, $4, $14, $5, $6, 60,
         ($7::text)::timestamptz, ($8::text)::timestamptz, ($9::text)::timestamptz, $10,
-        ($11::text)::timestamptz, ($12::text)::timestamptz, $13
+        ($11::text)::timestamptz, ($12::text)::timestamptz, $13, $16
      )";
 
 const INSERT_ATTEMPT_SQL: &str = "INSERT INTO job_attempts (
@@ -188,6 +195,7 @@ async fn insert_job(
         .bind(spec.stage.sql())
         .bind(spec.run_number)
         .bind(organization_for(id))
+        .bind(spec.claim_generation)
         .execute(&mut **tx)
         .await
         .map(|_| ())

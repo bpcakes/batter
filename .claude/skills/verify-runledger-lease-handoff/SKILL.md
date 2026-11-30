@@ -38,7 +38,7 @@ It runs every config in `expected.tsv` and compares the outcome: `pass`, or `vio
 
 The step and the length both matter. A new, shorter path to an already-known violation changes them, so it shows up as `UNEXPECTED` instead of hiding behind the known finding.
 
-The harness, about 5 s on a warm build, passes only when its set of violating cells equals `runledger/runledger-postgres/tests/lease_row_shapes/known_violations.txt`. Otherwise it prints two lists, `BASELINE NEW` and `BASELINE FIXED`, and fails.
+The harness (9–23 s on a warm build in recorded runs) passes only when its set of violating cells equals `runledger/runledger-postgres/tests/lease_row_shapes/known_violations.txt`. Otherwise it prints two lists, `BASELINE NEW` and `BASELINE FIXED`, and fails.
 
 For both checks, a pass means "no new findings". It does not mean "no findings".
 
@@ -51,18 +51,27 @@ Each `current_*` config is the code at the sync commit. A `current_*` config tha
 | Config | Finding | Counterexample in the code's terms |
 |---|---|---|
 | `current_fencing`, `isolated_failure_settlement` | Handler failure can settle an expired lease | The worker locks and checks a live lease. While it holds the lock the clock reaches expiry. Both UPDATEs still match. The `isolated_failure_retry` and `isolated_failure_dead_letter` configs fence the other disposition so each stale write has its own trace. |
-| `isolated_release` | Round-3 #4: worker unstarted release is not fenced at mutation time | 1. `claim_prestart_jobs`. 2. The clock reaches `lease_expires_at`. 3. The same worker calls `release_unstarted_job_claim`; `release.rs:159-198` has no `lease_expires_at > clock_timestamp()`, so it resets the row to `PENDING`. No reaper deferral is needed. |
-| `current_reaper_progress` | Round-3 #1: reaper starvation | 1. An older expired row fails decode and is deferred via `next_run_at` (`reaper.rs:236-246`). 2. With `reaper_interval >= reaper_retry_delay_ms`, it is due again on the next pass. 3. It wins `ORDER BY lease_expires_at` (`reaper.rs:111`) every time. 4. The younger healthy lease is never reaped. |
+| `isolated_release` | Round-3 #4: worker unstarted release is not fenced at mutation time | 1. `claim_prestart_jobs`. 2. The clock reaches `lease_expires_at`. 3. The same worker calls `release_unstarted_job_claim`; `release.rs:157-218` has no `lease_expires_at > clock_timestamp()`, so it resets the row to `PENDING`. No reaper deferral is needed. |
+| `current_reaper_progress` | Round-3 #1: reaper starvation | 1. An older expired row fails decode and is deferred via `next_run_at` (`reaper.rs:238-248`). 2. With `reaper_interval >= reaper_retry_delay_ms`, it is due again on the next pass. 3. It wins `ORDER BY lease_expires_at` (`reaper.rs:112`) every time. 4. The younger healthy lease is never reaped. |
 | `current_malformed_batch` | A due malformed lease never gets reported | Two malformed leases compete for one slot. On three successive passes the older lease is due again and receives the only report. The younger lease reaches three missed passes. `proposed_malformed_batch` checks the same rows ordered by due time. |
 | `current_reaper_progress_late_pass` | Round-3 #1, under a weaker condition | The same starvation with interval < retry delay, when one pass starts late (a pass takes time). What matters is the gap between pass starts, not the configured interval. |
 | `current_mixed_retry`, `proposed_mixed_retry` | An infinite retry loses every slot to a permanently malformed finite retry | The current query filters out infinity. The proposal selects it but sorts it last. Both miss three consecutive reports for the infinite row. |
-| `current_silent_skip` | Round-3 #2 | An expired `LEASED` row with `next_run_at = 'infinity'` never passes `jq.next_run_at <= now()` (`reaper.rs:110`), so it is neither reaped nor reported. |
-| `current_attempt_budget` | Round-3 #5 (budget half) | A `PENDING` row with `attempt = max_attempts` passes `claim_ids.sql:60-75`. The claim leases `attempt + 1` (`claim.rs:186-195`). |
-| `isolated_reclaim_identity` | New (N1): a claim instance's identity repeats | 1. `claim_prestart_jobs` by worker W (attempt 1). 2. The lease expires. 3. The reaper's prestart release decrements `attempt` (`release.rs:159-166` via `reaper.rs:650-680`). 4. W claims again, producing attempt 1 again. 5. The first task's `JobLeaseIdentity` (job, run, attempt, worker) now matches the new lease, so its heartbeat and `mark_job_running_for_lease` succeed. Replayed at library level on PostgreSQL 18; the runtime path (a stalled task surviving its lost lease) was not replayed. |
+| `current_silent_skip` | Round-3 #2 | An expired `LEASED` row with `next_run_at = 'infinity'` never passes `jq.next_run_at <= now()` (`reaper.rs:111`), so it is neither reaped nor reported. |
+| `current_attempt_budget` | Round-3 #5 (budget half) | A `PENDING` row with `attempt = max_attempts` passes `claim_ids.sql:60-75`. The claim leases `attempt + 1` (`claim.rs:187-196`). |
 
-The `isolated_worker_reclaim` config freezes the clock and excludes the reaper. The zero-delay worker release returns to its caller, which can keep its copy of the identity across a same-worker reclaim. The shortest stale heartbeat takes eight states. With per-claim identity, `proposed_worker_reclaim` passes. The reaper-only reclaim scenario remains independent.
+**Fixed: N1, repeated claim identity (`batter-grnu.10`).** The reaper's prestart release, or the worker's own, lowers `attempt`. A same-worker reclaim then repeats the job, run, attempt and worker, and a stale task's writes used to match the new claim. `job_queue.claim_generation` now tells them apart, so `IdentityNamesClaim` is `TRUE` in every `current_*` config. Three mutants turn it off, each beside a `current_*` config that passes with the code's own switches:
 
-The `isolated_repeat_running` config follows the same reclaim through the new worker's mark-running call. A repeated mark from the stale handle then writes another `STAGE_CHANGED` event. It restricts stale progress lookups to an already-running reclaim. Once a lookup locks the row, its update can always finish and release the lock, including when the fence refuses the write.
+| Mutant (still violates) | Passes on the code |
+|---|---|
+| `mutant_reclaim_identity` | `current_reclaim_identity` |
+| `mutant_worker_reclaim` | `current_worker_reclaim` |
+| `mutant_repeat_running` | `current_repeat_running` |
+
+N1 stays open in a mixed fleet until the last older process stops. The model does not cover that. Binaries built from 0.12.0 and from `master` at `eb40a16c` were run on the migrated schema, and both accepted a stale heartbeat.
+
+The `*_worker_reclaim` configs freeze the clock and exclude the reaper. The zero-delay worker release returns to its caller, which can keep its copy of the identity across a same-worker reclaim. Without the generation, the shortest stale heartbeat takes eight states. `proposed_worker_reclaim` also passes. The reaper-only reclaim scenario remains independent.
+
+The `*_repeat_running` configs follow the same reclaim through the new worker's mark-running call. Without the generation, a repeated mark from the stale handle writes another `STAGE_CHANGED` event. They restrict stale progress lookups to an already-running reclaim. Once a lookup locks the row, its update can always finish and release the lock, including when the fence refuses the write.
 
 A known-failing `current_*` config can still hide a new break of the same invariant whose shortest counterexample is longer than the known one. The isolating configs (`isolated_*`, and the `mutant_*` configs, which turn the known gaps' proposal switches on) are how to see past a known finding. When you fix a code path, add an isolating config for the next one.
 
@@ -81,17 +90,17 @@ Harness findings at the sync commit are listed under "Row-shape harness" below.
 
 ## Coverage record
 
-**Sync commit:** `d5a44143` (branch `refactor/runledger-lease-decode-grnu.1`). The verification below was last confirmed to describe the code at this commit.
+**Sync commit:** pending. This describes PR 1 of `batter-grnu.10`, based on `0faf3bea`. When PR 1 is committed, follow [Moving the sync commit](#moving-the-sync-commit) and record its hash. The previous sync commit was `d5a44143`.
 
 | Model step (LeaseHandoff.tla) | Code it stands for |
 |---|---|
-| `Claim` | `src/jobs/queue/claim_ids.sql:50-95` candidate lock (`FOR UPDATE SKIP LOCKED`), `src/jobs/queue/claim.rs:186-195` lease UPDATE, `claim.rs:438-450` `job_attempts` insert with `claim_origin` |
-| `HeartbeatBegin`, `Heartbeat` | `src/jobs/queue/lifecycle/heartbeat.rs:36-60` starts the transaction, then renews from transaction time with a wall-clock fence at the UPDATE. |
-| `ProgressLookupStep`, `MarkRunning` | `src/jobs/queue/lifecycle/progress.rs:67-78` and `:153-175` and the stage event at `:218-220`, including repeated calls |
-| `SuccessLookupStep`, `Finish` | `src/jobs/queue/lifecycle/success.rs:71` checks expiry in the success UPDATE |
-| `FailureLookup`, `FailureRetryStep`, `FailureDeadLetterStep` | `src/jobs/queue/lifecycle/failure.rs:41-81` locks and checks the row and samples the retry base time. `failure_transition.rs:349-384` dead-letters or `:615-651` schedules a retry using that locked identity. |
-| `ReleaseBegin`, `ReleaseLock`, `ReleaseUpdate` | `src/jobs/queue/release.rs:53-152` classify under `FOR NO KEY UPDATE`, then `release.rs:159-213` UPDATE and `:254-277` cleanup. Callers: `runledger-runtime/src/worker.rs:242`, `worker/execution.rs:259` |
-| `ReaperPass` | `src/jobs/queue/reaper.rs:61-174` batch, `:71-113` lookup, `:111` order, `:222-252` deferral, `:650-695` per-row disposition, `reaper/batch.rs:17-82` (contention defer at `:64`), `failure_transition.rs:386-415` dead-letter, `:653-684` retry |
+| `Claim` | `src/jobs/queue/claim_ids.sql:50-95` candidate lock (`FOR UPDATE SKIP LOCKED`), `src/jobs/queue/claim.rs:187-196` lease UPDATE, `claim.rs:470-482` `job_attempts` insert with `claim_origin`. `trg_job_queue_status_transition` (`202611300001_job_claim_generation.up.sql`) advances `claim_generation` in the same UPDATE. |
+| `HeartbeatBegin`, `Heartbeat` | `src/jobs/queue/lifecycle/heartbeat.rs:23-48` starts the transaction, then renews from transaction time with a wall-clock fence at the UPDATE. |
+| `ProgressLookupStep`, `MarkRunning` | `src/jobs/queue/lifecycle/common.rs:57-91` locks and matches the identity, then `progress.rs:66-78`, `:154-176` and the stage event at `:220`, including repeated calls |
+| `SuccessLookupStep`, `Finish` | `src/jobs/queue/lifecycle/common.rs:57-91` locks and matches the identity. `success.rs:71` checks expiry in the success UPDATE |
+| `FailureLookup`, `FailureRetryStep`, `FailureDeadLetterStep` | `src/jobs/queue/lifecycle/failure.rs:41-84` locks and checks the row and samples the retry base time. `failure_transition.rs:249-286` dead-letters or `:517-555` schedules a retry using that locked identity. |
+| `ReleaseBegin`, `ReleaseLock`, `ReleaseUpdate` | `src/jobs/queue/release.rs:55-155` classify under `FOR NO KEY UPDATE` (the generation at `:134`), then `release.rs:157-218` UPDATE and `:259-282` cleanup. Callers: `runledger-runtime/src/worker.rs:236`, `worker/execution.rs:244` |
+| `ReaperPass` | `src/jobs/queue/reaper.rs:61-176` batch, `:71-114` lookup (which reads the generation for prestart release), `:112` order, `:224-254` deferral, `:653-699` per-row disposition, `reaper/batch.rs:17-82` (contention defer at `:64`), `failure_transition.rs:288-317` dead-letter, `:557-588` retry |
 | Reaper cadence | `runledger-runtime/src/reaper/cadence.rs:38-51` permits either observer outcome after a full batch with progress. Saturated observers wait one interval. |
 | `DecodesOk` (opaque) | `src/jobs/rows/lease.rs:162-199` `decode_leased` (rejects non-finite `next_run_at` at `:189-191`), `src/jobs/queue/attempts.rs:57-109` |
 
@@ -107,13 +116,13 @@ Code-shape switches; the value at the sync commit is used in every `current_*` c
 | `ProgressWriteFenced`, `SuccessWriteFenced` | both `TRUE` | Disable the write predicate for either operation while retaining its live lookup. |
 | `HeartbeatFence` | `"wall"` | `"transaction"` and `"none"` are mutants |
 | `ClaimChecksBudget` | `FALSE` | proposal |
-| `IdentityNamesClaim` | `FALSE` | proposal: a lease identity names its claim instance |
+| `IdentityNamesClaim` | `TRUE` | `FALSE` = `d5a44143`, where the identity was only job, run, attempt and worker |
 | `ReaperOnTime` | scheduling assumption, not code | `TRUE` starts each pass the moment it is due |
 
 ## Does my change touch this?
 
 Yes, if the diff touches a file in the coverage table. Also yes if it adds or changes any statement that writes these on a row that can be `LEASED`:
-- `job_queue.status`, `attempt`, `worker_id`, `lease_expires_at` or `next_run_at`;
+- `job_queue.status`, `attempt`, `worker_id`, `claim_generation`, `lease_expires_at` or `next_run_at`;
 - the current attempt's `job_attempts` row.
 
 These count as a change of shape:
@@ -123,7 +132,7 @@ These count as a change of shape:
 - a switch between `now()` and `clock_timestamp()`;
 - a change to the reaper's `ORDER BY`, its filter, what a deferral writes, or its cadence;
 - a new caller of a release path;
-- a change to what makes a lease identity.
+- a change to what makes a lease identity, including `trg_job_queue_status_transition` or its function.
 
 Formatting, comments, logging, and code that never writes those columns have no effect.
 
@@ -155,7 +164,7 @@ Granularity rules the model relies on:
 
 ## Moving the sync commit
 
-1. Diff the covered files from the sync commit: `git diff d5a44143..HEAD -- <files in the coverage table>`.
+1. Diff the covered files from the sync commit: `git diff <sync commit>..HEAD -- <files in the coverage table>`.
 2. Confirm that each coverage row still describes the code. Search for code that moved, and for new writers of the guarded columns.
 3. Run both checks.
 4. Then update the sync commit and the line references here.
@@ -188,7 +197,7 @@ Never move it for a check that could not be brought back in line. Use `/maintain
 - `heartbeat_job_for_lease`.
 
 **Cells.** Each cell takes a valid base row for its entry point and changes exactly one factor (or one labelled pair) to one value class. Batch entry points also get a healthy companion row. Setup checks the expected PostgreSQL constraint or NOT NULL column for each unrepresentable seed. Unexpected setup failures fail the run. The factors and value classes are:
-- `status`: every status; later-run probes carry an earlier run’s completed attempt and running event. Receipts, audit entries and claim warnings name the seeded job, run and attempt. Single-row probes also present a prior run or prior attempt while reusing the same owner.
+- `status`: every status; later-run probes carry an earlier run’s completed attempt and running event. Receipts, audit entries and claim warnings name the seeded job, run and attempt. Single-row probes also present a prior run, a prior attempt or a prior claim. Each differs from the seeded row in exactly one field. The prior claim has the same job, run, attempt and owner and the previous generation, which is N1. Every row is seeded with a non-zero generation.
 - `attempt`, relative to `max_attempts = 3`: -1, 0, 1, max-1, max, max+1, and `i32::MAX`, plus `max_attempts = i32::MAX`;
 - each lease timestamp: NULL, past, future, `'infinity'`, `'-infinity'`, and year 270000, which PostgreSQL accepts and chrono cannot represent;
 - `worker_id`: NULL, blank, whitespace, tab, another owner;
@@ -197,7 +206,7 @@ Never move it for a check that could not be brought back in line. Use `/maintain
 - for release and both reaper limits, running attempts with finite start times before, at and after the last heartbeat, as well as ±infinity or year 270000 in the DIRECT and WORKER_PRESTART start markers and the DIRECT legacy fallback. Renewed attempts place the claim before execution, execution before the last heartbeat, and expiry last. Normally started attempts carry both the marker and running event. A persisted marker takes precedence over a later event. Without a DIRECT marker the first running event determines execution start, including when another follows a renewal. Marker precedence is exercised with both orders across a renewal. Retry claim seeds retain the preceding attempt, its retry audit and event, and later runs retain their previous dead letter. Non-finite and out-of-range starts require `TimestampOutOfRange { field: ExecutionStartedAt }`. Finite starts verify the reaper’s `started_without_renewal_heartbeat` classification;
 - `stage`: queued, scheduled, running, completed and a nonblank unknown value.
 
-**Oracle.** Seeded status, owner, attempt and timestamps determine the permitted read and rejection independently of the library decoder. Single-fault cells require their exact typed cause. Malformed persisted queue and attempt data require an internal query error wherever the entry point exposes its category. Each operation can report any applicable fault in the data it reads. A queue read can report a range error on a forbidden timestamp. Settlement can also report an independently missing attempt, and claim can report a due job’s exhausted budget alongside a malformed queue shape. Unknown stages use the separate `job.invalid_stage` diagnosis. Both library read-backs and the entry point must complete without panicking. Active lease expiry and cancellation quiescence are checked through their status-specific accessors. Every claim and reaper call must respect its own limit, including deferred reaper rows. The oracle compares each changed heartbeat with the expected renewed shape, including its typed read-back cause, even when the attempt exceeds its budget. Every successful queue transition must preserve the columns it does not own. It records any mutation followed by a single-row error independently of eligibility. It records failed batch calls independently of companion progress. Its baseline retains each batch error’s category, exact code, SQLSTATE, constraint and typed detail, including absent values. An unconfirmed commit has its own classification. Each batch must return the healthy companion. The harness reads both rows before and after each committed call, including between limit-one passes. The pre-deadline and first-due reaper passes check both library reads and durable transitions. A reported retry’s stored transaction time is checked even if the read-back finishes after its deadline. A missing intermediate row enters the cell result and the matrix continues. The healthy companion must decode with its seeded identity before the first call. The snapshot reads the migrated column types for all four tables and preserves SQL NULL separately from JSON `null`, including in the enqueue request. A reported companion must complete the same verified transition as a probe, including its retry deadline. An unreported companion must retain its original row, attempts and events even on a batch error. A claim that encounters a rejected PENDING row must leave it intact, log a WARN naming its job, run, attempt and seeded cause, and give the companion a slot on the first call. With a reaper limit of one, either row can take the first slot, so the harness uses both calls. Valid reaper controls put the healthy companion first. The odd row must end in exactly one of these clauses:
+**Oracle.** Seeded status, owner, attempt and timestamps determine the permitted read and rejection independently of the library decoder. Single-fault cells require their exact typed cause. Malformed persisted queue and attempt data require an internal query error wherever the entry point exposes its category. Each operation can report any applicable fault in the data it reads. A queue read can report a range error on a forbidden timestamp. Settlement can also report an independently missing attempt, and claim can report a due job’s exhausted budget alongside a malformed queue shape. Unknown stages use the separate `job.invalid_stage` diagnosis. Both library read-backs and the entry point must complete without panicking. Active lease expiry and cancellation quiescence are checked through their status-specific accessors. Every claim and reaper call must respect its own limit, including deferred reaper rows. The oracle compares each changed heartbeat with the expected renewed shape, including its typed read-back cause, even when the attempt exceeds its budget. Every successful queue transition must preserve the columns it does not own. A claim must raise `claim_generation` by exactly one, and every other write must leave it unchanged. It records any mutation followed by a single-row error independently of eligibility. It records failed batch calls independently of companion progress. Its baseline retains each batch error’s category, exact code, SQLSTATE, constraint and typed detail, including absent values. An unconfirmed commit has its own classification. Each batch must return the healthy companion. The harness reads both rows before and after each committed call, including between limit-one passes. The pre-deadline and first-due reaper passes check both library reads and durable transitions. A reported retry’s stored transaction time is checked even if the read-back finishes after its deadline. A missing intermediate row enters the cell result and the matrix continues. The healthy companion must decode with its seeded identity before the first call. The snapshot reads the migrated column types for all four tables and preserves SQL NULL separately from JSON `null`, including in the enqueue request. A reported companion must complete the same verified transition as a probe, including its retry deadline. An unreported companion must retain its original row, attempts and events even on a batch error. A claim that encounters a rejected PENDING row must leave it intact, log a WARN naming its job, run, attempt and seeded cause, and give the companion a slot on the first call. With a reaper limit of one, either row can take the first slot, so the harness uses both calls. Valid reaper controls put the healthy companion first. The odd row must end in exactly one of these clauses:
 - **(a)** an eligible candidate moved without a deferral report to a state that decodes through `get_job_by_id`, with a LEASED attempt at or below `max_attempts`. A successful claim returns the leased probe exactly once, increments its attempt by one and returns a lease whose stage, identity and timestamps match the raw persisted record. The first claim sets the run’s start time to its heartbeat. Retry claims retain that original time, and each new attempt records its own lease time. The same raw-record comparison applies to both library read-backs. Its initial lease must last the requested 30 seconds from the persisted heartbeat. Every captured claim warning must use bounded fields naming the current job, run, attempt and typed cause. A warning must identify a pending row at the start of that call that the call skips. A claim pass may emit at most 16 individual malformed-row warnings. Each warning field may occur once. A reported SQLSTATE for a next-attempt conflict must be `23505`. The lease-cause field accepts the exact seeded error variant, either directly or wrapped in `Some`. It can identify a refusal on its own. Budget, stage and conflict codes belong in the error-code field. When present, the text must match a checked diagnostic template, and raw row or error fields fail the cell. A skip warning must report its seeded record fault, a collision on the next attempt key, or an exhausted budget. The budget is exhausted when the pending attempt equals or exceeds the maximum. The collision can be reported with the row-specific unique-violation code while the healthy row is claimed;
 - **(b)** byte-for-byte unchanged and reported: a row-specific error for single-row calls, including the required lease or attempt decode cause on malformed release; a captured WARN naming the job and its decode cause for claim; a `deferred_row_errors` entry for the reaper;
 - **ReportedDeferral** (reaper only): the cause must match the decode error. Only `next_run_at` and `updated_at` may change. The latter must lie between database-clock samples around the calls and the former must be exactly one configured delay later. Evidence: the documented contract in `runledger/runledger-postgres/AGENTS.md` ("isolated and deferred via `job_queue.next_run_at`");
@@ -214,26 +223,37 @@ Known violating cells at the sync commit (72 entries in `known_violations.txt`):
 |---|---|---|---|---|
 | claim | 4 | An unknown nonblank stage rolls back both the claim and its healthy companion at both limits and both entry points | The candidate check validates lease columns. The returned queue record is the first claim-side reader to parse the stage. | Known batch-isolation finding. |
 | heartbeat | 1 | A heartbeat renews a row whose unknown stage prevents read-back | The renewal SQL matches the live lease identity. | Same extension as the malformed heartbeat cells below. |
-| claim | 8 | A PENDING retry row with `attempt` = max or max+1 is claimed to attempt 4 or 5 of 3 | no budget guard in `claim_ids.sql:9-24`/`:60-75`; `claim.rs:188` | Finding: round-3 #5 |
-| claim | 8 | `attempt = i32::MAX`: `attempt + 1` overflows (SQLSTATE 22003) and rolls back the whole batch, so the healthy row is not claimed either | `claim.rs:188`, rollback at `:145-147` | Finding: round-3 #5 |
-| claim | 8 | A PENDING row with `next_run_at` = `'infinity'` or year 270000 is skipped with no warning | `claim_ids.sql:10`/`:61-62`, head inspection `claim.rs:316-317` | Finding (N4). The crate guide says malformed PENDING candidates are excluded "while logging bounded sanitized warnings". |
-| reaper | 2 | An expired lease with an externally seeded finite future retry is silently skipped, with no prior report granting a delay | `reaper.rs:110` | Live at limits 1 and 16. A separate test observes a real deferral, a silent pass during its granted delay, and another typed report at the deadline. |
-| reaper | 4 | An expired LEASED row with `next_run_at` = `'infinity'` or year 270000 is never selected or reported | `reaper.rs:110` | Finding: round-3 #2 |
-| reaper | 6 | A LEASED row with `lease_expires_at` = NULL, `'infinity'` or year 270000 is never selected or reported | `reaper.rs:108-109` | Finding (N5). Same contract as round-3 #2: the reaper batch lookup decodes and rejects out-of-range timestamps, and reports per-row failures. |
-| claim | 16 | An existing `job_attempts` row at attempt+1 hits `uq_job_attempts_job_run_attempt` (23505) and rolls back the whole batch | insert `claim.rs:438-457`, rollback `:156-157` | Oracle extension (N3). No stated promise covers attempt rows ahead of the queue row; owner decision. |
-| release | 1 | A worker releases its expired unstarted lease, resets the attempt and requeues the job | `release.rs:159-198` updates without an expiry fence | Finding: round-3 #4, also exposed by `isolated_release`. |
-| heartbeat | 12 | Heartbeat renews rows that do not decode (bad `next_run_at`, `started_at` or `finished_at`), writing lease columns and a HEARTBEAT event | `lifecycle/heartbeat.rs:43-60` matches identity and expiry without decoding first | Oracle extension (N2). Heartbeat is not in the crate guide's list of decoded lease reads; owner decision. |
-| heartbeat | 2 | Heartbeat renews a LEASED row whose attempt is above `max_attempts` | `lifecycle/heartbeat.rs:43-60` | Oracle extension. It follows from the claim budget gap. |
+| claim | 8 | A PENDING retry row with `attempt` = max or max+1 is claimed to attempt 4 or 5 of 3 | no budget guard in `claim_ids.sql:9-24`/`:60-75`; `claim.rs:189` | Finding: round-3 #5 |
+| claim | 8 | `attempt = i32::MAX`: `attempt + 1` overflows (SQLSTATE 22003) and rolls back the whole batch, so the healthy row is not claimed either | `claim.rs:189`, rollback in `claim_jobs_inner` | Finding: round-3 #5 |
+| claim | 8 | A PENDING row with `next_run_at` = `'infinity'` or year 270000 is skipped with no warning | `claim_ids.sql:10`/`:61-62`, head inspection `claim.rs:348-349` | Finding (N4). The crate guide says malformed PENDING candidates are excluded "while logging bounded sanitized warnings". |
+| reaper | 2 | An expired lease with an externally seeded finite future retry is silently skipped, with no prior report granting a delay | `reaper.rs:111` | Live at limits 1 and 16. A separate test observes a real deferral, a silent pass during its granted delay, and another typed report at the deadline. |
+| reaper | 4 | An expired LEASED row with `next_run_at` = `'infinity'` or year 270000 is never selected or reported | `reaper.rs:111` | Finding: round-3 #2 |
+| reaper | 6 | A LEASED row with `lease_expires_at` = NULL, `'infinity'` or year 270000 is never selected or reported | `reaper.rs:109-110` | Finding (N5). Same contract as round-3 #2: the reaper batch lookup decodes and rejects out-of-range timestamps, and reports per-row failures. |
+| claim | 16 | An existing `job_attempts` row at attempt+1 hits `uq_job_attempts_job_run_attempt` (23505) and rolls back the whole batch | insert `claim.rs:470-489`, rollback in `claim_jobs_inner` | Oracle extension (N3). No stated promise covers attempt rows ahead of the queue row; owner decision. |
+| release | 1 | A worker releases its expired unstarted lease, resets the attempt and requeues the job | `release.rs:157-218` updates without an expiry fence | Finding: round-3 #4, also exposed by `isolated_release`. |
+| heartbeat | 12 | Heartbeat renews rows that do not decode (bad `next_run_at`, `started_at` or `finished_at`), writing lease columns and a HEARTBEAT event | `lifecycle/heartbeat.rs:31-48` matches identity and expiry without decoding first | Oracle extension (N2). Heartbeat is not in the crate guide's list of decoded lease reads; owner decision. |
+| heartbeat | 2 | Heartbeat renews a LEASED row whose attempt is above `max_attempts` | `lifecycle/heartbeat.rs:31-48` | Oracle extension. It follows from the claim budget gap. |
 
 Values such as year 270000, ±infinity and a `job_attempts` row ahead of the queue row are what a non-library writer can leave. These checks do not establish whether the library itself can produce them.
 
 **Limits.** The live harness checks seeded timestamps, including already-expired heartbeat and release calls. The model checks expiry between BEGIN and UPDATE and explores same-worker reclaim interleavings.
 
+## Live claim-identity tests
+
+These run in the normal native suite, against PostgreSQL 18:
+
+- `tests/claim_identity.rs` calls every function that takes a lease identity, after both a reaper and a worker release. The stale and current identities differ only in generation. The stale call must be refused and must leave the job, attempts, events and dead letters unchanged. The same call with the current identity must succeed. It also covers a heartbeat that waits on the row lock through a release and reclaim.
+- `tests/status_trigger.rs` checks that both startup paths refuse a missing, disabled or miswired trigger.
+
+The test-only constructor `jobs::test_support::job_lease_identity` needs the `test-support` feature. `job_continuation`, `job_lease_decode` and `lease_row_shapes` use it and declare `required-features`. The crate turns the feature on for its own tests with a self dev-dependency, so plain `cargo test` in the workspace runs them. Packaging drops that dependency, so the published package skips those three targets instead of failing to compile them. Give any new target that uses the constructor the same `required-features`.
+
+Not covered: old and new processes running at the same time, and replacement of the trigger function's body.
+
 ## How this verification was shown to fail
 
 Its author ran these with the original verification model at the sync commit, against the real code, following this skill. A trial by an agent reading the skill cold is proposed and has not been run.
 
-- **Removing `AND job_queue.lease_expires_at > clock_timestamp()` from `lifecycle/heartbeat.rs`.** The original model represented that change with `HeartbeatFenced = FALSE`. The current switch is `HeartbeatFence = "none"`. `check.sh` then reported `UNEXPECTED` on `current_fencing` (`HeartbeatStep#5` instead of `ReleaseUpdateStep#6`) and on `isolated_reclaim_identity` (`#5` instead of `#8`).
+- **Removing `AND job_queue.lease_expires_at > clock_timestamp()` from `lifecycle/heartbeat.rs`.** The original model represented that change with `HeartbeatFenced = FALSE`. The current switch is `HeartbeatFence = "none"`. `check.sh` then reported `UNEXPECTED` on `current_fencing` (`HeartbeatStep#5` instead of `ReleaseUpdateStep#6`) and on `isolated_reclaim_identity`, now `mutant_reclaim_identity` (`#5` instead of `#8`).
 - **Replacing the deferral of rows that fail decode in `reaper/batch.rs` with a no-op.** The harness reported 38 `BASELINE NEW` cells: the reported-deferral cells became silently skipped.
 
 Both changes were reverted, and both checks returned to their baselines.

@@ -6,6 +6,7 @@ PostgreSQL persistence for durable execution: queue lifecycle, workflow DAG stat
 ## Key entrypoints
 - `src/lib.rs`: crate API and shared DB error/result types.
 - `src/jobs.rs`: public jobs/workflow DB API exports.
+- `src/jobs/types/claimed.rs`: `ClaimedJob` and the identity of its claim.
 - `src/jobs/queue/{enqueue,claim,lifecycle,reaper}.rs` and
   `src/jobs/queue/lifecycle/*`: queue persistence paths.
 - `src/jobs/workflows/*`: workflow run/step persistence and dependency resolution.
@@ -62,6 +63,20 @@ PostgreSQL persistence for durable execution: queue lifecycle, workflow DAG stat
   (`QueryErrorCategory::Validation`, `"job.invalid_worker_id"`), and exclude
   malformed `PENDING` candidates from claim slots and resource claims while
   logging bounded sanitized warnings before mutation.
+- Each claim has its own identity. `trg_job_queue_status_transition` advances
+  `job_queue.claim_generation` whenever a row enters `LEASED`, for old binaries
+  too, and nothing resets it. Every lifecycle write that takes a
+  `JobLeaseIdentity` compares the generation with the job, run, attempt and
+  worker. The reaper passes the value from the row it locked. Keep the column on
+  `job_queue`: after a lock wait, READ COMMITTED rechecks only the locked row, so
+  an identity stored in another table can be stale. Only
+  `ClaimedJob::from_claim` (and `jobs::test_support`) may build an identity. No
+  read API, `JobQueueRecord` or `JobLeaseState` may expose the generation, or a
+  stale task could adopt the current claim. Never add a lifecycle function that
+  takes the fields separately. Do not grant `UPDATE` on the column.
+  `migrations/status_trigger.rs` checks the trigger's wiring on both startup
+  paths, but not its function body: a later additive migration may extend the
+  body, and this binary must still start.
 - Before and after changing claim, worker lease writes, unstarted-claim release,
   the reaper or lease decoding, follow the project skill
   `.claude/skills/verify-runledger-lease-handoff/SKILL.md`. It holds a TLA+ model

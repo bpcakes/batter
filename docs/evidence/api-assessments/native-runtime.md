@@ -595,3 +595,103 @@ release start-evidence classification, upfront claim `worker_id` validation,
 staged whitespace-owner cutover and remediation, validated reaped owners, and
 bounded retry exhaustion. Fresh-agent implementation/modification evaluation
 remains unexecuted.
+
+## Claim identity (`batter-grnu.10`, PR 1)
+
+`JobLeaseIdentity` was four public fields with a public constructor, and ten
+lifecycle functions took those fields separately. Releasing a claim before it
+starts lowers its attempt, so a reclaim by the same worker produced the same
+four values. A stale task's identity then matched the new claim. The bounded
+model found this as N1, and it was replayed on PostgreSQL 18.
+
+Each claim now has a generation on the `job_queue` row. A trigger advances it
+whenever a row enters `LEASED`, so claims by older binaries are numbered too.
+The four `claim_*` functions return `ClaimedJob`, whose `identity()` is the only
+way to get a `JobLeaseIdentity`. `ClaimedJob` validates the owner and attempt
+once and has no mutable access to the record, so `identity()` cannot fail or
+disagree with it. The runtime no longer has a branch for a claimed job without a
+lease. The ten functions and the constructor are removed, with no shims.
+
+Two alternatives were rejected by test on PostgreSQL 18.7, or by design:
+
+- Comparing `job_attempts.id` accepted a stale write. After a lock wait, READ
+  COMMITTED rechecks only the locked row and reads other tables from the
+  statement's old snapshot.
+- Advancing the generation in the claim SQL would not number older binaries'
+  claims.
+
+Against ADR-010's review questions:
+
+- **Forged or mixed identities.** In normal builds, code outside the crate
+  cannot build an identity or pair fields from different claims. A
+  `compile_fail` doctest covers the struct literal. Tests that need a state no
+  claim can produce use a constructor behind `test-support`, which the default
+  API surface does not contain.
+- **A stale task taking over the new claim.** No read API, `JobQueueRecord` or
+  `JobLeaseState` exposes the generation, so reading the job again gives a
+  stale task nothing to write with.
+- **Callers that have no claim.** Two call shapes had used context fields or
+  hand-built values. A handler gets a `JobContext` with no identity, so it uses
+  `JobExecutionHandler` and `JobExecution::persist_progress`. A consumer's test
+  claims a job. Both have before/after code in the changelog, because "pass
+  `ClaimedJob::identity`" does not help either one. This gap was found in the
+  final review, after two of this repository's own test handlers had needed a
+  helper that reads the generation back from the row. That helper is only for
+  tests: in a real handler it would give a stale task the new claim's value.
+- **A missing or miswired trigger.** Without the trigger, generations would
+  repeat unnoticed. Both startup paths refuse a missing, disabled or miswired
+  trigger. They do not check the function body, because a later additive
+  migration may extend it and this binary must still start. Privileged
+  replacement of the body is not detected. The worker role has no `UPDATE` on
+  the column.
+
+Remaining debt:
+
+- An identity is `Copy`, so one claim can be used in the wrong phase, such as
+  heartbeating before it is marked running. The database still refuses a stale
+  copy. `batter-grnu.3` owns the consuming prestart and started types, which
+  will replace `ClaimedJob` and reuse the generation.
+- The dead-letter UPDATE ignores its row count. If it ever matched no row, the
+  call would still write the dead letter, attempt and events, and return
+  success. That is unreachable today, because the row stays locked after its
+  identity is checked. `batter-05ci.3` owns failure settlement.
+
+Evidence, on PostgreSQL 18.7 unless noted:
+
+- The model was changed before product code, and `check.sh` matches 33 of 33
+  configs. Three mutants without the generation still violate, and their
+  counterparts with the code's switches pass.
+- The harness ran 679 cells and matched its 72-line baseline, with no failed
+  controls. Two new cells present the previous claim's identity, and both pass.
+- `tests/claim_identity.rs` calls all 12 lifecycle writes after a reaper release
+  and after a worker release. Each stale call is refused and changes nothing,
+  and the same call with the current identity settles the job as expected. It
+  also covers a heartbeat that waits on the row lock through a reclaim.
+- Each check was broken in a separate copy. Removing the heartbeat or
+  failure-lookup check, or the trigger's increment, fails the tests. For worker
+  release, mark-running, success and continuation, the check before the write
+  and the check in its UPDATE each refuse a stale identity alone, so both must
+  be removed. Comparing any of the six locked UPDATEs with the wrong value fails
+  the current-identity control. That first exposed a control too weak to notice
+  the dead-letter case above. Removing only the check from the dead-letter or
+  retry UPDATE is not detected: the lookup decides that result.
+- Binaries built from `runledger-postgres` 0.12.0 and from `master` at
+  `eb40a16c` start and work on the migrated schema. Both accept a stale
+  heartbeat, so N1 stays open until the last older process stops.
+- `scripts/test_reference_live.sh` passes: 73 cases, plus the
+  maintenance-session and provider-state probes. The reference service's
+  production code needed no change. Its first run failed in the lease-fence
+  probe, which also fails at `0faf3bea` and passes on `master`. The probe gave a
+  `PENDING` job attempts but no `started_at`. Since `batter-grnu.1`, claim skips
+  such a row as malformed, so the worker never reached the fence. The probe now
+  sets `started_at`, and its assertions are unchanged. With that data, the case
+  passed 5 of 5 separate runs with this change and 3 of 5 at `0faf3bea`. Those
+  two failures were at different later steps on a heavily loaded machine, and
+  their cause was not found. The five passes do not show that this change fixes
+  it.
+- The trigger adds about 2 microseconds per claimed row: 12.1 against 10.1, the
+  medians of 7 alternating runs of a 20,000-row claim UPDATE. A full claim was
+  not timed.
+
+Old and new processes running at the same time, and a fresh-agent
+implementation or modification, have not been tested.

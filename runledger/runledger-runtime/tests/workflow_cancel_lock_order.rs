@@ -6,11 +6,11 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::jobs::test_support::workflow_run_release_lock_key;
 use runledger_postgres::jobs::{
-    CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome, JobContinuationUpdate,
-    JobFailureUpdate, JobQueueRecord, WorkflowRunDbRecord, WorkflowStepDbRecord,
+    ClaimedJob, CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome,
+    JobContinuationUpdate, JobFailureUpdate, WorkflowRunDbRecord, WorkflowStepDbRecord,
     cancel_workflow_run_tx, claim_jobs_for_types, complete_external_workflow_step_tx,
-    complete_job_continuation_with_outcome, complete_job_failure, complete_job_success,
-    enqueue_workflow_run, get_job_by_id, list_workflow_steps,
+    complete_job_continuation_with_outcome_for_lease, complete_job_failure_for_lease,
+    complete_job_success_for_lease, enqueue_workflow_run, get_job_by_id, list_workflow_steps,
 };
 use serde_json::json;
 use sqlx::types::Uuid;
@@ -52,7 +52,7 @@ async fn setup_claimed_continuation_workflow(
     EphemeralDatabase,
     WorkflowRunDbRecord,
     WorkflowStepDbRecord,
-    JobQueueRecord,
+    ClaimedJob,
 ) {
     let (pool, database) = setup_ephemeral_pool(database_name, 8).await;
     let job_type = JobType::new("jobs.test.workflow_continuation_cancel_race");
@@ -164,16 +164,9 @@ async fn workflow_job_completion_rejects_non_read_committed_transaction() {
         .execute(&pool)
         .await
         .expect("set default isolation to repeatable read");
-    let error = complete_job_success(
-        &pool,
-        job.id,
-        job.run_number,
-        job.attempt(),
-        &worker_id,
-        None,
-    )
-    .await
-    .expect_err("workflow terminal completion should reject non-read-committed isolation");
+    let error = complete_job_success_for_lease(&pool, job.identity(), None)
+        .await
+        .expect_err("workflow terminal completion should reject non-read-committed isolation");
     assert_eq!(
         query_error_code(&error),
         Some("workflow.terminal_completion_unsupported_isolation")
@@ -323,10 +316,6 @@ async fn cancel_workflow_run_locks_job_rows_before_workflow_steps() {
 async fn handler_continuation_wins_job_lock_before_workflow_cancellation() {
     let (pool, database, run, step, job) =
         setup_claimed_continuation_workflow("workflow_continuation_then_cancel").await;
-    let worker_id = job
-        .owner()
-        .map(str::to_owned)
-        .expect("claimed job has worker id");
     let mut held_step_tx = pool.begin().await.expect("begin held step tx");
     sqlx::query!(
         "SELECT id FROM workflow_steps WHERE id = $1 FOR UPDATE",
@@ -339,12 +328,9 @@ async fn handler_continuation_wins_job_lock_before_workflow_cancellation() {
     let continuation_pool = pool.clone();
     let mut continuation_task = tokio::spawn(async move {
         let checkpoint = json!({"cursor": 1});
-        complete_job_continuation_with_outcome(
+        complete_job_continuation_with_outcome_for_lease(
             &continuation_pool,
-            job.id,
-            job.run_number,
-            job.attempt(),
-            &worker_id,
+            job.identity(),
             &JobContinuationUpdate {
                 delay: Duration::ZERO,
                 progress_done: Some(1),
@@ -409,10 +395,6 @@ async fn handler_continuation_wins_job_lock_before_workflow_cancellation() {
 async fn workflow_cancellation_wins_job_lock_before_handler_continuation() {
     let (pool, database, run, step, job) =
         setup_claimed_continuation_workflow("workflow_cancel_then_continuation").await;
-    let worker_id = job
-        .owner()
-        .map(str::to_owned)
-        .expect("claimed job has worker id");
     let mut held_step_tx = pool.begin().await.expect("begin held step tx");
     sqlx::query!(
         "SELECT id FROM workflow_steps WHERE id = $1 FOR UPDATE",
@@ -438,12 +420,9 @@ async fn workflow_cancellation_wins_job_lock_before_handler_continuation() {
 
     let continuation_pool = pool.clone();
     let mut continuation_task = tokio::spawn(async move {
-        complete_job_continuation_with_outcome(
+        complete_job_continuation_with_outcome_for_lease(
             &continuation_pool,
-            job.id,
-            job.run_number,
-            job.attempt(),
-            &worker_id,
+            job.identity(),
             &JobContinuationUpdate {
                 delay: Duration::ZERO,
                 progress_done: None,
@@ -745,21 +724,9 @@ async fn job_completion_waits_for_release_lock_and_releases_after_rollback() {
     .expect("hold exclusive workflow release lock");
 
     let completion_pool = pool.clone();
-    let parent_worker_id = parent_job
-        .owner()
-        .expect("claimed job has worker id")
-        .to_owned();
-    let parent_attempt = parent_job.attempt();
+    let completion_claim = parent_job.clone();
     let mut completion_task = tokio::spawn(async move {
-        complete_job_success(
-            &completion_pool,
-            parent_job.id,
-            parent_job.run_number,
-            parent_attempt,
-            &parent_worker_id,
-            None,
-        )
-        .await
+        complete_job_success_for_lease(&completion_pool, completion_claim.identity(), None).await
     });
 
     wait_for_completion_to_block_on_shared_release_lock(&pool).await;
@@ -846,14 +813,7 @@ async fn job_completion_release_lock_timeout_returns_release_conflict() {
 
     let error = timeout(
         Duration::from_secs(15),
-        complete_job_success(
-            &pool,
-            root_job.id,
-            root_job.run_number,
-            root_job.attempt(),
-            worker_id,
-            None,
-        ),
+        complete_job_success_for_lease(&pool, root_job.identity(), None),
     )
     .await
     .expect("completion should return after release lock timeout")
@@ -1038,21 +998,9 @@ async fn job_completion_after_cancel_commit_does_not_reenqueue_dependents() {
     .expect("hold exclusive workflow release lock");
 
     let completion_pool = pool.clone();
-    let parent_worker_id = parent_job
-        .owner()
-        .expect("claimed job has worker id")
-        .to_owned();
-    let parent_attempt = parent_job.attempt();
+    let completion_claim = parent_job.clone();
     let mut completion_task = tokio::spawn(async move {
-        complete_job_success(
-            &completion_pool,
-            parent_job.id,
-            parent_job.run_number,
-            parent_attempt,
-            &parent_worker_id,
-            None,
-        )
-        .await
+        complete_job_success_for_lease(&completion_pool, completion_claim.identity(), None).await
     });
 
     wait_for_completion_to_block_on_shared_release_lock(&pool).await;
@@ -1320,21 +1268,9 @@ async fn queue_success_waits_for_release_lock_and_releases_dependents() {
     .expect("hold exclusive workflow release advisory lock");
 
     let completion_pool = pool.clone();
-    let root_worker_id = root_job
-        .owner()
-        .expect("claimed job should have worker id")
-        .to_owned();
-    let root_attempt = root_job.attempt();
+    let completion_claim = root_job.clone();
     let mut completion_task = tokio::spawn(async move {
-        complete_job_success(
-            &completion_pool,
-            root_job.id,
-            root_job.run_number,
-            root_attempt,
-            &root_worker_id,
-            None,
-        )
-        .await
+        complete_job_success_for_lease(&completion_pool, completion_claim.identity(), None).await
     });
 
     wait_for_completion_to_block_on_shared_release_lock(&pool).await;
@@ -1415,12 +1351,9 @@ async fn retryable_workflow_job_failure_returns_step_to_enqueued() {
         .expect("workflow step exists");
     assert_eq!(running_step.status, WorkflowStepStatus::Running);
 
-    complete_job_failure(
+    complete_job_failure_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt(),
-        job.owner().expect("claimed job has worker id"),
+        job.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "test.retryable",

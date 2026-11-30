@@ -203,6 +203,7 @@ pub(super) const DIRECT_JOB_EXECUTION: &[Requirement] = &[
         select: &[
             "attempt",
             "checkpoint",
+            "claim_generation",
             "created_at",
             "execution_resource_key",
             "finished_at",

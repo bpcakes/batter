@@ -61,6 +61,9 @@ impl EntryPoint {
     }
 }
 
+/// Seeded `job_queue.claim_generation`.
+const SEEDED_GENERATION: i64 = 7;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AttemptRowSpec {
     pub class: AttemptRowClass,
@@ -71,6 +74,8 @@ pub struct AttemptRowSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RowSpec {
     pub run_number: i32,
+    /// Nonzero, so "rises by exactly one on a claim" is a real check.
+    pub claim_generation: i64,
     pub status: StatusClass,
     pub attempt: i32,
     pub max_attempts: i32,
@@ -101,6 +106,7 @@ impl RowSpec {
 const fn leased_base(attempt_row: AttemptRowClass, lease_expires_at: TimestampClass) -> RowSpec {
     RowSpec {
         run_number: 1,
+        claim_generation: SEEDED_GENERATION,
         status: StatusClass::Leased,
         attempt: 1,
         max_attempts: MAX_ATTEMPTS,
@@ -124,6 +130,7 @@ pub const fn base_spec(entry: EntryPoint) -> RowSpec {
     match entry {
         EntryPoint::Claim(..) => RowSpec {
             run_number: 1,
+            claim_generation: SEEDED_GENERATION,
             status: StatusClass::Pending,
             attempt: 0,
             max_attempts: MAX_ATTEMPTS,
@@ -198,6 +205,8 @@ pub enum Factor {
     LaterRunMalformedClaim,
     PreviousRunCaller,
     PreviousAttemptCaller,
+    /// The same job, run, attempt and owner, from the claim before this one.
+    PreviousClaimCaller,
     Stage(StageClass),
 }
 
@@ -208,6 +217,7 @@ impl Factor {
             Self::Status(status) => spec.status = status,
             Self::LaterRun | Self::PreviousRunCaller => spec.run_number = 2,
             Self::PreviousAttemptCaller => spec.attempt = 2,
+            Self::PreviousClaimCaller => spec.claim_generation = SEEDED_GENERATION + 1,
             Self::LaterRunExhausted => {
                 spec.run_number = 2;
                 spec.attempt = spec.max_attempts;
@@ -352,7 +362,7 @@ impl Factor {
             Self::LaterRunMissingAttempt => "run_number+attempt_row (pair)".to_owned(),
             Self::LaterRun => "run_number".to_owned(),
             Self::LaterRunMalformedClaim => "run_number+worker_id (pair)".to_owned(),
-            Self::PreviousRunCaller | Self::PreviousAttemptCaller => {
+            Self::PreviousRunCaller | Self::PreviousAttemptCaller | Self::PreviousClaimCaller => {
                 "presented lease identity".to_owned()
             }
             Self::LaterPrestartRelease => "attempt+origin (pair)".to_owned(),
@@ -377,6 +387,7 @@ impl Factor {
             Self::LaterRunMalformedClaim => "2, unexpected owner".to_owned(),
             Self::PreviousRunCaller => "prior run, same attempt and owner".to_owned(),
             Self::PreviousAttemptCaller => "prior attempt, same run and owner".to_owned(),
+            Self::PreviousClaimCaller => "prior claim, same run, attempt and owner".to_owned(),
             Self::LaterPrestartRelease => "2, WORKER_PRESTART unstarted".to_owned(),
             Self::RunningStart(_, time) => time.sql().to_owned(),
             Self::Stage(stage) => stage.sql().to_owned(),
@@ -448,7 +459,11 @@ pub fn factors_for(entry: EntryPoint) -> Vec<Factor> {
         factors.extend([Factor::LaterPrestartRelease, Factor::LaterRunExhausted]);
     }
     if matches!(entry, EntryPoint::ReleaseUnstarted | EntryPoint::Heartbeat) {
-        factors.extend([Factor::PreviousRunCaller, Factor::PreviousAttemptCaller]);
+        factors.extend([
+            Factor::PreviousRunCaller,
+            Factor::PreviousAttemptCaller,
+            Factor::PreviousClaimCaller,
+        ]);
     }
     factors.extend(StageClass::ALL.into_iter().map(Factor::Stage));
     factors

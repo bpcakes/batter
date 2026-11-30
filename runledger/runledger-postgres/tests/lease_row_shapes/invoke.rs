@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use runledger_postgres::jobs::{
-    JobLeaseIdentity, ReapExpiredLeasesDetailedResult, claim_jobs, claim_prestart_jobs,
+    ClaimedJob, JobLeaseIdentity, ReapExpiredLeasesDetailedResult, claim_jobs, claim_prestart_jobs,
     heartbeat_job_for_lease, reap_expired_leases_with_diagnostics, release_unstarted_job_claim,
 };
 use runledger_postgres::{DbPool, JobLeaseDecodeError};
@@ -431,7 +431,9 @@ pub async fn claim_once(pool: &DbPool, origin: ClaimEntry, limit: BatchLimit) ->
     };
     let joined = tokio::spawn(task.with_subscriber(logs.clone())).await;
     ClaimCall {
-        outcome: outcome_of(joined, std::convert::identity),
+        outcome: outcome_of(joined, |claimed| {
+            claimed.into_iter().map(ClaimedJob::into_record).collect()
+        }),
         warnings: logs.take(),
     }
 }

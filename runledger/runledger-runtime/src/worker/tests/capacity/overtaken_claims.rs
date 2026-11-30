@@ -12,9 +12,8 @@ use super::{capacity_config, enqueue_refill_jobs};
 use crate::RuntimeLoopExit;
 use crate::registry::JobRegistry;
 use runledger_core::jobs::JobStatus;
-use runledger_postgres::jobs::{
-    JobLeaseIdentity, JobQueueRecord, get_job_by_id, release_unstarted_job_claim,
-};
+use runledger_postgres::jobs::test_support::job_lease_identity;
+use runledger_postgres::jobs::{JobQueueRecord, get_job_by_id, release_unstarted_job_claim};
 
 async fn wait_for_claim_to_block_on_queue_lock(pool: &PgPool) {
     for _ in 0..100 {
@@ -190,7 +189,8 @@ async fn assert_release_misses_are_classified_apart_from_failures(
     released: &JobQueueRecord,
 ) {
     let release = |job: &JobQueueRecord, attempt, worker_id: &'static str| {
-        let identity = JobLeaseIdentity::new(job.id, job.run_number, attempt, worker_id);
+        // Each job was claimed exactly once, so its generation is 1.
+        let identity = job_lease_identity(job.id, job.run_number, attempt, worker_id, 1);
         release_unstarted_job_claim(pool, identity, "TEST_CLASSIFICATION", 0)
     };
     let requeued = release(released, 1, "worker-capacity-test")

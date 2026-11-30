@@ -15,6 +15,12 @@ use crate::{DbTx, Error, Result};
 use super::super::types::JobLeaseIdentity;
 use super::super::workflows::{on_retry_scheduled, on_terminal};
 
+mod retry_timing;
+
+pub(super) use self::retry_timing::ResolvedRetryTiming;
+#[cfg(test)]
+pub(super) use self::retry_timing::RetryTimingSource;
+
 pub(super) const LEASE_EXPIRED_FAILURE: FailureDetails<'static> = FailureDetails {
     kind_db_value: "LEASE_EXPIRED",
     code: "job.lease_expired",
@@ -38,7 +44,7 @@ impl FailureIdentity {
     }
 
     const fn from_lease(identity: JobLeaseIdentity<'_>) -> Self {
-        Self::new(identity.job_id, identity.run_number, identity.attempt)
+        Self::new(identity.job_id(), identity.run_number(), identity.attempt())
     }
 }
 
@@ -91,112 +97,6 @@ impl<'a> DeadLetterSnapshot<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RetryTimingSource {
-    Policy,
-    HandlerNotBefore,
-}
-
-impl RetryTimingSource {
-    const fn as_db_value(self) -> &'static str {
-        match self {
-            Self::Policy => "POLICY",
-            Self::HandlerNotBefore => "HANDLER_NOT_BEFORE",
-        }
-    }
-}
-
-/// The durable outcome of reconciling policy backoff with an optional handler
-/// lower bound. The variants deliberately encode the audit relationship:
-/// policy-only retries have no handler timestamp, policy-won retries retain a
-/// superseded handler timestamp, and handler-won retries use that timestamp as
-/// their effective schedule.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ResolvedRetryTiming {
-    PolicyOnly {
-        policy_retry_delay_ms: i32,
-        effective_next_run_at: DateTime<Utc>,
-    },
-    PolicyWonOverHandlerHint {
-        policy_retry_delay_ms: i32,
-        requested_retry_not_before: DateTime<Utc>,
-        effective_next_run_at: DateTime<Utc>,
-    },
-    HandlerHintWon {
-        policy_retry_delay_ms: i32,
-        requested_retry_not_before: DateTime<Utc>,
-    },
-}
-
-impl ResolvedRetryTiming {
-    pub(super) const fn policy_retry_delay_ms(self) -> i32 {
-        match self {
-            Self::PolicyOnly {
-                policy_retry_delay_ms,
-                ..
-            }
-            | Self::PolicyWonOverHandlerHint {
-                policy_retry_delay_ms,
-                ..
-            }
-            | Self::HandlerHintWon {
-                policy_retry_delay_ms,
-                ..
-            } => policy_retry_delay_ms,
-        }
-    }
-
-    pub(super) const fn requested_retry_not_before(self) -> Option<DateTime<Utc>> {
-        match self {
-            Self::PolicyOnly { .. } => None,
-            Self::PolicyWonOverHandlerHint {
-                requested_retry_not_before,
-                ..
-            }
-            | Self::HandlerHintWon {
-                requested_retry_not_before,
-                ..
-            } => Some(requested_retry_not_before),
-        }
-    }
-
-    pub(super) const fn effective_next_run_at(self) -> DateTime<Utc> {
-        match self {
-            Self::PolicyOnly {
-                effective_next_run_at,
-                ..
-            }
-            | Self::PolicyWonOverHandlerHint {
-                effective_next_run_at,
-                ..
-            } => effective_next_run_at,
-            Self::HandlerHintWon {
-                requested_retry_not_before,
-                ..
-            } => requested_retry_not_before,
-        }
-    }
-
-    pub(super) const fn source(self) -> RetryTimingSource {
-        match self {
-            Self::PolicyOnly { .. } | Self::PolicyWonOverHandlerHint { .. } => {
-                RetryTimingSource::Policy
-            }
-            Self::HandlerHintWon { .. } => RetryTimingSource::HandlerNotBefore,
-        }
-    }
-
-    pub(super) const fn handler_hint_won_not_before(self) -> Option<DateTime<Utc>> {
-        match self {
-            Self::HandlerHintWon {
-                requested_retry_not_before,
-                ..
-            } => Some(requested_retry_not_before),
-            Self::PolicyOnly { .. } | Self::PolicyWonOverHandlerHint { .. } => None,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct HandlerFailureTransition<'a> {
     lease: JobLeaseIdentity<'a>,
@@ -237,7 +137,7 @@ impl<'a> HandlerFailureTransition<'a> {
         insert_handler_failed_event(tx, self.lease, self.failure, "insert failed event terminal")
             .await?;
         insert_handler_dead_lettered_event(tx, self.lease, self.failure).await?;
-        notify_workflow_terminal(tx, self.lease.job_id, self.failure).await
+        notify_workflow_terminal(tx, self.lease.job_id(), self.failure).await
     }
 
     pub(super) async fn apply_retry(
@@ -256,7 +156,7 @@ impl<'a> HandlerFailureTransition<'a> {
         insert_handler_failed_event(tx, self.lease, self.failure, "insert failed event retry")
             .await?;
         insert_handler_retry_scheduled_event(tx, self.lease, retry_timing).await?;
-        notify_workflow_retry(tx, self.lease.job_id, self.failure).await
+        notify_workflow_retry(tx, self.lease.job_id(), self.failure).await
     }
 }
 
@@ -367,14 +267,16 @@ async fn mark_handler_dead_lettered_queue(
            AND run_number = $2
            AND attempt = $3
            AND worker_id = $4
+           AND claim_generation = $8
            AND status = 'LEASED'",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
-        identity.worker_id,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
+        identity.worker_id(),
         failure.kind_db_value,
         failure.code,
         failure.message,
+        identity.claim_generation(),
     )
     .execute(&mut **tx)
     .await
@@ -505,9 +407,9 @@ async fn insert_handler_failed_event(
             'FAILED',
             jsonb_build_object('kind', $4::text, 'error_code', $5::text, 'error_message', $6::text)
          )",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
         failure.kind_db_value,
         failure.code,
         failure.message,
@@ -567,9 +469,9 @@ async fn insert_handler_dead_lettered_event(
             'DEAD_LETTERED',
             jsonb_build_object('kind', $4::text, 'error_code', $5::text)
          )",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
         failure.kind_db_value,
         failure.code,
     )
@@ -634,16 +536,18 @@ async fn mark_handler_retryable_queue(
            AND run_number = $2
            AND attempt = $3
            AND worker_id = $4
+           AND claim_generation = $9
            AND status = 'LEASED'
          RETURNING next_run_at",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
-        identity.worker_id,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
+        identity.worker_id(),
         next_run_at,
         failure.kind_db_value,
         failure.code,
         failure.message,
+        identity.claim_generation(),
     )
     .fetch_one(&mut **tx)
     .await
@@ -702,9 +606,9 @@ async fn finish_handler_retry_attempt(
          WHERE job_id = $1
            AND run_number = $2
            AND attempt = $3",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
         failure.kind_db_value,
         failure.code,
         failure.message,
@@ -776,9 +680,9 @@ async fn insert_handler_retry_scheduled_event(
                 )
             )
          )",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
         retry_timing.policy_retry_delay_ms(),
         retry_timing.requested_retry_not_before(),
         retry_timing.effective_next_run_at(),

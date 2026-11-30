@@ -2,7 +2,7 @@ use std::fmt;
 
 use sqlx::migrate::MigrateError;
 
-use super::{OnlineIndexProblem, WorkflowJobLinkTriggerDiagnostic};
+use super::{JobStatusTriggerProblem, OnlineIndexProblem, WorkflowJobLinkTriggerDiagnostic};
 
 mod cleanup;
 mod online;
@@ -32,6 +32,12 @@ pub enum SchemaCompatibilityError {
     WorkflowJobLinkExpandTriggersInvalid {
         trigger_diagnostics: Vec<WorkflowJobLinkTriggerDiagnostic>,
         inconsistent_link_count: i64,
+    },
+    /// The `job_queue` trigger that gives each claim its own generation is
+    /// missing, disabled or miswired, so stale lease identities would not be
+    /// refused. Restore the trigger from migration `202611300001`.
+    JobStatusTriggerInvalid {
+        problems: Vec<JobStatusTriggerProblem>,
     },
     Incompatible(MigrateError),
     MigrationUnlock(MigrateError),
@@ -137,6 +143,9 @@ impl fmt::Display for SchemaCompatibilityError {
                     "; found {inconsistent_link_count} inconsistent relationships"
                 )
             }
+            Self::JobStatusTriggerInvalid { problems } => {
+                super::status_trigger::write_problems(f, problems)
+            }
             Self::OnlineIndex { index, problem } => {
                 write!(f, "Runledger online index {index} {problem}")
             }
@@ -164,7 +173,8 @@ impl std::error::Error for SchemaCompatibilityError {
             Self::MissingMigrationHistory { .. } | Self::OnlineIndex { .. } => None,
             Self::LegacyIdempotencySnapshotsMissing { .. } => None,
             Self::WorkflowJobLinkExpandInvalid { .. }
-            | Self::WorkflowJobLinkExpandTriggersInvalid { .. } => None,
+            | Self::WorkflowJobLinkExpandTriggersInvalid { .. }
+            | Self::JobStatusTriggerInvalid { .. } => None,
             Self::Incompatible(error) | Self::MigrationUnlock(error) => Some(error),
         }
     }

@@ -48,6 +48,7 @@ GRANT SELECT ("run_number"), INSERT ("run_number") ON TABLE "jobs"."job_executio
 GRANT SELECT ("worker_id"), INSERT ("worker_id") ON TABLE "jobs"."job_execution_resource_claims" TO "jobs_service";
 GRANT SELECT ("attempt"), UPDATE ("attempt") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("checkpoint"), UPDATE ("checkpoint") ON TABLE "jobs"."job_queue" TO "jobs_service";
+GRANT SELECT ("claim_generation") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("created_at") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("execution_resource_key") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("finished_at"), UPDATE ("finished_at") ON TABLE "jobs"."job_queue" TO "jobs_service";

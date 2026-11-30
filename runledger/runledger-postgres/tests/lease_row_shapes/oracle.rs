@@ -120,7 +120,10 @@ impl Evidence<'_> {
     pub fn scope(&self) -> RowScope {
         match self.rows {
             CellRows::Single {
-                caller: super::seed::Caller::PreviousRun | super::seed::Caller::PreviousAttempt,
+                caller:
+                    super::seed::Caller::PreviousRun
+                    | super::seed::Caller::PreviousAttempt
+                    | super::seed::Caller::PreviousClaim,
                 ..
             } => RowScope::NotEligible(Ineligibility::PriorIdentity),
             _ => row_scope(self.entry, self.spec),

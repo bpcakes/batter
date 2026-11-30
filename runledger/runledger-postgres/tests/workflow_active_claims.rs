@@ -6,9 +6,9 @@ use runledger_core::jobs::{
 use runledger_postgres::Error;
 use runledger_postgres::jobs::{
     EnqueueActiveWorkflowOutcome, JobDefinitionUpsert, cancel_job, cancel_workflow_run_tx,
-    claim_jobs, complete_job_success, enqueue_or_get_active_workflow, enqueue_workflow_run,
-    enqueue_workflow_run_handle, get_job_by_id, reap_expired_leases_with_diagnostics,
-    upsert_job_definition_tx,
+    claim_jobs, complete_job_success_for_lease, enqueue_or_get_active_workflow,
+    enqueue_workflow_run, enqueue_workflow_run_handle, get_job_by_id,
+    reap_expired_leases_with_diagnostics, upsert_job_definition_tx,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
@@ -288,25 +288,13 @@ async fn terminal_completion_and_active_enqueue_race_leaves_one_reusable_claim()
         .await
         .expect("claim first workflow job");
     let job = claimed.pop().expect("first workflow job is claimable");
-    let worker_id = job
-        .owner()
-        .map(str::to_owned)
-        .expect("claimed job worker id");
     let barrier = Arc::new(Barrier::new(2));
 
     let completion_pool = pool.clone();
     let completion_barrier = barrier.clone();
     let completion = tokio::spawn(async move {
         completion_barrier.wait().await;
-        complete_job_success(
-            &completion_pool,
-            job.id,
-            job.run_number,
-            job.attempt(),
-            &worker_id,
-            None,
-        )
-        .await
+        complete_job_success_for_lease(&completion_pool, job.identity(), None).await
     });
     let enqueue_pool = pool.clone();
     let enqueue_barrier = barrier.clone();

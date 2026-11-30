@@ -56,6 +56,7 @@ have been removed; Git retains their history.
 - <a id="postgresql-18-guarded-index-removal-2026-10-27"></a>[PostgreSQL 18 guarded index removal, 2026-10-27](references/postgresql.md#postgresql-18-guarded-index-removal-2026-10-27)
 - <a id="postgresql-18-scoped-managed-apply-2026-10-26"></a>[PostgreSQL 18 scoped managed apply, 2026-10-26](references/postgresql.md#postgresql-18-scoped-managed-apply-2026-10-26)
 - <a id="postgresql-18-managed-routine-and-trigger-semantics-2026-10-15"></a>[PostgreSQL 18 managed routine and trigger semantics, 2026-10-15](references/postgresql.md#postgresql-18-managed-routine-and-trigger-semantics-2026-10-15)
+- [PostgreSQL 18 row rechecks and column triggers, 2026-11-30](references/postgresql.md#postgresql-18-row-rechecks-and-column-triggers-2026-11-30)
 - <a id="postgresql-18-constraint-trigger-semantics-2026-10-16"></a>[PostgreSQL 18 constraint trigger semantics, 2026-10-16](references/postgresql.md#postgresql-18-constraint-trigger-semantics-2026-10-16)
 - <a id="postgresql-cleanup-prepared-plan-selection-2026-10-12"></a>[PostgreSQL cleanup prepared-plan selection, 2026-10-12](references/postgresql.md#postgresql-cleanup-prepared-plan-selection-2026-10-12)
 - <a id="postgresql-column-privileges-for-key-identified-cleanup-2026-10-11"></a>[PostgreSQL column privileges for key-identified cleanup, 2026-10-11](references/postgresql.md#postgresql-column-privileges-for-key-identified-cleanup-2026-10-11)

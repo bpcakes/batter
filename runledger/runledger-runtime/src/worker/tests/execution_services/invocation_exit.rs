@@ -260,7 +260,7 @@ async fn gated_exit(
     let (job_id, mut job) =
         enqueue_and_claim_job(pool, EXIT_TYPE, max_attempts, json!({}), "exit-worker").await;
     if let Some(seconds) = timeout_seconds {
-        job.timeout_seconds = seconds;
+        job = edit_claimed_job(job, |job| job.timeout_seconds = seconds);
     }
     let (registry, mut received, _) = exit_registry(exit);
     let held = hold_gate(pool).await;

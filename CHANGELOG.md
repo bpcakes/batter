@@ -8,6 +8,34 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- **Breaking:** in `batter::runledger::native::postgres` (also reached via
+  `batter_runledger::native::postgres` and `runledger_postgres`), each job claim
+  has its own identity (`batter-grnu.10`). The four `claim_*` functions return
+  `Vec<ClaimedJob>`. `JobLeaseIdentity::new` and the ten lifecycle functions
+  that took the job, run, attempt and worker separately are removed. Add
+  `_for_lease` to each of those names and pass `ClaimedJob::identity()`. A job
+  handler has no identity: implement `JobExecutionHandler` and call
+  `persist_progress`. A test claims a job and uses that claim's identity.
+  Startup requires migration `202611300001` and its trigger, and rejects a bad
+  trigger with `SchemaCompatibilityError::JobStatusTriggerInvalid`. The worker
+  role also needs `SELECT (claim_generation)` on `job_queue`.
+  [runledger/CHANGELOG.md](runledger/CHANGELOG.md) has before/after code for
+  every call shape. Until every older process has stopped, its stale tasks can
+  still write to a newer claim, so follow the
+  [rollout](runledger/docs/downstream-agent-guide.md#claim-generation-rollout).
+
+  ```rust,ignore
+  // Before
+  let job = claim_jobs(&pool, worker_id, 30, 1).await?.remove(0);
+  let lease = JobLeaseIdentity::new(job.id, job.run_number, job.attempt(), worker_id);
+  heartbeat_job(&pool, job.id, job.run_number, job.attempt(), worker_id, 30).await?;
+
+  // After
+  let job = claim_jobs(&pool, worker_id, 30, 1).await?.remove(0);
+  let lease = job.identity();
+  heartbeat_job_for_lease(&pool, lease, 30).await?;
+  ```
+
 - **Breaking:** `batter::runledger::native::postgres::jobs::JobQueueRecord`
   (also reached via `batter_runledger::native::postgres` and
   `runledger_postgres`) replaces its eight independent lease and lifecycle

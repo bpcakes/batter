@@ -3,9 +3,10 @@ use std::time::Duration;
 use runledger_core::jobs::{JobFailureKind, JobStatus, JobType};
 use runledger_postgres::jobs::{
     JobCompletionUpdate, JobContinuationUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureUpdate,
-    JobLeaseIdentity, cancel_job, claim_jobs, claim_jobs_for_types, claim_prestart_jobs,
-    complete_job_continuation, complete_job_failure, complete_job_success, enqueue_job,
-    enqueue_job_with_execution_resource, get_job_by_id, heartbeat_job, reap_expired_leases,
+    cancel_job, claim_jobs, claim_jobs_for_types, claim_prestart_jobs,
+    complete_job_continuation_for_lease, complete_job_failure_for_lease,
+    complete_job_success_for_lease, enqueue_job, enqueue_job_with_execution_resource,
+    get_job_by_id, heartbeat_job_for_lease, reap_expired_leases,
     reap_expired_leases_with_diagnostics, release_unstarted_job_claim, upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error};
@@ -220,16 +221,9 @@ async fn one_of_one_hundred_concurrent_claimers_owns_the_resource() {
     assert_eq!(claims.len(), 1);
     assert_eq!(claim_count(&pool).await, 1);
     let owner = claims.pop().expect("one owner");
-    heartbeat_job(
-        &pool,
-        owner.id,
-        owner.run_number,
-        owner.attempt(),
-        owner.owner().expect("worker id"),
-        60,
-    )
-    .await
-    .expect("extend owner lease");
+    heartbeat_job_for_lease(&pool, owner.identity(), 60)
+        .await
+        .expect("extend owner lease");
     let extended = get_job_by_id(&pool, None, owner.id)
         .await
         .expect("load extended owner")
@@ -286,12 +280,9 @@ async fn one_of_one_hundred_concurrent_claimers_owns_the_resource() {
         .expect("unconstrained job should use the worker slot");
     assert_eq!(free_claim.id, free_job_id);
 
-    complete_job_success(
+    complete_job_success_for_lease(
         &pool,
-        owner.id,
-        owner.run_number,
-        owner.attempt(),
-        owner.owner().expect("owner worker"),
+        owner.identity(),
         Some(&JobCompletionUpdate {
             progress_done: None,
             progress_total: None,
@@ -498,16 +489,9 @@ async fn identical_resource_keys_coordinate_globally_across_organizations() {
     assert_eq!(claim_count(&pool).await, 1);
 
     let first = &first_claims[0];
-    complete_job_success(
-        &pool,
-        first.id,
-        first.run_number,
-        first.attempt(),
-        first.owner().expect("worker id"),
-        None,
-    )
-    .await
-    .expect("release globally coordinated resource");
+    complete_job_success_for_lease(&pool, first.identity(), None)
+        .await
+        .expect("release globally coordinated resource");
 
     let second_claims = claim_jobs(&pool, "worker-global-two", 30, 2)
         .await
@@ -656,19 +640,9 @@ async fn every_non_cancellation_lease_exit_releases_the_exact_resource_owner() {
         .expect("claim for release")
         .pop()
         .expect("claim");
-    release_unstarted_job_claim(
-        &pool,
-        JobLeaseIdentity::new(
-            released.id,
-            released.run_number,
-            released.attempt(),
-            released.owner().expect("worker"),
-        ),
-        "worker shutdown",
-        1,
-    )
-    .await
-    .expect("release unstarted claim");
+    release_unstarted_job_claim(&pool, released.identity(), "worker shutdown", 1)
+        .await
+        .expect("release unstarted claim");
     assert_eq!(claim_count(&pool).await, 0);
 
     let continued = claim_jobs(&pool, "worker-continuation", 30, 1)
@@ -676,12 +650,9 @@ async fn every_non_cancellation_lease_exit_releases_the_exact_resource_owner() {
         .expect("claim for continuation")
         .pop()
         .expect("claim");
-    complete_job_continuation(
+    complete_job_continuation_for_lease(
         &pool,
-        continued.id,
-        continued.run_number,
-        continued.attempt(),
-        continued.owner().expect("worker"),
+        continued.identity(),
         &JobContinuationUpdate {
             delay: Duration::ZERO,
             progress_done: None,
@@ -698,12 +669,9 @@ async fn every_non_cancellation_lease_exit_releases_the_exact_resource_owner() {
         .expect("claim for failure")
         .pop()
         .expect("claim");
-    complete_job_failure(
+    complete_job_failure_for_lease(
         &pool,
-        failed.id,
-        failed.run_number,
-        failed.attempt(),
-        failed.owner().expect("worker"),
+        failed.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "provider.retryable",

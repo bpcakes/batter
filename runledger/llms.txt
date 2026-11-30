@@ -40,7 +40,7 @@ can be imported together.
 | Repeat a successful direct job | `compare_and_replay_succeeded_job` |
 | Recover a terminal workflow | `recover_workflow_run` |
 | Worker process lifecycle | `Supervisor::run_until_shutdown_report` |
-| Custom worker lifecycle persistence | `JobLeaseIdentity` with `_for_lease` lifecycle APIs introduced in 0.9.0 |
+| Custom worker lifecycle persistence | `ClaimedJob::identity` with the `_for_lease` lifecycle APIs |
 | Admin/status views | `get_*` / `list_*` APIs and `count_workflow_runs` in `runledger_postgres::jobs` |
 
 Use `set_job_schedule_active` to pause/resume schedules and
@@ -475,13 +475,19 @@ Use `worker::run_worker_loop`, `scheduler::run_scheduler_loop`, and
 If constructing `JobsConfig` directly, validate it; invalid configs can surface
 as `RuntimeError::InvalidJobsConfig` or `RuntimeLoopExit::InvalidConfig`.
 
-Custom runtimes should construct one `JobLeaseIdentity` (available since 0.9.0)
-from a claimed job's ID, run number, attempt, and worker ID. On 0.11.0 or later,
-pass it to `heartbeat_job_for_lease`, `mark_job_running_for_lease` with a
+Custom runtimes take one `JobLeaseIdentity` from each claim with
+`ClaimedJob::identity()`. Nothing else produces one, and reading the job again
+does not return one. Pass it to `heartbeat_job_for_lease`, `mark_job_running_for_lease` with a
 `JobRunningUpdate`, `update_job_ordinary_progress_for_lease` with a
 `JobOrdinaryProgressUpdate`, and the appropriate success/failure/continuation
-`_for_lease` completion function. Reuse that value for the claim so fields from
-different leases cannot be mixed. The older stage-bearing
+`_for_lease` completion function. It names one claim: after the same worker
+reclaims the job, a copy from the earlier claim is refused. The positional
+lifecycle functions were removed, so add `_for_lease` to their names. Until
+every older process stops, its stale tasks can still write to a newer claim;
+see "Claim Generation Rollout" in `docs/downstream-agent-guide.md`. A job
+handler has no identity: implement `JobExecutionHandler` and call
+`JobExecution::persist_progress`. A test claims a job and uses that claim's
+identity. The older stage-bearing
 `update_job_progress_for_lease` remains a deprecated compatibility wrapper.
 
 ## Error Handling

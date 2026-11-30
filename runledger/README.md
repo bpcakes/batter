@@ -788,11 +788,11 @@ Breaking API note: `JobHandler::execute` returns
 `Result<JobCompletion, JobFailure>`. The old stage-bearing `JobProgress`
 completion type was removed; use `JobCompletion::success()` or
 `JobCompletion::with_output(...)`. In-flight lifecycle writes now use
-`JobRunningUpdate` with `mark_job_running` for the atomic `RUNNING`
+`JobRunningUpdate` with `mark_job_running_for_lease` for the atomic `RUNNING`
 transition, and `JobOrdinaryProgressUpdate` with
-`update_job_ordinary_progress` for stage-free progress. The older
-stage-bearing `JobProgressUpdate` and `update_job_progress` remain deprecated
-compatibility APIs while callers migrate. Completion disposition and final
+`update_job_ordinary_progress_for_lease` for stage-free progress. The older
+stage-bearing `JobProgressUpdate` and `update_job_progress_for_lease` remain
+deprecated while callers migrate. Completion disposition and final
 output are intentionally private; inspect them with `disposition()` /
 `output()` and use constructors rather than struct literals.
 
@@ -1150,7 +1150,7 @@ runtime fence:
 | `0.6` | No new migration. | Deploy every job-state writer with continuation and typed recovery unused; wait for every pre-0.6 process and live lease to quiesce before activating either path. Migrate deprecated `requeue_job` callers to exact typed outcomes. |
 | `0.7` | Apply `202607190001_job_replays_and_continuation_metrics` before replay or metrics callers. | Successful replay and continuation metrics are additive. Use Runledger's filtered migration/schema helpers for expand-first deployment and code rollback. |
 | `0.8` | Apply `202607250001_harden_continuation_metrics_payload_validation` and `202607280001` through `202607280005` before any 0.8 runtime loop or persistence API runs. | Deploy every 0.8 writer with new paths unused, quiesce all older processes and leases, then canary workflow continuation, active keys, resources, retry hints, and workflow recovery. |
-| `0.9` | No migration after 0.8.0. | Custom runtimes may adopt `JobLeaseIdentity` and its `_for_lease` lifecycle APIs without a coordinated schema or source migration; the positional functions remain available. |
+| `0.9` | No migration after 0.8.0. | Custom runtimes may adopt `JobLeaseIdentity` and its `_for_lease` lifecycle APIs without a coordinated schema or source migration. The positional functions were available until the release after 0.13, which removes them. |
 | `0.10` | Apply `202608180001_job_enqueue_intents` before any process records or promotes enqueue intents. | Deploy exact-ID retention cleanup to every queue-retention caller before enabling intent writers. Keep at least one promoter for every intent type, and budget for each enabled supervisor's independent idle polling. |
 | `0.11` | Apply `202608240001_expand_workflow_step_job_link`, deploy 0.11, drain every 0.10 writer and lease, then apply `202608240002_contract_workflow_step_job_link`. | Migrate every removed `requeue_job` call before compiling 0.11: use exact-scope compare-and-requeue for canceled/dead-lettered jobs and fresh-job successful replay for `SUCCEEDED`. The contract migration is the 0.10 rollback boundary. |
 | `0.12` | No migration after 0.11.0. | Update exhaustive `QueryErrorKind` matches for `PostgresLockNotAvailable`. Runtime workers now bound and retry contended heartbeats within the lease-maintenance budget; complete the 0.11 workflow-link rollout before deployment. |
@@ -1649,6 +1649,12 @@ forward migrations:
   custom compatibility fence. The protected runner builds both indexes
   online; a raw migrator's ordinary builds block queue writes until the
   migration commits.
+- `202611300001_job_claim_generation` — adds `job_queue.claim_generation` and
+  the trigger that advances it on every claim. It is outside the custom
+  compatibility fence. Older binaries can start and work on this schema, but
+  their own writes do not compare the generation. Drain them before relying on
+  it; see the
+  [claim generation rollout](docs/downstream-agent-guide.md#claim-generation-rollout).
 
 Every forward migration from
 `202607190001_job_replays_and_continuation_metrics` through
@@ -2009,9 +2015,10 @@ Stable behaviors worth knowing when integrating against `runledger-postgres`:
   In 0.11.0 and later, use `mark_job_running_for_lease` with
   `JobRunningUpdate` to commit `RUNNING` and its initial checkpoint/progress
   atomically, then use `update_job_ordinary_progress_for_lease` with
-  `JobOrdinaryProgressUpdate` for stage-free progress. Reuse one identity
-  derived from the claimed row and worker ID so lifecycle lease fences cannot
-  be mixed across jobs. The older stage-bearing
+  `JobOrdinaryProgressUpdate` for stage-free progress. Take the identity from
+  the claim with `ClaimedJob::identity` and reuse it for that claim's writes. It
+  names one claim, so a stale copy is refused even after the same worker claims
+  the job again. The older stage-bearing
   `update_job_progress_for_lease` remains a deprecated compatibility wrapper.
 - **Transactional enqueue state.** Use `run_atomic` and `scope.queue().enqueue_job`.
   Inside the callback, the locked job status, run number and inserted/existing
@@ -2062,7 +2069,7 @@ Stable behaviors worth knowing when integrating against `runledger-postgres`:
   row while its source remains, because that would erase the idempotency guard.
   Deleting the source cascades its lineage; a single retention statement may
   delete both source and replay rows together.
-- **Success stage.** `complete_job_success` persists `JobStage::Completed`; any
+- **Success stage.** `complete_job_success_for_lease` persists `JobStage::Completed`; any
   other success stage is rejected as a caller error.
 - **Workflow release conflicts.** Workflow-backed job completion waits for an
   in-flight workflow cancellation to commit or roll back instead of returning a

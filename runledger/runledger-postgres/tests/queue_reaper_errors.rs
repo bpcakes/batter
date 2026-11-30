@@ -5,10 +5,11 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobOrdinaryProgressUpdate, JobQueueRecord, JobRunningUpdate,
-    ReapedLeaseDisposition, claim_jobs_for_types, enqueue_job, enqueue_workflow_run, get_job_by_id,
-    heartbeat_job, list_job_events, list_workflow_steps, mark_job_running,
-    reap_expired_leases_with_diagnostics, update_job_ordinary_progress, upsert_job_definition_tx,
+    ClaimedJob, JobDefinitionUpsert, JobEnqueue, JobOrdinaryProgressUpdate, JobQueueRecord,
+    JobRunningUpdate, ReapedLeaseDisposition, claim_jobs_for_types, enqueue_job,
+    enqueue_workflow_run, get_job_by_id, heartbeat_job_for_lease, list_job_events,
+    list_workflow_steps, mark_job_running_for_lease, reap_expired_leases_with_diagnostics,
+    update_job_ordinary_progress_for_lease, upsert_job_definition_tx,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
@@ -96,7 +97,7 @@ async fn enqueue_healthy_job(pool: &DbPool) -> Uuid {
     .expect("enqueue healthy job")
 }
 
-async fn claim_one(pool: &DbPool, worker_id: &str, job_type: JobType<'static>) -> JobQueueRecord {
+async fn claim_one(pool: &DbPool, worker_id: &str, job_type: JobType<'static>) -> ClaimedJob {
     claim_jobs_for_types(pool, worker_id, 30, 1, &[job_type])
         .await
         .expect("claim job")
@@ -304,16 +305,10 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
         deferred_reaper_retry_in_future,
         "failed row should be deferred via next_run_at out of the immediate reaper window"
     );
-    let heartbeat_err = runledger_postgres::jobs::heartbeat_job(
-        &pool,
-        failed_job_id,
-        failed_claim.run_number,
-        failed_claim.attempt(),
-        failed_claim.owner().expect("deferred lease owner"),
-        30,
-    )
-    .await
-    .expect_err("deferred expired worker must stay fenced");
+    let heartbeat_err =
+        runledger_postgres::jobs::heartbeat_job_for_lease(&pool, failed_claim.identity(), 30)
+            .await
+            .expect_err("deferred expired worker must stay fenced");
     let runledger_postgres::Error::QueryError(query_err) = heartbeat_err else {
         panic!("expected query error for fenced worker heartbeat, got {heartbeat_err:?}");
     };
@@ -367,16 +362,12 @@ async fn reaper_reports_legacy_direct_running_without_renewal_heartbeat() {
         JobType::new(DIRECT_RUNNING_JOB_TYPE),
     )
     .await;
-    let worker_id = claim.owner().expect("claimed job should have worker id");
 
     sleep(Duration::from_millis(5)).await;
     let checkpoint = json!({ "cursor": 900 });
-    mark_job_running(
+    mark_job_running_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
+        claim.identity(),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -571,14 +562,10 @@ async fn reaper_does_not_treat_progress_after_heartbeat_as_started_without_renew
         JobType::new(HEARTBEAT_PROGRESS_JOB_TYPE),
     )
     .await;
-    let worker_id = claim.owner().expect("claimed job should have worker id");
 
-    mark_job_running(
+    mark_job_running_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
+        claim.identity(),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -588,24 +575,14 @@ async fn reaper_does_not_treat_progress_after_heartbeat_as_started_without_renew
     .await
     .expect("persist running stage");
     clear_execution_started_marker(&pool, &claim).await;
-    heartbeat_job(
-        &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
-        30,
-    )
-    .await
-    .expect("heartbeat running job");
+    heartbeat_job_for_lease(&pool, claim.identity(), 30)
+        .await
+        .expect("heartbeat running job");
 
     sleep(Duration::from_millis(5)).await;
-    update_job_ordinary_progress(
+    update_job_ordinary_progress_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
+        claim.identity(),
         &JobOrdinaryProgressUpdate {
             progress_done: Some(1),
             progress_total: Some(10),

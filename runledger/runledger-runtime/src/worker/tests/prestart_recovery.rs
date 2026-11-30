@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn malformed_leased_row_without_owner_fails_decode_and_non_leased_record_does_not_execute() {
+async fn malformed_leased_row_without_owner_fails_decode_and_is_deferred_by_the_reaper() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_missing_lease_owner", 8).await;
     record_postgres_server_version(&pool, "missing claimed-job lease owner regression").await;
 
@@ -38,22 +38,8 @@ async fn malformed_leased_row_without_owner_fails_decode_and_non_leased_record_d
     .await
     .expect("enqueue job");
 
-    let mut non_leased_record = claim_one_job(&pool, "worker-missing-lease-owner").await;
-    non_leased_record.lease = runledger_postgres::jobs::JobLeaseState::Pending {
-        next_run_at: chrono::Utc::now(),
-        prior_attempt: None,
-    };
-
-    let runs = Arc::new(AtomicUsize::new(0));
-    let mut registry = JobRegistry::new();
-    registry.register(PersistenceFailureHandler { runs: runs.clone() });
-
-    process_claimed_job(pool.clone(), Arc::new(registry), non_leased_record, 30).await;
-    assert_eq!(
-        runs.load(Ordering::SeqCst),
-        0,
-        "handler must not execute for a non-leased record"
-    );
+    let claimed = claim_one_job(&pool, "worker-missing-lease-owner").await;
+    assert_eq!(claimed.id, job_id);
 
     sqlx::query("UPDATE job_queue SET worker_id = NULL WHERE id = $1")
         .bind(job_id)
@@ -193,14 +179,10 @@ async fn release_unstarted_claim_reports_not_applicable_after_running_persists()
     .expect("enqueue job");
 
     let claimed_job = claim_one_job(&pool, "worker-release-not-applicable").await;
-    mark_job_running(
+    assert_eq!(claimed_job.id, job_id);
+    mark_job_running_for_lease(
         &pool,
-        claimed_job.id,
-        claimed_job.run_number,
-        claimed_job.attempt(),
-        claimed_job
-            .owner()
-            .expect("worker id is set on claimed job"),
+        claimed_job.identity(),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -210,19 +192,10 @@ async fn release_unstarted_claim_reports_not_applicable_after_running_persists()
     .await
     .expect("persist running stage");
 
-    let error = release_unstarted_job_claim(
-        &pool,
-        JobLeaseIdentity::new(
-            job_id,
-            claimed_job.run_number,
-            claimed_job.attempt(),
-            "worker-release-not-applicable",
-        ),
-        "TEST_NOT_APPLICABLE",
-        0,
-    )
-    .await
-    .expect_err("release should no longer apply once running persists");
+    let error =
+        release_unstarted_job_claim(&pool, claimed_job.identity(), "TEST_NOT_APPLICABLE", 0)
+            .await
+            .expect_err("release should no longer apply once running persists");
 
     assert_eq!(
         query_error_code(&error),
@@ -281,19 +254,10 @@ async fn strict_unstarted_claim_release_reports_identity_mismatch() {
     .await
     .expect("switch lease ownership");
 
-    let error = release_unstarted_job_claim(
-        &pool,
-        JobLeaseIdentity::new(
-            job_id,
-            claimed_job.run_number,
-            claimed_job.attempt(),
-            "worker-release-owner-a",
-        ),
-        "TEST_OWNER_MISMATCH",
-        0,
-    )
-    .await
-    .expect_err("release should fail when another worker owns the lease");
+    let error =
+        release_unstarted_job_claim(&pool, claimed_job.identity(), "TEST_OWNER_MISMATCH", 0)
+            .await
+            .expect_err("release should fail when another worker owns the lease");
 
     assert_eq!(query_error_code(&error), Some("job.lease_owner_mismatch"));
     let persisted = get_job_by_id(&pool, None, job_id)
@@ -328,20 +292,11 @@ async fn strict_unstarted_claim_release_rejects_a_stale_attempt_identity() {
         "worker-release-stale-attempt",
     )
     .await;
-    let worker_id = first_claim.owner().expect("claimed job has worker id");
-    let stale_identity = JobLeaseIdentity::new(
-        first_claim.id,
-        first_claim.run_number,
-        first_claim.attempt(),
-        worker_id,
-    );
+    let stale_identity = first_claim.identity();
 
-    complete_job_failure(
+    complete_job_failure_for_lease(
         &pool,
-        stale_identity.job_id,
-        stale_identity.run_number,
-        stale_identity.attempt,
-        stale_identity.worker_id,
+        stale_identity,
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "job.test.release_stale_attempt",
@@ -355,7 +310,7 @@ async fn strict_unstarted_claim_release_rejects_a_stale_attempt_identity() {
 
     let current_claim = claim_one_job(&pool, "worker-release-stale-attempt").await;
     assert_eq!(current_claim.id, job_id);
-    assert_eq!(current_claim.attempt(), stale_identity.attempt + 1);
+    assert_eq!(current_claim.attempt(), stale_identity.attempt() + 1);
 
     let error = release_unstarted_job_claim(&pool, stale_identity, "TEST_STALE_ATTEMPT", 0)
         .await

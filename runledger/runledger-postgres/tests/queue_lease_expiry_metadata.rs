@@ -2,9 +2,9 @@ use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobEventType, JobStatus, JobType};
 use runledger_postgres::DbPool;
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobQueueRecord, ReapedLeaseDisposition, claim_jobs_for_types,
-    claim_prestart_jobs_for_types, enqueue_job, get_job_by_id, list_job_events,
-    reap_expired_leases_with_diagnostics, upsert_job_definition_tx,
+    ClaimedJob, JobDefinitionUpsert, JobEnqueue, JobQueueRecord, ReapedLeaseDisposition,
+    claim_jobs_for_types, claim_prestart_jobs_for_types, enqueue_job, get_job_by_id,
+    list_job_events, reap_expired_leases_with_diagnostics, upsert_job_definition_tx,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
@@ -93,7 +93,7 @@ async fn claim_direct_job(
     pool: &DbPool,
     worker_id: &str,
     job_type: JobType<'static>,
-) -> JobQueueRecord {
+) -> ClaimedJob {
     claim_jobs_for_types(pool, worker_id, 30, 1, &[job_type])
         .await
         .expect("claim direct job")
@@ -105,7 +105,7 @@ async fn claim_prestart_job(
     pool: &DbPool,
     worker_id: &str,
     job_type: JobType<'static>,
-) -> JobQueueRecord {
+) -> ClaimedJob {
     claim_prestart_jobs_for_types(pool, worker_id, 30, 1, &[job_type])
         .await
         .expect("claim prestart job")

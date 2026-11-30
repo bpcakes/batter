@@ -36,6 +36,7 @@ impl QueueWrite {
                     "started_at",
                     "lease_expires_at",
                     "last_heartbeat_at",
+                    "claim_generation",
                 ],
             ),
             Self::Heartbeat => (
@@ -100,7 +101,14 @@ impl QueueWrite {
                 } else {
                     &old["started_at"]
                 };
-                new["last_heartbeat_at"] == new["updated_at"] && new["started_at"] == *first_start
+                // Every other write omits this column above, so it must not change.
+                let next_generation = old["claim_generation"]
+                    .as_i64()
+                    .and_then(|generation| generation.checked_add(1));
+                next_generation.is_some()
+                    && new["claim_generation"].as_i64() == next_generation
+                    && new["last_heartbeat_at"] == new["updated_at"]
+                    && new["started_at"] == *first_start
             }
             Self::Heartbeat => new["last_heartbeat_at"] == new["updated_at"],
             Self::Release => {

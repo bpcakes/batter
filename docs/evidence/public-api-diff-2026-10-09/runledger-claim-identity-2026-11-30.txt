@@ -1,0 +1,148 @@
+batter-grnu.10 PR 1 (claim identity) public API surface check, 2026-11-30
+
+Before: 0faf3bea (refactor/runledger-lease-decode-grnu.1, PR #142)
+After: refactor/runledger-claim-identity-grnu.10 staged tree
+Toolchain: nightly-2026-10-01
+Method: existing surface.py over rustdoc JSON, in a separate source copy per
+tree, from `cargo +nightly-2026-10-01 rustdoc -p <package> --lib --locked --
+-Zunstable-options --output-format json`. Default features are used because
+that is what consumers get. A second run added `--all-features`. This is a
+structural inspection only; supported verification uses the pinned toolchain.
+
+Result:
+- Removed the ten lifecycle functions that took the job, run, attempt and
+  worker separately. All ten were in `jobs::`, and the six completion functions
+  were also in `prelude::`. Each has a `_for_lease` replacement.
+- Removed `JobLeaseIdentity::new` and its public fields `job_id`, `run_number`,
+  `attempt` and `worker_id`. Methods with those names replace the fields. There
+  is no generation method.
+- Added `ClaimedJob` (`identity`, `record`, `into_record`, `Deref`),
+  `JobStatusTriggerProblem` and
+  `SchemaCompatibilityError::JobStatusTriggerInvalid`. That error enum is
+  `#[non_exhaustive]`.
+- Checked by hand, because surface.py does not compare signatures: `claim_jobs`,
+  `claim_jobs_for_types`, `claim_prestart_jobs` and
+  `claim_prestart_jobs_for_types` now return `Vec<ClaimedJob>` instead of
+  `Vec<JobQueueRecord>`.
+- With `--all-features`, the only further additions are
+  `jobs::test_support::{job_lease_identity, edit_claimed_job}`. Neither is in
+  the default surface. The crate enables `test-support` for its own tests
+  through a path-only self dev-dependency. `cargo package` produced a manifest
+  without it, so three test targets that use the feature also declare
+  `required-features`. With the dependency removed from a source copy, the
+  package's tests compile.
+- `runledger-core`, `runledger-runtime` and `batter-runledger` have no added or
+  removed entries. The facade's own surface was not diffed; it re-exports these
+  packages.
+- Every cut has a `Breaking:` entry with before/after code in
+  `runledger/CHANGELOG.md`, a summary in `CHANGELOG.md`, and a `Migration:`
+  rustdoc sentence on its replacement. There are no shims.
+
+Output (default features):
+## runledger-core: 1541 -> 1541 entries; 0 removed, 0 added
+
+## runledger-postgres: 3656 -> 3672 entries; 42 removed, 58 added
+- REMOVED field runledger_postgres::jobs::JobLeaseIdentity.attempt
+- REMOVED field runledger_postgres::jobs::JobLeaseIdentity.job_id
+- REMOVED field runledger_postgres::jobs::JobLeaseIdentity.run_number
+- REMOVED field runledger_postgres::jobs::JobLeaseIdentity.worker_id
+- REMOVED field runledger_postgres::prelude::JobLeaseIdentity.attempt
+- REMOVED field runledger_postgres::prelude::JobLeaseIdentity.job_id
+- REMOVED field runledger_postgres::prelude::JobLeaseIdentity.run_number
+- REMOVED field runledger_postgres::prelude::JobLeaseIdentity.worker_id
+- REMOVED function runledger_postgres::jobs::complete_job_continuation
+- REMOVED function runledger_postgres::jobs::complete_job_continuation_with_outcome
+- REMOVED function runledger_postgres::jobs::complete_job_failure
+- REMOVED function runledger_postgres::jobs::complete_job_failure_with_outcome
+- REMOVED function runledger_postgres::jobs::complete_job_success
+- REMOVED function runledger_postgres::jobs::complete_job_success_with_outcome
+- REMOVED function runledger_postgres::jobs::heartbeat_job
+- REMOVED function runledger_postgres::jobs::mark_job_running
+- REMOVED function runledger_postgres::jobs::update_job_ordinary_progress
+- REMOVED function runledger_postgres::jobs::update_job_progress
+- REMOVED function runledger_postgres::prelude::complete_job_continuation
+- REMOVED function runledger_postgres::prelude::complete_job_continuation_with_outcome
+- REMOVED function runledger_postgres::prelude::complete_job_failure
+- REMOVED function runledger_postgres::prelude::complete_job_failure_with_outcome
+- REMOVED function runledger_postgres::prelude::complete_job_success
+- REMOVED function runledger_postgres::prelude::complete_job_success_with_outcome
+- REMOVED method runledger_postgres::jobs::JobLeaseIdentity::new
+- REMOVED method runledger_postgres::prelude::JobLeaseIdentity::new
+- REMOVED use runledger_postgres::jobs::complete_job_continuation <- queue::complete_job_continuation
+- REMOVED use runledger_postgres::jobs::complete_job_continuation_with_outcome <- queue::complete_job_continuation_with_outcome
+- REMOVED use runledger_postgres::jobs::complete_job_failure <- queue::complete_job_failure
+- REMOVED use runledger_postgres::jobs::complete_job_failure_with_outcome <- queue::complete_job_failure_with_outcome
+- REMOVED use runledger_postgres::jobs::complete_job_success <- queue::complete_job_success
+- REMOVED use runledger_postgres::jobs::complete_job_success_with_outcome <- queue::complete_job_success_with_outcome
+- REMOVED use runledger_postgres::jobs::heartbeat_job <- queue::heartbeat_job
+- REMOVED use runledger_postgres::jobs::mark_job_running <- queue::mark_job_running
+- REMOVED use runledger_postgres::jobs::update_job_ordinary_progress <- queue::update_job_ordinary_progress
+- REMOVED use runledger_postgres::jobs::update_job_progress <- queue::update_job_progress
+- REMOVED use runledger_postgres::prelude::complete_job_continuation <- crate::jobs::complete_job_continuation
+- REMOVED use runledger_postgres::prelude::complete_job_continuation_with_outcome <- crate::jobs::complete_job_continuation_with_outcome
+- REMOVED use runledger_postgres::prelude::complete_job_failure <- crate::jobs::complete_job_failure
+- REMOVED use runledger_postgres::prelude::complete_job_failure_with_outcome <- crate::jobs::complete_job_failure_with_outcome
+- REMOVED use runledger_postgres::prelude::complete_job_success <- crate::jobs::complete_job_success
+- REMOVED use runledger_postgres::prelude::complete_job_success_with_outcome <- crate::jobs::complete_job_success_with_outcome
++ ADDED   enum runledger_postgres::JobStatusTriggerProblem
++ ADDED   enum runledger_postgres::prelude::JobStatusTriggerProblem
++ ADDED   impl runledger_postgres::JobStatusTriggerProblem: Clone
++ ADDED   impl runledger_postgres::JobStatusTriggerProblem: Copy
++ ADDED   impl runledger_postgres::JobStatusTriggerProblem: Debug
++ ADDED   impl runledger_postgres::JobStatusTriggerProblem: Display
++ ADDED   impl runledger_postgres::JobStatusTriggerProblem: Eq
++ ADDED   impl runledger_postgres::JobStatusTriggerProblem: PartialEq
++ ADDED   impl runledger_postgres::JobStatusTriggerProblem: StructuralPartialEq
++ ADDED   impl runledger_postgres::jobs::ClaimedJob: Clone
++ ADDED   impl runledger_postgres::jobs::ClaimedJob: Debug
++ ADDED   impl runledger_postgres::jobs::ClaimedJob: Deref
++ ADDED   impl runledger_postgres::prelude::ClaimedJob: Clone
++ ADDED   impl runledger_postgres::prelude::ClaimedJob: Debug
++ ADDED   impl runledger_postgres::prelude::ClaimedJob: Deref
++ ADDED   impl runledger_postgres::prelude::JobStatusTriggerProblem: Clone
++ ADDED   impl runledger_postgres::prelude::JobStatusTriggerProblem: Copy
++ ADDED   impl runledger_postgres::prelude::JobStatusTriggerProblem: Debug
++ ADDED   impl runledger_postgres::prelude::JobStatusTriggerProblem: Display
++ ADDED   impl runledger_postgres::prelude::JobStatusTriggerProblem: Eq
++ ADDED   impl runledger_postgres::prelude::JobStatusTriggerProblem: PartialEq
++ ADDED   impl runledger_postgres::prelude::JobStatusTriggerProblem: StructuralPartialEq
++ ADDED   method runledger_postgres::jobs::ClaimedJob::identity
++ ADDED   method runledger_postgres::jobs::ClaimedJob::into_record
++ ADDED   method runledger_postgres::jobs::ClaimedJob::record
++ ADDED   method runledger_postgres::jobs::JobLeaseIdentity::attempt
++ ADDED   method runledger_postgres::jobs::JobLeaseIdentity::job_id
++ ADDED   method runledger_postgres::jobs::JobLeaseIdentity::run_number
++ ADDED   method runledger_postgres::jobs::JobLeaseIdentity::worker_id
++ ADDED   method runledger_postgres::prelude::ClaimedJob::identity
++ ADDED   method runledger_postgres::prelude::ClaimedJob::into_record
++ ADDED   method runledger_postgres::prelude::ClaimedJob::record
++ ADDED   method runledger_postgres::prelude::JobLeaseIdentity::attempt
++ ADDED   method runledger_postgres::prelude::JobLeaseIdentity::job_id
++ ADDED   method runledger_postgres::prelude::JobLeaseIdentity::run_number
++ ADDED   method runledger_postgres::prelude::JobLeaseIdentity::worker_id
++ ADDED   struct runledger_postgres::jobs::ClaimedJob
++ ADDED   struct runledger_postgres::prelude::ClaimedJob
++ ADDED   use runledger_postgres::JobStatusTriggerProblem <- migrations::JobStatusTriggerProblem
++ ADDED   use runledger_postgres::jobs::ClaimedJob <- types::ClaimedJob
++ ADDED   use runledger_postgres::prelude::ClaimedJob <- crate::jobs::ClaimedJob
++ ADDED   use runledger_postgres::prelude::JobStatusTriggerProblem <- crate::JobStatusTriggerProblem
++ ADDED   variant runledger_postgres::JobStatusTriggerProblem::Missing
++ ADDED   variant runledger_postgres::JobStatusTriggerProblem::NotEnabledForOriginWrites
++ ADDED   variant runledger_postgres::JobStatusTriggerProblem::StatusUpdateNotCovered
++ ADDED   variant runledger_postgres::JobStatusTriggerProblem::UnexpectedTriggerArguments
++ ADDED   variant runledger_postgres::JobStatusTriggerProblem::UnexpectedWhenCondition
++ ADDED   variant runledger_postgres::JobStatusTriggerProblem::WrongFiringEvents
++ ADDED   variant runledger_postgres::JobStatusTriggerProblem::WrongFunction
++ ADDED   variant runledger_postgres::SchemaCompatibilityError::JobStatusTriggerInvalid
++ ADDED   variant runledger_postgres::prelude::JobStatusTriggerProblem::Missing
++ ADDED   variant runledger_postgres::prelude::JobStatusTriggerProblem::NotEnabledForOriginWrites
++ ADDED   variant runledger_postgres::prelude::JobStatusTriggerProblem::StatusUpdateNotCovered
++ ADDED   variant runledger_postgres::prelude::JobStatusTriggerProblem::UnexpectedTriggerArguments
++ ADDED   variant runledger_postgres::prelude::JobStatusTriggerProblem::UnexpectedWhenCondition
++ ADDED   variant runledger_postgres::prelude::JobStatusTriggerProblem::WrongFiringEvents
++ ADDED   variant runledger_postgres::prelude::JobStatusTriggerProblem::WrongFunction
++ ADDED   variant runledger_postgres::prelude::SchemaCompatibilityError::JobStatusTriggerInvalid
+
+## runledger-runtime: 1497 -> 1497 entries; 0 removed, 0 added
+
+## batter-runledger: 91 -> 91 entries; 0 removed, 0 added

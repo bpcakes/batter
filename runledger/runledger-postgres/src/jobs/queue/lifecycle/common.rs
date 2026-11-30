@@ -73,14 +73,16 @@ pub(super) async fn lock_live_job_lease_with_current_timeouts_tx(
            AND run_number = $2
            AND attempt = $3
            AND worker_id = $4
+           AND claim_generation = $5
            AND status = 'LEASED'
            AND lease_expires_at IS NOT NULL
            AND lease_expires_at > clock_timestamp()
          FOR UPDATE"#,
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
-        identity.worker_id,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
+        identity.worker_id(),
+        identity.claim_generation(),
     )
     .fetch_optional(&mut **tx)
     .await
@@ -113,9 +115,9 @@ pub(super) async fn finish_successful_attempt_tx(
          WHERE job_id = $1
            AND run_number = $2
            AND attempt = $3",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
     )
     .execute(&mut **tx)
     .await

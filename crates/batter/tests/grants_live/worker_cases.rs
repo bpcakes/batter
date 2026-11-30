@@ -7,9 +7,8 @@ use batter::runledger::RunledgerDatabase;
 use batter::runledger::grants::RunledgerOperation;
 use batter::runledger::native::core::jobs::{JobFailureKind, JobType, JobTypeName};
 use batter::runledger::native::postgres::jobs::{
-    self, JobCompletionUpdate, JobContinuationUpdate, JobDefinitionUpsert, JobEnqueue,
-    JobFailureUpdate, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobQueueRecord,
-    JobRunningUpdate,
+    self, ClaimedJob, JobCompletionUpdate, JobContinuationUpdate, JobDefinitionUpsert, JobEnqueue,
+    JobFailureUpdate, JobOrdinaryProgressUpdate, JobRunningUpdate,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -38,7 +37,7 @@ async fn claim_job(
     job: uuid::Uuid,
     lease_seconds: i32,
     worker_id: &str,
-) -> Result<JobQueueRecord> {
+) -> Result<ClaimedJob> {
     for _ in 0..100 {
         let claimed = match kind {
             ClaimKind::Direct => jobs::claim_jobs(pool, worker_id, lease_seconds, 10).await?,
@@ -119,47 +118,26 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         let success_id = jobs::enqueue_job(owner_database.pool(), &submission(JOB_TYPE, &payload))
             .await?;
         let claim = claim_job(worker, ClaimKind::Direct, success_id, 60, "grants-worker").await?;
-        jobs::mark_job_running(
-            worker,
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            "grants-worker",
-            &JobRunningUpdate {
+        jobs::mark_job_running_for_lease(worker, claim.identity(), &JobRunningUpdate {
                 progress_done: Some(0),
                 progress_total: Some(2),
                 checkpoint: Some(&payload),
-            },
-        )
+            })
         .await?;
-        jobs::heartbeat_job(worker, claim.id, claim.run_number, claim.attempt(), "grants-worker", 60)
+        jobs::heartbeat_job_for_lease(worker, claim.identity(), 60)
             .await?;
-        jobs::update_job_ordinary_progress(
-            worker,
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            "grants-worker",
-            &JobOrdinaryProgressUpdate {
+        jobs::update_job_ordinary_progress_for_lease(worker, claim.identity(), &JobOrdinaryProgressUpdate {
                 progress_done: Some(1),
                 progress_total: Some(2),
                 checkpoint: Some(&payload),
-            },
-        )
+            })
         .await?;
-        jobs::complete_job_success(
-            worker,
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            "grants-worker",
-            Some(&JobCompletionUpdate {
+        jobs::complete_job_success_for_lease(worker, claim.identity(), Some(&JobCompletionUpdate {
                 progress_done: Some(2),
                 progress_total: Some(2),
                 checkpoint: None,
                 output: Some(&payload),
-            }),
-        )
+            }))
         .await?;
         require_status(&probe, &jobs_schema, success_id, "SUCCEEDED").await?;
 
@@ -169,19 +147,12 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             jobs::enqueue_job(owner_database.pool(), &submission(JOB_TYPE, &payload)).await?;
         let claim =
             claim_job(worker, ClaimKind::Direct, continued_id, 60, "grants-worker").await?;
-        let outcome = jobs::complete_job_continuation_with_outcome(
-            worker,
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            "grants-worker",
-            &JobContinuationUpdate {
+        let outcome = jobs::complete_job_continuation_with_outcome_for_lease(worker, claim.identity(), &JobContinuationUpdate {
                 delay: Duration::ZERO,
                 progress_done: Some(1),
                 progress_total: Some(3),
                 checkpoint: Some(&payload),
-            },
-        )
+            })
         .await?;
         require!(
             outcome.next_run_number == claim.run_number + 1,
@@ -190,14 +161,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         require_status(&probe, &jobs_schema, continued_id, "PENDING").await?;
         let claim =
             claim_job(worker, ClaimKind::Direct, continued_id, 60, "grants-worker").await?;
-        jobs::complete_job_success(
-            worker,
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            "grants-worker",
-            None,
-        )
+        jobs::complete_job_success_for_lease(worker, claim.identity(), None)
         .await?;
         require_status(&probe, &jobs_schema, continued_id, "SUCCEEDED").await?;
 
@@ -207,19 +171,12 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         for expected in ["PENDING", "DEAD_LETTERED"] {
             let claim =
                 claim_job(worker, ClaimKind::Direct, failing_id, 60, "grants-worker").await?;
-            jobs::complete_job_failure(
-                worker,
-                claim.id,
-                claim.run_number,
-                claim.attempt(),
-                "grants-worker",
-                &JobFailureUpdate::new(
+            jobs::complete_job_failure_for_lease(worker, claim.identity(), &JobFailureUpdate::new(
                     JobFailureKind::Retryable,
                     "grants.failed",
                     "retained failure",
                     Some(1),
-                ),
-            )
+                ))
             .await?;
             require_status(&probe, &jobs_schema, failing_id, expected).await?;
         }
@@ -242,7 +199,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             claim_job(worker, ClaimKind::Prestart, released_id, 60, "grants-worker").await?;
         jobs::release_unstarted_job_claim(
             worker,
-            JobLeaseIdentity::new(claim.id, claim.run_number, claim.attempt(), "grants-worker"),
+            claim.identity(),
             "grants.release",
             1,
         )
@@ -276,14 +233,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         )
         .await?;
         require!(held == 1, "no execution resource claim was recorded")?;
-        jobs::complete_job_success(
-            worker,
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            "grants-worker",
-            None,
-        )
+        jobs::complete_job_success_for_lease(worker, claim.identity(), None)
         .await?;
         let released: i64 = scalar(
             &probe,
@@ -324,6 +274,11 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         for forbidden in [
             format!("DELETE FROM {}.job_events", quote(&jobs_schema)),
             format!("DELETE FROM {}.job_queue", quote(&jobs_schema)),
+            // Only the trigger may advance the generation that fences stale claims.
+            format!(
+                "UPDATE {}.job_queue SET claim_generation = claim_generation + 1",
+                quote(&jobs_schema)
+            ),
             format!("SELECT 1 FROM {}.job_logs", quote(&jobs_schema)),
             format!("DELETE FROM {}.job_logs", quote(&jobs_schema)),
             format!(

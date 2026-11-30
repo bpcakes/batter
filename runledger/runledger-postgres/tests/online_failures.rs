@@ -16,7 +16,8 @@ use online_support::{
     Harness, LAST_VERSION_BEFORE_SUMMARY_PAGINATION, SUMMARY_PAGINATION_VERSION,
     assert_declared_indexes_valid, assert_lock_wait_expires, build_waits_for_writers,
     hold_writer_lock, index_catalog, migrate_with_profile_timeouts, migrate_with_short_timeouts,
-    migrate_with_transaction_timeout, raw_apply_through, sqlx_history, wait_for,
+    migrate_with_transaction_timeout, raw_apply_all_but_summary_pagination, raw_apply_through,
+    sqlx_history, wait_for,
 };
 use support::{migrate_profiled, verify_profiled};
 
@@ -141,7 +142,7 @@ async fn a_failed_build_retains_the_acknowledged_migration_and_native_cause() {
 #[tokio::test]
 async fn restricted_verifier_recognizes_hidden_build_progress_and_settled_interruption() {
     let harness = Harness::fresh("online_restricted_progress").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    raw_apply_all_but_summary_pagination(&harness.pool).await;
     let role = format!("online_reader_{}", sqlx::types::Uuid::new_v4().simple());
     sqlx::raw_sql(AssertSqlSafe(format!(
         "CREATE ROLE {role}; GRANT USAGE ON SCHEMA public TO {role};
@@ -235,7 +236,7 @@ async fn restricted_verifier_recognizes_hidden_build_progress_and_settled_interr
 #[tokio::test]
 async fn verification_uses_the_migration_lock_for_invalid_indexes_without_build_progress() {
     let harness = Harness::fresh("online_invalid_under_lock").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    raw_apply_all_but_summary_pagination(&harness.pool).await;
     let writer = hold_writer_lock(&harness.pool).await;
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_profiled(&runner_pool).await });

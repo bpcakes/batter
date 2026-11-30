@@ -10,7 +10,7 @@ use super::{
 use crate::jobs::transaction_isolation::ensure_read_committed_tx;
 use crate::jobs::{
     JobDefinitionUpsert, JobEnqueue, JobEnqueueDisposition, JobScope, claim_jobs,
-    complete_job_success, enqueue_job, upsert_job_definition_tx,
+    complete_job_success_for_lease, enqueue_job, upsert_job_definition_tx,
 };
 
 async fn upsert_replay_test_definition(pool: &crate::DbPool, job_type: &str) {
@@ -60,12 +60,7 @@ async fn compare_and_replay_retries_lock_when_source_succeeds_between_reads() {
         .expect("claim job")
         .pop()
         .expect("one job claimed");
-    let mut transition = Some((
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        claim.owner().expect("claimed owner").to_owned(),
-    ));
+    let mut transition = Some(claim.clone());
     let transition_pool = pool.clone();
 
     let mut replay_tx = pool.begin().await.expect("begin replay tx");
@@ -92,16 +87,9 @@ async fn compare_and_replay_retries_lock_when_source_succeeds_between_reads() {
                 let transition = transition.take();
                 let transition_pool = transition_pool.clone();
                 async move {
-                    if let Some((job_id, run_number, attempt, worker_id)) = transition {
-                        complete_job_success(
-                            &transition_pool,
-                            job_id,
-                            run_number,
-                            attempt,
-                            &worker_id,
-                            None,
-                        )
-                        .await?;
+                    if let Some(claim) = transition {
+                        complete_job_success_for_lease(&transition_pool, claim.identity(), None)
+                            .await?;
                     }
                     Ok(())
                 }
@@ -156,16 +144,9 @@ async fn compare_and_replay_returns_conflict_after_bounded_lock_classification_r
         .expect("claim job")
         .pop()
         .expect("one job claimed");
-    complete_job_success(
-        &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        claim.owner().expect("claimed owner"),
-        None,
-    )
-    .await
-    .expect("succeed job");
+    complete_job_success_for_lease(&pool, claim.identity(), None)
+        .await
+        .expect("succeed job");
 
     let mut lock_attempts = 0usize;
     let before_pool = pool.clone();

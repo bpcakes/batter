@@ -10,9 +10,10 @@ use runledger_postgres::jobs::{
     AppendWorkflowStepsInput, AppendWorkflowStepsOutcome, CompleteExternalWorkflowStepInput,
     ExternalWorkflowStepTerminalOutcome, JobEnqueue, JobRunningUpdate, append_workflow_steps,
     append_workflow_steps_tx, claim_jobs_for_types, complete_external_workflow_step,
-    complete_job_success, enqueue_job, enqueue_job_tx, enqueue_workflow_run,
+    complete_job_success_for_lease, enqueue_job, enqueue_job_tx, enqueue_workflow_run,
     enqueue_workflow_run_tx, get_workflow_run_by_type_and_idempotency_key, list_job_events,
-    list_workflow_steps, mark_job_running, update_workflow_step_and_pending_job_payload_tx,
+    list_workflow_steps, mark_job_running_for_lease,
+    update_workflow_step_and_pending_job_payload_tx,
 };
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
@@ -617,12 +618,9 @@ async fn job_enqueue_idempotency_survives_lifecycle_stage_mutation() {
         .await
         .expect("claim job");
     let claim = claimed.pop().expect("job should be claimable");
-    mark_job_running(
+    mark_job_running_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        claim.owner().expect("claimed job has worker id"),
+        claim.identity(),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -637,16 +635,9 @@ async fn job_enqueue_idempotency_survives_lifecycle_stage_mutation() {
         .expect("retry after running stage returns existing job");
     assert_eq!(after_running, job_id);
 
-    complete_job_success(
-        &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        claim.owner().expect("claimed job has worker id"),
-        None,
-    )
-    .await
-    .expect("complete job");
+    complete_job_success_for_lease(&pool, claim.identity(), None)
+        .await
+        .expect("complete job");
 
     let after_success = enqueue_job(&pool, &enqueue)
         .await

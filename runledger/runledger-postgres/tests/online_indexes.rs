@@ -15,7 +15,8 @@ use online_support::{
     DECLARED_INDEXES, Harness, LAST_VERSION_BEFORE_CUTOVER, LAST_VERSION_BEFORE_SNAPSHOT_COLUMNS,
     LAST_VERSION_BEFORE_SUMMARY_PAGINATION, SUMMARY_PAGINATION_VERSION,
     assert_declared_indexes_valid, build_waits_for_writers, hold_writer_lock, index_catalog,
-    migrate_with_short_timeouts, raw_apply_through, sqlx_history, wait_for, writer_can_lock,
+    migrate_with_short_timeouts, raw_apply_all_but_summary_pagination, raw_apply_through,
+    sqlx_history, wait_for, writer_can_lock,
 };
 use sqlx::Connection;
 use sqlx::migrate::Migrate;
@@ -512,7 +513,7 @@ async fn online_build_outlasts_the_profile_timeouts_while_it_waits_for_writers()
 #[tokio::test]
 async fn verification_reports_a_build_in_progress_instead_of_an_interrupted_one() {
     let harness = Harness::fresh("online_idx_in_progress").await;
-    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
+    raw_apply_all_but_summary_pagination(&harness.pool).await;
     let holder = hold_writer_lock(&harness.pool).await;
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_profiled(&runner_pool).await });

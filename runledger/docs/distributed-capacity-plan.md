@@ -151,6 +151,13 @@ This is simpler than maintaining a counter through every lifecycle transition.
 
 ### D04: fence constrained lifecycle updates with a generation
 
+> **Amended by `batter-grnu.10` (2026-11-30).** `job_queue.claim_generation` now
+> fences every lifecycle write, and `ClaimedJob` carries the identity. Do not
+> add a second lifecycle token. Permits and rate history may still need an
+> admission ID. The additive wrapper and the requirement to keep old
+> `JobQueueRecord` and `JobLeaseIdentity` literals compiling conflict with the
+> public hard-cut rule, so do not implement either. The original text follows.
+
 Prestart release can decrement an attempt and delete its attempt row.
 The next claim can reuse job/run/attempt/worker values.
 A fresh admission UUID therefore fences lifecycle updates as well as rate history.
@@ -823,7 +830,7 @@ Required changes:
 - Add sorted JobCapacityRequirements with zero to eight distinct keys; reject duplicates and expose immutable accessors.
 - Add positive i32 concurrency counts and whole-second rolling periods of 1–86,400 seconds; keep rate activation unavailable until P18.
 - Introduce private-field JobEnqueueOptions composing capacity and a legacy execution resource; retain existing JobSubmission and JobEnqueue field sets.
-- Introduce private-field JobLeaseToken and ClaimedJob/JobClaimBatch wrapper contracts; only claim internals construct a token carrying its admission UUID.
+- Extend the existing `ClaimedJob` and `JobLeaseIdentity` (see the D04 amendment); do not add a second lifecycle token. Specify an admission ID only if permits or rate history need one.
 - Specify JobClaimSession's immutable filter, head/continuation cursor state, and non-concurrent use; no mutable global process cursor.
 - Inventory token lifecycle method signatures for running, progress, heartbeat, success, failure, continuation, and prestart release before P11.
 - Use UTF-8 byte ordering and PostgreSQL COLLATE "C" consistently for key canonicalization, uniqueness, and array checks.
@@ -831,7 +838,7 @@ Required changes:
 Verification:
 
 - Boundary tests cover whitespace-only, multibyte key size, eight/nine requirements, duplicates, exact spelling, and numeric/period overflow.
-- Compile old JobSubmission, JobEnqueue, JobQueueRecord, JobLeaseIdentity, schedule, and catalog spec literals in the external-consumer smoke fixture.
+- Compile old JobSubmission, JobEnqueue, schedule, and catalog spec literals in the external-consumer smoke fixture. `JobLeaseIdentity` has private fields, and `JobQueueRecord` was hard-cut by `batter-grnu.1`.
 - Proposed call examples compile once storage entrypoints land; no From conversion may discard options.
 - Run cargo test -p runledger-core and targeted public API compile checks; this task requires no database benchmark.
 

@@ -22,15 +22,17 @@ pub(super) struct UnstartedClaimIdentity<'a> {
     pub run_number: i32,
     pub attempt: i32,
     pub worker_id: &'a str,
+    pub claim_generation: i64,
 }
 
 impl<'a> UnstartedClaimIdentity<'a> {
     const fn from_live_lease(identity: JobLeaseIdentity<'a>) -> Self {
         Self {
-            job_id: identity.job_id,
-            run_number: identity.run_number,
-            attempt: identity.attempt,
-            worker_id: identity.worker_id,
+            job_id: identity.job_id(),
+            run_number: identity.run_number(),
+            attempt: identity.attempt(),
+            worker_id: identity.worker_id(),
+            claim_generation: identity.claim_generation(),
         }
     }
 
@@ -62,6 +64,7 @@ async fn lock_and_classify_unstarted_claim_tx(
         "SELECT
             jq.status::text AS \"status!\",
             jq.attempt,
+            jq.claim_generation,
             jq.next_run_at AS \"next_run_at: RawPgTimestamp\",
             jq.lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             jq.last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
@@ -128,7 +131,7 @@ async fn lock_and_classify_unstarted_claim_tx(
     if owner.as_str() != identity.worker_id {
         return Ok(UnstartedClaimReleaseDecision::OwnerMismatch);
     }
-    if attempt.get() != identity.attempt {
+    if attempt.get() != identity.attempt || row.claim_generation != identity.claim_generation {
         return Ok(UnstartedClaimReleaseDecision::NotApplicable);
     }
 
@@ -178,6 +181,7 @@ async fn release_unstarted_job_queue_row_tx(
            AND attempt = $3
            AND status = 'LEASED'
            AND worker_id = $4
+           AND claim_generation = $8
            AND EXISTS (
                 SELECT 1
                 FROM job_attempts ja
@@ -203,6 +207,7 @@ async fn release_unstarted_job_queue_row_tx(
         identity.should_reset_started_at(),
         i64::from(retry_delay_ms.max(0)),
         ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART,
+        identity.claim_generation,
     )
     .execute(&mut **tx)
     .await

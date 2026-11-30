@@ -53,6 +53,7 @@ async fn load_failure_lookup_row(
                AND run_number = $2
                AND attempt = $3
                AND worker_id = $4
+               AND claim_generation = $5
                AND status = 'LEASED'
                AND lease_expires_at IS NOT NULL
              FOR UPDATE
@@ -66,10 +67,11 @@ async fn load_failure_lookup_row(
             clock_timestamp() AS \"completion_base_at!\"
          FROM locked_job
          WHERE lease_expires_at > clock_timestamp()",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
-        identity.worker_id,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
+        identity.worker_id(),
+        identity.claim_generation(),
     )
     .fetch_optional(&mut **tx)
     .await
@@ -240,23 +242,12 @@ fn resolve_retry_timing(
     })
 }
 
-pub async fn complete_job_failure(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    failure: &JobFailureUpdate<'_>,
-) -> Result<()> {
-    complete_job_failure_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        failure,
-    )
-    .await
-}
-
 /// Completes an exact live job lease with failure.
+///
+/// Migration: `complete_job_failure` was removed. It took the job, run, attempt and worker
+/// separately, which cannot tell a claim from a later reclaim with the same
+/// values. Pass [`ClaimedJob::identity`](crate::jobs::ClaimedJob::identity)
+/// instead.
 pub async fn complete_job_failure_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -267,23 +258,12 @@ pub async fn complete_job_failure_for_lease(
         .map(|_| ())
 }
 
-pub async fn complete_job_failure_with_outcome(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    failure: &JobFailureUpdate<'_>,
-) -> Result<JobFailureCompletionOutcome> {
-    complete_job_failure_with_outcome_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        failure,
-    )
-    .await
-}
-
 /// Completes an exact live job lease with failure and returns its durable outcome.
+///
+/// Migration: `complete_job_failure_with_outcome` was removed. It took the job, run, attempt and worker
+/// separately, which cannot tell a claim from a later reclaim with the same
+/// values. Pass [`ClaimedJob::identity`](crate::jobs::ClaimedJob::identity)
+/// instead.
 pub async fn complete_job_failure_with_outcome_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -298,7 +278,7 @@ pub async fn complete_job_failure_with_outcome_for_lease(
             .await;
     };
 
-    let outcome = failure_outcome(identity.attempt, lookup.max_attempts, failure);
+    let outcome = failure_outcome(identity.attempt(), lookup.max_attempts, failure);
     let transition = HandlerFailureTransition::new(
         identity,
         outcome.details,
@@ -337,11 +317,11 @@ pub async fn complete_job_failure_with_outcome_for_lease(
     })?;
 
     Ok(JobFailureCompletionOutcome {
-        job_id: identity.job_id,
+        job_id: identity.job_id(),
         job_type: lookup.job_type,
         organization_id: lookup.organization_id,
-        run_number: identity.run_number,
-        attempt: identity.attempt,
+        run_number: identity.run_number(),
+        attempt: identity.attempt(),
         max_attempts: lookup.max_attempts,
         failure_kind: failure.kind,
         failure_code: failure.code.to_owned(),

@@ -6,6 +6,196 @@ All notable changes to this workspace are documented here.
 
 [Compare changes](https://github.com/bpcakes/batter/compare/runledger-v0.13.0...HEAD)
 
+### Each job claim has its own identity
+
+Releasing a claim before it starts lowers its attempt. If the same worker then
+claimed the job again, both claims had the same job, run, attempt and worker, so
+a stale task could renew or settle the new claim (`batter-grnu.10`).
+`JOBS_WORKER_ID` can make a worker ID stable across restarts.
+
+Migration `202611300001_job_claim_generation` adds
+`job_queue.claim_generation`. A trigger advances it on every claim, including
+claims by older binaries, and nothing resets it. Every lifecycle write compares
+it. Follow the
+[claim generation rollout](docs/downstream-agent-guide.md#claim-generation-rollout):
+**the problem is fixed only after every older process has stopped.**
+
+**Breaking:** `claim_jobs`, `claim_jobs_for_types`, `claim_prestart_jobs` and
+`claim_prestart_jobs_for_types` return `Vec<ClaimedJob>` instead of
+`Vec<JobQueueRecord>`. `ClaimedJob` dereferences to `JobQueueRecord`, so reads
+are unchanged. It has no mutable access to the record. Use `into_record()` for
+an owned `JobQueueRecord`, which discards the claim's identity. No read API
+returns an identity or the generation.
+
+**Breaking:** `JobLeaseIdentity::new` is removed. `ClaimedJob::identity` is the
+only way to get one. Its public fields are now the methods `job_id()`,
+`run_number()`, `attempt()` and `worker_id()`.
+
+```rust,ignore
+// Before
+let job: JobQueueRecord = claim_prestart_jobs(&pool, worker_id, 30, 1).await?.remove(0);
+let lease = JobLeaseIdentity::new(job.id, job.run_number, job.attempt(), worker_id);
+let attempt = lease.attempt;
+
+// After
+let job: ClaimedJob = claim_prestart_jobs(&pool, worker_id, 30, 1).await?.remove(0);
+let lease = job.identity();
+let attempt = lease.attempt();
+```
+
+**Breaking:** the ten lifecycle functions that took the job, run, attempt and
+worker separately are removed, because those four values cannot tell two claims
+apart. Add `_for_lease` to each name and pass the claim's identity:
+`heartbeat_job`, `mark_job_running`, `update_job_ordinary_progress`, the
+deprecated `update_job_progress`, `complete_job_success`,
+`complete_job_failure`, `complete_job_continuation`, and the
+`_with_outcome` form of each completion.
+
+```rust,ignore
+// Before
+heartbeat_job(&pool, job.id, job.run_number, job.attempt(), worker_id, 30).await?;
+mark_job_running(&pool, job.id, job.run_number, job.attempt(), worker_id, &running).await?;
+update_job_ordinary_progress(
+    &pool, job.id, job.run_number, job.attempt(), worker_id, &progress,
+).await?;
+update_job_progress(
+    &pool, job.id, job.run_number, job.attempt(), worker_id, &stage_progress,
+).await?;
+complete_job_success(
+    &pool, job.id, job.run_number, job.attempt(), worker_id, Some(&completion),
+).await?;
+let outcome = complete_job_success_with_outcome(
+    &pool, job.id, job.run_number, job.attempt(), worker_id, Some(&completion),
+).await?;
+complete_job_failure(
+    &pool, job.id, job.run_number, job.attempt(), worker_id, &failure,
+).await?;
+let outcome = complete_job_failure_with_outcome(
+    &pool, job.id, job.run_number, job.attempt(), worker_id, &failure,
+).await?;
+complete_job_continuation(
+    &pool, job.id, job.run_number, job.attempt(), worker_id, &continuation,
+).await?;
+let outcome = complete_job_continuation_with_outcome(
+    &pool, job.id, job.run_number, job.attempt(), worker_id, &continuation,
+).await?;
+
+// After
+let lease = job.identity();
+heartbeat_job_for_lease(&pool, lease, 30).await?;
+mark_job_running_for_lease(&pool, lease, &running).await?;
+update_job_ordinary_progress_for_lease(&pool, lease, &progress).await?;
+update_job_progress_for_lease(&pool, lease, &stage_progress).await?; // deprecated
+complete_job_success_for_lease(&pool, lease, Some(&completion)).await?;
+let outcome =
+    complete_job_success_with_outcome_for_lease(&pool, lease, Some(&completion)).await?;
+complete_job_failure_for_lease(&pool, lease, &failure).await?;
+let outcome = complete_job_failure_with_outcome_for_lease(&pool, lease, &failure).await?;
+complete_job_continuation_for_lease(&pool, lease, &continuation).await?;
+let outcome =
+    complete_job_continuation_with_outcome_for_lease(&pool, lease, &continuation).await?;
+```
+
+**Breaking:** a job handler cannot write progress from its `JobContext`, which
+carries no identity. Implement `JobExecutionHandler`, register it with
+`into_job_handler()`, and call `persist_progress`. It uses the running claim's
+lease, and the worker stops a handler whose write finds the lease lost.
+
+```rust,ignore
+// Before
+#[async_trait]
+impl JobHandler for Import {
+    fn job_type(&self) -> JobType<'static> { JobType::new("jobs.import") }
+
+    async fn execute(
+        &self, context: JobContext, _payload: Value,
+    ) -> Result<JobCompletion, JobFailure> {
+        update_job_ordinary_progress(
+            &self.pool, context.job_id, context.run_number, context.attempt,
+            &context.worker_id,
+            &JobOrdinaryProgressUpdate {
+                progress_done: Some(1), progress_total: Some(2), checkpoint: None,
+            },
+        )
+        .await
+        .map_err(|_| JobFailure::retryable("import.progress", "Progress failed."))?;
+        Ok(JobCompletion::success())
+    }
+}
+let catalog = JobCatalog::new().handler(Import { pool });
+
+// After
+#[async_trait]
+impl JobExecutionHandler for Import {
+    fn job_type(&self) -> JobType<'static> { JobType::new("jobs.import") }
+
+    async fn execute(
+        &self, execution: JobExecution<'_>, _payload: Value,
+    ) -> Result<JobCompletion, JobFailure> {
+        execution
+            .persist_progress(JobExecutionUpdate {
+                progress_done: Some(1), progress_total: Some(2), checkpoint: None,
+            })
+            .await?;
+        Ok(JobCompletion::success())
+    }
+}
+let catalog = JobCatalog::new().handler(Import.into_job_handler());
+```
+
+**Breaking:** a test cannot build an identity by hand. Claim a job and use that
+claim's identity. The facade does not expose `jobs::test_support`.
+
+```rust,ignore
+// Before
+let lease = JobLeaseIdentity::new(job_id, 1, 1, "test-worker");
+
+// After: enqueue the job first.
+let claimed = claim_prestart_jobs(&pool, "test-worker", 30, 1).await?.remove(0);
+assert_eq!(claimed.id, job_id);
+let lease = claimed.identity();
+```
+
+**Breaking:** startup fails in two new cases. Without migration `202611300001`,
+the read-only check returns `SchemaCompatibilityError::Incompatible`, as for any
+other missing bundled migration. If the trigger is missing, disabled or
+miswired, both `ensure_schema_compatible_after_idempotency_cutover` and
+`migrate_after_idempotency_cutover` return the new
+`SchemaCompatibilityError::JobStatusTriggerInvalid { problems }`, which lists
+each `JobStatusTriggerProblem`. Its message starts with
+`Runledger claim-generation trigger job_queue.trg_job_queue_status_transition`.
+Neither check inspects the trigger function's body.
+
+```rust,ignore
+// Before: accepted with the trigger disabled, because it did not exist.
+ensure_schema_compatible_after_idempotency_cutover(&database).await?;
+
+// After
+match ensure_schema_compatible_after_idempotency_cutover(&database).await {
+    Err(SchemaCompatibilityError::JobStatusTriggerInvalid { problems }) => {
+        // Restore the trigger from migration 202611300001 before starting.
+    }
+    other => {
+        other?;
+    }
+}
+```
+
+**Breaking:** the worker role also needs `SELECT (claim_generation)` on
+`job_queue`. `RunledgerOperation::DirectJobExecution` includes it. Apply the new
+grants before deploying, or worker queries fail with SQLSTATE `42501`. No
+operation grants `UPDATE` on the column, and the trigger does not need it.
+
+```sql
+-- Before: worker grants did not include the column.
+-- After:
+GRANT SELECT (claim_generation) ON TABLE jobs.job_queue TO jobs_service;
+```
+
+Behind `test-support`, `jobs::test_support` adds `job_lease_identity` and
+`edit_claimed_job` for states a real claim cannot produce. Other tests should
+use the identity of a real claim.
+
 ### Exhaustive job lease state, reaper attempt execution and candidate classification
 
 **Breaking:** `runledger_postgres::jobs::JobQueueRecord` replaces its eight

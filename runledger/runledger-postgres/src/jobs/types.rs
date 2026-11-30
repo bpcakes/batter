@@ -2,6 +2,7 @@ pub use self::admin::{
     JOB_LIST_PAGE_LIMIT_MAX, JobCancellationScope, JobContinuationMetricsRecord, JobListFilter,
     JobLogRecord, JobLogRecordInput, JobMetricsRecord, JobReadListFilter, JobReadScope,
 };
+pub use self::claimed::ClaimedJob;
 pub use self::definitions::{
     JobDefinitionListFilter, JobDefinitionRecord, JobDefinitionUpdate, JobDefinitionUpsert,
     JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,
@@ -51,6 +52,7 @@ pub use self::schedules::{
 pub use self::summary::{JobStatusRecord, JobSummary, JobSummaryCursor, JobSummaryFilter};
 
 mod admin;
+mod claimed;
 mod definitions;
 mod enqueue;
 mod events;

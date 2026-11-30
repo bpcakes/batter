@@ -5,7 +5,7 @@ use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, Result};
 
 use super::super::errors::{validate_positive_lease_duration, validate_worker_id};
 use super::super::rows::{JobLeaseStateRow, JobQueueRow, RawPgTimestamp};
-use super::super::types::{JobLeaseState, JobQueueRecord};
+use super::super::types::{ClaimedJob, JobLeaseState};
 use super::super::workflows::on_claimed;
 use super::attempts::AttemptClaimOrigin;
 
@@ -29,7 +29,7 @@ pub async fn claim_jobs(
     worker_id: &str,
     lease_duration_seconds: i32,
     limit: i64,
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
@@ -52,7 +52,7 @@ pub async fn claim_jobs_for_types(
     lease_duration_seconds: i32,
     limit: i64,
     allowed_job_types: &[JobType<'_>],
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
@@ -78,7 +78,7 @@ pub async fn claim_prestart_jobs(
     worker_id: &str,
     lease_duration_seconds: i32,
     limit: i64,
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
@@ -101,7 +101,7 @@ pub async fn claim_prestart_jobs_for_types(
     lease_duration_seconds: i32,
     limit: i64,
     allowed_job_types: &[JobType<'_>],
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
@@ -132,7 +132,7 @@ async fn rollback_claim(tx: DbTx<'_>, operation: Error) -> Error {
     }
 }
 
-async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Vec<JobQueueRecord>> {
+async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Vec<ClaimedJob>> {
     if request.limit <= 0 {
         return Ok(Vec::new());
     }
@@ -167,7 +167,7 @@ async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Ve
 async fn lease_claimed_rows_tx(
     tx: &mut DbTx<'_>,
     request: &ClaimRequest<'_>,
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     let claim_ids = fetch_claim_ids(tx, request).await?;
     let malformed_head_error = inspect_malformed_pending_head_tx(tx, request).await?;
     if claim_ids.is_empty() {
@@ -181,8 +181,9 @@ async fn lease_claimed_rows_tx(
     // decoder before mutating `status`, `worker_id`, `attempt`, or timestamps.
     validate_locked_pending_candidates_tx(tx, &claim_ids).await?;
 
-    let rows = sqlx::query_as!(
-        JobQueueRow,
+    // Only a claim returns `claim_generation` to callers. `JobQueueRow` feeds
+    // every read API, which must not expose it.
+    let rows = sqlx::query!(
         "UPDATE job_queue
          SET status = 'LEASED',
              attempt = attempt + 1,
@@ -221,7 +222,8 @@ async fn lease_claimed_rows_tx(
             last_error_code,
             last_error_message,
             created_at,
-            updated_at",
+            updated_at,
+            claim_generation",
         request.worker_id,
         request.lease_duration_seconds,
         &claim_ids,
@@ -230,12 +232,42 @@ async fn lease_claimed_rows_tx(
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("claim jobs update", error))?;
 
-    let claimed: Vec<JobQueueRecord> = rows
-        .into_iter()
-        .map(JobQueueRow::into_record)
-        .collect::<Result<_>>()?;
-
-    Ok(claimed)
+    rows.into_iter()
+        .map(|row| {
+            let record = JobQueueRow {
+                id: row.id,
+                job_type: row.job_type,
+                organization_id: row.organization_id,
+                payload: row.payload,
+                status: row.status,
+                priority: row.priority,
+                run_number: row.run_number,
+                attempt: row.attempt,
+                max_attempts: row.max_attempts,
+                timeout_seconds: row.timeout_seconds,
+                next_run_at: row.next_run_at,
+                lease_expires_at: row.lease_expires_at,
+                last_heartbeat_at: row.last_heartbeat_at,
+                worker_id: row.worker_id,
+                started_at: row.started_at,
+                finished_at: row.finished_at,
+                stage: row.stage,
+                progress_done: row.progress_done,
+                progress_total: row.progress_total,
+                progress_pct: row.progress_pct,
+                checkpoint: row.checkpoint,
+                output: row.output,
+                idempotency_key: row.idempotency_key,
+                status_reason: row.status_reason,
+                last_error_code: row.last_error_code,
+                last_error_message: row.last_error_message,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            }
+            .into_record()?;
+            ClaimedJob::from_claim(record, row.claim_generation)
+        })
+        .collect()
 }
 
 async fn validate_locked_pending_candidates_tx(
@@ -425,7 +457,7 @@ fn malformed_head_window_limit(claim_limit: i64) -> i64 {
 
 async fn record_claim_side_effects_tx(
     tx: &mut DbTx<'_>,
-    claimed: &[JobQueueRecord],
+    claimed: &[ClaimedJob],
     request: &ClaimRequest<'_>,
 ) -> Result<()> {
     let job_ids = claimed.iter().map(|job| job.id).collect::<Vec<_>>();

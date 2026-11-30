@@ -179,6 +179,30 @@ fails at creation with `42703`; with it off, creation succeeds. In a
 so rendering reads current catalog state; the verifier's pre-snapshot ledger
 lock exists for that reason. These probes do not cover other server versions.
 
+## PostgreSQL 18 row rechecks and column triggers, 2026-11-30
+
+For `batter-grnu.10`, checked for the claim generation:
+
+* [Read Committed isolation](https://www.postgresql.org/docs/18/transaction-iso.html):
+  after a lock wait, "The search condition of the command (the `WHERE` clause)
+  is re-evaluated" on the updated row, but the command "does not see effects of
+  those commands on other rows in the database". The page does not discuss other
+  tables separately. A PostgreSQL 18.7 prototype, saved on the Bead, accepted a
+  stale write that compared `job_attempts.id` and refused one that compared a
+  generation on the locked row. `tests/claim_identity.rs` keeps the second case.
+* [`CREATE TRIGGER`](https://www.postgresql.org/docs/18/sql-createtrigger.html):
+  an `UPDATE OF` trigger "will fire when any of its columns are listed as
+  targets in the `UPDATE` command's `SET` list", including `SET x = x`, so the
+  function compares the old and new status. A column can also change without
+  firing it, "because changes made to the row's contents by `BEFORE UPDATE`
+  triggers are not considered". No bundled trigger changes
+  `job_queue.status`. One that did would bypass the generation, and the startup
+  check would not detect it.
+* [`ALTER TABLE`](https://www.postgresql.org/docs/18/sql-altertable.html): a
+  non-volatile `DEFAULT` is evaluated once and "stored in the table's metadata",
+  with no table rewrite. A volatile default rewrites the table. The generation's
+  default is a constant.
+
 ## PostgreSQL 18 constraint trigger semantics, 2026-10-16
 
 For `batter-n2s1` ([ADR-013](../adr/013-managed-database-objects.md), amended),

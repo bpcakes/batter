@@ -3,7 +3,7 @@ use runledger_core::jobs::{
     WorkflowType,
 };
 use runledger_postgres::jobs::{
-    JobQueueRecord, claim_jobs, claim_jobs_for_types, claim_prestart_jobs,
+    ClaimedJob, claim_jobs, claim_jobs_for_types, claim_prestart_jobs,
     claim_prestart_jobs_for_types, enqueue_workflow_run,
 };
 use runledger_postgres::{DbPool, Error};
@@ -83,7 +83,7 @@ async fn assert_statement_count(pool: &DbPool, expected: i64) {
     );
 }
 
-async fn assert_audit(pool: &DbPool, jobs: &[JobQueueRecord], origin: &str) {
+async fn assert_audit(pool: &DbPool, jobs: &[ClaimedJob], origin: &str) {
     for job in jobs {
         assert_eq!(job.status(), JobStatus::Leased);
         assert_eq!(job.owner(), Some(WORKER));
@@ -125,7 +125,7 @@ async fn assert_audit(pool: &DbPool, jobs: &[JobQueueRecord], origin: &str) {
     }
 }
 
-async fn claim_variant(pool: &DbPool, prestart: bool, filtered: bool) -> Vec<JobQueueRecord> {
+async fn claim_variant(pool: &DbPool, prestart: bool, filtered: bool) -> Vec<ClaimedJob> {
     let types = [JobType::new(JOB_TYPE)];
     match (prestart, filtered) {
         (false, false) => claim_jobs(pool, WORKER, 30, 16).await,

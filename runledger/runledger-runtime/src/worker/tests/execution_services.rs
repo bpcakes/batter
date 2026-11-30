@@ -169,14 +169,14 @@ async fn awaited_progress_commits_before_return_and_continuation_resumes_checkpo
 async fn runtime_deadline_cancels_handler_and_dead_letter_gets_committed_checkpoint() {
     let (pool, database) = setup_ephemeral_pool("execution_services_timeout", 4).await;
     record_postgres_server_version(&pool, "execution-service timeout regression").await;
-    let (job_id, mut job) =
+    let (job_id, job) =
         enqueue_and_claim_job(&pool, JOB_TYPE, 1, json!({}), "services-worker").await;
     sqlx::query("UPDATE job_queue SET timeout_seconds = 1 WHERE id = $1")
         .bind(job_id)
         .execute(&pool)
         .await
         .expect("set short timeout");
-    job.timeout_seconds = 1;
+    let job = edit_claimed_job(job, |job| job.timeout_seconds = 1);
     let handler = checkpoint_handler(true);
     let committed = handler.committed.clone();
     let dead_checkpoint = handler.dead_checkpoint.clone();
@@ -322,9 +322,9 @@ async fn progress_detects_expired_and_replaced_leases_and_aborts_even_if_error_i
 #[tokio::test]
 async fn failed_progress_transaction_does_not_acknowledge_or_persist_checkpoint() {
     let (pool, database) = setup_ephemeral_pool("execution_services_failure", 4).await;
-    let (job_id, mut job) =
+    let (job_id, job) =
         enqueue_and_claim_job(&pool, JOB_TYPE, 1, json!({}), "services-worker").await;
-    job.timeout_seconds = 1;
+    let job = edit_claimed_job(job, |job| job.timeout_seconds = 1);
     let handler = controlled_handler();
     let started = handler.started.clone();
     let write = handler.write.clone();
@@ -386,9 +386,9 @@ async fn assert_deadline_bounds_blocked_progress(connections: u32) {
         .connect_with(pool.connect_options().as_ref().clone())
         .await
         .expect("lock pool");
-    let (job_id, mut job) =
+    let (job_id, job) =
         enqueue_and_claim_job(&pool, JOB_TYPE, 1, json!({}), "services-worker").await;
-    job.timeout_seconds = 1;
+    let job = edit_claimed_job(job, |job| job.timeout_seconds = 1);
     let handler = controlled_handler();
     let started = handler.started.clone();
     let write = handler.write.clone();
@@ -473,9 +473,9 @@ impl JobExecutionHandler for LateCompletionHandler {
 async fn a_handler_returning_success_or_continuation_after_the_cutoff_is_timed_out() {
     let (pool, database) = setup_ephemeral_pool("execution_services_late_result", 1).await;
     for completion in [JobCompletion::success(), JobCompletion::continue_now()] {
-        let (job_id, mut job) =
+        let (job_id, job) =
             enqueue_and_claim_job(&pool, JOB_TYPE, 1, json!({}), "late-worker").await;
-        job.timeout_seconds = 1;
+        let job = edit_claimed_job(job, |job| job.timeout_seconds = 1);
         let returned = Arc::new(AtomicUsize::new(0));
         let mut registry = JobRegistry::new();
         registry.register(

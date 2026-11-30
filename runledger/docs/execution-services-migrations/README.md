@@ -63,6 +63,16 @@ database lease behavior are exercised separately in Runledger's PostgreSQL tests
 also passed. The public test-support helper retains its legacy direct invocation
 contract through an explicit test execution driver.
 
+## Later API changes
+
+These patches record work against pinned revisions, so they stay unchanged. The
+test driver in `onesales.patch` calls `JobLeaseIdentity::new`, which
+`batter-grnu.10` removed. To use the patch with a newer Runledger release, have
+the driver keep the `ClaimedJob` from the test's own claim and pass
+`claimed.identity()`. The migrated handlers already use
+`JobExecution::persist_progress` and need no change for this. Neither patch has
+been retested with that release.
+
 ## Reproduction
 
 Start from clean worktrees at the revisions above. From each application root,

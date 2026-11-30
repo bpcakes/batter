@@ -532,7 +532,7 @@ fn retry_claim_must_return_the_persisted_lease_and_increment_its_attempt() {
     let claimed_snapshot = |odd: Uuid, attempt| Snapshot::Present {
         dead_letter: None,
         queue: fixtures::claim_queue(
-            serde_json::json!({"id":odd, "updated_at":"2026-01-01T00:00:01Z", "started_at":if attempt == 1 {"2026-01-01T00:00:01Z"} else {"2001-02-03T04:05:06Z"}, "finished_at":null, "stage":"queued", "status":"LEASED", "max_attempts":3, "worker_id": super::domain::CALLER, "run_number":1, "attempt":attempt,
+            serde_json::json!({"id":odd, "updated_at":"2026-01-01T00:00:01Z", "started_at":if attempt == 1 {"2026-01-01T00:00:01Z"} else {"2001-02-03T04:05:06Z"}, "finished_at":null, "stage":"queued", "status":"LEASED", "max_attempts":3, "worker_id": super::domain::CALLER, "run_number":1, "attempt":attempt, "claim_generation":8,
             "last_heartbeat_at":"2026-01-01T00:00:01Z","lease_expires_at":"2026-01-01T00:00:31Z"}),
         ),
         attempts: vec![
@@ -547,7 +547,7 @@ fn retry_claim_must_return_the_persisted_lease_and_increment_its_attempt() {
         snapshot(
             fixtures::claim_queue(
                 serde_json::json!({"id":id, "run_number":1, "stage":"queued", "finished_at":null,
-            "status":"PENDING","worker_id":null,"attempt":attempt, "max_attempts":3,
+            "status":"PENDING","worker_id":null,"attempt":attempt, "max_attempts":3, "claim_generation":7,
             "started_at":if attempt == 0 { None } else { Some("2001-02-03T04:05:06Z") }}),
             ),
             "[]",
@@ -589,6 +589,20 @@ fn retry_claim_must_return_the_persisted_lease_and_increment_its_attempt() {
         evaluate(&evidence, Some(&companion)).0,
         Verdict::Pass(PassClause::MovedAndDecodes)
     ));
+    // An unchanged generation repeats an identity; a jump was not one claim.
+    for generation in [7, 9] {
+        let mut after = claimed_snapshot(odd, 2);
+        let Snapshot::Present { queue, .. } = &mut after else {
+            unreachable!("the claimed fixture is present")
+        };
+        queue["claim_generation"] = generation.into();
+        let wrong = Evidence {
+            after: &after,
+            delta: &delta(&before, &after),
+            ..evidence
+        };
+        assert_rejected(&wrong, Clause::WrongClaimTransition);
+    }
     let mut incorrect = claimed(vec![odd, healthy], 2);
     let Invocation::Claim(calls) = &mut incorrect else {
         unreachable!()

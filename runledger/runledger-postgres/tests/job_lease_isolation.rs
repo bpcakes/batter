@@ -169,7 +169,7 @@ async fn enqueue_with_priority(
     }
 }
 
-async fn claim_one(pool: &DbPool, worker_id: &str) -> runledger_postgres::jobs::JobQueueRecord {
+async fn claim_one(pool: &DbPool, worker_id: &str) -> runledger_postgres::jobs::ClaimedJob {
     claim_jobs(pool, worker_id, 30, 1)
         .await
         .expect("claim job")
@@ -177,13 +177,7 @@ async fn claim_one(pool: &DbPool, worker_id: &str) -> runledger_postgres::jobs::
         .expect("expected one claimed job")
 }
 
-async fn assert_deferred_row_stays_fenced(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-) {
+async fn assert_deferred_row_stays_fenced(pool: &DbPool, identity: JobLeaseIdentity<'_>) {
     let (status, lease_expired, next_run_future): (String, bool, bool) = sqlx::query_as(
         "SELECT
             status::text,
@@ -192,7 +186,7 @@ async fn assert_deferred_row_stays_fenced(
          FROM job_queue
          WHERE id = $1",
     )
-    .bind(job_id)
+    .bind(identity.job_id())
     .fetch_one(pool)
     .await
     .expect("load deferred fencing columns");
@@ -206,7 +200,6 @@ async fn assert_deferred_row_stays_fenced(
         "deferring a malformed row must postpone only next_run_at"
     );
 
-    let identity = JobLeaseIdentity::new(job_id, run_number, attempt, worker_id);
     assert_lease_owner_mismatch(
         heartbeat_job_for_lease(pool, identity, 30)
             .await
@@ -281,7 +274,7 @@ async fn reaper_deferral_keeps_expired_worker_fenced_and_isolates_out_of_range_t
             run_update(&pool, "DELETE FROM job_attempts WHERE job_id = $1", id).await;
         }
         run_update(&pool, sql, id).await;
-        malformed.push((id, claim.run_number, claim.attempt(), label, expected));
+        malformed.push((claim, expected));
     }
 
     let healthy_id = enqueue_with_priority(&pool, 50, None, &payload).await;
@@ -304,15 +297,15 @@ async fn reaper_deferral_keeps_expired_worker_fenced_and_isolates_out_of_range_t
     assert_eq!(result.execution_resource_claims_released, 1);
     assert_eq!(result.deferred_row_error_count, malformed.len());
 
-    for (id, run_number, attempt, owner, expected) in &malformed {
+    for (claim, expected) in &malformed {
         let entry = result
             .deferred_row_errors
             .iter()
-            .find(|err| err.job_id == *id)
+            .find(|err| err.job_id == claim.id)
             .expect("deferred error entry for malformed row");
         assert_eq!(entry.lease_decode_error, Some(*expected));
         assert!(!entry.error_message.contains(SECRET_MARKER));
-        assert_deferred_row_stays_fenced(&pool, *id, *run_number, *attempt, owner).await;
+        assert_deferred_row_stays_fenced(&pool, claim.identity()).await;
     }
 
     let immediate_follow_up = reap_expired_leases_with_diagnostics(&pool, 10, 60_000)
@@ -452,19 +445,9 @@ async fn release_unstarted_job_claim_rejects_prestart_legacy_running_event_and_m
     .await
     .expect("insert legacy running event");
 
-    let err = release_unstarted_job_claim(
-        &pool,
-        JobLeaseIdentity::new(
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            "worker-prestart-release",
-        ),
-        "SHUTDOWN",
-        0,
-    )
-    .await
-    .expect_err("matching owner must not release a prestart attempt with legacy running event");
+    let err = release_unstarted_job_claim(&pool, claim.identity(), "SHUTDOWN", 0)
+        .await
+        .expect_err("matching owner must not release a prestart attempt with legacy running event");
     assert_lease_decode_error(err, JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent);
 
     let after = get_job_by_id(&pool, None, claim.id)
@@ -502,19 +485,9 @@ async fn release_unstarted_job_claim_rejects_prestart_legacy_running_event_and_m
     )
     .await;
 
-    let err = release_unstarted_job_claim(
-        &pool,
-        JobLeaseIdentity::new(
-            missing_claim.id,
-            missing_claim.run_number,
-            missing_claim.attempt(),
-            "worker-prestart-missing",
-        ),
-        "SHUTDOWN",
-        0,
-    )
-    .await
-    .expect_err("matching owner must reject missing attempt row");
+    let err = release_unstarted_job_claim(&pool, missing_claim.identity(), "SHUTDOWN", 0)
+        .await
+        .expect_err("matching owner must reject missing attempt row");
     assert_lease_decode_error(err, JobLeaseDecodeError::MissingAttemptRow);
 
     teardown_ephemeral_pool(pool, database).await;

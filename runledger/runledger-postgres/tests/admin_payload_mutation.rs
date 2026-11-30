@@ -5,8 +5,9 @@ use runledger_core::jobs::{
 use runledger_postgres::jobs::{
     JobDefinitionUpsert, JobEnqueue, JobFailureUpdate, JobPayloadUuidArrayFieldUpdate,
     JobPayloadUuidArrayFieldUpdateRejection, cancel_job, claim_jobs_for_types,
-    complete_job_failure, complete_job_success, enqueue_job, enqueue_workflow_run,
-    list_workflow_steps, update_job_payload_uuid_array_field, upsert_job_definition_tx,
+    complete_job_failure_for_lease, complete_job_success_for_lease, enqueue_job,
+    enqueue_workflow_run, list_workflow_steps, update_job_payload_uuid_array_field,
+    upsert_job_definition_tx,
 };
 use runledger_postgres::{Error, QueryErrorCategory};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -290,17 +291,9 @@ async fn admin_payload_update_rejects_leased_and_terminal_jobs() {
         .pop()
         .expect("succeeded job claimed");
     assert_eq!(succeeded_job.id, succeeded_job_id);
-    let succeeded_worker = succeeded_job.owner().expect("claimed job worker id");
-    complete_job_success(
-        &pool,
-        succeeded_job.id,
-        succeeded_job.run_number,
-        succeeded_job.attempt(),
-        succeeded_worker,
-        None,
-    )
-    .await
-    .expect("complete succeeded job");
+    complete_job_success_for_lease(&pool, succeeded_job.identity(), None)
+        .await
+        .expect("complete succeeded job");
     assert_rejected_update_preserves_payload(
         &pool,
         organization_id,
@@ -339,13 +332,9 @@ async fn admin_payload_update_rejects_leased_and_terminal_jobs() {
         .pop()
         .expect("dead-lettered job claimed");
     assert_eq!(dead_lettered_job.id, dead_lettered_job_id);
-    let dead_lettered_worker = dead_lettered_job.owner().expect("claimed job worker id");
-    complete_job_failure(
+    complete_job_failure_for_lease(
         &pool,
-        dead_lettered_job.id,
-        dead_lettered_job.run_number,
-        dead_lettered_job.attempt(),
-        dead_lettered_worker,
+        dead_lettered_job.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Terminal,
             "terminal",

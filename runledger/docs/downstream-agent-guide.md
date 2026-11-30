@@ -41,7 +41,7 @@ together.
 | Repeat a successful direct job | `compare_and_replay_succeeded_job` |
 | Recover a terminal workflow | `recover_workflow_run` |
 | Worker process lifecycle | `runledger_runtime::Supervisor::run_until_shutdown_report` |
-| Custom worker lifecycle persistence | `JobLeaseIdentity` and the `_for_lease` lifecycle APIs introduced in 0.9.0 |
+| Custom worker lifecycle persistence | `ClaimedJob::identity` with the `_for_lease` lifecycle APIs |
 | Admin/status views | `runledger_postgres::jobs` read/list/count APIs |
 
 Use `runledger_postgres::jobs::set_job_schedule_active` to pause or resume a
@@ -188,23 +188,19 @@ authentication and authorization.
 
 ## Low-Level Lease Lifecycle
 
-Prefer `Supervisor` for ordinary workers. A custom runtime that directly
-claims and mutates jobs should create one `JobLeaseIdentity` from the claimed
-row and its worker ID, then reuse it for every lifecycle write:
+Prefer `Supervisor` for ordinary workers. A custom runtime that claims jobs
+directly takes each job's identity from its claim and reuses it for every
+lifecycle write. Only a claim produces an identity:
 
 ```rust
 use runledger_postgres::jobs::{
-    JobLeaseIdentity, complete_job_success_for_lease,
+    complete_job_success_for_lease,
     JobOrdinaryProgressUpdate, JobRunningUpdate, heartbeat_job_for_lease,
     mark_job_running_for_lease, update_job_ordinary_progress_for_lease,
 };
 
-let lease = JobLeaseIdentity::new(
-    job.id,
-    job.run_number,
-    job.attempt(),
-    worker_id,
-);
+// `job` is a `ClaimedJob` returned by one of the `claim_*` functions.
+let lease = job.identity();
 
 heartbeat_job_for_lease(&pool, lease, lease_duration_seconds).await?;
 let running = JobRunningUpdate {
@@ -225,12 +221,30 @@ complete_job_success_for_lease(&pool, lease, Some(&completion)).await?;
 
 The same pattern is available through `complete_job_failure_for_lease`,
 `complete_job_continuation_for_lease`, and every outcome-returning completion
-variant. All four identity fields still participate in the durable lease check;
-the type prevents callers from accidentally pairing a job ID with the run,
-attempt, or worker from another claim. A stale or expired identity returns the
-same `job.lease_owner_mismatch` error as the positional APIs. Those existing
-functions remain compatibility wrappers, so adopting the identity form is
-optional. The identity form is available in 0.9.0 and later.
+variant. Every write checks the job, run, attempt, worker and claim generation.
+Releasing a claim before it starts lowers its attempt, so the same worker can
+claim the job again with the same first four values. The generation never
+repeats on a job, so a copy kept from the earlier claim is still refused.
+
+A stale or expired identity returns `job.lease_owner_mismatch`. When releasing
+an unstarted claim, a stale identity returns
+`job.unstarted_claim_release_not_applicable`, or `job.lease_owner_mismatch` if
+another worker holds the lease. Worker release does not yet check expiry. Do not
+retry with an identity from another claim, and do not look one up: reading the
+job returns a record without an identity.
+
+**Inside a job handler**, do not call these functions. A handler gets a
+`JobContext`, which carries no identity. Implement `JobExecutionHandler`,
+register it with `into_job_handler()`, and call
+`JobExecution::persist_progress`, which uses the running claim's lease. See the
+[counter example](../runledger-runtime/examples/checkpointed_counter.rs). Never
+read `claim_generation` with SQL to build an identity: a stale task would get
+the new claim's value.
+
+**In tests**, claim a job and use that claim's identity.
+
+Finish each claim with the `ClaimedJob` that started it. An identity can still
+be used in the wrong phase, such as heartbeating before marking it running.
 
 `mark_job_running_for_lease` deliberately takes `JobRunningUpdate`: persist the
 first checkpoint and progress with the `RUNNING` transition rather than making
@@ -716,7 +730,7 @@ schema boundary:
 | 0.6.0 | No migration. | Deploy all job-state writers with direct continuation and typed compare-and-requeue unused. Quiesce every pre-0.6 process and live lease before activation. Move deprecated `requeue_job` callers to exact scope, typed no-mutation outcomes, and an explicit state policy. |
 | 0.7.0 | `202607190001_job_replays_and_continuation_metrics` before successful replay or metrics calls. | Replay creates a fresh lineage-linked job rather than mutating a successful source. Prefer decoded event payloads and Runledger's filtered schema helpers during expand-first rollout. |
 | 0.8.0 | `202607250001_harden_continuation_metrics_payload_validation` plus `202607280001` through `202607280005` before any 0.8 runtime loop or persistence API runs. | Deploy every writer with workflow continuation, active keys, resources, retry hints, and workflow recovery unused; quiesce all pre-0.8 processes and leases, then canary each path. |
-| 0.9.0 | No migration after 0.8.0. | Custom runtimes may adopt `JobLeaseIdentity` and the `_for_lease` lifecycle APIs without a coordinated schema or source migration; the positional functions remain available. |
+| 0.9.0 | No migration after 0.8.0. | Custom runtimes may adopt `JobLeaseIdentity` and the `_for_lease` lifecycle APIs without a coordinated schema or source migration. The positional functions were available until the release after 0.13.0, which removes them. |
 | 0.10.0 | `202608180001_job_enqueue_intents` before any process records or promotes enqueue intents. | Deploy exact-ID retention cleanup to every queue-retention caller before enabling intent writers. Keep promoter coverage for every intent type, and budget for independent polling by each enabled supervisor. |
 | 0.11.0 | `202608240001_expand_workflow_step_job_link` before deploying 0.11; `202608240002_contract_workflow_step_job_link` only after all 0.10 writers and leases drain. | Migrate every removed `requeue_job` call before compiling: exact-scope compare-and-requeue replaces canceled/dead-lettered recovery, while successful replay creates a fresh job for `SUCCEEDED`. Contracting the link is the 0.10 rollback boundary. |
 | 0.12.0 | No migration after 0.11.0. | Update exhaustive `QueryErrorKind` matches for `PostgresLockNotAvailable`. Runtime workers bound and retry contended heartbeats within a lease-aware maintenance budget; complete the 0.11 workflow-link rollout before deploying. |
@@ -954,6 +968,39 @@ with explicit acceptance of these losses.
 Use these SQL statements only for diagnosis and rollout gates. Drain or mutate
 jobs through Runledger APIs; do not repair `job_queue` or `job_events` with
 ad-hoc SQL.
+
+### Claim Generation Rollout
+
+Migration `202611300001_job_claim_generation` (`batter-grnu.10`) lets old and
+new binaries run on the same schema. **Until the last older process stops, its
+stale tasks can still renew or settle a newer claim.** An older reaper can also
+extend an expired lease when it defers a row, which lets the expired worker
+write again. This applies to 0.12.0 and to `master` before this change.
+
+1. Apply the migration. It adds a column with a constant default, which does not
+   rewrite `job_queue`, and a trigger. Each needs a short lock, so run it when
+   no long transaction holds the table.
+2. Update role grants. The worker role needs `SELECT (claim_generation)` on
+   `job_queue`. Do not grant `UPDATE` on that column.
+3. Deploy the new binaries. They refuse to start without the migration, or with
+   a missing, disabled or miswired trigger.
+4. Stop every older process and wait for its leases to be settled or reaped.
+   Only then is a stale identity always refused.
+
+You can roll the code back and keep the schema: older binaries still advance the
+generation when they claim. Doing so brings the problem back until they are
+replaced. Run the down migration only after every newer binary has stopped and
+its leases are gone, because it deletes the generations that tell claims apart.
+
+Never disable the trigger, and never write `claim_generation` yourself. A stale
+task could then match a newer claim.
+
+**Verified** on PostgreSQL 18.7 with `runledger-postgres` 0.12.0 from crates.io
+and `master` at `eb40a16c`. Both migrated, passed their startup checks, and
+enqueued, claimed, renewed, reaped, reclaimed and completed a job on the
+migrated schema. The generation advanced on their claims. Both accepted a stale
+heartbeat, which is why step 4 is required. Old and new processes running at the
+same time were not tested.
 
 ### Strict Job Lease Owner Cutover Runbook
 

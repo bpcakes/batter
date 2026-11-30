@@ -1,11 +1,12 @@
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobFailureKind, JobStatus, JobType};
+use runledger_postgres::jobs::test_support::job_lease_identity;
 use runledger_postgres::jobs::{
     CanceledJobLease, CompareAndReplaySucceededJob, CompareAndRequeueJob, JobEnqueue,
-    JobFailureUpdate, JobLeaseIdentity, JobLeaseState, JobListFilter, JobRequeueStatePolicy,
-    JobScope, RequeueableJobStatus, cancel_job, claim_prestart_jobs,
-    compare_and_replay_succeeded_job, compare_and_requeue_job, complete_job_failure,
-    complete_job_success, enqueue_job_with_execution_resource, get_job_by_id, list_jobs,
+    JobFailureUpdate, JobLeaseState, JobListFilter, JobRequeueStatePolicy, JobScope,
+    RequeueableJobStatus, cancel_job, claim_prestart_jobs, compare_and_replay_succeeded_job,
+    compare_and_requeue_job, complete_job_failure_for_lease, complete_job_success_for_lease,
+    enqueue_job_with_execution_resource, get_job_by_id, list_jobs,
     reap_expired_leases_with_diagnostics, release_unstarted_job_claim,
     update_job_payload_uuid_array_field,
 };
@@ -214,27 +215,16 @@ async fn assert_terminal_contradictions(
     for (sql, expected) in terminal_cases {
         let job_id = enqueue_test_job(pool, JOB_TYPE, None, payload).await;
         let claim = claim_one_job(pool, "worker-terminal").await;
-        let owner = claim.owner().expect("claimed owner");
         match terminal_status {
             JobStatus::Succeeded => {
-                complete_job_success(
-                    pool,
-                    claim.id,
-                    claim.run_number,
-                    claim.attempt(),
-                    owner,
-                    None,
-                )
-                .await
-                .expect("complete success");
+                complete_job_success_for_lease(pool, claim.identity(), None)
+                    .await
+                    .expect("complete success");
             }
             JobStatus::DeadLettered => {
-                complete_job_failure(
+                complete_job_failure_for_lease(
                     pool,
-                    claim.id,
-                    claim.run_number,
-                    claim.attempt(),
-                    owner,
+                    claim.identity(),
                     &JobFailureUpdate::new(
                         JobFailureKind::Terminal,
                         "job.test.terminal",
@@ -682,11 +672,12 @@ async fn payload_update_release_requeue_and_replay_decode_through_job_lease_stat
     assert_lease_decode_error(
         release_unstarted_job_claim(
             &pool,
-            JobLeaseIdentity::new(
+            job_lease_identity(
                 release_job_id,
                 release_claim.run_number,
                 release_claim.attempt(),
                 "worker-other",
+                support::claim_generation(&pool, release_job_id).await,
             ),
             "test miss decode",
             0,
@@ -704,12 +695,9 @@ async fn payload_update_release_requeue_and_replay_decode_through_job_lease_stat
     // 3. compare_and_requeue rejects contradictory DEAD_LETTERED row.
     let requeue_job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
     let requeue_claim = claim_one_job(&pool, "worker-requeue-decode").await;
-    complete_job_failure(
+    complete_job_failure_for_lease(
         &pool,
-        requeue_claim.id,
-        requeue_claim.run_number,
-        requeue_claim.attempt(),
-        requeue_claim.owner().expect("owner"),
+        requeue_claim.identity(),
         &JobFailureUpdate::new(JobFailureKind::Terminal, "job.test.dead", "dead", None),
     )
     .await
@@ -747,16 +735,9 @@ async fn payload_update_release_requeue_and_replay_decode_through_job_lease_stat
     // 4. compare_and_replay rejects contradictory SUCCEEDED row.
     let replay_job_id = enqueue_test_job(&pool, JOB_TYPE, None, &payload).await;
     let replay_claim = claim_one_job(&pool, "worker-replay-decode").await;
-    complete_job_success(
-        &pool,
-        replay_claim.id,
-        replay_claim.run_number,
-        replay_claim.attempt(),
-        replay_claim.owner().expect("owner"),
-        None,
-    )
-    .await
-    .expect("succeed job");
+    complete_job_success_for_lease(&pool, replay_claim.identity(), None)
+        .await
+        .expect("succeed job");
     run_update(
         &pool,
         "UPDATE job_queue SET worker_id = 'secret-lease-decode-sentinel' WHERE id = $1",

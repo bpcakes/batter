@@ -41,6 +41,9 @@ pub use error::{
     SchemaCompatibilityError,
 };
 
+mod status_trigger;
+pub use status_trigger::JobStatusTriggerProblem;
+
 mod online;
 pub use online::{
     OnlineIndexPreparation, OnlineIndexProblem, prepare_online_indexes_for_external_migrator,
@@ -256,6 +259,7 @@ pub async fn migrate_after_idempotency_cutover(
     // The DDL migration lock is no longer needed here: the NOT VALID
     // cutover constraints already block new violating rows, and
     // validation is idempotent if another startup validates first.
+    status_trigger::validate(&mut *conn, database).await?;
     reject_legacy_idempotency_rows(&mut *conn, database).await?;
     validate_idempotency_cutover_constraints(&mut *conn, database).await
 }
@@ -289,6 +293,11 @@ pub async fn migrate(database: &RunledgerDatabase) -> Result<(), SchemaCompatibi
 /// expand migration's compatibility projection is present and consistent.
 /// This differs from invoking raw [`MIGRATOR`] execution, which rejects any
 /// applied migration version absent from that exact binary's bundle.
+///
+/// It rejects a missing, disabled or miswired claim-generation trigger on
+/// `job_queue` with [`SchemaCompatibilityError::JobStatusTriggerInvalid`], as
+/// [`migrate_after_idempotency_cutover`] does after migrating. It does not
+/// inspect the trigger function's body.
 ///
 /// It also rejects a declared online index that is missing, `INVALID`, or
 /// defined differently for an applied migration, so a build interrupted after
@@ -442,6 +451,7 @@ async fn inspect_schema(
         return Err(error.into());
     }
     validate_workflow_job_link_expand_schema(conn, database).await?;
+    status_trigger::validate(conn, database).await?;
     let applied_versions: HashSet<i64> = applied_by_version.keys().copied().collect();
     online::verify_applied_indexes(conn, database, &applied_versions).await?;
     reject_legacy_idempotency_rows(conn, database).await
