@@ -79,15 +79,11 @@ async fn caught_recovery_failure_retains_poison_and_callback_rejection() -> Resu
             Err::<(), _>(std::io::Error::other("private outer rejection"))
         }).await.expect_err("cleanup failure cannot be acknowledged rollback");
         assert!(!format!("{error:?} {error}").contains("private"));
-        // The raw ROLLBACK removed the savepoint, so recovery failed natively:
-        // the runner saw no change and never submitted COMMIT. A native failure
-        // can hide body transaction control; here it was a rollback.
-        let PgAtomicError::CommitNotSubmitted(evidence) = error else {
-            panic!("a native recovery failure never submitted COMMIT");
-        };
-        let (Err(rejection), PgScopeLoss::Transaction(cause)) = evidence.into_parts() else {
-            panic!("expected callback rejection and poison");
-        };
+        // The raw ROLLBACK removed the savepoint, so recovery failed natively;
+        // the probe then read no transaction at all: the body ended it.
+        let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
+            result: Err(rejection), cause: PgScopeLoss::Transaction(cause),
+        }) = error else { panic!("expected callback rejection and poison"); };
         assert_eq!(rejection.to_string(), "private outer rejection");
         assert!(Arc::ptr_eq(&cause, original.as_ref().expect("retained recovery error")));
         Ok(())
@@ -135,7 +131,9 @@ async fn poisoned_scope_repeats_original_cause_without_invoking_work() -> Result
         })
         .await
         .expect_err("poisoned scope cannot commit");
-        // A swallowed native failure poisoned the scope: never submitted.
+        // A swallowed native failure poisoned the scope. The probe rolled back
+        // to the operation savepoint, which only the original transaction
+        // holds, and read it unchanged: never submitted.
         let PgAtomicError::CommitNotSubmitted(evidence) = error else {
             panic!("a native poison never submitted COMMIT");
         };

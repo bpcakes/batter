@@ -198,11 +198,14 @@ async fn policy_recovery_loss_keeps_rejection_and_native_cause() -> Result {
         .await
         .unwrap_err();
         // The body's raw ROLLBACK removed the savepoint, so recovery failed
-        // natively: no change was observed and COMMIT was never submitted.
-        let Failure::NotSubmitted(evidence) = error else {
-            panic!("a native recovery failure never submitted COMMIT")
+        // natively; the probe then read no transaction: an observed change.
+        let Failure::Completion(outcome) = error else {
+            panic!("outer uncertainty")
         };
-        let (Err(Failure::Scope(failure)), PgScopeLoss::Transaction(cause)) = evidence.into_parts()
+        let PgAtomicUncertainty::ScopeLost {
+            result: Err(Failure::Scope(failure)),
+            cause: PgScopeLoss::Transaction(cause),
+        } = *outcome
         else {
             panic!("rejection and original cause")
         };

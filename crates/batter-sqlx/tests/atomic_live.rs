@@ -45,6 +45,8 @@ mod profiled_pool_drift;
 mod query_helpers;
 #[path = "atomic_live/query_pool.rs"]
 mod query_pool;
+#[path = "atomic_live/recovery_probe.rs"]
+mod recovery_probe;
 #[path = "atomic_live/rerun.rs"]
 mod rerun;
 #[path = "atomic_live/runner.rs"]

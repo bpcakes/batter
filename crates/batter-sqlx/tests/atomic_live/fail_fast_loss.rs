@@ -25,14 +25,13 @@ async fn fail_fast_replaced_transactions_never_become_known_rejections() -> Resu
                 Ok(11)
             }).await.unwrap_err();
             // The body's own transaction control removed the guard, so guard
-            // recovery fails natively. Without SQLSTATE classification that is
-            // indistinguishable from transport loss: the runner never submitted
-            // COMMIT, yet the body's COMMIT published writes. The no-commit
-            // conclusion of CommitNotSubmitted needs a body without transaction
-            // control; it is never a known rejection.
-            let Failure::NotSubmitted(evidence) = error else { panic!("never a known rejection") };
-            let (Err(Failure::Scope(failure)), PgScopeLoss::Transaction(cause)) = evidence.into_parts()
-                else { panic!("keep body and loss cause") };
+            // recovery fails natively in an aborted replacement block. The
+            // probe finds a live session whose block no longer holds the guard:
+            // uncertain, never never-submitted, since the body published writes.
+            let Failure::Completion(outcome) = error else { panic!("replacement is uncertain") };
+            let PgAtomicUncertainty::ScopeLost {
+                result: Err(Failure::Scope(failure)), cause: PgScopeLoss::Transaction(cause),
+            } = *outcome else { panic!("keep body and loss cause") };
             let PgScopeFailure::Recovery { application: Failure::Sql(sqlx::Error::Database(_)), recovery } = *failure
                 else { panic!("keep SQL error and missing guard") };
             assert!(Arc::ptr_eq(&cause, &recovery));

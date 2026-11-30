@@ -1,19 +1,29 @@
 //! Rerun orchestration over scripted attempts, without a database: which
 //! first outcomes authorize the one rerun, and that no third attempt exists.
 use super::*;
-use crate::{PgAtomicUncertainty, PgScopeFailure, PgScopeLoss, PgTransactionError};
+use crate::{
+    PgAtomicUncertainty, PgScopeFailure, PgScopeLoss, PgTransactionError,
+    atomic::{ChangeEvidence, Classified, Lost},
+};
 use batter_core::operation::{Interruption, OperationOwner, RootDeadline};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 type Attempt = PgAttemptResult<u8, &'static str>;
 
-fn not_submitted(result: Result<u8, PgScopeError<&'static str>>) -> Attempt {
-    let cause = PgScopeLoss::Transaction(Arc::new(PgTransactionError::Query(
-        sqlx::Error::Protocol("private-native-marker".into()).into(),
-    )));
+fn native() -> PgTransactionError {
+    PgTransactionError::Query(sqlx::Error::Protocol("private-native-marker".into()).into())
+}
+
+// A first attempt whose scope recorded `classified` as its first loss.
+fn lost(result: Result<u8, PgScopeError<&'static str>>, classified: Classified) -> Attempt {
+    let poison = Lost::<()>::transaction(classified).poison();
     Err(OperationError::Failed(PgAtomicError::scope_lost(
-        result, cause,
+        result, poison,
     )))
+}
+
+fn not_submitted(result: Result<u8, PgScopeError<&'static str>>) -> Attempt {
+    lost(result, Classified::by_variant(native()))
 }
 
 fn terminal() -> PgScopeError<&'static str> {
@@ -43,7 +53,7 @@ async fn drive(
 #[tokio::test]
 async fn final_first_outcomes_never_rerun() {
     let owner = live();
-    let finals: [fn() -> Attempt; 7] = [
+    let finals: [fn() -> Attempt; 8] = [
         || Ok(1),
         || {
             Err(OperationError::Failed(PgAtomicError::Rejected(
@@ -74,10 +84,21 @@ async fn final_first_outcomes_never_rerun() {
         },
         // Observed transaction control is uncertain, never a rerun.
         || {
-            Err(OperationError::Failed(PgAtomicError::scope_lost(
+            lost(
                 Ok(3),
-                PgScopeLoss::Transaction(Arc::new(PgTransactionError::TransactionBoundaryLost)),
-            )))
+                Classified::by_variant(PgTransactionError::TransactionBoundaryLost),
+            )
+        },
+        // A body that ended its own transaction and then failed: recovery
+        // failed natively and the probe observed the change.
+        || {
+            lost(
+                Err(PgScopeError::Terminal(PgScopeFailure::Recovery {
+                    application: "rejected after its own COMMIT",
+                    recovery: Arc::new(native()),
+                })),
+                Classified::probed(native(), ChangeEvidence::Observed),
+            )
         },
     ];
     for (index, outcome) in finals.into_iter().enumerate() {

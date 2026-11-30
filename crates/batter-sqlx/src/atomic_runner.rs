@@ -2,7 +2,10 @@ mod outcome;
 
 pub use outcome::{PgAtomicError, PgAtomicUncertainty, PgCommitNotSubmitted};
 
-use crate::{PgScopeError, PgScopeLoss, PgScopedSql, atomic::PgAtomicTransaction};
+use crate::{
+    PgScopeError, PgScopeLoss, PgScopedSql,
+    atomic::{PgAtomicTransaction, Poison},
+};
 use sqlx::PgPool;
 
 /// Execute one atomic workflow, releasing its output only after COMMIT is
@@ -84,7 +87,8 @@ pub struct PgAtomicScope {
 enum ScopeState {
     Live(PgAtomicTransaction),
     InFlight,
-    Poisoned(PgScopeLoss),
+    // The first loss with the change evidence that classifies it at completion.
+    Poisoned(Poison),
 }
 
 impl PgAtomicScope {
@@ -100,12 +104,9 @@ impl PgAtomicScope {
             // The dropped operation future dropped the owner and retired the
             // session; nothing of this runner can submit COMMIT any more.
             ScopeState::InFlight => {
-                return Err(PgAtomicError::scope_lost(
-                    result,
-                    PgScopeLoss::OperationAbandoned,
-                ));
+                return Err(PgAtomicError::scope_lost(result, Poison::abandoned()));
             }
-            ScopeState::Poisoned(cause) => return Err(PgAtomicError::scope_lost(result, cause)),
+            ScopeState::Poisoned(poison) => return Err(PgAtomicError::scope_lost(result, poison)),
         };
         match result {
             Ok(output) => match owner.commit().await {
@@ -125,12 +126,13 @@ impl PgAtomicScope {
         match std::mem::replace(&mut self.state, ScopeState::InFlight) {
             ScopeState::Live(owner) => Ok(owner),
             state => {
-                let cause = match state {
-                    ScopeState::InFlight => PgScopeLoss::OperationAbandoned,
-                    ScopeState::Poisoned(cause) => cause,
+                let poison = match state {
+                    ScopeState::InFlight => Poison::abandoned(),
+                    ScopeState::Poisoned(poison) => poison,
                     ScopeState::Live(_) => unreachable!(),
                 };
-                self.poison(cause.clone());
+                let cause = poison.cause().clone();
+                self.poison(poison);
                 Err(cause)
             }
         }
@@ -140,8 +142,8 @@ impl PgAtomicScope {
         self.state = ScopeState::Live(owner);
     }
 
-    pub(crate) fn poison(&mut self, cause: PgScopeLoss) {
-        self.state = ScopeState::Poisoned(cause);
+    pub(crate) fn poison(&mut self, poison: Poison) {
+        self.state = ScopeState::Poisoned(poison);
     }
 
     /// Execute inside a private savepoint. A normal application error rolls back
@@ -154,14 +156,14 @@ impl PgAtomicScope {
         let owner = self
             .take_owner()
             .map_err(|cause| PgScopeError::Terminal(cause.into()))?;
-        match owner.operation(work).await {
+        match owner.scoped(work).await {
             Ok((owner, result)) => {
                 self.restore(owner);
                 result.map_err(PgScopeError::Application)
             }
-            Err(failure) => {
-                self.poison(failure.loss());
-                Err(PgScopeError::Terminal(failure))
+            Err(lost) => {
+                self.poison(lost.poison());
+                Err(PgScopeError::Terminal(lost.failure))
             }
         }
     }

@@ -86,8 +86,18 @@ impl ScopeSavepoint {
         &self,
         connection: &mut PgConnection,
     ) -> Result<(), PgTransactionError> {
-        self.execute(connection, "ROLLBACK TO SAVEPOINT").await?;
+        self.rewind(connection).await?;
         self.release(connection).await
+    }
+
+    // Roll back to this savepoint and keep it. It exists only inside the
+    // transaction that created it, so success also identifies that transaction
+    // and leaves an aborted block able to answer queries again.
+    pub(crate) async fn rewind(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), PgTransactionError> {
+        self.execute(connection, "ROLLBACK TO SAVEPOINT").await
     }
 
     async fn execute(
@@ -112,32 +122,59 @@ pub(crate) async fn validate_transaction(
     expected_xid: &str,
     profile: Option<&crate::PgSessionProfile>,
 ) -> Result<(), PgTransactionError> {
-    let ((xid, isolation, read_only), profile) = if let Some(profile) = profile {
+    let (continuity, profile) = if let Some(profile) = profile {
         let observed = profile.observe_transaction(connection).await?;
-        (
-            (observed.xid, observed.isolation, observed.read_only),
-            observed.profile,
-        )
+        let continuity = Continuity {
+            xid: observed.xid,
+            isolation: observed.isolation,
+            read_only: observed.read_only,
+        };
+        (continuity, observed.profile)
     } else {
-        let continuity = sqlx::query_as::<_, (Option<String>, String, String)>(
+        (Continuity::read(connection).await?, Ok(()))
+    };
+    continuity.check(expected_xid)?;
+    // The transaction is still the original: drift is a native policy failure.
+    profile?;
+    Ok(())
+}
+
+/// The transaction a session answers from: what continuity validation compares.
+pub(crate) struct Continuity {
+    xid: Option<String>,
+    isolation: String,
+    read_only: String,
+}
+
+impl Continuity {
+    /// Read the session's current transaction, without any profile check.
+    pub(crate) async fn read(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
+        let (xid, isolation, read_only) = sqlx::query_as::<_, (Option<String>, String, String)>(
             "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text, \
              pg_catalog.current_setting('transaction_isolation'), \
              pg_catalog.current_setting('transaction_read_only')",
         )
         .fetch_one(connection)
         .await?;
-        (continuity, Ok(()))
-    };
-    if xid.as_deref() != Some(expected_xid) {
-        return Err(PgTransactionError::TransactionBoundaryLost);
+        Ok(Self {
+            xid,
+            isolation,
+            read_only,
+        })
     }
-    if isolation != "read committed" {
-        return Err(PgTransactionError::TransactionIsolationChanged);
+
+    /// Compare with the transaction an owner began. Every mismatch is one of
+    /// the three change variants, never a native failure.
+    pub(crate) fn check(&self, expected_xid: &str) -> Result<(), PgTransactionError> {
+        if self.xid.as_deref() != Some(expected_xid) {
+            return Err(PgTransactionError::TransactionBoundaryLost);
+        }
+        if self.isolation != "read committed" {
+            return Err(PgTransactionError::TransactionIsolationChanged);
+        }
+        if self.read_only != "off" {
+            return Err(PgTransactionError::TransactionAccessChanged);
+        }
+        Ok(())
     }
-    if read_only != "off" {
-        return Err(PgTransactionError::TransactionAccessChanged);
-    }
-    // The transaction is still the original: drift is a native policy failure.
-    profile?;
-    Ok(())
 }

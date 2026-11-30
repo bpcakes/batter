@@ -1,5 +1,8 @@
 //! Exhaustive atomic workflow outcomes, classified once at completion.
-use crate::{PgCommitError, PgScopeLoss, PgTransactionError, SqlxFailure, atomic::ChangeEvidence};
+use crate::{
+    PgCommitError, PgScopeLoss, PgTransactionError, SqlxFailure,
+    atomic::{ChangeEvidence, Poison},
+};
 use std::{error::Error, fmt, sync::Arc};
 
 /// Exhaustive disposition of a whole atomic workflow. Formatting is redacted;
@@ -30,13 +33,16 @@ pub enum PgAtomicError<T, E> {
     /// Domain rejection after acknowledged rollback of the original transaction.
     Rejected(E),
     /// The runner retired its session without submitting `COMMIT`, and never
-    /// observed that the body changed the transaction. Retains the body's
-    /// provisional result and the first loss cause.
+    /// observed that the body changed the transaction, including through the
+    /// probe it runs after a native failure that follows body SQL. Retains the
+    /// body's provisional result and the first loss cause.
     ///
     /// Migration: an abandoned operation or a native statement failure that
     /// ended a scope was `PgAtomicUncertainty::ScopeLost`, and a native failure
     /// of the validation before `COMMIT` was `PgAtomicUncertainty::CommitUnconfirmed`.
-    /// Exhaustive matches on `PgAtomicError` must handle this variant.
+    /// They are now this variant, except a native failure after body SQL whose
+    /// probe observed a change, which stays `ScopeLost`. Exhaustive matches on
+    /// `PgAtomicError` must handle this variant.
     CommitNotSubmitted(PgCommitNotSubmitted<T, E>),
     /// Disposition was not acknowledged; retains provisional output/rejection
     /// and its original failure.
@@ -96,9 +102,13 @@ pub enum PgAtomicUncertainty<T, E> {
     /// committed or prepared work. The callback result is retained, but no
     /// disposition can be confirmed.
     ///
-    /// `cause` is [`PgScopeLoss::Transaction`] holding one of the three change
-    /// variants of [`PgTransactionError`], shared with the error the body
-    /// received. Abandonment and native failures are
+    /// `cause` is [`PgScopeLoss::Transaction`] shared with the error the body
+    /// received. It holds one of the three change variants of
+    /// [`PgTransactionError`], or the native failure of validation or savepoint
+    /// recovery after body SQL when the runner's probe of the same session then
+    /// found the transaction ended, replaced or changed, or found it answering
+    /// from a transaction block that no longer held the runner's savepoint.
+    /// Abandonment and native failures without such evidence are
     /// [`PgAtomicError::CommitNotSubmitted`] instead.
     ScopeLost {
         /// Provisional result, including any returned operation/cleanup causes.
@@ -112,25 +122,39 @@ pub enum PgAtomicUncertainty<T, E> {
 /// continuity checks never observed that the body changed the transaction.
 ///
 /// The package constructs this only when the first terminal cause is an
-/// abandoned operation ([`PgScopeLoss::OperationAbandoned`]), or a native
-/// failure ([`PgTransactionError::Query`]) in a scope operation or in the
-/// validation immediately before `COMMIT` after the body returned `Ok`. A
-/// failed profile check with an unchanged transaction is such a native failure.
+/// abandoned operation ([`PgScopeLoss::OperationAbandoned`]) or a native
+/// failure ([`PgTransactionError::Query`]), and no check observed a change:
+///
+/// - the failure came with no body SQL since continuity was last confirmed:
+///   the validation immediately before `COMMIT`, or the setup of a later scope
+///   operation. A failed profile check with an unchanged transaction is such a
+///   native failure;
+/// - the failure was in the validation or savepoint recovery that follows
+///   body SQL, and the runner then probed the same session: the original
+///   transaction still answered, or still held the runner's savepoint, or the
+///   session no longer answered at all.
+///
+/// When that probe instead finds the transaction ended, replaced or changed,
+/// or a session answering from a transaction block that no longer holds the
+/// runner's savepoint, the outcome is [`PgAtomicUncertainty::ScopeLost`] with
+/// the same native cause.
 ///
 /// What it proves: no command from this runner can commit the transaction. It
 /// never submitted `COMMIT`, and the session holding the transaction is retired
 /// (dropped without pool return). If the body issued no transaction-control SQL
 /// (`COMMIT`, `END`, `ROLLBACK`, `PREPARE TRANSACTION` or the like), the
 /// transaction did not and cannot commit: PostgreSQL rolls back an open
-/// transaction block, and never commits it, when its session ends.
+/// transaction block, and never commits it, when its session ends. When the
+/// probe reached the original transaction, the body had not ended it.
 ///
 /// What it does not prove: rollback acknowledgement. The server may keep an
 /// in-flight statement running, and hold the transaction's locks, until it
-/// notices that the session ended. A native failure can hide transaction
-/// control the body issued itself, for example a body `COMMIT` that removed
-/// the runner's savepoint before the next library statement failed: the
-/// continuity checks are not a sandbox. Nothing here covers external effects,
-/// and this value alone never authorizes replay; the one authorized rerun is
+/// notices that the session ended. Transaction control the body issued itself
+/// is not excluded when the session stopped answering, or the operation was
+/// abandoned, before the probe could read the session, for example a body
+/// `COMMIT` followed by a lost session: the continuity checks are not a
+/// sandbox. Nothing here covers external effects, and this
+/// value alone never authorizes replay; the one authorized rerun is
 /// [`crate::run_atomic_profiled_rerun_in`].
 ///
 /// [`Self::result`] is the body's provisional result: an output that never
@@ -204,9 +228,12 @@ impl<T, E> PgCommitNotSubmitted<T, E> {
 
 impl<T, E> PgAtomicError<T, E> {
     // The scope lost its owner before completion. The runner never submitted
-    // COMMIT; only observed change evidence leaves disposition uncertain.
-    pub(crate) fn scope_lost(result: Result<T, E>, cause: PgScopeLoss) -> Self {
-        match cause.change_evidence() {
+    // COMMIT; only observed change evidence leaves disposition uncertain. The
+    // evidence travels beside the cause: a native cause followed by a probe
+    // that observed change stays uncertain and keeps that native cause.
+    pub(crate) fn scope_lost(result: Result<T, E>, poison: Poison) -> Self {
+        let (cause, evidence) = poison.into_parts();
+        match evidence {
             ChangeEvidence::NoneObserved => {
                 Self::CommitNotSubmitted(PgCommitNotSubmitted { result, cause })
             }

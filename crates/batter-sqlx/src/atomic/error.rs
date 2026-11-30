@@ -45,29 +45,6 @@ impl Error for PgTransactionError {
     }
 }
 
-/// What a terminal cause shows about the transaction an owner began. Decided
-/// by the cause's variant alone, never by native error text or SQLSTATE.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ChangeEvidence {
-    /// A native failure or an abandoned operation: continuity checks never
-    /// reported that SQL the owner did not issue changed the transaction.
-    NoneObserved,
-    /// Validation observed the transaction end, or its isolation or access
-    /// mode change. The replaced transaction may have committed work.
-    Observed,
-}
-
-impl PgTransactionError {
-    pub(crate) fn change_evidence(&self) -> ChangeEvidence {
-        match self {
-            Self::Query(_) => ChangeEvidence::NoneObserved,
-            Self::TransactionBoundaryLost
-            | Self::TransactionIsolationChanged
-            | Self::TransactionAccessChanged => ChangeEvidence::Observed,
-        }
-    }
-}
-
 /// An operation rejection or terminal scope failure. Only `Application` permits
 /// the canonical runner to keep using the recovered transaction.
 pub enum PgScopeError<E> {
@@ -81,12 +58,16 @@ pub enum PgScopeError<E> {
 /// Why a scope cannot acknowledge disposition. Shared native causes keep their
 /// identity even when the callback ignores, translates, or retries an error.
 ///
-/// A runner classifies the first loss once, at completion, by variant alone:
-/// [`Self::OperationAbandoned`] and a native [`PgTransactionError::Query`]
-/// cause end the workflow as [`crate::PgAtomicError::CommitNotSubmitted`];
-/// the boundary, isolation and access-mode variants are evidence that SQL the
-/// runner did not issue changed its transaction, and end it as the uncertain
-/// [`crate::PgAtomicUncertainty::ScopeLost`].
+/// A runner classifies the first loss once, at completion. The boundary,
+/// isolation and access-mode variants of [`PgTransactionError`] are evidence
+/// that SQL the runner did not issue changed its transaction: the workflow
+/// ends as the uncertain [`crate::PgAtomicUncertainty::ScopeLost`].
+/// [`Self::OperationAbandoned`] ends it as
+/// [`crate::PgAtomicError::CommitNotSubmitted`], and so does a native
+/// [`PgTransactionError::Query`] cause unless it followed body SQL and the
+/// runner's probe of the same session then found the transaction ended,
+/// replaced or changed, or found a transaction block it could not identify as
+/// the original: that ends as `ScopeLost` and still holds the native cause.
 #[derive(Clone)]
 pub enum PgScopeLoss {
     /// A polled operation was dropped before it returned a usable owner.
@@ -113,15 +94,6 @@ pub enum PgScopeFailure<E> {
     },
     /// A previous polled operation was abandoned, without a returned DB error.
     OperationAbandoned,
-}
-
-impl PgScopeLoss {
-    pub(crate) fn change_evidence(&self) -> ChangeEvidence {
-        match self {
-            Self::OperationAbandoned => ChangeEvidence::NoneObserved,
-            Self::Transaction(cause) => cause.change_evidence(),
-        }
-    }
 }
 
 impl<E> PgScopeFailure<E> {

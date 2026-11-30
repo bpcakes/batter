@@ -5,7 +5,7 @@ use super::*;
 use batter_core::operation::{Interruption, OperationError};
 use batter_sqlx::{
     PgAtomicError, PgAtomicUncertainty, PgRerunAuthorization, PgRerunOutcome, PgScopeError,
-    PgScopeLoss, PgScopedSql, run_atomic_profiled_rerun_in,
+    PgScopeFailure, PgScopeLoss, PgScopedSql, run_atomic_profiled_rerun_in,
 };
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -252,6 +252,62 @@ async fn rerun_never_follows_rejection_unconfirmed_commit_or_transaction_change(
                 PgAtomicUncertainty::ScopeLost { result: Ok(7), .. }
             ))))
         ));
+        Ok(())
+    })
+    .await;
+    fixture.finish(body).await
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn rerun_never_follows_a_body_that_committed_and_then_failed() -> Result {
+    let mut fixture = fixture().await?;
+    let body = with_case(&mut fixture, "self_commit", async |case| {
+        let (sessions, table) = (case.sessions, case.table);
+        let calls = AtomicUsize::new(0);
+        // The assertion is false on purpose: the body commits on its own and
+        // then fails. Savepoint recovery fails natively; the probe sees the
+        // ended transaction, so the outcome is uncertain and never rerun.
+        let outcome = run_atomic_profiled_rerun_in(
+            &sessions.database,
+            sessions.owner.context(),
+            "rerun.self_commit",
+            PgRerunAuthorization::transaction_scoped_body(),
+            async |scope| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                scope
+                    .application(async |sql| {
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                            "INSERT INTO {table} VALUES (1); COMMIT"
+                        )))
+                        .execute(sql.executor())
+                        .await?;
+                        Err::<i32, _>(sqlx::Error::Protocol("failed after COMMIT".into()))
+                    })
+                    .await
+            },
+        )
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a self-committed body ran once"
+        );
+        let PgRerunOutcome::Single(Err(OperationError::Failed(PgAtomicError::Uncertain(
+            PgAtomicUncertainty::ScopeLost {
+                result: Err(PgScopeError::Terminal(PgScopeFailure::Recovery { recovery, .. })),
+                cause: PgScopeLoss::Transaction(cause),
+            },
+        )))) = outcome
+        else {
+            panic!("an observed COMMIT by the body is final and uncertain");
+        };
+        assert!(std::sync::Arc::ptr_eq(&cause, &recovery));
+        assert_eq!(
+            count(&sessions.observer, table).await?,
+            1,
+            "one published write"
+        );
         Ok(())
     })
     .await;

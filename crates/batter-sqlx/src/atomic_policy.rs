@@ -100,7 +100,9 @@ pub trait PgFailurePolicy<T> {
     /// The runner retired its session without submitting `COMMIT` and never
     /// observed that the body changed the transaction: an abandoned operation,
     /// or a native failure in a scope operation or in the validation before
-    /// `COMMIT`. The evidence retains the body's provisional result and the
+    /// `COMMIT`. A native failure after body SQL arrives here only when the
+    /// runner's continuity probe of the same session found no change. The
+    /// evidence retains the body's provisional result and the
     /// first loss cause, and cannot be constructed outside this package; read
     /// [`PgCommitNotSubmitted`] for what it proves.
     ///
@@ -126,10 +128,12 @@ pub trait PgFailurePolicy<T> {
 
     /// The runner observed that SQL it did not issue changed its transaction
     /// (ended or replaced it, or changed its isolation or access mode), in a
-    /// scope or in the validation before `COMMIT`. Neither the body's success
+    /// scope, in the continuity probe after a native failure that followed body
+    /// SQL, or in the validation before `COMMIT`. Neither the body's success
     /// nor its rejection proves disposition: the changed transaction may have
     /// committed. `cause` is the independently retained first cause, even when
-    /// the body caught the mapped scope error. Abandonment and native failures
+    /// the body caught the mapped scope error; after a probe it is the original
+    /// native failure. Abandonment and native failures without such evidence
     /// reach [`Self::commit_not_submitted`] instead.
     fn scope_lost_after_body(
         &self,

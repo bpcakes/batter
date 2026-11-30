@@ -1,5 +1,5 @@
 use super::scope::ScopeSavepoint;
-use super::{PgAtomicTransaction, PgRollbackConfirmed, PgScopeFailure, PgScopedSql};
+use super::{Classified, Lost, PgAtomicTransaction, PgRollbackConfirmed, PgScopedSql, Unconfirmed};
 use crate::PgTransactionError;
 
 #[allow(
@@ -23,31 +23,30 @@ impl PgAtomicTransaction {
         mut self,
         guard: &ScopeSavepoint,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
-    ) -> Result<FastOperation<T, E>, PgScopeFailure<E>> {
+    ) -> Result<FastOperation<T, E>, Lost<E>> {
         if self.profile.is_some() {
             self.validate().await?;
         }
-        match work(&mut PgScopedSql {
+        let result = work(&mut PgScopedSql {
             connection: self.lease.connection_mut(),
         })
-        .await
-        {
+        .await;
+        let unconfirmed = Unconfirmed::new(self, guard);
+        match result {
             Ok(value) => {
-                self.validate().await?;
-                Ok(FastOperation::Continue(self, value))
+                let owner = unconfirmed.confirm().await.map_err(Lost::transaction)?;
+                Ok(FastOperation::Continue(owner, value))
             }
             Err(application) => {
-                let rollback = async {
-                    guard.rollback(self.lease.connection_mut()).await?;
-                    self.rollback().await
-                }
-                .await;
+                let rollback = match unconfirmed.recover().await {
+                    // The guard identified the original transaction after the
+                    // body's last statement: the variant decides from here.
+                    Ok(owner) => owner.rollback().await.map_err(Classified::by_variant),
+                    Err(probed) => Err(probed),
+                };
                 match rollback {
                     Ok(confirmed) => Ok(FastOperation::Rejected(confirmed, application)),
-                    Err(recovery) => Err(PgScopeFailure::Recovery {
-                        application,
-                        recovery: recovery.into(),
-                    }),
+                    Err(recovery) => Err(Lost::recovery(application, recovery)),
                 }
             }
         }

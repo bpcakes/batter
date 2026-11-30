@@ -1,8 +1,10 @@
+mod continuity;
 mod error;
 pub(crate) mod fast;
 pub(crate) mod scope;
 
-pub(crate) use error::ChangeEvidence;
+use continuity::Unconfirmed;
+pub(crate) use continuity::{ChangeEvidence, Classified, Lost, Poison};
 pub use error::{
     CommitNotSubmitted, CommitUnconfirmed, PgCommitError, PgScopeError, PgScopeFailure,
     PgScopeLoss, PgTransactionError,
@@ -151,6 +153,13 @@ impl PgAtomicTransaction {
     /// Terminal errors preserve the primary error when recovery also fails.
     /// Cancellation never returns an owner, including during savepoint cleanup.
     ///
+    /// When validation or savepoint recovery fails natively after the work ran,
+    /// the owner first probes the same session before it is retired: one
+    /// continuity `SELECT`; if that fails, `ROLLBACK TO SAVEPOINT` on its own
+    /// savepoint and a second `SELECT`, or a `ROLLBACK` when the savepoint is
+    /// gone. None of these can commit. The canonical runners use the result to
+    /// classify the loss; this method returns the original failure unchanged.
+    ///
     /// ```no_run
     /// # async fn example(tx: batter_sqlx::low_level::PgAtomicTransaction) -> Result<(), Box<dyn std::error::Error>> {
     /// let (tx, result) = tx.operation(async |sql| {
@@ -165,9 +174,17 @@ impl PgAtomicTransaction {
     /// # Ok(()) }
     /// ```
     pub async fn operation<T, E>(
-        mut self,
+        self,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
     ) -> Result<(Self, Result<T, E>), PgScopeFailure<E>> {
+        self.scoped(work).await.map_err(|lost| lost.failure)
+    }
+
+    // `operation`, keeping the evidence that classifies a loss at completion.
+    pub(crate) async fn scoped<T, E>(
+        mut self,
+        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
+    ) -> Result<(Self, Result<T, E>), Lost<E>> {
         // No native connection escapes this owner, and every returning operation
         // already validated session/transaction state. A profile also observes
         // external schema existence/USAGE, which another session can change while
@@ -180,29 +197,31 @@ impl PgAtomicTransaction {
             connection: self.lease.connection_mut(),
         })
         .await;
+        let unconfirmed = Unconfirmed::new(self, &savepoint);
         match result {
             Ok(value) => {
-                self.validate().await?;
+                let mut owner = unconfirmed.confirm().await.map_err(Lost::transaction)?;
                 // RELEASE merges subtransactions without changing the checked
                 // top-level XID, role or GUCs. Its acknowledgement still matters:
                 // failure or cancellation must not return a reusable owner.
-                savepoint.release(self.lease.connection_mut()).await?;
-                Ok((self, Ok(value)))
+                savepoint.release(owner.lease.connection_mut()).await?;
+                Ok((owner, Ok(value)))
             }
             Err(application) => {
                 // An aborted subtransaction cannot execute the validation SELECT
-                // until rollback. A missing guard cannot yield a reusable owner.
-                let recovery = async {
-                    savepoint.rollback(self.lease.connection_mut()).await?;
-                    self.validate().await
-                }
-                .await;
-                match recovery {
-                    Ok(()) => Ok((self, Err(application))),
-                    Err(recovery) => Err(PgScopeFailure::Recovery {
-                        application,
-                        recovery: recovery.into(),
-                    }),
+                // until rollback. A missing savepoint cannot yield an owner.
+                let recovered = match unconfirmed.recover().await {
+                    // The savepoint identified the original transaction after
+                    // the body's last statement: the variant decides from here.
+                    Ok(mut owner) => match owner.validate().await {
+                        Ok(()) => Ok(owner),
+                        Err(cause) => Err(Classified::by_variant(cause)),
+                    },
+                    Err(probed) => Err(probed),
+                };
+                match recovered {
+                    Ok(owner) => Ok((owner, Err(application))),
+                    Err(recovery) => Err(Lost::recovery(application, recovery)),
                 }
             }
         }

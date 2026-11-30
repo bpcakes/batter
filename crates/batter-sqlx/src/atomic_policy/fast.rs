@@ -191,9 +191,9 @@ impl FastScope {
                 });
                 Err(FastError::Application(error))
             }
-            Err(failure) => {
-                self.inner.poison(failure.loss());
-                Err(FastError::Terminal(failure))
+            Err(lost) => {
+                self.inner.poison(lost.poison());
+                Err(FastError::Terminal(lost.failure))
             }
         }
     }
