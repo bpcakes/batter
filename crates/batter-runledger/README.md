@@ -95,7 +95,9 @@ bridge. Outputs leave the runner only after acknowledged commit; rejected bodies
 only after acknowledged rollback. A workflow whose session was retired before
 `COMMIT` was submitted (an abandoned operation, or a native failure in a scope
 or in the validation before `COMMIT`) returns `PgAtomicError::CommitNotSubmitted`
-with package-constructed `PgCommitNotSubmitted` evidence. `PgAtomicUncertainty`
+with package-constructed `PgCommitNotSubmitted` evidence, unless the continuity
+probe after a native failure that follows body SQL observed a change, which
+stays uncertain. `PgAtomicUncertainty`
 retains the domain result/error and cause of an unconfirmed commit or rollback
 and of an observed transaction change. Caught terminal failures retain the first
 database poison cause; abandoned operations are classified separately.

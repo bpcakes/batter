@@ -15,15 +15,26 @@ contracts, capability facts and validation history.
   `COMMIT`; each now ends as the new `PgAtomicError::CommitNotSubmitted`,
   carrying the opaque, package-constructed `PgCommitNotSubmitted` evidence
   (provisional result and first loss cause, no public constructor and no
-  conversion from uncertainty). Unless the body issued transaction control
-  itself, that transaction did not and cannot commit. `CommitUnconfirmed` is
-  now only a submitted `COMMIT` without acknowledgement, and
-  `PgAtomicUncertainty::ScopeLost` only an observed change to the transaction
-  (ended, replaced, isolation or access mode), including one found by the
-  validation before `COMMIT`. Every atomic runner, the low-level owner and
-  native Runledger's `run_atomic`, `run_atomic_with` and
-  `run_atomic_fail_fast_with` report the same split. No call site's SQL,
-  locking or statement count changes.
+  conversion from uncertainty), unless a continuity probe observed a change.
+  After body SQL, a native failure of validation or savepoint recovery is
+  followed by that probe on the same session: a continuity `SELECT`, then if
+  needed `ROLLBACK TO SAVEPOINT` on the runner's own savepoint, a second
+  `SELECT` and a `ROLLBACK`, none of which can commit. Reading no transaction,
+  another one or a changed isolation or access mode, or a session that still
+  answers from a block without the runner's savepoint, keeps the outcome
+  `ScopeLost` with the original native cause. Unless the body issued
+  transaction control itself and its session was lost, or its operation
+  abandoned, before the probe could read it, a `CommitNotSubmitted`
+  transaction did not and cannot commit.
+  `CommitUnconfirmed` is now only a submitted `COMMIT` without
+  acknowledgement, and `PgAtomicUncertainty::ScopeLost` only an observed
+  change to the transaction (ended, replaced, isolation or access mode),
+  including one found by the validation before `COMMIT` or by the probe.
+  Every atomic runner, the low-level owner and native Runledger's
+  `run_atomic`, `run_atomic_with` and `run_atomic_fail_fast_with` report the
+  same split. Successful operations, successful recovery and completion keep
+  their SQL, locking and statement counts; only the failure path above adds
+  the probe's statements, on the session being retired.
 
   Matching a runner outcome adds one arm:
 
@@ -50,7 +61,7 @@ contracts, capability facts and validation history.
 
   Matching `PgAtomicUncertainty`: the cause of an unconfirmed commit is the
   native failure itself, and an abandoned or natively failed scope is no
-  longer a member.
+  longer a member unless the probe observed a change.
 
   ```rust,ignore
   // Before:
@@ -58,7 +69,8 @@ contracts, capability facts and validation history.
   PgAtomicUncertainty::ScopeLost { result, cause: PgScopeLoss::OperationAbandoned } => ..
   // After:
   PgAtomicUncertainty::CommitUnconfirmed { output, cause: native } => .. // native: SqlxFailure
-  PgAtomicUncertainty::ScopeLost { result, cause: PgScopeLoss::Transaction(change) } => ..
+  // A change variant, or a native failure after which the probe saw a change:
+  PgAtomicUncertainty::ScopeLost { result, cause: PgScopeLoss::Transaction(cause) } => ..
   // An abandoned operation now arrives as PgAtomicError::CommitNotSubmitted,
   // with evidence.cause() == &PgScopeLoss::OperationAbandoned.
   ```
@@ -94,10 +106,12 @@ contracts, capability facts and validation history.
 
   This is also a runtime break for wildcard matches, which still compile:
   outcomes that used to reach an `Uncertain` arm or `scope_lost_after_body`
-  now reach the new variant or method. In the fail-fast runners a missing
-  private guard fails natively and is now `CommitNotSubmitted` instead of
-  uncertain; no SQLSTATE is classified, so a body that issued its own
-  `COMMIT` can still reach it, as its rustdoc states. Profiled validation
+  now reach the new variant or method. A missing savepoint or fail-fast guard
+  and a replaced transaction still retain uncertainty, now because the probe
+  observes them; a body that releases or rolls past the runner's savepoint
+  while its transaction stays open is uncertain too, since the probe cannot
+  tell that aborted block from a replacement. No SQLSTATE is classified.
+  Profiled validation
   now reports an observed transaction change before profile drift seen in the
   same statement, so such a case is `ScopeLost` with `TransactionBoundaryLost`
   instead of a native profile failure. Log text an operator may match:
@@ -105,7 +119,10 @@ contracts, capability facts and validation history.
   workflow disposition unconfirmed" to "PostgreSQL atomic workflow ended
   before COMMIT was submitted", and a low-level commit whose validation fails
   prints "PostgreSQL commit not submitted" or "PostgreSQL transaction changed
-  before commit" instead of "PostgreSQL commit unconfirmed".
+  before commit" instead of "PostgreSQL commit unconfirmed". On the server,
+  the probe's refused statements can add `ERROR` lines for an aborted
+  transaction or a missing savepoint, and a `WARNING` that no transaction is
+  in progress, for the session being retired.
 
   `runledger_postgres` and `batter_runledger` additionally re-export
   `PgCommitNotSubmitted` and `SqlxFailure`, so a policy can be implemented
@@ -128,8 +145,9 @@ contracts, capability facts and validation history.
   under the same operation context: only when the body's retained result is
   `Ok` or a propagated `PgScopeError::Terminal`, and the context is live.
   It never reruns after success, rejection, begin failure, interruption or any
-  uncertain outcome. `PgRerunOutcome` keeps the first attempt's evidence when
-  a rerun ran. No other runner reruns.
+  uncertain outcome, including a body that ended its own transaction and then
+  failed, which the probe reports uncertain. `PgRerunOutcome` keeps the first
+  attempt's evidence when a rerun ran. No other runner reruns.
 
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the
   `KeyHasher` as its third argument, and the subject selector receives a

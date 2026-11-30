@@ -13,7 +13,10 @@ All notable changes to this workspace are documented here.
 (`batter-0naj.2`). A workflow whose session was retired before `COMMIT` was
 submitted, through an abandoned operation or a native statement failure,
 including a failed validation before `COMMIT`, ends as
-`PgAtomicError::CommitNotSubmitted` instead of `PgAtomicError::Uncertain`.
+`PgAtomicError::CommitNotSubmitted` instead of `PgAtomicError::Uncertain`,
+unless the foundation's continuity probe after a native failure that follows
+body SQL observes that the transaction ended, was replaced or changed, which
+stays uncertain.
 `PgAtomicUncertainty::CommitUnconfirmed` now carries the native `SqlxFailure`,
 and the re-exported `PgFailurePolicy` has a sixth required method. The crate
 root and `prelude` re-export the new `PgCommitNotSubmitted`; the crate root

@@ -24,19 +24,51 @@ and the workspace-locked SQLx 0.9.0 registry source:
   `wait_until_ready` before it queues the simple query and flushes the stream,
   so an error can arrive before or after `COMMIT` reaches the server. The
   adapter therefore counts handing `COMMIT` to the native connection as
-  submission, and any later failure as unconfirmed.
+  submission, and any later failure as unconfirmed. The public
+  `Connection::is_in_transaction` reports SQLx's own transaction-manager
+  depth; the server's `ReadyForQuery` status stays private
+  (`PgConnection::in_transaction` is `pub(crate)`), so the probe below reads
+  the session with SQL only.
+- [ReadyForQuery](https://www.postgresql.org/docs/18/protocol-message-formats.html):
+  `E` means "in a failed transaction block (queries will be rejected until
+  block is ended)".
+- [Transaction ID functions](https://www.postgresql.org/docs/18/functions-info.html):
+  `pg_current_xact_id_if_assigned()` "Returns the current transaction's ID, or
+  NULL if no ID is assigned yet."
+- [ROLLBACK TO SAVEPOINT](https://www.postgresql.org/docs/18/sql-rollback-to.html):
+  "The savepoint remains valid and can be rolled back to again later";
+  "Specifying a savepoint name that has not been established is an error."
+  The [transactions tutorial](https://www.postgresql.org/docs/18/tutorial-transactions.html):
+  "ROLLBACK TO is the only way to regain control of a transaction block that
+  was put in aborted state by the system due to an error, short of rolling it
+  back completely and starting again."
+  [RELEASE SAVEPOINT](https://www.postgresql.org/docs/18/sql-release-savepoint.html)
+  releases the named savepoint "and all active savepoints that were created
+  after the named savepoint".
+- [ROLLBACK](https://www.postgresql.org/docs/18/sql-rollback.html): "Issuing
+  ROLLBACK outside of a transaction block emits a warning and otherwise has no
+  effect."
 
 Inference: a runner that never submitted `COMMIT` and retired its session
 leaves an open transaction block that the server rolls back when it ends the
 session, unless SQL the runner did not issue already ended the block with
 `COMMIT`, prepared it, or ran later statements outside it. No SQLSTATE is
-classified, so a failed savepoint statement after a body `COMMIT` cannot be
-told apart from transport loss; the no-commit conclusion of
-`CommitNotSubmitted` depends on the body issuing no transaction control. This
-supersedes the missing-guard sentence of the 2026-09-22 fail-fast record below:
-a missing guard is now `CommitNotSubmitted`, while a replaced transaction that
-validation observes stays uncertain. The live `atomic_live` cases on a local
-PostgreSQL 18.7 cluster, recorded in the owning Bead, are the executed evidence.
+classified. When a runner statement fails natively after body SQL, the runner
+probes the same session before classifying. Its continuity `SELECT` reads NULL
+outside a transaction block and another XID in a replacement block: observed
+change. In a failed block every query is rejected, and only `ROLLBACK TO` the
+runner's own savepoint, whose generated name only the original transaction
+holds, makes the block answer again without ending it; success identifies the
+original. When that also fails, a session that still answers `ROLLBACK` holds a
+block the probe cannot identify, which stays uncertain: once the runner's
+savepoint is gone, an aborted original and an aborted replacement after a body
+`COMMIT` look alike, the same limit the 2026-09-22 record below found for
+checking the original XID's status after a bare `ROLLBACK`. Only a session that
+answers nothing, or an operation abandoned before the probe could read it,
+leaves `CommitNotSubmitted` resting on the body issuing no transaction control. The 2026-09-22 fail-fast record below therefore still
+holds: missing guards and replaced transactions retain uncertainty. The live
+`atomic_live` cases and mutation runs on a local PostgreSQL 18.7 cluster,
+recorded in the owning Bead, are the executed evidence.
 
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 

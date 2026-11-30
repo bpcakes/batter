@@ -24,8 +24,12 @@ PostgreSQL 18 is the minimum supported server.
 - `src/atomic.rs`, `src/atomic/`: owned READ COMMITTED scopes, XID continuity,
   savepoint recovery and terminal completion evidence, including the low-level
   `PgCommitError` split at `COMMIT` submission.
+- `src/atomic/continuity.rs`: change evidence for a lost scope; the
+  `Unconfirmed` typestate between body SQL and confirmed continuity, whose only
+  exits probe the same session before a native failure is classified.
 - `src/atomic_runner/outcome.rs`: `PgAtomicError`, `PgAtomicUncertainty` and the
-  opaque `PgCommitNotSubmitted`, classified once at completion by cause variant.
+  opaque `PgCommitNotSubmitted`, classified once at completion by cause variant
+  and the change evidence recorded beside it.
 - `src/atomic_rerun.rs`: `run_atomic_profiled_rerun_in`, the one authorized rerun,
   its `PgRerunAuthorization` assertion and exhaustive `PgRerunOutcome`.
 - `src/profiled_pool.rs`: shared immutable profile and all three native pool hooks.
@@ -88,8 +92,12 @@ successful calls. A rejection acknowledges whole rollback before returning;
 caught rejections cannot regain SQL or commit authority. Explicit recoverable_sql
 retains operation recovery. Application savepoints may persist between fast calls.
 Observed boundary, isolation or access change remains uncertain wherever it is
-found, and profiled validation checks continuity before profile drift. Transport
-loss, other native failures and abandonment are `CommitNotSubmitted`, never known
+found, and profiled validation checks continuity before profile drift. After body
+SQL, every native failure is probed on the same session before it is classified:
+keep body SQL and its validation or savepoint recovery inside `Unconfirmed`, and
+never let an unidentified transaction block count as no change. Transport loss
+the probe cannot reach, other native failures with confirmed continuity and
+abandonment are `CommitNotSubmitted`, never known
 rollback: construct it only through the private completion classifier, never
 from text or SQLSTATE, and never from an uncertain outcome or an interruption.
 `CommitUnconfirmed` exists only after `COMMIT` was handed to the connection.

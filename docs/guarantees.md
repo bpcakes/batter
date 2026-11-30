@@ -1796,22 +1796,37 @@ application rejections and terminal scope failures use separate types.
 Recoverable operations use private savepoints and XID continuity.
 
 Every outcome states whether the runner submitted `COMMIT`, classified once at
-completion by the cause's variant, never by error text or SQLSTATE.
+completion by the cause's variant and by the change evidence recorded beside
+it, never by error text or SQLSTATE.
 `PgAtomicError::CommitNotSubmitted` is returned when the runner retired its
 session without submitting `COMMIT` and its continuity checks never observed a
-change to the transaction: an abandoned operation, a native failure that ended
-a scope (including a profile check that failed while the transaction was
-unchanged), or a native failure of the validation before `COMMIT`. Its opaque
+change to the transaction: an abandoned operation; a native failure with no
+body SQL since continuity was last confirmed (the validation before `COMMIT`,
+the setup of a later operation, or a profile check that failed while the
+transaction was unchanged); or a native failure of the validation or savepoint
+recovery that follows body SQL, when the runner's probe of the same session
+then reached the original transaction or found no session answering. The
+probe runs one continuity `SELECT`; if that fails it rolls back to the
+runner's own savepoint, which only the original transaction holds, and reads
+again; if that also fails it sends `ROLLBACK` only to learn whether the session
+still answers. None of these statements can commit. When the probe reads no
+transaction, another one, or a changed isolation or access mode, or finds a
+session that still answers from a transaction block without the runner's
+savepoint, the outcome is the uncertain `ScopeLost`, holding the original
+native cause. A body that releases or rolls past the runner's savepoint while
+its transaction stays open is therefore reported uncertain too: once that
+savepoint is gone, the aborted original block cannot be told from an aborted
+replacement after a body `COMMIT`. The opaque
 `PgCommitNotSubmitted` evidence has no public constructor and no conversion
 from an uncertain outcome. It proves that no command of the runner can commit
 that transaction and, when the body issued no transaction control, that the
 transaction did not and cannot commit: PostgreSQL rolls back an open
 transaction block when its session ends
 ([primary sources](references/postgresql.md#commit-submission-evidence-2026-11-30)).
-It is not rollback acknowledgement;
-the server can hold locks until it notices the retired session, and a native
-failure can hide transaction control the body issued itself (a body `COMMIT`
-that removed a savepoint before the next library statement failed). Positive
+It is not rollback acknowledgement; the server can hold locks until it notices
+the retired session. What remains is a body that issued transaction control
+itself and whose session was lost, or whose operation was abandoned, before
+the probe could read that session. Positive
 evidence of a change (`TransactionBoundaryLost`, `TransactionIsolationChanged`,
 `TransactionAccessChanged`) stays uncertain as `ScopeLost` wherever it is
 found, including in the validation before `COMMIT`, and profiled validation
@@ -1859,12 +1874,12 @@ guard at transaction birth, with no savepoint around each successful operation.
 The body and validation cost two statements for a one-query unprofiled call,
 three when profiled, excluding setup and completion. Ordinary rejection rolls
 back the guard, validates the original transaction, and acknowledges whole
-rollback before returning the original error. Replaced transactions that
-validation observes retain uncertainty. A missing guard, a validation or
-transport failure and abandonment end as `CommitNotSubmitted`: a missing guard
-fails natively and, without SQLSTATE classification, cannot be told apart from
-transport loss, so that outcome's no-commit conclusion needs a body without
-transaction control. A consumer
+rollback before returning the original error. Missing guards and replaced
+transactions retain uncertainty: when guard recovery or validation fails
+natively after body SQL, the probe finds the session outside the original
+transaction or in a block without the guard. A session lost before the probe
+could answer, profile drift in an unchanged transaction, and abandonment end
+as `CommitNotSubmitted`. A consumer
 must implement `From<PgScopeRolledBack>`: catching a rejection cannot authorize
 later SQL or turn the closed transaction into successful completion. This marker
 retains rollback evidence, not a clone of a deliberately discarded application

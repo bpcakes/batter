@@ -36,6 +36,11 @@ surface.py does not compare signatures or exhaustiveness; checked by hand
 Each cut has a `Breaking:` CHANGELOG entry with before/after code (root and
 runledger/CHANGELOG.md) and a `Migration:` sentence on the replacement item's
 rustdoc; no deprecated shim or alias is kept.
+Review fix (continuity probe after a native recovery failure), same method:
+1cde933c (git archive) versus the fix's working tree gives
+`batter-sqlx: 1433 -> 1433 entries; 0 removed, 0 added`; the probe, its
+typestate and the change evidence are crate-private, and no public signature
+changed.
 
 ## batter-sqlx: 1393 -> 1433 entries; 0 removed, 40 added
 + ADDED   enum batter_sqlx::PgCommitError

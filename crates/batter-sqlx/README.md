@@ -36,7 +36,12 @@ returns `Ok(T)` only after acknowledged commit. It returns `Rejected(E)` only
 after acknowledged rollback. A workflow that the runner retired before it
 submitted `COMMIT`, with no observed change to the transaction, returns
 `PgAtomicError::CommitNotSubmitted`: an abandoned operation, a native failure
-that ended a scope, or a native failure of the validation before `COMMIT`. Its
+that ended a scope, or a native failure of the validation before `COMMIT`.
+After body SQL, a native failure of validation or savepoint recovery is first
+followed by a continuity probe of the same session (a `SELECT`, then if needed
+`ROLLBACK TO SAVEPOINT` on the runner's savepoint and `ROLLBACK`); if it finds
+the transaction ended, replaced or changed, or a session still answering from
+a block without that savepoint, the outcome stays uncertain. Its
 opaque `PgCommitNotSubmitted` evidence retains the body result and first loss
 cause, has no public constructor, and means the transaction did not commit
 unless the body issued transaction control itself; it is not rollback
@@ -165,10 +170,10 @@ profiled and budgeted variants). Successful `scope.sql` calls run the body and o
 validation: two statements for a one-query unprofiled call, three when profiled.
 There is one private guard at transaction setup, with no savepoint per successful
 call. An ordinary SQL/application error rolls back all prior transaction writes
-before returning the original error. A changed transaction identity remains an
-uncertain outcome. Failed recovery (including a missing guard, which fails
-natively), transport loss and abandoned work end as `CommitNotSubmitted`; both
-reach the policy's required methods.
+before returning the original error. A changed transaction identity and a
+missing guard remain uncertain: the probe after the failed guard recovery
+observes them. Transport loss that leaves no session to probe and abandoned
+work end as `CommitNotSubmitted`; both reach the policy's required methods.
 The guard permits recovery from PostgreSQL's failed-transaction state before
 checking original transaction identity; a bare ROLLBACK cannot prove that identity.
 

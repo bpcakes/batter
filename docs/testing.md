@@ -419,12 +419,20 @@ registered expiry maintenance. See [native guidance](../runlimit/AGENTS.md).
 
 Offline unit tests in `batter-sqlx` (`atomic_runner/outcome/tests.rs`,
 `atomic_rerun/tests.rs`) classify every loss and commit failure by variant and
-drive the rerun orchestration with scripted attempts: no rerun after success,
-rejection, begin failure, interruption, uncertainty, a body rejection or an
-ended budget, exactly one rerun otherwise, and no third attempt. The ignored
-`atomic_live` cases `commit_submission` and `rerun` end real sessions before
-`COMMIT` through all twelve runners, check that a transaction change outranks
-profile drift, and exercise each rerun rule against PostgreSQL. Native Runledger's
+recorded change evidence, including a native cause whose probe observed a
+change, and drive the rerun orchestration with scripted attempts: no rerun
+after success, rejection, begin failure, interruption, uncertainty, a body
+rejection or an ended budget, exactly one rerun otherwise, and no third
+attempt. The ignored `atomic_live` cases `commit_submission` and `rerun` end
+real sessions before `COMMIT` through all twelve runners, check that a
+transaction change outranks profile drift, and exercise each rerun rule against
+PostgreSQL, including a body that commits on its own and then fails, which runs
+once. The `recovery_probe` cases cover the continuity probe after a native
+failure that follows body SQL: a body `COMMIT` before an error or a swallowed
+failure stays uncertain with its rows visible, a swallowed failure without
+transaction control stays never-submitted, a runner savepoint released with the
+transaction open stays uncertain and commits nothing, and a session ended before
+recovery is never-submitted. Native Runledger's
 `atomic_runner` and `database_profile` Docker tests and the Runlimit adapter's
 ignored `attempts_live` case cover the re-exported outcomes. Session ends are
 real `pg_terminate_backend` calls; no wire-level loss of a `COMMIT`

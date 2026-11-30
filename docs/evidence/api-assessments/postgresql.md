@@ -349,7 +349,9 @@ SQLSTATE, after a hand-written retry replayed an uncertain commit; about 25 of
 its call sites repeat the mapping. Per this ADR's cause table that is a library
 design gap: the consumer reconstructs a classification the runner already owns.
 
-The runner now classifies once, at completion, by the cause's variant:
+The runner now classifies once, at completion, by the cause's variant and by
+the change evidence a continuity probe of the same session gathers after a
+native failure that follows body SQL:
 `PgAtomicError::CommitNotSubmitted` carries opaque `PgCommitNotSubmitted`
 evidence; `CommitUnconfirmed` (runner variant and low-level struct) exists only
 after `COMMIT` was handed to the connection and carries the native
@@ -373,22 +375,35 @@ Against the proactive review:
 3. The unconfirmed-commit cause narrowed from `PgTransactionError` to
    `SqlxFailure`. Classification and rerun decisions are private exhaustive
    enums, and `PgRerunOutcome` is an exhaustive enum rather than an optional
-   field. Residual debt: `PgScopeLoss` inside the evidence, and the cause of
-   `ScopeLost`, still admit the other kind of loss by type. The package never
-   constructs those (unit-tested); narrowing them would change the
-   `PgScopeFailure` a body already receives.
+   field. Change evidence is a private exhaustive enum carried beside the
+   retained cause in the poisoned scope state, never a boolean or an optional
+   field, and it can only rise above what the cause's variant shows. The
+   window between body SQL and a confirmed continuity check is a private
+   typestate whose only exits probe before a native failure is classified, so
+   no later edit can skip the probe with `?`. Residual debt: `PgScopeLoss`
+   inside the evidence admits a change variant by type, and the cause of
+   `ScopeLost` admits an abandoned operation. The package never constructs
+   those (unit-tested); narrowing them would change the `PgScopeFailure` a body
+   already receives.
 4. The rerun is library-owned on the canonical profiled, context-bounded path.
    Policy and fail-fast runners have no rerun form: one consumer error type
    cannot tell a body rejection from a propagated loss, and a fail-fast SQL error
    is itself a whole-transaction rejection.
-5. Whether the body issued transaction control is not locally provable: a native
-   failure can hide a body `COMMIT`, and telling a missing savepoint from
-   transport loss would need SQLSTATE classification backed by a primary-source
-   record, which this change does not add. Server lock release after retirement
-   is PostgreSQL behavior.
+5. The probe makes a body's own transaction control observable while the
+   session still answers: outside a transaction block, in a replacement block,
+   or in a failed block that no longer holds the runner's savepoint. It is not
+   provable when the session answers nothing or the operation is abandoned
+   before the probe reads it, which is the documented residual.
+   A runner savepoint the body releases while the original block stays open is
+   reported uncertain, because SQL cannot tell that aborted block from a
+   replacement after a body `COMMIT`; a second savepoint made at birth would
+   let the probe identify it, at the cost of one more subtransaction in every
+   transaction (proposed, not adopted). No SQLSTATE is classified. Server lock
+   release after retirement is PostgreSQL behavior.
 
 Executed evidence: offline classifier and rerun-orchestration unit tests,
-compile-fail doctests, and live `atomic_live` (`commit_submission`, `rerun` and
-the reclassified existing cases), Runledger Docker and Runlimit `attempts_live`
-cases on PostgreSQL 18.7, recorded in the owning Bead. Fresh-agent usability
-evaluation remains proposed and unexecuted.
+compile-fail doctests, live `atomic_live` (`commit_submission`,
+`recovery_probe`, `rerun` and the reclassified existing cases), probe mutation
+runs, Runledger Docker and Runlimit `attempts_live` cases on PostgreSQL 18.7,
+recorded in the owning Bead. Fresh-agent usability evaluation remains proposed
+and unexecuted.
