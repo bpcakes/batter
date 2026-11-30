@@ -2,8 +2,9 @@
 mod context;
 mod fast;
 use crate::{
-    PgAtomicError, PgAtomicScope, PgAtomicUncertainty, PgScopeError, PgScopeFailure, PgScopeLoss,
-    PgScopedSql, PgSessionProfile, PgTransactionError, atomic_runner::atomic,
+    PgAtomicError, PgAtomicScope, PgAtomicUncertainty, PgCommitNotSubmitted, PgScopeError,
+    PgScopeFailure, PgScopeLoss, PgScopedSql, PgSessionProfile, PgTransactionError, SqlxFailure,
+    atomic_runner::atomic,
 };
 pub use context::{
     run_atomic_fail_fast_with_in, run_atomic_profiled_fail_fast_with_in,
@@ -27,6 +28,50 @@ use std::marker::PhantomData;
 /// transaction rollback. Native `?` needs the consumer's usual `From<sqlx::Error>`
 /// implementation; the policy does not erase native errors.
 ///
+/// Every method returns `Self::Error`, which the runner returns as `Err`: no
+/// policy can turn a lost, unsubmitted or unconfirmed workflow into success.
+///
+/// ```
+/// use batter_sqlx::{
+///     PgCommitNotSubmitted, PgFailurePolicy, PgScopeFailure, PgScopeLoss, PgTransactionError,
+///     SqlxFailure,
+/// };
+/// enum Failure {
+///     Sql(sqlx::Error),
+///     Begin(PgTransactionError),
+///     Scope(Box<PgScopeFailure<Failure>>),
+///     // Unforgeable evidence that the runner never submitted COMMIT.
+///     NotSubmitted(Box<PgCommitNotSubmitted<i64, Failure>>),
+///     CommitUnconfirmed(i64, SqlxFailure),
+///     RollbackUnconfirmed(Box<Failure>, PgTransactionError),
+///     TransactionChanged(Result<i64, Box<Failure>>, PgScopeLoss),
+/// }
+/// impl From<sqlx::Error> for Failure {
+///     fn from(error: sqlx::Error) -> Self { Self::Sql(error) }
+/// }
+/// struct Policy;
+/// impl PgFailurePolicy<i64> for Policy {
+///     type Error = Failure;
+///     fn begin_failed(&self, cause: PgTransactionError) -> Failure { Failure::Begin(cause) }
+///     fn scope_lost(&self, failure: PgScopeFailure<Failure>) -> Failure {
+///         Failure::Scope(Box::new(failure))
+///     }
+///     fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<i64, Failure>) -> Failure {
+///         Failure::NotSubmitted(Box::new(evidence))
+///     }
+///     fn commit_unconfirmed(&self, output: i64, cause: SqlxFailure) -> Failure {
+///         Failure::CommitUnconfirmed(output, cause)
+///     }
+///     fn rollback_unconfirmed(&self, rejection: Failure, cause: PgTransactionError) -> Failure {
+///         Failure::RollbackUnconfirmed(Box::new(rejection), cause)
+///     }
+///     fn scope_lost_after_body(&self, result: Result<i64, Failure>, cause: PgScopeLoss) -> Failure {
+///         Failure::TransactionChanged(result.map_err(Box::new), cause)
+///     }
+/// }
+/// # let _ = Policy;
+/// ```
+///
 /// ```compile_fail,E0046
 /// struct Policy;
 /// impl batter_sqlx::PgFailurePolicy<()> for Policy {
@@ -37,7 +82,7 @@ use std::marker::PhantomData;
 ///     fn scope_lost(&self, _: batter_sqlx::PgScopeFailure<Self::Error>) -> Self::Error {
 ///         std::io::Error::other("scope lost")
 ///     }
-///     // Completion uncertainty and scope loss after the body have no defaults.
+///     // Completion outcomes and scope loss after the body have no defaults.
 /// }
 /// ```
 pub trait PgFailurePolicy<T> {
@@ -52,8 +97,25 @@ pub trait PgFailurePolicy<T> {
     /// independently retains the first loss cause even if this error is caught.
     fn scope_lost(&self, failure: PgScopeFailure<Self::Error>) -> Self::Error;
 
-    /// Commit was not acknowledged; `output` remains provisional.
-    fn commit_unconfirmed(&self, output: T, cause: PgTransactionError) -> Self::Error;
+    /// The runner retired its session without submitting `COMMIT` and never
+    /// observed that the body changed the transaction: an abandoned operation,
+    /// or a native failure in a scope operation or in the validation before
+    /// `COMMIT`. The evidence retains the body's provisional result and the
+    /// first loss cause, and cannot be constructed outside this package; read
+    /// [`PgCommitNotSubmitted`] for what it proves.
+    ///
+    /// Migration: these outcomes reached `scope_lost_after_body` or, for a
+    /// native failure of the validation before `COMMIT`, `commit_unconfirmed`.
+    /// Every policy must implement this method; there is no default.
+    fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<T, Self::Error>) -> Self::Error;
+
+    /// `COMMIT` was submitted and its acknowledgement was not observed;
+    /// `output` remains provisional and the transaction may have committed.
+    ///
+    /// Migration: `cause` was `PgTransactionError`; it is now the native
+    /// [`SqlxFailure`] that `PgTransactionError::Query` held. A failed
+    /// validation before `COMMIT` no longer reaches this method.
+    fn commit_unconfirmed(&self, output: T, cause: SqlxFailure) -> Self::Error;
 
     /// Rollback was not acknowledged; preserve the rejection and native cause.
     fn rollback_unconfirmed(
@@ -62,9 +124,13 @@ pub trait PgFailurePolicy<T> {
         cause: PgTransactionError,
     ) -> Self::Error;
 
-    /// The body ended after loss or abandonment of a scope. Neither its success
-    /// nor rejection proves disposition. Includes the independently retained
-    /// first cause, even when the body caught the mapped scope error.
+    /// The runner observed that SQL it did not issue changed its transaction
+    /// (ended or replaced it, or changed its isolation or access mode), in a
+    /// scope or in the validation before `COMMIT`. Neither the body's success
+    /// nor its rejection proves disposition: the changed transaction may have
+    /// committed. `cause` is the independently retained first cause, even when
+    /// the body caught the mapped scope error. Abandonment and native failures
+    /// reach [`Self::commit_not_submitted`] instead.
     fn scope_lost_after_body(
         &self,
         result: Result<T, Self::Error>,
@@ -256,6 +322,7 @@ fn resolve<T, P: PgFailurePolicy<T>>(
     result.map_err(|error| match error {
         PgAtomicError::Begin(cause) => policy.begin_failed(cause),
         PgAtomicError::Rejected(rejection) => rejection,
+        PgAtomicError::CommitNotSubmitted(evidence) => policy.commit_not_submitted(evidence),
         PgAtomicError::Uncertain(uncertainty) => match uncertainty {
             PgAtomicUncertainty::CommitUnconfirmed { output, cause } => {
                 policy.commit_unconfirmed(output, cause)

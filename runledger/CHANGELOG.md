@@ -6,6 +6,57 @@ All notable changes to this workspace are documented here.
 
 [Compare changes](https://github.com/bpcakes/batter/compare/runledger-v0.13.0...HEAD)
 
+### Commit-submission evidence in atomic outcomes
+
+**Breaking:** `runledger_postgres::run_atomic`, `run_atomic_with` and
+`run_atomic_fail_fast_with` return the foundation's new split
+(`batter-0naj.2`). A workflow whose session was retired before `COMMIT` was
+submitted, through an abandoned operation or a native statement failure,
+including a failed validation before `COMMIT`, ends as
+`PgAtomicError::CommitNotSubmitted` instead of `PgAtomicError::Uncertain`.
+`PgAtomicUncertainty::CommitUnconfirmed` now carries the native `SqlxFailure`,
+and the re-exported `PgFailurePolicy` has a sixth required method. The crate
+root and `prelude` re-export the new `PgCommitNotSubmitted`; the crate root
+also re-exports `SqlxFailure`. The intent-to-queue phases, named operations,
+SQL and lock order are unchanged.
+
+```rust,ignore
+// Before:
+match runledger_postgres::run_atomic(&database, work).await {
+    Ok(value) => committed(value),
+    Err(PgAtomicError::Begin(cause)) => not_started(cause),
+    Err(PgAtomicError::Rejected(rejection)) => rolled_back(rejection),
+    Err(PgAtomicError::Uncertain(uncertain)) => reconcile(uncertain),
+}
+// After:
+match runledger_postgres::run_atomic(&database, work).await {
+    Ok(value) => committed(value),
+    Err(PgAtomicError::Begin(cause)) => not_started(cause),
+    Err(PgAtomicError::Rejected(rejection)) => rolled_back(rejection),
+    Err(PgAtomicError::CommitNotSubmitted(evidence)) => not_committed(evidence),
+    Err(PgAtomicError::Uncertain(uncertain)) => reconcile(uncertain),
+}
+
+// Before:
+impl PgFailurePolicy<T> for Policy {
+    fn commit_unconfirmed(&self, output: T, cause: PgTransactionError) -> Self::Error { .. }
+    // ...four more required methods
+}
+// After:
+use runledger_postgres::{PgCommitNotSubmitted, SqlxFailure};
+impl PgFailurePolicy<T> for Policy {
+    fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<T, Self::Error>) -> Self::Error { .. }
+    fn commit_unconfirmed(&self, output: T, cause: SqlxFailure) -> Self::Error { .. }
+    // ...four more required methods
+}
+```
+
+A wildcard match still compiles and now receives never-submitted outcomes in
+its catch-all arm; a profile drift inside the transaction (for example a body
+`RESET ROLE`) is one of them. The fixed `Display` text for these outcomes is
+"PostgreSQL atomic workflow ended before COMMIT was submitted". No deprecated
+alias is kept. See the root changelog for the complete call shapes.
+
 ### PostgreSQL session timeouts
 
 **Breaking:** `runledger_postgres::PgSessionProfile::new` now takes a validated

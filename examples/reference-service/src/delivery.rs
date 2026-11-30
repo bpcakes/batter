@@ -409,6 +409,13 @@ pub enum SubmitError {
     /// Interrupted before a transaction began.
     #[error(transparent)]
     Interrupted(#[from] Interruption),
+    /// The runner retired the submission transaction before it submitted
+    /// `COMMIT` and saw no change to that transaction. The submission SQL
+    /// issues no transaction control, so nothing of it committed; the server
+    /// ends the transaction when it notices the retired session. The same
+    /// idempotency key can be submitted again.
+    #[error("delivery submission was not committed")]
+    NotCommitted(#[source] Box<batter::sqlx::PgCommitNotSubmitted<SubmitResult, CommandFailure>>),
     /// Commit/rollback disposition is not acknowledged.
     #[error("delivery submission outcome is uncertain")]
     Uncertain(#[source] UncertainSubmission),

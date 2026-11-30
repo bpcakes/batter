@@ -128,6 +128,9 @@ The first submission uses the READ COMMITTED `run_atomic` runner.
 Application preparation, enqueue and application completion use protected
 savepoint scopes. The runner owns commit/rollback and releases output or rejection
 only after acknowledgement; uncertain results retain the domain output/error.
+A transaction the runner retired before it submitted `COMMIT` is reported as
+not committed (HTTP 503 `submission_not_committed`): the submission SQL issues no
+transaction control, so the same key can be submitted again.
 All completion paths retire the session; cancellation still leaves uncertainty.
 The service never retries automatically: reconcile by original owner/key, since
 absence while an old session may still settle is not rollback proof. Completion

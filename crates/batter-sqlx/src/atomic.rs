@@ -2,7 +2,11 @@ mod error;
 pub(crate) mod fast;
 pub(crate) mod scope;
 
-pub use error::{CommitUnconfirmed, PgScopeError, PgScopeFailure, PgScopeLoss, PgTransactionError};
+pub(crate) use error::ChangeEvidence;
+pub use error::{
+    CommitNotSubmitted, CommitUnconfirmed, PgCommitError, PgScopeError, PgScopeFailure,
+    PgScopeLoss, PgTransactionError,
+};
 pub use scope::PgScopedSql;
 use scope::{ScopeSavepoint, command, normalize};
 
@@ -204,14 +208,31 @@ impl PgAtomicTransaction {
         }
     }
 
-    /// Validate continuity, then commit with no intervening application code.
-    /// There is no await after the acknowledged COMMIT before returning evidence.
-    /// Dropping this future may lose acknowledgement even if PostgreSQL commits.
-    pub async fn commit(mut self) -> Result<PgCommitConfirmed, CommitUnconfirmed> {
-        self.validate().await.map_err(CommitUnconfirmed)?;
-        command(self.lease.connection_mut(), "COMMIT")
+    /// Validate continuity, then submit COMMIT with no intervening application
+    /// code. There is no await after the acknowledged COMMIT before returning
+    /// evidence. Dropping this future may lose acknowledgement even if
+    /// PostgreSQL commits.
+    ///
+    /// A failed validation is returned before `COMMIT` is submitted:
+    /// [`PgCommitError::NotSubmitted`] for a native failure,
+    /// [`PgCommitError::TransactionChanged`] when validation observed that
+    /// SQL this owner did not issue changed the transaction. Only a failure
+    /// after `COMMIT` was handed to the connection is
+    /// [`PgCommitError::Unconfirmed`]. Every outcome retires the session.
+    ///
+    /// Migration: the error type was [`CommitUnconfirmed`] and is now
+    /// [`PgCommitError`]; see its rustdoc for the exhaustive match.
+    pub async fn commit(mut self) -> Result<PgCommitConfirmed, PgCommitError> {
+        if let Err(cause) = self.validate().await {
+            // COMMIT was never submitted; dropping `self` retires the session.
+            return Err(PgCommitError::before_submission(cause));
+        }
+        // From here COMMIT is submitted: SQLx can fail before or after the
+        // message reaches the server, so every failure is unconfirmed.
+        sqlx::raw_sql("COMMIT")
+            .execute(self.lease.connection_mut())
             .await
-            .map_err(CommitUnconfirmed)?;
+            .map_err(|error| PgCommitError::Unconfirmed(CommitUnconfirmed(error.into())))?;
         // The lease retires even after acknowledgement: arbitrary SQL may have
         // changed session settings or acquired session advisory locks.
         Ok(PgCommitConfirmed(()))

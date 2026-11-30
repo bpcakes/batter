@@ -5,6 +5,8 @@
 mod cancellation;
 #[path = "atomic_live/commit.rs"]
 mod commit;
+#[path = "atomic_live/commit_submission.rs"]
+mod commit_submission;
 #[path = "atomic_live/fail_fast.rs"]
 mod fail_fast;
 #[path = "atomic_live/fail_fast_context.rs"]
@@ -43,6 +45,8 @@ mod profiled_pool_drift;
 mod query_helpers;
 #[path = "atomic_live/query_pool.rs"]
 mod query_pool;
+#[path = "atomic_live/rerun.rs"]
+mod rerun;
 #[path = "atomic_live/runner.rs"]
 mod runner;
 #[path = "atomic_live/session_state.rs"]

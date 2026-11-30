@@ -34,15 +34,25 @@ impl sqlx::FromRow<'_, PgRow> for Observation {
     }
 }
 
+/// One validation statement's facts: the transaction's continuity, plus the
+/// declared profile's verdict. Callers inside a transaction check continuity
+/// first, so a profile mismatch can never hide a replaced transaction.
+pub(crate) struct ProfiledContinuity {
+    pub(crate) xid: Option<String>,
+    pub(crate) isolation: String,
+    pub(crate) read_only: String,
+    pub(crate) profile: Result<(), sqlx::Error>,
+}
+
 impl PgSessionProfile {
     pub(crate) async fn verify(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        self.verify_transaction(connection).await.map(|_| ())
+        self.observe_transaction(connection).await?.profile
     }
 
-    pub(crate) async fn verify_transaction(
+    pub(crate) async fn observe_transaction(
         &self,
         connection: &mut PgConnection,
-    ) -> Result<(Option<String>, String, String), sqlx::Error> {
+    ) -> Result<ProfiledContinuity, sqlx::Error> {
         let (timeout_names, timeout_values): (Vec<_>, Vec<_>) =
             self.timeouts.as_pairs().into_iter().unzip();
         let (setting_names, setting_values): (Vec<_>, Vec<_>) = [
@@ -64,6 +74,21 @@ impl PgSessionProfile {
             .bind(setting_names)
             .fetch_one(connection)
             .await?;
+        let profile = self.check(&observed, &timeout_values, &setting_values);
+        Ok(ProfiledContinuity {
+            xid: observed.xid,
+            isolation: observed.isolation,
+            read_only: observed.read_only,
+            profile,
+        })
+    }
+
+    fn check(
+        &self,
+        observed: &Observation,
+        timeout_values: &[u32],
+        setting_values: &[&str],
+    ) -> Result<(), sqlx::Error> {
         if observed.login != self.login_role
             || observed.role != self.effective_role
             || !observed.can_set_role
@@ -83,11 +108,11 @@ impl PgSessionProfile {
                 .timeouts
                 .iter()
                 .zip(timeout_values)
-                .any(|(actual, expected)| *actual != Some(i64::from(expected)))
+                .any(|(actual, expected)| *actual != Some(i64::from(*expected)))
             || observed.settings != setting_values
         {
             return Err(mismatch());
         }
-        Ok((observed.xid, observed.isolation, observed.read_only))
+        Ok(())
     }
 }

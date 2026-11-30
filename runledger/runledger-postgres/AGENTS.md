@@ -60,7 +60,8 @@ PostgreSQL persistence for durable execution: queue lifecycle, workflow DAG stat
   foundation (which does not depend on Runledger). Outputs are released only after
   acknowledged disposition. PgIntentScope consumes into PgQueueScope: never expose
   intent recording after queue operations. Scopes own savepoint cleanup,
-  transaction identity, cancellation disposition and exhaustive uncertainty.
+  transaction identity, cancellation disposition and exhaustive uncertainty;
+  the foundation alone decides `CommitNotSubmitted` versus `Uncertain`.
   Never recreate public executor capabilities or borrowed resource views.
 - Canonical startup/atomic work takes `RunledgerDatabase`, whose mandatory hooks
   are shared through the SQLx foundation's `PgProfiledPool`. Do not duplicate

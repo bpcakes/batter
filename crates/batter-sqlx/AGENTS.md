@@ -22,7 +22,12 @@ PostgreSQL 18 is the minimum supported server.
   before pool-return cleanup without exposing the native owner.
 - `src/session.rs`: low-level opaque session execution; no public transaction-start authority.
 - `src/atomic.rs`, `src/atomic/`: owned READ COMMITTED scopes, XID continuity,
-  savepoint recovery and terminal completion evidence.
+  savepoint recovery and terminal completion evidence, including the low-level
+  `PgCommitError` split at `COMMIT` submission.
+- `src/atomic_runner/outcome.rs`: `PgAtomicError`, `PgAtomicUncertainty` and the
+  opaque `PgCommitNotSubmitted`, classified once at completion by cause variant.
+- `src/atomic_rerun.rs`: `run_atomic_profiled_rerun_in`, the one authorized rerun,
+  its `PgRerunAuthorization` assertion and exhaustive `PgRerunOutcome`.
 - `src/profiled_pool.rs`: shared immutable profile and all three native pool hooks.
 - `src/atomic_context.rs`: unprofiled/profile-owned runners retain native completion before
   operation-budget resolution; callers do not own acknowledgement publication.
@@ -82,7 +87,16 @@ Fail-fast runners keep one birth guard and omit per-operation savepoints on
 successful calls. A rejection acknowledges whole rollback before returning;
 caught rejections cannot regain SQL or commit authority. Explicit recoverable_sql
 retains operation recovery. Application savepoints may persist between fast calls.
-Boundary/transport loss and abandonment remain uncertain, never known rollback.
+Observed boundary, isolation or access change remains uncertain wherever it is
+found, and profiled validation checks continuity before profile drift. Transport
+loss, other native failures and abandonment are `CommitNotSubmitted`, never known
+rollback: construct it only through the private completion classifier, never
+from text or SQLSTATE, and never from an uncertain outcome or an interruption.
+`CommitUnconfirmed` exists only after `COMMIT` was handed to the connection.
+The rerun runs at most once, only after `CommitNotSubmitted` whose body result is
+`Ok` or `PgScopeError::Terminal`, with a live context and the caller's explicit
+assertion; never add a rerun to a policy or fail-fast runner without a way to
+tell a rejection from a propagated loss.
 Commit validates immediately before COMMIT; no await follows its acknowledgement.
 Never equate retirement, commit cancellation or an unconfirmed commit with rollback.
 Public lease closures never receive a native connection or transaction and the

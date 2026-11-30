@@ -1481,8 +1481,11 @@ Use `run_atomic(&database, async |mut scope| ...)`. The initial intent phase sup
 The queue phase has no recording method. Both phases support application SQL,
 with direct SQL against internal tables designated a low-level escape hatch.
 The runner releases results only after acknowledged disposition, retaining domain
-outputs/errors on uncertainty. All sessions retire; acquisition resets inherited
-state. There is no borrowed view or consuming-owner compatibility bridge.
+outputs/errors on uncertainty. A session retired before `COMMIT` was submitted
+returns `PgAtomicError::CommitNotSubmitted`, separate from `PgAtomicError::Uncertain`;
+match that variant instead of classifying causes or SQLSTATEs. All sessions retire;
+acquisition resets inherited state. There is no borrowed view or consuming-owner
+compatibility bridge.
 
 The runner, migrations and schema verification require `RunledgerDatabase`, not
 an arbitrary SQLx pool. Declare login/effective roles, one authoritative schema,

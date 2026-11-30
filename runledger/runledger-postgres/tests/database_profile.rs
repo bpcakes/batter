@@ -207,11 +207,11 @@ async fn check_reset_and_tampering(database: &RunledgerDatabase, expected: &Obse
             .await
     })
     .await;
+    // RESET ROLE drifts the profile inside the same transaction: a native
+    // policy failure, so the runner never submitted COMMIT.
     assert!(matches!(
         tampered,
-        Err(runledger_postgres::PgAtomicError::Uncertain(
-            runledger_postgres::PgAtomicUncertainty::ScopeLost { .. }
-        ))
+        Err(runledger_postgres::PgAtomicError::CommitNotSubmitted(_))
     ));
     let next: Observation = sqlx::query_as(OBSERVE)
         .fetch_one(database.pool())

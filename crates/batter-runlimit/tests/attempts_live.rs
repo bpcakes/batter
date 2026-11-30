@@ -452,6 +452,85 @@ async fn claim_before_expiry_holds_authority_through_slow_transaction() {
 
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
+async fn never_submitted_completion_is_observed_as_uncertain_without_replaying() {
+    #[derive(Default)]
+    struct Events(std::sync::Mutex<Vec<AttemptObservation>>);
+    impl AttemptObserver for Events {
+        fn observe(&self, event: AttemptObservation) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+    let f = Fixture::new("commit-not-submitted", 2000).await;
+    let events = std::sync::Arc::new(Events::default());
+    let runner = AttemptRunner::new(f.database.clone())
+        .unwrap()
+        .with_observer(events.clone());
+    let calls = AtomicUsize::new(0);
+    let result = runner
+        .run(
+            &context(2000),
+            f.subject(),
+            |_| async { Ok::<_, Infallible>(()) },
+            async |sql, ()| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                sqlx::query("INSERT INTO batter_attempt_events VALUES ($1,'never-submitted')")
+                    .bind(&f.subject)
+                    .execute(sql.executor())
+                    .await?;
+                // End this session from outside: the next native statement
+                // fails before the runner could ever submit COMMIT.
+                let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(sql.executor())
+                    .await?;
+                sqlx::query("SELECT pg_terminate_backend($1)")
+                    .bind(backend)
+                    .execute(&f.pool)
+                    .await?;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                )
+                .bind(backend)
+                .fetch_one(&f.pool)
+                .await?
+                {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "terminated backend remained"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<Authentication<_, ()>, sqlx::Error>(Authentication::Accepted("provisional"))
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(AttemptError::Atomic(PgAtomicError::CommitNotSubmitted(_)))
+        ),
+        "a lost session before COMMIT is never an unconfirmed commit: {result:?}"
+    );
+    // The decide callback runs arbitrary SQL, so the adapter keeps the
+    // conservative observation and never replays.
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        [
+            AttemptObservation::Admitted,
+            AttemptObservation::CommitUncertain
+        ]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.event_count().await, 0);
+    assert!(matches!(
+        f.native.admit(f.subject()).await.unwrap(),
+        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
+    ));
+    f.pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn unconfirmed_commit_retains_provisional_output_without_replaying() {
     let f = Fixture::new("commit-failure", 2000).await;
     let calls = AtomicUsize::new(0);

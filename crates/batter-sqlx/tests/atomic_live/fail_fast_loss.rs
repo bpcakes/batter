@@ -24,10 +24,15 @@ async fn fail_fast_replaced_transactions_never_become_known_rejections() -> Resu
                 }).await?;
                 Ok(11)
             }).await.unwrap_err();
-            let Failure::Completion(outcome) = error else { panic!("replacement is uncertain") };
-            let PgAtomicUncertainty::ScopeLost {
-                result: Err(Failure::Scope(failure)), cause: PgScopeLoss::Transaction(cause),
-            } = *outcome else { panic!("keep body and loss cause") };
+            // The body's own transaction control removed the guard, so guard
+            // recovery fails natively. Without SQLSTATE classification that is
+            // indistinguishable from transport loss: the runner never submitted
+            // COMMIT, yet the body's COMMIT published writes. The no-commit
+            // conclusion of CommitNotSubmitted needs a body without transaction
+            // control; it is never a known rejection.
+            let Failure::NotSubmitted(evidence) = error else { panic!("never a known rejection") };
+            let (Err(Failure::Scope(failure)), PgScopeLoss::Transaction(cause)) = evidence.into_parts()
+                else { panic!("keep body and loss cause") };
             let PgScopeFailure::Recovery { application: Failure::Sql(sqlx::Error::Database(_)), recovery } = *failure
                 else { panic!("keep SQL error and missing guard") };
             assert!(Arc::ptr_eq(&cause, &recovery));
@@ -130,15 +135,12 @@ async fn fail_fast_abandoned_operation_never_claims_rollback() -> Result {
         })
         .await
         .unwrap_err();
-        let Failure::Completion(outcome) = error else {
-            panic!("outer uncertainty")
+        let Failure::NotSubmitted(evidence) = error else {
+            panic!("abandonment never submitted COMMIT")
         };
         assert!(matches!(
-            *outcome,
-            PgAtomicUncertainty::ScopeLost {
-                result: Ok(91),
-                cause: PgScopeLoss::OperationAbandoned,
-            }
+            evidence.into_parts(),
+            (Ok(91), PgScopeLoss::OperationAbandoned)
         ));
         fixture.replacement_and_close().await?;
         Ok(())
@@ -149,7 +151,7 @@ async fn fail_fast_abandoned_operation_never_claims_rollback() -> Result {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
-async fn fail_fast_commit_and_cleanup_failures_remain_uncertain() -> Result {
+async fn fail_fast_commit_failure_is_unconfirmed_and_cleanup_loss_never_submitted() -> Result {
     let mut fixture = fixture().await?;
     let body = async {
         let error = run_atomic_fail_fast_with(&fixture.pool, &Policy, async |mut scope| {
@@ -171,10 +173,11 @@ async fn fail_fast_commit_and_cleanup_failures_remain_uncertain() -> Result {
             }).await?;
             Ok(0)
         }).await.unwrap_err();
-        let Failure::Completion(outcome) = error else { panic!("cleanup uncertainty") };
-        let PgAtomicUncertainty::ScopeLost {
-            result: Err(Failure::Scope(failure)), cause: PgScopeLoss::Transaction(cause),
-        } = *outcome else { panic!("paired rejection and cleanup loss") };
+        // A terminated session fails the guard rollback natively: COMMIT was
+        // never submitted and the server ended the transaction with the session.
+        let Failure::NotSubmitted(evidence) = error else { panic!("cleanup loss never submitted COMMIT") };
+        let (Err(Failure::Scope(failure)), PgScopeLoss::Transaction(cause)) = evidence.into_parts()
+            else { panic!("paired rejection and cleanup loss") };
         let PgScopeFailure::Recovery { application: Failure::Rejected("transport rejection"), recovery } = *failure
             else { panic!("original rejection and original cleanup failure") };
         assert!(Arc::ptr_eq(&cause, &recovery));

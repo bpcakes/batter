@@ -103,21 +103,30 @@ impl ScopeSavepoint {
 }
 
 /// Revalidate the same transaction after arbitrary scoped SQL.
+///
+/// Evidence of a changed transaction outranks profile drift observed in the
+/// same statement: a replaced transaction may have committed work, so it must
+/// never be reported as the native failure a profile mismatch produces.
 pub(crate) async fn validate_transaction(
     connection: &mut PgConnection,
     expected_xid: &str,
     profile: Option<&crate::PgSessionProfile>,
 ) -> Result<(), PgTransactionError> {
-    let (xid, isolation, read_only) = if let Some(profile) = profile {
-        profile.verify_transaction(connection).await?
+    let ((xid, isolation, read_only), profile) = if let Some(profile) = profile {
+        let observed = profile.observe_transaction(connection).await?;
+        (
+            (observed.xid, observed.isolation, observed.read_only),
+            observed.profile,
+        )
     } else {
-        sqlx::query_as::<_, (Option<String>, String, String)>(
+        let continuity = sqlx::query_as::<_, (Option<String>, String, String)>(
             "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text, \
              pg_catalog.current_setting('transaction_isolation'), \
              pg_catalog.current_setting('transaction_read_only')",
         )
         .fetch_one(connection)
-        .await?
+        .await?;
+        (continuity, Ok(()))
     };
     if xid.as_deref() != Some(expected_xid) {
         return Err(PgTransactionError::TransactionBoundaryLost);
@@ -128,5 +137,7 @@ pub(crate) async fn validate_transaction(
     if read_only != "off" {
         return Err(PgTransactionError::TransactionAccessChanged);
     }
+    // The transaction is still the original: drift is a native policy failure.
+    profile?;
     Ok(())
 }

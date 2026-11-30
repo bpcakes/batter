@@ -650,9 +650,12 @@ async fn commit_failure(fixture: &mut Fixture) -> Result {
         .await
         .expect_err("deferred constraint failure at commit");
     fixture.retired.push(pid);
-    let batter_sqlx::PgTransactionError::Query(error) = error.into_cause() else {
-        return Err(std::io::Error::other("expected native commit cause").into());
+    // The server answered the submitted COMMIT with an error: unconfirmed, not
+    // a failed validation before submission.
+    let batter_sqlx::PgCommitError::Unconfirmed(error) = error else {
+        return Err(std::io::Error::other("expected an unconfirmed submitted commit").into());
     };
+    let error = error.into_cause();
     require!(
         error
             .native()

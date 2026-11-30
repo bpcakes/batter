@@ -110,7 +110,8 @@ impl<T, R> Authentication<T, R> {
 
 /// Application output and native retry-state evidence from the same transaction.
 /// It is confirmed only as the runner's `Ok` result. In `PgAtomicError::Uncertain`
-/// it remains provisional, just like every other atomic body output.
+/// and `PgAtomicError::CommitNotSubmitted` it remains provisional, just like
+/// every other atomic body output.
 pub struct AttemptCompletionOutput<T, R> {
     authentication: Authentication<T, R>,
     completion: AttemptCompletion,
@@ -402,21 +403,10 @@ impl AttemptRunner {
                     phase: AttemptPhase::Completion,
                 },
             });
-            if let Some(observer) = &self.observer {
-                let event = match &result {
-                    Ok(output) => Some(AttemptObservation::Completed(output.completion)),
-                    Err(AttemptError::Atomic(PgAtomicError::Uncertain(_)))
-                    | Err(AttemptError::Interrupted { .. }) => {
-                        Some(AttemptObservation::CommitUncertain)
-                    }
-                    Err(AttemptError::Atomic(PgAtomicError::Rejected(
-                        PgScopeError::Application(AttemptWriteError::Stale),
-                    ))) => Some(AttemptObservation::Stale),
-                    _ => None,
-                };
-                if let Some(event) = event {
-                    observe_attempt_safely(observer.as_ref(), event);
-                }
+            if let Some(observer) = &self.observer
+                && let Some(event) = completion_event(&result)
+            {
+                observe_attempt_safely(observer.as_ref(), event);
             }
             result
         })
@@ -427,6 +417,33 @@ impl AttemptRunner {
     // once, like the atomic birth, so neither enters the caller's future.
     fn admit<'a>(&'a self, subject: AttemptSubject<'a>) -> NativeAdmission<'a> {
         Box::pin(self.limiter.admit(subject))
+    }
+}
+
+// The observation for one finished completion. `decide` runs arbitrary
+// application SQL, so this runner cannot assert the absence of transaction
+// control: a completion never submitted for commit keeps the conservative
+// event of an interrupted one.
+fn completion_event<T, R, V, E>(
+    result: &Result<AttemptCompletionOutput<T, R>, AttemptError<T, R, V, E>>,
+) -> Option<AttemptObservation> {
+    match result {
+        Ok(output) => Some(AttemptObservation::Completed(output.completion)),
+        Err(AttemptError::Atomic(
+            PgAtomicError::Uncertain(_) | PgAtomicError::CommitNotSubmitted(_),
+        ))
+        | Err(AttemptError::Interrupted { .. }) => Some(AttemptObservation::CommitUncertain),
+        Err(AttemptError::Atomic(PgAtomicError::Rejected(PgScopeError::Application(
+            AttemptWriteError::Stale,
+        )))) => Some(AttemptObservation::Stale),
+        // The native limiter observes admission itself; a failed verification,
+        // a failed begin and an acknowledged rollback commit no completion.
+        Err(
+            AttemptError::Denied(_)
+            | AttemptError::Admission(_)
+            | AttemptError::Verification(_)
+            | AttemptError::Atomic(PgAtomicError::Begin(_) | PgAtomicError::Rejected(_)),
+        ) => None,
     }
 }
 

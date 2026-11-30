@@ -17,6 +17,11 @@ packages' public APIs as consumer-facing. Public cuts follow the root guide's
 hard-cut rule: break the API without a `#[deprecated]` shim or alias. The
 deprecated items that remain predate that rule and are tracked for removal as
 `batter-cmuo`. `runledger-tui` is binary-only and has no namespace.
+`runledger-postgres` re-exports the `batter-sqlx` atomic outcome and policy types
+(`PgAtomicError`, `PgCommitNotSubmitted`, `PgFailurePolicy` and their causes)
+unchanged, so whether a workflow never submitted `COMMIT` is decided only by the
+foundation runner; its native `Error::CommitUnconfirmed` is a separate type for
+Runledger's own internal transactions.
 
 PostgreSQL 18 is the authoritative database baseline. Native database tests use
 `runledger-test-support` and Docker's `postgres:18` image by default. Record exact

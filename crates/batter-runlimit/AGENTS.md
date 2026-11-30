@@ -109,6 +109,8 @@ one authoritative schema, binding native admission and completion to its explici
 policy. Use `batter_sqlx::run_atomic_profiled_in`
 for operation-budget outcome retention; never rebuild a post-commit cleanup/reset
 protocol here. Lease expiry after a locked claim does not revoke that transaction.
+A completion that never submitted `COMMIT` keeps the conservative
+`CommitUncertain` observation, because `decide` runs arbitrary application SQL.
 
 ## Common commands
 

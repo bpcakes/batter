@@ -1,7 +1,8 @@
 use super::*;
 use runledger_postgres::{
-    PgAtomicUncertainty, PgFailurePolicy, PgScopeFailure, PgScopeLoss, PgScopeRolledBack,
-    PgTransactionError, RequiredIntentError, run_atomic_fail_fast_with, run_atomic_with,
+    PgAtomicUncertainty, PgCommitNotSubmitted, PgFailurePolicy, PgScopeFailure, PgScopeLoss,
+    PgScopeRolledBack, PgTransactionError, RequiredIntentError, SqlxFailure,
+    run_atomic_fail_fast_with, run_atomic_with,
 };
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ enum ConsumerError {
     Required(RequiredIntentError),
     Begin(PgTransactionError),
     Scope(Box<PgScopeFailure<Self>>),
+    NotSubmitted(Box<PgCommitNotSubmitted<(), Self>>),
     Completion(Box<PgAtomicUncertainty<(), Self>>),
 }
 impl From<PgScopeRolledBack> for ConsumerError {
@@ -44,7 +46,13 @@ impl PgFailurePolicy<()> for Policy {
     fn scope_lost(&self, failure: PgScopeFailure<ConsumerError>) -> ConsumerError {
         ConsumerError::Scope(Box::new(failure))
     }
-    fn commit_unconfirmed(&self, output: (), cause: PgTransactionError) -> ConsumerError {
+    fn commit_not_submitted(
+        &self,
+        evidence: PgCommitNotSubmitted<(), ConsumerError>,
+    ) -> ConsumerError {
+        ConsumerError::NotSubmitted(Box::new(evidence))
+    }
+    fn commit_unconfirmed(&self, output: (), cause: SqlxFailure) -> ConsumerError {
         ConsumerError::Completion(Box::new(PgAtomicUncertainty::CommitUnconfirmed {
             output,
             cause,
@@ -80,6 +88,7 @@ impl ConsumerError {
             Self::Required(cause) => cause,
             Self::Begin(cause) => cause,
             Self::Scope(cause) => cause,
+            Self::NotSubmitted(cause) => cause,
             Self::Completion(cause) => cause,
         }
     }
@@ -387,14 +396,12 @@ async fn named_required_intent_observes_terminal_scope_loss() {
         Ok(())
     })
     .await;
-    let Err(ConsumerError::Completion(outcome)) = result else {
+    // The terminated session failed the named operation natively: the
+    // runner saw no change to the transaction and never submitted COMMIT.
+    let Err(ConsumerError::NotSubmitted(evidence)) = result else {
         panic!("caught named-operation loss cannot commit")
     };
-    let PgAtomicUncertainty::ScopeLost {
-        result: Ok(()),
-        cause: PgScopeLoss::Transaction(cause),
-    } = *outcome
-    else {
+    let (Ok(()), PgScopeLoss::Transaction(cause)) = evidence.into_parts() else {
         panic!("outer result must retain terminal loss and provisional output")
     };
     assert!(Arc::ptr_eq(

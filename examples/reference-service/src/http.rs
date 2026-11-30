@@ -508,6 +508,7 @@ fn submit_failure(error: SubmitError, key: &str, metadata: &TrustedRequestMetada
             "the idempotency key is retained with different command input",
             metadata,
         ),
+        SubmitError::NotCommitted(_) => not_committed_response(key, metadata),
         SubmitError::Uncertain(uncertain) => uncertain_response(&uncertain, key, metadata),
         SubmitError::Interrupted(interruption) => render_infrastructure_failure(
             interruption_failure(interruption),
@@ -520,6 +521,32 @@ fn submit_failure(error: SubmitError, key: &str, metadata: &TrustedRequestMetada
             render_infrastructure_failure(HttpFailure::Internal, Some(metadata.correlation_id()))
         }
     }
+}
+
+#[derive(Serialize)]
+struct NotCommittedResponse<'a> {
+    outcome: &'static str,
+    code: &'static str,
+    idempotency_key: &'a str,
+    message: &'static str,
+    request_id: &'a str,
+}
+
+// The submission body issues no transaction control, so a transaction retired
+// before COMMIT was submitted did not commit. Retrying the key is safe.
+fn not_committed_response(key: &str, metadata: &TrustedRequestMetadata) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(NotCommittedResponse {
+            outcome: "not_committed",
+            code: "submission_not_committed",
+            idempotency_key: key,
+            message: "the command did not commit; submit it again with the same idempotency key",
+            request_id: metadata.correlation_id().as_str(),
+        }),
+    )
+        .into_response()
 }
 
 fn uncertain_response(
