@@ -13,10 +13,16 @@ pub(super) async fn probe(
     fixture.set_lookup(super::super::provider::LookupBehavior::Stored);
     let before = fixture.counts();
     let submitted = submit(pool, 0x41d, "stale-lease-fence", 15).await?;
-    sqlx::query("UPDATE job_queue SET attempt = max_attempts - 1 WHERE id = $1")
-        .bind(submitted.job_id)
-        .execute(pool)
-        .await?;
+    // A `PENDING` job with attempts must also have a start time. Claim skips one
+    // without it as malformed, and the worker would never reach the fence.
+    sqlx::query(
+        "UPDATE job_queue
+            SET attempt = max_attempts - 1, started_at = clock_timestamp()
+          WHERE id = $1",
+    )
+    .bind(submitted.job_id)
+    .execute(pool)
+    .await?;
     let worker =
         ExecutableChild::start_provider_worker(endpoint, provider_url, "provider-lease-fence")?;
 
