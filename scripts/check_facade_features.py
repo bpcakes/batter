@@ -734,13 +734,15 @@ def declared_features(metadata: dict) -> None:
 
 
 # SQLx declares `Executor::describe` only with its `offline` feature, and each
-# driver's executors must agree. batter-sqlx implements a private executor, so it
-# must turn `offline` on through SQLx's own `macros` feature, which enables it for
-# sqlx-core and every driver a build selects. A direct dependency on an internal
-# SQLx crate would enable it for that crate alone: a consumer selecting another
-# driver without SQLx macros then fails to compile inside that driver.
+# driver's executors must agree. batter-sqlx implements a private executor: it may
+# fix that shape with feature-only `offline` dependencies on sqlx-core and
+# sqlx-postgres, and must select SQLx's own `macros` feature, which turns
+# `offline` on for every driver a build selects through sqlx. Any other direct
+# internal SQLx dependency, or `offline` on those two crates alone, breaks a
+# consumer's other drivers inside the driver crate.
 SQLX_INTERNAL_CRATES = {"sqlx-core", "sqlx-macros", "sqlx-macros-core", "sqlx-mysql",
                         "sqlx-postgres", "sqlx-sqlite"}
+SQLX_SHAPE_CRATES = {"sqlx-core", "sqlx-postgres"}
 
 
 def declared_sqlx_offline(metadata: dict) -> None:
@@ -749,9 +751,13 @@ def declared_sqlx_offline(metadata: dict) -> None:
         raise RuntimeError("expected exactly one batter-sqlx package")
     normal = [dependency for dependency in packages[0]["dependencies"] if dependency["kind"] is None]
     internal = sorted(dependency["name"] for dependency in normal
-                      if dependency["name"] in SQLX_INTERNAL_CRATES)
+                      if dependency["name"] in SQLX_INTERNAL_CRATES
+                      and (dependency["name"] not in SQLX_SHAPE_CRATES
+                           or dependency["features"] != ["offline"]
+                           or dependency["uses_default_features"]))
     if internal:
-        raise RuntimeError(f"batter-sqlx must reach SQLx only through the sqlx crate: {internal}")
+        raise RuntimeError("batter-sqlx may name internal SQLx crates only as feature-only "
+                           f"offline dependencies on sqlx-core and sqlx-postgres: {internal}")
     sqlx = [dependency for dependency in normal if dependency["name"] == "sqlx"]
     if len(sqlx) != 1 or "macros" not in sqlx[0]["features"]:
         raise RuntimeError("batter-sqlx must select sqlx's macros feature, which turns on "

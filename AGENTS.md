@@ -219,8 +219,9 @@ and transaction completion without native replacement; server-session terminatio
 one-statement read for a last decision before an irreversible effect, which
 acquires only from a `PgProfiledPool`, refuses a value without bind arguments,
 sends the rest only through its private extended-protocol executor, which
-returns a result only after a completed command, and retires its connection for
-every outcome with no await after the result.
+describes the statement on the decision connection and returns a result only
+after a completed command, and retires its connection for every outcome with no
+await after the result.
 `managed.rs` and `managed/` own the pure managed routine/trigger manifest and
 `PgLease::migrate_and_apply`, which applies it only after the application's
 migrator on the same lease; `verification/managed_objects.rs` verifies it

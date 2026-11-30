@@ -15,6 +15,7 @@ use std::{error::Error, fmt};
 ///     matches!(
 ///         error,
 ///         PgDecisionError::ArgumentsTaken
+///             | PgDecisionError::Arguments(_)
 ///             | PgDecisionError::Acquisition(_)
 ///             | PgDecisionError::Interrupted { stage: PgDecisionStage::Acquisition, .. }
 ///     )
@@ -57,6 +58,7 @@ pub enum PgDecisionStage {
 ///         let _ = row;
 ///     }
 ///     Err(PgDecisionError::ArgumentsTaken)
+///     | Err(PgDecisionError::Arguments(_))
 ///     | Err(PgDecisionError::Acquisition(_))
 ///     | Err(PgDecisionError::Interrupted { stage: PgDecisionStage::Acquisition, .. }) => {
 ///         // The statement was never sent.
@@ -68,7 +70,8 @@ pub enum PgDecisionStage {
 ///         // The text held no SQL command; nothing ran and there is no decision.
 ///     }
 ///     Err(PgDecisionError::Statement(failure)) => {
-///         // Trusted code may inspect failure.native(); class() never authorizes replay.
+///         // Whether it ran or committed is unknown; failure.native() is a diagnostic
+///         // for trusted code, and class() never authorizes replay.
 ///         let _ = failure.class();
 ///     }
 /// }
@@ -81,6 +84,10 @@ pub enum PgDecisionError {
     /// its text, so the read refused it before acquiring a connection: nothing
     /// was sent.
     ArgumentsTaken,
+    /// Encoding the query's bind arguments failed, as an earlier `bind` had
+    /// recorded, and the read found it before acquiring a connection: nothing
+    /// was sent. The payload is SQLx's encode error.
+    Arguments(SqlxFailure),
     /// The pool supplied no connection, so the statement was never sent: SQLx's
     /// acquisition error, such as a closed pool, a refused login, or its own
     /// acquire timeout, which is also what a profiled pool's repeatedly failing
@@ -98,15 +105,15 @@ pub enum PgDecisionError {
         /// Whether SQLx could have sent the statement.
         stage: PgDecisionStage,
     },
-    /// SQLx reported an error for the statement, from encoding its arguments
-    /// to reading the server's response: a bind error, found before
-    /// acquisition, so nothing was sent; a database error, such as SQLSTATE
-    /// 42601 for more than one command; `RowNotFound` from `fetch_one`; a
-    /// decode or mapping error; or a transport failure. Only the native cause
-    /// tells which. A transport failure leaves a write's outcome unknown, and
-    /// so does a decode or mapping error from `fetch_all`, which SQLx reports
-    /// as soon as it reaches the failing row, before the command may have
-    /// completed.
+    /// SQLx reported an error after the read acquired its connection, while
+    /// preparing, sending or reading the statement: a database error, such as
+    /// SQLSTATE 42601 for more than one command; `RowNotFound` from `fetch_one`;
+    /// a decode or mapping error; or a transport failure. The native cause is
+    /// a diagnostic only: it does not establish whether the statement was sent,
+    /// ran or committed, since a `try_map` mapper can return any
+    /// `sqlx::Error`, an encode error included, after a committed write, and a
+    /// `fetch_all` decode or mapping error can arrive before the command
+    /// completed. Treat a write's outcome as unknown.
     Statement(SqlxFailure),
 }
 
@@ -121,6 +128,9 @@ impl fmt::Display for PgDecisionError {
         match self {
             Self::ArgumentsTaken => f.write_str(
                 "PostgreSQL decision read refused a query without bind arguments; nothing was sent",
+            ),
+            Self::Arguments(_) => f.write_str(
+                "PostgreSQL decision read could not encode its arguments; nothing was sent",
             ),
             Self::Acquisition(_) => f.write_str("PostgreSQL decision read acquired no connection"),
             Self::NoCommand => {
@@ -145,7 +155,9 @@ impl fmt::Display for PgDecisionError {
 impl Error for PgDecisionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Acquisition(failure) | Self::Statement(failure) => Some(failure),
+            Self::Arguments(failure) | Self::Acquisition(failure) | Self::Statement(failure) => {
+                Some(failure)
+            }
             Self::ArgumentsTaken | Self::NoCommand | Self::Interrupted { .. } => None,
         }
     }

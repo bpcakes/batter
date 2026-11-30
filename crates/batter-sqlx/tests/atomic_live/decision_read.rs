@@ -191,7 +191,13 @@ fn profiled_with(
 pub(super) async fn close(cleanup: CleanupStack) -> Result {
     let second = Duration::from_secs(1);
     let budget = CleanupBudget::new(second, second, second)?;
-    require!(cleanup.close(budget).await.is_success(), "pool cleanup")
+    let report = cleanup.close(budget).await;
+    // An unsuccessful report is the error itself, so every hook outcome survives.
+    if report.is_success() {
+        Ok(())
+    } else {
+        Err(Box::new(report))
+    }
 }
 
 /// The statements SQLx logs while acquiring a new connection from `pool`; the

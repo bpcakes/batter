@@ -5,7 +5,13 @@ use super::{
     PgDecisionStage, PgProfiledPool, PgRow, Row, Script, VALIDATION, drive_until, interrupted,
     query, read, retired_after_statement, sent_statement, statement,
 };
-use std::{error::Error, pin::pin, time::Duration};
+use sqlx::{
+    Postgres,
+    encode::IsNull,
+    error::BoxDynError,
+    postgres::{PgArgumentBuffer, PgTypeInfo},
+};
+use std::{error::Error, pin::pin, task::Poll, time::Duration};
 
 /// Two commands in one text: only SQLx's simple query protocol would run both.
 const TWO: &str = "SELECT 1::bigint; SELECT 2::bigint";
@@ -116,8 +122,9 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
 /// The deadline passes by less than a timer tick while the whole result waits
 /// in the socket. Tokio rounds a timer up to its next millisecond tick, so the
 /// boundary's own timer has not fired and only the exact check before the poll
-/// sees the deadline. A deadline that falls exactly on a tick leaves no such gap
-/// (the timer fires with it), so that attempt is repeated with a new deadline.
+/// sees the deadline; the read must decide on that one poll, before a later
+/// timer could. A deadline that falls exactly on a tick leaves no such gap (the
+/// timer fires with it), so that attempt is repeated with a new deadline.
 #[tokio::test]
 async fn a_deadline_passed_within_a_timer_tick_wins_over_a_written_result() {
     for _ in 0..3 {
@@ -140,8 +147,11 @@ async fn a_deadline_passed_within_a_timer_tick_wins_over_a_written_result() {
             tokio::time::resume();
             continue;
         }
-        let error = pending.await.unwrap_err();
+        let first = futures_util::poll!(pending.as_mut());
         tokio::time::resume();
+        let Poll::Ready(Err(error)) = first else {
+            panic!("the first poll after the deadline did not decide: {first:?}");
+        };
         interrupted(
             &error,
             Interruption::DeadlineExceeded,
@@ -252,4 +262,82 @@ async fn an_error_after_the_row_is_the_outcome() {
     };
     assert_eq!(code.as_deref(), Some("23503"), "{error:?}");
     retired_after_statement(&peer, &database, 0).await;
+}
+
+/// The budget is fixed when the read is constructed: a read whose maximum has
+/// elapsed before its first poll never connects, although its parent is live.
+#[tokio::test]
+async fn the_budget_starts_when_the_read_is_constructed() {
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    tokio::time::pause();
+    let owner = OperationOwner::new(Duration::from_secs(60)).unwrap();
+    let within =
+        PgDecisionRead::within(&database, owner.context(), Duration::from_secs(1), "start");
+    let mut pending = pin!(within.unwrap().fetch_one(query()));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    // The first poll decides, before any acquisition could start or a later
+    // timer could fire.
+    let first = futures_util::poll!(pending.as_mut());
+    tokio::time::resume();
+    let Poll::Ready(Err(error)) = first else {
+        panic!("the first poll after the budget elapsed did not decide: {first:?}");
+    };
+    interrupted(
+        &error,
+        Interruption::DeadlineExceeded,
+        PgDecisionStage::Acquisition,
+    );
+    assert!(owner.context().check().is_ok(), "the parent is still live");
+    assert_eq!(peer.accepted(), 0, "nothing was acquired or sent");
+}
+
+/// A value whose encoding always fails, as a failing `bind` records.
+struct Unencodable;
+
+impl sqlx::Type<Postgres> for Unencodable {
+    fn type_info() -> PgTypeInfo {
+        <i64 as sqlx::Type<Postgres>>::type_info()
+    }
+}
+
+impl sqlx::Encode<'_, Postgres> for Unencodable {
+    fn encode_by_ref(&self, _: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        Err("this value cannot be encoded".into())
+    }
+}
+
+/// A bind that failed to encode is found before acquisition, as its own
+/// never-sent outcome; the same encode error from a mapper after the statement
+/// ran is a `Statement` diagnostic, which says nothing about dispatch.
+#[tokio::test]
+async fn an_unencodable_argument_is_never_sent_unlike_a_mapper_error() {
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let unencodable = sqlx::query_scalar::<_, i64>("SELECT $1::bigint").bind(Unencodable);
+    let error = read(&database, owner.context())
+        .fetch_one(unencodable)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PgDecisionError::Arguments(_)), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        "PostgreSQL decision read could not encode its arguments; nothing was sent"
+    );
+    assert!(error.source().is_some());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(peer.accepted(), 0, "nothing was acquired or sent");
+    let mapped = sqlx::query("SELECT 42::bigint AS decision")
+        .try_map(|_: PgRow| Err::<i64, _>(sqlx::Error::Encode("after the statement ran".into())));
+    let error = read(&database, owner.context())
+        .fetch_one(mapped)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, PgDecisionError::Statement(failure)
+            if matches!(failure.native(), sqlx::Error::Encode(_))),
+        "{error:?}"
+    );
+    assert_eq!(peer.accepted(), 1, "the mapped read sent its statement");
 }

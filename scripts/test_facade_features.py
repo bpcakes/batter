@@ -165,22 +165,35 @@ class SqlxOfflineTests(unittest.TestCase):
     def metadata(*dependencies):
         return {"packages": [{"name": "batter-sqlx", "dependencies": list(dependencies)}]}
 
-    SQLX = {"name": "sqlx", "kind": None, "features": ["runtime-tokio", "postgres", "macros"]}
+    SQLX = {"name": "sqlx", "kind": None, "features": ["runtime-tokio", "postgres", "macros"],
+            "uses_default_features": False}
 
-    def test_sqlx_macros_alone_coordinates_offline(self):
-        dev_core = {"name": "sqlx-core", "kind": "dev", "features": ["offline"]}
+    @staticmethod
+    def shape(name, features=("offline",), defaults=False):
+        return {"name": name, "kind": None, "features": list(features), "uses_default_features": defaults}
+
+    def test_sqlx_macros_with_or_without_the_shape_edges_passes(self):
+        dev_core = {"name": "sqlx-core", "kind": "dev", "features": ["json"], "uses_default_features": True}
         facade.declared_sqlx_offline(self.metadata(self.SQLX, dev_core))
+        facade.declared_sqlx_offline(
+            self.metadata(self.SQLX, self.shape("sqlx-core"), self.shape("sqlx-postgres")))
 
-    def test_a_direct_internal_sqlx_dependency_is_rejected(self):
-        for name in ("sqlx-core", "sqlx-postgres"):
-            internal = {"name": name, "kind": None, "features": ["offline"]}
+    def test_a_shape_edge_beyond_offline_is_rejected(self):
+        for edge in (self.shape("sqlx-core", ("offline", "json")),
+                     self.shape("sqlx-postgres", defaults=True)):
+            with self.subTest(edge=edge), self.assertRaisesRegex(RuntimeError, edge["name"]):
+                facade.declared_sqlx_offline(self.metadata(self.SQLX, edge))
+
+    def test_another_internal_sqlx_dependency_is_rejected(self):
+        for name in ("sqlx-sqlite", "sqlx-mysql", "sqlx-macros-core"):
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
-                facade.declared_sqlx_offline(self.metadata(self.SQLX, internal))
+                facade.declared_sqlx_offline(self.metadata(self.SQLX, self.shape(name)))
 
-    def test_sqlx_without_macros_is_rejected(self):
+    def test_sqlx_without_macros_is_rejected_even_with_the_shape_edges(self):
         plain = dict(self.SQLX, features=["runtime-tokio", "postgres"])
         with self.assertRaisesRegex(RuntimeError, "macros feature"):
-            facade.declared_sqlx_offline(self.metadata(plain))
+            facade.declared_sqlx_offline(
+                self.metadata(plain, self.shape("sqlx-core"), self.shape("sqlx-postgres")))
 
     def test_the_workspace_manifest_coordinates_offline_through_macros(self):
         metadata = json.loads(facade.execute(

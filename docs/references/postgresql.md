@@ -68,9 +68,27 @@ documentation before adding `PgDecisionRead`:
   sqlx-core and sqlx-postgres alone breaks other drivers: a consumer with
   `sqlx` features `postgres` and `sqlite`, default features off, then fails to
   compile sqlx-sqlite (E0046, missing `describe`), and compiles once SQLx's
-  `macros` feature selects the offline features. `Map`, `QueryAs` and `QueryScalar` fetch by passing their
+  `macros` feature selects the offline features. The weak `?/offline` edges reach
+  only drivers selected through the `sqlx` crate: a consumer depending on
+  `sqlx-sqlite` directly, without its `offline` feature, fails the same way
+  next to `batter-sqlx` and compiles with it, which the CHANGELOG records as a
+  migration. `Map`, `QueryAs` and `QueryScalar` fetch by passing their
   inner query to `Executor::fetch_many` or `fetch_optional`, then apply their
   mapper or decoding to the rows returned.
+- SQLx 0.9.0 prepared metadata and preparation lookups: `fetch_many` and
+  `fetch_optional` pass `query.statement()`'s metadata to `run`, and `prepare`
+  skips Describe when metadata is present (`executor.rs:54-58`), so a
+  statement prepared on another connection decodes rows with that connection's
+  column names and order; the decision read withholds it, so the decision
+  connection describes its own statement. `resolve.rs:166-169` formats a
+  declared array element type name into `E'...'` without `escape_default`
+  (unchanged in 0.9.1). The name is application source text
+  (`PgTypeInfo::array_of` takes `&'static str`, and the derive emits its
+  attribute literal), and the lookup runs before Parse, so a declared name
+  containing a quote fails that lookup and the read before the decision
+  statement is sent. A `try_map` mapper may return any `sqlx::Error`, an encode
+  error included, after the response was drained, so a statement error's native
+  variant does not show whether the statement ran.
 - SQLx 0.9.0 transaction status: `Connection::is_in_transaction` counts SQLx's
   own `begin` depth (`sqlx-postgres/src/transaction.rs`); the ReadyForQuery
   status that `PgConnection` records is read only by the `pub(crate)`

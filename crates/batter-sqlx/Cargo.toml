@@ -29,12 +29,16 @@ batter-test-support = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 batter-core.workspace = true
 # The decision read owns a private SQLx executor. SQLx declares
-# `Executor::describe` only with sqlx-core's `offline` feature, and each driver's
+# `Executor::describe` only with its `offline` feature, and each driver's
 # executors must agree, so the trait's shape would otherwise depend on unrelated
-# crates in the build graph. SQLx's `macros` feature turns `offline` on for
-# sqlx-core and for every driver the build selects; enabling it on sqlx-core or
-# one driver alone breaks a consumer's other drivers. It changes no query.
+# crates in the build graph. The two feature-only dependencies below fix that
+# shape for sqlx-core's trait and sqlx-postgres's executor; no item of either is
+# named in source. SQLx's `macros` feature turns `offline` on for every other
+# driver selected through the sqlx crate, which the two alone would break.
+# Neither changes how a query runs.
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
+sqlx-core = { version = "0.9.0", default-features = false, features = ["offline"] }
+sqlx-postgres = { version = "0.9.0", default-features = false, features = ["offline"] }
 
 [dev-dependencies]
 tracing.workspace = true

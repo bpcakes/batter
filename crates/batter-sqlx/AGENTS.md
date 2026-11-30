@@ -44,8 +44,11 @@ PostgreSQL 18 is the minimum supported server.
 - `tests/postgres_live.rs`: explicitly selected external-database contracts.
 - `tests/decision_read.rs`, `tests/decision_read/{encode,peer,protocol,statement}.rs`:
   offline wire transcripts of decision reads from a scripted protocol peer that
-  answers the profile's reset, settings and verification statements by their
-  exact text; live cases are in `tests/atomic_live/decision_{read,table}.rs`.
+  answers the profile's prepared settings and verification statements by their
+  exact text and acknowledges its simple-query reset commands (`ROLLBACK`,
+  `DISCARD ALL`, `SET ROLE`) by their first word, so it records but does not
+  validate them; the live cases in `tests/atomic_live/decision_{read,table}.rs`
+  supply the server evidence for the reset.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.
 
@@ -111,13 +114,17 @@ cleanup await or a second statement to it; its private stage moves from
 Acquisition to Statement only immediately before the statement's first poll.
 It takes the value's arguments before acquiring and refuses a value without
 them; the statement reaches SQLx only through its private executor, whose
-`Execute` value never reports absent arguments and always names its statement.
-The executor returns a result only after a completed command, reading the whole
-response first. Never pass the value straight to a connection or let SQLx choose
-the simple protocol or an unnamed statement for it. It checks the exact clock and
-cancellation before every poll of its work. The executor needs SQLx's `offline`
-feature, which this crate selects only through SQLx's `macros` feature; never add
-a direct dependency on sqlx-core or a SQLx driver crate to enable it.
+`Execute` value never reports absent arguments, always names its statement and
+never forwards a value's prepared metadata. The executor returns a result only
+after a completed command, reading the whole response first. Never pass the
+value straight to a connection or let SQLx choose the simple protocol, an
+unnamed statement or foreign metadata for it. A bind error found before
+acquisition is `Arguments`, the never-sent outcome; `Statement` stays a
+diagnostic. It checks the exact clock and cancellation before every poll of its
+work. The executor needs SQLx's `offline` feature: this crate fixes it with
+feature-only `sqlx-core` and `sqlx-postgres` dependencies, naming no item of
+either, and SQLx's `macros` feature for every driver selected through `sqlx`;
+never enable it on any other internal SQLx crate directly.
 Canonical entry points (`PgLease::acquire`, `PgQueryHandle` helpers,
 `PgDecisionRead` fetch methods, every `run_atomic*`) heap-allocate their whole
 operation exactly once on first poll;

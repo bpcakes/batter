@@ -39,7 +39,11 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   only after PostgreSQL reported a completed command: a text with none, such
 ///   as an empty one or only a comment, gets EmptyQueryResponse instead, and the
 ///   read reports [`PgDecisionError::NoCommand`] rather than an empty result. It
-///   always prepares a named statement, which ends with the retired session.
+///   always prepares a named statement, which ends with the retired session,
+///   and never reuses a value's prepared metadata: SQLx describes the statement
+///   on the decision connection, so a statement prepared elsewhere cannot map
+///   columns in another connection's order. This bound is about the decision
+///   statement; SQLx's own preparation statements, below, are separate.
 /// - **A known start state.** It acquires only through the profiled pool,
 ///   whose library-owned SQLx hooks control every way a session reaches it (its
 ///   constructors replace any caller hooks). A new connection runs
@@ -60,7 +64,9 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   lookups for custom types SQLx has not cached: separate statements SQLx
 ///   builds from the application's static type declarations, which on a new
 ///   connection run between Parse and Bind and would destroy an unnamed
-///   statement.
+///   statement. SQLx 0.9 does not escape array element type names in those
+///   lookups, so a declared name containing a quote fails the read before its
+///   Parse.
 /// - **Retirement, with no await after the result.** In the poll that observes
 ///   the statement's result, the connection is detached from the pool and
 ///   dropped, and the result is returned. The connection never returns to the
@@ -80,8 +86,10 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 /// - **The command's own transaction semantics.** An ordinary query or DML
 ///   statement runs in its own implicit transaction, which closes at the
 ///   statement's `Sync` before the server waits for another message, so a
-///   server `idle_in_transaction_session_timeout` has nothing to end; the
-///   profile's `statement_timeout` and `transaction_timeout` still bound it.
+///   server `idle_in_transaction_session_timeout` has nothing to end. The
+///   profile's `statement_timeout` and `transaction_timeout` bound it on the
+///   server only when they are nonzero; the read's budget bounds only the local
+///   wait.
 ///   `BEGIN` or `START TRANSACTION` instead leaves a transaction open, which
 ///   retirement rolls back, and `CALL` or `DO` can commit or roll back
 ///   transactions of its own. The read cannot observe either: SQLx 0.9 does
@@ -348,7 +356,7 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
                     Ok(None) => return Err(Stop::Failed(Native::ArgumentsTaken)),
                     Err(error) => {
                         let error = sqlx::Error::Encode(error);
-                        return Err(Stop::Failed(Native::Statement(error)));
+                        return Err(Stop::Failed(Native::Arguments(error)));
                     }
                 };
                 let mut work = pin!(async move {
@@ -398,6 +406,9 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
         .await;
     boundary.map_err(|error| match error {
         OperationError::Failed(Native::ArgumentsTaken) => PgDecisionError::ArgumentsTaken,
+        OperationError::Failed(Native::Arguments(error)) => {
+            PgDecisionError::Arguments(error.into())
+        }
         OperationError::Failed(Native::NoCommand) => PgDecisionError::NoCommand,
         OperationError::Failed(Native::Acquisition(error)) => {
             PgDecisionError::Acquisition(error.into())
@@ -412,10 +423,11 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
     })
 }
 
-// A native outcome without a result: refused before acquiring, a response
-// without a command, or a SQLx error.
+// A native outcome without a result: refused or unencodable before acquiring,
+// a response without a command, or a SQLx error.
 enum Native {
     ArgumentsTaken,
+    Arguments(sqlx::Error),
     Acquisition(sqlx::Error),
     NoCommand,
     Statement(sqlx::Error),

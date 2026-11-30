@@ -164,8 +164,8 @@ fn unbound() -> sqlx::Error {
     sqlx::Error::InvalidArgument("a decision read runs only its own bound statement".into())
 }
 
-/// The value SQLx receives: the query's own SQL and statement, with the
-/// arguments the read took before acquisition.
+/// The value SQLx receives: the query's own SQL, with the arguments the read
+/// took before acquisition.
 struct Bound<E> {
     query: E,
     supply: Supply,
@@ -191,8 +191,11 @@ impl<'q, E: Execute<'q, Postgres>> Execute<'q, Postgres> for Bound<E> {
         self.query.sql()
     }
 
+    // Never the value's own prepared statement: its metadata came from another
+    // connection, where the same text can name columns in another order. Without
+    // it SQLx describes the statement on the decision connection.
     fn statement(&self) -> Option<&PgStatement> {
-        self.query.statement()
+        None
     }
 
     fn take_arguments(&mut self) -> Result<Option<PgArguments>, BoxDynError> {
