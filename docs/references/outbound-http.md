@@ -198,9 +198,10 @@ limits are recorded in `batter-53nf`.
 ## Outbound decision gate (2026-11-30)
 
 `batter-0naj.1` asks an application decision between connection setup and
-`send_request`. Cargo resolves hyper 1.11.1 and want 0.3.1. The exact
-downloaded registry sources were inspected; the docs.rs links name the same
-items. These are source observations.
+`send_request`. Cargo resolves hyper 1.11.1, want 0.3.1, Tokio 1.54.1,
+tokio-util 0.7.19 and tokio-rustls 0.26.6. The exact downloaded registry
+sources were inspected; the docs.rs links name the same items. These are
+source observations.
 
 - [SendRequest::is_closed](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.is_closed)
   (`src/client/conn/http1.rs`) calls `dispatch::Sender::is_closed`, which is
@@ -246,11 +247,17 @@ items. These are source observations.
   the gated transport. With real TLS 1.2 and 1.3 peers, an independent review
   saw no ciphertext written while the exchange polled the idle connection,
   including after a `close_notify`.
-- Tokio 1.54.1 reads a socket only after its I/O driver has reported it ready:
-  `Registration::poll_io` (`src/runtime/io/registration.rs:155-191`) waits for
-  readiness before it tries the read. A peer close or unsolicited bytes are
-  therefore seen only once the runtime has delivered that readiness to the
-  exchange's task. An independent review removed the 100 ms pause from the
+- Tokio 1.54.1 reads a socket only after its I/O driver has reported it ready,
+  and only while the task has cooperative budget: `TcpStream::poll_read` goes
+  through `PollEvented::poll_read` (`src/io/poll_evented.rs:161-172`) to
+  `Registration::poll_read_ready` (`src/runtime/io/registration.rs:120`), whose
+  `poll_ready` (`:155-170`) calls `coop::poll_proceed` (`:162`) before it reads
+  readiness, so a spent budget returns `Pending` without looking. `DuplexStream`
+  reads, which the private tests use, check the budget the same way
+  (`src/io/util/mem.rs:403`). A peer close or unsolicited bytes are therefore
+  seen only once the runtime has delivered that readiness to the exchange's
+  task and the task still has budget in that poll; other work in the same task
+  can spend it first. An independent review removed the 100 ms pause from the
   checked-in peer-end test: 232 of 300 current-thread runs then handed the
   request off and read the peer's early answer as `handed.responded`, and a
   peer that sent FIN and kept reading got the request in 96 of 100 runs. With
@@ -261,7 +268,25 @@ items. These are source observations.
   descriptor per exchange; under TLS it could treat only an end with nothing
   buffered ahead of it as ended, because post-handshake records such as
   session tickets are legitimate readable bytes; and it would still leave the
-  window after the check, so the documented scope would not change.
+  window after the check, so the documented scope would not change. Reading
+  the idle connection outside the budget was assessed and not adopted either:
+  tokio-rustls 0.26.6's `poll_fill_buf` (`src/common/mod.rs:191-210`) loops
+  `read_io` while the session wants to read and relies on the budget to end
+  that loop, so an unconstrained idle read would let a peer keep the
+  exchange's poll busy, and Tokio's public `unconstrained` also needs the `rt`
+  feature, which this package does not enable.
+- Tokio's `Sleep::poll` (`src/time/sleep.rs:402`) calls `coop::poll_proceed`
+  before it reads the timer, so with the task's budget spent an elapsed
+  `Sleep` returns `Pending` and wakes the task again. A pending decision that
+  spends the whole budget of every poll, such as a loop over an always-ready
+  channel, would keep the exchange alive past its deadline. Tokio's own
+  `Timeout` handles that case by polling its delay unconstrained when the
+  inner future spent the budget (`src/time/timeout.rs:229-250`). The exchange
+  instead reads cancellation and then the clock through its gate while the
+  decision is pending, which no budget can hide, and still polls the
+  cancellation future and the timer so that they wake it. tokio-util's
+  `CancellationToken` waits on Tokio's `Notified`, and `src/sync/notify.rs`
+  has no budget check, so only the timer was affected in practice.
 
 The private decision tests drive the production gate, guarded writer and
 driver over controlled I/O, which delivers a peer's end at once. Removing, in
@@ -277,6 +302,25 @@ tests; and replacing the context form's cancellation probe with one that never
 reports cancellation failed the test of an allow verdict returned after
 observed cancellation. All were restored. These runs were local on macOS arm64
 and are recorded in `batter-0naj.1`.
+
+The first panel review round then found four ownership gaps, each repaired
+and mutation-checked on the repaired tree (local macOS arm64, recorded in
+`batter-0naj.1`). Removing the pending decision's gate read failed the test of
+a decision that spends the whole cooperative budget of every poll, whose
+deadline the timer alone no longer reported. Dropping the completed decision
+future, or its scope, before the post-verdict gate failed the test whose
+cleanup moves the paused clock past the deadline. Keeping the scope until the
+response was classified failed the integration test that reads a kept child
+context while the peer holds its reply. Removing `send_decided_in`'s early
+cancellation guard failed the test at the lowest representable deadline,
+where the reserve cannot be subtracted. In the setup composition, losing the
+stop reason or the setup failure in `into_not_asked`, or invoking the decision
+after a setup failure, failed the paused-clock setup tests, and deriving
+`Clone` for `Undecided` made its `compile_fail` doctest compile. The earlier
+guards were re-run on the repaired tree: the connection-first order, the idle
+driving, completed-decision precedence, the gate's cancellation-before-clock
+order, both post-verdict checks and their order, the scope's cancellation and
+the context form's cancellation probe each still failed their tests.
 
 ## Capacity and blocking work (2026-11-11)
 

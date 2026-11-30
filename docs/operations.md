@@ -117,11 +117,13 @@ Record `Exchange::label()`, one of twelve stable values such as
 `not_dispatched.connect_failed`, `unknown.deadline` or
 `responded.body_too_large`, beside the application's own operation and provider
 fields; a decided exchange's `DecidedExchange::label()` is one of eighteen,
-such as `undecided.deadline` or `allowed_unsent.connection_ended`. The
-exchange's `Debug` and `Display` output never includes the URL, query, header
-values, body or a decision's values, and the label is a fixed vocabulary, so the label
-is safe in logs and as a metric label; a `Response` still holds the received
-headers and body behind its accessors. The query string still reaches the
+such as `undecided.deadline` or `allowed_unsent.connection_ended`. Neither
+outcome type implements `Display`: log its `label()` or its `Debug` output,
+which never includes the URL, query, header values, body or a decision's
+values. Only the package's error types (`ClientError`, `OriginError`,
+`LimitError` and `PrepareError`) implement `Display`, with fixed messages. The
+label is a fixed vocabulary, so it is safe in logs and as a metric label; a
+`Response` still holds the received headers and body behind its accessors. The query string still reaches the
 provider and any intermediary, and a reqwest client built by hand outside the
 exchange formats the full URL, query included, into its errors. The exchange's
 dependencies may still log certificate failures/names through

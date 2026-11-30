@@ -1329,6 +1329,10 @@ context form gives it a child context already bounded by that deadline, and
   application's to settle.
 - `Handed` carries the allow value and the `Unknown` or `Responded` evidence
   of `send`, to be handled exactly as above.
+- With `send_decided_in`, the decision's child context, and every clone the
+  decision kept or gave to work it spawned, is cancelled right after the
+  handoff, or as the exchange returns without one. Do not use it for work
+  after the verdict.
 - The decision's checks, its side effects, fences and reconciliation stay
   application-owned. Use plain `send` or `send_in` when there is no decision.
 

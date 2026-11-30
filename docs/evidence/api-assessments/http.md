@@ -1132,18 +1132,24 @@ The protected path is `send_decided(deadline, limit, decide)` or, with
 `operation`, `send_decided_in(context, limit, decide)`, with an `AsyncFnOnce`
 returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
 
-1. Only `Verdict` is caller-built, and it is a pure application value.
+1. The package-only construction guarantee covers unsent evidence.
    `Undecided`, `Refused` and `AllowedUnsent` have private fields and
-   crate-private constructors. `NotAsked` wraps the existing package-constructed
-   `NotStarted`/`NotDispatched`, and `Handed::Responded` wraps the crate-private
-   `Response`, so every variant whose `proves_unsent()` holds carries evidence
-   no caller can create. The first version shipped `Refused(R)` holding only
+   crate-private constructors, and `NotAsked` wraps the existing
+   package-constructed `NotStarted`/`NotDispatched`, so every variant whose
+   `proves_unsent()` holds carries evidence no caller can create. `Verdict` is
+   a caller-built application value. `Handed` is not evidence of anything a
+   caller could misuse as unsent proof, and it is not sealed: a caller can
+   build `DecidedExchange::Handed(a, Handed::Unknown(reason))` from public
+   values, as it can build `Exchange::Unknown`, which only ever claims less.
+   `Handed::Responded` holds `Response`, a public type whose fields are
+   crate-private and which has no public constructor. The first version shipped `Refused(R)` holding only
    the application's value; review found that any wrapper could build it and
    get `proves_unsent() == true`, and it became `Refused(R, Refused)` in the
    same pull request, before any release. `compile_fail` doctests reject
    forged `Undecided`, `Refused` and `AllowedUnsent` evidence, the bare
    `Refused(r)` shape, `NotAsked` holding an `Exchange`, `Handed::Unknown`
-   holding unsent evidence, and cloning `AllowedUnsent` or `Refused`. Stable
+   holding unsent evidence, and cloning `Undecided`, `AllowedUnsent` or
+   `Refused`. Stable
    rustdoc does not check a `compile_fail` block's error code, so each block
    was also compiled with rustc 1.100.0 and failed with the code it names.
 
@@ -1165,19 +1171,23 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
 3. `PreparedRequest` is consumed, the decision is called at most once and only
    after setup, and each outcome variant's payload admits only that state's
    evidence. The decision's context is a child scope without authority over the
-   caller, cancelled by a library-held owner when the decision returns or is
-   dropped. The private phase (`Asked`) and connection driver (`Driver`) are
-   explicit enums; the driver replaced an `Option<Pin<&mut D>>`.
+   caller. The exchange owns it beside the decision future and cancels it right
+   after the handoff, or as it returns without one or is dropped, so neither
+   the scope's nor the decision future's cleanup runs between the verdict and
+   the handoff. The private phase (`Asked`) and connection driver (`Driver`)
+   are explicit enums; the driver replaced an `Option<Pin<&mut D>>`.
 4. The decision is polled only inside the exchange future, and no escape hatch
    exposes the connection between setup and handoff. Plain `send` and `send_in`
    remain for exchanges without a decision; they are not a weaker form of this
    composition.
 5. What the decision checks, the side effects of a decision dropped as
    `Undecided`, fences, replay and reconciliation are application policy. The
-   exchange sees a peer's end only once the runtime has delivered it before
-   the verdict's poll; an undelivered or later end leaves a handed-off request,
-   `Unknown` or `Responded` when early bytes are read as the response. Work the
-   decision spawned is unsupervised.
+   exchange sees a peer's end only when its own read returned it in or before
+   the verdict's poll. That read needs the runtime to have delivered the end
+   and the task to have cooperative budget left; an undelivered, later or
+   budget-withheld end leaves a handed-off request, `Unknown` or `Responded`
+   when early bytes are read as the response. Work the decision spawned is
+   unsupervised.
 
 Residual misuses still compile and are documented rather than prevented:
 application code can still run a check before plain `send`, the replaced
@@ -1195,7 +1205,13 @@ in turn and the matching tests failed ([references](../../references.md#outbound
 including the post-verdict check order and the context form's cancellation
 probe, which an independent review found unpinned. Making `Refused`'s private
 field public, or deriving `Clone` for it, made the matching `compile_fail`
-doctest compile.
+doctest compile. The first panel review round found that a decision spending
+the cooperative budget could hide the deadline, that the decision's cleanup
+and scope ended between the verdict and the handoff, and that setup stops and
+the early cancellation guard were untested; after the repair, removing each of
+eight further guards failed its test, deriving `Clone` for `Undecided` made its
+doctest compile, and nine of the first ten guards, re-run on the repaired tree,
+still failed theirs.
 Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
 addition is not a hard cut: `Exchange`, its twelve labels and plain
 `send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built

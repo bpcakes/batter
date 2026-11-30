@@ -228,21 +228,26 @@ timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
 1. Entry checks and connection setup are those of `send`. `decide` is invoked
    only after setup succeeds. The plain form passes it the exchange deadline,
    the caller's deadline minus `RESERVE`. The `operation` form passes a child
-   context with that deadline under the caller's cancellation, cancelled when
-   the decision returns or is dropped.
+   context with that deadline under the caller's cancellation. The exchange
+   owns that child scope and cancels it right after the handoff, or as it
+   returns without one or is dropped.
 2. The decision future is polled inside the exchange future, never spawned.
-   Each poll drives the idle connection first, then the decision, then
-   cancellation, then the timer. A peer close, bytes sent before any request
-   or a connection failure that the runtime has delivered to the exchange is
-   therefore recorded before a verdict in the same poll. A completed decision
-   is always reported, even when a stop is ready in the same poll. A decision
-   still pending at cancellation or the exchange deadline is dropped. With the
-   `operation` form, the child's deadline is the exchange deadline, so a
-   decision waiting on its own deadline can end either as its verdict or as
-   `Undecided`; neither sends.
+   Each poll drives the idle connection first, then the decision. A peer
+   close, bytes sent before any request or a connection failure that the
+   connection's read returns is therefore recorded before a verdict in the
+   same poll. A completed decision is always reported, even when a stop is
+   ready in the same poll. A decision still pending at cancellation or the
+   exchange deadline is dropped; while it is pending, cancellation and then
+   the clock are read directly, so a decision that spends the task's
+   cooperative budget cannot hide an elapsed timer. With the `operation` form,
+   the child's deadline is the exchange deadline, so a decision waiting on its
+   own deadline can end either as its verdict or as `Undecided`; neither
+   sends.
 3. After `Allow`, only synchronous checks precede `send_request`: the clock and
    cancellation gate, then whether the connection was seen to end. No await
-   separates the verdict from the handoff.
+   and no application code separate the verdict from the handoff: the exchange
+   keeps the completed decision future and its scope until right after the
+   handoff, or until it returns without one.
 4. After handoff the exchange behaves exactly as `send`.
 
 | Outcome | Reasons and `label()` | What this attempt established |
@@ -267,12 +272,14 @@ genuine outcome can move its evidence, once, into another outcome value, as
 with `NotStarted` and `NotDispatched` in `Exchange`. Report each exchange's own
 outcome. `Debug` never formats `a`, `r`, URLs, headers or bodies.
 
-The exchange sees only what the runtime has delivered: Tokio reads a socket
-after its I/O driver reports it ready. A peer close or early bytes not yet
-delivered when the verdict's poll runs are not seen, nor is anything that
-happens later. The allowed request is then handed off, and what follows is
-ordinary post-handoff evidence: `Unknown`, or `Responded` when bytes the peer
-sent early are read as the response.
+The exchange sees only what its own read of the connection returned. Tokio
+reads a socket only after its I/O driver reported it ready, and only while the
+task has cooperative budget left, which other work in the same task can spend.
+A peer close or early bytes not yet delivered when the verdict's poll runs, or
+withheld because the task's budget was spent, are not seen, nor is anything
+that happens later. The allowed request is then handed off, and what follows
+is ordinary post-handoff evidence: `Unknown`, or `Responded` when bytes the
+peer sent early are read as the response.
 
 The gate owns only where the decision runs. What it checks, anything it
 changed before an `Undecided`, dispatch fences and reconciliation stay with the

@@ -86,8 +86,10 @@ impl PreparedRequest {
     /// deadline, `context.deadline()` minus [`crate::RESERVE`], and which is
     /// cancelled with `context`. The decision's own `run` calls and adapter
     /// operations therefore stop where the exchange stops, with no reserve to
-    /// recompute. The child scope is cancelled when the decision returns or is
-    /// dropped, as [`OperationContext::run`] cancels its child.
+    /// recompute. The exchange owns the child scope beside the decision future
+    /// and cancels it right after the handoff, or as it returns without one or
+    /// is dropped: a clone of the child that the decision kept stays live
+    /// through the handoff and is cancelled before the response is awaited.
     ///
     /// Cancellation while the decision is pending drops it and returns
     /// [`DecidedExchange::Undecided`] with [`StartRefusal::Cancelled`]. A
@@ -162,9 +164,12 @@ impl PreparedRequest {
             let refusal = NotStarted::new(StartRefusal::Cancelled);
             return DecidedExchange::NotAsked(NotAsked::NotStarted(refusal));
         }
-        let decide_in_scope = async move |exchange_deadline: Instant| {
+        // The exchange owns the scope beside the decision future, so the scope
+        // ends after the handoff, not when the decision returns.
+        let start = move |exchange_deadline: Instant| {
             let scope = DecisionScope(context.child_until(exchange_deadline));
-            decide(scope.0.context().clone()).await
+            let decision = decide(scope.0.context().clone());
+            (scope, decision)
         };
         send::decided::run(
             self.client,
@@ -173,14 +178,16 @@ impl PreparedRequest {
             limit,
             context.cancelled(),
             || matches!(context.check(), Err(Interruption::Cancelled)),
-            decide_in_scope,
+            start,
         )
         .await
     }
 }
 
-/// The decision's child scope. Dropping it, when the decision returns or is
-/// dropped, cancels the child and every clone the decision made of it.
+/// The decision's child scope, owned by the exchange beside the decision
+/// future. The exchange drops it right after the handoff, or as it returns
+/// without one or is dropped; dropping it cancels the child and every clone
+/// the decision made of it.
 struct DecisionScope(OperationOwner);
 
 impl Drop for DecisionScope {

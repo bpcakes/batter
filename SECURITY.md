@@ -39,9 +39,11 @@ write/flush, including below TLS. No background writer can outlive its future;
 bytes already accepted by the kernel remain remotely uncertain. An optional
 application decision (`send_decided`) runs inside the same future before the
 handoff gate; no request byte is written while it decides, and no formatted
-outcome includes its values. The new
-transport's macOS behavior has not been executed; earlier local macOS evidence
-in `batter-8e8r` predates it. See [references](docs/references.md#owned-outbound-http1-connections-2026-11-04).
+outcome includes its values. No hosted
+macOS run covers the new transport. Earlier local macOS evidence in
+`batter-8e8r` predates it; the package's suites have since run locally on macOS
+arm64 for the decision gate (`batter-0naj.1`), which is not hosted evidence.
+See [references](docs/references.md#owned-outbound-http1-connections-2026-11-04).
 
 The outbound exchange zeroes the response-body storage it allocates before
 releasing it, including partial bodies, replaced allocations and a returned

@@ -238,7 +238,13 @@ synchronous handoff.
 after setup succeeds, poll it inside the exchange future with the idle
 connection, and allow only the existing clock/cancellation gate and a check
 that the connection future has not completed between an allow verdict and
-`send_request`. A completed decision is always reported. `DecidedExchange`
+`send_request`. A completed decision is always reported. While it is pending,
+cancellation and the clock are read through the gate, because Tokio's timer
+checks the task's cooperative budget first and a decision that spends it would
+otherwise outlive the deadline. The exchange owns the completed decision
+future and, for the context form, the decision's scope until right after the
+handoff, so no application destructor runs between the verdict and the
+handoff. `DecidedExchange`
 gives each stop point its own variant, so the consumer's attribution comes
 from the library. Its unsent proof is the owned fact that `send_request` was
 never called; no hyper error, `try_send_request` returned request or
@@ -256,8 +262,11 @@ fences and reconciliation stay application-owned, and a decision that was
 dropped while pending may already have acted. Plain `send` and `send_in`,
 `Exchange` and its twelve labels are unchanged; the new API is additive, so
 no hard cut, `Migration:` note or shim applies. The exchange sees a peer's
-close or early bytes only once the runtime has delivered them, before the poll
-that produces the verdict; Tokio reads a socket only after its I/O driver
-reports it ready. An end not yet delivered, or one after that poll, is not
+close or early bytes only when its own read returned them, in or before the
+poll that produces the verdict; Tokio reads a socket only after its I/O driver
+reports it ready and only while the task has cooperative budget. An end not
+yet delivered, one withheld by a spent budget, or one after that poll, is not
 seen: the allowed request is handed off and the outcome is post-handoff
 evidence, `Unknown` or `Responded` when early bytes are read as the response.
+The idle read stays cooperative, because tokio-rustls relies on that budget to
+bound its read loop.

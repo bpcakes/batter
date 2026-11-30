@@ -35,10 +35,11 @@ const REFUSAL: &str = "refusal";
 type Choice = Verdict<&'static str, &'static str>;
 type Decided = DecidedExchange<&'static str, &'static str>;
 
-/// Bind `$exchange` to the production decision phase asking `$decide` on a
-/// fresh duplex connection under a `BUDGET` gate. Setting `$cancel` cancels
-/// it; `$peer` is the far end. The gate, connection and clocks it borrows
-/// live until the end of the enclosing block.
+/// Bind `$exchange` to the production decision phase asking `$decide`, with
+/// no scope, on a fresh duplex connection under a `BUDGET` gate, as
+/// `send_decided` does. Setting `$cancel` cancels it; `$peer` is the far end.
+/// The gate, connection and clocks it borrows live until the end of the
+/// enclosing block.
 macro_rules! deciding {
     ($decide:expr => $exchange:ident, $cancel:ident, $peer:pat) => {
         let $cancel = AtomicBool::new(false);
@@ -48,6 +49,7 @@ macro_rules! deciding {
         let timer = sleep_until(gate.deadline);
         let cancelled = cancellation(&$cancel);
         tokio::pin!(timer, cancelled);
+        let decide = $decide;
         let $exchange = decide_on(
             connected,
             request(),
@@ -55,10 +57,19 @@ macro_rules! deciding {
             limit(),
             timer,
             cancelled,
-            $decide,
+            move |deadline| ((), invoke(decide, deadline)),
         );
         tokio::pin!($exchange);
     };
+}
+
+/// Invoke `decide` by value, as `send_decided` does. Called directly, an
+/// async closure would be invoked by reference instead.
+fn invoke(
+    decide: impl AsyncFnOnce(Instant) -> Choice,
+    deadline: Instant,
+) -> impl Future<Output = Choice> {
+    decide(deadline)
 }
 
 fn gate(cancel: &AtomicBool) -> Gate<impl Fn() -> bool + '_> {

@@ -1,9 +1,9 @@
 //! `send_decided`: the application's decision is asked inside the exchange,
 //! after connection setup and before handoff.
 //!
-//! Every request goes to a loopback fault peer that counts connections,
-//! complete requests and closes, so each outcome is checked against what
-//! reached it.
+//! Every request goes to a loopback fault peer that counts connections, the
+//! bytes it reads, complete requests and closes, so each outcome is checked
+//! against what reached it.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -49,16 +49,18 @@ fn recorded(
 }
 
 /// The exchange ended, the peer closed its side, and not one request byte
-/// reached it: no complete request and no abandoned partial one.
+/// reached it: no byte read, so no complete request and no partial one.
 async fn assert_no_request(peer: &Peer) {
     peer.wait_closed(1).await;
     assert_eq!(peer.connections(), 1);
     assert!(peer.requests().is_empty(), "{:?}", peer.requests());
     assert!(peer.partial().is_empty(), "partial: {:?}", peer.partial());
+    assert_eq!(peer.received(), 0, "request bytes reached the peer");
 }
 
 /// The fixture behind `assert_no_request`: a request abandoned part-way is
-/// recorded, so "no request" means no request byte reached the peer.
+/// recorded and its bytes are counted, so "no request" means no request byte
+/// reached the peer.
 #[tokio::test]
 async fn the_peer_records_a_request_abandoned_part_way() {
     use tokio::io::AsyncWriteExt;
@@ -73,6 +75,7 @@ async fn the_peer_records_a_request_abandoned_part_way() {
     peer.wait_closed(1).await;
     assert!(peer.requests().is_empty());
     assert_eq!(peer.partial(), [partial.to_vec()]);
+    assert_eq!(peer.received(), partial.len());
 }
 
 #[tokio::test]
@@ -163,22 +166,22 @@ async fn the_decision_runs_on_the_established_connection_and_an_allowed_request_
     let deadline = after(Duration::from_secs(2));
     let outcome = request
         .send_decided(deadline, limit(1024), async |exchange_deadline| {
-            // The connection already exists; no request reaches the peer
-            // while the decision runs.
+            // The connection already exists; not one request byte reaches
+            // the peer while the decision runs.
             peer.wait_connections(1).await;
             tokio::time::sleep(millis(50)).await;
-            let unsent = peer.requests().is_empty();
-            Verdict::<_, ()>::Allow((exchange_deadline, unsent))
+            Verdict::<_, ()>::Allow((exchange_deadline, peer.received()))
         })
         .await;
     assert_eq!(outcome.label(), "handed.responded", "{outcome:?}");
     assert!(!outcome.proves_unsent());
-    let DecidedExchange::Handed((exchange_deadline, unsent), Handed::Responded(response)) = outcome
+    let DecidedExchange::Handed((exchange_deadline, received), Handed::Responded(response)) =
+        outcome
     else {
         unreachable!("checked by the label");
     };
     assert_eq!(exchange_deadline, deadline - RESERVE);
-    assert!(unsent, "a request arrived while the decision ran");
+    assert_eq!(received, 0, "request bytes arrived while the decision ran");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.body().complete().unwrap(), "origin");
     let request = peer.single_request().await;
@@ -318,12 +321,14 @@ async fn a_peer_end_racing_the_verdict_never_claims_unsent_for_a_written_request
 }
 
 /// The documented detection on a real socket: an end the runtime has
-/// delivered before the poll that produces the verdict is seen, and the
-/// allowed request is not handed off. The decision waits for the peer's end
-/// and then pauses 100 ms of real time so the runtime's I/O driver delivers
-/// it. This test relies on that pause; the race without it is the previous
-/// test, and the private decision tests show the delivered case over
-/// controlled I/O without any pause.
+/// delivered before the poll that produces the verdict is read in that poll
+/// and seen, and the allowed request is not handed off. The decision waits for
+/// the peer's end and then pauses 100 ms of real time so the runtime's I/O
+/// driver delivers it; the exchange is the test task's only future, so that
+/// poll starts with cooperative budget. This test relies on that pause; the
+/// race without it is the previous test, the private decision tests show the
+/// delivered case over controlled I/O without any pause, and the private
+/// composition tests show a spent budget withholding it.
 #[tokio::test]
 async fn a_peer_end_delivered_before_the_verdict_is_allowed_but_unsent() {
     for ending in [Ending::Close, Ending::Unsolicited] {

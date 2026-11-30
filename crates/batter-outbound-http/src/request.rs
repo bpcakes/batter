@@ -305,22 +305,27 @@ impl PreparedRequest {
     /// exchange future, never spawned. No request byte can be written while it
     /// decides. The idle connection is driven alongside it, so a peer close,
     /// bytes the peer sent before any request or a connection failure that the
-    /// runtime has delivered to the exchange before the poll that produces the
-    /// verdict is seen, and an allowed request is then not handed off. The
-    /// runtime reads a socket only after its I/O driver reports it ready, so an
-    /// end that has not been delivered by then is not seen: the request is
-    /// handed off, and what follows is ordinary post-handoff evidence,
-    /// `Unknown`, or `Responded` when bytes the peer sent early are read as the
-    /// response.
+    /// exchange's own read returned in or before the poll that produces the
+    /// verdict is seen, and an allowed request is then not handed off. That
+    /// read returns a socket event only after Tokio's I/O driver reported it
+    /// ready and only while the task has cooperative budget left, which other
+    /// work in the same task can spend. An end not delivered by then, or
+    /// withheld by a spent budget, is not seen: the request is handed off, and
+    /// what follows is ordinary post-handoff evidence, `Unknown`, or
+    /// `Responded` when bytes the peer sent early are read as the response.
     ///
     /// - A decision still pending when the exchange deadline passes is
-    ///   dropped: [`DecidedExchange::Undecided`].
+    ///   dropped: [`DecidedExchange::Undecided`]. The clock is read directly,
+    ///   so a decision that spends the task's cooperative budget cannot hide an
+    ///   elapsed timer.
     /// - A completed decision is always reported, even when the deadline passed
     ///   in the same poll: [`DecidedExchange::Refused`], or
     ///   [`DecidedExchange::AllowedUnsent`] with the allow value.
     /// - After an allow verdict only synchronous checks run before the handoff:
     ///   the exchange deadline, then whether the connection was seen to end.
-    ///   There is no await between the verdict and the handoff.
+    ///   There is no await between the verdict and the handoff, and no
+    ///   application code: the completed decision future is dropped right after
+    ///   the handoff, or when the exchange returns without one.
     /// - After handoff, the exchange behaves exactly as `send`:
     ///   [`DecidedExchange::Handed`] carries the allow value and the same
     ///   `Unknown` or `Responded` evidence.
@@ -388,7 +393,7 @@ impl PreparedRequest {
             limit,
             std::future::pending(),
             || false,
-            decide,
+            move |exchange_deadline| ((), decide(exchange_deadline)),
         )
         .await
     }

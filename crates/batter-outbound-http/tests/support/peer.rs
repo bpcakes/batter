@@ -1,10 +1,10 @@
 //! Scripted loopback HTTP/1.1 fault peer.
 //!
 //! Every accepted connection runs the same [`Step`] script and then closes
-//! normally. The peer counts accepted connections and keeps the raw bytes of
-//! every complete request, so a test can assert that exactly one request, or
-//! none, reached it. It parses only what this package sends: a request head
-//! and an optional `Content-Length` body.
+//! normally. The peer counts accepted connections and every byte it reads,
+//! and keeps the raw bytes of every complete request, so a test can assert
+//! that exactly one request, or not one byte, reached it. It parses only what
+//! this package sends: a request head and an optional `Content-Length` body.
 //!
 //! Each peer and each [`RefusingPort`] holds its port for the whole test, so
 //! a client can reach only the peer it was built for, even when many test
@@ -58,6 +58,8 @@ struct State {
     partial: Vec<Vec<u8>>,
     sniffed: Vec<Vec<u8>>,
     writes: usize,
+    /// Every byte read from any client, counted as each read returns.
+    received: usize,
 }
 
 /// A running peer. Dropping it stops accepting and closes its connections.
@@ -111,6 +113,12 @@ impl Peer {
 
     pub fn sniffed(&self) -> Vec<Vec<u8>> {
         self.state.borrow().sniffed.clone()
+    }
+
+    /// How many bytes the peer has read so far, from every connection,
+    /// whether or not they completed a request.
+    pub fn received(&self) -> usize {
+        self.state.borrow().received
     }
 
     /// The only request this peer received. It waits for the first request,
@@ -191,7 +199,7 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sen
     let mut received = Vec::new();
     for step in script {
         match step {
-            Step::Read => match read_request(&mut stream, &mut received).await {
+            Step::Read => match read_request(&mut stream, &mut received, state).await {
                 Some(request) => state.send_modify(|state| state.requests.push(request)),
                 None => {
                     if !received.is_empty() {
@@ -204,7 +212,10 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sen
                 let mut first = vec![0; 16 * 1024];
                 let read = stream.read(&mut first).await.unwrap_or(0);
                 first.truncate(read);
-                state.send_modify(|state| state.sniffed.push(first));
+                state.send_modify(|state| {
+                    state.received += read;
+                    state.sniffed.push(first);
+                });
             }
             Step::Write(bytes) => {
                 if stream.write_all(&bytes).await.is_err() {
@@ -215,7 +226,9 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sen
             Step::Pause(duration) => tokio::time::sleep(duration).await,
             Step::Hold => {
                 let mut sink = [0; 1024];
-                while matches!(stream.read(&mut sink).await, Ok(read) if read > 0) {}
+                while let Ok(read @ 1..) = stream.read(&mut sink).await {
+                    state.send_modify(|state| state.received += read);
+                }
                 return;
             }
             Step::Shutdown => {
@@ -233,8 +246,13 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sen
 }
 
 /// Read one request: its head and its `Content-Length` body. `None` when the
-/// client closed or failed before the request was complete.
-async fn read_request(stream: &mut TcpStream, received: &mut Vec<u8>) -> Option<Recorded> {
+/// client closed or failed before the request was complete. Every read is
+/// counted in `state` as it returns.
+async fn read_request(
+    stream: &mut TcpStream,
+    received: &mut Vec<u8>,
+    state: &watch::Sender<State>,
+) -> Option<Recorded> {
     let mut chunk = [0; 4096];
     loop {
         if let Some(head) = find(received, b"\r\n\r\n") {
@@ -246,7 +264,10 @@ async fn read_request(stream: &mut TcpStream, received: &mut Vec<u8>) -> Option<
         }
         match stream.read(&mut chunk).await {
             Ok(0) | Err(_) => return None,
-            Ok(read) => received.extend_from_slice(&chunk[..read]),
+            Ok(read) => {
+                received.extend_from_slice(&chunk[..read]);
+                state.send_modify(|state| state.received += read);
+            }
         }
     }
 }

@@ -11,9 +11,11 @@ use std::fmt;
 /// request to the connection.
 ///
 /// [`PreparedRequest::send_decided`](crate::PreparedRequest::send_decided) asks
-/// only after connection setup succeeded. `Allow` hands the request off unless
-/// the exchange stopped or the connection ended first; its value comes back
-/// with the outcome either way. `Refuse` hands nothing off and comes back as
+/// only after connection setup succeeded. `Allow` hands the request off unless,
+/// when the verdict arrives, the exchange has stopped or has already seen the
+/// connection end; its value comes back with the outcome either way. An end the
+/// exchange had not yet read when the verdict arrived does not prevent the
+/// handoff (see `send_decided`). `Refuse` hands nothing off and comes back as
 /// [`DecidedExchange::Refused`]. What the decision checks stays with the
 /// application.
 ///
@@ -120,6 +122,13 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 /// ```compile_fail,E0599
 /// use batter_outbound_http::Refused;
 /// fn twice(evidence: Refused) -> (Refused, Refused) {
+///     (evidence.clone(), evidence)
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use batter_outbound_http::Undecided;
+/// fn twice(evidence: Undecided) -> (Undecided, Undecided) {
 ///     (evidence.clone(), evidence)
 /// }
 /// ```
@@ -409,8 +418,8 @@ pub enum UnsentReason {
     /// The operation context had been cancelled when the verdict arrived
     /// (`operation` feature).
     Cancelled,
-    /// The exchange had seen the connection end before the verdict: the
-    /// runtime had delivered the peer's close, bytes the peer sent before any
+    /// The exchange had seen the connection end before the verdict: its own
+    /// read had returned the peer's close, bytes the peer sent before any
     /// request, or a connection failure.
     ConnectionEnded,
 }

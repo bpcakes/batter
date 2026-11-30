@@ -27,9 +27,12 @@ ownership and deadline correction belong to `batter-u387`.
   Entry checks (`open`), setup (`establish`) and the post-handoff phase
   (`conclude`) are shared by both send paths; the driver is an explicit
   `Running`/`Finished` enum.
-- `src/send/decided.rs`: the decided path. The decision is invoked only after
-  setup succeeds and polled in `ask` with the idle connection; only the gate
-  and the `Driver::Finished` check follow an allow verdict before handoff.
+- `src/send/decided.rs`: the decided path. `after_setup` is the one branch
+  after setup; the decision is invoked only after setup succeeds and polled in
+  `ask` with the idle connection, which reads the stops through the gate while
+  the decision is pending; only the gate and the `Driver::Finished` check
+  follow an allow verdict before handoff, and `decide_on` owns the decision
+  future and its scope until right after the handoff.
 - `src/decided.rs`: exhaustive must-use `DecidedExchange`, `Verdict`, opaque
   `Undecided`/`Refused`/`AllowedUnsent` evidence, eighteen stable labels and
   redacted `Debug`; `src/decided/tests.rs` pins the label table and redaction.
@@ -41,11 +44,16 @@ ownership and deadline correction belong to `batter-u387`.
   stable labels, status/body retention and redacted formatting.
 - `src/operation.rs`: optional OperationContext bridge; only Batter dependency.
   `send_decided_in` gives the decision a child context bounded by the
-  exchange deadline and cancels it when the decision returns or is dropped.
+  exchange deadline; the exchange owns that scope and cancels it right after
+  the handoff, or as it returns without one or is dropped.
 - `src/transport/tests.rs`: deterministic handoff/queued/partial-writer stalls.
 - `src/transport/decision_tests.rs`: the decision phase over the production
   gate, guarded writer and driver: stops, same-poll precedence, late verdicts,
   a connection ending while deciding, drop and polling ownership.
+- `src/send/decided/tests.rs`: the decided composition over unguarded duplex
+  I/O and a paused clock: setup stops through `await_setup` and `after_setup`,
+  a decision that spends the cooperative budget, cleanup deferred past the
+  handoff and a delivered end withheld by a spent budget.
 - `src/transport/tls_write_tests.rs`: real TLS buffered-request/error-read
   regressions using the same TLS assembly and driver as production.
 - `src/send/tests.rs`: a ready setup poll that consumes its connect budget.
@@ -85,16 +93,22 @@ NotStarted, setup failure/timeout is NotDispatched. Both carry opaque evidence.
 
 A decision is invoked only after setup succeeds and polled only inside the
 exchange future, never spawned. Each poll observes the idle connection, then
-the decision, then cancellation, then the timer: a completed decision is always
-reported, and a pending one is dropped at a stop. After an allow verdict only
-`gate.stopped()` and the `Driver::Finished` check precede `send_request`, with
-no await. Decided unsent proof rests only on `send_request` never being called;
+the decision, then the stops: a completed decision is always reported, and a
+pending one is dropped at a stop. Read the stops through `gate.stopped()`
+while the decision is pending, never only through the timer: a decision that
+spends the cooperative budget makes Tokio's `Sleep` report pending after its
+deadline. After an allow verdict only `gate.stopped()` and the
+`Driver::Finished` check precede `send_request`, with no await, and the
+exchange keeps the completed decision future and its scope until right after
+the handoff, so no application destructor runs in between. Decided unsent proof rests only on `send_request` never being called;
 never derive it from `try_send_request`'s returned request, `is_closed`,
 `poll_ready` or a hyper error. Every variant for which `proves_unsent()` holds
 carries package-constructed, non-Clone evidence; never add one that holds only
 application values, and do not claim the evidence is tied to its exchange.
-Describe peer-end detection only as far as the runtime has delivered the end
-before the verdict's poll; Tokio reads a socket only after readiness. The
+Describe peer-end detection only as far as the exchange's own read returned
+the end in or before the verdict's poll; Tokio reads a socket only after
+readiness and only while the task has cooperative budget. Keep that read
+cooperative: tokio-rustls relies on the budget to bound its read loop. The
 decision has no budget of its own. The gate owns only the decision's
 placement; what it checks stays application policy.
 
@@ -110,7 +124,9 @@ copies.
 Do not generalize this ready-result precedence to arbitrary application futures.
 No core dependency outside `operation`; never depend on the facade/adapters.
 New Linux/macOS claims require executed evidence; historical macOS checks in
-`batter-8e8r` predate the owned transport.
+`batter-8e8r` predate the owned transport. Local macOS arm64 runs of the
+package suites for the decision gate are recorded in `batter-0naj.1`; they are
+not hosted evidence.
 
 ## Common commands
 
