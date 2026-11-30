@@ -30,6 +30,8 @@ TARGETS = {
         "decision_read_interruptions_report_their_stage_and_retire",
         "decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_stale_rows",
         "decision_read_refuses_two_commands_and_runs_neither",
+        "decision_read_reports_a_text_without_a_command",
+        "decision_read_runs_custom_result_types_on_new_connections",
         "native_query_macros_preserve_scope_modes_and_statement_counts",
         "native_query_helpers_preserve_mapper_errors_and_refuse_closed_work",
         "fail_fast_rollback_acknowledgement_survives_caught_error_then_cancellation",

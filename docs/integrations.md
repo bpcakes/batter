@@ -502,7 +502,8 @@ closure allows) sits between the decision and the effect. Pass the query value
 as built: one whose arguments were taken through `sqlx::Execute` is refused as
 `PgDecisionError::ArgumentsTaken`, since SQLx would run its text through the
 simple protocol. Pass an ordinary query or DML statement, not `BEGIN`, `CALL`
-or `DO`, whose transaction effects the read cannot observe. Treat an
+or `DO`, whose transaction effects the read cannot observe; a text without a
+command returns `PgDecisionError::NoCommand`, never an empty result. Treat an
 interruption at `PgDecisionStage::Statement` as an unknown outcome. The read is
 one statement, not a transaction, lock or fence: the application still owns the
 protocol that keeps its effect correct when the state changes after the read.

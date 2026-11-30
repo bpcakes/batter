@@ -18,10 +18,20 @@ documentation before adding `PgDecisionRead`:
   value without arguments as one simple `Query` message, whose text can carry
   several commands. With arguments it prepares (Parse, Describe, Sync) and
   executes (Bind, Execute, Close, Sync) through the extended protocol.
-  `Map::persistent` reports whether its inner query still holds arguments,
-  which only selects SQLx's statement cache. `fetch_optional`,
-  `fetch_all` and `execute` complete only after ReadyForQuery; type lookups for
-  uncached custom types precede Bind. `sqlx-core/src/pool/connection.rs`:
+  `Map::persistent` reports whether its inner query still holds arguments.
+  Persistence selects the statement name: `prepare` uses the unnamed statement
+  when it is false (`executor.rs:31-37`), then resolves uncached result types
+  with `raw_sql` simple queries between Parse and Bind (`executor.rs:78-81`,
+  `resolve.rs:423`). Plain SQLx reproduces the consequence against PostgreSQL
+  18.7: an enum result on a new connection fails with SQLSTATE 26000 under
+  `persistent(false)` and succeeds under a named statement, so the decision
+  read always names its statement. A successful `fetch_optional`, `fetch_all`
+  or `execute` returns only after ReadyForQuery; a database error returns as
+  soon as its ErrorResponse arrives, and a `fetch_all` mapper or decode error at
+  the failing row. `run` yields a query result only for CommandComplete and
+  ignores EmptyQueryResponse (`executor.rs:315-327`), so a text without a
+  command would otherwise end with an empty result. Type lookups for uncached
+  parameter types precede Parse. `sqlx-core/src/pool/connection.rs`:
   `PoolConnection::detach` releases pool accounting synchronously, and dropping
   the raw connection closes its socket without Terminate. Pool return runs
   `after_release`, then `ping` (a lone Sync), which does not end a transaction
@@ -31,7 +41,13 @@ documentation before adding `PgDecisionRead`:
   (`sqlx-core/src/pool/inner.rs`). A `PgProfiledPool` sets all three hooks.
 - [Message flow](https://www.postgresql.org/docs/18/protocol-flow.html): "The
   query string contained in a Parse message cannot include more than one SQL
-  statement; else a syntax error is reported." Sync closes a transaction that is
+  statement; else a syntax error is reported." "An unnamed prepared statement
+  lasts only until the next Parse statement specifying the unnamed statement as
+  destination is issued. (Note that a simple Query message also destroys the
+  unnamed statement.)" "An Execute phase is always terminated by the appearance
+  of exactly one of these messages: CommandComplete, EmptyQueryResponse (if the
+  portal was created from an empty query string), ErrorResponse, or
+  PortalSuspended." Sync closes a transaction that is
   not inside `BEGIN`/`COMMIT` ("commit if no error, or roll back if error")
   before ReadyForQuery. "If a frontend disconnects while a non-`SELECT` query is
   being processed, the backend will probably finish the query before noticing
@@ -43,9 +59,16 @@ documentation before adding `PgDecisionRead`:
   applies "to an implicitly started transaction corresponding to a single
   statement".
 - SQLx 0.9.0 `sqlx-core/src/executor.rs`: `Executor::describe` exists only with
-  sqlx-core's `offline` feature and has no default body; `sqlx-macros-core`
-  enables that feature, and `sqlx-postgres`'s `offline` feature must match for
-  its own executors. `Map`, `QueryAs` and `QueryScalar` fetch by passing their
+  sqlx-core's `offline` feature and has no default body, and every driver gates
+  its own executors' `describe` on its own `offline` feature
+  (`sqlx-sqlite/src/connection/executor.rs:91`,
+  `sqlx-mysql/src/connection/executor.rs:355`). The `sqlx` crate's `macros`
+  feature enables `sqlx-core/offline` with `sqlx-mysql?/offline`,
+  `sqlx-postgres?/offline` and `sqlx-sqlite?/offline`. Enabling `offline` on
+  sqlx-core and sqlx-postgres alone breaks other drivers: a consumer with
+  `sqlx` features `postgres` and `sqlite`, default features off, then fails to
+  compile sqlx-sqlite (E0046, missing `describe`), and compiles once SQLx's
+  `macros` feature selects the offline features. `Map`, `QueryAs` and `QueryScalar` fetch by passing their
   inner query to `Executor::fetch_many` or `fetch_optional`, then apply their
   mapper or decoding to the rows returned.
 - SQLx 0.9.0 transaction status: `Connection::is_in_transaction` counts SQLx's

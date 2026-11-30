@@ -6,25 +6,40 @@
 //! passes the connection that value together with the taken arguments. SQLx
 //! chooses the simple query protocol only for a value without arguments, so a
 //! statement sent from here always uses Parse, Bind and Execute.
+//!
+//! The executor also watches the statement's response: a text with no command
+//! completes none (PostgreSQL answers with EmptyQueryResponse, which SQLx
+//! ignores), so a response that ends without a completed command ends with an
+//! error here instead of an empty result.
 
-use futures_util::{future::BoxFuture, stream::BoxStream};
+use futures_util::{
+    StreamExt, TryStreamExt,
+    future::{BoxFuture, ready},
+    stream::{self, BoxStream},
+};
 use sqlx::{
     Describe, Either, Execute, Executor, PgConnection, Postgres, SqlStr,
     error::BoxDynError,
     postgres::{PgArguments, PgQueryResult, PgRow, PgStatement, PgTypeInfo},
 };
-use std::fmt;
+use std::{fmt, sync::Mutex};
 
 pub(super) struct Prepared<'c> {
     connection: &'c mut PgConnection,
     arguments: PgArguments,
+    completion: &'c Mutex<Completion>,
 }
 
 impl<'c> Prepared<'c> {
-    pub(super) fn new(connection: &'c mut PgConnection, arguments: PgArguments) -> Self {
+    pub(super) fn new(
+        connection: &'c mut PgConnection,
+        arguments: PgArguments,
+        completion: &'c Mutex<Completion>,
+    ) -> Self {
         Self {
             connection,
             arguments,
+            completion,
         }
     }
 }
@@ -32,6 +47,50 @@ impl<'c> Prepared<'c> {
 impl fmt::Debug for Prepared<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Prepared")
+    }
+}
+
+/// What the decision statement's response has shown, as one explicit state.
+///
+/// `Pending` moves once: to `Completed` at PostgreSQL's CommandComplete, to
+/// `Failed` at the first error, or to `Empty` when the response ends without
+/// either. The other states are final.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Completion {
+    /// No command has completed and no error has arrived yet.
+    Pending,
+    /// PostgreSQL reported a completed command.
+    Completed,
+    /// The response reported an error, which is the statement's outcome.
+    Failed,
+    /// The response ended without a command: the text held none.
+    Empty,
+}
+
+impl Completion {
+    fn observe(cell: &Mutex<Self>, item: &Result<Either<PgQueryResult, PgRow>, sqlx::Error>) {
+        let mut state = cell.lock().expect("private decision completion");
+        if *state == Self::Pending {
+            match item {
+                Ok(Either::Left(_)) => *state = Self::Completed,
+                Err(_) => *state = Self::Failed,
+                Ok(Either::Right(_)) => {}
+            }
+        }
+    }
+
+    // At the end of the response: the error that replaces an empty result.
+    fn finish(cell: &Mutex<Self>) -> Option<sqlx::Error> {
+        let mut state = cell.lock().expect("private decision completion");
+        match *state {
+            Self::Pending => {
+                *state = Self::Empty;
+                Some(sqlx::Error::Protocol(
+                    "the decision statement completed no command".into(),
+                ))
+            }
+            Self::Completed | Self::Failed | Self::Empty => None,
+        }
     }
 }
 
@@ -46,10 +105,20 @@ impl<'c> Executor<'c> for Prepared<'c> {
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
     {
-        self.connection
+        let completion = self.completion;
+        let response = self
+            .connection
             .fetch_many(Bound::new(query, self.arguments))
+            .inspect(move |item| Completion::observe(completion, item));
+        // Polled only after the response ended, which SQLx reports at ReadyForQuery.
+        let end =
+            stream::once(async move { Completion::finish(completion).map(Err) }).filter_map(ready);
+        Box::pin(response.chain(end))
     }
 
+    // SQLx's own semantics over the checked response: read it to its end, so a
+    // row is returned only after PostgreSQL acknowledged the command, and keep
+    // the first row.
     fn fetch_optional<'e, 'q: 'e, E>(
         self,
         query: E,
@@ -58,8 +127,16 @@ impl<'c> Executor<'c> for Prepared<'c> {
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
     {
-        self.connection
-            .fetch_optional(Bound::new(query, self.arguments))
+        let mut response = self.fetch_many(query);
+        Box::pin(async move {
+            let mut first = None;
+            while let Some(item) = response.try_next().await? {
+                if let Either::Right(row) = item {
+                    first = first.or(Some(row));
+                }
+            }
+            Ok(first)
+        })
     }
 
     // The sealed query types never prepare or describe through their executor.
@@ -87,8 +164,8 @@ fn unbound() -> sqlx::Error {
     sqlx::Error::InvalidArgument("a decision read runs only its own bound statement".into())
 }
 
-/// The value SQLx receives: the query's own SQL, statement and persistence,
-/// with the arguments the read took before acquisition.
+/// The value SQLx receives: the query's own SQL and statement, with the
+/// arguments the read took before acquisition.
 struct Bound<E> {
     query: E,
     supply: Supply,
@@ -126,7 +203,10 @@ impl<'q, E: Execute<'q, Postgres>> Execute<'q, Postgres> for Bound<E> {
         }
     }
 
+    // Always a named statement. SQLx resolves uncached result types between
+    // Parse and Bind with simple queries, and a simple query destroys the
+    // unnamed statement; a named one ends with the retired session.
     fn persistent(&self) -> bool {
-        self.query.persistent()
+        true
     }
 }

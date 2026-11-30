@@ -27,6 +27,15 @@ pub enum Script {
     Row(i64),
     /// As `Row`, but hold the execution's replies until the test releases them.
     Withheld(i64),
+    /// Write the decision's row at once and hold its CommandComplete and
+    /// ReadyForQuery until the test releases them.
+    RowThenCommit(i64),
+    /// As `RowThenCommit`, but the released replies end with SQLSTATE 23503 at
+    /// commit, as a deferred constraint does.
+    RowThenDeferredError(i64),
+    /// Answer the decision as a text with no command: NoData at Describe and
+    /// EmptyQueryResponse at Execute.
+    Empty,
     /// Answer every decision execution with SQLSTATE 22012 and [`MARKER`].
     Error,
     /// Answer the startup message with SQLSTATE 28P01.
@@ -66,7 +75,7 @@ pub struct Transcript {
 
 type Transcripts = Arc<Mutex<Vec<Transcript>>>;
 
-/// Gates a `Withheld` conversation waits on and signals.
+/// Gates a `Withheld` or staged conversation waits on and signals.
 #[derive(Clone)]
 struct Gates {
     release: Arc<Notify>,

@@ -1,10 +1,11 @@
-//! What reaches the wire as the decision statement, and when the clock wins.
+//! What reaches the wire as the decision statement, what must answer it before
+//! a result counts, and when the clock wins.
 use super::{
     End, Frontend, Interruption, OperationOwner, Peer, PgDecisionError, PgDecisionRead,
     PgDecisionStage, PgProfiledPool, PgRow, Row, Script, VALIDATION, drive_until, interrupted,
-    query, read, retired_after_statement, sent_statement,
+    query, read, retired_after_statement, sent_statement, statement,
 };
-use std::{pin::pin, time::Duration};
+use std::{error::Error, pin::pin, time::Duration};
 
 /// Two commands in one text: only SQLx's simple query protocol would run both.
 const TWO: &str = "SELECT 1::bigint; SELECT 2::bigint";
@@ -150,4 +151,105 @@ async fn a_deadline_passed_within_a_timer_tick_wins_over_a_written_result() {
         return;
     }
     panic!("three deadlines fell exactly on a timer tick");
+}
+
+#[tokio::test]
+async fn only_acquisition_precedes_the_decision_statement() {
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    // Control: a new connection, acquired and detached so no release hook runs.
+    drop(database.pool().acquire().await.unwrap().detach());
+    let acquisition = peer.ended(0).await.messages;
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let decided = read(&database, owner.context()).fetch_one(query()).await;
+    assert_eq!(decided.unwrap(), 42);
+    retired_after_statement(&peer, &database, 1).await;
+    let messages = peer.ended(1).await.messages;
+    let before = &messages[..messages.len() - statement().len()];
+    assert_eq!(
+        before, acquisition,
+        "only acquisition precedes the decision"
+    );
+}
+
+/// A text with no command completes none: PostgreSQL answers
+/// EmptyQueryResponse, which SQLx ignores. The read reports that instead of an
+/// empty result, which would look like a genuine negative decision.
+#[tokio::test]
+async fn a_text_without_a_command_is_no_decision() {
+    let peer = Peer::start(Script::Empty).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let decide = || read(&database, owner.context());
+    let mapped = sqlx::query("").map(|row: PgRow| row.get::<i64, _>(0));
+    let outcomes = [
+        decide().execute(sqlx::query("")).await.map(|_| ()),
+        decide()
+            .fetch_optional(sqlx::query_scalar::<_, i64>(""))
+            .await
+            .map(|_| ()),
+        decide().fetch_all(mapped).await.map(|_| ()),
+        decide()
+            .fetch_one(sqlx::query_scalar::<_, i64>(""))
+            .await
+            .map(|_| ()),
+    ];
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        let error = outcome.unwrap_err();
+        assert!(matches!(error, PgDecisionError::NoCommand), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "PostgreSQL decision statement held no command; nothing ran"
+        );
+        assert!(error.source().is_none());
+        let transcript = peer.ended(index).await;
+        let parsed = Frontend::Parse(String::new());
+        assert!(
+            transcript.messages.contains(&parsed),
+            "one prepared statement"
+        );
+        assert_eq!(transcript.end, End::Closed);
+    }
+    assert_eq!(database.pool().size(), 0);
+}
+
+/// The row arrives before PostgreSQL acknowledges its command; the read
+/// returns it only after the acknowledgement.
+#[tokio::test]
+async fn a_row_is_returned_only_after_its_command_is_acknowledged() {
+    let peer = Peer::start(Script::RowThenCommit(42)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let mut pending = pin!(read(&database, owner.context()).fetch_one(query()));
+    drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
+    // The row was written; CommandComplete and ReadyForQuery are held.
+    let early = tokio::time::timeout(Duration::from_millis(50), pending.as_mut()).await;
+    assert!(early.is_err(), "returned before acknowledgement: {early:?}");
+    peer.release();
+    assert_eq!(pending.await.unwrap(), 42);
+    retired_after_statement(&peer, &database, 0).await;
+}
+
+/// An error PostgreSQL reports after the row, as a deferred constraint does at
+/// commit, is the outcome; the row is never returned.
+#[tokio::test]
+async fn an_error_after_the_row_is_the_outcome() {
+    let peer = Peer::start(Script::RowThenDeferredError(42)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let mut pending = pin!(read(&database, owner.context()).fetch_optional(query()));
+    drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
+    let early = tokio::time::timeout(Duration::from_millis(50), pending.as_mut()).await;
+    assert!(early.is_err(), "returned before acknowledgement: {early:?}");
+    peer.release();
+    let error = pending.await.unwrap_err();
+    let code = match &error {
+        PgDecisionError::Statement(failure) => failure
+            .native()
+            .as_database_error()
+            .and_then(|error| error.code().map(|code| code.into_owned())),
+        _ => None,
+    };
+    assert_eq!(code.as_deref(), Some("23503"), "{error:?}");
+    retired_after_statement(&peer, &database, 0).await;
 }

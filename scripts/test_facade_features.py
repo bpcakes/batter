@@ -160,5 +160,33 @@ class ShippedOutboundSelectionTests(unittest.TestCase):
         self.assertLessEqual({"gzip", "http2"}, set(next(iter(own.values()))))
 
 
+class SqlxOfflineTests(unittest.TestCase):
+    @staticmethod
+    def metadata(*dependencies):
+        return {"packages": [{"name": "batter-sqlx", "dependencies": list(dependencies)}]}
+
+    SQLX = {"name": "sqlx", "kind": None, "features": ["runtime-tokio", "postgres", "macros"]}
+
+    def test_sqlx_macros_alone_coordinates_offline(self):
+        dev_core = {"name": "sqlx-core", "kind": "dev", "features": ["offline"]}
+        facade.declared_sqlx_offline(self.metadata(self.SQLX, dev_core))
+
+    def test_a_direct_internal_sqlx_dependency_is_rejected(self):
+        for name in ("sqlx-core", "sqlx-postgres"):
+            internal = {"name": name, "kind": None, "features": ["offline"]}
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
+                facade.declared_sqlx_offline(self.metadata(self.SQLX, internal))
+
+    def test_sqlx_without_macros_is_rejected(self):
+        plain = dict(self.SQLX, features=["runtime-tokio", "postgres"])
+        with self.assertRaisesRegex(RuntimeError, "macros feature"):
+            facade.declared_sqlx_offline(self.metadata(plain))
+
+    def test_the_workspace_manifest_coordinates_offline_through_macros(self):
+        metadata = json.loads(facade.execute(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], facade.ROOT))
+        facade.declared_sqlx_offline(metadata)
+
+
 if __name__ == "__main__":
     unittest.main()

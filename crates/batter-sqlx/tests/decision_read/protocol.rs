@@ -1,11 +1,15 @@
-//! The scripted peer's protocol: frontend decoding, the reply state machine and
-//! backend encoding.
+//! The scripted peer's protocol: frontend decoding and the reply state machine;
+//! the backend messages it sends are built in `encode.rs`.
 //!
 //! The adapter's own profile statements are recognized by their exact text and
 //! answered as a session that matches [`LOGIN`]'s profile; every other
 //! statement is the decision, answered as its `Script` says.
 
-use crate::peer::{MARKER, Script};
+use crate::encode::{
+    BOOL, BOOL_ARRAY, INT8, INT8_ARRAY, TEXT, TEXT_ARRAY, data_row, error, message,
+    parameter_description, row, verification_row,
+};
+use crate::peer::Script;
 use std::collections::HashMap;
 
 /// Login and effective role of the profile every peer session satisfies: one
@@ -15,14 +19,6 @@ pub const LOGIN: &str = "decision";
 pub const VALIDATION: &str = include_str!("../../src/profile/validation.sql");
 const APPLY: &str = include_str!("../../src/profile/apply.sql");
 const REVALIDATE: &str = include_str!("../../src/profile/revalidate_settings.sql");
-const SEARCH_PATH: &str = "\"public\", pg_temp";
-
-const BOOL: u32 = 16;
-const INT8: u32 = 20;
-const TEXT: u32 = 25;
-const BOOL_ARRAY: u32 = 1000;
-const TEXT_ARRAY: u32 = 1009;
-const INT8_ARRAY: u32 = 1016;
 
 /// One frontend message, as recorded in a transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +169,13 @@ enum Status {
     Block,
 }
 
+/// How a staged decision's held replies end.
+#[derive(Clone, Copy)]
+enum Ending {
+    Commit,
+    DeferredError,
+}
+
 /// What a connection does with its next frontend message.
 #[derive(Clone, Copy)]
 enum Session {
@@ -180,6 +183,10 @@ enum Session {
     Answering(Status),
     /// A decision's replies wait for the test's release at the next Sync.
     Withholding,
+    /// A decision's row was written; its CommandComplete is not queued yet.
+    Acknowledging(Ending),
+    /// The CommandComplete is queued; the rest waits for the release at Sync.
+    Committing(Ending),
     /// An error was queued; PostgreSQL skips messages until Sync.
     Failed,
     /// Nothing more is answered; messages are only recorded.
@@ -242,6 +249,23 @@ impl Conversation {
                 self.close(target, out);
                 Flush::Later
             }
+            (Session::Acknowledging(ending), _) => {
+                message(out, b'C', b"SELECT 1\0");
+                self.session = Session::Committing(ending);
+                self.respond(wire, out)
+            }
+            (Session::Committing(_), Wire::Close(target)) => {
+                self.close(target, out);
+                Flush::Later
+            }
+            (Session::Committing(ending), Wire::Sync) => {
+                if matches!(ending, Ending::DeferredError) {
+                    error(out, "ERROR", "23503");
+                }
+                self.settle(out);
+                Flush::AfterRelease
+            }
+            (Session::Committing(_), _) => Flush::Later,
             (Session::Failed | Session::Withholding, _) => Flush::Later,
             (Session::Answering(status), _) => self.answer(status, wire, out),
         }
@@ -264,7 +288,11 @@ impl Conversation {
             Wire::Describe(name) => match self.statements.get(name) {
                 Some(prepared) => {
                     parameter_description(out, &prepared.parameters);
-                    row_description(out, prepared.kind);
+                    if matches!(prepared.kind, Kind::Decision) && self.script == Script::Empty {
+                        message(out, b'n', &[]); // NoData: the text holds no command
+                    } else {
+                        row_description(out, prepared.kind);
+                    }
                 }
                 None => self.fail(out, "26000"),
             },
@@ -275,7 +303,7 @@ impl Conversation {
                 }
                 None => self.fail(out, "26000"),
             },
-            Wire::Execute => self.execute(out),
+            Wire::Execute => return self.execute(out),
             Wire::Close(target) => self.close(target, out),
             Wire::Sync => {
                 ready(out, status);
@@ -302,7 +330,7 @@ impl Conversation {
         Flush::Later
     }
 
-    fn execute(&mut self, out: &mut Vec<u8>) {
+    fn execute(&mut self, out: &mut Vec<u8>) -> Flush {
         match self.portal {
             Portal::Bound(Kind::Profile) => message(out, b'C', b"SELECT 0\0"),
             Portal::Bound(Kind::Verification) if self.script == Script::SilentVerification => {
@@ -318,6 +346,16 @@ impl Conversation {
                     row(out, value);
                     self.session = Session::Withholding;
                 }
+                Script::RowThenCommit(value) | Script::RowThenDeferredError(value) => {
+                    data_row(out, &[Some(value.to_be_bytes().to_vec())]);
+                    let ending = match self.script {
+                        Script::RowThenDeferredError(_) => Ending::DeferredError,
+                        _ => Ending::Commit,
+                    };
+                    self.session = Session::Acknowledging(ending);
+                    return Flush::Now;
+                }
+                Script::Empty => message(out, b'I', &[]), // EmptyQueryResponse
                 Script::Error => self.fail(out, "22012"),
                 Script::SilentExecution
                 | Script::SilentVerification
@@ -326,6 +364,7 @@ impl Conversation {
             },
             Portal::Unbound => self.fail(out, "34000"),
         }
+        Flush::Later
     }
 
     fn close(&mut self, target: &Target, out: &mut Vec<u8>) {
@@ -356,29 +395,12 @@ impl Conversation {
     }
 }
 
-fn message(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
-    out.push(kind);
-    out.extend_from_slice(&i32::try_from(body.len() + 4).unwrap().to_be_bytes());
-    out.extend_from_slice(body);
-}
-
 fn ready(out: &mut Vec<u8>, status: Status) {
     let status = match status {
         Status::Idle => b"I",
         Status::Block => b"T",
     };
     message(out, b'Z', status);
-}
-
-fn parameter_description(out: &mut Vec<u8>, parameters: &[u32]) {
-    let mut body = i16::try_from(parameters.len())
-        .unwrap()
-        .to_be_bytes()
-        .to_vec();
-    for oid in parameters {
-        body.extend_from_slice(&oid.to_be_bytes());
-    }
-    message(out, b't', &body);
 }
 
 fn row_description(out: &mut Vec<u8>, kind: Kind) {
@@ -410,76 +432,4 @@ fn row_description(out: &mut Vec<u8>, kind: Kind) {
         body.extend_from_slice(&0_i16.to_be_bytes());
     }
     message(out, b'T', &body);
-}
-
-// One verification row matching the profile in LOGIN's documentation.
-fn verification_row(out: &mut Vec<u8>) {
-    let text = |value: &str| Some(value.as_bytes().to_vec());
-    let zero = || Some(0_i64.to_be_bytes().to_vec());
-    let settings = ["read committed", "off", "off", "on"].map(text);
-    let columns = [
-        text(LOGIN),
-        text(LOGIN),
-        Some(vec![1]),
-        text(SEARCH_PATH),
-        Some(array(BOOL, &[Some(vec![1])])),
-        Some(array(INT8, &[zero(), zero(), zero(), zero()])),
-        Some(array(TEXT, &settings)),
-        None,
-        text("read committed"),
-        text("off"),
-    ];
-    data_row(out, &columns);
-}
-
-fn row(out: &mut Vec<u8>, value: i64) {
-    data_row(out, &[Some(value.to_be_bytes().to_vec())]);
-    message(out, b'C', b"SELECT 1\0");
-}
-
-fn data_row(out: &mut Vec<u8>, columns: &[Option<Vec<u8>>]) {
-    let mut body = i16::try_from(columns.len()).unwrap().to_be_bytes().to_vec();
-    for column in columns {
-        value(&mut body, column.as_deref());
-    }
-    message(out, b'D', &body);
-}
-
-// PostgreSQL's binary array: one dimension, lower bound one, no NULL elements.
-fn array(element: u32, items: &[Option<Vec<u8>>]) -> Vec<u8> {
-    let mut body = 1_i32.to_be_bytes().to_vec();
-    body.extend_from_slice(&0_i32.to_be_bytes());
-    body.extend_from_slice(&element.to_be_bytes());
-    body.extend_from_slice(&i32::try_from(items.len()).unwrap().to_be_bytes());
-    body.extend_from_slice(&1_i32.to_be_bytes());
-    for item in items {
-        value(&mut body, item.as_deref());
-    }
-    body
-}
-
-fn value(body: &mut Vec<u8>, value: Option<&[u8]>) {
-    match value {
-        Some(bytes) => {
-            body.extend_from_slice(&i32::try_from(bytes.len()).unwrap().to_be_bytes());
-            body.extend_from_slice(bytes);
-        }
-        None => body.extend_from_slice(&(-1_i32).to_be_bytes()),
-    }
-}
-
-fn error(out: &mut Vec<u8>, severity: &str, code: &str) {
-    let mut body = Vec::new();
-    for (field, value) in [
-        (b'S', severity),
-        (b'V', severity),
-        (b'C', code),
-        (b'M', MARKER),
-    ] {
-        body.push(field);
-        body.extend_from_slice(value.as_bytes());
-        body.push(0);
-    }
-    body.push(0);
-    message(out, b'E', &body);
 }

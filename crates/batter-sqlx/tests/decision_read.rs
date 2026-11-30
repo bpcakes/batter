@@ -9,12 +9,16 @@
 //! closes without Terminate), and that the connection never returns to the pool
 //! (the pool holds nothing at once, and every read uses its own connection).
 //! `statement.rs` adds what reaches the wire as that statement, the refusal of
-//! drained query values before connecting, and an exact-clock deadline winning
-//! over a result already written to the socket. A pooled-query control on the
-//! same peer shows that a pool-return handshake would appear in the transcript.
+//! drained query values before connecting, that only acquisition precedes it,
+//! a text without a command, a row that waits for its command's acknowledgement
+//! or late error, and an exact-clock deadline winning over a result already
+//! written to the socket. A pooled-query control on the same peer shows that a
+//! pool-return handshake would appear in the transcript.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
+#[path = "decision_read/encode.rs"]
+mod encode;
 #[path = "decision_read/peer.rs"]
 mod peer;
 #[path = "decision_read/protocol.rs"]

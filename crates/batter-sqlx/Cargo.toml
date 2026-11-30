@@ -28,14 +28,13 @@ postgres-test-harness = { version = "0.2.0", git = "https://github.com/bpcakes/p
 batter-test-support = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 batter-core.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
 # The decision read owns a private SQLx executor. SQLx declares
-# `Executor::describe` only with sqlx-core's `offline` feature, and
-# sqlx-postgres's executor must agree, so both are fixed on here: otherwise the
-# trait's shape would depend on unrelated crates in the build graph. Neither
-# feature changes how a query runs.
-sqlx-core = { version = "0.9.0", default-features = false, features = ["offline"] }
-sqlx-postgres = { version = "0.9.0", default-features = false, features = ["offline"] }
+# `Executor::describe` only with sqlx-core's `offline` feature, and each driver's
+# executors must agree, so the trait's shape would otherwise depend on unrelated
+# crates in the build graph. SQLx's `macros` feature turns `offline` on for
+# sqlx-core and for every driver the build selects; enabling it on sqlx-core or
+# one driver alone breaks a consumer's other drivers. It changes no query.
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
 
 [dev-dependencies]
 tracing.workspace = true

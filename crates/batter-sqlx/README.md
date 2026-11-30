@@ -134,7 +134,14 @@ which executes every command in its text, so the read refuses it as
 reaches the connection only through the read's private SQLx executor, which
 supplies those arguments, so SQLx sends it through the extended query
 protocol, whose Parse admits one command (PostgreSQL refuses more with SQLSTATE
-42601 before running any). The read adds no `BEGIN`, savepoint or validation
+42601 before running any). That executor accepts a result only after PostgreSQL
+reports a completed command: a text with none (empty, `;` or only a comment)
+gets EmptyQueryResponse, which SQLx ignores, and the read reports
+`PgDecisionError::NoCommand` instead of an empty result that would look like a
+negative decision. It always prepares a named statement, which ends with the
+retired session, because SQLx's catalog lookups for custom types it has not
+cached run between Parse and Bind on a new connection as simple queries, which
+destroy an unnamed statement. The read adds no `BEGIN`, savepoint or validation
 statement. In the poll that observes the result, the connection is detached and
 dropped for every outcome: it never returns to the pool, no normalization
 handshake runs and nothing is awaited after the result. Before every poll of
@@ -142,9 +149,10 @@ its work the read checks the exact clock and cancellation, so a deadline or
 cancellation present when a poll begins wins over a result not yet read, even
 within the timer's millisecond rounding; a result observed by a poll that began
 in time is returned. `PgDecisionError` separates `ArgumentsTaken` and
-`Acquisition` (never sent), `Interrupted` with its reason and `PgDecisionStage`
-(`Acquisition`: never sent; `Statement`: may have run and, for a write,
-committed) and the native `Statement` failure, all with fixed diagnostics.
+`Acquisition` (never sent), `NoCommand` (sent, nothing ran), `Interrupted` with
+its reason and `PgDecisionStage` (`Acquisition`: never sent; `Statement`: may
+have run and, for a write, committed) and the native `Statement` failure, all
+with fixed diagnostics.
 
 The command's own transaction semantics stay with the application. An ordinary
 query or DML statement runs in its own implicit transaction, which ends at the
@@ -167,7 +175,8 @@ one physical connection, so it is not for hot read paths. Retirement does not
 cancel a statement the server is still running. `tests/decision_read.rs`
 records wire transcripts with a scripted protocol peer that answers the
 profile's statements; the live PostgreSQL cases, including a raw transaction
-abandoned on the pool before a decision and drained two-command values, are in
+abandoned on the pool before a decision, drained two-command values, texts
+without a command and custom result types on new connections, are in
 `tests/atomic_live/decision_{read,table}.rs`.
 
 ### Future size and composition depth
@@ -796,7 +805,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 69-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 71-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.

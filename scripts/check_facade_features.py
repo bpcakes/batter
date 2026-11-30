@@ -733,6 +733,31 @@ def declared_features(metadata: dict) -> None:
         )
 
 
+# SQLx declares `Executor::describe` only with its `offline` feature, and each
+# driver's executors must agree. batter-sqlx implements a private executor, so it
+# must turn `offline` on through SQLx's own `macros` feature, which enables it for
+# sqlx-core and every driver a build selects. A direct dependency on an internal
+# SQLx crate would enable it for that crate alone: a consumer selecting another
+# driver without SQLx macros then fails to compile inside that driver.
+SQLX_INTERNAL_CRATES = {"sqlx-core", "sqlx-macros", "sqlx-macros-core", "sqlx-mysql",
+                        "sqlx-postgres", "sqlx-sqlite"}
+
+
+def declared_sqlx_offline(metadata: dict) -> None:
+    packages = [package for package in metadata["packages"] if package["name"] == "batter-sqlx"]
+    if len(packages) != 1:
+        raise RuntimeError("expected exactly one batter-sqlx package")
+    normal = [dependency for dependency in packages[0]["dependencies"] if dependency["kind"] is None]
+    internal = sorted(dependency["name"] for dependency in normal
+                      if dependency["name"] in SQLX_INTERNAL_CRATES)
+    if internal:
+        raise RuntimeError(f"batter-sqlx must reach SQLx only through the sqlx crate: {internal}")
+    sqlx = [dependency for dependency in normal if dependency["name"] == "sqlx"]
+    if len(sqlx) != 1 or "macros" not in sqlx[0]["features"]:
+        raise RuntimeError("batter-sqlx must select sqlx's macros feature, which turns on "
+                           "offline for every driver a build selects")
+
+
 def internal_batter_crate_roots(metadata: dict) -> tuple[str, ...]:
     """Return Rust crate roots for facade implementation dependencies."""
     packages = [package for package in metadata["packages"] if package["name"] == "batter"]
@@ -799,6 +824,7 @@ def main() -> int:
     ))
     target = consumer_target(baseline, rustc_info)
     declared_features(baseline)
+    declared_sqlx_offline(baseline)
     internal_roots = internal_batter_crate_roots(baseline)
     check_facade_import_detector(internal_roots)
     check_facade_example_imports(internal_roots)

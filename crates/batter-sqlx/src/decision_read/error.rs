@@ -64,6 +64,9 @@ pub enum PgDecisionStage {
 ///     Err(PgDecisionError::Interrupted { stage: PgDecisionStage::Statement, .. }) => {
 ///         // It may have run, and a write may have committed: there is no decision.
 ///     }
+///     Err(PgDecisionError::NoCommand) => {
+///         // The text held no SQL command; nothing ran and there is no decision.
+///     }
 ///     Err(PgDecisionError::Statement(failure)) => {
 ///         // Trusted code may inspect failure.native(); class() never authorizes replay.
 ///         let _ = failure.class();
@@ -83,6 +86,11 @@ pub enum PgDecisionError {
     /// acquire timeout, which is also what a profiled pool's repeatedly failing
     /// session setup produces.
     Acquisition(SqlxFailure),
+    /// The statement's text held no SQL command (for example it was empty or
+    /// only a comment): PostgreSQL answered with EmptyQueryResponse instead of
+    /// completing a command, so nothing ran. An empty result is not reported
+    /// for it, since that would look like a genuine negative decision.
+    NoCommand,
     /// Cancellation or the deadline stopped the read before it observed a result.
     Interrupted {
         /// Which of the two stopped it.
@@ -115,6 +123,9 @@ impl fmt::Display for PgDecisionError {
                 "PostgreSQL decision read refused a query without bind arguments; nothing was sent",
             ),
             Self::Acquisition(_) => f.write_str("PostgreSQL decision read acquired no connection"),
+            Self::NoCommand => {
+                f.write_str("PostgreSQL decision statement held no command; nothing ran")
+            }
             Self::Interrupted { reason, stage } => {
                 let reason = match reason {
                     Interruption::Cancelled => "cancelled",
@@ -135,7 +146,7 @@ impl Error for PgDecisionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Acquisition(failure) | Self::Statement(failure) => Some(failure),
-            Self::ArgumentsTaken | Self::Interrupted { .. } => None,
+            Self::ArgumentsTaken | Self::NoCommand | Self::Interrupted { .. } => None,
         }
     }
 }

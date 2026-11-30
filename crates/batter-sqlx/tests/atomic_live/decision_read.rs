@@ -16,7 +16,7 @@ use batter_sqlx::{
     PgSessionTimeouts, pool_in,
 };
 use sqlx::{
-    PgConnection, Row,
+    PgConnection, PgPool, Row,
     postgres::{PgPoolOptions, PgRow},
 };
 use std::{
@@ -194,6 +194,14 @@ pub(super) async fn close(cleanup: CleanupStack) -> Result {
     require!(cleanup.close(budget).await.is_success(), "pool cleanup")
 }
 
+/// The statements SQLx logs while acquiring a new connection from `pool`; the
+/// connection is detached afterwards, so no release hook runs.
+async fn acquisition(pool: &PgPool) -> Result<Vec<String>> {
+    let (connection, executed) = statements(bounded(pool.acquire())).await;
+    drop(connection??.detach());
+    Ok(executed)
+}
+
 /// The decision was the last statement SQLx executed, and the only time it ran;
 /// whatever precedes it is the profiled pool's acquisition work.
 fn decided_last(executed: &[String], sql: &str) -> bool {
@@ -238,7 +246,7 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
         let failing = "SELECT 1 / 0";
         let (failed, executed) =
             statements(read()?.fetch_one(sqlx::query_scalar::<_, i32>(failing))).await;
-        let failed = failed.unwrap_err();
+        let failed = failed.err().ok_or("a failing decision returned a result")?;
         require!(
             code(&failed).as_deref() == Some("22012"),
             "native cause retained"
@@ -252,7 +260,8 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
         let two = read()?
             .execute(sqlx::query("SELECT 1; SELECT 2"))
             .await
-            .unwrap_err();
+            .err()
+            .ok_or("two commands returned a result")?;
         require!(
             code(&two).as_deref() == Some("42601"),
             "one command per statement"
@@ -294,6 +303,8 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
     let login = fixture.pool.connect_options().get_username().to_owned();
     let body = async {
         let owner = OperationOwner::new(Duration::from_secs(30))?;
+        // Control: what acquiring a new profiled connection alone executes.
+        let acquired = acquisition(database.pool()).await?;
         let observe = "SELECT pg_backend_pid(), current_user::text, current_schema()::text, \
             current_setting('statement_timeout'), current_setting('app.decision')";
         let read = PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.profile")?;
@@ -309,8 +320,9 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
             "the statement ran under the verified profile"
         )?;
         require!(
-            decided_last(&executed, observe),
-            "profile setup precedes the decision; nothing follows it"
+            matches!(executed.split_last(), Some((last, before))
+                if last == observe && before == acquired.as_slice()),
+            "only acquisition precedes the decision; nothing follows it"
         )?;
         require!(
             database.pool().size() == 0,
@@ -349,7 +361,10 @@ async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
         );
         require!(futures_util::poll!(&mut waiting).is_pending(), "acquisition waits")?;
         owner.cancel();
-        let error = waiting.await.unwrap_err();
+        let error = waiting
+            .await
+            .err()
+            .ok_or("an interrupted acquisition returned a result")?;
         require!(
             matches!(error, PgDecisionError::Interrupted { reason: Interruption::Cancelled, stage: PgDecisionStage::Acquisition }),
             "interrupted while acquiring"
@@ -367,13 +382,17 @@ async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
                     .execute(sqlx::query(LOCK).bind(fixture.key)),
             );
             let pid = tokio::select! {
-                result = &mut blocked => panic!("the decision did not block: {result:?}"),
-                pid = waiting_backend(&mut fixture.observer, fixture.key, &fixture.retired) => pid?,
+                _ = &mut blocked => None,
+                pid = waiting_backend(&mut fixture.observer, fixture.key, &fixture.retired) => Some(pid?),
             };
+            let pid = pid.ok_or("the decision did not block on the lock")?;
             if reason == Interruption::Cancelled {
                 owner.cancel();
             }
-            let error = blocked.await.unwrap_err();
+            let error = blocked
+                .await
+                .err()
+                .ok_or("an interrupted statement returned a result")?;
             require!(
                 matches!(error, PgDecisionError::Interrupted { reason: actual, stage: PgDecisionStage::Statement } if actual == reason),
                 "interrupted during the statement"

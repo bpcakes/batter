@@ -1867,13 +1867,19 @@ because SQLx would run it through the simple query protocol, which executes
 every command in its text. Every other value reaches the connection only
 through the read's private executor, which supplies those arguments, so SQLx
 uses the extended query protocol, whose Parse admits one SQL command. The
+executor returns a result only after PostgreSQL reported a completed command; a
+text without one gets EmptyQueryResponse and becomes `NoCommand` rather than an
+empty result. It always prepares a named statement, since SQLx's catalog
+lookups for uncached result types run as simple queries between Parse and Bind
+and destroy an unnamed one. The
 consuming fetch method retires the connection in the poll that observes the
 result, for every outcome: no pool return, no normalization handshake and no
 await after the result. The read checks the exact clock and cancellation before
 every poll of its work: an interruption present when a poll begins wins over an
 unread result, even within the timer's millisecond rounding, and a result
 observed by a poll that began in time is returned. `PgDecisionError` keeps the
-refused value, acquisition failure, interruption with its `PgDecisionStage`
+refused value, acquisition failure, a text without a command, interruption with
+its `PgDecisionStage`
 (never sent, or may have run and, for a write, committed) and the native
 statement failure apart, with fixed diagnostics. Autocommit is PostgreSQL's
 behaviour for an ordinary query or DML statement, whose implicit transaction

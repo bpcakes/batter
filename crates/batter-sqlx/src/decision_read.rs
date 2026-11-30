@@ -12,7 +12,7 @@ use batter_core::{
     ConfigurationError,
     operation::{Interruption, OperationContext, OperationError},
 };
-use prepared::Prepared;
+use prepared::{Completion, Prepared};
 use sqlx::postgres::PgQueryResult;
 use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration};
 
@@ -35,7 +35,11 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   value reaches the connection only through the read's own SQLx executor,
 ///   which hands SQLx the statement with those arguments; SQLx can then only use
 ///   the extended protocol, whose Parse admits one command (PostgreSQL refuses
-///   more with SQLSTATE 42601 before running any).
+///   more with SQLSTATE 42601 before running any). The executor accepts a result
+///   only after PostgreSQL reported a completed command: a text with none, such
+///   as an empty one or only a comment, gets EmptyQueryResponse instead, and the
+///   read reports [`PgDecisionError::NoCommand`] rather than an empty result. It
+///   always prepares a named statement, which ends with the retired session.
 /// - **A known start state.** It acquires only through the profiled pool,
 ///   whose library-owned SQLx hooks control every way a session reaches it (its
 ///   constructors replace any caller hooks). A new connection runs
@@ -52,8 +56,11 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 /// - **Nothing of its own around the statement.** It adds no `BEGIN`,
 ///   savepoint or validation statement. Acquisition (the pool's reset and
 ///   profile checks, SQLx's idle-connection ping when enabled) and SQLx's own
-///   preparation of the statement, including catalog lookups for custom types
-///   it has not cached, precede it.
+///   preparation of the statement precede it. That preparation includes catalog
+///   lookups for custom types SQLx has not cached: separate statements SQLx
+///   builds from the application's static type declarations, which on a new
+///   connection run between Parse and Bind and would destroy an unnamed
+///   statement.
 /// - **Retirement, with no await after the result.** In the poll that observes
 ///   the statement's result, the connection is detached from the pool and
 ///   dropped, and the result is returned. The connection never returns to the
@@ -90,11 +97,12 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   sending a value that carries arguments through Parse, Bind and Execute; the
 ///   start state on SQLx running the profiled pool's hooks on every path to
 ///   acquisition; an `Ok` that follows the server's acknowledgement on SQLx
-///   reading the statement's response through ReadyForQuery before returning a
-///   result; and retirement on `PoolConnection::detach` releasing the
-///   connection at once and its drop closing the socket without a message. The
-///   crate's wire-transcript and live tests observe each on the locked SQLx
-///   version.
+///   ending the statement's response stream at ReadyForQuery, which the read
+///   drains before it returns a row; the completed-command check on SQLx
+///   yielding a query result only for CommandComplete; and retirement on
+///   `PoolConnection::detach` releasing the connection at once and its drop
+///   closing the socket without a message. The crate's wire-transcript and live
+///   tests observe each on the locked SQLx version.
 ///
 /// It does not give:
 ///
@@ -326,6 +334,9 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
     // the statement, then Statement. No other transition exists.
     let reached = Mutex::new(PgDecisionStage::Acquisition);
     let progress = &reached;
+    // What the statement's response showed; the executor moves it once.
+    let completion = Mutex::new(Completion::Pending);
+    let response = &completion;
     let boundary = context
         .run_resolved(
             operation,
@@ -350,12 +361,19 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
                     };
                     // Nothing yields between this transition and the statement's first poll.
                     *progress.lock().expect("private decision stage") = PgDecisionStage::Statement;
-                    let executor = Prepared::new(lease.connection_mut(), arguments);
+                    let executor = Prepared::new(lease.connection_mut(), arguments, response);
                     let outcome = call.call_with(query, executor).await;
                     // Retire in the poll that observed the outcome: detach and drop the
                     // connection without awaiting anything, then return the outcome.
                     drop(lease);
-                    outcome.map_err(Native::Statement)
+                    outcome.map_err(|error| {
+                        match *response.lock().expect("private decision completion") {
+                            Completion::Empty => Native::NoCommand,
+                            Completion::Pending | Completion::Completed | Completion::Failed => {
+                                Native::Statement(error)
+                            }
+                        }
+                    })
                 });
                 // The boundary's own timer fires on a rounded millisecond tick.
                 // Checking the exact clock before each poll lets an elapsed
@@ -380,6 +398,7 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
         .await;
     boundary.map_err(|error| match error {
         OperationError::Failed(Native::ArgumentsTaken) => PgDecisionError::ArgumentsTaken,
+        OperationError::Failed(Native::NoCommand) => PgDecisionError::NoCommand,
         OperationError::Failed(Native::Acquisition(error)) => {
             PgDecisionError::Acquisition(error.into())
         }
@@ -393,10 +412,12 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
     })
 }
 
-// A native outcome without a result: refused before acquiring, or a SQLx error.
+// A native outcome without a result: refused before acquiring, a response
+// without a command, or a SQLx error.
 enum Native {
     ArgumentsTaken,
     Acquisition(sqlx::Error),
+    NoCommand,
     Statement(sqlx::Error),
 }
 

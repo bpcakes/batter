@@ -27,8 +27,9 @@ PostgreSQL 18 is the minimum supported server.
   explicit `PgDecisionStage`/`PgDecisionError` outcome (`error.rs`).
   `prepared.rs` is the private SQLx executor that resupplies the arguments the
   read took before acquiring, so the statement always uses the extended
-  protocol. It reuses the pooled fetch shapes and `PgLease`'s retire-on-drop
-  disposition.
+  protocol and a named statement, and that turns a response without a completed
+  command into `NoCommand`. It reuses the pooled fetch shapes and `PgLease`'s
+  retire-on-drop disposition.
 - `src/session.rs`: low-level opaque session execution; no public transaction-start authority.
 - `src/atomic.rs`, `src/atomic/`: owned READ COMMITTED scopes, XID continuity,
   savepoint recovery and terminal completion evidence.
@@ -41,7 +42,7 @@ PostgreSQL 18 is the minimum supported server.
   serving-authority inspection; validated policy construction and canonical
   limits are in the README.
 - `tests/postgres_live.rs`: explicitly selected external-database contracts.
-- `tests/decision_read.rs`, `tests/decision_read/{peer,protocol,statement}.rs`:
+- `tests/decision_read.rs`, `tests/decision_read/{encode,peer,protocol,statement}.rs`:
   offline wire transcripts of decision reads from a scripted protocol peer that
   answers the profile's reset, settings and verification statements by their
   exact text; live cases are in `tests/atomic_live/decision_{read,table}.rs`.
@@ -110,9 +111,13 @@ cleanup await or a second statement to it; its private stage moves from
 Acquisition to Statement only immediately before the statement's first poll.
 It takes the value's arguments before acquiring and refuses a value without
 them; the statement reaches SQLx only through its private executor, whose
-`Execute` value never reports absent arguments. Never pass the value straight
-to a connection or let SQLx choose the simple protocol for it. It checks the
-exact clock and cancellation before every poll of its work.
+`Execute` value never reports absent arguments and always names its statement.
+The executor returns a result only after a completed command, reading the whole
+response first. Never pass the value straight to a connection or let SQLx choose
+the simple protocol or an unnamed statement for it. It checks the exact clock and
+cancellation before every poll of its work. The executor needs SQLx's `offline`
+feature, which this crate selects only through SQLx's `macros` feature; never add
+a direct dependency on sqlx-core or a SQLx driver crate to enable it.
 Canonical entry points (`PgLease::acquire`, `PgQueryHandle` helpers,
 `PgDecisionRead` fetch methods, every `run_atomic*`) heap-allocate their whole
 operation exactly once on first poll;

@@ -22,20 +22,27 @@ contracts, capability facts and validation history.
   `sqlx::Execute::take_arguments`, which SQLx would run through the simple
   query protocol, where one text can carry several commands. Every other value
   reaches the connection only through the read's private executor, so SQLx
-  uses the extended protocol, which admits one command. The read checks the
-  exact clock and cancellation before every poll of its work. `PgDecisionError`
-  separates the refused value (`ArgumentsTaken`), acquisition failure,
-  interruption with its `PgDecisionStage` and the native statement failure.
+  uses the extended protocol, which admits one command, and as a named
+  statement. The executor returns a result only after PostgreSQL reported a
+  completed command, so a text without one is `NoCommand`, not an empty
+  result. The read checks the exact clock and cancellation before every poll
+  of its work. `PgDecisionError` separates the refused value
+  (`ArgumentsTaken`), acquisition failure, a text without a command
+  (`NoCommand`), interruption with its `PgDecisionStage` and the native
+  statement failure.
   An ordinary query or DML statement autocommits; `BEGIN`, `START
   TRANSACTION`, `CALL` and `DO` are application misuse that the read cannot
   observe. Additive: no existing item changes.
-- **Breaking:** `batter-sqlx` enables the `offline` feature of `sqlx-core` and
-  `sqlx-postgres` (`batter-0naj.3`), as SQLx's default `macros` feature already
-  does, because the decision read implements `sqlx::Executor`. With that
-  feature SQLx declares `Executor::describe` without a default body, so a
-  crate that implements `sqlx::Executor` itself, in a build that previously
-  lacked SQLx macros, stops compiling until it adds the method. No Batter item
-  changes.
+- **Breaking:** `batter-sqlx` selects SQLx's `macros` feature
+  (`batter-0naj.3`), because the decision read implements `sqlx::Executor`,
+  whose `describe` method SQLx declares only with its `offline` feature. The
+  `macros` feature turns `offline` on for sqlx-core and for every SQLx driver
+  the build selects, so a consumer's other drivers keep compiling; enabling it
+  on sqlx-core and sqlx-postgres alone broke a macro-free build that also
+  selected another driver. With `offline`, `Executor::describe` has no default
+  body, so a crate that implements `sqlx::Executor` itself, in a build that
+  previously lacked SQLx macros, stops compiling until it adds the method. No
+  Batter item changes.
 
   ```rust
   // Before: `impl<'c> sqlx::Executor<'c> for Wrapped<'c>` without `describe`.
