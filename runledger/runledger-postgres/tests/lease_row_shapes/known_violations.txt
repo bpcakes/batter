@@ -1,0 +1,87 @@
+# Known lease row-shape violations recorded at commit d5a44143.
+#
+# The lease_row_shapes harness passes only when the set of violating cells
+# equals exactly this list. A passing run therefore means "no new findings";
+# it does NOT mean "no findings". Each line is a cell the harness oracle
+# rejects; .claude/skills/verify-runledger-lease-handoff/SKILL.md says which
+# trace to a documented contract and which extend the oracle beyond any
+# stated promise (an owner decision, not yet a finding).
+#
+# Format, one violating cell per line:
+#   <entry point (variant, limit)> | <factor> | <value class> | <failed clause keys joined by +>
+# When a change fixes a cell, remove its line in the same change; until then
+# the harness fails and lists it as FIXED. A NEW line is a new finding:
+# investigate it before recording it here.
+
+claim_jobs(limit=1) | attempt+started_at=past (pair) | max | leased_attempt_above_max
+claim_jobs(limit=1) | attempt+started_at=past (pair) | max+1 | leased_attempt_above_max
+claim_jobs(limit=1) | attempt+started_at=past (pair) | i32::MAX | batch_query["internal","db.query_failed","22003",null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=1) | attempt+started_at=past (pair) | i32::MAX (max_attempts=i32::MAX) | batch_query["internal","db.query_failed","22003",null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=1) | next_run_at | 'infinity' | silently_skipped_malformed
+claim_jobs(limit=1) | next_run_at | year 270000 | silently_skipped_malformed
+claim_jobs(limit=1) | job_attempts(attempt+1) (extra) | DIRECT unstarted | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=1) | job_attempts(attempt+1) (extra) | DIRECT started | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=1) | job_attempts(attempt+1) (extra) | WORKER_PRESTART unstarted | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=1) | job_attempts(attempt+1) (extra) | WORKER_PRESTART started | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=1) | stage | unknown | batch_query["internal","job.invalid_stage",null,null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=16) | attempt+started_at=past (pair) | max | leased_attempt_above_max
+claim_jobs(limit=16) | attempt+started_at=past (pair) | max+1 | leased_attempt_above_max
+claim_jobs(limit=16) | attempt+started_at=past (pair) | i32::MAX | batch_query["internal","db.query_failed","22003",null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=16) | attempt+started_at=past (pair) | i32::MAX (max_attempts=i32::MAX) | batch_query["internal","db.query_failed","22003",null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=16) | next_run_at | 'infinity' | silently_skipped_malformed
+claim_jobs(limit=16) | next_run_at | year 270000 | silently_skipped_malformed
+claim_jobs(limit=16) | job_attempts(attempt+1) (extra) | DIRECT unstarted | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=16) | job_attempts(attempt+1) (extra) | DIRECT started | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=16) | job_attempts(attempt+1) (extra) | WORKER_PRESTART unstarted | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=16) | job_attempts(attempt+1) (extra) | WORKER_PRESTART started | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_jobs(limit=16) | stage | unknown | batch_query["internal","job.invalid_stage",null,null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=1) | attempt+started_at=past (pair) | max | leased_attempt_above_max
+claim_prestart_jobs(limit=1) | attempt+started_at=past (pair) | max+1 | leased_attempt_above_max
+claim_prestart_jobs(limit=1) | attempt+started_at=past (pair) | i32::MAX | batch_query["internal","db.query_failed","22003",null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=1) | attempt+started_at=past (pair) | i32::MAX (max_attempts=i32::MAX) | batch_query["internal","db.query_failed","22003",null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=1) | next_run_at | 'infinity' | silently_skipped_malformed
+claim_prestart_jobs(limit=1) | next_run_at | year 270000 | silently_skipped_malformed
+claim_prestart_jobs(limit=1) | job_attempts(attempt+1) (extra) | DIRECT unstarted | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=1) | job_attempts(attempt+1) (extra) | DIRECT started | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=1) | job_attempts(attempt+1) (extra) | WORKER_PRESTART unstarted | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=1) | job_attempts(attempt+1) (extra) | WORKER_PRESTART started | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=1) | stage | unknown | batch_query["internal","job.invalid_stage",null,null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=16) | attempt+started_at=past (pair) | max | leased_attempt_above_max
+claim_prestart_jobs(limit=16) | attempt+started_at=past (pair) | max+1 | leased_attempt_above_max
+claim_prestart_jobs(limit=16) | attempt+started_at=past (pair) | i32::MAX | batch_query["internal","db.query_failed","22003",null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=16) | attempt+started_at=past (pair) | i32::MAX (max_attempts=i32::MAX) | batch_query["internal","db.query_failed","22003",null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=16) | next_run_at | 'infinity' | silently_skipped_malformed
+claim_prestart_jobs(limit=16) | next_run_at | year 270000 | silently_skipped_malformed
+claim_prestart_jobs(limit=16) | job_attempts(attempt+1) (extra) | DIRECT unstarted | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=16) | job_attempts(attempt+1) (extra) | DIRECT started | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=16) | job_attempts(attempt+1) (extra) | WORKER_PRESTART unstarted | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=16) | job_attempts(attempt+1) (extra) | WORKER_PRESTART started | batch_query["conflict","db.unique_violation","23505","uq_job_attempts_job_run_attempt",null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+claim_prestart_jobs(limit=16) | stage | unknown | batch_query["internal","job.invalid_stage",null,null,null,null]+companion_blocked_by_batch_error+malformed_claim_consumed_slot
+reaper(limit=1) | next_run_at | finite future | silently_skipped_well_formed
+reaper(limit=1) | next_run_at | 'infinity' | silently_skipped_malformed
+reaper(limit=1) | next_run_at | year 270000 | silently_skipped_malformed
+reaper(limit=1) | lease_expires_at | NULL | silently_skipped_malformed
+reaper(limit=1) | lease_expires_at | 'infinity' | silently_skipped_malformed
+reaper(limit=1) | lease_expires_at | year 270000 | silently_skipped_malformed
+reaper(limit=16) | next_run_at | finite future | silently_skipped_well_formed
+reaper(limit=16) | next_run_at | 'infinity' | silently_skipped_malformed
+reaper(limit=16) | next_run_at | year 270000 | silently_skipped_malformed
+reaper(limit=16) | lease_expires_at | NULL | silently_skipped_malformed
+reaper(limit=16) | lease_expires_at | 'infinity' | silently_skipped_malformed
+reaper(limit=16) | lease_expires_at | year 270000 | silently_skipped_malformed
+release_unstarted_job_claim | lease_expires_at | finite past | mutated_not_eligible
+heartbeat_job_for_lease | attempt | max+1 | leased_attempt_above_max
+heartbeat_job_for_lease | attempt | i32::MAX | leased_attempt_above_max
+heartbeat_job_for_lease | next_run_at | 'infinity' | mutated_into_undecodable
+heartbeat_job_for_lease | next_run_at | '-infinity' | mutated_into_undecodable
+heartbeat_job_for_lease | next_run_at | year 270000 | mutated_into_undecodable
+heartbeat_job_for_lease | started_at | NULL | mutated_into_undecodable
+heartbeat_job_for_lease | started_at | 'infinity' | mutated_into_undecodable
+heartbeat_job_for_lease | started_at | '-infinity' | mutated_into_undecodable
+heartbeat_job_for_lease | started_at | year 270000 | mutated_into_undecodable
+heartbeat_job_for_lease | finished_at | finite past | mutated_into_undecodable
+heartbeat_job_for_lease | finished_at | finite future | mutated_into_undecodable
+heartbeat_job_for_lease | finished_at | 'infinity' | mutated_into_undecodable
+heartbeat_job_for_lease | finished_at | '-infinity' | mutated_into_undecodable
+heartbeat_job_for_lease | finished_at | year 270000 | mutated_into_undecodable
+heartbeat_job_for_lease | stage | unknown | mutated_into_undecodable

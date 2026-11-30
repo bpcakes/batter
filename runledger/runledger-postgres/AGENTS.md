@@ -62,6 +62,10 @@ PostgreSQL persistence for durable execution: queue lifecycle, workflow DAG stat
   (`QueryErrorCategory::Validation`, `"job.invalid_worker_id"`), and exclude
   malformed `PENDING` candidates from claim slots and resource claims while
   logging bounded sanitized warnings before mutation.
+- Before and after changing claim, worker lease writes, unstarted-claim release,
+  the reaper or lease decoding, follow the project skill
+  `.claude/skills/verify-runledger-lease-handoff/SKILL.md`. It holds a TLA+ model
+  and a live row-shape harness, and records the known findings and covered code.
 - Reaper and unstarted-claim release started/unstarted classification share one
   exhaustive `AttemptExecution::decode` in `jobs/queue/attempts.rs`, rejecting
   missing `job_attempts` rows (`JobLeaseDecodeError::MissingAttemptRow`) and
