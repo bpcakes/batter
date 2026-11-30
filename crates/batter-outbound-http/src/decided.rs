@@ -57,16 +57,31 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 /// | `AllowedUnsent` | Returned [`Verdict::Allow`], then the exchange had stopped or the connection had ended | Never handed off |
 /// | `Handed` | Returned [`Verdict::Allow`] | Handed to the connection: [`Handed::Unknown`] or [`Handed::Responded`] |
 ///
-/// The enum is exhaustive and must be used, like [`crate::Exchange`]. The
-/// evidence of the first, second and fourth variants is package-constructed
-/// and not `Clone`, so code that wraps an exchange cannot turn an
-/// interruption into proof that a request was unsent, and no variant can hold
-/// evidence of another state:
+/// The enum is exhaustive and must be used, like [`crate::Exchange`]. Every
+/// variant for which [`DecidedExchange::proves_unsent`] holds carries evidence
+/// that only this package constructs and that is not `Clone`: `NotAsked`'s
+/// [`NotStarted`] or [`NotDispatched`], [`Undecided`], [`Refused`] and
+/// [`AllowedUnsent`]. Code that wraps an exchange therefore cannot turn an
+/// interruption, or a value of its own, into proof that a request was unsent,
+/// and no variant can hold evidence of another state:
 ///
 /// ```compile_fail,E0451
 /// use batter_outbound_http::{DecidedExchange, StartRefusal, Undecided};
 /// let forged: DecidedExchange<(), ()> =
 ///     DecidedExchange::Undecided(Undecided { reason: StartRefusal::Cancelled });
+/// ```
+///
+/// ```compile_fail,E0451
+/// use batter_outbound_http::{DecidedExchange, Refused};
+/// // A wrapper cannot claim a refusal that this package never observed.
+/// let forged: DecidedExchange<(), &str> =
+///     DecidedExchange::Refused("revoked", Refused { _sealed: () });
+/// ```
+///
+/// ```compile_fail,E0061
+/// use batter_outbound_http::DecidedExchange;
+/// // The refusal value alone is not evidence.
+/// let forged: DecidedExchange<(), &str> = DecidedExchange::Refused("revoked");
 /// ```
 ///
 /// ```compile_fail,E0451
@@ -99,6 +114,13 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 /// }
 /// ```
 ///
+/// ```compile_fail,E0599
+/// use batter_outbound_http::Refused;
+/// fn twice(evidence: Refused) -> (Refused, Refused) {
+///     (evidence.clone(), evidence)
+/// }
+/// ```
+///
 /// `Debug` shows the variant and the package's evidence, never `A`, `R`, URLs,
 /// header values or bodies.
 ///
@@ -113,7 +135,7 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 ///         // Nothing of this attempt was handed off.
 ///         DecidedExchange::NotAsked(_)
 ///         | DecidedExchange::Undecided(_)
-///         | DecidedExchange::Refused(_)
+///         | DecidedExchange::Refused(..)
 ///         | DecidedExchange::AllowedUnsent(..) => Fence::Released,
 ///         // The provider may have acted, or still may.
 ///         DecidedExchange::Handed(_, Handed::Unknown(_)) => Fence::Held,
@@ -140,8 +162,8 @@ pub enum DecidedExchange<A, R> {
     /// exchange deadline arrived. Its future was dropped; nothing was handed
     /// off. Whatever it did before then is the application's to settle.
     Undecided(Undecided),
-    /// The decision refused. Nothing was handed off.
-    Refused(R),
+    /// The decision refused with its value. Nothing was handed off.
+    Refused(R, Refused),
     /// The decision allowed the request, but the exchange had stopped or the
     /// connection had ended when the verdict arrived. Nothing was handed off.
     AllowedUnsent(A, AllowedUnsent),
@@ -178,7 +200,7 @@ impl<A, R> DecidedExchange<A, R> {
                 StartRefusal::DeadlineTooClose => "undecided.deadline",
                 StartRefusal::Cancelled => "undecided.cancelled",
             },
-            Self::Refused(_) => "refused",
+            Self::Refused(..) => "refused",
             Self::AllowedUnsent(_, unsent) => match unsent.reason {
                 UnsentReason::DeadlineTooClose => "allowed_unsent.deadline",
                 UnsentReason::Cancelled => "allowed_unsent.cancelled",
@@ -207,7 +229,11 @@ impl<A, R> fmt::Debug for DecidedExchange<A, R> {
             Self::Undecided(evidence) => {
                 formatter.debug_tuple("Undecided").field(evidence).finish()
             }
-            Self::Refused(_) => formatter.debug_tuple("Refused").field(&Elided).finish(),
+            Self::Refused(_, evidence) => formatter
+                .debug_tuple("Refused")
+                .field(&Elided)
+                .field(evidence)
+                .finish(),
             Self::AllowedUnsent(_, evidence) => formatter
                 .debug_tuple("AllowedUnsent")
                 .field(&Elided)
@@ -284,6 +310,46 @@ impl Undecided {
     /// the exchange deadline passed.
     pub fn reason(&self) -> StartRefusal {
         self.reason
+    }
+}
+
+/// Evidence that the decision refused, so nothing was handed off. The refusal
+/// value is the application's, the first field of
+/// [`DecidedExchange::Refused`]; this second field is what proves the refusal
+/// came from a decision this package asked.
+///
+/// Only this package constructs it, and it is not `Clone`. `Debug` shows only
+/// its name.
+///
+/// ```
+/// use batter_outbound_http::DecidedExchange;
+///
+/// // The refusal value is reachable by value and by reference.
+/// fn refusal<A, R>(outcome: DecidedExchange<A, R>) -> Option<R> {
+///     match outcome {
+///         DecidedExchange::Refused(refusal, _evidence) => Some(refusal),
+///         _ => None,
+///     }
+/// }
+/// fn is_refusal<A, R: PartialEq>(outcome: &DecidedExchange<A, R>, expected: &R) -> bool {
+///     matches!(outcome, DecidedExchange::Refused(refusal, _) if refusal == expected)
+/// }
+/// # let _ = (refusal::<(), ()>, is_refusal::<(), ()>);
+/// ```
+#[derive(PartialEq, Eq)]
+pub struct Refused {
+    _sealed: (),
+}
+
+impl Refused {
+    pub(crate) fn new() -> Self {
+        Self { _sealed: () }
+    }
+}
+
+impl fmt::Debug for Refused {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Refused")
     }
 }
 

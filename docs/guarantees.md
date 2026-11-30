@@ -510,16 +510,18 @@ changes, dispatch fences and reconciliation stay with the application.
 | --- | --- |
 | `NotAsked` | The decision was never invoked: the `NotStarted` or `NotDispatched` evidence above. |
 | `Undecided` | The decision was pending at cancellation or the exchange deadline and was dropped. Nothing was handed off. |
-| `Refused` | The decision refused. Nothing was handed off. |
+| `Refused` | The decision refused; its value comes back with package evidence. Nothing was handed off. |
 | `AllowedUnsent` | The decision allowed, then the gate had stopped or the connection had ended. Nothing was handed off. |
 | `Handed` | Handed off, followed by `Unknown` or `Responded` evidence exactly as for `send`. |
 
 `DecidedExchange` is exhaustive and must-use, with eighteen stable labels.
 `proves_unsent()` holds for every variant but `Handed`, from the owned fact
-that `send_request` was never called, never from a hyper error. `Undecided`
-and `AllowedUnsent` evidence is opaque, non-Clone and package-constructed, and
-no variant can hold another state's evidence. `Exchange` and its twelve labels
-are unchanged.
+that `send_request` was never called, never from a hyper error. Each of those
+variants carries opaque, non-Clone, package-constructed evidence (`NotStarted`
+or `NotDispatched`, `Undecided`, `Refused`, `AllowedUnsent`), so a wrapper
+cannot fabricate one, not even from a refusal value of its own, and no variant
+can hold another state's evidence. `Exchange` and its twelve labels are
+unchanged.
 
 Executable evidence lives in the package's preparation, before-head, body,
 operation, wire, redaction, ClientHello and Linux trust-store targets, and the

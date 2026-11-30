@@ -358,7 +358,7 @@ impl PreparedRequest {
     /// match outcome {
     ///     // Nothing of this attempt was handed off.
     ///     DecidedExchange::NotAsked(_) | DecidedExchange::Undecided(_) => {}
-    ///     DecidedExchange::Refused(_why) => {}
+    ///     DecidedExchange::Refused(_why, _) => {}
     ///     DecidedExchange::AllowedUnsent(_grant, _unsent) => {}
     ///     // Handed off: keep the dispatch fence, reconcile `Unknown`, and read
     ///     // `Responded` as the provider documents it.

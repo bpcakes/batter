@@ -1133,12 +1133,17 @@ The protected path is `send_decided(deadline, limit, decide)` or, with
 returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
 
 1. Only `Verdict` is caller-built, and it is a pure application value.
-   `Undecided` and `AllowedUnsent` have private fields and crate-private
-   constructors. `NotAsked` wraps the existing package-constructed
+   `Undecided`, `Refused` and `AllowedUnsent` have private fields and
+   crate-private constructors. `NotAsked` wraps the existing package-constructed
    `NotStarted`/`NotDispatched`, and `Handed::Responded` wraps the crate-private
-   `Response`. `compile_fail` doctests reject forged `Undecided` and
-   `AllowedUnsent`, `NotAsked` holding an `Exchange`, `Handed` holding unsent
-   evidence, and cloning `AllowedUnsent`.
+   `Response`, so every variant whose `proves_unsent()` holds carries evidence
+   no caller can create. The first version shipped `Refused(R)` holding only
+   the application's value; review found that any wrapper could build it and
+   get `proves_unsent() == true`, and it became `Refused(R, Refused)` in the
+   same pull request, before any release. `compile_fail` doctests reject forged `Undecided`, `Refused` and
+   `AllowedUnsent` evidence, the bare `Refused(r)` shape, `NotAsked` holding an
+   `Exchange`, `Handed` holding unsent evidence, and cloning `AllowedUnsent` or
+   `Refused`.
 2. Ordering is library-owned: entry, setup, decision, synchronous checks,
    handoff. The caller cannot place an await between the verdict and
    `send_request`. The plain form passes the exchange deadline with `RESERVE`
@@ -1170,8 +1175,10 @@ exchange deadline, and a blocking decision poll cannot be preempted; genuine
 `NotAsked`, as for `Exchange`, but never duplicated.
 
 Private tests over the production gate, guarded writer and driver, and loopback
-integration suites, cover every variant. Eight guards were removed in turn and
-the matching tests failed ([references](../../references.md#outbound-decision-gate-2026-11-30)).
+integration suites, cover every variant. Eight behavioural guards were removed
+in turn and the matching tests failed ([references](../../references.md#outbound-decision-gate-2026-11-30)).
+Making `Refused`'s private field public, or deriving `Clone` for it, made the
+matching `compile_fail` doctest compile.
 Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
 addition is not a hard cut: `Exchange`, its twelve labels and plain
 `send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built

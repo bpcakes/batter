@@ -175,7 +175,7 @@ async fn a_refusal_sends_no_request() {
         })
         .await;
     assert!(
-        matches!(outcome, DecidedExchange::Refused("revoked")),
+        matches!(outcome, DecidedExchange::Refused("revoked", _)),
         "{outcome:?}"
     );
     assert_eq!(outcome.label(), "refused");

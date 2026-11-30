@@ -125,7 +125,7 @@ async fn the_decisions_own_run_stops_at_the_exchange_deadline() {
     assert!(
         matches!(
             outcome,
-            DecidedExchange::Refused(Interruption::DeadlineExceeded)
+            DecidedExchange::Refused(Interruption::DeadlineExceeded, _)
         ),
         "{outcome:?}"
     );
@@ -151,7 +151,7 @@ async fn a_decision_that_observes_cancellation_is_reported_with_its_verdict() {
         },
     );
     assert!(
-        matches!(outcome, DecidedExchange::Refused("cancelled")),
+        matches!(outcome, DecidedExchange::Refused("cancelled", _)),
         "{outcome:?}"
     );
     assert_no_request(&peer).await;
@@ -199,7 +199,7 @@ async fn the_decision_scope_is_cancelled_when_the_decision_returns() {
         })
         .await;
     assert!(
-        matches!(outcome, DecidedExchange::Refused("revoked")),
+        matches!(outcome, DecidedExchange::Refused("revoked", _)),
         "{outcome:?}"
     );
     assert_eq!(kept(&slot).check(), Err(Interruption::Cancelled));

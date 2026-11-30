@@ -5,7 +5,9 @@
 use super::{Connected, Driver, conclude, establish, open};
 use crate::{
     client::Client,
-    decided::{AllowedUnsent, DecidedExchange, NotAsked, Undecided, UnsentReason, Verdict},
+    decided::{
+        AllowedUnsent, DecidedExchange, NotAsked, Refused, Undecided, UnsentReason, Verdict,
+    },
     exchange::{NotStarted, StartRefusal},
     limits::ResponseLimit,
     transport::Gate,
@@ -81,7 +83,7 @@ where
         Asked::Interrupted(reason) => return DecidedExchange::Undecided(Undecided::new(reason)),
     };
     let grant = match verdict {
-        Verdict::Refuse(refusal) => return DecidedExchange::Refused(refusal),
+        Verdict::Refuse(refusal) => return DecidedExchange::Refused(refusal, Refused::new()),
         Verdict::Allow(grant) => grant,
     };
     // Only synchronous checks run between the verdict and the handoff. Unsent

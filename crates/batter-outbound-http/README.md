@@ -245,17 +245,20 @@ timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
 | --- | --- | --- |
 | `NotAsked` | `NotStarted`: `not_asked.deadline`, `not_asked.cancelled`; `NotDispatched`: `not_asked.connect_timeout`, `not_asked.connect_failed` | The decision was never invoked and nothing was handed off. |
 | `Undecided` | `reason()`: `DeadlineTooClose` (`undecided.deadline`), `Cancelled` (`undecided.cancelled`) | The decision was pending when the exchange stopped and was dropped. Nothing was handed off. |
-| `Refused(r)` | `refused` | The decision refused. Nothing was handed off. |
+| `Refused(r, _)` | `refused` | The decision refused with `r`. Nothing was handed off. |
 | `AllowedUnsent(a, _)` | `reason()`: `DeadlineTooClose` (`allowed_unsent.deadline`), `Cancelled` (`allowed_unsent.cancelled`), `ConnectionEnded` (`allowed_unsent.connection_ended`) | The decision allowed, but the exchange had stopped or the connection had ended. Nothing was handed off. |
 | `Handed(a, _)` | `Unknown`: `handed.unknown.deadline`, `handed.unknown.cancelled`, `handed.unknown.transport`; `Responded`: `handed.responded`, `handed.responded.body_too_large`, `handed.responded.body_deadline`, `handed.responded.body_cancelled`, `handed.responded.body_transport` | Handed off, with the same evidence as `Exchange::Unknown` and `Exchange::Responded`. |
 
 `DecidedExchange` is exhaustive and `#[must_use]`, and `proves_unsent()` holds
 for every outcome except `Handed`. That proof rests on the owned fact that
-`send_request` was never called, not on any hyper error. `Undecided` and
-`AllowedUnsent` evidence is opaque, not `Clone` and produced only by this
-package, like `NotStarted` and `NotDispatched`; `compile_fail` doctests reject
-hand-built evidence and a variant holding another state's evidence. `Debug`
-never formats `a`, `r`, URLs, headers or bodies.
+`send_request` was never called, not on any hyper error. Every outcome for
+which it holds carries evidence that is opaque, not `Clone` and produced only
+by this package: `NotAsked` holds `NotStarted` or `NotDispatched`, and
+`Undecided`, `Refused` and `AllowedUnsent` are their own evidence types. A
+wrapper therefore cannot fabricate an unsent outcome, even from a refusal value
+of its own; `compile_fail` doctests reject hand-built evidence, the bare
+refusal value and a variant holding another state's evidence. `Debug` never
+formats `a`, `r`, URLs, headers or bodies.
 
 The gate owns only where the decision runs. What it checks, anything it
 changed before an `Undecided`, dispatch fences and reconciliation stay with the

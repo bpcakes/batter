@@ -205,7 +205,7 @@ async fn decided_outcomes_show_no_application_request_or_received_values() {
             Verdict::<&str, _>::Refuse(REFUSAL)
         })
         .await;
-    assert!(matches!(refused, DecidedExchange::Refused(REFUSAL)));
+    assert!(matches!(refused, DecidedExchange::Refused(REFUSAL, _)));
     assert_debug_hidden(&refused);
     assert_debug_hidden(&Verdict::<&str, &str>::Allow(GRANT));
 }

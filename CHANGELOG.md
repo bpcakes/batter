@@ -17,9 +17,11 @@ contracts, capability facts and validation history.
   verdict and `send_request`. A completed decision is always reported. The
   exhaustive, must-use `DecidedExchange<A, R>` has one variant per stop point
   (`NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`, `Handed`) and
-  eighteen stable labels, with package-constructed unsent evidence. New public
-  items `Verdict`, `DecidedExchange`, `NotAsked`, `Undecided`,
-  `AllowedUnsent`, `UnsentReason` and `Handed` are also reachable through
+  eighteen stable labels. Every variant whose `proves_unsent()` holds carries
+  package-constructed, non-Clone evidence, `Refused(r, Refused)` included, so
+  a wrapper cannot fabricate one. New public items `Verdict`,
+  `DecidedExchange`, `NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`,
+  `UnsentReason` and `Handed` are also reachable through
   `batter::outbound_http`. `Exchange`, its evidence and twelve labels, and
   plain `send`/`send_in` are unchanged; the addition breaks no caller.
   [ADR-015 addendum](docs/adr/015-outbound-transport-evidence.md#decision-gate-placement-2026-11-30).

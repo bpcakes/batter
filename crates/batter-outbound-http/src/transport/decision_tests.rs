@@ -156,7 +156,10 @@ async fn a_refusal_writes_no_request_and_returns_the_refusal() {
     };
     deciding!(decide => exchange, _cancel, peer);
     let outcome = exchange.await;
-    assert!(matches!(outcome, Decided::Refused(REFUSAL)), "{outcome:?}");
+    assert!(
+        matches!(outcome, Decided::Refused(REFUSAL, _)),
+        "{outcome:?}"
+    );
     assert_eq!(outcome.label(), "refused");
     assert!(outcome.proves_unsent());
     assert_eq!(asked.load(Ordering::SeqCst), 1, "asked exactly once");
@@ -280,7 +283,7 @@ async fn verdict_ready_with(verdict: Choice, stop: Stop) -> Decided {
 async fn a_completed_decision_is_reported_even_when_a_stop_is_ready_in_the_same_poll() {
     for stop in [Stop::Deadline, Stop::Cancellation] {
         let refused = verdict_ready_with(Verdict::Refuse(REFUSAL), stop).await;
-        let refused_kept = matches!(refused, Decided::Refused(REFUSAL));
+        let refused_kept = matches!(refused, Decided::Refused(REFUSAL, _));
         assert!(refused_kept, "{stop:?}: {refused:?}");
         let allowed = verdict_ready_with(Verdict::Allow(GRANT), stop).await;
         let expected = match stop {
@@ -399,7 +402,10 @@ async fn a_connection_that_ended_while_deciding_is_unsent_not_unknown() {
             let refuse = Verdict::Refuse(REFUSAL);
             let (refused, received) =
                 connection_ending_while_deciding(ending, timing, refuse).await;
-            assert!(matches!(refused, Decided::Refused(REFUSAL)), "{refused:?}");
+            assert!(
+                matches!(refused, Decided::Refused(REFUSAL, _)),
+                "{refused:?}"
+            );
             assert!(received.is_empty(), "{ending:?}: wrote");
         }
     }

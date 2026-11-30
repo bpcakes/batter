@@ -31,8 +31,8 @@ ownership and deadline correction belong to `batter-u387`.
   setup succeeds and polled in `ask` with the idle connection; only the gate
   and the `Driver::Finished` check follow an allow verdict before handoff.
 - `src/decided.rs`: exhaustive must-use `DecidedExchange`, `Verdict`, opaque
-  `Undecided`/`AllowedUnsent` evidence, eighteen stable labels and redacted
-  `Debug`; `src/decided/tests.rs` pins the label table and redaction.
+  `Undecided`/`Refused`/`AllowedUnsent` evidence, eighteen stable labels and
+  redacted `Debug`; `src/decided/tests.rs` pins the label table and redaction.
 - `src/send/buffer.rs`: response-body storage. A fixed boxed slice whose `Drop`
   wipes the whole allocation; growth replaces it, and
   `Bytes::from_owner` gives it to a complete body. `buffer/probe.rs` is the
@@ -90,8 +90,10 @@ reported, and a pending one is dropped at a stop. After an allow verdict only
 `gate.stopped()` and the `Driver::Finished` check precede `send_request`, with
 no await. Decided unsent proof rests only on `send_request` never being called;
 never derive it from `try_send_request`'s returned request, `is_closed`,
-`poll_ready` or a hyper error. The decision has no budget of its own. The gate
-owns only the decision's placement; what it checks stays application policy.
+`poll_ready` or a hyper error. Every variant for which `proves_unsent()` holds
+carries package-constructed, non-Clone evidence; never add one that holds only
+application values. The decision has no budget of its own. The gate owns only
+the decision's placement; what it checks stays application policy.
 
 Preserve one head/body deadline, bounded body buffering, status retention,
 sensitive header values and value-free formatting, including a decision's

@@ -242,7 +242,8 @@ that the connection future has not completed between an allow verdict and
 gives each stop point its own variant, so the consumer's attribution comes
 from the library. Its unsent proof is the owned fact that `send_request` was
 never called; no hyper error, `try_send_request` returned request or
-`is_closed` result grants it. The decision shares the exchange deadline and
+`is_closed` result grants it. Every unsent variant, the refusal included,
+carries evidence only this package constructs, so no wrapper can fabricate one. The decision shares the exchange deadline and
 has no budget of its own. The context form passes a child context bounded by
 that deadline under the caller's cancellation, so the decision's own
 operations need no reserve arithmetic.

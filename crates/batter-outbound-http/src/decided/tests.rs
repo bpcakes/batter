@@ -41,7 +41,7 @@ fn every_outcome() -> Vec<DecidedExchange<String, String>> {
         ))),
         DecidedExchange::Undecided(Undecided::new(StartRefusal::DeadlineTooClose)),
         DecidedExchange::Undecided(Undecided::new(StartRefusal::Cancelled)),
-        DecidedExchange::Refused(REFUSAL.to_owned()),
+        DecidedExchange::Refused(REFUSAL.to_owned(), Refused::new()),
         DecidedExchange::AllowedUnsent(grant(), AllowedUnsent::new(UnsentReason::DeadlineTooClose)),
         DecidedExchange::AllowedUnsent(grant(), AllowedUnsent::new(UnsentReason::Cancelled)),
         DecidedExchange::AllowedUnsent(grant(), AllowedUnsent::new(UnsentReason::ConnectionEnded)),
@@ -120,6 +120,12 @@ fn debug_never_formats_application_or_received_values() {
             )
         ),
         "AllowedUnsent(.., AllowedUnsent { reason: ConnectionEnded })",
+        "redacted shape"
+    );
+    let refused = DecidedExchange::<String, String>::Refused(REFUSAL.to_owned(), Refused::new());
+    assert_eq!(
+        format!("{refused:?}"),
+        "Refused(.., Refused)",
         "redacted shape"
     );
     let verdicts: [Verdict<String, String>; 2] = [

@@ -164,7 +164,9 @@
 //!
 //! [`DecidedExchange::proves_unsent`] holds for every outcome except
 //! `Handed`. Unsent evidence rests on the owned fact that `send_request` was
-//! never called, not on any hyper error. The gate owns only where the decision
+//! never called, not on any hyper error, and each of those outcomes carries
+//! evidence that only this package constructs, so a wrapper cannot fabricate
+//! one, not even [`DecidedExchange::Refused`]. The gate owns only where the decision
 //! runs: what it checks, anything it changes before an `Undecided`, dispatch
 //! fences and reconciliation stay with the application. The decision has no
 //! budget of its own, so setup, the decision and the response share the
@@ -256,7 +258,7 @@ pub use http;
 
 pub use client::{Client, ClientError};
 pub use decided::{
-    AllowedUnsent, DecidedExchange, Handed, NotAsked, Undecided, UnsentReason, Verdict,
+    AllowedUnsent, DecidedExchange, Handed, NotAsked, Refused, Undecided, UnsentReason, Verdict,
 };
 pub use exchange::{
     Body, BodyFailure, ConnectFailure, Exchange, NotDispatched, NotStarted, Response, StartRefusal,
