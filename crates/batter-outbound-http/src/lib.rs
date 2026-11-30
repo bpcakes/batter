@@ -148,8 +148,8 @@
 //!    drives the idle connection first, then the decision. A peer close, bytes
 //!    sent before any request or a connection failure that the runtime has
 //!    delivered is therefore read, and recorded, before a verdict in the same
-//!    poll; a poll whose read stopped at a spent cooperative budget does not ask
-//!    the decision but reads the stops and yields. A completed decision is
+//!    poll; while no stop is ready, a poll whose read stopped at a spent
+//!    cooperative budget does not ask the decision but yields. A completed decision is
 //!    always reported, even when a stop is ready in the same poll; a decision
 //!    still pending at a stop is dropped. While it is pending, cancellation and
 //!    then the clock are read directly, so a decision that spends the budget
@@ -183,8 +183,8 @@
 //!
 //! The exchange sees what the runtime has delivered before the verdict's poll:
 //! Tokio reads a socket only after its I/O driver reported it ready, and the
-//! exchange asks the decision only after a read that stopped for lack of input,
-//! not for lack of cooperative budget. A peer close or early bytes delivered
+//! exchange hands an allowed request off only after a read that stopped for
+//! lack of input, not for lack of cooperative budget. A peer close or early bytes delivered
 //! during or after the verdict's poll are not seen. The allowed request is then
 //! handed off, and what follows is ordinary post-handoff evidence: `Unknown`, or
 //! `Responded` when bytes the peer sent early are read as the response.

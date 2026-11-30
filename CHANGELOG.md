@@ -26,8 +26,9 @@ contracts, capability facts and validation history.
   package-constructed, non-Clone evidence, `Refused(r, Refused)` included, so
   a wrapper cannot create one; as with `Exchange`, that evidence is not tied
   to its exchange. A peer's close that the runtime delivered before the
-  verdict's poll is seen before handoff: the exchange asks the decision only
-  after a read that stopped for lack of input, not of cooperative budget. New
+  verdict's poll is seen before handoff: the exchange hands an allowed
+  request off only after a read that stopped for lack of input, not of
+  cooperative budget. New
   public items `Verdict`,
   `DecidedExchange`, `NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`,
   `UnsentReason` and `Handed` are also reachable through

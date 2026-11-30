@@ -306,10 +306,10 @@ impl PreparedRequest {
     /// decides. The idle connection is driven alongside it, so a peer close,
     /// bytes the peer sent before any request or a connection failure that the
     /// runtime has delivered before the poll that produces the verdict is
-    /// seen, and an allowed request is then not handed off. The exchange asks
-    /// the decision only after a read of the connection that stopped for lack
-    /// of input: when other work in the task has spent its cooperative budget,
-    /// it reads the stops and yields instead. An end delivered during or after
+    /// seen, and an allowed request is then not handed off. While it could
+    /// still hand off, the exchange asks the decision only after a read of the
+    /// connection that stopped for lack of input: when other work in the task
+    /// has spent its cooperative budget, it yields instead. An end delivered during or after
     /// the verdict's poll is not seen: the request is handed off, and what
     /// follows is ordinary post-handoff evidence, `Unknown`, or `Responded`
     /// when bytes the peer sent early are read as the response.

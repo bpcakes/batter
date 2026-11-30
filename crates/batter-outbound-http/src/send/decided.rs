@@ -157,11 +157,12 @@ where
 /// any request or a failure that the runtime has delivered is read, and the
 /// connection recorded as ended, before a verdict in the same poll can reach
 /// the handoff. Tokio's read stops at an exhausted cooperative budget without
-/// looking at readiness, so while the connection runs, a poll that leaves the
-/// task without budget does not ask the decision: it reads the stops directly
-/// and yields, as Tokio's own resources do. A verdict therefore only follows a
-/// read that stopped for lack of input. A completed decision wins over a stop
-/// that is ready in the same poll. While it is pending, the stops are read
+/// looking at readiness, so while the connection runs and the gate is open, a
+/// poll that leaves the task without budget does not ask the decision: it
+/// yields, as Tokio's own resources do. A handoff therefore only follows a read
+/// that stopped for lack of input. Once the gate has stopped no handoff can
+/// follow, so the decision is asked as usual. A completed decision wins over a
+/// stop that is ready in the same poll. While it is pending, the stops are read
 /// through the gate, cancellation first, because a decision that spent the
 /// budget makes even an elapsed timer report pending. The cancellation future
 /// and the timer are polled after that read: a stop that arrived since ends the
@@ -181,17 +182,17 @@ where
 {
     poll_fn(|cx| {
         driver.poll(cx);
+        // Only while the gate is open could a verdict lead to a handoff after
+        // a read that stopped for lack of budget. Then yield: poll_proceed is
+        // pending with no budget and wakes the task once the runtime has
+        // polled its drivers. A stopped gate stays stopped, so the decision is
+        // then asked as usual and a ready verdict reported.
         if let Driver::Running(_) = driver
             && !coop::has_budget_remaining()
+            && gate.stopped().is_none()
+            && coop::poll_proceed(cx).is_pending()
         {
-            if let Some(reason) = gate.stopped() {
-                return Poll::Ready(Asked::Interrupted(reason));
-            }
-            // Pending with no budget, waking the task once the runtime has
-            // polled its drivers.
-            if coop::poll_proceed(cx).is_pending() {
-                return Poll::Pending;
-            }
+            return Poll::Pending;
         }
         if let Poll::Ready(verdict) = decision.as_mut().poll(cx) {
             return Poll::Ready(Asked::Decided(verdict));

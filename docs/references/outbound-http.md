@@ -257,13 +257,15 @@ are source observations.
   (`src/io/util/mem.rs:403`). A read that stopped at a spent budget therefore
   says nothing about delivered input, and other work in the same task can
   spend the budget before the exchange is polled. The exchange owns that
-  case: after the idle read, while the connection is running and
-  `tokio::task::coop::has_budget_remaining()` is false, it reads the stops
-  through its gate and returns `Pending` through `coop::poll_proceed`, which
-  wakes the task once the runtime has polled its drivers, instead of polling
-  the decision. A verdict therefore only follows a read that stopped for lack
-  of input, so a peer close or unsolicited bytes whose readiness the runtime
-  delivered before the verdict's poll are read first. An independent review
+  case: after the idle read, while the connection is running, the gate is
+  open and `tokio::task::coop::has_budget_remaining()` is false, it returns
+  `Pending` through `coop::poll_proceed`, which wakes the task once the
+  runtime has polled its drivers, instead of polling the decision. A handoff
+  therefore only follows a read that stopped for lack of input, so a peer
+  close or unsolicited bytes whose readiness the runtime delivered before the
+  verdict's poll are read first. With the gate stopped, cancellation being
+  sticky and the clock monotonic, no handoff can follow, so the decision is
+  polled as usual and a ready verdict is reported. An independent review
   removed the 100 ms pause from the
   checked-in peer-end test: 232 of 300 current-thread runs then handed the
   request off and read the peer's early answer as `handed.responded`, and a
@@ -366,7 +368,13 @@ added tests; each of these mutations, run alone and restored, failed its test
   same-poll race test; deleting that poll fails it and the wakeup test.
 
 The gate read after a pending decision and the scope's cancellation still
-failed their tests on that tree. The stalled-TLS cancellation tests now keep
+failed their tests on that tree. The next review found that this first
+deferral read the stops before asking even when the gate had stopped, so a
+decision ready in that poll was reported `Undecided`; the deferral now yields
+only while the gate is open. With the round-3 early return restored, the
+spent-budget same-poll test fails for both stops and both verdicts, and
+without the gate condition the deferral never ends at a stop, failing that
+test and the deadline test of a task without budget. The stalled-TLS cancellation tests now keep
 every byte the connection carried and require exactly one ClientHello in whole
 handshake records, and a fixture test shows that check rejecting a request
 after the hello, another record type, a second message and a cut record.

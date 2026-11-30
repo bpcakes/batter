@@ -503,9 +503,11 @@ child see the scope ended. The decision future is polled inside the exchange
 future, never spawned. Each poll drives the idle connection first, then the
 decision, so a completed decision is always reported, even with a stop ready
 in the same poll, and a decision still pending at a stop is dropped. Tokio's
-read stops at a spent cooperative budget without looking at readiness, so a
-poll whose read leaves the task without budget does not ask the decision: it
-reads the stops and yields. While the decision is pending, cancellation and
+read stops at a spent cooperative budget without looking at readiness, so
+while no stop is ready, a poll whose read leaves the task without budget does
+not ask the decision: it yields. Once cancellation or the deadline is ready
+no handoff can follow, so the decision is asked as usual and a ready verdict
+is still reported. While the decision is pending, cancellation and
 then the clock are read directly through the gate: Tokio's timer checks the
 budget first, so a decision that spends it would otherwise hide an elapsed
 deadline. The cancellation future and the timer are polled after that read,
@@ -523,8 +525,8 @@ application.
 
 The connection's end is seen as far as the runtime has delivered it before
 the poll that produced the verdict. Tokio reads a socket only after its I/O
-driver reports it ready, and the exchange asks the decision only after a read
-that stopped for lack of input, so a peer close, bytes sent before any request
+driver reports it ready, and the exchange hands an allowed request off only
+after a read that stopped for lack of input, so a peer close, bytes sent before any request
 or a failure delivered by then is recorded, even when other work in the task
 had spent its cooperative budget. An end delivered during or after that poll
 is not seen: the allowed request is handed off and what follows is ordinary
@@ -602,14 +604,17 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   polls the decision. Removing each of seven guards in turn failed the
   matching tests
   ([references](references.md#outbound-decision-gate-2026-11-30)).
-- The private `send/decided/tests.rs` drives the decided composition over
+- The private `send/decided/tests.rs`, with its `budget` and `teardown`
+  modules, drives the decided composition over
   unguarded duplex I/O and a paused clock. Setup that ends past its connect
   timeout or the exchange deadline, or is still pending at the connect timeout,
   the deadline or cancellation, is `NotAsked` with no invocation and no byte
   written, with an on-time control that asks once. A pending decision that
   spends the whole cooperative budget of every poll is still `Undecided` at
   the deadline, and an exchange only ever polled without budget stops at the
-  deadline too. Cancellation wakes an exchange parked on a decision that
+  deadline too; with the budget spent and either stop ready, a decision that
+  becomes ready without using the budget is still reported as `Refused` or
+  `AllowedUnsent`. Cancellation wakes an exchange parked on a decision that
   registers no waker, before any clock movement, and a cancellation that
   becomes ready after the gate's read ends the exchange in the same poll. With
   the task's budget spent before the verdict's poll, a delivered peer close is
@@ -690,8 +695,9 @@ standalone no-default-features tests use no batter-core.
   started. A peer close or early bytes delivered during or after the verdict's
   poll are not seen; the allowed request is handed off, and the outcome can be
   `Unknown` or `Responded`. While other work in the task leaves it no
-  cooperative budget, the exchange does not ask its decision, so a task that
-  never yields budget to it gets `Undecided` at the deadline.
+  cooperative budget, the exchange does not ask its decision until a stop is
+  ready; a task that never yields budget to it gets the decision's verdict if
+  it is ready then, and `Undecided` otherwise.
 - No formatted value from this package includes URLs, queries, header values,
   bodies or a decision's values. Response accessors retain the actual headers
   and body; header values are sensitive. A query still reaches the provider and

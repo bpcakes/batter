@@ -242,8 +242,9 @@ that the connection future has not completed between an allow verdict and
 cancellation and the clock are read through the gate, because Tokio's timer
 checks the task's cooperative budget first and a decision that spends it would
 otherwise outlive the deadline; a stop that arrives after that read still ends
-the exchange in the same poll. A poll whose idle read stopped at a spent
-budget does not ask the decision: it reads the stops and yields. The exchange
+the exchange in the same poll. While no stop is ready, a poll whose idle read
+stopped at a spent budget does not ask the decision but yields; with a stop
+ready no handoff can follow, so the decision is asked as usual. The exchange
 owns the completed decision future and, for the context form, the decision's
 scope until right after the handoff, so no application destructor runs
 between the verdict and the handoff, and it ends the scope before destroying
@@ -267,8 +268,8 @@ dropped while pending may already have acted. Plain `send` and `send_in`,
 no hard cut, `Migration:` note or shim applies. The exchange sees a peer's
 close or early bytes that the runtime delivered before the poll that produces
 the verdict: Tokio reads a socket only after its I/O driver reports it ready,
-and the exchange asks the decision only after a read that stopped for lack of
-input rather than of cooperative budget. An end delivered during or after that
+and the exchange hands an allowed request off only after a read that stopped
+for lack of input rather than of cooperative budget. An end delivered during or after that
 poll is not seen: the allowed request is handed off and the outcome is
 post-handoff evidence, `Unknown` or `Responded` when early bytes are read as
 the response. The idle read itself stays cooperative, because tokio-rustls

@@ -239,9 +239,10 @@ timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
    close, bytes sent before any request or a connection failure that the
    runtime has delivered is therefore read, and recorded, before a verdict in
    the same poll. Tokio's read stops when the task's cooperative budget is
-   spent, so a poll that leaves no budget does not ask the decision: it reads
-   the stops and yields first. A completed decision is always reported, even
-   when a stop is ready in the same poll. A decision still pending at
+   spent, so while no stop is ready, a poll that leaves no budget does not ask
+   the decision: it yields first. Once cancellation or the deadline is ready
+   no handoff can follow, so the decision is asked as usual. A completed
+   decision is always reported, even when a stop is ready in the same poll. A decision still pending at
    cancellation or the exchange deadline is dropped; while it is pending,
    cancellation and then the clock are read directly, so a decision that
    spends the budget cannot hide an elapsed timer, and a stop that arrives
@@ -280,8 +281,8 @@ outcome. `Debug` never formats `a`, `r`, URLs, headers or bodies.
 
 The exchange sees what the runtime has delivered before the verdict's poll:
 Tokio reads a socket only after its I/O driver reported it ready, and the
-exchange asks the decision only after a read that stopped for lack of input,
-not for lack of cooperative budget. A peer close or early bytes delivered
+exchange hands an allowed request off only after a read that stopped for lack
+of input, not for lack of cooperative budget. A peer close or early bytes delivered
 during or after the verdict's poll are not seen. The allowed request is then
 handed off, and what follows is ordinary post-handoff evidence: `Unknown`, or
 `Responded` when bytes the peer sent early are read as the response.

@@ -1185,9 +1185,9 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
 5. What the decision checks, the side effects of a decision dropped as
    `Undecided`, fences, replay and reconciliation are application policy. The
    exchange sees a peer's end that the runtime delivered before the verdict's
-   poll; it asks the decision only after a read that stopped for lack of input,
-   so a caller that spent its task's cooperative budget cannot hide such an
-   end. An end delivered later leaves a handed-off request, `Unknown` or
+   poll; it hands an allowed request off only after a read that stopped for
+   lack of input, so a caller that spent its task's cooperative budget cannot
+   hide such an end. An end delivered later leaves a handed-off request, `Unknown` or
    `Responded` when early bytes are read as the response. Work the decision
    spawned is unsupervised.
 
@@ -1221,11 +1221,14 @@ criterion, after the first repair had only narrowed its documentation; it
 also found that the decision future was destroyed before its scope ended. An
 assessment under the recurring-defect procedure, recorded in
 `batter-0naj.1`, classified both as design gaps in the package's own decision
-phase, and the repair moved scheduling and teardown into it: a poll whose read
-stopped at a spent budget no longer asks the decision, and every exit ends the
-scope first. Removing the deferral, its stop read, the scope-first binding,
-the queue-before-cleanup order or a cancellation that becomes ready after the
-gate's read each failed a test.
+phase, and the repair moved scheduling and teardown into it: while no stop
+is ready, a poll whose read stopped at a spent budget no longer asks the
+decision, and every exit ends the scope first. Removing the deferral, the
+scope-first binding, the queue-before-cleanup order or a cancellation that
+becomes ready after the gate's read each failed a test. The next review found
+that the first deferral also skipped a decision ready at a stop; it now yields
+only while the gate is open, and restoring the early return fails the
+spent-budget same-poll test for both stops and both verdicts.
 Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
 addition is not a hard cut: `Exchange`, its twelve labels and plain
 `send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built
