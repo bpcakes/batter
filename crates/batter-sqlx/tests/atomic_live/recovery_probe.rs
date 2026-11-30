@@ -45,11 +45,11 @@ async fn with_case(
     .execute(&mut fixture.observer)
     .await?;
     let sessions = Sessions::new(&fixture.pool)?;
-    let body = check(&Case {
+    let body = unwound(check(&Case {
         pool: &fixture.pool,
         sessions: &sessions,
         table: &table,
-    })
+    }))
     .await;
     sessions.close().await;
     let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
@@ -237,74 +237,79 @@ async fn released_runner_savepoint_with_open_transaction_stays_uncertain() -> Re
     let name = format!("batter_probe_{}", fixture.key);
     let body = with_case(&mut fixture, "released", async |case| {
         let named = named_pool(case.pool, &name);
-        let observer = &case.sessions.observer;
-        let release = "RELEASE SAVEPOINT {savepoint}; INSERT INTO {table} VALUES (1)";
-        // The ordinary runner: the body releases its operation savepoint.
-        let error = run_atomic(&named, async |scope| {
-            scope
-                .application(async |sql| {
-                    let savepoint = runner_savepoint(observer, &name).await.unwrap();
-                    let statement = case.statement(&release.replace("{savepoint}", &savepoint));
-                    sqlx::raw_sql(statement).execute(sql.executor()).await?;
-                    Err::<(), _>(sqlx::Error::Protocol("open transaction".into()))
-                })
-                .await?;
-            Ok::<_, PgScopeError<sqlx::Error>>(7)
-        })
-        .await
-        .unwrap_err();
-        // The failed ROLLBACK TO aborted the original block, and no runner
-        // savepoint is left to tell it from a replacement after a body COMMIT.
-        let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
-            result: Err(PgScopeError::Terminal(PgScopeFailure::Recovery { recovery, .. })),
-            cause: PgScopeLoss::Transaction(cause),
-        }) = error
-        else {
-            panic!("an unidentifiable transaction block stays uncertain");
-        };
-        assert!(Arc::ptr_eq(&cause, &recovery));
-        // The fail-fast runner: the body releases the guard made at birth.
-        let error = run_atomic_fail_fast_with(&named, &Policy, async |mut scope| {
-            scope
-                .sql(async |sql| {
-                    let savepoint = runner_savepoint(observer, &name).await.unwrap();
-                    let statement = case.statement(&release.replace("{savepoint}", &savepoint));
-                    sqlx::raw_sql(statement).execute(sql.executor()).await?;
-                    Err::<(), _>(Failure::Rejected("open transaction"))
-                })
-                .await?;
-            Ok(8)
-        })
-        .await
-        .unwrap_err();
-        let Failure::Completion(outcome) = error else {
-            panic!("an unidentifiable transaction block stays uncertain");
-        };
-        let PgAtomicUncertainty::ScopeLost {
-            result: Err(Failure::Scope(failure)),
-            cause: PgScopeLoss::Transaction(cause),
-        } = *outcome
-        else {
-            panic!("body result and loss cause retained");
-        };
-        let PgScopeFailure::Recovery {
-            application: Failure::Rejected("open transaction"),
-            recovery,
-        } = *failure
-        else {
-            panic!("rejection and native recovery cause retained");
-        };
-        assert!(Arc::ptr_eq(&cause, &recovery));
+        let checked = unwound(released_savepoints(case, &named, &name)).await;
         named.close().await;
-        assert_eq!(
-            case.rows().await?,
-            0,
-            "an aborted original committed nothing"
-        );
-        Ok(())
+        let committed = case
+            .rows()
+            .await
+            .and_then(|rows| require!(rows == 0, "an aborted original committed nothing"));
+        support::combine(checked, committed)
     })
     .await;
     fixture.finish(body).await
+}
+
+// Both runners, with the body releasing the runner's own savepoint by name.
+async fn released_savepoints(case: &Case<'_>, named: &PgPool, name: &str) -> Result {
+    let observer = &case.sessions.observer;
+    let release = "RELEASE SAVEPOINT {savepoint}; INSERT INTO {table} VALUES (1)";
+    // The ordinary runner: the body releases its operation savepoint.
+    let error = run_atomic(named, async |scope| {
+        scope
+            .application(async |sql| {
+                let savepoint = runner_savepoint(observer, name).await.unwrap();
+                let statement = case.statement(&release.replace("{savepoint}", &savepoint));
+                sqlx::raw_sql(statement).execute(sql.executor()).await?;
+                Err::<(), _>(sqlx::Error::Protocol("open transaction".into()))
+            })
+            .await?;
+        Ok::<_, PgScopeError<sqlx::Error>>(7)
+    })
+    .await
+    .unwrap_err();
+    // The failed ROLLBACK TO aborted the original block, and no runner
+    // savepoint is left to tell it from a replacement after a body COMMIT.
+    let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
+        result: Err(PgScopeError::Terminal(PgScopeFailure::Recovery { recovery, .. })),
+        cause: PgScopeLoss::Transaction(cause),
+    }) = error
+    else {
+        panic!("an unidentifiable transaction block stays uncertain");
+    };
+    assert!(Arc::ptr_eq(&cause, &recovery));
+    // The fail-fast runner: the body releases the guard made at birth.
+    let error = run_atomic_fail_fast_with(named, &Policy, async |mut scope| {
+        scope
+            .sql(async |sql| {
+                let savepoint = runner_savepoint(observer, name).await.unwrap();
+                let statement = case.statement(&release.replace("{savepoint}", &savepoint));
+                sqlx::raw_sql(statement).execute(sql.executor()).await?;
+                Err::<(), _>(Failure::Rejected("open transaction"))
+            })
+            .await?;
+        Ok(8)
+    })
+    .await
+    .unwrap_err();
+    let Failure::Completion(outcome) = error else {
+        panic!("an unidentifiable transaction block stays uncertain");
+    };
+    let PgAtomicUncertainty::ScopeLost {
+        result: Err(Failure::Scope(failure)),
+        cause: PgScopeLoss::Transaction(cause),
+    } = *outcome
+    else {
+        panic!("body result and loss cause retained");
+    };
+    let PgScopeFailure::Recovery {
+        application: Failure::Rejected("open transaction"),
+        recovery,
+    } = *failure
+    else {
+        panic!("rejection and native recovery cause retained");
+    };
+    assert!(Arc::ptr_eq(&cause, &recovery));
+    Ok(())
 }
 
 #[tokio::test]

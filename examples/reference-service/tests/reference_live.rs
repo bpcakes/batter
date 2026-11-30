@@ -372,6 +372,12 @@ async fn reference_delivery_command_and_reconciliation() {
 
 #[tokio::test]
 #[ignore = "requires an explicitly selected disposable PostgreSQL 18 endpoint"]
+async fn reference_delivery_lost_session_is_not_committed() {
+    support::with_database(support::not_committed::lost_session_is_not_committed).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly selected disposable PostgreSQL 18 endpoint"]
 async fn configured_command_root_bounds() {
     support::with_database(support::delivery::configured_root_bounds).await;
 }

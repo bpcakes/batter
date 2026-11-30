@@ -130,14 +130,18 @@ pub enum PgAtomicUncertainty<T, E> {
 ///   operation. A failed profile check with an unchanged transaction is such a
 ///   native failure;
 /// - the failure was in the validation or savepoint recovery that follows
-///   body SQL, and the runner then probed the same session: the original
-///   transaction still answered, or still held the runner's savepoint, or the
-///   session no longer answered at all.
+///   body SQL, and the runner then probed the same session: it read the
+///   original transaction, or rolled back to the runner's savepoint that only
+///   the original transaction holds, or a probe statement failed with
+///   `sqlx::Error::Io`, the variant SQLx returns when the connection itself
+///   failed, so that nothing can answer on it.
 ///
-/// When that probe instead finds the transaction ended, replaced or changed,
-/// or a session answering from a transaction block that no longer holds the
-/// runner's savepoint, the outcome is [`PgAtomicUncertainty::ScopeLost`] with
-/// the same native cause.
+/// Every other probe result is [`PgAtomicUncertainty::ScopeLost`] with the same
+/// native cause: a transaction found ended, replaced or changed, and also any
+/// probe statement that failed with another variant while the connection could
+/// still answer. A server error can be a stale response to an earlier
+/// statement, and a statement the server executed can still fail on the
+/// client, for example when an asynchronous notification arrives first.
 ///
 /// What it proves: no command from this runner can commit the transaction. It
 /// never submitted `COMMIT`, and the session holding the transaction is retired
@@ -150,7 +154,7 @@ pub enum PgAtomicUncertainty<T, E> {
 /// What it does not prove: rollback acknowledgement. The server may keep an
 /// in-flight statement running, and hold the transaction's locks, until it
 /// notices that the session ended. Transaction control the body issued itself
-/// is not excluded when the session stopped answering, or the operation was
+/// is not excluded when the connection failed, or the operation was
 /// abandoned, before the probe could read the session, for example a body
 /// `COMMIT` followed by a lost session: the continuity checks are not a
 /// sandbox. Nothing here covers external effects, and this
@@ -187,18 +191,19 @@ pub enum PgAtomicUncertainty<T, E> {
 ///     batter_sqlx::PgCommitNotSubmitted { result, cause }
 /// }
 /// ```
-/// ```compile_fail,E0308
-/// fn launder(
-///     uncertain: batter_sqlx::PgAtomicUncertainty<(), ()>,
-/// ) -> batter_sqlx::PgCommitNotSubmitted<(), ()> {
-///     uncertain
-/// }
-/// ```
 /// ```compile_fail,E0277
 /// fn convert(
 ///     uncertain: batter_sqlx::PgAtomicUncertainty<(), ()>,
 /// ) -> batter_sqlx::PgCommitNotSubmitted<(), ()> {
 ///     uncertain.into()
+/// }
+/// ```
+/// With no `From` impl but the reflexive one, rustc reports this as `E0308`:
+/// ```compile_fail,E0308
+/// fn convert(
+///     error: batter_sqlx::PgAtomicError<(), ()>,
+/// ) -> batter_sqlx::PgCommitNotSubmitted<(), ()> {
+///     batter_sqlx::PgCommitNotSubmitted::from(error)
 /// }
 /// ```
 pub struct PgCommitNotSubmitted<T, E> {
@@ -207,7 +212,9 @@ pub struct PgCommitNotSubmitted<T, E> {
 }
 
 impl<T, E> PgCommitNotSubmitted<T, E> {
-    /// The body's provisional result. An output here never committed.
+    /// The body's provisional result. The runner never committed it; unless the
+    /// body issued transaction control itself before a loss the probe could
+    /// not read, nothing of it committed. Never publish it as a result.
     pub fn result(&self) -> &Result<T, E> {
         &self.result
     }

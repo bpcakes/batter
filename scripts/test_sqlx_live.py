@@ -45,6 +45,13 @@ class SqlxLiveControls(unittest.TestCase):
                                           f"test {second} ... ok".encode())
         self.assertFalse(sqlx_live.complete_execution(output, cases))
 
+    def test_runlimit_attempts_run_every_case_in_their_own_package(self):
+        self.assertEqual(sqlx_live.command("attempts_live")[:6],
+                         ["cargo", "test", "-p", "batter-runlimit", "--features", "postgres"])
+        self.assertEqual(sqlx_live.selection("attempts_live"), "--include-ignored")
+        for target in set(sqlx_live.TARGETS) - {"attempts_live"}:
+            self.assertEqual(sqlx_live.selection(target), "--ignored")
+
     def test_missing_environment_fails_before_invocation(self):
         for environment in ({}, {"DATABASE_URL": "ordinary"},
                             {"BATTER_SQLX_AUTH_ACCEPT_URL": "accepted"},

@@ -262,7 +262,7 @@ async fn lost_session_before_commit_never_submits_through_every_runner() -> Resu
     .execute(&mut fixture.observer)
     .await?;
     let sessions = Sessions::new(&fixture.pool)?;
-    let body = async {
+    let body = unwound(async {
         through_outcome_runners(&fixture.pool, &sessions, &table).await;
         through_policy_runners(&fixture.pool, &sessions, &table).await;
         through_fail_fast_runners(&fixture.pool, &sessions, &table).await;
@@ -275,7 +275,7 @@ async fn lost_session_before_commit_never_submits_through_every_runner() -> Resu
             "no runner submitted COMMIT, so no write committed"
         );
         Ok(())
-    }
+    })
     .await;
     sessions.close().await;
     let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
@@ -300,7 +300,7 @@ async fn observed_transaction_change_outranks_profile_drift() -> Result {
     // Commit the transaction, then drift the profile in the same statement:
     // one validation observes both, and the change must win.
     let escape = format!("INSERT INTO {table} VALUES (1); COMMIT; SET search_path = pg_catalog");
-    let body = async {
+    let body = unwound(async {
         let error =
             batter_sqlx::run_atomic_profiled(&fixture.pool, &sessions.profile, async |scope| {
                 let failure = scope
@@ -357,7 +357,7 @@ async fn observed_transaction_change_outranks_profile_drift() -> Result {
                 .await?;
         assert_eq!(count, 2, "the body's own COMMIT published its writes");
         Ok(())
-    }
+    })
     .await;
     sessions.close().await;
     let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))

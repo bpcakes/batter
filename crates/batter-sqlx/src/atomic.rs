@@ -52,7 +52,11 @@ use sqlx::PgPool;
 /// ```
 /// ```compile_fail,E0451
 /// fn forge() {
-///     let _ = batter_sqlx::low_level::PgAtomicTransaction { lease: todo!(), xid: String::new() };
+///     let _ = batter_sqlx::low_level::PgAtomicTransaction {
+///         lease: todo!(),
+///         xid: String::new(),
+///         profile: None,
+///     };
 /// }
 /// ```
 #[must_use = "complete the transaction through a consuming operation"]

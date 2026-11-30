@@ -23,6 +23,8 @@ mod policy;
 mod policy_cancellation;
 #[path = "atomic_live/policy_context.rs"]
 mod policy_context;
+#[path = "atomic_live/probe_notifications.rs"]
+mod probe_notifications;
 #[path = "atomic_live/profile.rs"]
 mod profile;
 #[path = "atomic_live/profile_batch.rs"]
@@ -49,6 +51,8 @@ mod query_pool;
 mod recovery_probe;
 #[path = "atomic_live/rerun.rs"]
 mod rerun;
+#[path = "atomic_live/rerun_rules.rs"]
+mod rerun_rules;
 #[path = "atomic_live/runner.rs"]
 mod runner;
 #[path = "atomic_live/session_state.rs"]
@@ -64,7 +68,19 @@ mod validation;
 mod validation_drift;
 
 use batter_sqlx::{PgScopedSql, low_level::PgAtomicTransaction};
+use futures_util::FutureExt;
 use support::{Fixture, Result};
+
+// Run a live case body, turning a failed assertion (a panic) into an error so
+// the caller's session close, table drop and fixture teardown still run and
+// their own failures are retained beside it. The panic message is already in
+// the test output; the payload is not kept.
+async fn unwound(body: impl Future<Output = Result>) -> Result {
+    match std::panic::AssertUnwindSafe(body).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::other("live case body panicked").into()),
+    }
+}
 
 async fn fixture() -> Result<Fixture> {
     let mut fixture = Fixture::new().await?;

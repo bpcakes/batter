@@ -306,14 +306,14 @@ impl Error for PgCommitError {
 ///
 /// There is no public constructor and no conversion from
 /// [`CommitUnconfirmed`]:
-/// ```compile_fail,E0423
+/// ```compile_fail,E0603
 /// fn forge(cause: batter_sqlx::SqlxFailure) -> batter_sqlx::CommitNotSubmitted {
 ///     batter_sqlx::CommitNotSubmitted(cause)
 /// }
 /// ```
-/// ```compile_fail,E0308
+/// ```compile_fail,E0277
 /// fn launder(unconfirmed: batter_sqlx::CommitUnconfirmed) -> batter_sqlx::CommitNotSubmitted {
-///     unconfirmed
+///     unconfirmed.into()
 /// }
 /// ```
 pub struct CommitNotSubmitted(pub(crate) SqlxFailure);

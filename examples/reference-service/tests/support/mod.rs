@@ -30,6 +30,7 @@ pub mod metrics_live;
 pub mod migrations;
 pub mod native_descendants;
 pub mod native_hosted;
+pub mod not_committed;
 pub mod profiled;
 pub mod protected_startup;
 pub mod retirement;

@@ -4,8 +4,10 @@
 //! `ROLLBACK`, `PREPARE TRANSACTION`). Until continuity is confirmed again, a
 //! native failure of a runner statement shows nothing about whether it did:
 //! [`Unconfirmed`] holds the owner through that window and probes the same
-//! session before such a failure is classified. Classification uses variants
-//! and probe replies only, never native error text or SQLSTATE.
+//! session before such a failure is classified. After body SQL, only positive
+//! identification of the original transaction, or proof that nothing can
+//! answer on the connection, leaves a loss never-submitted. Classification
+//! uses variants and probe replies only, never native error text or SQLSTATE.
 use super::{
     PgAtomicTransaction, PgScopeFailure, PgScopeLoss, PgTransactionError,
     scope::{Continuity, ScopeSavepoint, command},
@@ -23,13 +25,14 @@ pub(crate) enum ChangeEvidence {
     /// No check observed a change: no body SQL ran since continuity was last
     /// confirmed; after the failure the original transaction still answered
     /// or still held the scope savepoint; or nothing could be probed, because
-    /// the session no longer answered or the operation was abandoned. That
-    /// last case cannot exclude a body that ended the transaction itself first.
+    /// the connection itself failed (`sqlx::Error::Io`) or the operation was
+    /// abandoned. That last case cannot exclude a body that ended the
+    /// transaction itself first.
     NoneObserved,
     /// The transaction ended or was replaced, or its isolation or access mode
-    /// changed; or after the failure the session still answered from a
-    /// transaction block that no longer held the scope savepoint, so it cannot
-    /// be identified as the original. Work may have committed.
+    /// changed; or after the failure the probe could not identify the session's
+    /// transaction block as the original while the connection could still
+    /// answer. Work may have committed.
     Observed,
 }
 
@@ -146,14 +149,50 @@ pub(crate) struct Unconfirmed<'s> {
     savepoint: &'s ScopeSavepoint,
 }
 
-/// How a session answered the continuity read.
+/// What a failed probe statement shows about its connection, decided by the
+/// `sqlx::Error` variant alone. In SQLx 0.9.0 a failed statement can be one
+/// the server executed (an asynchronous notification without a listener
+/// buffer ends it in `Protocol`), or one never sent (a stale error response
+/// to an earlier statement is returned first); see the primary-source record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Failure {
+    /// `sqlx::Error::Io`: the socket failed or reached end of stream, the only
+    /// variant SQLx produces from the connection itself once it is set up.
+    /// Nothing can answer on this connection any more.
+    Disconnected,
+    /// Every other variant, including future ones: the session may still
+    /// answer, so the failure identifies nothing.
+    Unresolved,
+}
+
+impl Failure {
+    fn of(error: &sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::Io(_) => Self::Disconnected,
+            _ => Self::Unresolved,
+        }
+    }
+
+    fn of_statement(error: &PgTransactionError) -> Self {
+        match error {
+            PgTransactionError::Query(failure) => Self::of(failure.native()),
+            // Statements report only native failures; anything else proves nothing.
+            PgTransactionError::TransactionBoundaryLost
+            | PgTransactionError::TransactionIsolationChanged
+            | PgTransactionError::TransactionAccessChanged => Self::Unresolved,
+        }
+    }
+}
+
+/// How the session answered a continuity read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Answer {
     /// The original transaction, with its isolation and access mode.
     Original,
     /// No transaction, another one, or a changed isolation or access mode.
     Changed,
-    /// The read failed natively: an aborted transaction block, or no session.
-    Unanswered,
+    /// No reading: see [`Failure`].
+    Failed(Failure),
 }
 
 impl Answer {
@@ -163,7 +202,67 @@ impl Answer {
                 Ok(()) => Self::Original,
                 Err(_) => Self::Changed,
             },
-            Err(_) => Self::Unanswered,
+            Err(error) => Self::Failed(Failure::of(&error)),
+        }
+    }
+}
+
+/// The probe as an explicit state machine. Each state names the statement to
+/// issue next; each transition consumes that statement's classified reply and
+/// is pure. Only `SELECT`, `ROLLBACK TO SAVEPOINT` and `ROLLBACK` are issued,
+/// so nothing here can commit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Probe {
+    /// Read continuity: XID, isolation and access mode.
+    Read,
+    /// The read identified nothing: roll back to the runner's savepoint,
+    /// which only the original transaction holds, and which makes a failed
+    /// block answer again without ending it.
+    Rewind,
+    /// The savepoint identified the original transaction: read again.
+    Reread,
+    /// Nothing identified the transaction: does the connection still answer?
+    Rollback,
+    /// Classified.
+    Decided(ChangeEvidence),
+}
+
+impl Probe {
+    fn after_read(answer: Answer) -> Self {
+        match answer {
+            Answer::Original | Answer::Failed(Failure::Disconnected) => {
+                Self::Decided(ChangeEvidence::NoneObserved)
+            }
+            Answer::Changed => Self::Decided(ChangeEvidence::Observed),
+            Answer::Failed(Failure::Unresolved) => Self::Rewind,
+        }
+    }
+
+    fn after_rewind(reply: Result<(), Failure>) -> Self {
+        match reply {
+            Ok(()) => Self::Reread,
+            Err(Failure::Disconnected) => Self::Decided(ChangeEvidence::NoneObserved),
+            Err(Failure::Unresolved) => Self::Rollback,
+        }
+    }
+
+    fn after_reread(answer: Answer) -> Self {
+        match answer {
+            // A savepoint of that name in a replacement block takes deliberate
+            // manipulation; the reading still overrules the name.
+            Answer::Changed => Self::Decided(ChangeEvidence::Observed),
+            // Identified after the body's last statement; nothing ran since.
+            Answer::Original | Answer::Failed(_) => Self::Decided(ChangeEvidence::NoneObserved),
+        }
+    }
+
+    fn after_rollback(reply: Result<(), Failure>) -> Self {
+        match reply {
+            // Proof that nothing can answer on this connection.
+            Err(Failure::Disconnected) => Self::Decided(ChangeEvidence::NoneObserved),
+            // The session answered, or may have: an unidentified block, as
+            // after a body COMMIT and a failed replacement.
+            Ok(()) | Err(Failure::Unresolved) => Self::Decided(ChangeEvidence::Observed),
         }
     }
 }
@@ -207,31 +306,31 @@ impl<'s> Unconfirmed<'s> {
         Classified::probed(cause, probe)
     }
 
-    // Issues only SELECT, ROLLBACK TO SAVEPOINT and ROLLBACK: nothing here can
-    // commit. The owner is retired afterwards either way.
+    // Drive the probe to a decision. The owner is retired afterwards either way.
     async fn probe(&mut self) -> ChangeEvidence {
         let connection = self.owner.lease.connection_mut();
         let expected = self.owner.xid.as_str();
-        match Answer::read(connection, expected).await {
-            Answer::Original => return ChangeEvidence::NoneObserved,
-            Answer::Changed => return ChangeEvidence::Observed,
-            Answer::Unanswered => {}
-        }
-        // An aborted block answers only transaction control. The savepoint
-        // exists only inside the original transaction.
-        match self.savepoint.rewind(connection).await {
-            Ok(()) => match Answer::read(connection, expected).await {
-                Answer::Changed => ChangeEvidence::Observed,
-                // Identified after the body's last statement; nothing ran since.
-                Answer::Original | Answer::Unanswered => ChangeEvidence::NoneObserved,
-            },
-            // A session that still answers holds a block the probe cannot
-            // identify, as after a body COMMIT and a failed replacement. One
-            // that no longer answers cannot be probed.
-            Err(_) => match command(connection, "ROLLBACK").await {
-                Ok(()) => ChangeEvidence::Observed,
-                Err(_) => ChangeEvidence::NoneObserved,
-            },
+        let mut state = Probe::Read;
+        loop {
+            state = match state {
+                Probe::Read => Probe::after_read(Answer::read(connection, expected).await),
+                Probe::Rewind => Probe::after_rewind(
+                    self.savepoint
+                        .rewind(connection)
+                        .await
+                        .map_err(|error| Failure::of_statement(&error)),
+                ),
+                Probe::Reread => Probe::after_reread(Answer::read(connection, expected).await),
+                Probe::Rollback => Probe::after_rollback(
+                    command(connection, "ROLLBACK")
+                        .await
+                        .map_err(|error| Failure::of_statement(&error)),
+                ),
+                Probe::Decided(evidence) => return evidence,
+            };
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

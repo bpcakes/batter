@@ -12,22 +12,22 @@ pub type PgAttemptResult<T, E> = Result<T, OperationError<PgAtomicError<T, PgSco
 /// The caller's explicit assertion that authorizes
 /// [`run_atomic_profiled_rerun_in`] to run its body a second time.
 ///
-/// Construct it at the call site with [`Self::transaction_scoped_body`]; there
-/// is no `Default`, `Clone` or `Copy`, so one assertion covers one call. The
-/// library cannot check the assertion: SQL text and captured state are the
-/// application's. A false assertion can repeat effects the first attempt
-/// already made outside its transaction.
+/// Construct it with [`Self::transaction_scoped_body`], where the body is
+/// written. There is no `Default`, `Clone` or `Copy`, and each call consumes
+/// its value; the type cannot stop code from minting a fresh assertion for
+/// every call, so each value is the caller's statement about that call's
+/// body. The library cannot check the assertion: SQL text and captured state
+/// are the application's. A false assertion can repeat effects the first
+/// attempt already made outside its transaction.
 ///
 /// ```
-/// // State the assertion where the body is written, once per call.
+/// // State the assertion where the body is written.
 /// let authorization = batter_sqlx::PgRerunAuthorization::transaction_scoped_body();
 /// # let _ = authorization;
 /// ```
+/// No default value and no construction outside the named constructor:
 /// ```compile_fail,E0599
 /// let _ = batter_sqlx::PgRerunAuthorization::default();
-/// ```
-/// ```compile_fail,E0423
-/// let _ = batter_sqlx::PgRerunAuthorization(());
 /// ```
 /// ```compile_fail,E0451
 /// let _ = batter_sqlx::PgRerunAuthorization { assertion: () };
@@ -87,16 +87,17 @@ impl PgRerunAuthorization {
 pub enum PgRerunOutcome<T, E> {
     /// One attempt ran and its outcome is final: it committed, rejected, began
     /// no transaction, was interrupted or ended uncertain; or it ended
-    /// [`PgAtomicError::CommitNotSubmitted`] after the body rejected, or with
-    /// the operation context already cancelled or expired.
+    /// [`PgAtomicError::CommitNotSubmitted`] with the body's rejection
+    /// (`Err(PgScopeError::Application(..))`), or with the operation context
+    /// cancelled or expired.
     Single(PgAttemptResult<T, E>),
     /// The first attempt ended [`PgAtomicError::CommitNotSubmitted`] without a
-    /// rejection while the context was live, so the workflow ran exactly once
-    /// more, on a freshly acquired session under the same context. The rerun's
-    /// outcome is final: there is no third attempt.
+    /// returned rejection while the context was live, so the workflow ran
+    /// exactly once more, on a freshly acquired session under the same
+    /// context. The rerun's outcome is final: there is no third attempt.
     Rerun {
-        /// The first attempt's evidence. Its result never committed and must
-        /// not be used; it is retained for diagnostics.
+        /// The first attempt's evidence. The runner never committed its result,
+        /// which must not be used; it is retained for diagnostics.
         first: PgCommitNotSubmitted<T, PgScopeError<E>>,
         /// The rerun's final outcome.
         outcome: PgAttemptResult<T, E>,
@@ -140,11 +141,21 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 /// - the first attempt ended [`PgAtomicError::CommitNotSubmitted`]: the runner
 ///   retired its session without submitting `COMMIT` and observed no change to
 ///   the transaction;
-/// - the body did not reject: its retained result is `Ok`, or the
-///   [`PgScopeError::Terminal`] a scope operation returned when the
-///   transaction was lost. An `Err(PgScopeError::Application(..))` is a
-///   rejection and is final;
+/// - the body did not return a rejection: its retained result is `Ok` or
+///   `Err(PgScopeError::Terminal(..))`. Only `Err(PgScopeError::Application(..))`
+///   is a rejection, and it is final;
 /// - the operation context is neither cancelled nor expired.
+///
+/// A `Terminal` can carry an operation's own error. When an operation closure
+/// returns `Err` and its savepoint recovery then fails,
+/// [`crate::PgScopeFailure::Recovery`] holds that error as `application`. The
+/// library cannot tell a business rejection from a statement failure caused by
+/// the same lost session, so a body that propagates it is rerun. Under the
+/// caller's assertion the first run cannot have committed anything; it can
+/// only have decided against provisional reads that never became durable, and
+/// the rerun decides again on a fresh session. To keep such a rejection final,
+/// return it as `Err(PgScopeError::Application(..))`, as the second example
+/// shows.
 ///
 /// It never reruns after success, [`PgAtomicError::Rejected`],
 /// [`PgAtomicError::Begin`], an interruption, or any
@@ -182,8 +193,49 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 /// # }
 /// ```
 ///
+/// An operation's business rejection stays final even when its recovery is
+/// lost, because the body returns it as `Application`:
+/// ```no_run
+/// use batter_sqlx::{PgRerunAuthorization, PgScopeError, PgScopeFailure};
+/// enum Failure {
+///     LimitReached,
+///     Sql(sqlx::Error),
+/// }
+/// impl From<sqlx::Error> for Failure {
+///     fn from(error: sqlx::Error) -> Self { Self::Sql(error) }
+/// }
+/// # async fn example(database: &batter_sqlx::PgProfiledPool,
+/// # context: &batter_core::operation::OperationContext) {
+/// let outcome = batter_sqlx::run_atomic_profiled_rerun_in(
+///     database,
+///     context,
+///     "quota.charge",
+///     PgRerunAuthorization::transaction_scoped_body(),
+///     async |scope| {
+///         let charged = scope.application(async |sql| {
+///             let used: i64 = sqlx::query_scalar("SELECT count(*) FROM quota_charges")
+///                 .fetch_one(sql.executor()).await?;
+///             if used >= 10 {
+///                 return Err(Failure::LimitReached);
+///             }
+///             sqlx::query("INSERT INTO quota_charges DEFAULT VALUES")
+///                 .execute(sql.executor()).await?;
+///             Ok(used + 1)
+///         }).await;
+///         match charged {
+///             Err(PgScopeError::Terminal(PgScopeFailure::Recovery {
+///                 application: Failure::LimitReached, ..
+///             })) => Err(PgScopeError::Application(Failure::LimitReached)),
+///             other => other,
+///         }
+///     },
+/// ).await;
+/// # let _ = outcome;
+/// # }
+/// ```
+///
 /// The body must be callable twice:
-/// ```compile_fail,E0525
+/// ```compile_fail,E0507
 /// # async fn example(database: &batter_sqlx::PgProfiledPool,
 /// # context: &batter_core::operation::OperationContext) {
 /// let owned = String::from("moved into the first call");
@@ -218,9 +270,9 @@ pub async fn run_atomic_profiled_rerun_in<T, E>(
 /// What a first attempt that never submitted `COMMIT` permits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Rerun {
-    /// The body did not reject and the budget remains: run once more.
+    /// The body returned no rejection and the budget remains: run once more.
     Authorized,
-    /// The body rejected; its decision is final.
+    /// The body returned a rejection (`Application`); it is final.
     BodyRejected,
     /// The operation context is cancelled or expired.
     BudgetEnded,

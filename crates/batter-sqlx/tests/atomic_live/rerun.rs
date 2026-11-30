@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Outcome = PgRerunOutcome<i32, sqlx::Error>;
 
-async fn count(observer: &PgPool, table: &str) -> Result<i64> {
+pub(super) async fn count(observer: &PgPool, table: &str) -> Result<i64> {
     Ok(
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
             .fetch_one(observer)
@@ -20,7 +20,7 @@ async fn count(observer: &PgPool, table: &str) -> Result<i64> {
     )
 }
 
-async fn insert(
+pub(super) async fn insert(
     sql: &mut PgScopedSql<'_>,
     table: &str,
     call: usize,
@@ -44,10 +44,10 @@ enum Loss {
     BeforeNextOperation,
 }
 
-struct Case<'a> {
-    sessions: &'a Sessions,
-    table: &'a str,
-    calls: &'a AtomicUsize,
+pub(super) struct Case<'a> {
+    pub(super) sessions: &'a Sessions,
+    pub(super) table: &'a str,
+    pub(super) calls: &'a AtomicUsize,
 }
 
 impl Case<'_> {
@@ -84,7 +84,7 @@ impl Case<'_> {
     }
 }
 
-async fn with_case(
+pub(super) async fn with_case(
     fixture: &mut support::Fixture,
     name: &str,
     check: impl AsyncFnOnce(&Case<'_>) -> Result,
@@ -97,11 +97,11 @@ async fn with_case(
     .await?;
     let sessions = Sessions::new(&fixture.pool)?;
     let calls = AtomicUsize::new(0);
-    let body = check(&Case {
+    let body = unwound(check(&Case {
         sessions: &sessions,
         table: &table,
         calls: &calls,
-    })
+    }))
     .await;
     sessions.close().await;
     let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))

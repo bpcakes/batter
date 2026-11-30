@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     PgAtomicUncertainty, PgScopeFailure, PgScopeLoss, PgTransactionError,
-    atomic::{ChangeEvidence, Classified, Lost},
+    atomic::{ChangeEvidence, Classified, Lost, Poison},
 };
 use batter_core::operation::{Interruption, OperationOwner, RootDeadline};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -165,6 +165,68 @@ async fn a_body_rejection_after_loss_is_final() {
     assert!(matches!(
         first.result(),
         Err(PgScopeError::Application("rejected"))
+    ));
+}
+
+// An operation closure returned its own error and its savepoint recovery then
+// failed on a session that no longer answers. Exactly what the scope hands the
+// body when that loss happens.
+fn lost_recovery(application: &'static str) -> (PgScopeFailure<&'static str>, Poison) {
+    let lost = Lost::recovery(
+        application,
+        Classified::probed(native(), ChangeEvidence::NoneObserved),
+    );
+    let poison = lost.poison();
+    (lost.failure, poison)
+}
+
+#[tokio::test]
+async fn a_propagated_recovery_loss_is_rerun_even_with_the_operations_own_error() {
+    let owner = live();
+    let (failure, poison) = lost_recovery("business rejection");
+    // The body propagates the Terminal with `?`: the library cannot tell the
+    // operation's rejection from a statement failure of the same loss.
+    let first = Err(OperationError::Failed(PgAtomicError::scope_lost(
+        Err(PgScopeError::Terminal(failure)),
+        poison,
+    )));
+    let (outcome, calls) = drive(owner.context(), vec![first, Ok(5)]).await;
+    assert_eq!(
+        calls, 2,
+        "a propagated Terminal is not a returned rejection"
+    );
+    let PgRerunOutcome::Rerun { first, outcome } = outcome else {
+        panic!("rerun after a propagated recovery loss");
+    };
+    assert!(matches!(
+        first.result(),
+        Err(PgScopeError::Terminal(PgScopeFailure::Recovery {
+            application: "business rejection",
+            ..
+        }))
+    ));
+    assert!(matches!(outcome, Ok(5)));
+}
+
+#[tokio::test]
+async fn a_lost_recovery_returned_as_application_is_never_rerun() {
+    let owner = live();
+    let (failure, poison) = lost_recovery("business rejection");
+    // The body keeps its own rejection final by returning it as Application.
+    let PgScopeFailure::Recovery { application, .. } = failure else {
+        unreachable!("built as a recovery loss");
+    };
+    let first = Err(OperationError::Failed(PgAtomicError::scope_lost(
+        Err(PgScopeError::Application(application)),
+        poison,
+    )));
+    let (outcome, calls) = drive(owner.context(), vec![first]).await;
+    assert_eq!(calls, 1);
+    assert!(matches!(
+        outcome,
+        PgRerunOutcome::Single(Err(OperationError::Failed(
+            PgAtomicError::CommitNotSubmitted(_)
+        )))
     ));
 }
 

@@ -465,14 +465,15 @@ async fn never_submitted_completion_is_observed_as_uncertain_without_replaying()
     let runner = AttemptRunner::new(f.database.clone())
         .unwrap()
         .with_observer(events.clone());
-    let calls = AtomicUsize::new(0);
+    // `decide` is `AsyncFnOnce`: the runner cannot call it twice, so replay is
+    // excluded by its type. What remains observable is the event sequence, the
+    // uncommitted audit row and the lease the lost completion left busy.
     let result = runner
         .run(
             &context(2000),
             f.subject(),
             |_| async { Ok::<_, Infallible>(()) },
             async |sql, ()| {
-                calls.fetch_add(1, Ordering::SeqCst);
                 sqlx::query("INSERT INTO batter_attempt_events VALUES ($1,'never-submitted')")
                     .bind(&f.subject)
                     .execute(sql.executor())
@@ -512,7 +513,7 @@ async fn never_submitted_completion_is_observed_as_uncertain_without_replaying()
         "a lost session before COMMIT is never an unconfirmed commit: {result:?}"
     );
     // The decide callback runs arbitrary SQL, so the adapter keeps the
-    // conservative observation and never replays.
+    // conservative observation.
     assert_eq!(
         *events.0.lock().unwrap(),
         [
@@ -520,7 +521,6 @@ async fn never_submitted_completion_is_observed_as_uncertain_without_replaying()
             AttemptObservation::CommitUncertain
         ]
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(f.event_count().await, 0);
     assert!(matches!(
         f.native.admit(f.subject()).await.unwrap(),

@@ -9,7 +9,7 @@ use sqlx::{Connection, Executor, PgConnection, Postgres};
 /// this capability is not a sandbox against deliberate manipulation of the
 /// library's internal savepoints or database administration.
 ///
-/// ```compile_fail,E0616
+/// ```compile_fail,E0451
 /// fn forge(connection: &mut sqlx::PgConnection) {
 ///     let _ = batter_sqlx::PgScopedSql { connection };
 /// }
