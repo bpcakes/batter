@@ -436,16 +436,23 @@ recovery is never-submitted. The `probe_notifications` cases make a committed
 body listen for notifications, sent by its own session or concurrently by
 others, so probe statements end in client errors after the server ran them or
 are never sent behind a stale error; the outcome stays uncertain and the rerun
-entry point runs the body once. Offline tests in `atomic/continuity/tests.rs`
-read every `sqlx::Error` variant and walk every probe path, asserting that only
-an identification or `sqlx::Error::Io` yields no change. The `rerun_rules` cases
+entry point runs the body once. The `savepoint_identity` cases release or roll
+past the operation savepoint from a body that returns `Ok`, in both runners,
+and recreate the runner's savepoint name in a replacement block whose
+continuity reading fails, through validation and savepoint recovery in both
+runners; every one stays uncertain. Offline tests in
+`atomic/continuity/tests.rs` read every `sqlx::Error` variant and the I/O kinds,
+classify a failed `RELEASE` after identification and walk every probe path,
+asserting that only a reading of the original transaction or an `Io` kind that
+ends the connection yields no change. The `rerun_rules` cases
 pin that a propagated recovery loss after an operation's own rejection is rerun,
 that the same rejection returned as `Application` is final, and that a budget
 ending during the first attempt stops the rerun after its outcome is retained.
 Native Runledger's `atomic_runner` and `database_profile` Docker tests, the
 Runlimit adapter's `attempts_live` target (part of the live runner's exact
-inventory) and the reference service's lost-session submission probe (HTTP 503
-`submission_not_committed`) cover the downstream outcomes. Session ends are
+inventory) and the reference service's lost-session submission probes (HTTP 503
+`submission_not_committed`, for a fresh key and for a key an earlier attempt
+committed) cover the downstream outcomes. Session ends are
 real `pg_terminate_backend` calls; no wire-level loss of a `COMMIT`
 acknowledgement is emulated by these cases. Compile-fail doctest error codes
 are not checked by stable rustdoc; they were checked once on the pinned

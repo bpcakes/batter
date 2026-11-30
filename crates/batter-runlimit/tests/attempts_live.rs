@@ -453,6 +453,24 @@ async fn claim_before_expiry_holds_authority_through_slow_transaction() {
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn never_submitted_completion_is_observed_as_uncertain_without_replaying() {
+    let f = Fixture::new("commit-not-submitted", 2000).await;
+    // Every check returns its failure, so the pool closes before the test fails.
+    let checked = never_submitted_checks(&f).await;
+    f.pool.close().await;
+    if let Err(failure) = checked {
+        panic!("{failure}");
+    }
+}
+
+// How the wait for the ended backend finished inside the decide callback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Termination {
+    NotRequested,
+    Observed,
+    TimedOut,
+}
+
+async fn never_submitted_checks(f: &Fixture) -> Result<(), String> {
     #[derive(Default)]
     struct Events(std::sync::Mutex<Vec<AttemptObservation>>);
     impl AttemptObserver for Events {
@@ -460,11 +478,11 @@ async fn never_submitted_completion_is_observed_as_uncertain_without_replaying()
             self.0.lock().unwrap().push(event);
         }
     }
-    let f = Fixture::new("commit-not-submitted", 2000).await;
     let events = std::sync::Arc::new(Events::default());
     let runner = AttemptRunner::new(f.database.clone())
-        .unwrap()
+        .map_err(|_| "attempt runner construction failed".to_owned())?
         .with_observer(events.clone());
+    let mut termination = Termination::NotRequested;
     // `decide` is `AsyncFnOnce`: the runner cannot call it twice, so replay is
     // excluded by its type. What remains observable is the event sequence, the
     // uncommitted audit row and the lease the lost completion left busy.
@@ -487,6 +505,7 @@ async fn never_submitted_completion_is_observed_as_uncertain_without_replaying()
                     .bind(backend)
                     .execute(&f.pool)
                     .await?;
+                termination = Termination::Observed;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 while sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
@@ -495,38 +514,52 @@ async fn never_submitted_completion_is_observed_as_uncertain_without_replaying()
                 .fetch_one(&f.pool)
                 .await?
                 {
-                    assert!(
-                        tokio::time::Instant::now() < deadline,
-                        "terminated backend remained"
-                    );
+                    if tokio::time::Instant::now() >= deadline {
+                        termination = Termination::TimedOut;
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 Ok::<Authentication<_, ()>, sqlx::Error>(Authentication::Accepted("provisional"))
             },
         )
         .await;
-    assert!(
-        matches!(
-            result,
-            Err(AttemptError::Atomic(PgAtomicError::CommitNotSubmitted(_)))
-        ),
-        "a lost session before COMMIT is never an unconfirmed commit: {result:?}"
-    );
+    if termination != Termination::Observed {
+        return Err(format!("the backend did not end: {termination:?}"));
+    }
+    if !matches!(
+        result,
+        Err(AttemptError::Atomic(PgAtomicError::CommitNotSubmitted(_)))
+    ) {
+        return Err(format!(
+            "a lost session before COMMIT is never an unconfirmed commit: {result:?}"
+        ));
+    }
     // The decide callback runs arbitrary SQL, so the adapter keeps the
     // conservative observation.
-    assert_eq!(
-        *events.0.lock().unwrap(),
-        [
+    let observed = events.0.lock().unwrap().clone();
+    if observed
+        != [
             AttemptObservation::Admitted,
-            AttemptObservation::CommitUncertain
+            AttemptObservation::CommitUncertain,
         ]
-    );
-    assert_eq!(f.event_count().await, 0);
-    assert!(matches!(
-        f.native.admit(f.subject()).await.unwrap(),
-        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
-    ));
-    f.pool.close().await;
+    {
+        return Err(format!("unexpected observations: {observed:?}"));
+    }
+    let committed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM batter_attempt_events WHERE subject=$1")
+            .bind(&f.subject)
+            .fetch_one(&f.pool)
+            .await
+            .map_err(|_| "audit row count failed".to_owned())?;
+    if committed != 0 {
+        return Err(format!("{committed} audit rows committed"));
+    }
+    match f.native.admit(f.subject()).await {
+        Ok(AttemptAdmission::Denied(AttemptDenial::Busy { .. })) => Ok(()),
+        Ok(_) => Err("the lost completion left no busy lease".to_owned()),
+        Err(_) => Err("native admission failed".to_owned()),
+    }
 }
 
 #[tokio::test]

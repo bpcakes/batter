@@ -14,9 +14,9 @@ All notable changes to this workspace are documented here.
 submitted, through an abandoned operation or a native statement failure,
 including a failed validation before `COMMIT`, ends as
 `PgAtomicError::CommitNotSubmitted` instead of `PgAtomicError::Uncertain`,
-unless the foundation's continuity probe after a native failure that follows
-body SQL observes that the transaction ended, was replaced or changed, which
-stays uncertain.
+unless, after body SQL, the foundation's continuity probe finds that the
+transaction ended, was replaced or changed, or no continuity reading
+identifies it while the connection can still answer, which stays uncertain.
 `PgAtomicUncertainty::CommitUnconfirmed` now carries the native `SqlxFailure`,
 and the re-exported `PgFailurePolicy` has a sixth required method. The crate
 root and `prelude` re-export the new `PgCommitNotSubmitted`; the crate root
@@ -52,6 +52,18 @@ impl PgFailurePolicy<T> for Policy {
     fn commit_unconfirmed(&self, output: T, cause: SqlxFailure) -> Self::Error { .. }
     // ...four more required methods
 }
+```
+
+A pattern on the unconfirmed commit's nested cause no longer compiles, and a
+downcast of its error source silently stops finding `PgTransactionError`:
+
+```rust,ignore
+// Before:
+PgAtomicUncertainty::CommitUnconfirmed { output, cause: PgTransactionError::Query(native) } => ..
+let found = uncertain.source().and_then(|cause| cause.downcast_ref::<PgTransactionError>());
+// After: the cause and the source are the native failure itself.
+PgAtomicUncertainty::CommitUnconfirmed { output, cause: native } => .. // native: SqlxFailure
+let found = uncertain.source().and_then(|cause| cause.downcast_ref::<SqlxFailure>());
 ```
 
 A wildcard match still compiles and now receives never-submitted outcomes in

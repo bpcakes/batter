@@ -7,6 +7,20 @@ use batter_core::operation::{OperationContext, OperationError};
 use std::{fmt, future::Future};
 
 /// The outcome type of every attempt: exactly [`crate::run_atomic_profiled_in`]'s.
+///
+/// ```
+/// use batter_core::operation::OperationError;
+/// use batter_sqlx::{PgAtomicError, PgAttemptResult, PgRerunOutcome};
+/// fn committed(outcome: PgRerunOutcome<i64, sqlx::Error>) -> Option<i64> {
+///     let last: PgAttemptResult<i64, sqlx::Error> = outcome.into_result();
+///     match last {
+///         Ok(id) => Some(id),
+///         Err(OperationError::Failed(PgAtomicError::CommitNotSubmitted(_))) => None,
+///         Err(_) => None,
+///     }
+/// }
+/// # let _ = committed;
+/// ```
 pub type PgAttemptResult<T, E> = Result<T, OperationError<PgAtomicError<T, PgScopeError<E>>>>;
 
 /// The caller's explicit assertion that authorizes
@@ -31,6 +45,17 @@ pub type PgAttemptResult<T, E> = Result<T, OperationError<PgAtomicError<T, PgSco
 /// ```
 /// ```compile_fail,E0451
 /// let _ = batter_sqlx::PgRerunAuthorization { assertion: () };
+/// ```
+/// No duplicate of one assertion, by `Clone` or by `Copy`:
+/// ```compile_fail,E0599
+/// let authorization = batter_sqlx::PgRerunAuthorization::transaction_scoped_body();
+/// let _ = authorization.clone();
+/// ```
+/// ```compile_fail,E0382
+/// let authorization = batter_sqlx::PgRerunAuthorization::transaction_scoped_body();
+/// let first = authorization;
+/// let second = authorization;
+/// # let _ = (first, second);
 /// ```
 #[derive(Debug)]
 pub struct PgRerunAuthorization {
@@ -92,20 +117,32 @@ pub enum PgRerunOutcome<T, E> {
     /// cancelled or expired.
     Single(PgAttemptResult<T, E>),
     /// The first attempt ended [`PgAtomicError::CommitNotSubmitted`] without a
-    /// returned rejection while the context was live, so the workflow ran
-    /// exactly once more, on a freshly acquired session under the same
-    /// context. The rerun's outcome is final: there is no third attempt.
+    /// returned rejection while the context was live, so exactly one second
+    /// attempt was made under the same context. Its outcome says how far it
+    /// got: [`PgAtomicError::Begin`] means the body did not run again, and an
+    /// interruption can end the attempt before a session is acquired, before
+    /// the body is invoked or while it runs. That outcome is final: there is
+    /// no third attempt.
     Rerun {
         /// The first attempt's evidence. The runner never committed its result,
         /// which must not be used; it is retained for diagnostics.
         first: PgCommitNotSubmitted<T, PgScopeError<E>>,
-        /// The rerun's final outcome.
+        /// The second attempt's final outcome.
         outcome: PgAttemptResult<T, E>,
     },
 }
 
 impl<T, E> PgRerunOutcome<T, E> {
     /// The final outcome, explicitly discarding any first-attempt evidence.
+    ///
+    /// ```
+    /// use batter_sqlx::{PgAttemptResult, PgRerunOutcome};
+    /// fn last(outcome: PgRerunOutcome<i64, sqlx::Error>) -> PgAttemptResult<i64, sqlx::Error> {
+    ///     // Only `Ok` proves an acknowledged COMMIT, of the last attempt.
+    ///     outcome.into_result()
+    /// }
+    /// # let _ = last;
+    /// ```
     pub fn into_result(self) -> PgAttemptResult<T, E> {
         match self {
             Self::Single(outcome) | Self::Rerun { outcome, .. } => outcome,
@@ -113,6 +150,17 @@ impl<T, E> PgRerunOutcome<T, E> {
     }
 
     /// The first attempt's evidence when a rerun superseded it.
+    ///
+    /// ```
+    /// use batter_sqlx::{PgRerunOutcome, PgScopeLoss};
+    /// fn rerun_after_abandonment(outcome: &PgRerunOutcome<i64, sqlx::Error>) -> bool {
+    ///     // For diagnostics only: the first result was never committed.
+    ///     outcome
+    ///         .first_attempt()
+    ///         .is_some_and(|first| matches!(first.cause(), PgScopeLoss::OperationAbandoned))
+    /// }
+    /// # let _ = rerun_after_abandonment;
+    /// ```
     pub fn first_attempt(&self) -> Option<&PgCommitNotSubmitted<T, PgScopeError<E>>> {
         match self {
             Self::Single(_) => None,
@@ -205,7 +253,7 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 ///     fn from(error: sqlx::Error) -> Self { Self::Sql(error) }
 /// }
 /// # async fn example(database: &batter_sqlx::PgProfiledPool,
-/// # context: &batter_core::operation::OperationContext) {
+/// # context: &batter_core::operation::OperationContext, account: i64) {
 /// let outcome = batter_sqlx::run_atomic_profiled_rerun_in(
 ///     database,
 ///     context,
@@ -213,14 +261,15 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 ///     PgRerunAuthorization::transaction_scoped_body(),
 ///     async |scope| {
 ///         let charged = scope.application(async |sql| {
-///             let used: i64 = sqlx::query_scalar("SELECT count(*) FROM quota_charges")
-///                 .fetch_one(sql.executor()).await?;
-///             if used >= 10 {
-///                 return Err(Failure::LimitReached);
-///             }
-///             sqlx::query("INSERT INTO quota_charges DEFAULT VALUES")
-///                 .execute(sql.executor()).await?;
-///             Ok(used + 1)
+///             // One conditional statement: concurrent charges wait for each
+///             // other's row lock and recheck the limit, so none passes it.
+///             let used: Option<i64> = sqlx::query_scalar(
+///                 "UPDATE quota_usage SET used = used + 1 \
+///                  WHERE account_id = $1 AND used < quota RETURNING used",
+///             )
+///             .bind(account)
+///             .fetch_optional(sql.executor()).await?;
+///             used.ok_or(Failure::LimitReached)
 ///         }).await;
 ///         match charged {
 ///             Err(PgScopeError::Terminal(PgScopeFailure::Recovery {

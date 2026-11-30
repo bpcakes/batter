@@ -5,17 +5,16 @@
 //! can answer, so a body that committed its own work stays uncertain.
 use super::commit_submission::Sessions;
 use super::*;
+use batter_core::BoxError;
 use batter_core::operation::OperationError;
 use batter_sqlx::{
     PgAtomicError, PgAtomicUncertainty, PgRerunAuthorization, PgRerunOutcome, PgScopeError,
     run_atomic, run_atomic_profiled_rerun_in,
 };
 use sqlx::{Connection, PgConnection, PgPool};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use support::require;
+use tokio::{sync::watch, task::JoinHandle};
 
 struct Case<'a> {
     pool: &'a PgPool,
@@ -157,12 +156,70 @@ async fn self_notification_after_body_commit_stays_uncertain() -> Result {
     fixture.finish(body).await
 }
 
-// Notify the channel from a separate session until stopped.
-async fn notify_until(url: String, channel: String, stop: Arc<AtomicBool>) -> Result<u64> {
+// The one state notifier sessions share.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Notifying {
+    Running,
+    Stopped,
+}
+
+// Notifier sessions. The only exit stops all of them before joining each, so
+// no worker can be joined while still told to run.
+struct Notifiers {
+    phase: watch::Sender<Notifying>,
+    workers: Vec<JoinHandle<Result<u64>>>,
+}
+
+impl Notifiers {
+    fn start(url: &str, channel: &str, count: usize) -> Self {
+        let (phase, _) = watch::channel(Notifying::Running);
+        let workers = (0..count)
+            .map(|_| {
+                let worker = notify_until(url.to_owned(), channel.to_owned(), phase.subscribe());
+                tokio::spawn(worker)
+            })
+            .collect();
+        Self { phase, workers }
+    }
+
+    // Every worker's own failure, a panic's join error included, is kept.
+    async fn stop(self) -> (u64, Result) {
+        self.phase.send_replace(Notifying::Stopped);
+        let mut sent = 0;
+        let mut stopped = Ok(());
+        for worker in self.workers {
+            let joined = match worker.await {
+                Ok(Ok(count)) => {
+                    sent += count;
+                    Ok(())
+                }
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(BoxError::from(error)),
+            };
+            stopped = support::combine(stopped, joined);
+        }
+        (sent, stopped)
+    }
+}
+
+// The phase a worker observes: a group dropped without stopping stops it too.
+fn observed(phase: &watch::Receiver<Notifying>) -> Notifying {
+    match phase.has_changed() {
+        Ok(_) => *phase.borrow(),
+        Err(_) => Notifying::Stopped,
+    }
+}
+
+// Notify the channel from a separate session until the group stops.
+async fn notify_until(
+    url: String,
+    channel: String,
+    phase: watch::Receiver<Notifying>,
+) -> Result<u64> {
     let mut connection = PgConnection::connect(&url).await?;
     let statement = format!("NOTIFY {channel}");
     let mut sent = 0;
-    while !stop.load(Ordering::Relaxed) {
+    while observed(&phase) == Notifying::Running {
         sqlx::raw_sql(sqlx::AssertSqlSafe(statement.clone()))
             .execute(&mut connection)
             .await?;
@@ -229,24 +286,9 @@ async fn notifications_from_other_sessions_keep_a_committed_body_uncertain() -> 
     let mut fixture = fixture().await?;
     let url = std::env::var("DATABASE_URL")?;
     let body = with_case(&mut fixture, "others", async |case| {
-        let stop = Arc::new(AtomicBool::new(false));
-        let notifiers: Vec<_> = (0..3)
-            .map(|_| {
-                let task = notify_until(url.clone(), case.channel.to_owned(), Arc::clone(&stop));
-                tokio::spawn(task)
-            })
-            .collect();
+        let notifiers = Notifiers::start(&url, case.channel, 3);
         let rounds = unwound(listening_rounds(case)).await;
-        stop.store(true, Ordering::Relaxed);
-        let mut sent = 0;
-        let mut stopped = Ok(());
-        for notifier in notifiers {
-            match notifier.await {
-                Ok(Ok(count)) => sent += count,
-                Ok(Err(error)) => stopped = Err(error),
-                Err(_) => stopped = Err(std::io::Error::other("notifier panicked").into()),
-            }
-        }
+        let (sent, stopped) = notifiers.stop().await;
         let rounds = support::combine(rounds, stopped);
         support::combine(rounds, require!(sent > 0, "notifiers sent nothing"))
     })

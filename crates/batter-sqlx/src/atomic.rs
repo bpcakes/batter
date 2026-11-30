@@ -3,8 +3,10 @@ mod error;
 pub(crate) mod fast;
 pub(crate) mod scope;
 
+#[cfg(test)]
+pub(crate) use continuity::Classified;
 use continuity::Unconfirmed;
-pub(crate) use continuity::{ChangeEvidence, Classified, Lost, Poison};
+pub(crate) use continuity::{ChangeEvidence, Lost, Poison};
 pub use error::{
     CommitNotSubmitted, CommitUnconfirmed, PgCommitError, PgScopeError, PgScopeFailure,
     PgScopeLoss, PgTransactionError,
@@ -160,8 +162,8 @@ impl PgAtomicTransaction {
     /// When validation or savepoint recovery fails natively after the work ran,
     /// the owner first probes the same session before it is retired: one
     /// continuity `SELECT`; if that fails, `ROLLBACK TO SAVEPOINT` on its own
-    /// savepoint and a second `SELECT`, or a `ROLLBACK` when the savepoint is
-    /// gone. None of these can commit. The canonical runners use the result to
+    /// savepoint and a second `SELECT`; if either of those fails, a `ROLLBACK`.
+    /// None of these can commit. The canonical runners use the result to
     /// classify the loss; this method returns the original failure unchanged.
     ///
     /// ```no_run
@@ -204,30 +206,15 @@ impl PgAtomicTransaction {
         let unconfirmed = Unconfirmed::new(self, &savepoint);
         match result {
             Ok(value) => {
-                let mut owner = unconfirmed.confirm().await.map_err(Lost::transaction)?;
-                // RELEASE merges subtransactions without changing the checked
-                // top-level XID, role or GUCs. Its acknowledgement still matters:
-                // failure or cancellation must not return a reusable owner.
-                savepoint.release(owner.lease.connection_mut()).await?;
+                let owner = unconfirmed.settle().await.map_err(Lost::transaction)?;
                 Ok((owner, Ok(value)))
             }
-            Err(application) => {
-                // An aborted subtransaction cannot execute the validation SELECT
-                // until rollback. A missing savepoint cannot yield an owner.
-                let recovered = match unconfirmed.recover().await {
-                    // The savepoint identified the original transaction after
-                    // the body's last statement: the variant decides from here.
-                    Ok(mut owner) => match owner.validate().await {
-                        Ok(()) => Ok(owner),
-                        Err(cause) => Err(Classified::by_variant(cause)),
-                    },
-                    Err(probed) => Err(probed),
-                };
-                match recovered {
-                    Ok(owner) => Ok((owner, Err(application))),
-                    Err(recovery) => Err(Lost::recovery(application, recovery)),
-                }
-            }
+            // An aborted subtransaction cannot execute the validation SELECT
+            // until rollback. A missing savepoint cannot yield an owner.
+            Err(application) => match unconfirmed.recover().await {
+                Ok(owner) => Ok((owner, Err(application))),
+                Err(recovery) => Err(Lost::recovery(application, recovery)),
+            },
         }
     }
 

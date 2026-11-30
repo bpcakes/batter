@@ -45,8 +45,16 @@ impl Error for PgScopeRolledBack {}
 ///
 /// `scope.sql(...)` does not create a per-operation savepoint. One private guard
 /// is created at transaction birth so failed SQL cannot hide a replaced boundary.
-/// Boundary/validation loss, interruption and failed cleanup remain terminal and
-/// uncertain. Success still requires acknowledged commit. Use
+/// A loss is terminal. An observed transaction change, or a block no continuity
+/// reading identifies while the session can still answer (a missing guard
+/// included), reaches the policy's uncertain `scope_lost_after_body`. A native
+/// validation or cleanup failure after which a reading identified the original
+/// transaction or the connection failed, profile drift in an unchanged
+/// transaction and an abandoned operation reach `commit_not_submitted`. An
+/// interrupted runner future returns no outcome. A body that releases the guard
+/// and completes still commits its original transaction, which the validation
+/// before `COMMIT` identifies; the guard matters only to a later failure.
+/// Success still requires acknowledged commit. Use
 /// [`PgPolicyScope::recoverable_sql`] for an explicitly recoverable operation, or
 /// [`super::run_atomic_with`] for the existing recoverable default.
 ///

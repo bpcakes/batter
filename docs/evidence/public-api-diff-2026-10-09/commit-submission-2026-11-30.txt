@@ -2,7 +2,8 @@ batter-0naj.2 public API surface check, 2026-11-30
 
 Before: origin/master eb40a16c8cff092dac9e6106da045f2951f6757f (git archive)
 After: feat/sqlx-commit-submission-0naj.2 working commit c56ed115 (git archive);
-later commits on the branch change only rustdoc text, tests and documentation
+later commits on the branch change crate-private code, rustdoc text, tests and
+documentation; their surface checks are recorded below the hand check
 Toolchain: rustc 1.101.0-nightly (21b707e3f 2026-09-30), nightly-2026-10-01
 Method: existing surface.py over rustdoc JSON from
 `cargo +nightly-2026-10-01 rustdoc -p <package> --lib --all-features --locked --
@@ -41,6 +42,13 @@ Review fix (continuity probe after a native recovery failure), same method:
 `batter-sqlx: 1433 -> 1433 entries; 0 removed, 0 added`; the probe, its
 typestate and the change evidence are crate-private, and no public signature
 changed.
+Later fixes (Io-kind absence, identification by reading only, the release and
+recovery exits of the typestate, 270234ae and the first panel-loop repair),
+same method on the working tree before that repair's commit: 1cde933c versus
+the tree gives `batter-sqlx: 1433 -> 1433 entries; 0 removed, 0 added`, and
+eb40a16c versus the tree reproduces the counts below exactly (batter-sqlx 40,
+runledger-postgres 3, batter-runledger 2 and batter-runlimit 0 added; nothing
+removed). The new doctests and examples add no item.
 
 ## batter-sqlx: 1393 -> 1433 entries; 0 removed, 40 added
 + ADDED   enum batter_sqlx::PgCommitError

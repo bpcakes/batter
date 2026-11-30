@@ -1801,32 +1801,42 @@ and `Uncertain(CommitUnconfirmed)` follow a `COMMIT` the runner submitted;
 every other outcome ended without one, including `Rejected`,
 `Uncertain(RollbackUnconfirmed)` and `Uncertain(ScopeLost)`. The same lost
 session therefore ends as `CommitNotSubmitted` when the body returned `Ok` and
-as `RollbackUnconfirmed` when it rejected, because the runner then submitted
-`ROLLBACK` instead.
+as `RollbackUnconfirmed` when it rejected: the runner was then completing by
+rollback, and neither the validation before `ROLLBACK` nor `ROLLBACK` itself
+was acknowledged, so `ROLLBACK` may never have been submitted.
 `PgAtomicError::CommitNotSubmitted` is returned when the runner retired its
 session without submitting `COMMIT` and its continuity checks never observed a
 change to the transaction: an abandoned operation; a native failure with no
-body SQL since continuity was last confirmed (the validation before `COMMIT`,
-the setup of a later operation, or a profile check that failed while the
-transaction was unchanged); or a native failure of the validation or savepoint
-recovery that follows body SQL, when the runner's probe of the same session
-then identified the original transaction or proved that nothing can answer.
-The probe runs one continuity `SELECT`; if that fails it rolls back to the
-runner's own savepoint, which only the original transaction holds, and reads
-again; if that also fails it sends `ROLLBACK` to learn whether the connection
-still answers. None of these statements can commit. Only a probe statement
-failing with `sqlx::Error::Io`, which SQLx 0.9.0 returns when the connection
-itself fails, proves that nothing can answer; any other failure leaves the
-block unidentified, because a server error can be a stale response to an
-earlier statement and a statement the server executed can still fail on the
-client when an asynchronous notification arrives first. When the probe reads
-no transaction, another one, or a changed isolation or access mode, or cannot
-identify the block while the connection can still answer, the outcome is the
-uncertain `ScopeLost`, holding the original native cause. A body that
-releases or rolls past the runner's savepoint while
-its transaction stays open is therefore reported uncertain too: once that
-savepoint is gone, the aborted original block cannot be told from an aborted
-replacement after a body `COMMIT`. The opaque
+body SQL since a continuity reading last identified the original transaction
+(the validation before `COMMIT`, the setup of a later operation, the whole
+`ROLLBACK` after a fail-fast rejection, or a profile check that failed while
+the transaction was unchanged); or a native failure of the validation or
+savepoint recovery that follows body SQL, when the runner's probe of the same
+session then identified the original transaction or proved that nothing can
+answer. The probe runs one continuity `SELECT`; if that fails it rolls back to
+the runner's own savepoint and reads again; if the rollback or the second
+reading fails it sends `ROLLBACK` to learn whether the connection still
+answers. None of these statements can commit. Only a continuity reading
+identifies the original transaction: a successful rollback to the savepoint
+only makes a failed block readable again, because a replacement block after a
+body `COMMIT` can hold a savepoint of the same name. Only a probe statement
+failing with an `sqlx::Error::Io` whose kind shows the connection is gone (end
+of stream, reset, aborted, broken pipe, not connected, timed out) proves that
+nothing can answer; any other failure leaves the block unidentified, because a
+server error can be a stale response to an earlier statement, a statement the
+server executed can still fail on the client when an asynchronous notification
+arrives first, and SQLx 0.9.0 returns any socket write error but `WouldBlock`,
+including transient ones, as `Io`. When the probe reads no transaction, another
+one, or a changed isolation or access mode, or no reading identifies the block
+while the connection can still answer, the outcome is the uncertain
+`ScopeLost`, holding the original native cause. A body that releases or rolls
+past the runner's savepoint while its transaction stays open is therefore
+reported uncertain too, whatever it returns: after a rejection the aborted
+original block cannot be told from an aborted replacement, and after `Ok` the
+runner's `RELEASE` of that savepoint fails, which is uncertain unless the
+connection failed. A fail-fast guard matters only to a later failure: a body
+that releases it and then completes commits its original transaction, which
+the validation immediately before `COMMIT` identifies. The opaque
 `PgCommitNotSubmitted` evidence has no public constructor and no conversion
 from an uncertain outcome. It proves that no command of the runner can commit
 that transaction and, when the body issued no transaction control, that the

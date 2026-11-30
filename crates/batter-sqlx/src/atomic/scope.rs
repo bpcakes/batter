@@ -90,9 +90,10 @@ impl ScopeSavepoint {
         self.release(connection).await
     }
 
-    // Roll back to this savepoint and keep it. It exists only inside the
-    // transaction that created it, so success also identifies that transaction
-    // and leaves an aborted block able to answer queries again.
+    // Roll back to this savepoint and keep it, which leaves an aborted block
+    // able to answer queries again. PostgreSQL resolves the name within the
+    // current transaction, so success identifies nothing by itself: a
+    // replacement block can hold a savepoint of the same name.
     pub(crate) async fn rewind(
         &self,
         connection: &mut PgConnection,

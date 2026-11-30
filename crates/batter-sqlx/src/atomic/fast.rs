@@ -1,5 +1,5 @@
 use super::scope::ScopeSavepoint;
-use super::{Classified, Lost, PgAtomicTransaction, PgRollbackConfirmed, PgScopedSql, Unconfirmed};
+use super::{Lost, PgAtomicTransaction, PgRollbackConfirmed, PgScopedSql, Unconfirmed};
 use crate::PgTransactionError;
 
 #[allow(
@@ -37,18 +37,11 @@ impl PgAtomicTransaction {
                 let owner = unconfirmed.confirm().await.map_err(Lost::transaction)?;
                 Ok(FastOperation::Continue(owner, value))
             }
-            Err(application) => {
-                let rollback = match unconfirmed.recover().await {
-                    // The guard identified the original transaction after the
-                    // body's last statement: the variant decides from here.
-                    Ok(owner) => owner.rollback().await.map_err(Classified::by_variant),
-                    Err(probed) => Err(probed),
-                };
-                match rollback {
-                    Ok(confirmed) => Ok(FastOperation::Rejected(confirmed, application)),
-                    Err(recovery) => Err(Lost::recovery(application, recovery)),
-                }
-            }
+            // Guard recovery, the identifying reading and whole ROLLBACK.
+            Err(application) => match unconfirmed.reject().await {
+                Ok(confirmed) => Ok(FastOperation::Rejected(confirmed, application)),
+                Err(recovery) => Err(Lost::recovery(application, recovery)),
+            },
         }
     }
 }

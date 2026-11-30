@@ -4,16 +4,19 @@
 //! `ROLLBACK`, `PREPARE TRANSACTION`). Until continuity is confirmed again, a
 //! native failure of a runner statement shows nothing about whether it did:
 //! [`Unconfirmed`] holds the owner through that window and probes the same
-//! session before such a failure is classified. After body SQL, only positive
-//! identification of the original transaction, or proof that nothing can
-//! answer on the connection, leaves a loss never-submitted. Classification
-//! uses variants and probe replies only, never native error text or SQLSTATE.
+//! session before such a failure is classified. After body SQL, a loss is
+//! never-submitted only when a continuity reading identified the original
+//! transaction, or a failed connection proves that nothing can answer on it;
+//! every other result is uncertain. A savepoint name identifies nothing by
+//! itself: a replacement block can create one with the same name.
+//! Classification uses variants, I/O error kinds and probe replies only, never
+//! native error text or SQLSTATE.
 use super::{
-    PgAtomicTransaction, PgScopeFailure, PgScopeLoss, PgTransactionError,
+    PgAtomicTransaction, PgRollbackConfirmed, PgScopeFailure, PgScopeLoss, PgTransactionError,
     scope::{Continuity, ScopeSavepoint, command},
 };
 use sqlx::PgConnection;
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 /// What the runner established about the transaction it began. A lost scope
 /// carries this to completion, where it alone decides between
@@ -22,17 +25,16 @@ use std::sync::Arc;
 /// `NoneObserved` when two sources combine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub(crate) enum ChangeEvidence {
-    /// No check observed a change: no body SQL ran since continuity was last
-    /// confirmed; after the failure the original transaction still answered
-    /// or still held the scope savepoint; or nothing could be probed, because
-    /// the connection itself failed (`sqlx::Error::Io`) or the operation was
-    /// abandoned. That last case cannot exclude a body that ended the
-    /// transaction itself first.
+    /// No check observed a change: no body SQL ran since a continuity reading
+    /// last identified the original transaction; a reading after the failure
+    /// identified it; or nothing could be probed, because the connection
+    /// itself failed or the operation was abandoned. That last case cannot
+    /// exclude a body that ended the transaction itself first.
     NoneObserved,
     /// The transaction ended or was replaced, or its isolation or access mode
-    /// changed; or after the failure the probe could not identify the session's
-    /// transaction block as the original while the connection could still
-    /// answer. Work may have committed.
+    /// changed; or no reading identified the session's transaction block as
+    /// the original while the connection could still answer, including after
+    /// the body removed the runner's savepoint. Work may have committed.
     Observed,
 }
 
@@ -70,6 +72,18 @@ impl Classified {
             evidence: cause.change_evidence().max(probe),
             cause,
         }
+    }
+
+    // A failed RELEASE of the runner's savepoint right after a reading
+    // identified the original transaction. Unless the connection failed, the
+    // savepoint is gone: the body released or rolled past it, and a missing
+    // runner savepoint stays uncertain while the session can answer.
+    fn released(cause: PgTransactionError) -> Self {
+        let evidence = match Failure::of_statement(&cause) {
+            Failure::Disconnected => ChangeEvidence::NoneObserved,
+            Failure::Unresolved => ChangeEvidence::Observed,
+        };
+        Self::probed(cause, evidence)
     }
 }
 
@@ -141,34 +155,47 @@ impl Poison {
 
 /// The owner after body SQL ran and before continuity is confirmed again.
 ///
-/// Its only exits are [`Self::confirm`] and [`Self::recover`]. Each returns the
-/// owner once continuity is confirmed or the scope savepoint identified the
-/// original transaction, and otherwise classifies the failure after probing.
+/// Its exits are [`Self::confirm`], [`Self::settle`], [`Self::recover`] and
+/// [`Self::reject`]. Each returns the owner, or rolls it back, only after a
+/// continuity reading identified the original transaction, and otherwise
+/// classifies the failure; a native failure before that reading is probed.
+/// The runner statements, and their number, are the same as without the
+/// typestate: the probe adds statements only after such a failure.
 pub(crate) struct Unconfirmed<'s> {
     owner: PgAtomicTransaction,
     savepoint: &'s ScopeSavepoint,
 }
 
 /// What a failed probe statement shows about its connection, decided by the
-/// `sqlx::Error` variant alone. In SQLx 0.9.0 a failed statement can be one
-/// the server executed (an asynchronous notification without a listener
-/// buffer ends it in `Protocol`), or one never sent (a stale error response
-/// to an earlier statement is returned first); see the primary-source record.
+/// `sqlx::Error` variant and, for `Io`, the error kind alone. In SQLx 0.9.0 a
+/// failed statement can be one the server executed (an asynchronous
+/// notification without a listener buffer ends it in `Protocol`), or one never
+/// sent (a stale error response to an earlier statement is returned first),
+/// and a socket write error of any kind but `WouldBlock` is returned as `Io`;
+/// see the primary-source record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
-    /// `sqlx::Error::Io`: the socket failed or reached end of stream, the only
-    /// variant SQLx produces from the connection itself once it is set up.
-    /// Nothing can answer on this connection any more.
+    /// `sqlx::Error::Io` whose kind shows the transport is gone: end of stream,
+    /// a reset, aborted or unconnected socket, a broken pipe, or a connection
+    /// the kernel timed out. Nothing can answer on this connection any more.
     Disconnected,
-    /// Every other variant, including future ones: the session may still
-    /// answer, so the failure identifies nothing.
+    /// Every other variant or I/O kind, including future ones: the session may
+    /// still answer, so the failure identifies nothing.
     Unresolved,
 }
 
 impl Failure {
     fn of(error: &sqlx::Error) -> Self {
         match error {
-            sqlx::Error::Io(_) => Self::Disconnected,
+            sqlx::Error::Io(error) => match error.kind() {
+                io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::TimedOut => Self::Disconnected,
+                _ => Self::Unresolved,
+            },
             _ => Self::Unresolved,
         }
     }
@@ -215,11 +242,11 @@ impl Answer {
 enum Probe {
     /// Read continuity: XID, isolation and access mode.
     Read,
-    /// The read identified nothing: roll back to the runner's savepoint,
-    /// which only the original transaction holds, and which makes a failed
-    /// block answer again without ending it.
+    /// The read identified nothing: roll back to the runner's savepoint, which
+    /// makes a failed block answer again without ending it.
     Rewind,
-    /// The savepoint identified the original transaction: read again.
+    /// The rewind succeeded: read again. Only the reading identifies, because
+    /// a replacement block can hold a savepoint of the same name.
     Reread,
     /// Nothing identified the transaction: does the connection still answer?
     Rollback,
@@ -248,11 +275,12 @@ impl Probe {
 
     fn after_reread(answer: Answer) -> Self {
         match answer {
-            // A savepoint of that name in a replacement block takes deliberate
-            // manipulation; the reading still overrules the name.
+            Answer::Original | Answer::Failed(Failure::Disconnected) => {
+                Self::Decided(ChangeEvidence::NoneObserved)
+            }
             Answer::Changed => Self::Decided(ChangeEvidence::Observed),
-            // Identified after the body's last statement; nothing ran since.
-            Answer::Original | Answer::Failed(_) => Self::Decided(ChangeEvidence::NoneObserved),
+            // The name rolled back, but nothing read the transaction.
+            Answer::Failed(Failure::Unresolved) => Self::Rollback,
         }
     }
 
@@ -274,7 +302,8 @@ impl<'s> Unconfirmed<'s> {
         Self { owner, savepoint }
     }
 
-    /// The body returned `Ok`: validate before the owner is used again.
+    /// The body returned `Ok` and the savepoint stays (the fail-fast guard):
+    /// validate before the owner is used again.
     pub(crate) async fn confirm(mut self) -> Result<PgAtomicTransaction, Classified> {
         match self.owner.validate().await {
             Ok(()) => Ok(self.owner),
@@ -282,18 +311,47 @@ impl<'s> Unconfirmed<'s> {
         }
     }
 
-    /// The body returned `Err`: roll back to and release the savepoint.
-    /// Success shows the original transaction still held it; the caller then
-    /// validates or rolls back with the variant deciding.
+    /// The body returned `Ok` inside its operation savepoint: validate, then
+    /// release the savepoint. RELEASE merges subtransactions without changing
+    /// the checked top-level XID, role or GUCs, but its acknowledgement still
+    /// matters: failure or cancellation must not return a reusable owner.
+    pub(crate) async fn settle(self) -> Result<PgAtomicTransaction, Classified> {
+        let savepoint = self.savepoint;
+        let mut owner = self.confirm().await?;
+        match savepoint.release(owner.lease.connection_mut()).await {
+            Ok(()) => Ok(owner),
+            Err(cause) => Err(Classified::released(cause)),
+        }
+    }
+
+    /// The body returned `Err`: roll back to and release the savepoint, then
+    /// read continuity. Only that reading identifies the original transaction.
     pub(crate) async fn recover(mut self) -> Result<PgAtomicTransaction, Classified> {
-        match self
-            .savepoint
-            .rollback(self.owner.lease.connection_mut())
-            .await
-        {
+        match self.rewind_and_read().await {
             Ok(()) => Ok(self.owner),
             Err(cause) => Err(self.classify(cause).await),
         }
+    }
+
+    /// A fail-fast rejection: recover as [`Self::recover`] does, then roll the
+    /// whole transaction back with no statement between that reading and
+    /// `ROLLBACK`, so a failed `ROLLBACK` is classified by its variant.
+    pub(crate) async fn reject(mut self) -> Result<PgRollbackConfirmed, Classified> {
+        if let Err(cause) = self.rewind_and_read().await {
+            return Err(self.classify(cause).await);
+        }
+        match command(self.owner.lease.connection_mut(), "ROLLBACK").await {
+            Ok(()) => Ok(PgRollbackConfirmed(())),
+            Err(cause) => Err(Classified::by_variant(cause)),
+        }
+    }
+
+    // Savepoint rollback and release, then the identifying reading.
+    async fn rewind_and_read(&mut self) -> Result<(), PgTransactionError> {
+        self.savepoint
+            .rollback(self.owner.lease.connection_mut())
+            .await?;
+        self.owner.validate().await
     }
 
     // A change variant is evidence by itself; a native failure is probed. The

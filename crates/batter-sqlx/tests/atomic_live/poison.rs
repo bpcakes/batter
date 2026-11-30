@@ -132,8 +132,8 @@ async fn poisoned_scope_repeats_original_cause_without_invoking_work() -> Result
         .await
         .expect_err("poisoned scope cannot commit");
         // A swallowed native failure poisoned the scope. The probe rolled back
-        // to the operation savepoint, which only the original transaction
-        // holds, and read it unchanged: never submitted.
+        // to the operation savepoint, and its reading after that identified
+        // the original transaction unchanged: never submitted.
         let PgAtomicError::CommitNotSubmitted(evidence) = error else {
             panic!("a native poison never submitted COMMIT");
         };

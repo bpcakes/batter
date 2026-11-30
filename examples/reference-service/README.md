@@ -130,7 +130,10 @@ savepoint scopes. The runner owns commit/rollback and releases output or rejecti
 only after acknowledgement; uncertain results retain the domain output/error.
 A transaction the runner retired before it submitted `COMMIT` is reported as
 not committed (HTTP 503 `submission_not_committed`): the submission SQL issues no
-transaction control, so the same key can be submitted again.
+transaction control, so that attempt committed nothing and the same key can be
+submitted again. The response speaks for that attempt only: an earlier attempt
+with the same key may have committed the command, so it also names the key's
+`reconciliation_path`.
 All completion paths retire the session; cancellation still leaves uncertainty.
 The service never retries automatically: reconcile by original owner/key, since
 absence while an old session may still settle is not rollback proof. Completion
@@ -349,7 +352,7 @@ target; its native initialization, ownership, durable execution, callback and
 business-failure cases replace the retired hosted-control protocol cases.
 The earlier 58 runner entries (56 database and two offline signal cases), plus the
 separate maintenance-session probe, passed on both supported toolchains on Linux.
-The current inventory has 74 entries: 69 database probes, four offline signal
+The current inventory has 75 entries: 70 database probes, four offline signal
 controls and the private child entry; the two metrics export probes require the
 `metrics-export` feature, which the runner selects. Its eight protected-startup rows are
 described in [testing](../../docs/testing.md#protected-startup-consumer-process-cases);

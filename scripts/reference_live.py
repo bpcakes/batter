@@ -75,6 +75,7 @@ DATABASE_CASES = frozenset({
     "migrations_and_transactional_enqueue",
     "reference_delivery_command_and_reconciliation",
     "reference_delivery_lost_session_is_not_committed",
+    "reference_delivery_replayed_key_lost_session_speaks_for_the_attempt",
     "isolated_durable_execution_and_shutdown",
 })
 # Offline signal controls use a withheld synthetic handshake, not a database query.

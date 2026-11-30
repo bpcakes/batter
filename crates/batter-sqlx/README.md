@@ -39,11 +39,16 @@ submitted `COMMIT`, with no observed change to the transaction, returns
 that ended a scope, or a native failure of the validation before `COMMIT`.
 After body SQL, a native failure of validation or savepoint recovery is first
 followed by a continuity probe of the same session (a `SELECT`, then if needed
-`ROLLBACK TO SAVEPOINT` on the runner's savepoint and `ROLLBACK`). It stays
-never-submitted only when the probe identifies the original transaction or a
-probe statement fails with `sqlx::Error::Io`, proving that nothing can answer;
-a changed transaction, or a block it cannot identify while the connection can
-still answer, keeps the outcome uncertain. Its
+`ROLLBACK TO SAVEPOINT` on the runner's savepoint, a second `SELECT` and
+`ROLLBACK`). It stays never-submitted only when a continuity reading identifies
+the original transaction, or a probe statement fails with an `sqlx::Error::Io`
+whose kind shows the connection is gone (end of stream, reset, aborted, broken
+pipe, not connected, timed out), proving that nothing can answer. A successful
+rollback to the runner's savepoint identifies nothing by itself, since a
+replacement block can hold a savepoint of that name. A changed transaction, a
+block no reading identifies while the connection can still answer, and a failed
+`RELEASE` of the runner's operation savepoint after the body removed it keep
+the outcome uncertain. Its
 opaque `PgCommitNotSubmitted` evidence retains the body result and first loss
 cause, has no public constructor, and means the transaction did not commit
 unless the body issued transaction control itself; it is not rollback
@@ -178,8 +183,11 @@ There is one private guard at transaction setup, with no savepoint per successfu
 call. An ordinary SQL/application error rolls back all prior transaction writes
 before returning the original error. A changed transaction identity and a
 missing guard remain uncertain: the probe after the failed guard recovery
-observes them. Transport loss that leaves no session to probe and abandoned
-work end as `CommitNotSubmitted`; both reach the policy's required methods.
+observes them. A body that releases the guard and then completes still commits
+its original transaction, which the validation before `COMMIT` identifies; the
+guard matters only to a later failure. Transport loss that leaves no session to
+probe and abandoned work end as `CommitNotSubmitted`; both reach the policy's
+required methods.
 The guard permits recovery from PostgreSQL's failed-transaction state before
 checking original transaction identity; a bare ROLLBACK cannot prove that identity.
 
@@ -767,7 +775,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 80-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 82-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases, the Runlimit adapter's
 sixteen attempt-runner cases and thirty-six authority-
 and-protected-verification cases,

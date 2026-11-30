@@ -46,10 +46,27 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
     for kind in [
         io::ErrorKind::UnexpectedEof,
         io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionAborted,
         io::ErrorKind::BrokenPipe,
+        io::ErrorKind::NotConnected,
+        io::ErrorKind::TimedOut,
     ] {
         let error = sqlx::Error::Io(io::Error::new(kind, "connection"));
         assert_eq!(Failure::of(&error), Failure::Disconnected, "{kind:?}");
+    }
+    // SQLx returns every socket write error but `WouldBlock` as it is; a
+    // transient one leaves a connection that can still answer. Any kind not
+    // listed above, such as the one Rust gives an unmapped errno, is the same.
+    for kind in [
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::WouldBlock,
+        io::ErrorKind::OutOfMemory,
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::NetworkUnreachable,
+        io::ErrorKind::Other,
+    ] {
+        let error = sqlx::Error::Io(io::Error::new(kind, "transient"));
+        assert_eq!(Failure::of(&error), Failure::Unresolved, "{kind:?}");
     }
     let answered = [
         // A notification reaching a connection without a listener buffer.
@@ -66,17 +83,52 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
     for error in &answered {
         assert_eq!(Failure::of(error), Failure::Unresolved, "{error:?}");
     }
-    let statement =
-        PgTransactionError::Query(sqlx::Error::Io(io::ErrorKind::BrokenPipe.into()).into());
-    assert_eq!(Failure::of_statement(&statement), Failure::Disconnected);
+    assert_eq!(
+        Failure::of_statement(&io(io::ErrorKind::BrokenPipe)),
+        Failure::Disconnected
+    );
+    assert_eq!(
+        Failure::of_statement(&io(io::ErrorKind::Interrupted)),
+        Failure::Unresolved
+    );
     let notified = PgTransactionError::Query(sqlx::Error::Protocol("notification".into()).into());
     assert_eq!(Failure::of_statement(&notified), Failure::Unresolved);
-    for change in [
+    for change in changes() {
+        assert_eq!(Failure::of_statement(&change), Failure::Unresolved);
+    }
+}
+
+fn io(kind: io::ErrorKind) -> PgTransactionError {
+    PgTransactionError::Query(sqlx::Error::Io(kind.into()).into())
+}
+
+fn changes() -> [PgTransactionError; 3] {
+    [
         PgTransactionError::TransactionBoundaryLost,
         PgTransactionError::TransactionIsolationChanged,
         PgTransactionError::TransactionAccessChanged,
-    ] {
-        assert_eq!(Failure::of_statement(&change), Failure::Unresolved);
+    ]
+}
+
+// The runner's RELEASE failed right after a reading identified the original
+// transaction: the savepoint is gone unless the connection failed.
+#[test]
+fn a_failed_release_after_identification_stays_uncertain_unless_disconnected() {
+    let released = |cause| Classified::released(cause).evidence;
+    assert_eq!(
+        released(io(io::ErrorKind::UnexpectedEof)),
+        ChangeEvidence::NoneObserved
+    );
+    let missing = PgTransactionError::Query(sqlx::Error::Database(Box::new(ServerError)).into());
+    assert_eq!(released(missing), ChangeEvidence::Observed);
+    assert_eq!(
+        released(io(io::ErrorKind::Interrupted)),
+        ChangeEvidence::Observed
+    );
+    let notified = PgTransactionError::Query(sqlx::Error::Protocol("notification".into()).into());
+    assert_eq!(released(notified), ChangeEvidence::Observed);
+    for change in changes() {
+        assert_eq!(released(change), ChangeEvidence::Observed);
     }
 }
 
@@ -125,6 +177,17 @@ fn a_session_that_still_answers_never_proves_absence() {
         drive(&[Reply::Read(Answer::Changed)]),
         ChangeEvidence::Observed
     );
+    // A replacement block holding a savepoint of the runner's name rolls back
+    // to it, and the reading after it is refused: the name identifies nothing.
+    let rewound = Reply::Statement(Ok(()));
+    assert_eq!(
+        drive(&[REFUSED, rewound, REFUSED, answered]),
+        ChangeEvidence::Observed
+    );
+    assert_eq!(
+        drive(&[REFUSED, rewound, REFUSED, UNRESOLVED]),
+        ChangeEvidence::Observed
+    );
 }
 
 #[test]
@@ -133,14 +196,10 @@ fn identification_or_a_failed_connection_allows_never_submitted() {
     let rewound = Reply::Statement(Ok(()));
     let disconnected = Reply::Statement(Err(Failure::Disconnected));
     assert_eq!(drive(&[original]), ChangeEvidence::NoneObserved);
-    // A failed original block, made readable again by its own savepoint; the
-    // second reading can itself fail without undoing the identification.
+    // A failed original block, made readable again by its own savepoint, and
+    // then read: the reading identifies it.
     assert_eq!(
         drive(&[REFUSED, rewound, original]),
-        ChangeEvidence::NoneObserved
-    );
-    assert_eq!(
-        drive(&[REFUSED, rewound, REFUSED]),
         ChangeEvidence::NoneObserved
     );
     // A savepoint name reused in a replacement block: the reading overrules it.
@@ -160,11 +219,19 @@ fn identification_or_a_failed_connection_allows_never_submitted() {
         drive(&[REFUSED, UNRESOLVED, disconnected]),
         ChangeEvidence::NoneObserved
     );
+    assert_eq!(
+        drive(&[REFUSED, rewound, lost]),
+        ChangeEvidence::NoneObserved
+    );
+    assert_eq!(
+        drive(&[REFUSED, rewound, REFUSED, disconnected]),
+        ChangeEvidence::NoneObserved
+    );
 }
 
 // Every path through the probe. `NoneObserved` needs a reading of the
-// original XID, a successful rewind, or a failed connection; any reading of
-// a changed transaction is `Observed`.
+// original XID or a failed connection; a successful rewind alone is neither,
+// and any reading of a changed transaction is `Observed`.
 #[test]
 fn every_probe_path_keeps_the_classification_invariant() {
     fn walk(state: Probe, path: &mut Vec<(Probe, Reply)>, paths: &mut usize) {
@@ -184,13 +251,9 @@ fn every_probe_path_keeps_the_classification_invariant() {
             }
             Probe::Decided(evidence) => {
                 *paths += 1;
-                let identified = path.iter().any(|step| {
-                    matches!(
-                        step,
-                        (Probe::Read, Reply::Read(Answer::Original))
-                            | (Probe::Rewind, Reply::Statement(Ok(())))
-                    )
-                });
+                let identified = path
+                    .iter()
+                    .any(|(_, reply)| matches!(reply, Reply::Read(Answer::Original)));
                 let disconnected = path.iter().any(|(_, reply)| {
                     matches!(
                         reply,
@@ -228,5 +291,5 @@ fn every_probe_path_keeps_the_classification_invariant() {
     }
     let mut paths = 0;
     walk(Probe::Read, &mut Vec::new(), &mut paths);
-    assert_eq!(paths, 11, "every path was checked");
+    assert_eq!(paths, 13, "every path was checked");
 }

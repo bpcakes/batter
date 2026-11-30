@@ -363,10 +363,11 @@ one found before `COMMIT`; the low-level owner returns the same three cases as
 Against the proactive review:
 
 1. `PgCommitNotSubmitted` and the low-level `CommitNotSubmitted` have no public
-   constructor and no conversion from an uncertain outcome; `PgRerunAuthorization`
-   has no `Default`, `Clone` or `Copy` (compile-fail doctests). A consumer or a
-   policy cannot launder uncertainty into never-submitted evidence; forging an
-   uncertain value only over-reports uncertainty.
+   constructor and no conversion from an uncertain outcome or from a runner's
+   `PgAtomicError`; `PgRerunAuthorization` has no `Default`, `Clone`, `Copy` or
+   field construction. Each property has its own compile-fail doctest. A
+   consumer or a policy cannot launder uncertainty into never-submitted
+   evidence; forging an uncertain value only over-reports uncertainty.
 2. No cause or SQLSTATE matching remains for the split: exhaustive
    `PgAtomicError` matches and the sixth required policy method force handling.
    The rerun's preconditions (outcome kind, body rejection, live budget, at most
@@ -400,23 +401,38 @@ Against the proactive review:
    block, or in a failed block that no longer holds the runner's savepoint. A
    second review round found the first probe trusted any failed probe statement
    as absence; SQLx returns errors for statements the server executed and stale
-   errors for statements never sent. Only `sqlx::Error::Io` now counts as proof
-   that nothing can answer (recurring-defect assessment recorded on the owning
-   Bead). Transaction control is not provable when the connection failed or the
-   operation is abandoned before the probe reads it, which is the documented
-   residual.
-   A runner savepoint the body releases while the original block stays open is
-   reported uncertain, because SQL cannot tell that aborted block from a
-   replacement after a body `COMMIT`; a second savepoint made at birth would
-   let the probe identify it, at the cost of one more subtransaction in every
-   transaction (proposed, not adopted). No SQLSTATE is classified. Server lock
+   errors for statements never sent. A panel round then found two more forms of
+   the same over-trust: every `sqlx::Error::Io` counted as absence, although
+   SQLx returns transient write errors as `Io` too, and a successful rollback
+   to the runner's savepoint counted as identification, although a replacement
+   block can recreate that name; and a failed `RELEASE` of the operation
+   savepoint after an `Ok` body was classified by its variant. Both
+   recurring-defect assessments are recorded on the owning Bead. The classifier
+   now concludes no change after body SQL only from a continuity reading of the
+   original transaction, or from an `Io` kind that ends the connection (end of
+   stream, reset, aborted, broken pipe, not connected, timed out); the rewind
+   only makes a failed block readable, and savepoint recovery ends with its
+   identifying reading inside the same typestate. Transaction control is not
+   provable when the connection failed or the operation is abandoned before the
+   probe reads it, which is the documented residual.
+   A runner savepoint the body releases or rolls past while the original block
+   stays open is reported uncertain whatever the body returns: after a
+   rejection SQL cannot tell that aborted block from a replacement after a body
+   `COMMIT`, and after `Ok` the runner's `RELEASE` fails without a failed
+   connection. A second savepoint made at birth would let the probe identify
+   the first case, at the cost of one more subtransaction in every transaction
+   (proposed, not adopted). A fail-fast body that releases the guard and then
+   completes still commits its original transaction, identified by the
+   validation before `COMMIT`; checking the guard's presence there would add a
+   statement to every completion. No SQLSTATE is classified. Server lock
    release after retirement is PostgreSQL behavior.
 
 Executed evidence: offline classifier, probe state-machine and
 rerun-orchestration unit tests, compile-fail doctests with their error codes
 checked on the pinned compiler, live `atomic_live` (`commit_submission`,
-`recovery_probe`, `probe_notifications`, `rerun`, `rerun_rules` and the
-reclassified existing cases), probe and rerun mutation runs, Runledger Docker
-and Runlimit `attempts_live` cases, and the reference service's lost-session
-probe on PostgreSQL 18.7, recorded in the owning Bead. Fresh-agent usability
-evaluation remains proposed and unexecuted.
+`recovery_probe`, `probe_notifications`, `savepoint_identity`, `rerun`,
+`rerun_rules` and the reclassified existing cases), probe and rerun mutation
+runs, Runledger Docker and Runlimit `attempts_live` cases, and the reference
+service's lost-session probes (fresh and replayed key) on PostgreSQL 18.7,
+recorded in the owning Bead. Fresh-agent usability evaluation remains proposed
+and unexecuted.

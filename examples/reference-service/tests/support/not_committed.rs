@@ -1,12 +1,16 @@
 //! A submission whose session is lost before COMMIT, through HTTP: the
-//! runner's never-submitted outcome becomes 503 `submission_not_committed`,
-//! and nothing of the submission commits.
+//! runner's never-submitted outcome becomes 503 `submission_not_committed`.
+//! The response speaks for that attempt only: nothing of it commits, and a
+//! command an earlier attempt committed under the same key stays committed.
 use super::ProbeResult;
 use super::delivery::{TOKEN_A, assert_code, envelope_request, prepare_commands};
 use axum::http::{Method, StatusCode};
+use batter_example_reference_service::http::InProcessRequestClient;
+use serde_json::Value;
 use sqlx::{Connection, PgConnection, PgPool};
 use std::time::Duration;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -17,45 +21,154 @@ const COMMAND: &str = r#"{
     "payload": {"primary": 7}
 }"#;
 
+const REPLAYED_KEY: &str = "command-replayed-lost-session";
+const REPLAYED_COMMAND: &str = r#"{
+    "expected_generation": 1,
+    "idempotency_key": "command-replayed-lost-session",
+    "payload": {"primary": 8}
+}"#;
+
+const ATTEMPT_ONLY: &str = "this attempt committed nothing; an earlier attempt with this key may \
+                            have; submit again with the same idempotency key or query the retained key";
+
 pub async fn lost_session_is_not_committed(pool: PgPool) -> ProbeResult {
     let fixture = prepare_commands(pool).await?;
-    // The same login as the service, so it may end the service's backend.
-    let options = fixture.pool.connect_options().as_ref().clone();
-    let mut control = PgConnection::connect_with(&options).await?;
-    // Hold the record row: the submission's `FOR UPDATE` waits inside its
-    // transaction, after its first write, until its backend is ended.
-    let mut holder = fixture.pool.begin().await?;
-    sqlx::query("SELECT 1 FROM reference_records WHERE id = $1 FOR UPDATE")
-        .bind(fixture.record_a)
-        .execute(&mut *holder)
-        .await?;
-    let path = format!("/records/{}/deliveries", fixture.record_a);
-    let (submitted, ended) = tokio::join!(
-        envelope_request(&fixture.app_a, Method::POST, &path, TOKEN_A, Some(COMMAND)),
-        end_waiting_backend(&mut control),
+    let (status, body) = lost_submission(
+        &fixture.pool,
+        &fixture.app_a,
+        fixture.record_a,
+        Hold::RecordRow,
+        COMMAND,
+    )
+    .await?;
+    assert_not_committed(status, &body, KEY);
+    assert_eq!(
+        retained(&fixture.pool, KEY).await?,
+        0,
+        "the lost submission committed nothing"
     );
+    Ok(())
+}
+
+pub async fn replayed_key_lost_session_speaks_for_the_attempt(pool: PgPool) -> ProbeResult {
+    let fixture = prepare_commands(pool).await?;
+    let path = format!("/records/{}/deliveries", fixture.record_a);
+    let (status, accepted) = envelope_request(
+        &fixture.app_a,
+        Method::POST,
+        &path,
+        TOKEN_A,
+        Some(REPLAYED_COMMAND),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "unexpected response: {accepted}"
+    );
+    let delivery = accepted["delivery"]["delivery_id"].clone();
+    let (status, body) = lost_submission(
+        &fixture.pool,
+        &fixture.app_a,
+        fixture.record_a,
+        Hold::CommandInserts,
+        REPLAYED_COMMAND,
+    )
+    .await?;
+    assert_not_committed(status, &body, REPLAYED_KEY);
+    assert_eq!(
+        retained(&fixture.pool, REPLAYED_KEY).await?,
+        1,
+        "the earlier attempt's command stays committed"
+    );
+    let reconciliation = body["reconciliation_path"]
+        .as_str()
+        .ok_or("the response names no reconciliation path")?;
+    let (status, by_key) =
+        envelope_request(&fixture.app_a, Method::GET, reconciliation, TOKEN_A, None).await?;
+    assert_eq!(status, StatusCode::OK, "unexpected response: {by_key}");
+    assert_eq!(by_key["delivery"]["delivery_id"], delivery);
+    Ok(())
+}
+
+// What keeps the submission waiting inside its transaction.
+#[derive(Clone, Copy, Debug)]
+enum Hold {
+    // The record row: the submission's `FOR UPDATE` waits after its first
+    // write.
+    RecordRow,
+    // The command table's inserts: an attempt with a committed key waits at
+    // its idempotent insert, before it could replay the command.
+    CommandInserts,
+}
+
+// Submit `command` while `hold` keeps it waiting, and end the waiting backend.
+async fn lost_submission(
+    pool: &PgPool,
+    app: &InProcessRequestClient,
+    record: Uuid,
+    hold: Hold,
+    command: &str,
+) -> TestResult<(StatusCode, Value)> {
+    // The same login as the service, so it may end the service's backend.
+    let options = pool.connect_options().as_ref().clone();
+    let mut control = PgConnection::connect_with(&options).await?;
+    let mut holder = pool.begin().await?;
+    let held = match hold {
+        Hold::RecordRow => {
+            sqlx::query("SELECT 1 FROM reference_records WHERE id = $1 FOR UPDATE")
+                .bind(record)
+                .execute(&mut *holder)
+                .await
+        }
+        Hold::CommandInserts => {
+            sqlx::query("LOCK TABLE reference_delivery_commands IN SHARE MODE")
+                .execute(&mut *holder)
+                .await
+        }
+    };
+    let submitted = match held {
+        Ok(_) => {
+            let path = format!("/records/{record}/deliveries");
+            let (submitted, ended) = tokio::join!(
+                envelope_request(app, Method::POST, &path, TOKEN_A, Some(command)),
+                end_waiting_backend(&mut control),
+            );
+            ended.and(submitted)
+        }
+        Err(error) => Err(error.into()),
+    };
     let released = holder.rollback().await;
     let closed = control.close().await;
-    ended?;
+    let submitted = submitted?;
     released?;
     closed?;
-    let (status, body) = submitted?;
+    Ok(submitted)
+}
+
+fn assert_not_committed(status: StatusCode, body: &Value, key: &str) {
     assert_code(
         status,
-        &body,
+        body,
         StatusCode::SERVICE_UNAVAILABLE,
         "submission_not_committed",
     );
     assert_eq!(body["outcome"], "not_committed");
-    assert_eq!(body["idempotency_key"], KEY);
-    let retained: i64 = sqlx::query_scalar(
+    assert_eq!(body["idempotency_key"], key);
+    assert_eq!(
+        body["reconciliation_path"],
+        format!("/delivery-commands/{key}")
+    );
+    assert_eq!(body["message"], ATTEMPT_ONLY);
+}
+
+async fn retained(pool: &PgPool, key: &str) -> TestResult<i64> {
+    Ok(sqlx::query_scalar(
         "SELECT count(*) FROM reference_delivery_commands WHERE idempotency_key = $1",
     )
-    .bind(KEY)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert_eq!(retained, 0, "the lost submission committed nothing");
-    Ok(())
+    .bind(key)
+    .fetch_one(pool)
+    .await?)
 }
 
 // End the one backend of this database that waits on a lock.
@@ -81,7 +194,7 @@ async fn end_waiting_backend(control: &mut PgConnection) -> TestResult {
             };
         }
         if Instant::now() >= deadline {
-            return Err("the submission never waited on the held record".into());
+            return Err("the submission never waited on the held lock".into());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

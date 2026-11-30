@@ -528,12 +528,15 @@ struct NotCommittedResponse<'a> {
     outcome: &'static str,
     code: &'static str,
     idempotency_key: &'a str,
+    reconciliation_path: String,
     message: &'static str,
     request_id: &'a str,
 }
 
-// The submission body issues no transaction control, so a transaction retired
-// before COMMIT was submitted did not commit. Retrying the key is safe.
+// The submission body issues no transaction control, so this attempt's
+// transaction, retired before COMMIT was submitted, committed nothing. The
+// evidence covers this attempt only: an earlier attempt with the same key may
+// have committed the command, so the key lookup answers for it.
 fn not_committed_response(key: &str, metadata: &TrustedRequestMetadata) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -542,7 +545,9 @@ fn not_committed_response(key: &str, metadata: &TrustedRequestMetadata) -> Respo
             outcome: "not_committed",
             code: "submission_not_committed",
             idempotency_key: key,
-            message: "the command did not commit; submit it again with the same idempotency key",
+            reconciliation_path: format!("/delivery-commands/{key}"),
+            message: "this attempt committed nothing; an earlier attempt with this key may have; \
+                      submit again with the same idempotency key or query the retained key",
             request_id: metadata.correlation_id().as_str(),
         }),
     )

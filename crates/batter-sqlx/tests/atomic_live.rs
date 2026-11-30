@@ -55,6 +55,8 @@ mod rerun;
 mod rerun_rules;
 #[path = "atomic_live/runner.rs"]
 mod runner;
+#[path = "atomic_live/savepoint_identity.rs"]
+mod savepoint_identity;
 #[path = "atomic_live/session_state.rs"]
 mod session_state;
 #[path = "atomic_live/snapshots.rs"]

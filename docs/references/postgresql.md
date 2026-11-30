@@ -45,6 +45,17 @@ and the workspace-locked SQLx 0.9.0 registry source:
   [RELEASE SAVEPOINT](https://www.postgresql.org/docs/18/sql-release-savepoint.html)
   releases the named savepoint "and all active savepoints that were created
   after the named savepoint".
+  [SAVEPOINT](https://www.postgresql.org/docs/18/sql-savepoint.html) "establishes
+  a new savepoint within the current transaction", and when names repeat "the
+  old savepoint is kept, though only the more recent one will be used when
+  rolling back or releasing": a name resolves only within the transaction that
+  issues the command.
+- [The system catalog schema](https://www.postgresql.org/docs/18/ddl-schemas.html#DDL-SCHEMAS-CATALOG):
+  "If it is not named explicitly in the path then it is implicitly searched
+  before searching the path's schemas"; "you can explicitly place pg_catalog at
+  the end of your search path if you prefer to have user-defined names override
+  built-in names". A type name in a cast resolves through that path, which the
+  live case uses to make a continuity reading fail in a replacement block.
 - [ROLLBACK](https://www.postgresql.org/docs/18/sql-rollback.html): "Issuing
   ROLLBACK outside of a transaction block emits a warning and otherwise has no
   effect."
@@ -64,9 +75,14 @@ and the workspace-locked SQLx 0.9.0 registry source:
 - `sqlx-core/src/net/socket/buffered.rs` (lines 286-293) reports end of stream
   as `io::ErrorKind::UnexpectedEof`; socket read, write and flush failures are
   `io::Error` as well, and all surface as `Error::Io`. `Error::Tls` is produced
-  only while TLS is set up (`net/tls/tls_rustls.rs`). SQLx's own `PgListener`
-  (`listener.rs`, lines 284-293) treats such `Error::Io` kinds as a dead
-  connection.
+  only while TLS is set up (`net/tls/tls_rustls.rs`).
+- `sqlx-core/src/net/socket/mod.rs` `Write::poll` (lines 99-111) waits for
+  writability only on `io::ErrorKind::WouldBlock` and returns every other
+  write error unchanged, a transient one (an interrupted call, or an errno Rust
+  does not map to a named kind) included. SQLx's own `PgListener`
+  (`listener.rs`, lines 284-293) therefore checks the kind and treats only
+  `ConnectionAborted`, `UnexpectedEof`, `TimedOut` and `BrokenPipe` as a dead
+  connection, citing the ERRORS section of tcp(7).
 
 Inference: a runner that never submitted `COMMIT` and retired its session
 leaves an open transaction block that the server rolls back when it ends the
@@ -76,25 +92,35 @@ classified. When a runner statement fails natively after body SQL, the runner
 probes the same session before classifying. Its continuity `SELECT` reads NULL
 outside a transaction block and another XID in a replacement block: observed
 change. In a failed block every query is rejected, and only `ROLLBACK TO` the
-runner's own savepoint, whose generated name only the original transaction
-holds, makes the block answer again without ending it; success identifies the
-original. When that also fails, a session that still answers `ROLLBACK` holds a
-block the probe cannot identify, which stays uncertain: once the runner's
-savepoint is gone, an aborted original and an aborted replacement after a body
-`COMMIT` look alike, the same limit the 2026-09-22 record below found for
-checking the original XID's status after a bare `ROLLBACK`. From the SQLx
-source, a failed probe statement is evidence of absence only as `Error::Io`:
-every other variant can come from a connection that still answers, as a stale
-response to an earlier statement or as a notification that reached the client
-before a statement's `ReadyForQuery`. The probe counts only `Error::Io` as
-proof that nothing can answer, and leaves every other failure unidentified and
-uncertain. Only such a failed connection, or an operation abandoned before the
-probe could read it, leaves `CommitNotSubmitted` resting on the body issuing no
-transaction control. The 2026-09-22 fail-fast record below therefore still
-holds: missing guards and replaced transactions retain uncertainty. The live
-`atomic_live` cases, including both notification orders, and the mutation runs
-on a local PostgreSQL 18.7 cluster, recorded in the owning Bead, are the
-executed evidence.
+runner's own savepoint makes the block answer again without ending it. Its
+success does not identify the original: savepoint names resolve within the
+current transaction, so a body that commits, begins a replacement and
+recreates the generated name passes it too. Only the continuity reading after
+it identifies the transaction; when that reading or the rollback fails, a
+session that still answers `ROLLBACK` holds a block the probe cannot identify,
+which stays uncertain: once the runner's savepoint is gone, an aborted original
+and an aborted replacement after a body `COMMIT` look alike, the same limit the
+2026-09-22 record below found for checking the original XID's status after a
+bare `ROLLBACK`. The same applies after savepoint recovery: the validation that
+follows it is the identifying reading. From the SQLx source, a failed probe
+statement is evidence of absence only as an `Error::Io` whose kind ends the
+connection: every other variant can come from a connection that still
+answers, as a stale response to an earlier statement or as a notification that
+reached the client before a statement's `ReadyForQuery`, and `Error::Io` can
+carry a transient write error. The probe counts only `UnexpectedEof`,
+`ConnectionReset`, `ConnectionAborted`, `BrokenPipe`, `NotConnected` and
+`TimedOut` as proof that nothing can answer: the listener's four kinds plus a
+reset or unconnected socket, neither of which can carry another reply. It
+leaves every other failure unidentified and uncertain. Only such a failed
+connection, or an operation abandoned before the probe could read it, leaves
+`CommitNotSubmitted` resting on the body issuing no transaction control. A
+failed `RELEASE` of the runner's operation savepoint after a successful reading
+follows the same rule, because the body may have released or rolled past it.
+The 2026-09-22 fail-fast record below therefore still holds: missing guards and
+replaced transactions retain uncertainty. The live `atomic_live` cases,
+including both notification orders and a recreated savepoint name, and the
+mutation runs on a local PostgreSQL 18.7 cluster, recorded in the owning Bead,
+are the executed evidence.
 
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 

@@ -205,7 +205,7 @@ async fn swallowed_failure_after_body_commit_is_uncertain_and_alone_never_submit
 
 // A one-session pool an observer can find before the body runs any
 // statement, when the backend's last statement is the runner's SAVEPOINT.
-fn named_pool(pool: &PgPool, name: &str) -> PgPool {
+pub(super) fn named_pool(pool: &PgPool, name: &str) -> PgPool {
     let options = (*pool.connect_options()).clone().application_name(name);
     PgPoolOptions::new()
         .max_connections(1)
@@ -214,7 +214,7 @@ fn named_pool(pool: &PgPool, name: &str) -> PgPool {
 }
 
 // Read the runner's own savepoint name: deliberate manipulation, test only.
-async fn runner_savepoint(observer: &PgPool, name: &str) -> Result<String> {
+pub(super) async fn runner_savepoint(observer: &PgPool, name: &str) -> Result<String> {
     let statement: String = sqlx::query_scalar(
         "SELECT query FROM pg_stat_activity \
          WHERE application_name = $1 AND state = 'idle in transaction'",

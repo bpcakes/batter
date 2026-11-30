@@ -20,21 +20,28 @@ contracts, capability facts and validation history.
   followed by that probe on the same session: a continuity `SELECT`, then if
   needed `ROLLBACK TO SAVEPOINT` on the runner's own savepoint, a second
   `SELECT` and a `ROLLBACK`, none of which can commit. It leaves the outcome
-  never-submitted only when it identifies the original transaction, by its
-  XID or by a successful `ROLLBACK TO` the runner's savepoint, or when a probe
-  statement fails with `sqlx::Error::Io`, proving that nothing can answer on
-  the connection. Every other result keeps the outcome `ScopeLost` with the
-  original native cause: no transaction, another one or a changed isolation or
-  access mode, and any probe failure of another variant, which can be a stale
-  response to an earlier statement or a notification that reached the client
-  first. Unless the body issued transaction control itself and its connection
-  failed, or its operation was abandoned, before the probe could read it, a
+  never-submitted only when a continuity reading identifies the original
+  transaction by its XID, isolation and access mode, or when a probe statement
+  fails with an `sqlx::Error::Io` whose kind shows the connection is gone (end
+  of stream, reset, aborted, broken pipe, not connected, timed out), proving
+  that nothing can answer on it. A successful `ROLLBACK TO` the runner's
+  savepoint only makes a failed block readable again: a replacement block can
+  hold a savepoint of the same name. Every other result keeps the outcome
+  `ScopeLost` with the original native cause: no transaction, another one or a
+  changed isolation or access mode, and any probe failure of another variant or
+  I/O kind, which can be a stale response to an earlier statement, a
+  notification that reached the client first or a transient socket error. Savepoint
+  recovery now ends with that identifying reading inside the same boundary,
+  and a failed `RELEASE` of the runner's operation savepoint after a body that
+  returned `Ok` is uncertain unless the connection failed. Unless the body
+  issued transaction control itself and its connection failed, or its
+  operation was abandoned, before the probe could read it, a
   `CommitNotSubmitted` transaction did not and cannot commit.
   `CommitUnconfirmed` is now only a submitted `COMMIT` without
-  acknowledgement, and `PgAtomicUncertainty::ScopeLost` only an observed
-  change to the transaction (ended, replaced, isolation or access mode, or
-  unidentified by the probe), including one found by the validation before
-  `COMMIT`.
+  acknowledgement, and `PgAtomicUncertainty::ScopeLost` only an observed or
+  unexcluded change to the transaction (ended, replaced, isolation or access
+  mode, or no reading identified it while the connection could answer),
+  including one found by the validation before `COMMIT`.
   Every atomic runner, the low-level owner and native Runledger's
   `run_atomic`, `run_atomic_with` and `run_atomic_fail_fast_with` report the
   same split. Successful operations, successful recovery and completion keep
@@ -114,8 +121,12 @@ contracts, capability facts and validation history.
   now reach the new variant or method. A missing savepoint or fail-fast guard
   and a replaced transaction still retain uncertainty, now because the probe
   observes them; a body that releases or rolls past the runner's savepoint
-  while its transaction stays open is uncertain too, since the probe cannot
-  tell that aborted block from a replacement. No SQLSTATE is classified.
+  while its transaction stays open is uncertain too, whatever it returns: after
+  a rejection the probe cannot tell that aborted block from a replacement, and
+  after `Ok` the runner's `RELEASE` of that savepoint fails. A fail-fast body
+  that releases the guard and then completes still commits its original
+  transaction, which the validation before `COMMIT` identifies. No SQLSTATE is
+  classified.
   Profiled validation
   now reports an observed transaction change before profile drift seen in the
   same statement, so such a case is `ScopeLost` with `TransactionBoundaryLost`
@@ -151,6 +162,10 @@ contracts, capability facts and validation history.
   runs arbitrary SQL. The reference service maps the new outcome to
   `SubmitError::NotCommitted` and answers HTTP 503 with code
   `submission_not_committed` where it answered `submission_scope_uncertain`.
+  That response speaks for the failed attempt only ("this attempt committed
+  nothing; an earlier attempt with this key may have; ...") and keeps the
+  key's `reconciliation_path`, because an earlier attempt with the same key
+  may already have committed the command.
   No deprecated shim or compatibility variant is kept: a variant cannot be
   hidden from an exhaustive match, and folding never-submitted evidence back
   into `Uncertain` is the conflation this change removes.

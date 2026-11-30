@@ -8,9 +8,13 @@ use std::{error::Error, fmt, sync::Arc};
 /// Exhaustive disposition of a whole atomic workflow. Formatting is redacted;
 /// domain outputs and original causes are retained for explicit reconciliation.
 ///
-/// Only [`Self::Uncertain`] leaves the transaction's disposition unknown.
-/// [`Self::CommitNotSubmitted`] is the runner's evidence that it never
-/// submitted `COMMIT`; read its rustdoc for what that proves.
+/// The variants state what the runner did with the transaction it began: it
+/// acknowledged `COMMIT` (`Ok`) or `ROLLBACK` ([`Self::Rejected`]), never
+/// began one ([`Self::Begin`]), retired it without submitting `COMMIT`
+/// ([`Self::CommitNotSubmitted`]), or cannot confirm its completion
+/// ([`Self::Uncertain`]). Durable effects of transaction control the body
+/// issued itself are a separate question: [`PgCommitNotSubmitted`]'s rustdoc
+/// states when its evidence excludes them and when it does not.
 ///
 /// ```no_run
 /// use batter_sqlx::{PgAtomicError, run_atomic};
@@ -32,10 +36,11 @@ pub enum PgAtomicError<T, E> {
     Begin(PgTransactionError),
     /// Domain rejection after acknowledged rollback of the original transaction.
     Rejected(E),
-    /// The runner retired its session without submitting `COMMIT`, and never
-    /// observed that the body changed the transaction, including through the
-    /// probe it runs after a native failure that follows body SQL. Retains the
-    /// body's provisional result and the first loss cause.
+    /// The runner retired its session without submitting `COMMIT` and observed
+    /// no change to the transaction: after body SQL, a continuity reading
+    /// identified the original transaction, or the connection failed or the
+    /// operation was abandoned before one could. Retains the body's
+    /// provisional result and the first loss cause.
     ///
     /// Migration: an abandoned operation or a native statement failure that
     /// ended a scope was `PgAtomicUncertainty::ScopeLost`, and a native failure
@@ -63,7 +68,7 @@ pub enum PgAtomicError<T, E> {
 ///             "commit may have applied"
 ///         }
 ///         PgAtomicUncertainty::RollbackUnconfirmed { .. } => "rollback unacknowledged",
-///         PgAtomicUncertainty::ScopeLost { .. } => "the body changed the transaction",
+///         PgAtomicUncertainty::ScopeLost { .. } => "the transaction may have been changed",
 ///     }
 /// }
 /// # let _ = reconcile;
@@ -88,28 +93,33 @@ pub enum PgAtomicUncertainty<T, E> {
         /// Native failure of the submitted `COMMIT`.
         cause: SqlxFailure,
     },
-    /// The body rejected, but rollback was not acknowledged.
+    /// The body rejected, and the runner's completion by rollback was not
+    /// acknowledged: the validation before `ROLLBACK` or `ROLLBACK` itself
+    /// failed, so `ROLLBACK` may never have been submitted.
     RollbackUnconfirmed {
         /// Original domain rejection.
         rejection: E,
         /// Original completion failure.
         cause: PgTransactionError,
     },
-    /// The runner observed that SQL it did not issue changed its transaction:
-    /// the transaction ended or was replaced, or its isolation or access mode
-    /// changed, in a scope operation or in the validation before `COMMIT`. The
-    /// runner never submitted `COMMIT`, but the changed transaction may have
-    /// committed or prepared work. The callback result is retained, but no
-    /// disposition can be confirmed.
+    /// The runner observed, or could not exclude while the session could still
+    /// answer, that SQL it did not issue changed its transaction: the
+    /// transaction ended or was replaced, or its isolation or access mode
+    /// changed, in a scope operation or in the validation before `COMMIT`; or
+    /// after body SQL no continuity reading identified the original
+    /// transaction. The runner never submitted `COMMIT`, but a changed
+    /// transaction may have committed or prepared work. The callback result is
+    /// retained, but no disposition can be confirmed.
     ///
     /// `cause` is [`PgScopeLoss::Transaction`] shared with the error the body
     /// received. It holds one of the three change variants of
-    /// [`PgTransactionError`], or the native failure of validation or savepoint
-    /// recovery after body SQL when the runner's probe of the same session then
-    /// found the transaction ended, replaced or changed, or found it answering
-    /// from a transaction block that no longer held the runner's savepoint.
-    /// Abandonment and native failures without such evidence are
-    /// [`PgAtomicError::CommitNotSubmitted`] instead.
+    /// [`PgTransactionError`], or a native failure after body SQL that no
+    /// reading resolved: the runner's probe of the same session found the
+    /// transaction ended, replaced or changed, or could not read it while the
+    /// connection still answered; or the runner's `RELEASE` of its operation
+    /// savepoint failed without a failed connection, because the body released
+    /// or rolled past that savepoint. Abandonment and native failures without
+    /// such evidence are [`PgAtomicError::CommitNotSubmitted`] instead.
     ScopeLost {
         /// Provisional result, including any returned operation/cleanup causes.
         result: Result<T, E>,
@@ -125,31 +135,38 @@ pub enum PgAtomicUncertainty<T, E> {
 /// abandoned operation ([`PgScopeLoss::OperationAbandoned`]) or a native
 /// failure ([`PgTransactionError::Query`]), and no check observed a change:
 ///
-/// - the failure came with no body SQL since continuity was last confirmed:
-///   the validation immediately before `COMMIT`, or the setup of a later scope
-///   operation. A failed profile check with an unchanged transaction is such a
-///   native failure;
+/// - the failure came with no body SQL since a continuity reading last
+///   identified the original transaction: the validation immediately before
+///   `COMMIT`, the setup of a later scope operation, or the whole `ROLLBACK`
+///   after a fail-fast rejection. A failed profile check with an unchanged
+///   transaction is such a native failure;
 /// - the failure was in the validation or savepoint recovery that follows
-///   body SQL, and the runner then probed the same session: it read the
-///   original transaction, or rolled back to the runner's savepoint that only
-///   the original transaction holds, or a probe statement failed with
-///   `sqlx::Error::Io`, the variant SQLx returns when the connection itself
-///   failed, so that nothing can answer on it.
+///   body SQL, and the runner then probed the same session: a continuity
+///   reading, directly or after rolling back to the runner's savepoint, found
+///   the original transaction, or a probe statement failed with an
+///   `sqlx::Error::Io` whose kind shows that the connection itself is gone
+///   (end of stream, reset, aborted, broken pipe, not connected, timed out),
+///   so that nothing can answer on it;
+/// - the runner's `RELEASE` of its operation savepoint, right after a reading
+///   identified the original transaction, failed in such a failed connection.
 ///
-/// Every other probe result is [`PgAtomicUncertainty::ScopeLost`] with the same
+/// Every other result is [`PgAtomicUncertainty::ScopeLost`] with the same
 /// native cause: a transaction found ended, replaced or changed, and also any
-/// probe statement that failed with another variant while the connection could
-/// still answer. A server error can be a stale response to an earlier
-/// statement, and a statement the server executed can still fail on the
-/// client, for example when an asynchronous notification arrives first.
+/// failure, of any other variant or I/O kind, that left the transaction
+/// unread while the connection could still answer. A server error can be a
+/// stale response to an earlier statement, a statement the server executed can
+/// still fail on the client when an asynchronous notification arrives first,
+/// and a transient socket error leaves the connection usable. A successful
+/// rollback to the runner's savepoint identifies nothing by itself: a
+/// replacement block can hold a savepoint of the same name.
 ///
 /// What it proves: no command from this runner can commit the transaction. It
 /// never submitted `COMMIT`, and the session holding the transaction is retired
 /// (dropped without pool return). If the body issued no transaction-control SQL
 /// (`COMMIT`, `END`, `ROLLBACK`, `PREPARE TRANSACTION` or the like), the
 /// transaction did not and cannot commit: PostgreSQL rolls back an open
-/// transaction block, and never commits it, when its session ends. When the
-/// probe reached the original transaction, the body had not ended it.
+/// transaction block, and never commits it, when its session ends. When a
+/// reading identified the original transaction, the body had not ended it.
 ///
 /// What it does not prove: rollback acknowledgement. The server may keep an
 /// in-flight statement running, and hold the transaction's locks, until it
@@ -161,8 +178,8 @@ pub enum PgAtomicUncertainty<T, E> {
 /// value alone never authorizes replay; the one authorized rerun is
 /// [`crate::run_atomic_profiled_rerun_in`].
 ///
-/// [`Self::result`] is the body's provisional result: an output that never
-/// committed, or the error the body returned after the loss.
+/// [`Self::result`] is the body's provisional result: an output the runner
+/// never committed, or the error the body returned after the loss.
 ///
 /// ```no_run
 /// use batter_sqlx::{PgAtomicError, PgScopeLoss, run_atomic};
@@ -172,7 +189,7 @@ pub enum PgAtomicUncertainty<T, E> {
 /// }).await;
 /// if let Err(PgAtomicError::CommitNotSubmitted(evidence)) = outcome {
 ///     let (provisional, cause) = evidence.into_parts();
-///     // Never committed: `provisional` must not be published as a result.
+///     // The runner never committed it: never publish `provisional` as a result.
 ///     let _ = provisional;
 ///     match cause {
 ///         PgScopeLoss::OperationAbandoned => { /* the body dropped an operation */ }

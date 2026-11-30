@@ -90,6 +90,8 @@ TARGETS = {
         "swallowed_failure_after_body_commit_is_uncertain_and_alone_never_submitted",
         "released_runner_savepoint_with_open_transaction_stays_uncertain",
         "session_ended_before_recovery_never_submits",
+        "released_operation_savepoint_after_success_stays_uncertain",
+        "recreated_runner_savepoint_identifies_nothing",
         "self_notification_after_body_commit_stays_uncertain",
         "notifications_from_other_sessions_keep_a_committed_body_uncertain",
         "rerun_follows_a_propagated_recovery_loss_after_an_operation_rejection",

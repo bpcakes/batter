@@ -94,9 +94,14 @@ retains operation recovery. Application savepoints may persist between fast call
 Observed boundary, isolation or access change remains uncertain wherever it is
 found, and profiled validation checks continuity before profile drift. After body
 SQL, every native failure is probed on the same session before it is classified:
-keep body SQL and its validation or savepoint recovery inside `Unconfirmed`, and
-never let an unidentified transaction block count as no change. Transport loss
-the probe cannot reach, other native failures with confirmed continuity and
+keep body SQL and every runner statement up to the identifying continuity
+reading (validation, savepoint release, savepoint recovery and the reading after
+it) inside `Unconfirmed`, and never let an unidentified transaction block count
+as no change. Only a continuity reading identifies: a successful rollback to a
+runner savepoint does not, because a replacement block can reuse its name. A
+failed `RELEASE` of the runner's savepoint after that reading is uncertain unless
+the connection failed. Transport loss the probe cannot reach, other native
+failures with confirmed continuity and
 abandonment are `CommitNotSubmitted`, never known
 rollback: construct it only through the private completion classifier, never
 from text or SQLSTATE, and never from an uncertain outcome or an interruption.
@@ -106,8 +111,10 @@ The rerun runs at most once, only after `CommitNotSubmitted` whose body result i
 assertion. Only `PgScopeError::Application` is a final rejection: a propagated
 `Recovery` can carry an operation's own rejection and is rerun, so docs must say
 so; never add a rerun to a policy or fail-fast runner without a way to tell a
-rejection from a propagated loss. In the probe, only `sqlx::Error::Io` proves
-that nothing can answer; never let another failure variant end as no change.
+rejection from a propagated loss. In the probe, only an `sqlx::Error::Io` whose
+kind shows the transport is gone (end of stream, reset, aborted, broken pipe,
+not connected, timed out) proves that nothing can answer; never let another
+failure variant or I/O kind end as no change.
 Commit validates immediately before COMMIT; no await follows its acknowledgement.
 Never equate retirement, commit cancellation or an unconfirmed commit with rollback.
 Public lease closures never receive a native connection or transaction and the

@@ -64,10 +64,12 @@ pub enum PgScopeError<E> {
 /// ends as the uncertain [`crate::PgAtomicUncertainty::ScopeLost`].
 /// [`Self::OperationAbandoned`] ends it as
 /// [`crate::PgAtomicError::CommitNotSubmitted`], and so does a native
-/// [`PgTransactionError::Query`] cause unless it followed body SQL and the
-/// runner's probe of the same session then found the transaction ended,
-/// replaced or changed, or found a transaction block it could not identify as
-/// the original: that ends as `ScopeLost` and still holds the native cause.
+/// [`PgTransactionError::Query`] cause unless it followed body SQL and no
+/// continuity reading identified the original transaction while the
+/// connection could still answer: the runner's probe of the same session found
+/// the transaction ended, replaced or changed, or could not read it, or the
+/// runner's `RELEASE` of its operation savepoint failed. That ends as
+/// `ScopeLost` and still holds the native cause.
 #[derive(Clone)]
 pub enum PgScopeLoss {
     /// A polled operation was dropped before it returned a usable owner.
@@ -305,7 +307,7 @@ impl Error for PgCommitError {
 /// ```
 ///
 /// There is no public constructor and no conversion from
-/// [`CommitUnconfirmed`]:
+/// [`CommitUnconfirmed`] or from a runner outcome:
 /// ```compile_fail,E0603
 /// fn forge(cause: batter_sqlx::SqlxFailure) -> batter_sqlx::CommitNotSubmitted {
 ///     batter_sqlx::CommitNotSubmitted(cause)
@@ -314,6 +316,13 @@ impl Error for PgCommitError {
 /// ```compile_fail,E0277
 /// fn launder(unconfirmed: batter_sqlx::CommitUnconfirmed) -> batter_sqlx::CommitNotSubmitted {
 ///     unconfirmed.into()
+/// }
+/// ```
+/// ```compile_fail,E0277
+/// fn launder(
+///     outcome: batter_sqlx::PgAtomicError<(), ()>,
+/// ) -> batter_sqlx::CommitNotSubmitted {
+///     outcome.into()
 /// }
 /// ```
 pub struct CommitNotSubmitted(pub(crate) SqlxFailure);
