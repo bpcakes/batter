@@ -1,10 +1,11 @@
 //! Scripted loopback HTTP/1.1 fault peer.
 //!
 //! Every accepted connection runs the same [`Step`] script and then closes
-//! normally. The peer counts accepted connections and every byte it reads,
-//! and keeps the raw bytes of every complete request, so a test can assert
-//! that exactly one request, or not one byte, reached it. It parses only what
-//! this package sends: a request head and an optional `Content-Length` body.
+//! normally. The peer keeps every byte it reads from each accepted connection
+//! and the raw bytes of every complete request, so a test can assert that
+//! exactly one request, or not one byte, reached it, or that a stalled TLS
+//! connection carried nothing but its ClientHello. It parses only what this
+//! package sends: a request head and an optional `Content-Length` body.
 //!
 //! Each peer and each [`RefusingPort`] holds its port for the whole test, so
 //! a client can reach only the peer it was built for, even when many test
@@ -50,7 +51,9 @@ pub fn write(bytes: impl AsRef<[u8]>) -> Step {
 
 #[derive(Default)]
 struct State {
-    connections: usize,
+    /// Every byte read from each accepted connection, in accept order, kept
+    /// as each read returns.
+    streams: Vec<Vec<u8>>,
     /// Connections whose script ended and whose stream the peer has dropped.
     closed: usize,
     requests: Vec<Recorded>,
@@ -58,8 +61,6 @@ struct State {
     partial: Vec<Vec<u8>>,
     sniffed: Vec<Vec<u8>>,
     writes: usize,
-    /// Every byte read from any client, counted as each read returns.
-    received: usize,
 }
 
 /// A running peer. Dropping it stops accepting and closes its connections.
@@ -98,7 +99,7 @@ impl Peer {
     }
 
     pub fn connections(&self) -> usize {
-        self.state.borrow().connections
+        self.state.borrow().streams.len()
     }
 
     pub fn requests(&self) -> Vec<Recorded> {
@@ -118,7 +119,13 @@ impl Peer {
     /// How many bytes the peer has read so far, from every connection,
     /// whether or not they completed a request.
     pub fn received(&self) -> usize {
-        self.state.borrow().received
+        self.state.borrow().streams.iter().map(Vec::len).sum()
+    }
+
+    /// Every byte the peer has read from its `connection`-th accepted
+    /// connection, counting from zero.
+    pub fn stream(&self, connection: usize) -> Vec<u8> {
+        self.state.borrow().streams[connection].clone()
     }
 
     /// The only request this peer received. It waits for the first request,
@@ -149,7 +156,7 @@ impl Peer {
 
     /// Wait until at least `count` connections were accepted.
     pub async fn wait_connections(&self, count: usize) {
-        self.wait(|state| state.connections >= count).await;
+        self.wait(|state| state.streams.len() >= count).await;
     }
 
     /// Wait until the peer has closed at least `count` connections at the end
@@ -184,22 +191,41 @@ async fn accept(listener: TcpListener, script: Vec<Step>, state: watch::Sender<S
     // Dropping the set when the accept task is aborted aborts every connection.
     let mut connections = JoinSet::new();
     while let Ok((stream, _)) = listener.accept().await {
-        state.send_modify(|state| state.connections += 1);
-        connections.spawn(serve(stream, script.clone(), state.clone()));
+        let connection = state.borrow().streams.len();
+        state.send_modify(|state| state.streams.push(Vec::new()));
+        let reads = Reads {
+            state: state.clone(),
+            connection,
+        };
+        connections.spawn(serve(stream, script.clone(), reads));
     }
 }
 
-async fn serve(stream: TcpStream, script: Vec<Step>, state: watch::Sender<State>) {
-    // The script owns the stream, so it is closed before this is counted.
-    run_script(stream, script, &state).await;
-    state.send_modify(|state| state.closed += 1);
+/// Where one connection keeps the bytes it reads.
+struct Reads {
+    state: watch::Sender<State>,
+    connection: usize,
 }
 
-async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sender<State>) {
+impl Reads {
+    fn keep(&self, bytes: &[u8]) {
+        self.state
+            .send_modify(|state| state.streams[self.connection].extend_from_slice(bytes));
+    }
+}
+
+async fn serve(stream: TcpStream, script: Vec<Step>, reads: Reads) {
+    // The script owns the stream, so it is closed before this is counted.
+    run_script(stream, script, &reads).await;
+    reads.state.send_modify(|state| state.closed += 1);
+}
+
+async fn run_script(mut stream: TcpStream, script: Vec<Step>, reads: &Reads) {
+    let state = &reads.state;
     let mut received = Vec::new();
     for step in script {
         match step {
-            Step::Read => match read_request(&mut stream, &mut received, state).await {
+            Step::Read => match read_request(&mut stream, &mut received, reads).await {
                 Some(request) => state.send_modify(|state| state.requests.push(request)),
                 None => {
                     if !received.is_empty() {
@@ -212,10 +238,8 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sen
                 let mut first = vec![0; 16 * 1024];
                 let read = stream.read(&mut first).await.unwrap_or(0);
                 first.truncate(read);
-                state.send_modify(|state| {
-                    state.received += read;
-                    state.sniffed.push(first);
-                });
+                reads.keep(&first);
+                state.send_modify(|state| state.sniffed.push(first));
             }
             Step::Write(bytes) => {
                 if stream.write_all(&bytes).await.is_err() {
@@ -227,7 +251,7 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sen
             Step::Hold => {
                 let mut sink = [0; 1024];
                 while let Ok(read @ 1..) = stream.read(&mut sink).await {
-                    state.send_modify(|state| state.received += read);
+                    reads.keep(&sink[..read]);
                 }
                 return;
             }
@@ -247,11 +271,11 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sen
 
 /// Read one request: its head and its `Content-Length` body. `None` when the
 /// client closed or failed before the request was complete. Every read is
-/// counted in `state` as it returns.
+/// kept in `reads` as it returns.
 async fn read_request(
     stream: &mut TcpStream,
     received: &mut Vec<u8>,
-    state: &watch::Sender<State>,
+    reads: &Reads,
 ) -> Option<Recorded> {
     let mut chunk = [0; 4096];
     loop {
@@ -266,10 +290,45 @@ async fn read_request(
             Ok(0) | Err(_) => return None,
             Ok(read) => {
                 received.extend_from_slice(&chunk[..read]);
-                state.send_modify(|state| state.received += read);
+                reads.keep(&chunk[..read]);
             }
         }
     }
+}
+
+/// Assert that `bytes` is exactly one TLS ClientHello: whole handshake records
+/// whose payloads together hold one client_hello message, with no other
+/// record, no further message and no partial record after it.
+pub fn assert_client_hello_only(bytes: &[u8]) {
+    const HANDSHAKE: u8 = 22;
+    const CLIENT_HELLO: u8 = 1;
+    let mut rest = bytes;
+    let mut handshake = Vec::new();
+    while let [kind, _, _, high, low, payload @ ..] = rest {
+        assert_eq!(*kind, HANDSHAKE, "a record that is not a handshake");
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        assert!(payload.len() >= length, "a partial TLS record");
+        handshake.extend_from_slice(&payload[..length]);
+        rest = &payload[length..];
+    }
+    assert!(
+        rest.is_empty(),
+        "{} bytes after the last record",
+        rest.len()
+    );
+    let [message, high, middle, low, body @ ..] = handshake.as_slice() else {
+        panic!("no handshake message in {} bytes", bytes.len());
+    };
+    assert_eq!(
+        *message, CLIENT_HELLO,
+        "the first message is not a ClientHello"
+    );
+    let length = (usize::from(*high) << 16) | (usize::from(*middle) << 8) | usize::from(*low);
+    assert_eq!(
+        body.len(),
+        length,
+        "more than one ClientHello's worth of handshake"
+    );
 }
 
 fn content_length(head: &[u8]) -> usize {

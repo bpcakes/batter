@@ -1,6 +1,6 @@
 //! `send_decided_in`: the decision's context ends at the exchange deadline
-//! under the caller's cancellation, and the exchange ends its scope right
-//! after the handoff, or as it returns without one.
+//! under the caller's cancellation, which is read before the deadline and
+//! after the verdict. `decided_scope` covers when the decision's scope ends.
 //!
 //! Each test prepares its request before its context's budget starts.
 #![cfg(feature = "operation")]
@@ -18,11 +18,10 @@ use batter_outbound_http::{
     DecidedExchange, Handed, NotAsked, PreparedRequest, RESERVE, StartRefusal, UnknownReason,
     UnsentReason, Verdict, http::Method,
 };
-use peer::{Peer, Step, assert_within_reserve, limit, millis, write};
+use peer::{Peer, Step, assert_client_hello_only, assert_within_reserve, limit, millis, write};
 use std::{
     convert::Infallible,
-    future::{Future, pending, poll_fn},
-    pin::{Pin, pin},
+    future::pending,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -215,120 +214,6 @@ async fn cancellation_while_deciding_is_undecided_and_reaches_the_decision_conte
     assert_no_request(&peer).await;
 }
 
-/// The exchange deadline drops a pending decision without cancelling the
-/// caller. The decision's scope is still cancelled, not merely expired.
-#[tokio::test]
-async fn the_decision_scope_is_cancelled_when_the_deadline_drops_the_decision() {
-    let peer = Peer::start([Step::Read, Step::Hold]).await;
-    let request = effect(&peer);
-    let operation = owner(millis(600));
-    let (keep, kept) = oneshot::channel();
-    let outcome = request
-        .send_decided_in(operation.context(), limit(1024), async move |decision| {
-            hand_over(keep, decision);
-            pending::<Verdict<(), ()>>().await
-        })
-        .await;
-    assert_eq!(outcome.label(), "undecided.deadline", "{outcome:?}");
-    // Past its deadline an uncancelled scope reports DeadlineExceeded;
-    // Cancelled shows the library ended it.
-    let decision = kept.await.unwrap();
-    assert_eq!(decision.check(), Err(Interruption::Cancelled));
-    assert_ne!(operation.context().check(), Err(Interruption::Cancelled));
-    assert_no_request(&peer).await;
-}
-
-#[tokio::test]
-async fn the_decision_scope_is_cancelled_when_a_refusal_ends_the_exchange() {
-    let peer = Peer::start([Step::Read, Step::Hold]).await;
-    let request = effect(&peer);
-    let operation = owner(Duration::from_secs(5));
-    let (keep, kept) = oneshot::channel();
-    let outcome = request
-        .send_decided_in(operation.context(), limit(1024), async move |decision| {
-            hand_over(keep, decision);
-            Verdict::<(), _>::Refuse("revoked")
-        })
-        .await;
-    assert!(
-        matches!(outcome, DecidedExchange::Refused("revoked", _)),
-        "{outcome:?}"
-    );
-    assert_eq!(kept.await.unwrap().check(), Err(Interruption::Cancelled));
-    // The scope belonged to the decision; the caller's context is untouched.
-    assert_eq!(operation.context().check(), Ok(()));
-    assert_no_request(&peer).await;
-}
-
-/// After an allow verdict the scope ends with the handoff, not with the
-/// exchange: while the peer still holds its reply, a context the decision
-/// kept is cancelled and the caller's context is live.
-#[tokio::test]
-async fn the_decision_scope_ends_right_after_an_allowed_request_is_handed_off() {
-    let peer = Peer::start([Step::Read, Step::Hold]).await;
-    let request = effect(&peer);
-    let operation = owner(Duration::from_secs(5));
-    let (keep, kept) = oneshot::channel();
-    let (outcome, ()) = tokio::join!(
-        request.send_decided_in(operation.context(), limit(1024), async move |decision| {
-            hand_over(keep, decision);
-            Verdict::<_, ()>::Allow("grant")
-        }),
-        async {
-            let decision = kept.await.unwrap();
-            // The request reached the peer; the exchange awaits the reply.
-            peer.wait_requests(1).await;
-            let scope = decision.check();
-            assert_eq!(
-                scope,
-                Err(Interruption::Cancelled),
-                "the scope outlived the handoff"
-            );
-            assert_eq!(operation.context().check(), Ok(()));
-            operation.cancel();
-        },
-    );
-    assert!(
-        matches!(
-            outcome,
-            DecidedExchange::Handed("grant", Handed::Unknown(UnknownReason::Cancelled))
-        ),
-        "{outcome:?}"
-    );
-    peer.single_request().await;
-}
-
-#[tokio::test]
-async fn dropping_the_exchange_while_deciding_cancels_the_decision_scope() {
-    let peer = Peer::start([Step::Read, Step::Hold]).await;
-    let request = effect(&peer);
-    let operation = owner(Duration::from_secs(5));
-    let (keep, mut kept) = oneshot::channel();
-    let decision = {
-        let mut exchange = pin!(request.send_decided_in(
-            operation.context(),
-            limit(1024),
-            async move |decision| {
-                hand_over(keep, decision);
-                pending::<Verdict<(), ()>>().await
-            },
-        ));
-        // Drive the exchange until the decision hands over its context.
-        let decision = poll_fn(|cx| {
-            assert!(exchange.as_mut().poll(cx).is_pending(), "finished early");
-            Pin::new(&mut kept).poll(cx)
-        })
-        .await
-        .unwrap();
-        assert_eq!(decision.check(), Ok(()), "the scope ended while deciding");
-        decision
-        // Leaving this block drops the exchange while it decides.
-    };
-    assert_eq!(decision.check(), Err(Interruption::Cancelled));
-    assert_eq!(operation.context().check(), Ok(()));
-    assert_no_request(&peer).await;
-}
-
 #[tokio::test]
 async fn a_cancelled_context_never_invokes_the_decision() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
@@ -443,7 +328,9 @@ async fn cancellation_during_tls_setup_never_invokes_the_decision() {
         "asked before TLS completed"
     );
     assert_eq!(peer.connections(), 1);
-    assert!(peer.requests().is_empty());
+    // The connection carried its ClientHello and nothing after it.
+    peer.wait_closed(1).await;
+    assert_client_hello_only(&peer.stream(0));
 }
 
 #[tokio::test]

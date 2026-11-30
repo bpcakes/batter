@@ -1,8 +1,9 @@
 //! The decided composition with controlled I/O and a paused clock: setup that
 //! stops before the decision is asked, a decision that spends the task's
-//! cooperative budget, cancellation waking an exchange parked on a decision,
-//! cleanup that the exchange defers past the handoff, and a delivered end that
-//! a spent budget withholds. The connection here has no writer guard;
+//! cooperative budget, cancellation waking an exchange parked on a decision or
+//! arriving after the gate's read, and a delivered end read before the
+//! decision is asked even when the budget was spent. `teardown` covers the
+//! decision's cleanup. The connection here has no writer guard;
 //! `transport/decision_tests.rs` runs the decision phase over the production
 //! guard.
 
@@ -236,6 +237,77 @@ async fn a_decision_that_spends_the_budget_is_still_stopped_at_the_deadline() {
     );
 }
 
+/// An exchange that is only ever polled after other work spent the task's
+/// budget never asks its decision, yet still stops at its deadline: the
+/// deferral reads the stops itself rather than waiting for a poll with budget.
+#[tokio::test(start_paused = true)]
+async fn an_exchange_polled_without_budget_still_stops_at_the_deadline() {
+    let cancel = AtomicBool::new(false);
+    let gate = gate(&cancel);
+    let (connection, peer) = idle().await;
+    let timer = sleep_until(gate.deadline);
+    let cancelled = cancellation(&cancel);
+    tokio::pin!(timer, cancelled);
+    let exchange = decide_on(
+        connection,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        |_| ((), pending::<Choice>()),
+    );
+    tokio::pin!(exchange);
+    assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
+    advance(BUDGET).await;
+    while has_budget_remaining() {
+        consume_budget().await;
+    }
+    let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
+        panic!("a poll without budget did not stop at the deadline");
+    };
+    assert_eq!(outcome.label(), "undecided.deadline", "{outcome:?}");
+    assert!(
+        written(peer).await.is_empty(),
+        "an undecided exchange wrote"
+    );
+}
+
+/// A cancellation that becomes ready after the gate's read still ends the
+/// exchange in that poll. The cancellation future here sets the gate's flag
+/// as it is polled and is ready at once, as a token cancelled on another
+/// thread between the two reads would be.
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_ready_after_the_gate_read_ends_the_exchange_in_that_poll() {
+    let cancel = AtomicBool::new(false);
+    let gate = gate(&cancel);
+    let (connection, peer) = idle().await;
+    let timer = sleep_until(gate.deadline);
+    let cancelled = poll_fn(|_| {
+        cancel.store(true, Ordering::SeqCst);
+        Poll::Ready(())
+    });
+    tokio::pin!(timer, cancelled);
+    let exchange = decide_on(
+        connection,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        |_| ((), pending::<Choice>()),
+    );
+    tokio::pin!(exchange);
+    let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
+        panic!("a cancellation ready after the gate's read was discarded");
+    };
+    assert_eq!(outcome.label(), "undecided.cancelled", "{outcome:?}");
+    assert!(
+        written(peer).await.is_empty(),
+        "an undecided exchange wrote"
+    );
+}
+
 /// Counts the wakes of the waker it backs.
 struct Wakes(AtomicUsize);
 
@@ -304,79 +376,16 @@ async fn cancellation_wakes_an_exchange_parked_on_a_silent_decision() {
     );
 }
 
-/// Application cleanup that outlasts the exchange budget, such as a
-/// destructor that blocks.
-struct SlowCleanup;
-
-impl Drop for SlowCleanup {
-    fn drop(&mut self) {
-        jump(BUDGET + Duration::from_millis(1));
-    }
-}
-
-/// A decision that allows at once and runs its cleanup when it is dropped.
-struct AllowThenClean(SlowCleanup);
-
-impl Future for AllowThenClean {
-    type Output = Choice;
-
-    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Choice> {
-        Poll::Ready(Verdict::Allow(GRANT))
-    }
-}
-
-/// Run the decision phase on a fresh connection with `start` until it ends.
-async fn decided_with<S, D>(start: impl FnOnce(Instant) -> (S, D)) -> (Decided, Vec<u8>)
-where
-    D: Future<Output = Choice>,
-{
-    let cancel = AtomicBool::new(false);
-    let gate = gate(&cancel);
-    let (connection, peer) = idle().await;
-    let timer = sleep_until(gate.deadline);
-    let cancelled = cancellation(&cancel);
-    tokio::pin!(timer, cancelled);
-    let outcome = decide_on(
-        connection,
-        request(),
-        &gate,
-        limit(),
-        timer,
-        cancelled,
-        start,
-    )
-    .await;
-    (outcome, written(peer).await)
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_decision_and_its_scope_are_dropped_only_after_the_handoff() {
-    // Each cleanup moves the clock past the exchange deadline. Run between
-    // the verdict and the gate, it would leave the allowed request unsent.
-    let in_the_decision = decided_with(|_| ((), AllowThenClean(SlowCleanup))).await;
-    let in_the_scope = decided_with(|_| (SlowCleanup, ready(Verdict::Allow(GRANT)))).await;
-    for (outcome, received) in [in_the_decision, in_the_scope] {
-        assert!(
-            matches!(
-                outcome,
-                Decided::Handed(GRANT, Handed::Unknown(UnknownReason::Deadline))
-            ),
-            "{outcome:?}"
-        );
-        let handed_off = received.starts_with(b"GET /effect HTTP/1.1\r\n");
-        assert!(handed_off, "the request did not reach the peer");
-    }
-}
-
-/// Whether the poll that returns the verdict starts with cooperative budget.
+/// Whether the task's cooperative budget is spent when the exchange is next
+/// polled.
 #[derive(Clone, Copy, Debug)]
 enum Budget {
     Left,
     Spent,
 }
 
-/// The peer ends its side while the decision is pending, and the next poll
-/// returns an allow verdict with `budget`.
+/// The peer ends its side while the decision is pending, and the decision is
+/// ready to allow when the exchange is next polled with `budget`.
 async fn allowed_after_the_peer_ended(budget: Budget) -> (Decided, Vec<u8>) {
     let cancel = AtomicBool::new(false);
     let gate = gate(&cancel);
@@ -417,24 +426,19 @@ async fn allowed_after_the_peer_ended(budget: Budget) -> (Decided, Vec<u8>) {
     (outcome, written(peer).await)
 }
 
+/// Tokio's read stops at a spent budget without looking at the delivered end.
+/// The exchange then yields instead of asking the decision, so the next poll
+/// reads the end first and the allowed request is not handed off.
 #[tokio::test(start_paused = true)]
-async fn a_spent_budget_can_withhold_a_delivered_end_and_the_request_is_then_handed_off() {
-    let (outcome, received) = allowed_after_the_peer_ended(Budget::Left).await;
-    assert!(
-        matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
-        "{outcome:?}"
-    );
-    assert!(received.is_empty(), "an unsent exchange wrote");
-    // With the budget spent, the idle read returns nothing in the verdict's
-    // poll, so the end is not seen: the request is handed off, and the end
-    // read afterwards fails it as a transport outcome, never an unsent one.
-    let (outcome, _) = allowed_after_the_peer_ended(Budget::Spent).await;
-    assert!(
-        matches!(
-            outcome,
-            Decided::Handed(GRANT, Handed::Unknown(UnknownReason::Transport))
-        ),
-        "{outcome:?}"
-    );
-    assert!(!outcome.proves_unsent());
+async fn a_spent_budget_defers_the_decision_until_a_delivered_end_is_read() {
+    for budget in [Budget::Left, Budget::Spent] {
+        let (outcome, received) = allowed_after_the_peer_ended(budget).await;
+        assert!(
+            matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
+            "{budget:?}: {outcome:?}"
+        );
+        assert!(received.is_empty(), "{budget:?}: an unsent exchange wrote");
+    }
 }
+
+mod teardown;

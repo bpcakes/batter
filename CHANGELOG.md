@@ -17,16 +17,18 @@ contracts, capability facts and validation history.
   verdict and `send_request`. A completed decision is always reported; a
   pending one is dropped at cancellation or the deadline, which are read
   directly so a decision that spends Tokio's cooperative budget cannot hide
-  them. The exchange keeps the completed decision future and the decision's
-  scope until right after the handoff. The
+  them. The exchange keeps the decision's scope and the completed decision
+  future until right after the handoff, then ends the scope before destroying
+  the future. The
   exhaustive, must-use `DecidedExchange<A, R>` has one variant per stop point
   (`NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`, `Handed`) and
   eighteen stable labels. Every variant whose `proves_unsent()` holds carries
   package-constructed, non-Clone evidence, `Refused(r, Refused)` included, so
   a wrapper cannot create one; as with `Exchange`, that evidence is not tied
-  to its exchange. A peer's close is seen before handoff only when the
-  exchange's own read returned it, which needs the runtime to have delivered
-  it and the task to have cooperative budget left. New public items `Verdict`,
+  to its exchange. A peer's close that the runtime delivered before the
+  verdict's poll is seen before handoff: the exchange asks the decision only
+  after a read that stopped for lack of input, not of cooperative budget. New
+  public items `Verdict`,
   `DecidedExchange`, `NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`,
   `UnsentReason` and `Handed` are also reachable through
   `batter::outbound_http`. `Exchange`, its evidence and twelve labels, and

@@ -32,7 +32,8 @@ ownership and deadline correction belong to `batter-u387`.
   `ask` with the idle connection, which reads the stops through the gate while
   the decision is pending; only the gate and the `Driver::Finished` check
   follow an allow verdict before handoff, and `decide_on` owns the decision
-  future and its scope until right after the handoff.
+  future and its scope until right after the handoff, ending the scope
+  first.
 - `src/decided.rs`: exhaustive must-use `DecidedExchange`, `Verdict`, opaque
   `Undecided`/`Refused`/`AllowedUnsent` evidence, eighteen stable labels and
   redacted `Debug`; `src/decided/tests.rs` pins the label table and redaction.
@@ -52,9 +53,11 @@ ownership and deadline correction belong to `batter-u387`.
   a connection ending while deciding, drop and polling ownership.
 - `src/send/decided/tests.rs`: the decided composition over unguarded duplex
   I/O and a paused clock: setup stops through `await_setup` and `after_setup`,
-  a decision that spends the cooperative budget, cancellation waking an
-  exchange parked on a silent decision, cleanup deferred past the handoff and
-  a delivered end withheld by a spent budget.
+  a decision that spends the cooperative budget, a task that leaves the
+  exchange no budget, cancellation waking a parked exchange or arriving after
+  the gate's read, and a delivered end read before asking with the budget
+  spent. `tests/teardown.rs` there: the request queued before any cleanup and
+  the scope ended before the decision future on every exit.
 - `src/transport/tls_write_tests.rs`: real TLS buffered-request/error-read
   regressions using the same TLS assembly and driver as production.
 - `src/send/tests.rs`: a ready setup poll that consumes its connect budget.
@@ -98,20 +101,25 @@ the decision, then the stops: a completed decision is always reported, and a
 pending one is dropped at a stop. Read the stops through `gate.stopped()`
 while the decision is pending, never only through the timer: a decision that
 spends the cooperative budget makes Tokio's `Sleep` report pending after its
-deadline. Keep polling the cancellation future and the timer there too: they
-register the exchange's current waker. After an allow verdict only
+deadline. Keep polling the cancellation future and the timer after that read
+and honour their readiness: a stop that arrives after the read ends the poll,
+and otherwise they hold the exchange's current waker. While the connection
+runs, a poll whose idle read leaves no cooperative budget must not ask the
+decision: read the stops and yield, so no verdict follows a read that stopped
+for lack of budget. After an allow verdict only
 `gate.stopped()` and the `Driver::Finished` check precede `send_request`, with
 no await, and the exchange keeps the completed decision future and its scope
-until right after the handoff, so no application destructor runs in between.
+until right after the handoff, so no application destructor runs in between;
+every exit ends the scope before destroying the decision future.
 Decided unsent proof rests only on `send_request` never being called;
 never derive it from `try_send_request`'s returned request, `is_closed`,
 `poll_ready` or a hyper error. Every variant for which `proves_unsent()` holds
 carries package-constructed, non-Clone evidence; never add one that holds only
 application values, and do not claim the evidence is tied to its exchange.
-Describe peer-end detection only as far as the exchange's own read returned
-the end in or before the verdict's poll; Tokio reads a socket only after
-readiness and only while the task has cooperative budget. Keep that read
-cooperative: tokio-rustls relies on the budget to bound its read loop. The
+Describe peer-end detection as far as the runtime delivered the end before
+the verdict's poll; Tokio reads a socket only after readiness, and the
+decision is asked only after a read that stopped for lack of input. Keep that
+read cooperative: tokio-rustls relies on the budget to bound its read loop. The
 decision has no budget of its own. The gate owns only the decision's
 placement; what it checks stays application policy.
 

@@ -198,10 +198,10 @@ limits are recorded in `batter-53nf`.
 ## Outbound decision gate (2026-11-30)
 
 `batter-0naj.1` asks an application decision between connection setup and
-`send_request`. Cargo resolves hyper 1.11.1, want 0.3.1, Tokio 1.54.1,
-tokio-util 0.7.19 and tokio-rustls 0.26.6. The exact downloaded registry
-sources were inspected; the docs.rs links name the same items. These are
-source observations.
+`send_request`. Cargo resolves hyper 1.11.1, hyper-util 0.1.20, want 0.3.1,
+Tokio 1.54.1, tokio-util 0.7.19 and tokio-rustls 0.26.6. The exact downloaded
+registry sources were inspected; the docs.rs links name the same items. These
+are source observations.
 
 - [SendRequest::is_closed](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.is_closed)
   (`src/client/conn/http1.rs`) calls `dispatch::Sender::is_closed`, which is
@@ -254,10 +254,17 @@ source observations.
   `poll_ready` (`:155-170`) calls `coop::poll_proceed` (`:162`) before it reads
   readiness, so a spent budget returns `Pending` without looking. `DuplexStream`
   reads, which the private tests use, check the budget the same way
-  (`src/io/util/mem.rs:403`). A peer close or unsolicited bytes are therefore
-  seen only once the runtime has delivered that readiness to the exchange's
-  task and the task still has budget in that poll; other work in the same task
-  can spend it first. An independent review removed the 100 ms pause from the
+  (`src/io/util/mem.rs:403`). A read that stopped at a spent budget therefore
+  says nothing about delivered input, and other work in the same task can
+  spend the budget before the exchange is polled. The exchange owns that
+  case: after the idle read, while the connection is running and
+  `tokio::task::coop::has_budget_remaining()` is false, it reads the stops
+  through its gate and returns `Pending` through `coop::poll_proceed`, which
+  wakes the task once the runtime has polled its drivers, instead of polling
+  the decision. A verdict therefore only follows a read that stopped for lack
+  of input, so a peer close or unsolicited bytes whose readiness the runtime
+  delivered before the verdict's poll are read first. An independent review
+  removed the 100 ms pause from the
   checked-in peer-end test: 232 of 300 current-thread runs then handed the
   request off and read the peer's early answer as `handed.responded`, and a
   peer that sent FIN and kept reading got the request in 96 of 100 runs. With
@@ -273,8 +280,11 @@ source observations.
   tokio-rustls 0.26.6's `poll_fill_buf` (`src/common/mod.rs:191-210`) loops
   `read_io` while the session wants to read and relies on the budget to end
   that loop, so an unconstrained idle read would let a peer keep the
-  exchange's poll busy, and Tokio's public `unconstrained` also needs the `rt`
-  feature, which this package does not enable.
+  exchange's poll busy. Tokio's `coop` API is available here: hyper-util
+  0.1.20's `tokio` feature, which this package selects, enables `tokio/rt`
+  (its `Cargo.toml`, line 110), and the package now also names `rt` itself
+  for the calls above. An earlier version of this record said the package
+  did not enable `rt`; that was wrong.
 - Tokio's `Sleep::poll` (`src/time/sleep.rs:402`) calls `coop::poll_proceed`
   before it reads the timer, so with the task's budget spent an elapsed
   `Sleep` returns `Pending` and wakes the task again. A pending decision that
@@ -283,10 +293,13 @@ source observations.
   `Timeout` handles that case by polling its delay unconstrained when the
   inner future spent the budget (`src/time/timeout.rs:229-250`). The exchange
   instead reads cancellation and then the clock through its gate while the
-  decision is pending, which no budget can hide, and still polls the
-  cancellation future and the timer so that they wake it. tokio-util's
-  `CancellationToken` waits on Tokio's `Notified`, and `src/sync/notify.rs`
-  has no budget check, so only the timer was affected in practice.
+  decision is pending, which no budget can hide. It then polls the
+  cancellation future and the timer and honours their readiness: a token
+  cancelled on another thread after the gate's read makes tokio-util's waiter
+  ready at once, so that poll still ends the exchange, and otherwise the two
+  futures hold the exchange's current waker. tokio-util's `CancellationToken`
+  waits on Tokio's `Notified`, and `src/sync/notify.rs` has no budget check,
+  so only the timer was affected by the budget in practice.
 
 The private decision tests drive the production gate, guarded writer and
 driver over controlled I/O, which delivers a peer's end at once. Removing, in
@@ -322,15 +335,41 @@ driving, completed-decision precedence, the gate's cancellation-before-clock
 order, both post-verdict checks and their order, the scope's cancellation and
 the context form's cancellation probe each still failed their tests.
 
-The second round found one more unpinned guard. Since the gate read detects a
-stop, the decision phase's poll of the cancellation future only registers the
-exchange's current waker; deleting it left every crate test passing, because
+The second round found one more unpinned guard. Deleting the decision
+phase's poll of the cancellation future left every crate test passing, because
 the private cancellation futures register no waker and the loopback tests are
 woken by other registrations. The test now parks an exchange on a decision
 that registers no waker, polls it with a counting waker and requires
 cancellation to wake it before any clock movement and end it as
 `undecided.cancelled`; with the poll deleted it fails (local macOS arm64,
 recorded in `batter-0naj.1`).
+
+The terminal review (Codex) found that the first round had only narrowed the
+documentation of the spent-budget case, which the frozen criterion does not
+allow, and that the decision future was destroyed before its scope ended. The
+third round repaired both in the decision phase, as described above, and
+added tests; each of these mutations, run alone and restored, failed its test
+(local macOS arm64, recorded in `batter-0naj.1`):
+
+- deleting the budget deferral: the spent-budget peer-end test, which now
+  requires `AllowedUnsent(ConnectionEnded)`;
+- deleting the deferral's own stop read: the test of an exchange only ever
+  polled without budget, which must still stop at its deadline;
+- binding the scope before the decision, so the decision future is destroyed
+  first: the private teardown tests and the two context-form tests whose
+  decision destructor reports its scope's state;
+- ending the scope between the post-verdict checks and `send_request`: the
+  test that counts the wake with which queuing the request reaches the
+  connection's receiver (hyper 1.11.1 queues through Tokio's unbounded
+  channel, whose send wakes the waiting receiver);
+- discarding a cancellation that becomes ready after the gate's read: the
+  same-poll race test; deleting that poll fails it and the wakeup test.
+
+The gate read after a pending decision and the scope's cancellation still
+failed their tests on that tree. The stalled-TLS cancellation tests now keep
+every byte the connection carried and require exactly one ClientHello in whole
+handshake records, and a fixture test shows that check rejecting a request
+after the hello, another record type, a second message and a cut record.
 
 ## Capacity and blocking work (2026-11-11)
 

@@ -19,12 +19,16 @@ use std::{
     pin::Pin,
     task::Poll,
 };
-use tokio::time::{Instant, Sleep, sleep_until};
+use tokio::{
+    task::coop,
+    time::{Instant, Sleep, sleep_until},
+};
 
 /// Run one decided exchange. `start` is called at most once, after setup
 /// succeeded, with the exchange deadline. It returns the scope the decision
-/// runs in and the decision future, and the exchange owns both until right
-/// after the handoff, or until it returns without one.
+/// runs in and the decision future. The exchange owns both until right after
+/// the handoff, or until it returns without one, and then ends the scope
+/// before destroying the decision future.
 pub(crate) async fn run<C, F, A, R, S, D>(
     client: Client,
     request: http::Request<Full<Bytes>>,
@@ -102,10 +106,15 @@ where
 {
     tokio::pin!(connection);
     let mut driver = Driver::Running(connection);
-    // Setup has succeeded: only now is the application's decision invoked.
-    let (scope, decision) = start(gate.deadline);
     let (grant, pending) = {
+        // Setup has succeeded: only now is the application's decision invoked.
+        let (scope, decision) = start(gate.deadline);
         tokio::pin!(decision);
+        // Bound after the pinned decision, so every way out of this block,
+        // dropping the exchange included, ends the scope first: the decision's
+        // cleanup, and anything waiting on the scope, see it ended before the
+        // decision future is destroyed.
+        let _scope = scope;
         let asked = ask(
             decision.as_mut(),
             &mut driver,
@@ -124,9 +133,9 @@ where
             Verdict::Allow(grant) => grant,
         };
         // Only these synchronous checks run between the verdict and the
-        // handoff; the completed decision is still owned here, so none of its
-        // cleanup runs in between. Unsent evidence rests on send_request never
-        // being called, not on hyper's errors.
+        // handoff; the scope and the completed decision are still owned here,
+        // so none of their cleanup runs in between. Unsent evidence rests on
+        // send_request never being called, not on hyper's errors.
         if let Some(reason) = gate.stopped() {
             return DecidedExchange::AllowedUnsent(grant, AllowedUnsent::new(stopped(reason)));
         }
@@ -135,11 +144,9 @@ where
             return DecidedExchange::AllowedUnsent(grant, unsent);
         }
         (grant, sender.send_request(request))
-        // The decision future is dropped here, right after the handoff.
+        // Leaving the block right after the handoff ends the scope, then
+        // destroys the decision future, before the response is awaited.
     };
-    // Its scope ends next, before the response is awaited. Every return above
-    // drops the decision and then its scope in the same order.
-    drop(scope);
     let handed = conclude(pending, &mut driver, limit, timer, cancelled).await;
     DecidedExchange::Handed(grant, handed)
 }
@@ -147,15 +154,18 @@ where
 /// Poll the decision inside this future while driving the idle connection.
 ///
 /// Each poll drives the connection first, so a peer close, bytes sent before
-/// any request or a failure that the connection's read returns is recorded
-/// before a verdict in the same poll can reach the handoff. That read returns
-/// a socket event only after Tokio's I/O driver reported it ready, and only
-/// while the task has cooperative budget left. A completed decision then wins
-/// over a stop that is ready in the same poll. While it is pending, the stops
-/// are read through the gate, cancellation first, because a decision that spent
-/// the task's budget makes even an elapsed timer report pending. The
-/// cancellation future and the timer are still polled, so that they wake the
-/// task.
+/// any request or a failure that the runtime has delivered is read, and the
+/// connection recorded as ended, before a verdict in the same poll can reach
+/// the handoff. Tokio's read stops at an exhausted cooperative budget without
+/// looking at readiness, so while the connection runs, a poll that leaves the
+/// task without budget does not ask the decision: it reads the stops directly
+/// and yields, as Tokio's own resources do. A verdict therefore only follows a
+/// read that stopped for lack of input. A completed decision wins over a stop
+/// that is ready in the same poll. While it is pending, the stops are read
+/// through the gate, cancellation first, because a decision that spent the
+/// budget makes even an elapsed timer report pending. The cancellation future
+/// and the timer are polled after that read: a stop that arrived since ends the
+/// exchange in this poll, and otherwise they hold the exchange's current waker.
 async fn ask<A, R, C, F, D, E>(
     mut decision: Pin<&mut D>,
     driver: &mut Driver<'_, E>,
@@ -171,6 +181,18 @@ where
 {
     poll_fn(|cx| {
         driver.poll(cx);
+        if let Driver::Running(_) = driver
+            && !coop::has_budget_remaining()
+        {
+            if let Some(reason) = gate.stopped() {
+                return Poll::Ready(Asked::Interrupted(reason));
+            }
+            // Pending with no budget, waking the task once the runtime has
+            // polled its drivers.
+            if coop::poll_proceed(cx).is_pending() {
+                return Poll::Pending;
+            }
+        }
         if let Poll::Ready(verdict) = decision.as_mut().poll(cx) {
             return Poll::Ready(Asked::Decided(verdict));
         }

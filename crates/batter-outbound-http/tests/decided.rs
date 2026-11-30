@@ -16,7 +16,10 @@ use batter_outbound_http::{
     RESERVE, StartRefusal, UnknownReason, UnsentReason, Verdict,
     http::{Method, StatusCode},
 };
-use peer::{Peer, RefusingPort, Step, after, assert_within_reserve, limit, millis, write};
+use peer::{
+    Peer, RefusingPort, Step, after, assert_client_hello_only, assert_within_reserve, limit,
+    millis, write,
+};
 use std::{
     future::pending,
     sync::{
@@ -76,6 +79,25 @@ async fn the_peer_records_a_request_abandoned_part_way() {
     assert!(peer.requests().is_empty());
     assert_eq!(peer.partial(), [partial.to_vec()]);
     assert_eq!(peer.received(), partial.len());
+}
+
+/// The fixture behind the TLS setup checks accepts one ClientHello, whole or
+/// split across records, and rejects a request after it, another record
+/// type, a second handshake message and a cut record.
+#[test]
+fn the_client_hello_check_rejects_anything_but_one_hello() {
+    let whole = [22, 3, 1, 0, 6, 1, 0, 0, 2, 0xaa, 0xbb];
+    let split = [22, 3, 1, 0, 5, 1, 0, 0, 2, 0xaa, 22, 3, 1, 0, 1, 0xbb];
+    assert_client_hello_only(&whole);
+    assert_client_hello_only(&split);
+    let request = [&whole[..], b"POST /v1/effects HTTP/1.1\r\n"].concat();
+    let data = [&whole[..], &[23, 3, 3, 0, 1, 0]].concat();
+    let second = [&whole[..], &[22, 3, 1, 0, 4, 2, 0, 0, 0]].concat();
+    let cut = &whole[..whole.len() - 1];
+    for bytes in [&request[..], &data, &second, cut] {
+        let checked = std::panic::catch_unwind(|| assert_client_hello_only(bytes));
+        assert!(checked.is_err(), "accepted {bytes:?}");
+    }
 }
 
 #[tokio::test]
@@ -324,11 +346,10 @@ async fn a_peer_end_racing_the_verdict_never_claims_unsent_for_a_written_request
 /// delivered before the poll that produces the verdict is read in that poll
 /// and seen, and the allowed request is not handed off. The decision waits for
 /// the peer's end and then pauses 100 ms of real time so the runtime's I/O
-/// driver delivers it; the exchange is the test task's only future, so that
-/// poll starts with cooperative budget. This test relies on that pause; the
-/// race without it is the previous test, the private decision tests show the
-/// delivered case over controlled I/O without any pause, and the private
-/// composition tests show a spent budget withholding it.
+/// driver delivers it. This test relies on that pause; the race without it is
+/// the previous test, the private decision tests show the delivered case over
+/// controlled I/O without any pause, and the private composition tests show it
+/// with the task's budget spent first.
 #[tokio::test]
 async fn a_peer_end_delivered_before_the_verdict_is_allowed_but_unsent() {
     for ending in [Ending::Close, Ending::Unsolicited] {

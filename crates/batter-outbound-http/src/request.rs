@@ -305,14 +305,14 @@ impl PreparedRequest {
     /// exchange future, never spawned. No request byte can be written while it
     /// decides. The idle connection is driven alongside it, so a peer close,
     /// bytes the peer sent before any request or a connection failure that the
-    /// exchange's own read returned in or before the poll that produces the
-    /// verdict is seen, and an allowed request is then not handed off. That
-    /// read returns a socket event only after Tokio's I/O driver reported it
-    /// ready and only while the task has cooperative budget left, which other
-    /// work in the same task can spend. An end not delivered by then, or
-    /// withheld by a spent budget, is not seen: the request is handed off, and
-    /// what follows is ordinary post-handoff evidence, `Unknown`, or
-    /// `Responded` when bytes the peer sent early are read as the response.
+    /// runtime has delivered before the poll that produces the verdict is
+    /// seen, and an allowed request is then not handed off. The exchange asks
+    /// the decision only after a read of the connection that stopped for lack
+    /// of input: when other work in the task has spent its cooperative budget,
+    /// it reads the stops and yields instead. An end delivered during or after
+    /// the verdict's poll is not seen: the request is handed off, and what
+    /// follows is ordinary post-handoff evidence, `Unknown`, or `Responded`
+    /// when bytes the peer sent early are read as the response.
     ///
     /// - A decision still pending when the exchange deadline passes is
     ///   dropped: [`DecidedExchange::Undecided`]. The clock is read directly,
@@ -325,7 +325,7 @@ impl PreparedRequest {
     ///   the exchange deadline, then whether the connection was seen to end.
     ///   There is no await between the verdict and the handoff, and no
     ///   application code: the completed decision future is dropped right after
-    ///   the handoff, or when the exchange returns without one.
+    ///   the request is queued, or when the exchange returns without one.
     /// - After handoff, the exchange behaves exactly as `send`:
     ///   [`DecidedExchange::Handed`] carries the allow value and the same
     ///   `Unknown` or `Responded` evidence.

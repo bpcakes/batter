@@ -1,9 +1,11 @@
 # batter-outbound-http
 
 Send-once outbound HTTP exchange with exhaustive transport evidence. This
-experimental 0.0.1 package targets Unix, including Linux and macOS; its tests
-had Linux and local macOS evidence in `batter-8e8r`; the owned-connection
-implementation is verified separately in `batter-u387` and has no new macOS evidence.
+experimental 0.0.1 package targets Unix, including Linux and macOS. Its tests
+had Linux and local macOS evidence in `batter-8e8r` before the owned-connection
+implementation, which `batter-u387` verified; the package's suites have since
+run locally on macOS arm64 for `batter-0naj.1` (from 2026-11-30). No hosted macOS run
+is claimed.
 
 A provider call can fail in a way that leaves the caller unsure whether the
 provider received the request. This package owns the transport part of that
@@ -230,24 +232,28 @@ timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
    the caller's deadline minus `RESERVE`. The `operation` form passes a child
    context with that deadline under the caller's cancellation. The exchange
    owns that child scope and cancels it right after the handoff, or as it
-   returns without one or is dropped.
+   returns without one or is dropped, always before it destroys the decision
+   future, so the decision's cleanup sees its scope ended.
 2. The decision future is polled inside the exchange future, never spawned.
    Each poll drives the idle connection first, then the decision. A peer
    close, bytes sent before any request or a connection failure that the
-   connection's read returns is therefore recorded before a verdict in the
-   same poll. A completed decision is always reported, even when a stop is
-   ready in the same poll. A decision still pending at cancellation or the
-   exchange deadline is dropped; while it is pending, cancellation and then
-   the clock are read directly, so a decision that spends the task's
-   cooperative budget cannot hide an elapsed timer. With the `operation` form,
-   the child's deadline is the exchange deadline, so a decision waiting on its
-   own deadline can end either as its verdict or as `Undecided`; neither
-   sends.
+   runtime has delivered is therefore read, and recorded, before a verdict in
+   the same poll. Tokio's read stops when the task's cooperative budget is
+   spent, so a poll that leaves no budget does not ask the decision: it reads
+   the stops and yields first. A completed decision is always reported, even
+   when a stop is ready in the same poll. A decision still pending at
+   cancellation or the exchange deadline is dropped; while it is pending,
+   cancellation and then the clock are read directly, so a decision that
+   spends the budget cannot hide an elapsed timer, and a stop that arrives
+   after that read still ends the exchange in the same poll. With the
+   `operation` form, the child's deadline is the exchange deadline, so a
+   decision waiting on its own deadline can end either as its verdict or as
+   `Undecided`; neither sends.
 3. After `Allow`, only synchronous checks precede `send_request`: the clock and
    cancellation gate, then whether the connection was seen to end. No await
    and no application code separate the verdict from the handoff: the exchange
-   keeps the completed decision future and its scope until right after the
-   handoff, or until it returns without one.
+   keeps the decision's scope and the completed decision future until right
+   after the request is queued, or until it returns without one.
 4. After handoff the exchange behaves exactly as `send`.
 
 | Outcome | Reasons and `label()` | What this attempt established |
@@ -272,14 +278,13 @@ genuine outcome can move its evidence, once, into another outcome value, as
 with `NotStarted` and `NotDispatched` in `Exchange`. Report each exchange's own
 outcome. `Debug` never formats `a`, `r`, URLs, headers or bodies.
 
-The exchange sees only what its own read of the connection returned. Tokio
-reads a socket only after its I/O driver reported it ready, and only while the
-task has cooperative budget left, which other work in the same task can spend.
-A peer close or early bytes not yet delivered when the verdict's poll runs, or
-withheld because the task's budget was spent, are not seen, nor is anything
-that happens later. The allowed request is then handed off, and what follows
-is ordinary post-handoff evidence: `Unknown`, or `Responded` when bytes the
-peer sent early are read as the response.
+The exchange sees what the runtime has delivered before the verdict's poll:
+Tokio reads a socket only after its I/O driver reported it ready, and the
+exchange asks the decision only after a read that stopped for lack of input,
+not for lack of cooperative budget. A peer close or early bytes delivered
+during or after the verdict's poll are not seen. The allowed request is then
+handed off, and what follows is ordinary post-handoff evidence: `Unknown`, or
+`Responded` when bytes the peer sent early are read as the response.
 
 The gate owns only where the decision runs. What it checks, anything it
 changed before an `Undecided`, dispatch fences and reconciliation stay with the
@@ -373,8 +378,9 @@ facade's `outbound-http` feature enables `operation`.
 
 This crate follows the workspace's Unix-only platform policy; Windows is
 unsupported and not planned. Earlier macOS results in `batter-8e8r` predate the
-owned-connection transport. Current executed checks belong to `batter-u387`;
-no new macOS or hosted evidence is claimed. The current lockfile resolves
+owned-connection transport. Its executed checks belong to `batter-u387`, and
+the package's whole suite has since run locally on macOS arm64 for
+`batter-0naj.1` (from 2026-11-30); no hosted macOS run is claimed. The current lockfile resolves
 hyper 1.11.1, hyper-util 0.1.20, tokio-rustls 0.26.6, rustls 0.23.46,
 rustls-platform-verifier 0.7.1, Tokio 1.54.1, bytes 1.12.1 and zeroize 1.9.1.
 reqwest 0.13.5 is dev-only.
@@ -383,9 +389,11 @@ the facade example executes the owned transport without that control client.
 Tests also exercise real TLS 1.2/1.3 with untrusted certificate rejection and a
 private explicitly trusting verifier, including a readable response at expiry.
 Response-body wiping is observed by private unit tests recorded in `batter-53nf`;
-those tests have not been executed on macOS. The decision gate's checks, including
-private tests over the production gate and driver, ran locally on macOS arm64 and
-are recorded in `batter-0naj.1`; no Linux or hosted run of them is claimed.
+when that work was recorded (2026-11-09) they had not been executed on macOS.
+They are unconditional package tests, so the local macOS arm64 runs of the
+package suite for `batter-0naj.1` executed them, with the decision gate's
+checks, including private tests over the production gate and driver. Those
+runs are recorded in `batter-0naj.1`; no Linux or hosted run of them is claimed.
 See `docs/references.md` at the workspace root for the inspected sources and
 `docs/guarantees.md` for the contract and evidence.
 

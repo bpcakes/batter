@@ -1174,7 +1174,9 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
    caller. The exchange owns it beside the decision future and cancels it right
    after the handoff, or as it returns without one or is dropped, so neither
    the scope's nor the decision future's cleanup runs between the verdict and
-   the handoff. The private phase (`Asked`) and connection driver (`Driver`)
+   the handoff. Every exit ends the scope before destroying the decision
+   future, so a destructor that waits on the child cannot wait on its own
+   teardown. The private phase (`Asked`) and connection driver (`Driver`)
    are explicit enums; the driver replaced an `Option<Pin<&mut D>>`.
 4. The decision is polled only inside the exchange future, and no escape hatch
    exposes the connection between setup and handoff. Plain `send` and `send_in`
@@ -1182,12 +1184,12 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
    composition.
 5. What the decision checks, the side effects of a decision dropped as
    `Undecided`, fences, replay and reconciliation are application policy. The
-   exchange sees a peer's end only when its own read returned it in or before
-   the verdict's poll. That read needs the runtime to have delivered the end
-   and the task to have cooperative budget left; an undelivered, later or
-   budget-withheld end leaves a handed-off request, `Unknown` or `Responded`
-   when early bytes are read as the response. Work the decision spawned is
-   unsupervised.
+   exchange sees a peer's end that the runtime delivered before the verdict's
+   poll; it asks the decision only after a read that stopped for lack of input,
+   so a caller that spent its task's cooperative budget cannot hide such an
+   end. An end delivered later leaves a handed-off request, `Unknown` or
+   `Responded` when early bytes are read as the response. Work the decision
+   spawned is unsupervised.
 
 Residual misuses still compile and are documented rather than prevented:
 application code can still run a check before plain `send`, the replaced
@@ -1212,9 +1214,18 @@ the early cancellation guard were untested; after the repair, removing each of
 eight further guards failed its test, deriving `Clone` for `Undecided` made its
 doctest compile, and nine of the first ten guards, re-run on the repaired tree,
 still failed theirs. The second round found that the decision phase's
-cancellation-future poll, which since that repair only registers the
-exchange's current waker, had no failing test; a test now parks an exchange
-on a decision that registers no waker, and removing that poll fails it.
+cancellation-future poll had no failing test; a test now parks an exchange on
+a decision that registers no waker, and removing that poll fails it. The
+terminal review then found the budget gap again, now against the frozen
+criterion, after the first repair had only narrowed its documentation; it
+also found that the decision future was destroyed before its scope ended. An
+assessment under the recurring-defect procedure, recorded in
+`batter-0naj.1`, classified both as design gaps in the package's own decision
+phase, and the repair moved scheduling and teardown into it: a poll whose read
+stopped at a spent budget no longer asks the decision, and every exit ends the
+scope first. Removing the deferral, its stop read, the scope-first binding,
+the queue-before-cleanup order or a cancellation that becomes ready after the
+gate's read each failed a test.
 Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
 addition is not a hard cut: `Exchange`, its twelve labels and plain
 `send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built

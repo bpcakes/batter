@@ -88,8 +88,10 @@ impl PreparedRequest {
     /// operations therefore stop where the exchange stops, with no reserve to
     /// recompute. The exchange owns the child scope beside the decision future
     /// and cancels it right after the handoff, or as it returns without one or
-    /// is dropped: a clone of the child that the decision kept stays live
-    /// through the handoff and is cancelled before the response is awaited.
+    /// is dropped, always before it destroys the decision future: a clone of the
+    /// child that the decision kept stays live through the handoff, and the
+    /// decision's own cleanup, and any work waiting on the child, see it
+    /// cancelled.
     ///
     /// Cancellation while the decision is pending drops it and returns
     /// [`DecidedExchange::Undecided`] with [`StartRefusal::Cancelled`]. A
@@ -186,8 +188,8 @@ impl PreparedRequest {
 
 /// The decision's child scope, owned by the exchange beside the decision
 /// future. The exchange drops it right after the handoff, or as it returns
-/// without one or is dropped; dropping it cancels the child and every clone
-/// the decision made of it.
+/// without one or is dropped, before the decision future; dropping it cancels
+/// the child and every clone the decision made of it.
 struct DecisionScope(OperationOwner);
 
 impl Drop for DecisionScope {
