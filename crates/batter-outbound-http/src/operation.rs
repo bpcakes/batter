@@ -1,12 +1,14 @@
 //! Bridge from `batter_core::operation::OperationContext` (feature `operation`).
 
 use crate::{
+    decided::{DecidedExchange, NotAsked, Verdict},
     exchange::{Exchange, NotStarted, StartRefusal},
     limits::ResponseLimit,
     request::PreparedRequest,
     send,
 };
-use batter_core::operation::{Interruption, OperationContext};
+use batter_core::operation::{Interruption, OperationContext, OperationOwner};
+use tokio::time::Instant;
 
 impl PreparedRequest {
     /// Send the request once under `context`'s deadline and cancellation.
@@ -69,5 +71,112 @@ impl PreparedRequest {
             || matches!(context.check(), Err(Interruption::Cancelled)),
         )
         .await
+    }
+
+    /// Send the request once under `context`, asking `decide` after connection
+    /// setup succeeds and immediately before the request is handed to the
+    /// connection.
+    ///
+    /// This is [`PreparedRequest::send_decided`] under `context`'s deadline and
+    /// cancellation, as [`PreparedRequest::send_in`] is `send` under them. A
+    /// context already cancelled returns `NotAsked` with
+    /// [`StartRefusal::Cancelled`] before the deadline is checked.
+    ///
+    /// `decide` receives a child of `context` whose deadline is the exchange
+    /// deadline, `context.deadline()` minus [`crate::RESERVE`], and which is
+    /// cancelled with `context`. The decision's own `run` calls and adapter
+    /// operations therefore stop where the exchange stops, with no reserve to
+    /// recompute. The child scope is cancelled when the decision returns or is
+    /// dropped, as [`OperationContext::run`] cancels its child.
+    ///
+    /// Cancellation while the decision is pending drops it and returns
+    /// [`DecidedExchange::Undecided`] with [`StartRefusal::Cancelled`]. A
+    /// decision that observes the cancellation and returns in the same poll is
+    /// reported with its verdict, which can no longer be handed off:
+    /// [`DecidedExchange::Refused`] or [`DecidedExchange::AllowedUnsent`].
+    /// After handoff, cancellation returns [`crate::UnknownReason::Cancelled`] or
+    /// [`crate::BodyFailure::Cancelled`], as for `send_in`.
+    ///
+    /// Pass the work phase of a context whose finalization is reserved, and
+    /// record the outcome in the finalization phase.
+    ///
+    /// ```no_run
+    /// use batter_outbound_http::{
+    ///     Client, ConnectTimeout, DecidedExchange, Handed, Origin, ResponseLimit, Verdict,
+    ///     http::Method,
+    /// };
+    /// use batter_core::operation::{OperationContext, OperationError, OperationOwner};
+    /// use std::{convert::Infallible, time::Duration};
+    ///
+    /// /// The application's own last read, such as whether a key lease is live.
+    /// async fn lease_is_live(context: &OperationContext) -> Result<bool, OperationError<Infallible>> {
+    ///     context.run("example.lease", |_| async { Ok::<_, Infallible>(true) }).await
+    /// }
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let client = Client::new(
+    ///     Origin::https("https://provider.example")?,
+    ///     ConnectTimeout::new(Duration::from_secs(5))?,
+    /// )?;
+    /// let request = client.request(Method::POST, ["v1", "effects"]).prepare()?;
+    /// let context = OperationOwner::new(Duration::from_secs(10))?.into_context();
+    /// let phases = context.reserve_finalization(Duration::from_millis(500))?;
+    /// // The application's durable dispatch fence is written before this send.
+    /// let outcome = request
+    ///     .send_decided_in(phases.work(), ResponseLimit::new(16 * 1024)?, async |decision| {
+    ///         match lease_is_live(&decision).await {
+    ///             Ok(true) => Verdict::Allow(()),
+    ///             Ok(false) => Verdict::Refuse("lease expired"),
+    ///             Err(_) => Verdict::Refuse("lease unknown"),
+    ///         }
+    ///     })
+    ///     .await;
+    /// let label = outcome.label();
+    /// let release = outcome.proves_unsent();
+    /// phases
+    ///     .finalization()
+    ///     .run("example.record", |_| async move {
+    ///         // Record `label`; release the fence only when `release` holds.
+    ///         let _ = (label, release);
+    ///         Ok::<_, Infallible>(())
+    ///     })
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send_decided_in<A, R>(
+        self,
+        context: &OperationContext,
+        limit: ResponseLimit,
+        decide: impl AsyncFnOnce(OperationContext) -> Verdict<A, R>,
+    ) -> DecidedExchange<A, R> {
+        if matches!(context.check(), Err(Interruption::Cancelled)) {
+            let refusal = NotStarted::new(StartRefusal::Cancelled);
+            return DecidedExchange::NotAsked(NotAsked::NotStarted(refusal));
+        }
+        let decide_in_scope = async move |exchange_deadline: Instant| {
+            let scope = DecisionScope(context.child_until(exchange_deadline));
+            decide(scope.0.context().clone()).await
+        };
+        send::decided::run(
+            self.client,
+            self.request,
+            context.deadline(),
+            limit,
+            context.cancelled(),
+            || matches!(context.check(), Err(Interruption::Cancelled)),
+            decide_in_scope,
+        )
+        .await
+    }
+}
+
+/// The decision's child scope. Dropping it, when the decision returns or is
+/// dropped, cancels the child and every clone the decision made of it.
+struct DecisionScope(OperationOwner);
+
+impl Drop for DecisionScope {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }

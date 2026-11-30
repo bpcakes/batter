@@ -160,6 +160,9 @@ impl<I: AsyncWrite + Unpin, F: Fn() -> bool> AsyncWrite for Guarded<'_, I, F> {
 mod tests;
 
 #[cfg(test)]
+mod decision_tests;
+
+#[cfg(test)]
 mod tls_tests;
 
 #[cfg(test)]

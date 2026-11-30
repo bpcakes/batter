@@ -192,6 +192,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod decided;
 mod exchange;
 mod limits;
 #[cfg(feature = "operation")]
@@ -206,6 +207,9 @@ pub use bytes::Bytes;
 pub use http;
 
 pub use client::{Client, ClientError};
+pub use decided::{
+    AllowedUnsent, DecidedExchange, Handed, NotAsked, Undecided, UnsentReason, Verdict,
+};
 pub use exchange::{
     Body, BodyFailure, ConnectFailure, Exchange, NotDispatched, NotStarted, Response, StartRefusal,
     UnknownReason,

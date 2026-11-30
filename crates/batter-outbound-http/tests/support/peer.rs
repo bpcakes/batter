@@ -49,6 +49,8 @@ pub fn write(bytes: impl AsRef<[u8]>) -> Step {
 #[derive(Default)]
 struct State {
     connections: usize,
+    /// Connections whose script ended and whose stream the peer has dropped.
+    closed: usize,
     requests: Vec<Recorded>,
     sniffed: Vec<Vec<u8>>,
     writes: usize,
@@ -126,6 +128,17 @@ impl Peer {
         self.wait(|state| state.writes >= count).await;
     }
 
+    /// Wait until at least `count` connections were accepted.
+    pub async fn wait_connections(&self, count: usize) {
+        self.wait(|state| state.connections >= count).await;
+    }
+
+    /// Wait until the peer has closed at least `count` connections at the end
+    /// of their scripts.
+    pub async fn wait_closed(&self, count: usize) {
+        self.wait(|state| state.closed >= count).await;
+    }
+
     /// Give a wrongly started background request time to connect, then
     /// assert that nothing did.
     pub async fn assert_untouched(&self) {
@@ -157,7 +170,13 @@ async fn accept(listener: TcpListener, script: Vec<Step>, state: watch::Sender<S
     }
 }
 
-async fn serve(mut stream: TcpStream, script: Vec<Step>, state: watch::Sender<State>) {
+async fn serve(stream: TcpStream, script: Vec<Step>, state: watch::Sender<State>) {
+    // The script owns the stream, so it is closed before this is counted.
+    run_script(stream, script, &state).await;
+    state.send_modify(|state| state.closed += 1);
+}
+
+async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sender<State>) {
     let mut received = Vec::new();
     for step in script {
         match step {

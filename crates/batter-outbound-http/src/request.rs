@@ -1,6 +1,12 @@
 //! Request preparation: every construction failure happens here.
 
-use crate::{client::Client, exchange::Exchange, limits::ResponseLimit, send};
+use crate::{
+    client::Client,
+    decided::{DecidedExchange, Verdict},
+    exchange::Exchange,
+    limits::ResponseLimit,
+    send,
+};
 use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method,
@@ -284,6 +290,98 @@ impl PreparedRequest {
             limit,
             std::future::pending(),
             || false,
+        )
+        .await
+    }
+
+    /// Send the request once, asking `decide` after connection setup succeeds
+    /// and immediately before the request is handed to the connection.
+    ///
+    /// Entry checks and connection setup are those of
+    /// [`PreparedRequest::send`], and `decide` is never invoked when they stop
+    /// the exchange ([`DecidedExchange::NotAsked`]). Once setup has
+    /// succeeded, `decide` is invoked with the exchange deadline, `deadline`
+    /// minus [`crate::RESERVE`], and its future is polled inside this
+    /// exchange future, never spawned. The idle connection is driven
+    /// alongside it, so a peer close or bytes sent before any request are seen
+    /// before handoff; no request byte can be written while it decides.
+    ///
+    /// - A decision still pending when the exchange deadline passes is
+    ///   dropped: [`DecidedExchange::Undecided`].
+    /// - A completed decision is always reported, even when the deadline passed
+    ///   in the same poll: [`DecidedExchange::Refused`], or
+    ///   [`DecidedExchange::AllowedUnsent`] with the allow value.
+    /// - After an allow verdict only synchronous checks run before the handoff:
+    ///   the exchange deadline, then whether the connection ended. There is no
+    ///   await between the verdict and the handoff.
+    /// - After handoff, the exchange behaves exactly as `send`:
+    ///   [`DecidedExchange::Handed`] carries the allow value and the same
+    ///   `Unknown` or `Responded` evidence.
+    ///
+    /// The decision gets no budget of its own: it shares the exchange
+    /// deadline, which bounds setup, the decision and the response together.
+    /// Dropping this future drops the decision future and the connection and
+    /// produces no outcome, wherever it was; treat a lost exchange as possibly
+    /// handed off, as `Unknown`. A panic in `decide` propagates. What the
+    /// decision checks, and anything it changes, stay with the application.
+    ///
+    /// ```no_run
+    /// use batter_outbound_http::{
+    ///     Client, ConnectTimeout, DecidedExchange, Handed, Origin, ResponseLimit, Verdict,
+    ///     http::Method,
+    /// };
+    /// use std::time::Duration;
+    /// use tokio::time::Instant;
+    ///
+    /// /// The application's own last check, bounded by the exchange deadline.
+    /// async fn still_authorized(_until: Instant) -> bool {
+    ///     true
+    /// }
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let client = Client::new(
+    ///     Origin::https("https://provider.example")?,
+    ///     ConnectTimeout::new(Duration::from_secs(5))?,
+    /// )?;
+    /// let request = client.request(Method::POST, ["v1", "effects"]).prepare()?;
+    /// let deadline = Instant::now() + Duration::from_secs(10);
+    /// let limit = ResponseLimit::new(16 * 1024)?;
+    /// let outcome = request
+    ///     .send_decided(deadline, limit, async |exchange_deadline| {
+    ///         if still_authorized(exchange_deadline).await {
+    ///             Verdict::Allow("authorized")
+    ///         } else {
+    ///             Verdict::Refuse("revoked")
+    ///         }
+    ///     })
+    ///     .await;
+    /// match outcome {
+    ///     // Nothing of this attempt was handed off.
+    ///     DecidedExchange::NotAsked(_) | DecidedExchange::Undecided(_) => {}
+    ///     DecidedExchange::Refused(_why) => {}
+    ///     DecidedExchange::AllowedUnsent(_grant, _unsent) => {}
+    ///     // Handed off: keep the dispatch fence, reconcile `Unknown`, and read
+    ///     // `Responded` as the provider documents it.
+    ///     DecidedExchange::Handed(_grant, Handed::Unknown(_)) => {}
+    ///     DecidedExchange::Handed(_grant, Handed::Responded(_response)) => {}
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send_decided<A, R>(
+        self,
+        deadline: Instant,
+        limit: ResponseLimit,
+        decide: impl AsyncFnOnce(Instant) -> Verdict<A, R>,
+    ) -> DecidedExchange<A, R> {
+        send::decided::run(
+            self.client,
+            self.request,
+            deadline,
+            limit,
+            std::future::pending(),
+            || false,
+            decide,
         )
         .await
     }
