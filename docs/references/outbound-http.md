@@ -195,6 +195,61 @@ completed body keeps the allocation it grew into. Execution details and platform
 limits are recorded in `batter-53nf`.
 
 
+## Outbound decision gate (2026-11-30)
+
+`batter-0naj.1` asks an application decision between connection setup and
+`send_request`. Cargo resolves hyper 1.11.1 and want 0.3.1. The exact
+downloaded registry sources were inspected; the docs.rs links name the same
+items. These are source observations.
+
+- [SendRequest::is_closed](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.is_closed)
+  (`src/client/conn/http1.rs`) calls `dispatch::Sender::is_closed`, which is
+  want's `Giver::is_canceled` (`src/client/dispatch.rs`). It turns true only
+  when the connection's request receiver is closed or dropped.
+  `Client::recv_msg` closes it on a connection error with no request in flight
+  (`src/proto/h1/dispatch.rs`), dropping the `Connection` drops it, and want
+  0.3.1's `Taker::cancel` and `Drop` set the closed state (`src/lib.rs`). A
+  clean read close that `Conn::maybe_notify` observes completes the connection
+  with `Ok` without closing the receiver (`src/proto/h1/conn.rs`,
+  `Dispatcher::poll_inner`), so `is_closed` can stay false for a finished
+  connection that the exchange still owns. The exchange therefore records "the
+  connection ended" from its own observation that the `Connection` future
+  completed, and uses neither `is_closed` nor `poll_ready`.
+- [poll_ready](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.poll_ready),
+  `ready` and `is_ready` report want's `poll_want` and `is_wanting`: ready once
+  the dispatcher has polled for a request, an error after the receiver closed.
+  The first `send_request` is accepted without readiness (`Sender::can_send`,
+  `buffered_once`).
+- [send_request](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.send_request)
+  queues the request on an unbounded channel synchronously. A closed channel
+  returns the request as a canceled "connection was not ready" error, and
+  [try_send_request](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.try_send_request)
+  hands it back inside `TrySendError`. Neither is used as unsent proof: only the
+  exchange's own record that it never called `send_request` is.
+- Polling a [Connection](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.Connection.html)
+  with no request queued runs `Dispatcher::poll_loop`. The client's
+  `can_read_head` is false while nothing was written, so
+  `poll_read_keep_alive` runs `require_empty_read`, which reads from the
+  transport. Any byte is an unexpected-message error, and end of stream on a
+  connection that never carried a request is an incomplete-message error,
+  because its keep-alive state starts busy; either completes the connection
+  future. `poll_write` asks the request receiver, finds nothing and writes no
+  head. `poll_flush` still calls the transport's flush with an empty buffer, and
+  after a clean read close `poll_shutdown` shuts the transport down. Those calls
+  go through the gated transport, so none can run after the exchange stops.
+
+The private decision tests drive the production gate, guarded writer and
+driver over controlled I/O. Removing, in turn, the connection-first poll order,
+the idle-connection driving, the completed-decision precedence over a stop,
+cancellation's precedence over the timer, the post-verdict gate check and the
+post-verdict connection-ended check each failed the matching test; with the
+ended check removed, the outcome came from hyper's "connection was not ready"
+path, which is why that path is not evidence. Invoking the decision before
+setup failed the integration tests for a refused connection and a stalled TLS
+handshake, and leaving the decision's child scope uncancelled failed the scope
+tests. All were restored. These runs were local on macOS arm64 and are recorded
+in `batter-0naj.1`.
+
 ## Capacity and blocking work (2026-11-11)
 
 - [AWS NAT gateway basics](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-basics.html)

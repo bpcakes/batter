@@ -1116,3 +1116,63 @@ this implementation. Fresh-agent mutation/adoption tasks remain proposed and
 unexecuted: implement or migrate a provider mutation using a durable fence,
 keep it for Unknown/unusable replies, and record only labels. Clean reviews or
 test count alone do not establish agent usability.
+
+## Outbound decision gate assessment (`batter-0naj.1`)
+
+2026-11-30. A downstream consumer ran its last check, such as current
+authorization or a live key lease, before `send`. Connection setup of up to the
+connect timeout always followed it. The consumer added its own outer timeout
+and its own record of which step an interruption belonged to. Reviews of
+several of its pull requests found the check was not last, and one found an
+interruption attributed to the wrong step. Both are protocols the consumer
+reconstructed around an ordering only the exchange can own, so this is a library
+design gap under this ADR.
+
+The protected path is `send_decided(deadline, limit, decide)` or, with
+`operation`, `send_decided_in(context, limit, decide)`, with an `AsyncFnOnce`
+returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
+
+1. Only `Verdict` is caller-built, and it is a pure application value.
+   `Undecided` and `AllowedUnsent` have private fields and crate-private
+   constructors. `NotAsked` wraps the existing package-constructed
+   `NotStarted`/`NotDispatched`, and `Handed::Responded` wraps the crate-private
+   `Response`. `compile_fail` doctests reject forged `Undecided` and
+   `AllowedUnsent`, `NotAsked` holding an `Exchange`, `Handed` holding unsent
+   evidence, and cloning `AllowedUnsent`.
+2. Ordering is library-owned: entry, setup, decision, synchronous checks,
+   handoff. The caller cannot place an await between the verdict and
+   `send_request`. The plain form passes the exchange deadline with `RESERVE`
+   already subtracted, and the context form a child context bounded by it under
+   the caller's cancellation, so neither an outer timeout nor reserve arithmetic
+   is needed. One variant per stop point replaces the consumer's step record.
+3. `PreparedRequest` is consumed, the decision is called at most once and only
+   after setup, and each outcome variant's payload admits only that state's
+   evidence. The decision's context is a child scope without authority over the
+   caller, cancelled by a library-held owner when the decision returns or is
+   dropped. The private phase (`Asked`) and connection driver (`Driver`) are
+   explicit enums; the driver replaced an `Option<Pin<&mut D>>`.
+4. The decision is polled only inside the exchange future, and no escape hatch
+   exposes the connection between setup and handoff. Plain `send` and `send_in`
+   remain for exchanges without a decision; they are not a weaker form of this
+   composition.
+5. What the decision checks, the side effects of a decision dropped as
+   `Undecided`, fences, replay and reconciliation are application policy. A peer
+   that closes after the last check leaves a handed-off request that stays
+   conservatively `Unknown`. Work the decision spawned is unsupervised.
+
+Residual misuses still compile and are documented rather than prevented:
+application code can still run a check before plain `send`, the replaced
+pattern, named in the facade's canonical table; an outer `timeout` or `select!`
+can drop a decided exchange and lose its outcome, which must be treated as
+possibly handed off; a decision that ignores its deadline is dropped only at the
+exchange deadline, and a blocking decision poll cannot be preempted; genuine
+`NotStarted`/`NotDispatched` evidence from another exchange can be moved into
+`NotAsked`, as for `Exchange`, but never duplicated.
+
+Private tests over the production gate, guarded writer and driver, and loopback
+integration suites, cover every variant. Eight guards were removed in turn and
+the matching tests failed ([references](../../references.md#outbound-decision-gate-2026-11-30)).
+Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
+addition is not a hard cut: `Exchange`, its twelve labels and plain
+`send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built
+"decide last" hook with `send_decided_in` remains proposed and unexecuted.

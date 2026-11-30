@@ -27,7 +27,7 @@ integration namespaces explicitly:
 | `axum` | `batter::axum` | `batter-axum` |
 | `metrics` | `batter::telemetry::metrics` | Core bounded metric recording |
 | `otlp` | `batter::otlp` | `batter-otlp`, `metrics`; export through protected service completion |
-| `outbound-http` | `batter::outbound_http` | Experimental `batter-outbound-http` with its `operation` bridge (`send_in`) |
+| `outbound-http` | `batter::outbound_http` | Experimental `batter-outbound-http` with its `operation` bridge (`send_in`, `send_decided_in`) |
 | `sqlx` | `batter::sqlx` | `batter-sqlx` |
 | `runledger` | `batter::runledger`, `batter::runledger::native::{core, postgres, runtime}`, `batter::sqlx` | `batter-runledger`, `batter-sqlx`, the three native Runledger libraries |
 | `runledger-test-support` | `batter::runledger::test_support`, `batter::runledger::native::test_support` | `runledger`, the adapter's worker-free handler drive, plus Runledger's own PostgreSQL test support |
@@ -71,7 +71,8 @@ resolved graph; facade feature checks do not establish a security boundary.
 See the leaf's [integration obligations](../crates/batter-at-rest/README.md#security-and-lifecycle-boundary)
 for authoritative context, bounded work, and fenced rotation persistence.
 `outbound-http` re-exports the standalone `batter-outbound-http` package and enables its
-`operation` feature, so `PreparedRequest::send_in` takes an `OperationContext`.
+`operation` feature, so `PreparedRequest::send_in` and `send_decided_in` take an
+`OperationContext`.
 It also adds the package's client TLS stack to the application's graph: rustls
 with the *ring* provider and the operating system's certificate verifier.
 Direct `batter_outbound_http` use with default features selects no `batter-core`; see
@@ -1309,6 +1310,28 @@ Map each outcome to an application decision:
   owned, so those conversions always copy. See the
   [contract](guarantees.md#outbound-provider-exchange).
 
+When the application must check something last before an irreversible
+request, such as current authorization, a destination mapping or a live key
+lease, pass that check to `send_decided` or `send_decided_in` instead of
+running it before `send`, where connection setup of up to the connect timeout
+would follow it (`batter-0naj.1`; [contract](guarantees.md#outbound-provider-exchange)).
+The exchange invokes the decision only after setup succeeds, polls it inside
+its own future while driving the idle connection, and hands off only an
+allowed request, with no await after the verdict. Do not add an outer timeout
+or a step record around the decision: the exchange deadline bounds it, the
+context form gives it a child context already bounded by that deadline, and
+`DecidedExchange` names where the attempt stopped:
+
+- `NotAsked`, `Undecided`, `Refused` and `AllowedUnsent` prove that this
+  attempt handed nothing off, so each may release the dispatch fence as
+  `NotStarted` and `NotDispatched` do. `Undecided` also means the decision
+  was dropped while pending: anything it had already changed is the
+  application's to settle.
+- `Handed` carries the allow value and the `Unknown` or `Responded` evidence
+  of `send`, to be handled exactly as above.
+- The decision's checks, its side effects, fences and reconciliation stay
+  application-owned. Use plain `send` or `send_in` when there is no decision.
+
 The facade's [`outbound_exchange` example](../crates/batter/examples/outbound_exchange.rs)
 is the consumer contract:
 
@@ -1371,10 +1394,10 @@ An application on the facade selects feature `outbound-http`, which enables
 `operation`, and calls `send_in(&context, limit)`: a cancelled context returns
 `NotStarted(Cancelled)` before handoff, including during connection setup;
 after handoff cancellation returns `Unknown(Cancelled)` or `Body::Failed(Cancelled)`. Both paths return one type:
-the facade feature runner compiles the facade's `Exchange`, `PreparedRequest`
-and `http::StatusCode` as the direct package's, compiles `send_in` with the
-`outbound-http` feature alone, and requires `batter::outbound_http` to be absent without
-it. A crate whose policy forbids every Batter-named dependency, as Consumer B's
+the facade feature runner compiles the facade's `Exchange`, `DecidedExchange`,
+`PreparedRequest` and `http::StatusCode` as the direct package's, compiles
+`send_in` and `send_decided_in` with the `outbound-http` feature alone, and
+requires `batter::outbound_http` to be absent without it. A crate whose policy forbids every Batter-named dependency, as Consumer B's
 provider crates do, can adopt neither path; the survey counts it as evidence of
 need, not as an adopter.
 

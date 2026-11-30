@@ -8,6 +8,22 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- Ask the application's send decision inside the outbound exchange
+  (`batter-0naj.1`). `PreparedRequest::send_decided(deadline, limit, decide)`
+  and, with `operation`, `send_decided_in(context, limit, decide)` invoke an
+  `AsyncFnOnce` decision only after connection setup succeeds, poll it inside
+  the exchange future while driving the idle connection, and run only the
+  clock/cancellation gate and a connection-ended check between an allow
+  verdict and `send_request`. A completed decision is always reported. The
+  exhaustive, must-use `DecidedExchange<A, R>` has one variant per stop point
+  (`NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`, `Handed`) and
+  eighteen stable labels, with package-constructed unsent evidence. New public
+  items `Verdict`, `DecidedExchange`, `NotAsked`, `Undecided`,
+  `AllowedUnsent`, `UnsentReason` and `Handed` are also reachable through
+  `batter::outbound_http`. `Exchange`, its evidence and twelve labels, and
+  plain `send`/`send_in` are unchanged; the addition breaks no caller.
+  [ADR-015 addendum](docs/adr/015-outbound-transport-evidence.md#decision-gate-placement-2026-11-30).
+
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the
   `KeyHasher` as its third argument, and the subject selector receives a
   `SubjectDeriver` for the policy it checks instead of `&L::Policy` and

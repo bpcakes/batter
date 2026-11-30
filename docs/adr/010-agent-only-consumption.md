@@ -122,6 +122,7 @@ The links below retain this ADR's existing assessment anchors.
 - <a id="public-origin-invalid-state-review-batter-321j"></a>[Public-origin invalid-state review (batter-321j)](../evidence/api-assessments/http.md#public-origin-invalid-state-review-batter-321j)
 - <a id="response-body-storage-invalid-state-review-batter-53nf"></a>[Response-body storage invalid-state review (batter-53nf)](../evidence/api-assessments/http.md#response-body-storage-invalid-state-review-batter-53nf)
 - <a id="outbound-exchange-assessment-batter-3s1a"></a>[Outbound exchange assessment (batter-3s1a)](../evidence/api-assessments/http.md#outbound-exchange-assessment-batter-3s1a)
+- <a id="outbound-decision-gate-assessment-batter-0naj1"></a>[Outbound decision gate assessment (batter-0naj.1)](../evidence/api-assessments/http.md#outbound-decision-gate-assessment-batter-0naj1)
 - <a id="owned-phase-and-acquisition-handoff-assessment-batter-jxj2"></a>[Owned phase and acquisition handoff assessment (batter-jxj2)](../evidence/api-assessments/operations.md#owned-phase-and-acquisition-handoff-assessment-batter-jxj2)
 - <a id="protected-service-readiness-and-typed-output-batter-m9rp"></a>[Protected service readiness and typed output (batter-m9rp)](../evidence/api-assessments/lifecycle.md#protected-service-readiness-and-typed-output-batter-m9rp)
 - <a id="intent-reconciliation-assessment-batter-hw3k"></a>[Intent reconciliation assessment (batter-hw3k)](../evidence/api-assessments/postgresql.md#intent-reconciliation-assessment-batter-hw3k)

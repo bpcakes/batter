@@ -151,6 +151,9 @@ and below TLS; `transport/dial.rs` owns bounded address fallback, with at most
 two TCP candidates under the same setup deadline and losers dropped before
 TLS/HTTP; `send.rs` owns the immediate pre-`send_request` gate and drives
 hyper's low-level HTTP/1 connection inside the exchange future, never spawned.
+`send/decided.rs` asks an application decision after setup and before that
+gate, polling it inside the exchange future with the idle connection, and
+`decided.rs` owns its exhaustive `DecidedExchange` evidence.
 No pool, reuse, redirect or resend. `send/buffer.rs` owns response-body storage,
 zeroing each allocation before release and giving a complete body to `Bytes`
 through a zeroizing owner. `operation.rs`, behind opt-in `operation`,

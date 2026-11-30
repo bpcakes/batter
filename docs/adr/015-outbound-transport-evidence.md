@@ -21,6 +21,11 @@ Public-destination amendment, 2026-11-05 (`batter-321j`): add opt-in
 a separate caller DNS check cannot constrain a later lookup. Existing origin
 constructors and the exchange evidence vocabulary remain compatible.
 
+Decision-gate amendment, 2026-11-30 (`batter-0naj.1`): add `send_decided` and
+`send_decided_in`, which ask an application decision inside the exchange after
+setup and before handoff. The gate owns only the decision's placement; see
+[the addendum](#decision-gate-placement-2026-11-30).
+
 ## Context
 
 A provider call can fail in a way that leaves the caller unsure whether the
@@ -215,3 +220,38 @@ consumers have no new ordering or cleanup obligation (ADR-010 review).
 
 Capacity and storage decisions are recorded in
 [the measured assessment](../evidence/outbound-capacity-2026-11-11.md).
+
+### Decision gate placement (2026-11-30)
+
+`batter-0naj.1`. A downstream consumer needed a last application check, such
+as current authorization or a live key lease, to be the final step before an
+irreversible request. It could run that check only before `send`, so DNS, TCP,
+TLS and HTTP/1 setup always followed it. It wrapped the check in its own outer
+timeout and recorded which step an interruption belonged to. Reviews of
+several of its pull requests found that the check was not last, and one
+attributed an interruption to the wrong step. Under ADR-010 this is a
+library design gap: the exchange owns the only point that can be last, the
+synchronous handoff.
+
+`PreparedRequest::send_decided(deadline, limit, decide)` and, with `operation`,
+`send_decided_in(context, limit, decide)` invoke an `AsyncFnOnce` decision only
+after setup succeeds, poll it inside the exchange future with the idle
+connection, and allow only the existing clock/cancellation gate and a check
+that the connection future has not completed between an allow verdict and
+`send_request`. A completed decision is always reported. `DecidedExchange`
+gives each stop point its own variant, so the consumer's attribution comes
+from the library. Its unsent proof is the owned fact that `send_request` was
+never called; no hyper error, `try_send_request` returned request or
+`is_closed` result grants it. The decision shares the exchange deadline and
+has no budget of its own. The context form passes a child context bounded by
+that deadline under the caller's cancellation, so the decision's own
+operations need no reserve arithmetic.
+
+The gate owns only where the decision runs. What the decision checks and
+anything it changes, provider meaning, replay, idempotency keys, dispatch
+fences and reconciliation stay application-owned, and a decision that was
+dropped while pending may already have acted. Plain `send` and `send_in`,
+`Exchange` and its twelve labels are unchanged; the new API is additive, so
+no hard cut, `Migration:` note or shim applies. A peer can still close after
+the last check and before the request is written; that request is handed off
+and stays conservatively `Unknown`.

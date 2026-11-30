@@ -15,6 +15,10 @@
 //! - [`PreparedRequest::send`] consumes the request. It refuses to start when the
 //!   caller's deadline is too close, reads the response body under a
 //!   [`ResponseLimit`] within the same deadline, and returns one [`Exchange`].
+//! - [`PreparedRequest::send_decided`] consumes the request too, and asks the
+//!   application's last decision inside the exchange, after connection setup
+//!   and immediately before handoff. It returns one [`DecidedExchange`]; see
+//!   [Asking a decision before handoff](#asking-a-decision-before-handoff).
 //!
 //! | Outcome | What this attempt established |
 //! | --- | --- |
@@ -129,6 +133,45 @@
 //! `select!` can still discard a ready exchange according to its own precedence.
 //! Sending requires a Tokio runtime with its time driver enabled.
 //!
+//! # Asking a decision before handoff
+//!
+//! An application that must check something last before an irreversible
+//! request, such as whether the actor is still authorized or a key lease is
+//! still live, passes that check to [`PreparedRequest::send_decided`], or
+//! `send_decided_in` with `operation`. Run before `send`, the same check would
+//! be followed by connection setup of up to the connect timeout. The exchange
+//! owns the placement:
+//!
+//! 1. Entry checks and connection setup are those of `send`. The decision is
+//!    invoked only after setup succeeds, with the exchange deadline.
+//! 2. Its future is polled inside the exchange future, never spawned. Each poll
+//!    observes the idle connection first, so a peer close or bytes sent before
+//!    any request are recorded, then the decision, then cancellation, then the
+//!    timer. A completed decision is always reported, even when a stop is ready
+//!    in the same poll; a decision still pending at a stop is dropped.
+//! 3. After an allow verdict only synchronous checks precede `send_request`:
+//!    the clock and cancellation gate, then whether the connection ended. No
+//!    await separates the verdict from the handoff.
+//! 4. After handoff the exchange behaves exactly as `send`.
+//!
+//! | Outcome | The decision | What this attempt established |
+//! | --- | --- | --- |
+//! | [`DecidedExchange::NotAsked`] | Never invoked | Refused at entry, or setup stopped, failed or timed out. Nothing was handed off. |
+//! | [`DecidedExchange::Undecided`] | Pending at cancellation or the exchange deadline, then dropped | Nothing was handed off. |
+//! | [`DecidedExchange::Refused`] | Refused | Nothing was handed off. |
+//! | [`DecidedExchange::AllowedUnsent`] | Allowed | The exchange had stopped or the connection had ended, so nothing was handed off. |
+//! | [`DecidedExchange::Handed`] | Allowed | Handed off: [`Handed::Unknown`] or [`Handed::Responded`], as for `send`. |
+//!
+//! [`DecidedExchange::proves_unsent`] holds for every outcome except
+//! `Handed`. Unsent evidence rests on the owned fact that `send_request` was
+//! never called, not on any hyper error. The gate owns only where the decision
+//! runs: what it checks, anything it changes before an `Undecided`, dispatch
+//! fences and reconciliation stay with the application. The decision has no
+//! budget of its own, so setup, the decision and the response share the
+//! exchange deadline. A peer that closes after the last check and before the
+//! request is written still leaves a handed-off request, conservatively
+//! `Unknown`.
+//!
 //! # Response-body storage
 //!
 //! A response body can hold credentials or personal data, so this package
@@ -178,7 +221,12 @@
 //! - No formatted value from this package includes URLs, queries, header values or
 //!   bodies. Response accessors retain the actual headers and body; header values
 //!   are sensitive. A query still reaches the provider and intermediaries.
-//! - The package adds no instrumentation. `label()` provides twelve fixed labels.
+//! - A decision poll that blocks delays the exchange like any other poll; the
+//!   exchange can drop a pending decision but cannot stop work it spawned or a
+//!   remote effect it started. A verdict returned after the deadline is
+//!   `AllowedUnsent`.
+//! - The package adds no instrumentation. `Exchange::label()` provides twelve
+//!   fixed labels and `DecidedExchange::label()` eighteen.
 //!   rustls-platform-verifier can log certificate failures and names; rustls can
 //!   log names and certificates when another dependency enables `logging`.
 //!   Application logger configuration owns filtering. The outbound transport no

@@ -444,7 +444,7 @@ such as `["v1", "effects"]`. The library builds origin-form request targets,
 Host and body length itself. Caller header values and response header values
 are sensitive. Preparation supplies `Accept: */*` only when no caller `Accept`
 exists; explicit values keep their order and sensitivity. Wire tests check
-the default and explicit values. `PreparedRequest` is non-Clone and consumed by either send path.
+the default and explicit values. `PreparedRequest` is non-Clone and consumed by every send path.
 
 | Outcome | Evidence |
 | --- | --- |
@@ -490,6 +490,37 @@ treat a lost exchange as `Unknown`. An outer `run`, `retry`, `timeout` or
 `select!` can still discard a ready exchange according to its own precedence.
 Sending requires a Tokio runtime with its time driver enabled.
 
+`send_decided(deadline, limit, decide)` and, with `operation`,
+`send_decided_in(context, limit, decide)` ask an application decision inside
+the exchange, after connection setup and immediately before handoff
+(`batter-0naj.1`). Entry checks and setup are `send`'s, and `decide` is invoked
+only after setup succeeds. It receives the exchange deadline, or for the
+context form a child context with that deadline under the caller's
+cancellation, cancelled when the decision returns or is dropped. Its future is
+polled inside the exchange future, never spawned. Each poll observes the idle
+connection first, then the decision, then cancellation, then the timer, so a
+completed decision is always reported, even with a stop ready in the same
+poll, and a decision still pending at a stop is dropped. After an allow verdict
+only synchronous checks precede `send_request`: the clock and cancellation
+gate, then whether the connection future completed. After handoff the exchange
+is `send`'s. The gate owns only this placement; what the decision checks or
+changes, dispatch fences and reconciliation stay with the application.
+
+| `DecidedExchange` | Evidence |
+| --- | --- |
+| `NotAsked` | The decision was never invoked: the `NotStarted` or `NotDispatched` evidence above. |
+| `Undecided` | The decision was pending at cancellation or the exchange deadline and was dropped. Nothing was handed off. |
+| `Refused` | The decision refused. Nothing was handed off. |
+| `AllowedUnsent` | The decision allowed, then the gate had stopped or the connection had ended. Nothing was handed off. |
+| `Handed` | Handed off, followed by `Unknown` or `Responded` evidence exactly as for `send`. |
+
+`DecidedExchange` is exhaustive and must-use, with eighteen stable labels.
+`proves_unsent()` holds for every variant but `Handed`, from the owned fact
+that `send_request` was never called, never from a hyper error. `Undecided`
+and `AllowedUnsent` evidence is opaque, non-Clone and package-constructed, and
+no variant can hold another state's evidence. `Exchange` and its twelve labels
+are unchanged.
+
 Executable evidence lives in the package's preparation, before-head, body,
 operation, wire, redaction, ClientHello and Linux trust-store targets, and the
 facade's `outbound_exchange` example tests. The private transport tests use the
@@ -527,6 +558,23 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   and the initial allocation, with status and single-request checks on the real
   hyper path. Each protection was temporarily removed and the matching tests
   failed; see [references](references.md#outbound-response-body-storage-2026-11-09).
+- The private `transport/decision_tests.rs` runs the decision phase over the
+  production gate, guarded writer and driver with controlled I/O and a paused
+  clock. A refusal writes no request byte. A decision pending at the deadline
+  or at cancellation is dropped and `Undecided`, and cancellation wins a tie.
+  A verdict ready in the same poll as a stop is `Refused` or `AllowedUnsent`.
+  An allow verdict whose own poll outlasts the deadline never hands off, with an
+  on-time control that does. A peer close or an unsolicited response while
+  deciding is `AllowedUnsent(ConnectionEnded)`, also when it is ready in the
+  same poll as the verdict. Dropping the exchange drops the decision and the
+  connection, and nothing but the exchange polls the decision. Removing each of
+  six guards in turn failed the matching tests
+  ([references](references.md#outbound-decision-gate-2026-11-30)).
+- `tests/decided.rs` and `tests/decided_operation.rs` show against the loopback
+  peer that entry refusal, a refused connection and a stalled TLS handshake
+  never invoke the decision, that an allowed request is sent once with its
+  response kept, the decision context's deadline, cancellation and scope, and
+  that a decision panic propagates from a spawned exchange.
 
 The facade feature runner checks type identity and `send_in`, rejects imports
 without `outbound-http`, and checks that both the normal leaf graph and the
@@ -567,10 +615,17 @@ standalone no-default-features tests use no batter-core.
   including through TCP retransmission. `Unknown` remains necessary.
 - A request that fails after handoff remains conservatively `Unknown`, even if
   no byte was actually written. Only owned pre-handoff phases prove unsent.
-- No formatted value from this package includes URLs, queries, header values or
-  bodies. Response accessors retain the actual headers and body; header values
-  are sensitive. A query still reaches the provider and intermediaries.
-- The package adds no instrumentation. `label()` provides twelve fixed labels.
+- A decision runs inside the exchange's budget and stops only between its
+  polls, so a blocking decision poll delays every outcome. The exchange drops
+  a pending decision but cannot stop work it spawned or a remote effect it
+  started. A peer that closes after the last check and before the request is
+  written still leaves a handed-off request, conservatively `Unknown`.
+- No formatted value from this package includes URLs, queries, header values,
+  bodies or a decision's values. Response accessors retain the actual headers
+  and body; header values are sensitive. A query still reaches the provider and
+  intermediaries.
+- The package adds no instrumentation. `Exchange::label()` provides twelve
+  fixed labels and `DecidedExchange::label()` eighteen.
   rustls-platform-verifier can log certificate failures and names; rustls can
   log names and certificates when another dependency enables `logging`.
   Application logger configuration owns filtering. The outbound transport no
@@ -582,9 +637,12 @@ standalone no-default-features tests use no batter-core.
   destinations remain unsupported.
 
 Unexecuted cases include DNS failure, a TCP setup timeout, production platform
-verification against a public CA and fresh-agent adoption tasks. New macOS and
-hosted execution evidence are not claimed. Actual verification outcomes belong
-to `batter-u387`, and those for response-body storage to `batter-53nf`.
+verification against a public CA, a peer closing a real TLS connection while a
+decision is pending and fresh-agent adoption tasks. New macOS and hosted
+execution evidence are not claimed for the transport; the decision gate's
+suites ran locally on macOS arm64 only. Actual verification outcomes belong to
+`batter-u387`, those for response-body storage to `batter-53nf` and those for
+the decision gate to `batter-0naj.1`.
 
 ## Admission contract
 

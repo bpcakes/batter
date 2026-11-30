@@ -24,6 +24,15 @@ ownership and deadline correction belong to `batter-u387`.
   candidates drop before TLS/HTTP.
 - `src/send.rs`: pre-start window, setup timeout, immediate pre-send_request
   gate, inline hyper HTTP/1 driver, phase classification and bounded body.
+  Entry checks (`open`), setup (`establish`) and the post-handoff phase
+  (`conclude`) are shared by both send paths; the driver is an explicit
+  `Running`/`Finished` enum.
+- `src/send/decided.rs`: the decided path. The decision is invoked only after
+  setup succeeds and polled in `ask` with the idle connection; only the gate
+  and the `Driver::Finished` check follow an allow verdict before handoff.
+- `src/decided.rs`: exhaustive must-use `DecidedExchange`, `Verdict`, opaque
+  `Undecided`/`AllowedUnsent` evidence, eighteen stable labels and redacted
+  `Debug`; `src/decided/tests.rs` pins the label table and redaction.
 - `src/send/buffer.rs`: response-body storage. A fixed boxed slice whose `Drop`
   wipes the whole allocation; growth replaces it, and
   `Bytes::from_owner` gives it to a complete body. `buffer/probe.rs` is the
@@ -31,19 +40,26 @@ ownership and deadline correction belong to `batter-u387`.
 - `src/exchange.rs`: exhaustive must-use Exchange, opaque unsent evidence,
   stable labels, status/body retention and redacted formatting.
 - `src/operation.rs`: optional OperationContext bridge; only Batter dependency.
+  `send_decided_in` gives the decision a child context bounded by the
+  exchange deadline and cancels it when the decision returns or is dropped.
 - `src/transport/tests.rs`: deterministic handoff/queued/partial-writer stalls.
+- `src/transport/decision_tests.rs`: the decision phase over the production
+  gate, guarded writer and driver: stops, same-poll precedence, late verdicts,
+  a connection ending while deciding, drop and polling ownership.
 - `src/transport/tls_write_tests.rs`: real TLS buffered-request/error-read
   regressions using the same TLS assembly and driver as production.
 - `src/send/tests.rs`: a ready setup poll that consumes its connect budget.
 - `src/send/body_storage_tests.rs`: body storage wiped on every exchange outcome,
   through real hyper over controlled I/O and a paused clock.
-- `tests/`: preparation, before-head, body, operation, wire, redaction,
-  ClientHello and Linux trust-store integration suites.
+- `tests/`: preparation, before-head, body, operation, decided,
+  decided-operation, wire, redaction, ClientHello and Linux trust-store
+  integration suites.
 
 ## Edit here for X
 
-Transport changes belong in client/transport/send, preparation in request/origin,
-and evidence vocabulary in exchange. Keep README, crate rustdoc, guarantees,
+Transport changes belong in client/transport/send, the decision phase in
+send/decided, preparation in request/origin, and evidence vocabulary in
+exchange and decided. Keep README, crate rustdoc, guarantees,
 integrations, architecture, SECURITY, operations, ADR-010/015 and references
 consistent. Record actual checks in the owning Bead. Recheck exact resolved
 upstream APIs before dependency changes. reqwest is dev-only for the proxy
@@ -67,9 +83,21 @@ Already-entered polls and kernel transmission cannot be retracted; Unknown
 remains conservative after handoff. Pre-handoff expiry/cancellation is
 NotStarted, setup failure/timeout is NotDispatched. Both carry opaque evidence.
 
+A decision is invoked only after setup succeeds and polled only inside the
+exchange future, never spawned. Each poll observes the idle connection, then
+the decision, then cancellation, then the timer: a completed decision is always
+reported, and a pending one is dropped at a stop. After an allow verdict only
+`gate.stopped()` and the `Driver::Finished` check precede `send_request`, with
+no await. Decided unsent proof rests only on `send_request` never being called;
+never derive it from `try_send_request`'s returned request, `is_closed`,
+`poll_ready` or a hyper error. The decision has no budget of its own. The gate
+owns only the decision's placement; what it checks stays application policy.
+
 Preserve one head/body deadline, bounded body buffering, status retention,
-sensitive header values and value-free formatting. Keep request ownership,
-exhaustive outcomes and twelve stable labels. No provider policy or telemetry.
+sensitive header values and value-free formatting, including a decision's
+values. Keep request ownership, exhaustive outcomes, twelve stable `Exchange`
+labels and eighteen `DecidedExchange` labels, one variant per stop point.
+No provider policy or telemetry.
 `ZeroizingBuffer` is the only owner of response-body allocations: never
 accumulate a body in a growable container or release one past its destructor.
 Keep the wipe claim to that storage, not hyper, rustls, kernel buffers or caller

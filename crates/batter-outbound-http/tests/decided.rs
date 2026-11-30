@@ -242,27 +242,43 @@ impl Drop for Alive {
     }
 }
 
+/// How the peer ends a connection that carries no request yet.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    /// It closes at once.
+    Close,
+    /// It answers before any request, then waits for one.
+    Unsolicited,
+}
+
+impl Ending {
+    fn script(self) -> Vec<Step> {
+        match self {
+            Self::Close => vec![],
+            Self::Unsolicited => vec![
+                write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"),
+                Step::Read,
+            ],
+        }
+    }
+
+    /// Wait until the peer has done it.
+    async fn observed(self, peer: &Peer) {
+        match self {
+            Self::Close => peer.wait_closed(1).await,
+            Self::Unsolicited => peer.wait_writes(1).await,
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_connection_the_peer_ended_while_deciding_is_allowed_but_unsent() {
-    for script in [
-        // The peer closes at once.
-        vec![],
-        // The peer answers before any request, then waits for one.
-        vec![
-            write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"),
-            Step::Read,
-        ],
-    ] {
-        let closes = script.is_empty();
-        let peer = Peer::start(script).await;
+    for ending in [Ending::Close, Ending::Unsolicited] {
+        let peer = Peer::start(ending.script()).await;
         let request = effect(&peer.client());
         let outcome = request
             .send_decided(after(Duration::from_secs(2)), limit(1024), async |_| {
-                if closes {
-                    peer.wait_closed(1).await;
-                } else {
-                    peer.wait_writes(1).await;
-                }
+                ending.observed(&peer).await;
                 // Let the exchange read what arrived before the verdict.
                 tokio::time::sleep(millis(100)).await;
                 Verdict::<_, ()>::Allow("grant")
@@ -270,7 +286,7 @@ async fn a_connection_the_peer_ended_while_deciding_is_allowed_but_unsent() {
             .await;
         assert!(
             matches!(&outcome, DecidedExchange::AllowedUnsent("grant", unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
-            "{outcome:?}"
+            "{ending:?}: {outcome:?}"
         );
         assert_eq!(outcome.label(), "allowed_unsent.connection_ended");
         assert!(outcome.proves_unsent());

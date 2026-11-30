@@ -46,7 +46,8 @@ async fn example(token: &str) -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The crate-level rustdoc compiles this example, and the `send_in` rustdoc compiles
-its `operation` variant. Through the facade, select feature `outbound-http` and use
+its `operation` variant. The `send_decided` and `send_decided_in` rustdoc compile
+the [decided form](#asking-a-decision-before-handoff). Through the facade, select feature `outbound-http` and use
 `batter::outbound_http`; the facade's `outbound_exchange` example runs a complete
 consumer against a local fixture.
 
@@ -214,6 +215,56 @@ treat a lost exchange as `Unknown`. An outer `run`, `retry`, `timeout` or
 `select!` can still discard a ready exchange according to its own precedence.
 Sending requires a Tokio runtime with its time driver enabled.
 
+## Asking a decision before handoff
+
+An application that must check something last before an irreversible request,
+such as whether the actor is still authorized or a key lease is still live,
+passes the check to `send_decided(deadline, limit, decide)`, or
+`send_decided_in(context, limit, decide)` with `operation`. Run before `send`,
+the same check would be followed by connection setup of up to the connect
+timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
+`Verdict::Refuse(r)`; the exchange owns where it runs:
+
+1. Entry checks and connection setup are those of `send`. `decide` is invoked
+   only after setup succeeds. The plain form passes it the exchange deadline,
+   the caller's deadline minus `RESERVE`. The `operation` form passes a child
+   context with that deadline under the caller's cancellation, cancelled when
+   the decision returns or is dropped.
+2. The decision future is polled inside the exchange future, never spawned.
+   Each poll observes the idle connection first, so a peer close or bytes sent
+   before any request are recorded, then the decision, then cancellation,
+   then the timer. A completed decision is always reported, even when a stop
+   is ready in the same poll. A decision still pending at cancellation or the
+   exchange deadline is dropped.
+3. After `Allow`, only synchronous checks precede `send_request`: the clock and
+   cancellation gate, then whether the connection ended. No await separates the
+   verdict from the handoff.
+4. After handoff the exchange behaves exactly as `send`.
+
+| Outcome | Reasons and `label()` | What this attempt established |
+| --- | --- | --- |
+| `NotAsked` | `NotStarted`: `not_asked.deadline`, `not_asked.cancelled`; `NotDispatched`: `not_asked.connect_timeout`, `not_asked.connect_failed` | The decision was never invoked and nothing was handed off. |
+| `Undecided` | `reason()`: `DeadlineTooClose` (`undecided.deadline`), `Cancelled` (`undecided.cancelled`) | The decision was pending when the exchange stopped and was dropped. Nothing was handed off. |
+| `Refused(r)` | `refused` | The decision refused. Nothing was handed off. |
+| `AllowedUnsent(a, _)` | `reason()`: `DeadlineTooClose` (`allowed_unsent.deadline`), `Cancelled` (`allowed_unsent.cancelled`), `ConnectionEnded` (`allowed_unsent.connection_ended`) | The decision allowed, but the exchange had stopped or the connection had ended. Nothing was handed off. |
+| `Handed(a, _)` | `Unknown`: `handed.unknown.deadline`, `handed.unknown.cancelled`, `handed.unknown.transport`; `Responded`: `handed.responded`, `handed.responded.body_too_large`, `handed.responded.body_deadline`, `handed.responded.body_cancelled`, `handed.responded.body_transport` | Handed off, with the same evidence as `Exchange::Unknown` and `Exchange::Responded`. |
+
+`DecidedExchange` is exhaustive and `#[must_use]`, and `proves_unsent()` holds
+for every outcome except `Handed`. That proof rests on the owned fact that
+`send_request` was never called, not on any hyper error. `Undecided` and
+`AllowedUnsent` evidence is opaque, not `Clone` and produced only by this
+package, like `NotStarted` and `NotDispatched`; `compile_fail` doctests reject
+hand-built evidence and a variant holding another state's evidence. `Debug`
+never formats `a`, `r`, URLs, headers or bodies.
+
+The gate owns only where the decision runs. What it checks, anything it
+changed before an `Undecided`, dispatch fences and reconciliation stay with the
+application. The decision has no budget of its own: setup, the decision and
+the response share the exchange deadline. A peer that closes after the last
+check and before the request is written still leaves a handed-off request,
+conservatively `Unknown`. Plain `send` and `send_in` remain for exchanges
+that carry no decision.
+
 ## Response-body storage
 
 A response body can hold credentials or personal data, so this package overwrites
@@ -262,7 +313,12 @@ one release-build measurement.
 - No formatted value from this package includes URLs, queries, header values or
   bodies. Response accessors retain the actual headers and body; header values
   are sensitive. A query still reaches the provider and intermediaries.
-- The package adds no instrumentation. `label()` provides twelve fixed labels.
+- A decision poll that blocks delays the exchange like any other poll; the
+  exchange can drop a pending decision but cannot stop work it spawned or a
+  remote effect it started. A verdict returned after the deadline is
+  `AllowedUnsent`.
+- The package adds no instrumentation. `Exchange::label()` provides twelve
+  fixed labels and `DecidedExchange::label()` eighteen.
   rustls-platform-verifier can log certificate failures and names; rustls can
   log names and certificates when another dependency enables `logging`.
   Application logger configuration owns filtering. The outbound transport no
@@ -286,8 +342,10 @@ returns `NotStarted(Cancelled)`; cancellation after handoff returns
 context whose finalization is reserved, and record the outcome in the
 finalization phase. A cancelled context, including one whose parent was
 cancelled, runs no recording step, so the dispatch fence that the application
-wrote before sending is what remains held. The facade's `outbound-http` feature
-enables `operation`.
+wrote before sending is what remains held. With it,
+`send_decided_in(&OperationContext, ResponseLimit, decide)` asks a decision
+under the same context; see [above](#asking-a-decision-before-handoff). The
+facade's `outbound-http` feature enables `operation`.
 
 ## Platform and verification
 
@@ -303,7 +361,9 @@ the facade example executes the owned transport without that control client.
 Tests also exercise real TLS 1.2/1.3 with untrusted certificate rejection and a
 private explicitly trusting verifier, including a readable response at expiry.
 Response-body wiping is observed by private unit tests recorded in `batter-53nf`;
-those tests have not been executed on macOS.
+those tests have not been executed on macOS. The decision gate's checks, including
+private tests over the production gate and driver, ran locally on macOS arm64 and
+are recorded in `batter-0naj.1`; no Linux or hosted run of them is claimed.
 See `docs/references.md` at the workspace root for the inspected sources and
 `docs/guarantees.md` for the contract and evidence.
 

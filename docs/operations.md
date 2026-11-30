@@ -116,8 +116,10 @@ The outbound exchange (`batter::outbound_http`) adds no instrumentation of its o
 Record `Exchange::label()`, one of twelve stable values such as
 `not_dispatched.connect_failed`, `unknown.deadline` or
 `responded.body_too_large`, beside the application's own operation and provider
-fields. The exchange's `Debug` and `Display` output never includes the URL,
-query, header values or body, and the label is a fixed vocabulary, so the label
+fields; a decided exchange's `DecidedExchange::label()` is one of eighteen,
+such as `undecided.deadline` or `allowed_unsent.connection_ended`. The
+exchange's `Debug` and `Display` output never includes the URL, query, header
+values, body or a decision's values, and the label is a fixed vocabulary, so the label
 is safe in logs and as a metric label; a `Response` still holds the received
 headers and body behind its accessors. The query string still reaches the
 provider and any intermediary, and a reqwest client built by hand outside the
@@ -217,7 +219,9 @@ observed, that late result can be accepted. The cap is cooperative, not a hard
 wall-clock bound. No timeout result proves that a mutation can safely be repeated.
 
 For provider calls through the outbound exchange, only `not_started.*` and
-`not_dispatched.*` outcomes show that an attempt wrote nothing. Every
+`not_dispatched.*` outcomes show that an attempt wrote nothing; for a decided
+exchange, every label except `handed.*` does, and `handed.unknown.*` is
+handled like `unknown.*`. Every
 `unknown.*` outcome may have reached the provider, and its request can still
 arrive after the outcome is returned: it needs reconciliation through the
 provider's own lookup or idempotency protocol, tolerant of that late arrival,

@@ -550,6 +550,14 @@ pays fresh connection setup. `NotStarted` and `NotDispatched` follow owned
 pre-handoff phases, with no dependency on hyper-util error classification or
 silent resend behavior. See [guarantees](guarantees.md#outbound-provider-exchange).
 
+`send_decided` and `send_decided_in` place an application decision between
+setup and that gate, inside the same future (`batter-0naj.1`). The decision is
+invoked only after setup succeeds and is polled with the idle connection, so a
+peer close is observed before handoff. Only synchronous checks follow an allow
+verdict. `DecidedExchange` reports where the attempt stopped. Its unsent
+outcomes rest on `send_request` never having been called. The decision's
+meaning, side effects and fences stay with the application.
+
 The same owner drives bounded address fallback before TLS: at most two TCP
 candidates can be active under one setup deadline, and losing candidates are
 dropped before the single selected connection receives an HTTP request.
