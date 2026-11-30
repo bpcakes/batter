@@ -15,17 +15,26 @@
 
 use std::time::Instant;
 
-use runledger_postgres::DbPool;
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 
+#[path = "lease_row_shapes/artifacts.rs"]
+mod artifacts;
 #[path = "lease_row_shapes/baseline.rs"]
 mod baseline;
+#[path = "lease_row_shapes/batch.rs"]
+mod batch;
+#[path = "lease_row_shapes/capture.rs"]
+mod capture;
 #[path = "lease_row_shapes/cells.rs"]
 mod cells;
 #[path = "lease_row_shapes/controls.rs"]
 mod controls;
+#[path = "lease_row_shapes/deferral.rs"]
+mod deferral;
 #[path = "lease_row_shapes/describe.rs"]
 mod describe;
+#[path = "lease_row_shapes/diagnostic.rs"]
+mod diagnostic;
 #[path = "lease_row_shapes/domain.rs"]
 mod domain;
 #[path = "lease_row_shapes/invoke.rs"]
@@ -36,59 +45,30 @@ mod observe;
 mod oracle;
 #[path = "lease_row_shapes/oracle_tests.rs"]
 mod oracle_tests;
+#[path = "lease_row_shapes/queue_write.rs"]
+mod queue_write;
 #[path = "lease_row_shapes/report.rs"]
 mod report;
 #[path = "lease_row_shapes/seed.rs"]
 mod seed;
+#[path = "lease_row_shapes/shape.rs"]
+mod shape;
 mod support;
+#[path = "lease_row_shapes/transitions.rs"]
+mod transitions;
 
 use baseline::BaselineComparison;
-use cells::{EntryPoint, Factor, RowSpec, base_spec, factors_for};
-use describe::{describe_invocation, describe_reporting};
-use oracle::{Evidence, evaluate};
+use cells::{EntryPoint, Factor, base_spec, factors_for};
 use report::{CellOutcome, CellRecord, CellRole, Summary};
 use seed::{CellRows, SeedOutcome};
 
-async fn observe(
-    pool: &DbPool,
+async fn run_cell(
+    observer: &observe::Observer<'_>,
     entry: EntryPoint,
-    spec: RowSpec,
-    rows: CellRows,
-    role: CellRole,
-) -> CellOutcome {
-    let odd = rows.odd();
-    let before = observe::snapshot(pool, odd).await;
-    let pre = observe::read_back(pool, odd).await;
-    let invocation = invoke::invoke(pool, entry, rows, spec.attempt).await;
-    let after = observe::snapshot(pool, odd).await;
-    let post = observe::read_back(pool, odd).await;
-    let delta = observe::delta(&before, &after);
-    let evidence = Evidence {
-        entry,
-        spec: &spec,
-        rows,
-        invocation: &invocation,
-        pre: &pre,
-        delta: &delta,
-        post: &post,
-    };
-    let (verdict, reporting) = evaluate(&evidence);
-    let verdict = match role {
-        CellRole::Control => controls::check(verdict, &evidence, &after),
-        CellRole::Probe => verdict,
-    };
-    let observed = format!(
-        "pre={} | {} | {} | {} | post={}",
-        pre.describe(),
-        describe_invocation(&invocation, rows),
-        describe_reporting(&reporting),
-        delta.describe(),
-        post.describe(),
-    );
-    CellOutcome::Evaluated { verdict, observed }
-}
-
-async fn run_cell(pool: &DbPool, entry: EntryPoint, factor: Factor, index: u128) -> CellRecord {
+    factor: Factor,
+    index: u128,
+) -> CellRecord {
+    let pool = observer.pool;
     seed::reset(pool).await;
     let base = base_spec(entry);
     let spec = factor.apply(base);
@@ -97,7 +77,7 @@ async fn run_cell(pool: &DbPool, entry: EntryPoint, factor: Factor, index: u128)
     } else {
         CellRole::Probe
     };
-    let rows = CellRows::for_cell(entry, index);
+    let rows = CellRows::for_factor(entry, index, factor);
     let outcome = match seed::seed(pool, entry, &spec, rows).await {
         SeedOutcome::Unrepresentable {
             sqlstate,
@@ -106,7 +86,18 @@ async fn run_cell(pool: &DbPool, entry: EntryPoint, factor: Factor, index: u128)
             sqlstate,
             constraint,
         },
-        SeedOutcome::Seeded => Box::pin(observe(pool, entry, spec, rows, role)).await,
+        SeedOutcome::Seeded => {
+            Box::pin(
+                capture::Cell {
+                    entry,
+                    spec,
+                    rows,
+                    role,
+                }
+                .run(observer),
+            )
+            .await
+        }
     };
     CellRecord {
         entry,
@@ -128,11 +119,13 @@ async fn lease_entry_points_handle_every_persisted_row_shape() {
     println!("lease row shapes on PostgreSQL {version}");
     support::register_test_job_definition(&pool, seed::JOB_TYPE).await;
 
+    let observer = observe::Observer::new(&pool).await;
+    observe::verify_enqueue_request_nulls(&observer).await;
     let mut summary = Summary::default();
     let mut index: u128 = 1;
     for entry in EntryPoint::ALL {
         for factor in factors_for(entry) {
-            let cell = Box::pin(run_cell(&pool, entry, factor, index)).await;
+            let cell = Box::pin(run_cell(&observer, entry, factor, index)).await;
             println!("{}", cell.line());
             summary.record(cell);
             index += 1;

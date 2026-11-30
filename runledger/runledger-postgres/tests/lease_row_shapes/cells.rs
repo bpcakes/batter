@@ -2,7 +2,7 @@
 
 use super::domain::{
     AttemptRowClass, AttemptRowKey, AttemptValue, LegacyEventClass, MAX_ATTEMPTS, OwnerClass,
-    StageClass, StatusClass, TimestampClass, TimestampField,
+    StageClass, StartTime, StatusClass, TimestampClass, TimestampField,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,15 +16,6 @@ impl BatchLimit {
         match self {
             Self::One => 1,
             Self::Sixteen => 16,
-        }
-    }
-
-    /// Calls allowed for both rows to be observed. With limit 1 either row
-    /// can take the first slot.
-    pub const fn call_budget(self) -> usize {
-        match self {
-            Self::One => 2,
-            Self::Sixteen => 1,
         }
     }
 }
@@ -79,6 +70,7 @@ pub struct AttemptRowSpec {
 /// Every persisted column class of the odd row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RowSpec {
+    pub run_number: i32,
     pub status: StatusClass,
     pub attempt: i32,
     pub max_attempts: i32,
@@ -108,6 +100,7 @@ impl RowSpec {
 
 const fn leased_base(attempt_row: AttemptRowClass, lease_expires_at: TimestampClass) -> RowSpec {
     RowSpec {
+        run_number: 1,
         status: StatusClass::Leased,
         attempt: 1,
         max_attempts: MAX_ATTEMPTS,
@@ -130,6 +123,7 @@ const fn leased_base(attempt_row: AttemptRowClass, lease_expires_at: TimestampCl
 pub const fn base_spec(entry: EntryPoint) -> RowSpec {
     match entry {
         EntryPoint::Claim(..) => RowSpec {
+            run_number: 1,
             status: StatusClass::Pending,
             attempt: 0,
             max_attempts: MAX_ATTEMPTS,
@@ -158,6 +152,22 @@ pub const fn base_spec(entry: EntryPoint) -> RowSpec {
     }
 }
 
+/// Durable source of execution start for an expired or released attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartSource {
+    DirectMarker,
+    PrestartMarker,
+    DirectMarkerAndEvent,
+    PrestartMarkerAndEvent,
+    DirectLegacyEvent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarkerOrder {
+    MarkerFirst,
+    EventFirst,
+}
+
 /// One cell replaces exactly one factor of the base row (or one listed pair).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Factor {
@@ -178,6 +188,16 @@ pub enum Factor {
     /// claim would create.
     NextAttemptRow(AttemptRowClass),
     LegacyRunningEvent(LegacyEventClass),
+    RunningStart(StartSource, StartTime),
+    MarkerAndLegacy(ClaimEntry, MarkerOrder),
+    LaterPrestartRelease,
+    LaterRun,
+    LaterRunMissingAttempt,
+    LaterRunExhausted,
+    CanceledWithQuiescence,
+    LaterRunMalformedClaim,
+    PreviousRunCaller,
+    PreviousAttemptCaller,
     Stage(StageClass),
 }
 
@@ -186,6 +206,33 @@ impl Factor {
         let mut spec = base;
         match self {
             Self::Status(status) => spec.status = status,
+            Self::LaterRun | Self::PreviousRunCaller => spec.run_number = 2,
+            Self::PreviousAttemptCaller => spec.attempt = 2,
+            Self::LaterRunExhausted => {
+                spec.run_number = 2;
+                spec.attempt = spec.max_attempts;
+            }
+            Self::CanceledWithQuiescence => {
+                spec.status = StatusClass::Canceled;
+                spec.attempt = 1;
+                spec.worker_id = OwnerClass::Null;
+                spec.lease_expires_at = TimestampClass::Future;
+                spec.last_heartbeat_at = TimestampClass::Null;
+                spec.started_at = TimestampClass::Past;
+                spec.finished_at = TimestampClass::Past;
+            }
+            Self::LaterRunMalformedClaim => {
+                spec.run_number = 2;
+                spec.worker_id = OwnerClass::Other;
+            }
+            Self::LaterRunMissingAttempt => {
+                spec.run_number = 2;
+                spec.attempt_row.class = AttemptRowClass::Absent;
+            }
+            Self::LaterPrestartRelease => {
+                spec.attempt = 2;
+                spec.attempt_row.class = AttemptRowClass::PrestartUnstarted;
+            }
             Self::Attempt(value) => {
                 spec.attempt = value.attempt();
                 spec.max_attempts = value.max_attempts();
@@ -214,8 +261,63 @@ impl Factor {
                 };
             }
             Self::LegacyRunningEvent(event) => spec.legacy_event = event,
+            Self::MarkerAndLegacy(origin, order) => {
+                let source = match origin {
+                    ClaimEntry::Direct => StartSource::DirectMarker,
+                    ClaimEntry::Prestart => StartSource::PrestartMarker,
+                };
+                spec = Self::RunningStart(source, StartTime::BeforeLastHeartbeat).apply(base);
+                let (marker, event) = match order {
+                    MarkerOrder::MarkerFirst => {
+                        (StartTime::BeforeLastHeartbeat, StartTime::AfterRenewal)
+                    }
+                    MarkerOrder::EventFirst => {
+                        (StartTime::AfterRenewal, StartTime::BeforeLastHeartbeat)
+                    }
+                };
+                spec.attempt_row.class = match origin {
+                    ClaimEntry::Direct => AttemptRowClass::DirectStarted(marker),
+                    ClaimEntry::Prestart => AttemptRowClass::PrestartStarted(marker),
+                };
+                spec.legacy_event = LegacyEventClass::Present(event);
+            }
+            Self::RunningStart(source, time) => {
+                spec.stage = StageClass::Running;
+                spec.attempt_row.class = match source {
+                    StartSource::DirectMarker | StartSource::DirectMarkerAndEvent => {
+                        AttemptRowClass::DirectStarted(time)
+                    }
+                    StartSource::PrestartMarker | StartSource::PrestartMarkerAndEvent => {
+                        AttemptRowClass::PrestartStarted(time)
+                    }
+                    StartSource::DirectLegacyEvent => {
+                        spec.legacy_event = LegacyEventClass::Present(time);
+                        AttemptRowClass::DirectUnstarted
+                    }
+                };
+                if matches!(
+                    source,
+                    StartSource::DirectMarkerAndEvent | StartSource::PrestartMarkerAndEvent
+                ) {
+                    // The worker records both in the running transaction.
+                    spec.legacy_event = LegacyEventClass::Present(time);
+                }
+                if matches!(time, StartTime::BeforeLastHeartbeat) {
+                    spec.last_heartbeat_at = TimestampClass::Renewed;
+                    if matches!(source, StartSource::DirectLegacyEvent) {
+                        spec.legacy_event = LegacyEventClass::Repeated {
+                            first: time,
+                            later: StartTime::AfterRenewal,
+                        };
+                    }
+                }
+                if matches!(base.lease_expires_at, TimestampClass::Past) {
+                    spec.lease_expires_at = TimestampClass::AfterRenewal;
+                }
+            }
             Self::Stage(stage) => spec.stage = stage,
         }
+
         spec
     }
 
@@ -230,12 +332,37 @@ impl Factor {
             Self::AttemptRow(_) => "job_attempts(current)".to_owned(),
             Self::NextAttemptRow(_) => "job_attempts(attempt+1) (extra)".to_owned(),
             Self::LegacyRunningEvent(_) => "legacy STAGE_CHANGED(running)".to_owned(),
+            Self::MarkerAndLegacy(_, _) => {
+                "marker and event on opposite sides of renewal".to_owned()
+            }
+            Self::RunningStart(source, _) => match source {
+                StartSource::DirectMarker => {
+                    "DIRECT running attempt execution_started_persisted_at"
+                }
+                StartSource::PrestartMarker => {
+                    "WORKER_PRESTART running attempt execution_started_persisted_at"
+                }
+                StartSource::DirectMarkerAndEvent => "DIRECT running marker and event",
+                StartSource::PrestartMarkerAndEvent => "WORKER_PRESTART running marker and event",
+                StartSource::DirectLegacyEvent => "DIRECT legacy running event occurred_at",
+            }
+            .to_owned(),
+            Self::LaterRunExhausted => "run_number+exhausted attempt (pair)".to_owned(),
+            Self::CanceledWithQuiescence => "canceled lease".to_owned(),
+            Self::LaterRunMissingAttempt => "run_number+attempt_row (pair)".to_owned(),
+            Self::LaterRun => "run_number".to_owned(),
+            Self::LaterRunMalformedClaim => "run_number+worker_id (pair)".to_owned(),
+            Self::PreviousRunCaller | Self::PreviousAttemptCaller => {
+                "presented lease identity".to_owned()
+            }
+            Self::LaterPrestartRelease => "attempt+origin (pair)".to_owned(),
             Self::Stage(_) => "stage".to_owned(),
         }
     }
 
     pub fn value_label(self) -> String {
         match self {
+            Self::MarkerAndLegacy(origin, order) => format!("{origin:?} {order:?}"),
             Self::Status(status) => status.sql().to_owned(),
             Self::Attempt(value) | Self::RetryShapedAttempt(value) => value.label().to_owned(),
             Self::ZeroAttemptWithoutAttemptRow => "0, row absent".to_owned(),
@@ -243,6 +370,15 @@ impl Factor {
             Self::WorkerId(owner) => owner.label().to_owned(),
             Self::AttemptRow(class) | Self::NextAttemptRow(class) => class.label().to_owned(),
             Self::LegacyRunningEvent(event) => event.label().to_owned(),
+            Self::LaterRunExhausted => "2, max".to_owned(),
+            Self::CanceledWithQuiescence => "retained quiescence deadline".to_owned(),
+            Self::LaterRunMissingAttempt => "2, row absent".to_owned(),
+            Self::LaterRun => "2".to_owned(),
+            Self::LaterRunMalformedClaim => "2, unexpected owner".to_owned(),
+            Self::PreviousRunCaller => "prior run, same attempt and owner".to_owned(),
+            Self::PreviousAttemptCaller => "prior attempt, same run and owner".to_owned(),
+            Self::LaterPrestartRelease => "2, WORKER_PRESTART unstarted".to_owned(),
+            Self::RunningStart(_, time) => time.sql().to_owned(),
             Self::Stage(stage) => stage.sql().to_owned(),
         }
     }
@@ -251,9 +387,11 @@ impl Factor {
 /// The deterministic factor domain for one entry point.
 pub fn factors_for(entry: EntryPoint) -> Vec<Factor> {
     let mut factors: Vec<Factor> = StatusClass::ALL.into_iter().map(Factor::Status).collect();
+    factors.extend([Factor::LaterRun, Factor::CanceledWithQuiescence]);
     factors.extend(AttemptValue::ALL.into_iter().map(Factor::Attempt));
     match entry {
         EntryPoint::Claim(..) => {
+            factors.push(Factor::LaterRunMalformedClaim);
             factors.extend(
                 AttemptValue::ALL
                     .into_iter()
@@ -288,13 +426,36 @@ pub fn factors_for(entry: EntryPoint) -> Vec<Factor> {
             .into_iter()
             .map(Factor::LegacyRunningEvent),
     );
+    if matches!(entry, EntryPoint::Reaper(_) | EntryPoint::ReleaseUnstarted) {
+        factors.extend([
+            Factor::LaterRunMissingAttempt,
+            Factor::MarkerAndLegacy(ClaimEntry::Direct, MarkerOrder::MarkerFirst),
+            Factor::MarkerAndLegacy(ClaimEntry::Direct, MarkerOrder::EventFirst),
+            Factor::MarkerAndLegacy(ClaimEntry::Prestart, MarkerOrder::MarkerFirst),
+            Factor::MarkerAndLegacy(ClaimEntry::Prestart, MarkerOrder::EventFirst),
+        ]);
+        for source in [
+            StartSource::DirectMarker,
+            StartSource::PrestartMarker,
+            StartSource::DirectMarkerAndEvent,
+            StartSource::PrestartMarkerAndEvent,
+            StartSource::DirectLegacyEvent,
+        ] {
+            factors.extend(StartTime::ALL.map(|time| Factor::RunningStart(source, time)));
+        }
+    }
+    if matches!(entry, EntryPoint::Reaper(_)) {
+        factors.extend([Factor::LaterPrestartRelease, Factor::LaterRunExhausted]);
+    }
+    if matches!(entry, EntryPoint::ReleaseUnstarted | EntryPoint::Heartbeat) {
+        factors.extend([Factor::PreviousRunCaller, Factor::PreviousAttemptCaller]);
+    }
     factors.extend(StageClass::ALL.into_iter().map(Factor::Stage));
     factors
 }
 
 /// Why a handled-status row is outside its entry point's documented
-/// eligibility. Only finite timestamps qualify; a non-finite or out-of-range
-/// value never decodes, so it can never pass as merely ineligible.
+/// eligibility. Single-row calls also match the presented owner and attempt phase.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ineligibility {
     /// Claim: `next_run_at` is a finite future instant
@@ -303,9 +464,11 @@ pub enum Ineligibility {
     /// Reaper: the lease has not expired
     /// (`reaper.rs` lookup: `jq.lease_expires_at < now()`).
     LeaseLive,
-    /// Reaper: `next_run_at` is a finite future instant, the reaper's own
-    /// deferral schedule (`reaper.rs` lookup: `jq.next_run_at <= now()`).
-    ReaperDeferred,
+    OwnerMismatch,
+    PriorIdentity,
+    StartedOrDirectAttempt,
+    LeaseExpired,
+    AttemptAboveBudget,
 }
 
 /// The odd row's relation to the entry point's documented selection.
@@ -326,17 +489,46 @@ pub const fn row_scope(entry: EntryPoint, spec: &RowSpec) -> RowScope {
         (EntryPoint::Claim(..), StatusClass::Pending) => match spec.next_run_at {
             TimestampClass::Future => RowScope::NotEligible(Ineligibility::NotDue),
             TimestampClass::Null
+            | TimestampClass::Renewed
+            | TimestampClass::AfterRenewal
             | TimestampClass::Past
             | TimestampClass::Infinity
             | TimestampClass::NegativeInfinity
             | TimestampClass::BeyondChrono => RowScope::Candidate,
         },
-        (EntryPoint::Reaper(_), StatusClass::Leased) => {
-            match (spec.lease_expires_at, spec.next_run_at) {
-                (TimestampClass::Future, _) => RowScope::NotEligible(Ineligibility::LeaseLive),
-                (_, TimestampClass::Future) => RowScope::NotEligible(Ineligibility::ReaperDeferred),
-                (_, _) => RowScope::Candidate,
-            }
+        (EntryPoint::Reaper(_), StatusClass::Leased) => match spec.lease_expires_at {
+            TimestampClass::Future => RowScope::NotEligible(Ineligibility::LeaseLive),
+            _ => RowScope::Candidate,
+        },
+        (EntryPoint::ReleaseUnstarted | EntryPoint::Heartbeat, StatusClass::Leased)
+            if !matches!(spec.worker_id, OwnerClass::Caller) =>
+        {
+            RowScope::NotEligible(Ineligibility::OwnerMismatch)
+        }
+        (EntryPoint::ReleaseUnstarted | EntryPoint::Heartbeat, StatusClass::Leased)
+            if matches!(
+                spec.lease_expires_at,
+                TimestampClass::Past
+                    | TimestampClass::Renewed
+                    | TimestampClass::AfterRenewal
+                    | TimestampClass::NegativeInfinity
+                    | TimestampClass::Null
+            ) =>
+        {
+            RowScope::NotEligible(Ineligibility::LeaseExpired)
+        }
+        (EntryPoint::Heartbeat, StatusClass::Leased) if spec.attempt > spec.max_attempts => {
+            RowScope::NotEligible(Ineligibility::AttemptAboveBudget)
+        }
+        (EntryPoint::ReleaseUnstarted, StatusClass::Leased)
+            if matches!(
+                spec.attempt_row.class,
+                AttemptRowClass::DirectUnstarted
+                    | AttemptRowClass::DirectStarted(_)
+                    | AttemptRowClass::PrestartStarted(_)
+            ) =>
+        {
+            RowScope::NotEligible(Ineligibility::StartedOrDirectAttempt)
         }
         (EntryPoint::ReleaseUnstarted | EntryPoint::Heartbeat, StatusClass::Leased) => {
             RowScope::Candidate

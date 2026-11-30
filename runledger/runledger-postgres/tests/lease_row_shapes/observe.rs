@@ -1,8 +1,10 @@
 //! Byte-level snapshots, row deltas and the library's own read-back.
 
-use runledger_core::jobs::JobStatus;
-use runledger_postgres::jobs::get_job_by_id;
-use runledger_postgres::{DbPool, Error, JobLeaseDecodeError};
+pub use super::diagnostic::{ObservedError, error_detail};
+use chrono::{DateTime, TimeDelta, Utc};
+use runledger_core::jobs::{JobStage, JobStatus};
+use runledger_postgres::DbPool;
+use runledger_postgres::jobs::{JobQueueRecord, get_job_by_id};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
@@ -11,42 +13,194 @@ use sqlx::types::Uuid;
 pub enum Snapshot {
     Present {
         queue: Value,
-        attempts: String,
-        events: i64,
+        attempts: Vec<Value>,
+        events: Vec<Value>,
+        dead_letter: Option<Value>,
+        sampled_at: DateTime<Utc>,
     },
     Missing,
 }
 
-pub async fn snapshot(pool: &DbPool, id: Uuid) -> Snapshot {
-    let row: Option<(String, String, i64)> = sqlx::query_as(
-        "SELECT
-            to_jsonb(jq)::text,
-            (SELECT COALESCE(jsonb_agg(to_jsonb(ja) ORDER BY ja.run_number, ja.attempt, ja.id),
-                             '[]'::jsonb)::text
-             FROM job_attempts ja WHERE ja.job_id = jq.id),
-            (SELECT count(*) FROM job_events je WHERE je.job_id = jq.id)
-         FROM job_queue jq
-         WHERE jq.id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .expect("snapshot odd row as text");
-    match row {
-        Some((queue, attempts, events)) => Snapshot::Present {
-            queue: serde_json::from_str(&queue).expect("job_queue snapshot is JSON"),
-            attempts,
-            events,
-        },
-        None => Snapshot::Missing,
+#[derive(sqlx::FromRow)]
+struct PersistedRows {
+    queue: Value,
+    attempts: sqlx::types::Json<Vec<Value>>,
+    events: sqlx::types::Json<Vec<Value>>,
+    dead_letter: Option<Value>,
+    sampled_at: DateTime<Utc>,
+}
+
+/// Compile one raw snapshot query for the migrated schema. PostgreSQL's JSON
+/// conversion conflates SQL NULL and JSON null. Omit SQL-NULL keys of every
+/// JSON column across all four relations before comparing their records.
+pub struct Observer<'a> {
+    pub pool: &'a DbPool,
+    query: String,
+}
+
+impl<'a> Observer<'a> {
+    pub async fn new(pool: &'a DbPool) -> Self {
+        let columns = sqlx::query_as::<_, (String, String)>(
+            "SELECT c.relname::text, format('CASE WHEN %I IS NULL THEN %L END', a.attname, a.attname)
+             FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+             WHERE c.oid IN ('job_queue'::regclass, 'job_attempts'::regclass,
+                             'job_events'::regclass, 'job_dead_letters'::regclass)
+               AND a.attnum > 0 AND NOT a.attisdropped
+               AND a.atttypid IN ('json'::regtype, 'jsonb'::regtype)
+             ORDER BY a.attnum",
+        ).fetch_all(pool).await.expect("inspect JSON columns in the lease snapshot");
+        let projection = |table, alias| {
+            let keys: Vec<_> = columns
+                .iter()
+                .filter(|(name, _)| name == table)
+                .map(|(_, expression)| expression.as_str())
+                .collect();
+            // Each projection runs in its own SELECT, with this table local.
+            format!(
+                "(to_jsonb({alias}) - array_remove(ARRAY[{}]::text[], NULL))",
+                keys.join(", ")
+            )
+        };
+        let queue = projection("job_queue", "jq");
+        let attempt = projection("job_attempts", "ja");
+        let event = projection("job_events", "je");
+        let letter = projection("job_dead_letters", "dl");
+        let query = format!("SELECT
+            {queue} AS queue,
+            (SELECT COALESCE(jsonb_agg({attempt} ORDER BY ja.run_number, ja.attempt, ja.id), '[]'::jsonb)
+             FROM job_attempts ja WHERE ja.job_id = jq.id) AS attempts,
+            (SELECT COALESCE(jsonb_agg({event} ORDER BY je.id), '[]'::jsonb)
+             FROM job_events je WHERE je.job_id = jq.id) AS events,
+            (SELECT {letter} FROM job_dead_letters dl WHERE dl.job_id = jq.id) AS dead_letter,
+            clock_timestamp() AS sampled_at FROM job_queue jq WHERE jq.id = $1");
+        Self { pool, query }
     }
+
+    async fn snapshot(&self, id: Uuid) -> Snapshot {
+        // Table aliases are literals above, catalog names are quoted by PostgreSQL
+        // as identifiers (%I) and literals (%L), and the job ID stays bound.
+        let row = sqlx::query_as::<_, PersistedRows>(sqlx::AssertSqlSafe(self.query.as_str()))
+            .bind(id)
+            .fetch_optional(self.pool)
+            .await
+            .expect("read persisted lease snapshot");
+        match row {
+            Some(raw) => Snapshot::Present {
+                queue: raw.queue,
+                attempts: raw.attempts.0,
+                events: raw.events.0,
+                dead_letter: raw.dead_letter,
+                sampled_at: raw.sampled_at,
+            },
+            None => Snapshot::Missing,
+        }
+    }
+
+    pub async fn read(&self, id: Uuid) -> Observation {
+        let snapshot = self.snapshot(id).await;
+        let read = read_back(self.pool, id, &snapshot).await;
+        Observation { snapshot, read }
+    }
+}
+
+impl Snapshot {
+    /// Compare the public lease value against PostgreSQL's independent text representation.
+    pub fn matches_record(&self, record: &JobQueueRecord) -> bool {
+        let Self::Present { queue, .. } = self else {
+            return false;
+        };
+        let timestamp = |column: &str, returned: Option<DateTime<Utc>>| match returned {
+            None => queue.get(column).is_some_and(Value::is_null),
+            Some(time) => {
+                queue[column]
+                    .as_str()
+                    .and_then(|raw| raw.parse::<DateTime<Utc>>().ok())
+                    == Some(time)
+            }
+        };
+        let fields = serde_json::json!({
+            "job_type": record.job_type.as_str(), "organization_id": record.organization_id,
+            "priority": record.priority, "payload": record.payload, "timeout_seconds": record.timeout_seconds,
+            "progress_done": record.progress_done, "progress_total": record.progress_total,
+            "idempotency_key": record.idempotency_key,
+            "status_reason":record.status_reason, "last_error_code":record.last_error_code, "last_error_message":record.last_error_message,
+        });
+        fields
+            .as_object()
+            .expect("record fields")
+            .iter()
+            .all(|(key, value)| queue.get(key) == Some(value))
+            && queue.get("output") == record.output.as_ref()
+            && queue.get("checkpoint") == record.checkpoint.as_ref()
+            && queue["progress_pct"].as_f64() == record.progress_pct
+            && timestamp("created_at", Some(record.created_at))
+            && timestamp("updated_at", Some(record.updated_at))
+            && queue["id"] == record.id.to_string()
+            && queue["status"] == record.status().as_db_value()
+            && queue["stage"] == record.stage.as_db_value()
+            && queue["attempt"] == record.attempt()
+            && queue["run_number"] == record.run_number
+            && queue["max_attempts"] == record.max_attempts
+            && queue["worker_id"] == serde_json::json!(record.owner())
+            && match record.status() {
+                JobStatus::Leased => {
+                    record.quiescence_until().is_none()
+                        && timestamp("lease_expires_at", record.lease_expiry())
+                }
+                JobStatus::Canceled => {
+                    record.lease_expiry().is_none()
+                        && timestamp("lease_expires_at", record.quiescence_until())
+                }
+                _ => {
+                    record.lease_expiry().is_none()
+                        && record.quiescence_until().is_none()
+                        && queue["lease_expires_at"].is_null()
+                }
+            }
+            && timestamp("last_heartbeat_at", record.last_heartbeat_at())
+            && timestamp("started_at", record.started_at())
+            && timestamp("finished_at", record.finished_at())
+            && match record.status() {
+                JobStatus::Pending => timestamp("next_run_at", record.next_run_at()),
+                _ => record.next_run_at().is_none(),
+            }
+    }
+}
+
+/// Check the exact interval in the persisted row, with its base time bracketed
+/// by samples from the same database clock before and after the invocation.
+pub fn persisted_deadline(
+    before: &Snapshot,
+    after: &Snapshot,
+    base: &str,
+    deadline: &str,
+    delay: TimeDelta,
+) -> Option<DateTime<Utc>> {
+    let (
+        Snapshot::Present {
+            sampled_at: lower, ..
+        },
+        Snapshot::Present {
+            queue,
+            sampled_at: upper,
+            ..
+        },
+    ) = (before, after)
+    else {
+        return None;
+    };
+    let finite = |column: &str| queue[column].as_str()?.parse::<DateTime<Utc>>().ok();
+    let base = finite(base)?;
+    let end = finite(deadline)?;
+    ((*lower..=*upper).contains(&base) && base.checked_add_signed(delay)? == end).then_some(end)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ChangedPart {
     QueueColumn(String),
     AttemptRows,
-    EventCount { before: i64, after: i64 },
+    EventRows,
+    DeadLetter,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,6 +208,7 @@ pub enum RowDelta {
     Unchanged,
     Changed(Vec<ChangedPart>),
     Vanished,
+    Appeared,
 }
 
 impl RowDelta {
@@ -64,7 +219,7 @@ impl RowDelta {
                 matches!(part, ChangedPart::QueueColumn(column)
                     if column == "next_run_at" || column == "updated_at")
             }),
-            Self::Unchanged | Self::Vanished => false,
+            Self::Unchanged | Self::Vanished | Self::Appeared => false,
         }
     }
 
@@ -72,15 +227,15 @@ impl RowDelta {
         match self {
             Self::Unchanged => "unchanged".to_owned(),
             Self::Vanished => "row deleted".to_owned(),
+            Self::Appeared => "row inserted".to_owned(),
             Self::Changed(parts) => {
                 let parts: Vec<String> = parts
                     .iter()
                     .map(|part| match part {
                         ChangedPart::QueueColumn(column) => column.clone(),
                         ChangedPart::AttemptRows => "job_attempts".to_owned(),
-                        ChangedPart::EventCount { before, after } => {
-                            format!("events {before}->{after}")
-                        }
+                        ChangedPart::EventRows => "job_events".to_owned(),
+                        ChangedPart::DeadLetter => "job_dead_letters".to_owned(),
                     })
                     .collect();
                 format!("changed[{}]", parts.join(","))
@@ -107,29 +262,34 @@ fn changed_columns(before: &Value, after: &Value) -> Vec<ChangedPart> {
 
 pub fn delta(before: &Snapshot, after: &Snapshot) -> RowDelta {
     match (before, after) {
-        (Snapshot::Missing, _) => panic!("odd row snapshot missing before the call"),
+        (Snapshot::Missing, Snapshot::Missing) => RowDelta::Unchanged,
+        (Snapshot::Missing, Snapshot::Present { .. }) => RowDelta::Appeared,
         (Snapshot::Present { .. }, Snapshot::Missing) => RowDelta::Vanished,
         (
             Snapshot::Present {
                 queue: queue_before,
                 attempts: attempts_before,
                 events: events_before,
+                dead_letter: prior_letter,
+                ..
             },
             Snapshot::Present {
                 queue: queue_after,
                 attempts: attempts_after,
                 events: events_after,
+                dead_letter: next_letter,
+                ..
             },
         ) => {
             let mut parts = changed_columns(queue_before, queue_after);
             if attempts_before != attempts_after {
                 parts.push(ChangedPart::AttemptRows);
             }
+            if prior_letter != next_letter {
+                parts.push(ChangedPart::DeadLetter);
+            }
             if events_before != events_after {
-                parts.push(ChangedPart::EventCount {
-                    before: *events_before,
-                    after: *events_after,
-                });
+                parts.push(ChangedPart::EventRows);
             }
             match parts.is_empty() {
                 true => RowDelta::Unchanged,
@@ -143,10 +303,14 @@ pub fn delta(before: &Snapshot, after: &Snapshot) -> RowDelta {
 #[derive(Clone, Debug)]
 pub enum ReadBack {
     Decodes {
+        run_number: i32,
+        owner: Option<String>,
         status: JobStatus,
+        stage: JobStage,
         attempt: i32,
         max_attempts: i32,
     },
+    Inconsistent,
     Rejected(ObservedError),
     Missing,
     Panicked(String),
@@ -159,65 +323,25 @@ impl ReadBack {
                 status,
                 attempt,
                 max_attempts,
+                ..
             } => format!("decodes({status:?} a={attempt}/{max_attempts})"),
             Self::Rejected(error) => format!("rejected({error})"),
+            Self::Inconsistent => "decoded value differs from persisted row".to_owned(),
             Self::Missing => "missing".to_owned(),
             Self::Panicked(message) => format!("read panicked({message})"),
         }
     }
 }
 
-/// Preserve the typed decode cause alongside the bounded diagnostics used in reports.
-#[derive(Clone, Debug)]
-pub struct ObservedError {
-    pub code: String,
-    pub decode: Option<JobLeaseDecodeError>,
-    detail: String,
-}
-
-impl std::fmt::Display for ObservedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.code, self.detail)
-    }
-}
-
-pub fn error_detail(error: &Error) -> ObservedError {
-    let (code, detail, decode) = match error {
-        Error::QueryError(query) => {
-            let detail = match (query.lease_decode_error(), query.sqlstate()) {
-                (Some(decode), _) => format!("{decode:?}"),
-                (None, Some(sqlstate)) => {
-                    let context = query
-                        .internal_message()
-                        .split_once(": ")
-                        .map_or("-", |(context, _)| context);
-                    format!(
-                        "sqlstate={sqlstate} constraint={} at=\"{context}\"",
-                        query.constraint().unwrap_or("-")
-                    )
-                }
-                (None, None) => "-".to_owned(),
-            };
-            (query.code(), detail, query.lease_decode_error())
-        }
-        Error::CommitUnconfirmed(_) => ("CommitUnconfirmed", "-".to_owned(), None),
-        Error::RollbackFailure(_) => ("RollbackFailure", "-".to_owned(), None),
-        Error::ConnectionError(_) => ("ConnectionError", "-".to_owned(), None),
-        Error::ConfigError(_) => ("ConfigError", "-".to_owned(), None),
-        Error::MigrationError(_) => ("MigrationError", "-".to_owned(), None),
-    };
-    ObservedError {
-        code: code.to_owned(),
-        decode,
-        detail,
-    }
-}
-
-pub async fn read_back(pool: &DbPool, id: Uuid) -> ReadBack {
+async fn read_back(pool: &DbPool, id: Uuid, raw: &Snapshot) -> ReadBack {
     let pool = pool.clone();
     let joined = tokio::spawn(async move { get_job_by_id(&pool, None, id).await }).await;
     match joined {
+        Ok(Ok(Some(record))) if !raw.matches_record(&record) => ReadBack::Inconsistent,
         Ok(Ok(Some(record))) => ReadBack::Decodes {
+            stage: record.stage,
+            run_number: record.run_number,
+            owner: record.owner().map(str::to_owned),
             status: record.status(),
             attempt: record.attempt(),
             max_attempts: record.max_attempts,
@@ -226,4 +350,55 @@ pub async fn read_back(pool: &DbPool, id: Uuid) -> ReadBack {
         Ok(Err(error)) => ReadBack::Rejected(error_detail(&error)),
         Err(join) => ReadBack::Panicked(super::invoke::panic_text(join)),
     }
+}
+
+/// A database observation used on either side of an entry point for either job.
+pub struct Observation {
+    pub snapshot: Snapshot,
+    pub read: ReadBack,
+}
+
+#[test]
+fn a_missing_row_is_observable_at_later_call_boundaries() {
+    let row = Snapshot::Present {
+        queue: serde_json::json!({}),
+        attempts: vec![],
+        events: vec![],
+        dead_letter: None,
+        sampled_at: DateTime::UNIX_EPOCH,
+    };
+    assert_eq!(delta(&row, &Snapshot::Missing), RowDelta::Vanished);
+    assert_eq!(
+        delta(&Snapshot::Missing, &Snapshot::Missing),
+        RowDelta::Unchanged
+    );
+    assert_eq!(delta(&Snapshot::Missing, &row), RowDelta::Appeared);
+}
+
+/// Exercise the PostgreSQL projection itself before the matrix relies on it.
+pub async fn verify_enqueue_request_nulls(observer: &Observer<'_>) {
+    use super::cells::{EntryPoint, base_spec};
+    use super::seed::{self, CellRows, SeedOutcome};
+    let entry = EntryPoint::ReleaseUnstarted;
+    let rows = CellRows::for_cell(entry, 0);
+    assert!(matches!(
+        seed::seed(observer.pool, entry, &base_spec(entry), rows).await,
+        SeedOutcome::Seeded
+    ));
+    let before = observer.snapshot(rows.odd()).await;
+    sqlx::query("UPDATE job_queue SET enqueue_request = 'null'::jsonb WHERE id = $1")
+        .bind(rows.odd())
+        .execute(observer.pool)
+        .await
+        .expect("write a present JSON null");
+    let after = observer.snapshot(rows.odd()).await;
+    let (Snapshot::Present { queue: old, .. }, Snapshot::Present { queue: new, .. }) =
+        (&before, &after)
+    else {
+        panic!("projection self-test row disappeared")
+    };
+    assert_eq!(old.get("enqueue_request"), None);
+    assert_eq!(new.get("enqueue_request"), Some(&Value::Null));
+    assert!(matches!(delta(&before, &after), RowDelta::Changed(parts)
+        if parts.contains(&ChangedPart::QueueColumn("enqueue_request".into()))));
 }

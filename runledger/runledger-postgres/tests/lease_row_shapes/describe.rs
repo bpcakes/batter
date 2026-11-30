@@ -8,7 +8,7 @@ use super::seed::CellRows;
 
 fn role(id: Uuid, rows: CellRows) -> &'static str {
     match rows {
-        CellRows::Batch { odd, .. } | CellRows::Single { odd } if id == odd => "odd",
+        CellRows::Batch { odd, .. } | CellRows::Single { odd, .. } if id == odd => "odd",
         CellRows::Batch { healthy, .. } if id == healthy => "healthy",
         CellRows::Batch { .. } | CellRows::Single { .. } => "other",
     }
@@ -23,17 +23,21 @@ fn describe_outcome<T>(outcome: &CallOutcome<T>, ok: impl FnOnce(&T) -> String) 
 }
 
 fn describe_claim(call: &ClaimCall, rows: CellRows) -> String {
-    let result = describe_outcome(&call.outcome, |ids| {
-        let ids: Vec<&str> = ids.iter().map(|id| role(*id, rows)).collect();
+    describe_outcome(&call.outcome, |ids| {
+        let ids: Vec<String> = ids
+            .iter()
+            .map(|receipt| {
+                format!(
+                    "{}(run={} attempt={} owner={:?})",
+                    role(receipt.id, rows),
+                    receipt.run_number,
+                    receipt.attempt(),
+                    receipt.owner()
+                )
+            })
+            .collect();
         format!("Ok[{}]", ids.join(","))
-    });
-    let warned: Vec<String> = call
-        .warnings
-        .iter()
-        .filter_map(|event| event.claim_skip_for(rows.odd()))
-        .map(|decode| format!(" warn(odd:{decode})"))
-        .collect();
-    format!("{result}{}", warned.concat())
+    })
 }
 
 fn describe_reap(call: &CallOutcome<ReapSummary>, rows: CellRows) -> String {
@@ -41,7 +45,16 @@ fn describe_reap(call: &CallOutcome<ReapSummary>, rows: CellRows) -> String {
         let reaped: Vec<String> = summary
             .reaped
             .iter()
-            .map(|(id, disposition)| format!("{}:{disposition:?}", role(*id, rows)))
+            .map(|r| {
+                format!(
+                    "{}(run={} attempt={} owner={}):{:?}",
+                    role(r.id, rows),
+                    r.run,
+                    r.attempt,
+                    r.owner,
+                    r.disposition
+                )
+            })
             .collect();
         let deferred: Vec<String> = summary
             .deferred
@@ -69,7 +82,9 @@ pub fn describe_invocation(invocation: &Invocation, rows: CellRows) -> String {
             .iter()
             .map(|call| describe_claim(call, rows))
             .collect(),
-        Invocation::Reaper(calls) => calls.iter().map(|call| describe_reap(call, rows)).collect(),
+        Invocation::Reaper { calls, .. } => {
+            calls.iter().map(|call| describe_reap(call, rows)).collect()
+        }
         Invocation::Single(outcome) => vec![describe_outcome(outcome, |()| "Ok".to_owned())],
     };
     calls
@@ -88,8 +103,14 @@ pub fn describe_reporting(reporting: &Reporting) -> String {
                 .iter()
                 .map(|report| match report {
                     OddReport::ClaimWarning { decode } => format!("warning({decode})"),
-                    OddReport::Deferred { code, cause } => {
-                        format!("deferred({code}/{})", cause.describe())
+                    OddReport::Deferred(row) => {
+                        format!(
+                            "deferred(run={}, attempt={}, {}/{})",
+                            row.run,
+                            row.attempt,
+                            row.code,
+                            row.cause.describe()
+                        )
                     }
                     OddReport::Reaped(disposition) => format!("reaped({disposition:?})"),
                     OddReport::TypedErr(error) => format!("Err({error})"),
@@ -125,7 +146,7 @@ impl PassClause {
 }
 
 impl Clause {
-    pub const fn describe(self) -> &'static str {
+    pub const fn describe(&self) -> &'static str {
         match self {
             Self::MutatedNotEligible => "row outside the eligibility predicate was mutated",
             Self::ForbiddenDeferralWrite => {
@@ -135,8 +156,37 @@ impl Clause {
             Self::WrongControlTransition => {
                 "valid control did not complete its expected transition"
             }
+            Self::ClaimedMalformed => "claim consumed or changed a rejected PENDING candidate",
+            Self::MalformedClaimConsumedSlot => {
+                "healthy job did not receive the first available claim slot"
+            }
+            Self::WrongReleaseTransition => {
+                "release did not persist the expected pending attempt and retry delay"
+            }
+            Self::WrongClaimTransition => {
+                "claim return does not match the persisted lease and attempt"
+            }
+            Self::WrongReapTransition => {
+                "reaper disposition disagrees with the persisted transition"
+            }
+            Self::InvalidDeferralDeadline => {
+                "retry deadline does not match the configured delay from the reaper transaction"
+            }
+            Self::BatchCallFailed(_) => "a batch call returned an error",
+            Self::BatchLimitExceeded => "a batch call exceeded its requested limit",
+            Self::InconsistentBatchReport => "reaper counters disagree with its records",
+            Self::UnexpectedBatchRow => "a batch returned duplicate or unknown job IDs",
+            Self::WrongHeartbeatTransition => {
+                "heartbeat did not renew the requested lease identity"
+            }
             Self::CallPanicked => "call must not panic",
             Self::CompanionBlockedByBatchError => "batch Err blocked the healthy companion",
+            Self::CompanionTransitionMissing => "reported companion progress did not persist",
+            Self::UnreportedBatchWrite => "a batch call changed an unreported job",
+            Self::UnreportedCompanionWrite => {
+                "unreported companion did not retain its original row"
+            }
+            Self::InvalidCompanionInput => "healthy companion did not decode as seeded",
             Self::CompanionStarved => "healthy companion made no progress within the call budget",
             Self::MutatedIntoUndecodable => "(a) new state does not decode; (b) row changed",
             Self::MutatedOutOfScope => "row outside the entry point's status scope was mutated",
@@ -150,22 +200,35 @@ impl Clause {
                 "silently skipped: unchanged, unreported, pre-call row decodes"
             }
             Self::RowVanished => "odd row deleted",
+            Self::WrongSeedRead => "read-back disagrees with the seeded row shape",
             Self::ReadPathPanicked => "library read path panicked",
-            Self::DeferredWithoutTypedDecode => {
-                "expected a lease decode code and cause for the deferred row"
-            }
         }
     }
 
     /// Stable identifier used by the known-violations baseline.
-    pub const fn key(self) -> &'static str {
+    pub fn key(&self) -> &str {
         match self {
             Self::MutatedNotEligible => "mutated_not_eligible",
             Self::ForbiddenDeferralWrite => "forbidden_deferral_write",
             Self::WrongRejection => "wrong_rejection",
             Self::WrongControlTransition => "wrong_control_transition",
+            Self::ClaimedMalformed => "claimed_malformed",
+            Self::MalformedClaimConsumedSlot => "malformed_claim_consumed_slot",
+            Self::WrongReleaseTransition => "wrong_release_transition",
+            Self::WrongClaimTransition => "wrong_claim_transition",
+            Self::WrongReapTransition => "wrong_reap_transition",
+            Self::InvalidDeferralDeadline => "invalid_deferral_deadline",
+            Self::BatchCallFailed(key) => key,
+            Self::BatchLimitExceeded => "batch_limit_exceeded",
+            Self::InconsistentBatchReport => "inconsistent_batch_report",
+            Self::UnexpectedBatchRow => "unexpected_batch_row",
+            Self::WrongHeartbeatTransition => "wrong_heartbeat_transition",
             Self::CallPanicked => "call_panicked",
             Self::CompanionBlockedByBatchError => "companion_blocked_by_batch_error",
+            Self::CompanionTransitionMissing => "companion_transition_missing",
+            Self::UnreportedBatchWrite => "unreported_batch_write",
+            Self::UnreportedCompanionWrite => "unreported_companion_write",
+            Self::InvalidCompanionInput => "invalid_companion_input",
             Self::CompanionStarved => "companion_starved",
             Self::MutatedIntoUndecodable => "mutated_into_undecodable",
             Self::MutatedOutOfScope => "mutated_out_of_scope",
@@ -175,8 +238,8 @@ impl Clause {
             Self::SilentlySkippedMalformed => "silently_skipped_malformed",
             Self::SilentlySkippedWellFormed => "silently_skipped_well_formed",
             Self::RowVanished => "row_vanished",
+            Self::WrongSeedRead => "wrong_seed_read",
             Self::ReadPathPanicked => "read_path_panicked",
-            Self::DeferredWithoutTypedDecode => "deferred_without_typed_decode",
         }
     }
 }

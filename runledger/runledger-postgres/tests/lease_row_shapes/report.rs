@@ -88,7 +88,7 @@ fn baseline_line(entry: EntryPoint, factor: Factor, clauses: &[Clause]) -> Strin
 #[derive(Default)]
 pub struct Summary {
     pub pass_counts: BTreeMap<&'static str, usize>,
-    pub violation_clause_counts: BTreeMap<&'static str, usize>,
+    pub violation_clause_counts: BTreeMap<String, usize>,
     pub violations: Vec<CellRecord>,
     pub violation_lines: Vec<String>,
     pub unrepresentable: Vec<CellRecord>,
@@ -121,7 +121,7 @@ impl Summary {
                 for clause in clauses {
                     *self
                         .violation_clause_counts
-                        .entry(clause.key())
+                        .entry(clause.key().to_owned())
                         .or_default() += 1;
                 }
                 self.violation_lines

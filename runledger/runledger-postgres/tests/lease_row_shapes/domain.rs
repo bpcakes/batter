@@ -54,6 +54,8 @@ impl StatusClass {
 pub enum TimestampClass {
     Null,
     Past,
+    Renewed,
+    AfterRenewal,
     Future,
     Infinity,
     NegativeInfinity,
@@ -74,6 +76,8 @@ impl TimestampClass {
         match self {
             Self::Null => None,
             Self::Past => Some(PAST),
+            Self::Renewed => Some("2001-02-03 04:05:09+00"),
+            Self::AfterRenewal => Some("2001-02-03 04:05:11+00"),
             Self::Future => Some(FUTURE),
             Self::Infinity => Some("infinity"),
             Self::NegativeInfinity => Some("-infinity"),
@@ -85,6 +89,8 @@ impl TimestampClass {
         match self {
             Self::Null => "NULL",
             Self::Past => "finite past",
+            Self::Renewed => "past renewal",
+            Self::AfterRenewal => "after renewal",
             Self::Future => "finite future",
             Self::Infinity => "'infinity'",
             Self::NegativeInfinity => "'-infinity'",
@@ -172,38 +178,73 @@ impl OwnerClass {
     }
 }
 
+/// Non-null timestamps carried by an attempt start or a legacy running event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartTime {
+    BeforeLastHeartbeat,
+    AfterLastHeartbeat,
+    AfterRenewal,
+    Past,
+    Infinity,
+    NegativeInfinity,
+    BeyondChrono,
+}
+
+impl StartTime {
+    pub const ALL: [Self; 6] = [
+        Self::AfterLastHeartbeat,
+        Self::BeforeLastHeartbeat,
+        Self::Past,
+        Self::Infinity,
+        Self::NegativeInfinity,
+        Self::BeyondChrono,
+    ];
+
+    pub const fn sql(self) -> &'static str {
+        match self {
+            Self::AfterRenewal => "2001-02-03 04:05:10+00",
+            Self::BeforeLastHeartbeat => "2001-02-03 04:05:08+00",
+            Self::AfterLastHeartbeat => "2001-02-03 04:05:07+00",
+            Self::Past => PAST,
+            Self::Infinity => "infinity",
+            Self::NegativeInfinity => "-infinity",
+            Self::BeyondChrono => BEYOND_CHRONO,
+        }
+    }
+}
+
 /// The `job_attempts` row persisted for one attempt number.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttemptRowClass {
     Absent,
     DirectUnstarted,
-    DirectStarted,
+    DirectStarted(StartTime),
     PrestartUnstarted,
-    PrestartStarted,
+    PrestartStarted(StartTime),
 }
 
 impl AttemptRowClass {
     pub const ALL: [Self; 5] = [
         Self::Absent,
         Self::DirectUnstarted,
-        Self::DirectStarted,
+        Self::DirectStarted(StartTime::Past),
         Self::PrestartUnstarted,
-        Self::PrestartStarted,
+        Self::PrestartStarted(StartTime::Past),
     ];
     pub const PRESENT: [Self; 4] = [
         Self::DirectUnstarted,
-        Self::DirectStarted,
+        Self::DirectStarted(StartTime::Past),
         Self::PrestartUnstarted,
-        Self::PrestartStarted,
+        Self::PrestartStarted(StartTime::Past),
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Absent => "absent",
             Self::DirectUnstarted => "DIRECT unstarted",
-            Self::DirectStarted => "DIRECT started",
+            Self::DirectStarted(_) => "DIRECT started",
             Self::PrestartUnstarted => "WORKER_PRESTART unstarted",
-            Self::PrestartStarted => "WORKER_PRESTART started",
+            Self::PrestartStarted(_) => "WORKER_PRESTART started",
         }
     }
 }
@@ -220,16 +261,25 @@ pub enum AttemptRowKey {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LegacyEventClass {
     Absent,
-    Present,
+    Present(StartTime),
+    Repeated { first: StartTime, later: StartTime },
 }
 
 impl LegacyEventClass {
-    pub const ALL: [Self; 2] = [Self::Absent, Self::Present];
+    pub const fn first(self) -> Option<StartTime> {
+        match self {
+            Self::Absent => None,
+            Self::Present(first) | Self::Repeated { first, .. } => Some(first),
+        }
+    }
+
+    pub const ALL: [Self; 2] = [Self::Absent, Self::Present(StartTime::Past)];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Absent => "absent",
-            Self::Present => "present",
+            Self::Present(_) => "present",
+            Self::Repeated { .. } => "repeated",
         }
     }
 }
@@ -237,16 +287,28 @@ impl LegacyEventClass {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StageClass {
     Queued,
+    Scheduled,
     Running,
+    Completed,
+    Unknown,
 }
 
 impl StageClass {
-    pub const ALL: [Self; 2] = [Self::Queued, Self::Running];
+    pub const ALL: [Self; 5] = [
+        Self::Queued,
+        Self::Scheduled,
+        Self::Running,
+        Self::Completed,
+        Self::Unknown,
+    ];
 
     pub const fn sql(self) -> &'static str {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::Scheduled => "scheduled",
+            Self::Completed => "completed",
+            Self::Unknown => "unknown",
         }
     }
 }

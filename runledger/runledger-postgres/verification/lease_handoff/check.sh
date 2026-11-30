@@ -29,6 +29,11 @@ if [[ -z "${TLA2TOOLS:-}" || -z "${JAVA:-}" ]]; then
 fi
 jar="${TLA2TOOLS:-$(mise where "$tlc_tool")/tla2tools.jar}"
 java="${JAVA:-$(mise which java --tool "$java_tool")}"
+[[ "$jar" = /* ]] || jar="$PWD/$jar"
+case "$java" in
+  /*) ;;
+  */*) java="$PWD/$java" ;;
+esac
 if command -v sha256sum >/dev/null; then
   actual_sha="$(sha256sum "$jar" | cut -d' ' -f1)"
 else
@@ -41,6 +46,7 @@ fi
 
 out="${LEASE_HANDOFF_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/lease-handoff.XXXXXX")}"
 mkdir -p "$out"
+out="$(cd "$out" && pwd)"
 
 expected_for() {
   awk -F'\t' -v name="$1" '$1 == name { print $2; found = 1 } END { if (!found) print "unrecorded" }' \
@@ -62,7 +68,7 @@ for name in "${names[@]}"; do
   want="$(expected_for "$name")"
   log="$out/$name.out"
   (cd "$out" && "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
-    -deadlock -workers 1 -metadir "$out/$name.states" \
+    -workers 1 -metadir "$out/$name.states" \
     -config "$here/$name.cfg" "$here/LeaseHandoff.tla") >"$log" 2>&1 || true
   if grep -q "Model checking completed. No error has been found." "$log"; then
     got="pass"
@@ -74,7 +80,7 @@ for name in "${names[@]}"; do
   else
     got="error"
   fi
-  states="$(grep -o '[0-9,]* distinct states found' "$log" | head -1 || true)"
+  states="$(grep -o '[0-9,]* distinct states found' "$log" | tail -1 || true)"
   if [[ "$got" == "$want" ]]; then
     printf 'ok          %-40s %-46s %s\n' "$name" "$got" "$states"
   else

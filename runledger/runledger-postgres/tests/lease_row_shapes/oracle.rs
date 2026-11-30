@@ -1,25 +1,24 @@
 //! The single oracle applied to every cell.
 
 use runledger_core::jobs::JobStatus;
-use runledger_postgres::JobLeaseDecodeError;
 use sqlx::types::Uuid;
 
 use super::cells::{EntryPoint, Ineligibility, RowScope, RowSpec, row_scope};
-use super::domain::{AttemptRowClass, LegacyEventClass};
 use super::invoke::{
-    CallOutcome, ClaimCall, DeferralCause, Invocation, ReapSummary, ReapedDisposition,
+    CallOutcome, ClaimCall, ClaimRejection, DeferredRow, Invocation, ReapReceipt, ReapSummary,
 };
-use super::observe::{ObservedError, ReadBack, RowDelta};
+use super::observe::{ObservedError, ReadBack, RowDelta, Snapshot};
 use super::seed::CellRows;
+use super::transitions;
 
-const LEASE_DECODE_CODE: &str = "job.invalid_persisted_lease_state";
+pub const LEASE_DECODE_CODE: &str = "job.invalid_persisted_lease_state";
 
 /// How the entry point reported the odd row, by reporting channel.
 #[derive(Clone, Debug)]
 pub enum OddReport {
     ClaimWarning { decode: String },
-    Deferred { code: String, cause: DeferralCause },
-    Reaped(ReapedDisposition),
+    Deferred(DeferredRow),
+    Reaped(ReapReceipt),
     TypedErr(ObservedError),
 }
 
@@ -46,14 +45,9 @@ pub enum PassClause {
     MovedAndDecodes,
     /// (b) byte-for-byte unchanged and reported.
     UnchangedAndReported,
-    /// Reaper only. Reported in `deferred_row_errors` with
-    /// `lease_decode_error: Some(_)`, and only `next_run_at` and `updated_at`
-    /// changed. Evidence: `runledger/runledger-postgres/AGENTS.md`, "Per-row
-    /// decode and processing failures in the reaper are isolated and deferred
-    /// via `job_queue.next_run_at` (never extending `lease_expires_at`, so
-    /// expired worker identities remain fenced) onto
-    /// `ReapExpiredLeaseDeferredError::lease_decode_error`". Any other change,
-    /// or a deferral without a typed decode error, stays a violation.
+    /// A row-specific reaper diagnostic matches a seeded fault. Only the retry
+    /// schedule and update time may change. Lease and attempt faults require
+    /// their typed cause, while an unknown stage has its own error code.
     ReportedDeferral,
     /// The odd row decodes, has the handled status, is outside the documented
     /// eligibility predicate (see [`Ineligibility`] for the cited SQL), and is
@@ -68,14 +62,29 @@ pub enum PassClause {
     OutOfScope,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Clause {
     CallPanicked,
+    BatchCallFailed(String),
+    BatchLimitExceeded,
+    UnexpectedBatchRow,
+    InconsistentBatchReport,
+    WrongHeartbeatTransition,
     CompanionBlockedByBatchError,
     CompanionStarved,
+    InvalidCompanionInput,
+    UnreportedCompanionWrite,
+    UnreportedBatchWrite,
+    CompanionTransitionMissing,
     MutatedIntoUndecodable,
     MutatedOutOfScope,
     MutatedNotEligible,
+    ClaimedMalformed,
+    MalformedClaimConsumedSlot,
+    WrongClaimTransition,
+    WrongReleaseTransition,
+    WrongReapTransition,
+    InvalidDeferralDeadline,
     ForbiddenDeferralWrite,
     WrongRejection,
     WrongControlTransition,
@@ -86,7 +95,7 @@ pub enum Clause {
     SilentlySkippedWellFormed,
     RowVanished,
     ReadPathPanicked,
-    DeferredWithoutTypedDecode,
+    WrongSeedRead,
 }
 
 #[derive(Clone, Debug)]
@@ -101,20 +110,45 @@ pub struct Evidence<'a> {
     pub rows: CellRows,
     pub invocation: &'a Invocation,
     pub pre: &'a ReadBack,
+    pub before: &'a Snapshot,
+    pub after: &'a Snapshot,
     pub delta: &'a RowDelta,
     pub post: &'a ReadBack,
 }
 
-fn claim_reports(calls: &[ClaimCall], odd: Uuid) -> Vec<OddReport> {
+impl Evidence<'_> {
+    pub fn scope(&self) -> RowScope {
+        match self.rows {
+            CellRows::Single {
+                caller: super::seed::Caller::PreviousRun | super::seed::Caller::PreviousAttempt,
+                ..
+            } => RowScope::NotEligible(Ineligibility::PriorIdentity),
+            _ => row_scope(self.entry, self.spec),
+        }
+    }
+}
+
+fn claim_reports(
+    calls: &[ClaimCall],
+    key: super::invoke::AttemptKey,
+    spec: &RowSpec,
+) -> Vec<OddReport> {
+    let expected = ClaimRejection::expected(spec);
     calls
         .iter()
-        .flat_map(|call| call.warnings.iter())
-        .filter_map(|event| event.claim_skip_for(odd))
-        .map(|decode| OddReport::ClaimWarning { decode })
+        .flat_map(|call| &call.warnings)
+        .filter_map(|event| {
+            let reason = expected
+                .iter()
+                .find(|reason| event.matches_rejection(key, std::slice::from_ref(reason)))?;
+            Some(OddReport::ClaimWarning {
+                decode: format!("{reason:?}"),
+            })
+        })
         .collect()
 }
 
-fn reaper_reports(calls: &[CallOutcome<ReapSummary>], odd: Uuid) -> Vec<OddReport> {
+pub fn reaper_reports(calls: &[CallOutcome<ReapSummary>], odd: Uuid) -> Vec<OddReport> {
     let mut reports = Vec::new();
     for call in calls {
         if let CallOutcome::Returned(summary) = call {
@@ -123,27 +157,32 @@ fn reaper_reports(calls: &[CallOutcome<ReapSummary>], odd: Uuid) -> Vec<OddRepor
                     .deferred
                     .iter()
                     .filter(|row| row.job_id == odd)
-                    .map(|row| OddReport::Deferred {
-                        code: row.code.clone(),
-                        cause: row.cause,
-                    }),
+                    .cloned()
+                    .map(OddReport::Deferred),
             );
             reports.extend(
                 summary
                     .reaped
                     .iter()
-                    .filter(|(id, _)| *id == odd)
-                    .map(|(_, disposition)| OddReport::Reaped(disposition.clone())),
+                    .filter(|r| r.id == odd)
+                    .cloned()
+                    .map(OddReport::Reaped),
             );
         }
     }
     reports
 }
 
-fn reporting(invocation: &Invocation, odd: Uuid) -> Reporting {
+fn reporting(evidence: &Evidence<'_>) -> Reporting {
+    let odd = evidence.rows.odd();
+    let invocation = evidence.invocation;
     let reports = match invocation {
-        Invocation::Claim(calls) => claim_reports(calls, odd),
-        Invocation::Reaper(calls) => reaper_reports(calls, odd),
+        Invocation::Claim(calls) => claim_reports(
+            calls,
+            super::invoke::AttemptKey::new(odd, evidence.spec),
+            evidence.spec,
+        ),
+        Invocation::Reaper { calls, .. } => reaper_reports(calls, odd),
         Invocation::Single(CallOutcome::Failed(error)) => {
             vec![OddReport::TypedErr(error.clone())]
         }
@@ -158,145 +197,33 @@ fn reporting(invocation: &Invocation, odd: Uuid) -> Reporting {
 
 const fn single_result(invocation: &Invocation) -> SingleResult {
     match invocation {
-        Invocation::Claim(_) | Invocation::Reaper(_) => SingleResult::Batch,
+        Invocation::Claim(_) | Invocation::Reaper { .. } => SingleResult::Batch,
         Invocation::Single(CallOutcome::Returned(())) => SingleResult::Succeeded,
         Invocation::Single(CallOutcome::Failed(_)) => SingleResult::Failed,
         Invocation::Single(CallOutcome::Panicked(_)) => SingleResult::Panicked,
     }
 }
 
-/// Progress of the batch's healthy companion across the call budget.
-#[derive(Clone, Copy, Debug)]
-enum CompanionProgress {
-    NotApplicable,
-    Progressed,
-    BlockedByError,
-    Starved,
-}
-
-/// Whether any call of the cell panicked.
-#[derive(Clone, Copy, Debug)]
-enum CallCompletion {
-    Completed,
-    Panicked,
-}
-
-fn batch_progress<T>(
-    outcomes: impl Iterator<Item = (T, CallOutcomeKind)>,
-    progressed: impl Fn(&T) -> bool,
-) -> CompanionProgress {
-    let mut progress = CompanionProgress::Starved;
-    for (value, kind) in outcomes {
-        progress = match (kind, progress) {
-            (_, CompanionProgress::Progressed) => CompanionProgress::Progressed,
-            (CallOutcomeKind::Returned, _) if progressed(&value) => CompanionProgress::Progressed,
-            (CallOutcomeKind::Failed, _) => CompanionProgress::BlockedByError,
-            (CallOutcomeKind::Returned | CallOutcomeKind::Panicked, current) => current,
-        };
-    }
-    progress
-}
-
-#[derive(Clone, Copy, Debug)]
-enum CallOutcomeKind {
-    Returned,
-    Failed,
-    Panicked,
-}
-
-const fn kind<T>(outcome: &CallOutcome<T>) -> CallOutcomeKind {
-    match outcome {
-        CallOutcome::Returned(_) => CallOutcomeKind::Returned,
-        CallOutcome::Failed(_) => CallOutcomeKind::Failed,
-        CallOutcome::Panicked(_) => CallOutcomeKind::Panicked,
-    }
-}
-
-fn companion_progress(invocation: &Invocation, rows: CellRows) -> CompanionProgress {
-    match (invocation, rows) {
-        (Invocation::Claim(calls), CellRows::Batch { healthy, .. }) => batch_progress(
-            calls
-                .iter()
-                .map(|call| (&call.outcome, kind(&call.outcome))),
-            |outcome| matches!(outcome, CallOutcome::Returned(ids) if ids.contains(&healthy)),
-        ),
-        (Invocation::Reaper(calls), CellRows::Batch { healthy, .. }) => {
-            batch_progress(calls.iter().map(|call| (call, kind(call))), |call| {
-                matches!(call, CallOutcome::Returned(summary)
-                    if summary.reaped.iter().any(|(id, _)| *id == healthy))
-            })
-        }
-        (Invocation::Single(_), CellRows::Single { .. }) => CompanionProgress::NotApplicable,
-        (_, _) => panic!("invocation does not match cell rows"),
-    }
-}
-
-fn call_completion(invocation: &Invocation) -> CallCompletion {
-    let panicked = match invocation {
-        Invocation::Claim(calls) => calls
-            .iter()
-            .any(|call| matches!(call.outcome, CallOutcome::Panicked(_))),
-        Invocation::Reaper(calls) => calls
-            .iter()
-            .any(|call| matches!(call, CallOutcome::Panicked(_))),
-        Invocation::Single(outcome) => matches!(outcome, CallOutcome::Panicked(_)),
-    };
-    if panicked {
-        CallCompletion::Panicked
-    } else {
-        CallCompletion::Completed
-    }
-}
-
-fn call_clauses(invocation: &Invocation, rows: CellRows) -> Vec<Clause> {
-    let mut clauses = Vec::new();
-    match call_completion(invocation) {
-        CallCompletion::Panicked => clauses.push(Clause::CallPanicked),
-        CallCompletion::Completed => {}
-    }
-    match companion_progress(invocation, rows) {
-        CompanionProgress::BlockedByError => clauses.push(Clause::CompanionBlockedByBatchError),
-        CompanionProgress::Starved => clauses.push(Clause::CompanionStarved),
-        CompanionProgress::Progressed | CompanionProgress::NotApplicable => {}
-    }
-    clauses
-}
-
-fn changed_clause(evidence: &Evidence<'_>, reporting: &Reporting) -> Result<PassClause, Clause> {
-    match single_result(evidence.invocation) {
-        SingleResult::Failed => return Err(Clause::MutatedThenErr),
-        SingleResult::Batch | SingleResult::Succeeded | SingleResult::Panicked => {}
-    }
-    match row_scope(evidence.entry, evidence.spec) {
-        RowScope::OutOfScope => return Err(Clause::MutatedOutOfScope),
-        RowScope::NotEligible(_) => return Err(Clause::MutatedNotEligible),
-        RowScope::Candidate => {}
-    }
-    if matches!(reporting, Reporting::Reported(reports)
-        if reports.iter().any(|r| matches!(r, OddReport::Deferred { .. })))
-    {
-        return if evidence.delta.only_deferral_columns() {
-            Ok(PassClause::ReportedDeferral)
-        } else {
-            Err(Clause::ForbiddenDeferralWrite)
-        };
-    }
+fn changed_clause(evidence: &Evidence<'_>) -> Result<PassClause, Clause> {
     match evidence.post {
         ReadBack::Panicked(_) => Err(Clause::ReadPathPanicked),
         ReadBack::Decodes {
             status: JobStatus::Leased,
             attempt,
             max_attempts,
+            ..
         } if attempt > max_attempts => Err(Clause::LeasedAttemptAboveMax),
         ReadBack::Decodes { .. } => Ok(PassClause::MovedAndDecodes),
-        ReadBack::Rejected(_) | ReadBack::Missing => Err(Clause::MutatedIntoUndecodable),
+        ReadBack::Inconsistent | ReadBack::Rejected(_) | ReadBack::Missing => {
+            Err(Clause::MutatedIntoUndecodable)
+        }
     }
 }
 
 fn unchanged_clause(evidence: &Evidence<'_>, reporting: &Reporting) -> Result<PassClause, Clause> {
     match (
         single_result(evidence.invocation),
-        row_scope(evidence.entry, evidence.spec),
+        evidence.scope(),
         reporting,
         evidence.pre,
     ) {
@@ -313,76 +240,166 @@ fn unchanged_clause(evidence: &Evidence<'_>, reporting: &Reporting) -> Result<Pa
     }
 }
 
-// Release first decodes the queue row, then classifies its current attempt.
-fn required_release_decode(evidence: &Evidence<'_>) -> Option<JobLeaseDecodeError> {
-    if evidence.entry != EntryPoint::ReleaseUnstarted {
-        return None;
-    }
-    match evidence.pre {
-        ReadBack::Rejected(error) => error.decode,
-        ReadBack::Decodes {
-            status: JobStatus::Leased,
-            ..
-        } => match (evidence.spec.attempt_row.class, evidence.spec.legacy_event) {
-            (AttemptRowClass::Absent, _) => Some(JobLeaseDecodeError::MissingAttemptRow),
-            (AttemptRowClass::PrestartUnstarted, LegacyEventClass::Present) => {
-                Some(JobLeaseDecodeError::PrestartAttemptHasLegacyStartEvent)
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn check_reports(evidence: &Evidence<'_>, reporting: &Reporting, clauses: &mut Vec<Clause>) {
-    if matches!(reporting, Reporting::Reported(reports) if reports.iter().any(|r| {
-        matches!(r, OddReport::Deferred { code, cause }
-            if code != LEASE_DECODE_CODE || matches!(cause, DeferralCause::Other))
-    })) {
-        clauses.push(Clause::DeferredWithoutTypedDecode);
-    }
-    if let Some(required) = required_release_decode(evidence) {
-        if !matches!((evidence.delta, evidence.invocation),
-            (RowDelta::Unchanged, Invocation::Single(CallOutcome::Failed(error)))
-                if error.code == LEASE_DECODE_CODE && error.decode == Some(required))
+fn check_single_rejection(evidence: &Evidence<'_>, clauses: &mut Vec<Clause>) {
+    let Invocation::Single(result) = evidence.invocation else {
+        return;
+    };
+    let spec = evidence.spec;
+    let required = match evidence.entry {
+        EntryPoint::ReleaseUnstarted => spec.settlement_faults(),
+        EntryPoint::Heartbeat => spec.record_faults(),
+        _ => unreachable!("single call"),
+    };
+    if evidence.entry == EntryPoint::ReleaseUnstarted && !required.is_empty() {
+        if !matches!((evidence.delta, result), (RowDelta::Unchanged, CallOutcome::Failed(error))
+            if required.iter().any(|fault| fault.matches_error(error)))
         {
             clauses.push(Clause::WrongRejection);
         }
-    } else if let Invocation::Single(CallOutcome::Failed(error)) = evidence.invocation {
-        // These are the row-specific refusals in this domain. Transaction and
-        // connection failures say nothing about the row under examination.
-        let expected = match evidence.entry {
-            EntryPoint::ReleaseUnstarted => matches!(
-                error.code.as_str(),
-                "job.lease_owner_mismatch" | "job.unstarted_claim_release_not_applicable"
-            ),
-            EntryPoint::Heartbeat => {
-                (error.code == LEASE_DECODE_CODE && error.decode.is_some())
-                    || matches!(
-                        error.code.as_str(),
-                        "job.lease_owner_mismatch" | "db.business_rule_violation"
-                    )
-            }
-            EntryPoint::Claim(..) | EntryPoint::Reaper(_) => unreachable!("single-row call"),
-        };
-        if !expected {
-            clauses.push(Clause::WrongRejection);
+        return;
+    }
+    let CallOutcome::Failed(error) = result else {
+        return;
+    };
+    let scope = evidence.scope();
+    let ObservedError::Query(query) = error else {
+        clauses.push(Clause::WrongRejection);
+        return;
+    };
+    use runledger_postgres::{QueryErrorCategory as Category, QueryErrorKind as Kind};
+    let expected = match query.code {
+        LEASE_DECODE_CODE | "job.invalid_stage" => {
+            required.iter().any(|fault| fault.matches_error(error))
         }
+        "job.lease_owner_mismatch" => {
+            let expected_scope = match scope {
+                RowScope::NotEligible(
+                    Ineligibility::OwnerMismatch | Ineligibility::LeaseExpired,
+                ) => true,
+                RowScope::OutOfScope | RowScope::NotEligible(Ineligibility::PriorIdentity) => {
+                    evidence.entry == EntryPoint::Heartbeat
+                }
+                _ => false,
+            };
+            expected_scope && query.fixed(Category::Forbidden, Kind::JobLeaseOwnerMismatch)
+        }
+        "job.unstarted_claim_release_not_applicable"
+            if evidence.entry == EntryPoint::ReleaseUnstarted =>
+        {
+            query.fixed(
+                Category::Validation,
+                Kind::JobUnstartedClaimReleaseNotApplicable,
+            ) && matches!(
+                scope,
+                RowScope::OutOfScope
+                    | RowScope::NotEligible(
+                        Ineligibility::StartedOrDirectAttempt
+                            | Ineligibility::PriorIdentity
+                            | Ineligibility::LeaseExpired
+                    )
+            )
+        }
+        "job.attempt_budget_exceeded" | "job.attempt_budget_exhausted"
+            if evidence.entry == EntryPoint::Heartbeat =>
+        {
+            scope == RowScope::NotEligible(Ineligibility::AttemptAboveBudget)
+        }
+        _ => {
+            evidence.entry == EntryPoint::Heartbeat
+                && spec.attempt == 0
+                && query.rejected_zero_attempt_event()
+        }
+    };
+    if !expected {
+        clauses.push(Clause::WrongRejection);
     }
 }
 
-pub fn evaluate(evidence: &Evidence<'_>) -> (Verdict, Reporting) {
-    let reporting = reporting(evidence.invocation, evidence.rows.odd());
-    let mut clauses = call_clauses(evidence.invocation, evidence.rows);
-    check_reports(evidence, &reporting, &mut clauses);
-    let odd = match (evidence.pre, evidence.post, evidence.delta) {
-        (ReadBack::Panicked(_), _, _) | (_, ReadBack::Panicked(_), _) => {
-            Err(Clause::ReadPathPanicked)
+fn odd_clause(evidence: &Evidence<'_>, reporting: &Reporting) -> Result<PassClause, Clause> {
+    if matches!(evidence.pre, ReadBack::Panicked(_))
+        || matches!(evidence.post, ReadBack::Panicked(_))
+    {
+        return Err(Clause::ReadPathPanicked);
+    }
+    if *evidence.delta == RowDelta::Vanished {
+        return Err(Clause::RowVanished);
+    }
+    if matches!(evidence.delta, RowDelta::Changed(_)) {
+        match evidence.scope() {
+            RowScope::OutOfScope => return Err(Clause::MutatedOutOfScope),
+            RowScope::NotEligible(Ineligibility::AttemptAboveBudget) if matches!(evidence.post, ReadBack::Decodes {status: JobStatus::Leased, attempt, max_attempts,..} if attempt > max_attempts) =>
+            {
+                return Err(Clause::LeasedAttemptAboveMax);
+            }
+            RowScope::NotEligible(_) => return Err(Clause::MutatedNotEligible),
+            RowScope::Candidate => {}
         }
-        (_, _, RowDelta::Vanished) => Err(Clause::RowVanished),
-        (_, _, RowDelta::Changed(_)) => changed_clause(evidence, &reporting),
-        (_, _, RowDelta::Unchanged) => unchanged_clause(evidence, &reporting),
+    }
+    match (evidence.invocation, reporting) {
+        (Invocation::Claim(calls), _) if !ClaimRejection::expected(evidence.spec).is_empty() => {
+            if evidence.spec.attempt >= evidence.spec.max_attempts
+                && matches!(evidence.post, ReadBack::Decodes {status: JobStatus::Leased, attempt, max_attempts, ..} if attempt > max_attempts)
+            {
+                return Err(Clause::LeasedAttemptAboveMax);
+            }
+            transitions::rejected_claim(evidence, calls)
+        }
+        (Invocation::Reaper { retry_delay_ms, .. }, Reporting::Reported(reports)) => {
+            transitions::reaper(evidence, reports, *retry_delay_ms)
+        }
+        (Invocation::Reaper { .. }, Reporting::Unreported)
+            if matches!(evidence.delta, RowDelta::Changed(_)) =>
+        {
+            Err(Clause::WrongReapTransition)
+        }
+        _ if *evidence.delta == RowDelta::Unchanged => unchanged_clause(evidence, reporting),
+        _ => changed_clause(evidence),
+    }
+}
+
+pub fn evaluate(evidence: &Evidence<'_>, companion: Option<&Evidence<'_>>) -> (Verdict, Reporting) {
+    let reporting = reporting(evidence);
+    let mut clauses = super::batch::call_clauses(evidence, companion);
+    if let Invocation::Claim(calls) = evidence.invocation
+        && !transitions::claim_matches_return(evidence, calls)
+    {
+        clauses.push(Clause::WrongClaimTransition);
+    }
+    let expected_post = match (evidence.entry, evidence.delta) {
+        (_, RowDelta::Unchanged) => Some(*evidence.spec),
+        (EntryPoint::Heartbeat, RowDelta::Changed(_)) => Some(RowSpec {
+            last_heartbeat_at: super::domain::TimestampClass::Renewed,
+            lease_expires_at: super::domain::TimestampClass::Future,
+            ..*evidence.spec
+        }),
+        _ => None,
     };
+    if !evidence.spec.expects_read(evidence.pre)
+        || expected_post.is_some_and(|shape| !shape.expects_read(evidence.post))
+        || matches!(evidence.post, ReadBack::Inconsistent)
+    {
+        clauses.push(Clause::WrongSeedRead);
+    }
+    if matches!(
+        evidence.invocation,
+        Invocation::Single(CallOutcome::Failed(_))
+    ) && *evidence.delta != RowDelta::Unchanged
+    {
+        clauses.push(Clause::MutatedThenErr);
+    }
+    if matches!(evidence.delta, RowDelta::Changed(_)) {
+        match evidence.entry {
+            EntryPoint::Heartbeat if !transitions::renewal_writes(evidence) => {
+                clauses.push(Clause::WrongHeartbeatTransition)
+            }
+            EntryPoint::ReleaseUnstarted if !transitions::worker_release(evidence) => {
+                clauses.push(Clause::WrongReleaseTransition)
+            }
+            _ => {}
+        }
+    }
+    check_single_rejection(evidence, &mut clauses);
+    let odd = odd_clause(evidence, &reporting);
     let verdict = match (odd, clauses.is_empty()) {
         (Ok(pass), true) => Verdict::Pass(pass),
         (Ok(_), false) => Verdict::Violation(clauses),
