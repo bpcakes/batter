@@ -302,9 +302,16 @@ impl PreparedRequest {
     /// the exchange ([`DecidedExchange::NotAsked`]). Once setup has
     /// succeeded, `decide` is invoked with the exchange deadline, `deadline`
     /// minus [`crate::RESERVE`], and its future is polled inside this
-    /// exchange future, never spawned. The idle connection is driven
-    /// alongside it, so a peer close or bytes sent before any request are seen
-    /// before handoff; no request byte can be written while it decides.
+    /// exchange future, never spawned. No request byte can be written while it
+    /// decides. The idle connection is driven alongside it, so a peer close,
+    /// bytes the peer sent before any request or a connection failure that the
+    /// runtime has delivered to the exchange before the poll that produces the
+    /// verdict is seen, and an allowed request is then not handed off. The
+    /// runtime reads a socket only after its I/O driver reports it ready, so an
+    /// end that has not been delivered by then is not seen: the request is
+    /// handed off, and what follows is ordinary post-handoff evidence,
+    /// `Unknown`, or `Responded` when bytes the peer sent early are read as the
+    /// response.
     ///
     /// - A decision still pending when the exchange deadline passes is
     ///   dropped: [`DecidedExchange::Undecided`].
@@ -312,8 +319,8 @@ impl PreparedRequest {
     ///   in the same poll: [`DecidedExchange::Refused`], or
     ///   [`DecidedExchange::AllowedUnsent`] with the allow value.
     /// - After an allow verdict only synchronous checks run before the handoff:
-    ///   the exchange deadline, then whether the connection ended. There is no
-    ///   await between the verdict and the handoff.
+    ///   the exchange deadline, then whether the connection was seen to end.
+    ///   There is no await between the verdict and the handoff.
     /// - After handoff, the exchange behaves exactly as `send`:
     ///   [`DecidedExchange::Handed`] carries the allow value and the same
     ///   `Unknown` or `Responded` evidence.

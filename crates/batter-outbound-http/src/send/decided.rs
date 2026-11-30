@@ -102,9 +102,12 @@ where
 
 /// Poll the decision inside this future while driving the idle connection.
 ///
-/// Each poll observes the connection first, so a peer close or bytes sent
-/// before any request are recorded before a verdict in the same poll can reach
-/// the handoff. A completed decision then wins over a stop that is ready in the
+/// Each poll drives the connection first, so a peer close, bytes sent before
+/// any request or a failure that the runtime has already delivered to this
+/// task is recorded before a verdict in the same poll can reach the handoff.
+/// The connection reads a socket only after the I/O driver reported it ready,
+/// so an end not yet delivered is not seen. A completed decision then wins over
+/// a stop that is ready in the
 /// same poll; while it is pending, cancellation wins over the timer. An
 /// interrupted decision future is dropped when this returns.
 async fn ask<A, R, C, D>(

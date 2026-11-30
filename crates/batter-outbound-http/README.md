@@ -231,14 +231,18 @@ timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
    context with that deadline under the caller's cancellation, cancelled when
    the decision returns or is dropped.
 2. The decision future is polled inside the exchange future, never spawned.
-   Each poll observes the idle connection first, so a peer close or bytes sent
-   before any request are recorded, then the decision, then cancellation,
-   then the timer. A completed decision is always reported, even when a stop
-   is ready in the same poll. A decision still pending at cancellation or the
-   exchange deadline is dropped.
+   Each poll drives the idle connection first, then the decision, then
+   cancellation, then the timer. A peer close, bytes sent before any request
+   or a connection failure that the runtime has delivered to the exchange is
+   therefore recorded before a verdict in the same poll. A completed decision
+   is always reported, even when a stop is ready in the same poll. A decision
+   still pending at cancellation or the exchange deadline is dropped. With the
+   `operation` form, the child's deadline is the exchange deadline, so a
+   decision waiting on its own deadline can end either as its verdict or as
+   `Undecided`; neither sends.
 3. After `Allow`, only synchronous checks precede `send_request`: the clock and
-   cancellation gate, then whether the connection ended. No await separates the
-   verdict from the handoff.
+   cancellation gate, then whether the connection was seen to end. No await
+   separates the verdict from the handoff.
 4. After handoff the exchange behaves exactly as `send`.
 
 | Outcome | Reasons and `label()` | What this attempt established |
@@ -255,18 +259,26 @@ for every outcome except `Handed`. That proof rests on the owned fact that
 which it holds carries evidence that is opaque, not `Clone` and produced only
 by this package: `NotAsked` holds `NotStarted` or `NotDispatched`, and
 `Undecided`, `Refused` and `AllowedUnsent` are their own evidence types. A
-wrapper therefore cannot fabricate an unsent outcome, even from a refusal value
-of its own; `compile_fail` doctests reject hand-built evidence, the bare
-refusal value and a variant holding another state's evidence. `Debug` never
-formats `a`, `r`, URLs, headers or bodies.
+wrapper therefore cannot create unsent evidence, even from a refusal value of
+its own; `compile_fail` doctests reject hand-built evidence, the bare refusal
+value and a variant holding another state's evidence. The evidence is not tied
+to the exchange that produced it or to the value beside it: code that holds a
+genuine outcome can move its evidence, once, into another outcome value, as
+with `NotStarted` and `NotDispatched` in `Exchange`. Report each exchange's own
+outcome. `Debug` never formats `a`, `r`, URLs, headers or bodies.
+
+The exchange sees only what the runtime has delivered: Tokio reads a socket
+after its I/O driver reports it ready. A peer close or early bytes not yet
+delivered when the verdict's poll runs are not seen, nor is anything that
+happens later. The allowed request is then handed off, and what follows is
+ordinary post-handoff evidence: `Unknown`, or `Responded` when bytes the peer
+sent early are read as the response.
 
 The gate owns only where the decision runs. What it checks, anything it
 changed before an `Undecided`, dispatch fences and reconciliation stay with the
 application. The decision has no budget of its own: setup, the decision and
-the response share the exchange deadline. A peer that closes after the last
-check and before the request is written still leaves a handed-off request,
-conservatively `Unknown`. Plain `send` and `send_in` remain for exchanges
-that carry no decision.
+the response share the exchange deadline. Plain `send` and `send_in` remain
+for exchanges that carry no decision.
 
 ## Response-body storage
 
@@ -318,8 +330,8 @@ one release-build measurement.
   are sensitive. A query still reaches the provider and intermediaries.
 - A decision poll that blocks delays the exchange like any other poll; the
   exchange can drop a pending decision but cannot stop work it spawned or a
-  remote effect it started. A verdict returned after the deadline is
-  `AllowedUnsent`.
+  remote effect it started. An allow verdict returned after the deadline is
+  `AllowedUnsent`; a late refusal is `Refused`.
 - The package adds no instrumentation. `Exchange::label()` provides twelve
   fixed labels and `DecidedExchange::label()` eighteen.
   rustls-platform-verifier can log certificate failures and names; rustls can

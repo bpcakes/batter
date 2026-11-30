@@ -411,6 +411,36 @@ async fn a_connection_that_ended_while_deciding_is_unsent_not_unknown() {
     }
 }
 
+/// After an allow verdict the gate is checked before the connection, so when
+/// the exchange has stopped and the connection has ended, the stop is reported.
+#[tokio::test(start_paused = true)]
+async fn a_stop_is_reported_before_an_ended_connection_after_an_allow_verdict() {
+    for stop in [Stop::Deadline, Stop::Cancellation] {
+        let (answer, answers) = oneshot::channel();
+        deciding!(answered_by(answers) => exchange, cancel, mut peer);
+        assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
+        peer.shutdown().await.unwrap();
+        answer.send(Verdict::Allow(GRANT)).unwrap();
+        match stop {
+            Stop::Deadline => advance(BUDGET).await,
+            Stop::Cancellation => cancel.store(true, Ordering::SeqCst),
+        }
+        // The connection's end is observed first in this poll, then the verdict.
+        let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
+            panic!("{stop:?}: the verdict did not end the exchange");
+        };
+        let expected = match stop {
+            Stop::Deadline => UnsentReason::DeadlineTooClose,
+            Stop::Cancellation => UnsentReason::Cancelled,
+        };
+        assert!(
+            matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == expected),
+            "{stop:?}: {outcome:?}"
+        );
+        assert!(written(peer).await.is_empty(), "{stop:?}: wrote");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn dropping_the_exchange_while_deciding_drops_the_decision_and_the_connection() {
     let (dropped, decide) = stalled();

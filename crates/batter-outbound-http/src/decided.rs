@@ -61,9 +61,12 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 /// variant for which [`DecidedExchange::proves_unsent`] holds carries evidence
 /// that only this package constructs and that is not `Clone`: `NotAsked`'s
 /// [`NotStarted`] or [`NotDispatched`], [`Undecided`], [`Refused`] and
-/// [`AllowedUnsent`]. Code that wraps an exchange therefore cannot turn an
-/// interruption, or a value of its own, into proof that a request was unsent,
-/// and no variant can hold evidence of another state:
+/// [`AllowedUnsent`]. Code that wraps an exchange therefore cannot create
+/// unsent proof from an interruption or from a value of its own, and no
+/// variant can hold evidence of another state. The evidence is not tied to the
+/// exchange that produced it or to the application value beside it: code that
+/// holds a genuine outcome can move its evidence, once, into another outcome
+/// value, as it can with `Exchange`'s `NotStarted` and `NotDispatched`.
 ///
 /// ```compile_fail,E0451
 /// use batter_outbound_http::{DecidedExchange, StartRefusal, Undecided};
@@ -99,11 +102,11 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 ///     DecidedExchange::NotAsked(Exchange::Unknown(UnknownReason::Transport));
 /// ```
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0308
 /// use batter_outbound_http::{DecidedExchange, Handed, NotAsked};
 /// // A handed-off outcome cannot carry unsent evidence.
 /// fn relabel(evidence: NotAsked) -> DecidedExchange<(), ()> {
-///     DecidedExchange::Handed((), Handed::NotAsked(evidence))
+///     DecidedExchange::Handed((), Handed::Unknown(evidence))
 /// }
 /// ```
 ///
@@ -313,10 +316,11 @@ impl Undecided {
     }
 }
 
-/// Evidence that the decision refused, so nothing was handed off. The refusal
-/// value is the application's, the first field of
-/// [`DecidedExchange::Refused`]; this second field is what proves the refusal
-/// came from a decision this package asked.
+/// Evidence that a decision this package asked refused, so nothing was handed
+/// off. The refusal value is the application's, the first field of
+/// [`DecidedExchange::Refused`]; this second field is the part no caller can
+/// construct. Like the other evidence, it is not tied to its exchange or to
+/// the value beside it; see [`DecidedExchange`].
 ///
 /// Only this package constructs it, and it is not `Clone`. `Debug` shows only
 /// its name.
@@ -405,8 +409,9 @@ pub enum UnsentReason {
     /// The operation context had been cancelled when the verdict arrived
     /// (`operation` feature).
     Cancelled,
-    /// The connection had ended before the verdict arrived: the peer closed it
-    /// or sent bytes before any request, or it failed.
+    /// The exchange had seen the connection end before the verdict: the
+    /// runtime had delivered the peer's close, bytes the peer sent before any
+    /// request, or a connection failure.
     ConnectionEnded,
 }
 

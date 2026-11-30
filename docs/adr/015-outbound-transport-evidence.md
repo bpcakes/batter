@@ -243,16 +243,21 @@ gives each stop point its own variant, so the consumer's attribution comes
 from the library. Its unsent proof is the owned fact that `send_request` was
 never called; no hyper error, `try_send_request` returned request or
 `is_closed` result grants it. Every unsent variant, the refusal included,
-carries evidence only this package constructs, so no wrapper can fabricate one. The decision shares the exchange deadline and
-has no budget of its own. The context form passes a child context bounded by
-that deadline under the caller's cancellation, so the decision's own
-operations need no reserve arithmetic.
+carries evidence only this package constructs, so no wrapper can create one;
+like `Exchange`'s, that evidence is not tied to its exchange or to the value
+beside it. The decision shares the exchange deadline and has no budget of its
+own. The context form passes a child context bounded by that deadline under
+the caller's cancellation, so the decision's own operations need no reserve
+arithmetic.
 
 The gate owns only where the decision runs. What the decision checks and
 anything it changes, provider meaning, replay, idempotency keys, dispatch
 fences and reconciliation stay application-owned, and a decision that was
 dropped while pending may already have acted. Plain `send` and `send_in`,
 `Exchange` and its twelve labels are unchanged; the new API is additive, so
-no hard cut, `Migration:` note or shim applies. A peer can still close after
-the last check and before the request is written; that request is handed off
-and stays conservatively `Unknown`.
+no hard cut, `Migration:` note or shim applies. The exchange sees a peer's
+close or early bytes only once the runtime has delivered them, before the poll
+that produces the verdict; Tokio reads a socket only after its I/O driver
+reports it ready. An end not yet delivered, or one after that poll, is not
+seen: the allowed request is handed off and the outcome is post-handoff
+evidence, `Unknown` or `Responded` when early bytes are read as the response.

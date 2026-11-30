@@ -145,13 +145,15 @@
 //! 1. Entry checks and connection setup are those of `send`. The decision is
 //!    invoked only after setup succeeds, with the exchange deadline.
 //! 2. Its future is polled inside the exchange future, never spawned. Each poll
-//!    observes the idle connection first, so a peer close or bytes sent before
-//!    any request are recorded, then the decision, then cancellation, then the
-//!    timer. A completed decision is always reported, even when a stop is ready
-//!    in the same poll; a decision still pending at a stop is dropped.
+//!    drives the idle connection first, then the decision, then cancellation,
+//!    then the timer. A peer close, bytes sent before any request or a
+//!    connection failure that the runtime has delivered to the exchange is
+//!    therefore recorded before a verdict in the same poll. A completed
+//!    decision is always reported, even when a stop is ready in the same poll;
+//!    a decision still pending at a stop is dropped.
 //! 3. After an allow verdict only synchronous checks precede `send_request`:
-//!    the clock and cancellation gate, then whether the connection ended. No
-//!    await separates the verdict from the handoff.
+//!    the clock and cancellation gate, then whether the connection was seen to
+//!    end. No await separates the verdict from the handoff.
 //! 4. After handoff the exchange behaves exactly as `send`.
 //!
 //! | Outcome | The decision | What this attempt established |
@@ -165,14 +167,20 @@
 //! [`DecidedExchange::proves_unsent`] holds for every outcome except
 //! `Handed`. Unsent evidence rests on the owned fact that `send_request` was
 //! never called, not on any hyper error, and each of those outcomes carries
-//! evidence that only this package constructs, so a wrapper cannot fabricate
-//! one, not even [`DecidedExchange::Refused`]. The gate owns only where the decision
-//! runs: what it checks, anything it changes before an `Undecided`, dispatch
-//! fences and reconciliation stay with the application. The decision has no
-//! budget of its own, so setup, the decision and the response share the
-//! exchange deadline. A peer that closes after the last check and before the
-//! request is written still leaves a handed-off request, conservatively
-//! `Unknown`.
+//! evidence that only this package constructs, so a wrapper cannot create
+//! one, not even [`DecidedExchange::Refused`]. That evidence is not tied to its
+//! exchange or to the application value beside it; see [`DecidedExchange`].
+//! The gate owns only where the decision runs: what it checks, anything it
+//! changes before an `Undecided`, dispatch fences and reconciliation stay with
+//! the application. The decision has no budget of its own, so setup, the
+//! decision and the response share the exchange deadline.
+//!
+//! The exchange sees only what the runtime has delivered: Tokio reads a socket
+//! after its I/O driver reports it ready. A peer close or early bytes not yet
+//! delivered when the verdict's poll runs are not seen, and neither is
+//! anything that happens after it. The allowed request is then handed off, and
+//! what follows is ordinary post-handoff evidence: `Unknown`, or `Responded`
+//! when bytes the peer sent early are read as the response.
 //!
 //! # Response-body storage
 //!
@@ -225,8 +233,8 @@
 //!   are sensitive. A query still reaches the provider and intermediaries.
 //! - A decision poll that blocks delays the exchange like any other poll; the
 //!   exchange can drop a pending decision but cannot stop work it spawned or a
-//!   remote effect it started. A verdict returned after the deadline is
-//!   `AllowedUnsent`.
+//!   remote effect it started. An allow verdict returned after the deadline is
+//!   `AllowedUnsent`; a late refusal is `Refused`.
 //! - The package adds no instrumentation. `Exchange::label()` provides twelve
 //!   fixed labels and `DecidedExchange::label()` eighteen.
 //!   rustls-platform-verifier can log certificate failures and names; rustls can

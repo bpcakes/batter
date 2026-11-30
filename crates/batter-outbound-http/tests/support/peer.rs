@@ -37,6 +37,8 @@ pub enum Step {
     Pause(Duration),
     /// Keep the connection open until the client closes it.
     Hold,
+    /// End the sending side (FIN) and keep reading in the next steps.
+    Shutdown,
     /// Close abortively: a zero linger turns the close into a TCP reset.
     Reset,
 }
@@ -52,6 +54,8 @@ struct State {
     /// Connections whose script ended and whose stream the peer has dropped.
     closed: usize,
     requests: Vec<Recorded>,
+    /// Bytes of a request the client began and then abandoned by closing.
+    partial: Vec<Vec<u8>>,
     sniffed: Vec<Vec<u8>>,
     writes: usize,
 }
@@ -99,6 +103,12 @@ impl Peer {
         self.state.borrow().requests.clone()
     }
 
+    /// Request bytes that arrived without completing a request before the
+    /// client closed.
+    pub fn partial(&self) -> Vec<Vec<u8>> {
+        self.state.borrow().partial.clone()
+    }
+
     pub fn sniffed(&self) -> Vec<Vec<u8>> {
         self.state.borrow().sniffed.clone()
     }
@@ -123,7 +133,8 @@ impl Peer {
         self.wait(|state| state.sniffed.len() >= count).await;
     }
 
-    /// Wait until at least `count` write steps completed.
+    /// Wait until at least `count` write steps completed. A `Shutdown` step,
+    /// which sends a FIN, counts as one.
     pub async fn wait_writes(&self, count: usize) {
         self.wait(|state| state.writes >= count).await;
     }
@@ -182,7 +193,12 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sen
         match step {
             Step::Read => match read_request(&mut stream, &mut received).await {
                 Some(request) => state.send_modify(|state| state.requests.push(request)),
-                None => return,
+                None => {
+                    if !received.is_empty() {
+                        state.send_modify(|state| state.partial.push(received.clone()));
+                    }
+                    return;
+                }
             },
             Step::Sniff => {
                 let mut first = vec![0; 16 * 1024];
@@ -201,6 +217,12 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, state: &watch::Sen
                 let mut sink = [0; 1024];
                 while matches!(stream.read(&mut sink).await, Ok(read) if read > 0) {}
                 return;
+            }
+            Step::Shutdown => {
+                if stream.shutdown().await.is_err() {
+                    return;
+                }
+                state.send_modify(|state| state.writes += 1);
             }
             Step::Reset => {
                 stream.set_zero_linger().expect("zero linger");

@@ -19,7 +19,9 @@ contracts, capability facts and validation history.
   (`NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`, `Handed`) and
   eighteen stable labels. Every variant whose `proves_unsent()` holds carries
   package-constructed, non-Clone evidence, `Refused(r, Refused)` included, so
-  a wrapper cannot fabricate one. New public items `Verdict`,
+  a wrapper cannot create one; as with `Exchange`, that evidence is not tied
+  to its exchange. A peer's close is seen before handoff only once the runtime
+  has delivered it. New public items `Verdict`,
   `DecidedExchange`, `NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`,
   `UnsentReason` and `Handed` are also reachable through
   `batter::outbound_http`. `Exchange`, its evidence and twelve labels, and

@@ -1140,10 +1140,22 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
    no caller can create. The first version shipped `Refused(R)` holding only
    the application's value; review found that any wrapper could build it and
    get `proves_unsent() == true`, and it became `Refused(R, Refused)` in the
-   same pull request, before any release. `compile_fail` doctests reject forged `Undecided`, `Refused` and
-   `AllowedUnsent` evidence, the bare `Refused(r)` shape, `NotAsked` holding an
-   `Exchange`, `Handed` holding unsent evidence, and cloning `AllowedUnsent` or
-   `Refused`.
+   same pull request, before any release. `compile_fail` doctests reject
+   forged `Undecided`, `Refused` and `AllowedUnsent` evidence, the bare
+   `Refused(r)` shape, `NotAsked` holding an `Exchange`, `Handed::Unknown`
+   holding unsent evidence, and cloning `AllowedUnsent` or `Refused`. Stable
+   rustdoc does not check a `compile_fail` block's error code, so each block
+   was also compiled with rustc 1.100.0 and failed with the code it names.
+
+   Evidence is not bound to its exchange or to the application value beside
+   it. Binding was assessed and not adopted. Making each unsent variant opaque
+   as a whole would stop evidence being re-wrapped with another value, but not
+   a wrapper returning one exchange's whole outcome for another, because
+   exchanges carry no identity; binding to an exchange would need a generative
+   brand in every consumer signature. What the types enforce is that unsent
+   evidence cannot be created or duplicated, as for `Exchange`; the docs scope
+   the claim to that, and moving evidence between outcomes remains the
+   application's own misreporting.
 2. Ordering is library-owned: entry, setup, decision, synchronous checks,
    handoff. The caller cannot place an await between the verdict and
    `send_request`. The plain form passes the exchange deadline with `RESERVE`
@@ -1161,9 +1173,11 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
    remain for exchanges without a decision; they are not a weaker form of this
    composition.
 5. What the decision checks, the side effects of a decision dropped as
-   `Undecided`, fences, replay and reconciliation are application policy. A peer
-   that closes after the last check leaves a handed-off request that stays
-   conservatively `Unknown`. Work the decision spawned is unsupervised.
+   `Undecided`, fences, replay and reconciliation are application policy. The
+   exchange sees a peer's end only once the runtime has delivered it before
+   the verdict's poll; an undelivered or later end leaves a handed-off request,
+   `Unknown` or `Responded` when early bytes are read as the response. Work the
+   decision spawned is unsupervised.
 
 Residual misuses still compile and are documented rather than prevented:
 application code can still run a check before plain `send`, the replaced
@@ -1171,14 +1185,17 @@ pattern, named in the facade's canonical table; an outer `timeout` or `select!`
 can drop a decided exchange and lose its outcome, which must be treated as
 possibly handed off; a decision that ignores its deadline is dropped only at the
 exchange deadline, and a blocking decision poll cannot be preempted; genuine
-`NotStarted`/`NotDispatched` evidence from another exchange can be moved into
-`NotAsked`, as for `Exchange`, but never duplicated.
+evidence from another exchange (`NotStarted`/`NotDispatched`, `Undecided`,
+`Refused`, `AllowedUnsent`) can be moved into another outcome value, as for
+`Exchange`, but never created or duplicated.
 
 Private tests over the production gate, guarded writer and driver, and loopback
-integration suites, cover every variant. Eight behavioural guards were removed
-in turn and the matching tests failed ([references](../../references.md#outbound-decision-gate-2026-11-30)).
-Making `Refused`'s private field public, or deriving `Clone` for it, made the
-matching `compile_fail` doctest compile.
+integration suites, cover every variant. Ten behavioural guards were removed
+in turn and the matching tests failed ([references](../../references.md#outbound-decision-gate-2026-11-30)),
+including the post-verdict check order and the context form's cancellation
+probe, which an independent review found unpinned. Making `Refused`'s private
+field public, or deriving `Clone` for it, made the matching `compile_fail`
+doctest compile.
 Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
 addition is not a hard cut: `Exchange`, its twelve labels and plain
 `send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built

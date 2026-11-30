@@ -497,14 +497,25 @@ the exchange, after connection setup and immediately before handoff
 only after setup succeeds. It receives the exchange deadline, or for the
 context form a child context with that deadline under the caller's
 cancellation, cancelled when the decision returns or is dropped. Its future is
-polled inside the exchange future, never spawned. Each poll observes the idle
+polled inside the exchange future, never spawned. Each poll drives the idle
 connection first, then the decision, then cancellation, then the timer, so a
 completed decision is always reported, even with a stop ready in the same
-poll, and a decision still pending at a stop is dropped. After an allow verdict
-only synchronous checks precede `send_request`: the clock and cancellation
-gate, then whether the connection future completed. After handoff the exchange
-is `send`'s. The gate owns only this placement; what the decision checks or
-changes, dispatch fences and reconciliation stay with the application.
+poll, and a decision still pending at a stop is dropped. With the context form
+the decision's deadline is the exchange's, so a decision waiting on it ends as
+its own verdict or as `Undecided`, whichever the exchange sees first. After an
+allow verdict only synchronous checks precede `send_request`: the clock and
+cancellation gate, then whether the connection future completed. After
+handoff the exchange is `send`'s. The gate owns only this placement; what the
+decision checks or changes, dispatch fences and reconciliation stay with the
+application.
+
+The connection's end is seen only as far as the runtime has delivered it.
+Tokio reads a socket after its I/O driver reports it ready, so a peer close,
+bytes sent before any request or a failure is recorded only when it was
+delivered to the exchange before the poll that produced the verdict. A later
+or undelivered end is not seen: the allowed request is handed off and what
+follows is ordinary post-handoff evidence, `Unknown`, or `Responded` when bytes
+the peer sent early are read as the response.
 
 | `DecidedExchange` | Evidence |
 | --- | --- |
@@ -519,9 +530,11 @@ changes, dispatch fences and reconciliation stay with the application.
 that `send_request` was never called, never from a hyper error. Each of those
 variants carries opaque, non-Clone, package-constructed evidence (`NotStarted`
 or `NotDispatched`, `Undecided`, `Refused`, `AllowedUnsent`), so a wrapper
-cannot fabricate one, not even from a refusal value of its own, and no variant
-can hold another state's evidence. `Exchange` and its twelve labels are
-unchanged.
+cannot create one, not even from a refusal value of its own, and no variant
+can hold another state's evidence. The evidence is not tied to its exchange or
+to the application value beside it: code holding a genuine outcome can move
+its evidence, once, into another outcome value, as with `Exchange`.
+`Exchange` and its twelve labels are unchanged.
 
 Executable evidence lives in the package's preparation, before-head, body,
 operation, wire, redaction, ClientHello and Linux trust-store targets, and the
@@ -566,17 +579,25 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   or at cancellation is dropped and `Undecided`, and cancellation wins a tie.
   A verdict ready in the same poll as a stop is `Refused` or `AllowedUnsent`.
   An allow verdict whose own poll outlasts the deadline never hands off, with an
-  on-time control that does. A peer close or an unsolicited response while
-  deciding is `AllowedUnsent(ConnectionEnded)`, also when it is ready in the
-  same poll as the verdict. Dropping the exchange drops the decision and the
-  connection, and nothing but the exchange polls the decision. Removing each of
-  six guards in turn failed the matching tests
+  on-time control that does. Over that I/O, which delivers a peer's close or
+  unsolicited response at once, either is `AllowedUnsent(ConnectionEnded)`,
+  also when it is ready in the same poll as the verdict. With an allow verdict,
+  a stop and an ended connection together, the stop is reported. Dropping the
+  exchange drops the decision and the connection, and nothing but the exchange
+  polls the decision. Removing each of seven guards in turn failed the
+  matching tests
   ([references](references.md#outbound-decision-gate-2026-11-30)).
 - `tests/decided.rs` and `tests/decided_operation.rs` show against the loopback
   peer that entry refusal, a refused connection and a stalled TLS handshake
   never invoke the decision, that an allowed request is sent once with its
   response kept, the decision context's deadline, cancellation and scope, that
-  both forms run on spawned tasks, and that a decision panic propagates.
+  an allow verdict returned after observed cancellation is not handed off,
+  that both forms run on spawned tasks, and that a decision panic propagates.
+  The peer also records a request abandoned part-way, so "no request" means no
+  request byte. A peer end racing the verdict never yields an unsent outcome
+  with request bytes at the peer; once the runtime has delivered the end, the
+  allowed request is `AllowedUnsent(ConnectionEnded)` (shown with a 100 ms
+  real-time pause before the verdict).
 
 The facade feature runner checks type identity and `send_in`, rejects imports
 without `outbound-http`, and checks that both the normal leaf graph and the
@@ -620,8 +641,9 @@ standalone no-default-features tests use no batter-core.
 - A decision runs inside the exchange's budget and stops only between its
   polls, so a blocking decision poll delays every outcome. The exchange drops
   a pending decision but cannot stop work it spawned or a remote effect it
-  started. A peer that closes after the last check and before the request is
-  written still leaves a handed-off request, conservatively `Unknown`.
+  started. A peer close or early bytes the runtime has not delivered before
+  the verdict's poll are not seen; the allowed request is handed off, and the
+  outcome can be `Unknown` or `Responded`.
 - No formatted value from this package includes URLs, queries, header values,
   bodies or a decision's values. Response accessors retain the actual headers
   and body; header values are sensitive. A query still reaches the provider and

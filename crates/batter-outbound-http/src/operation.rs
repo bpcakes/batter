@@ -94,6 +94,14 @@ impl PreparedRequest {
     /// decision that observes the cancellation and returns in the same poll is
     /// reported with its verdict, which can no longer be handed off:
     /// [`DecidedExchange::Refused`] or [`DecidedExchange::AllowedUnsent`].
+    ///
+    /// The child's deadline is the exchange deadline, so a decision that waits
+    /// on its own deadline meets the exchange's at the same instant. Either can
+    /// be seen first: the decision's verdict is reported when it returned in
+    /// that poll, as `Refused` or `AllowedUnsent`, and
+    /// [`DecidedExchange::Undecided`] with [`StartRefusal::DeadlineTooClose`]
+    /// when the exchange's timer was seen while the decision was still
+    /// pending. Neither hands the request off.
     /// After handoff, cancellation returns [`crate::UnknownReason::Cancelled`] or
     /// [`crate::BodyFailure::Cancelled`], as for `send_in`.
     ///

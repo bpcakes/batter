@@ -48,11 +48,31 @@ fn recorded(
     }
 }
 
-/// The exchange ended, the peer closed its side, and no request reached it.
+/// The exchange ended, the peer closed its side, and not one request byte
+/// reached it: no complete request and no abandoned partial one.
 async fn assert_no_request(peer: &Peer) {
     peer.wait_closed(1).await;
     assert_eq!(peer.connections(), 1);
     assert!(peer.requests().is_empty(), "{:?}", peer.requests());
+    assert!(peer.partial().is_empty(), "partial: {:?}", peer.partial());
+}
+
+/// The fixture behind `assert_no_request`: a request abandoned part-way is
+/// recorded, so "no request" means no request byte reached the peer.
+#[tokio::test]
+async fn the_peer_records_a_request_abandoned_part_way() {
+    use tokio::io::AsyncWriteExt;
+    let peer = Peer::start([Step::Read, Step::Hold]).await;
+    let mut raw = tokio::net::TcpStream::connect(peer.address())
+        .await
+        .unwrap();
+    let partial = b"POST /v1/effects HTTP/1.1\r\ncontent-length: 20\r\n\r\n{\"effect\":";
+    raw.write_all(partial).await.unwrap();
+    raw.shutdown().await.unwrap();
+    drop(raw);
+    peer.wait_closed(1).await;
+    assert!(peer.requests().is_empty());
+    assert_eq!(peer.partial(), [partial.to_vec()]);
 }
 
 #[tokio::test]
@@ -242,44 +262,76 @@ impl Drop for Alive {
     }
 }
 
-/// How the peer ends a connection that carries no request yet.
+/// How the peer ends a connection that carries no request yet. Either way it
+/// keeps reading, so a request written afterwards would reach it.
 #[derive(Clone, Copy, Debug)]
 enum Ending {
-    /// It closes at once.
+    /// It ends its sending side (FIN).
     Close,
-    /// It answers before any request, then waits for one.
+    /// It answers before any request.
     Unsolicited,
 }
 
 impl Ending {
     fn script(self) -> Vec<Step> {
         match self {
-            Self::Close => vec![],
+            Self::Close => vec![Step::Shutdown, Step::Read],
             Self::Unsolicited => vec![
                 write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"),
                 Step::Read,
             ],
         }
     }
+}
 
-    /// Wait until the peer has done it.
-    async fn observed(self, peer: &Peer) {
-        match self {
-            Self::Close => peer.wait_closed(1).await,
-            Self::Unsolicited => peer.wait_writes(1).await,
+/// The exchange sees only socket events the runtime has delivered to it, so
+/// a verdict that follows the peer's end with no pause can go either way. In
+/// every run, an outcome that claims unsent left no request byte at the peer,
+/// and any other outcome is a handoff.
+#[tokio::test]
+async fn a_peer_end_racing_the_verdict_never_claims_unsent_for_a_written_request() {
+    for ending in [Ending::Close, Ending::Unsolicited] {
+        for _ in 0..20 {
+            let peer = Peer::start(ending.script()).await;
+            let outcome = effect(&peer.client())
+                .send_decided(after(Duration::from_secs(2)), limit(1024), async |_| {
+                    peer.wait_writes(1).await;
+                    Verdict::<_, ()>::Allow("grant")
+                })
+                .await;
+            if outcome.proves_unsent() {
+                assert!(
+                    matches!(&outcome, DecidedExchange::AllowedUnsent("grant", unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
+                    "{ending:?}: {outcome:?}"
+                );
+                assert_no_request(&peer).await;
+            } else {
+                // Handed off: `Unknown`, or `Responded` when the peer's early
+                // answer is read as the response.
+                assert!(
+                    matches!(outcome, DecidedExchange::Handed("grant", _)),
+                    "{ending:?}: {outcome:?}"
+                );
+            }
         }
     }
 }
 
+/// The documented detection on a real socket: an end the runtime has
+/// delivered before the poll that produces the verdict is seen, and the
+/// allowed request is not handed off. The decision waits for the peer's end
+/// and then pauses 100 ms of real time so the runtime's I/O driver delivers
+/// it. This test relies on that pause; the race without it is the previous
+/// test, and the private decision tests show the delivered case over
+/// controlled I/O without any pause.
 #[tokio::test]
-async fn a_connection_the_peer_ended_while_deciding_is_allowed_but_unsent() {
+async fn a_peer_end_delivered_before_the_verdict_is_allowed_but_unsent() {
     for ending in [Ending::Close, Ending::Unsolicited] {
         let peer = Peer::start(ending.script()).await;
         let request = effect(&peer.client());
         let outcome = request
             .send_decided(after(Duration::from_secs(2)), limit(1024), async |_| {
-                ending.observed(&peer).await;
-                // Let the exchange read what arrived before the verdict.
+                peer.wait_writes(1).await;
                 tokio::time::sleep(millis(100)).await;
                 Verdict::<_, ()>::Allow("grant")
             })

@@ -207,14 +207,17 @@ items. These are source observations.
   want's `Giver::is_canceled` (`src/client/dispatch.rs`). It turns true only
   when the connection's request receiver is closed or dropped.
   `Client::recv_msg` closes it on a connection error with no request in flight
-  (`src/proto/h1/dispatch.rs`), dropping the `Connection` drops it, and want
-  0.3.1's `Taker::cancel` and `Drop` set the closed state (`src/lib.rs`). A
-  clean read close that `Conn::maybe_notify` observes completes the connection
-  with `Ok` without closing the receiver (`src/proto/h1/conn.rs`,
-  `Dispatcher::poll_inner`), so `is_closed` can stay false for a finished
-  connection that the exchange still owns. The exchange therefore records "the
-  connection ended" from its own observation that the `Connection` future
-  completed, and uses neither `is_closed` nor `poll_ready`.
+  (`src/proto/h1/dispatch.rs:723-747`), dropping the `Connection` drops it,
+  and want 0.3.1's `Taker::cancel` and `Drop` set the closed state
+  (`src/lib.rs`). For the connection the exchange holds, which has never
+  carried a request, a peer close and unsolicited bytes are both connection
+  errors (next bullet), so `is_closed` turns true in the same dispatcher poll
+  in which the `Connection` future completes with `Err`; an independent review
+  observed exactly that, before and after an idle poll. `is_closed` therefore
+  reports nothing earlier than the exchange's own observation. The exchange
+  still records "the connection ended" from that observation, the owned fact
+  that the `Connection` future completed, so its evidence does not depend on
+  hyper's channel state, and it uses neither `is_closed` nor `poll_ready`.
 - [poll_ready](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.poll_ready),
   `ready` and `is_ready` report want's `poll_want` and `is_wanting`: ready once
   the dispatcher has polled for a request, an error after the receiver closed.
@@ -229,26 +232,51 @@ items. These are source observations.
 - Polling a [Connection](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.Connection.html)
   with no request queued runs `Dispatcher::poll_loop`. The client's
   `can_read_head` is false while nothing was written, so
-  `poll_read_keep_alive` runs `require_empty_read`, which reads from the
-  transport. Any byte is an unexpected-message error, and end of stream on a
-  connection that never carried a request is an incomplete-message error,
-  because its keep-alive state starts busy; either completes the connection
-  future. `poll_write` asks the request receiver, finds nothing and writes no
-  head. `poll_flush` still calls the transport's flush with an empty buffer, and
-  after a clean read close `poll_shutdown` shuts the transport down. Those calls
-  go through the gated transport, so none can run after the exchange stops.
+  `poll_read_keep_alive` runs `require_empty_read` (`src/proto/h1/conn.rs:454-485`),
+  which reads from the transport. Any byte is an unexpected-message error, and
+  end of stream on a connection that never carried a request is an
+  incomplete-message error, because its keep-alive state starts busy. Either
+  goes through `poll_catch` (`src/proto/h1/dispatch.rs:123-141`) to
+  `Client::recv_msg`, which closes the request receiver, and the connection
+  future completes with `Err`; no shutdown is written on that path. A pending
+  read sets the buffer's read-blocked flag, so `Conn::maybe_notify`
+  (`conn.rs:517-562`) does not read again in the same loop. `poll_write` asks
+  the request receiver, finds nothing and writes no head, and `poll_flush`
+  calls the transport's flush with an empty buffer. Every write goes through
+  the gated transport. With real TLS 1.2 and 1.3 peers, an independent review
+  saw no ciphertext written while the exchange polled the idle connection,
+  including after a `close_notify`.
+- Tokio 1.54.1 reads a socket only after its I/O driver has reported it ready:
+  `Registration::poll_io` (`src/runtime/io/registration.rs:155-191`) waits for
+  readiness before it tries the read. A peer close or unsolicited bytes are
+  therefore seen only once the runtime has delivered that readiness to the
+  exchange's task. An independent review removed the 100 ms pause from the
+  checked-in peer-end test: 232 of 300 current-thread runs then handed the
+  request off and read the peer's early answer as `handed.responded`, and a
+  peer that sent FIN and kept reading got the request in 96 of 100 runs. With
+  a 20 ms pause before the verdict, all 100 runs were
+  `allowed_unsent.connection_ended`. No outcome claimed unsent with request
+  bytes at the peer. A synchronous socket check after the verdict was assessed
+  and not added: without `unsafe` it needs a second, duplicated file
+  descriptor per exchange; under TLS it could treat only an end with nothing
+  buffered ahead of it as ended, because post-handshake records such as
+  session tickets are legitimate readable bytes; and it would still leave the
+  window after the check, so the documented scope would not change.
 
 The private decision tests drive the production gate, guarded writer and
-driver over controlled I/O. Removing, in turn, the connection-first poll order,
-the idle-connection driving, the completed-decision precedence over a stop,
-cancellation's precedence over the timer, the post-verdict gate check and the
-post-verdict connection-ended check each failed the matching test; with the
+driver over controlled I/O, which delivers a peer's end at once. Removing, in
+turn, the connection-first poll order, the idle-connection driving, the
+completed-decision precedence over a stop, cancellation's precedence over the
+timer, the post-verdict gate check, the post-verdict connection-ended check
+and the order of those two checks each failed the matching test; with the
 ended check removed, the outcome came from hyper's "connection was not ready"
 path, which is why that path is not evidence. Invoking the decision before
 setup failed the integration tests for a refused connection and a stalled TLS
-handshake, and leaving the decision's child scope uncancelled failed the scope
-tests. All were restored. These runs were local on macOS arm64 and are recorded
-in `batter-0naj.1`.
+handshake; leaving the decision's child scope uncancelled failed the scope
+tests; and replacing the context form's cancellation probe with one that never
+reports cancellation failed the test of an allow verdict returned after
+observed cancellation. All were restored. These runs were local on macOS arm64
+and are recorded in `batter-0naj.1`.
 
 ## Capacity and blocking work (2026-11-11)
 

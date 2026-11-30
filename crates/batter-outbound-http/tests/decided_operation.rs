@@ -15,7 +15,7 @@ use batter_core::operation::{
 };
 use batter_outbound_http::{
     DecidedExchange, Handed, NotAsked, PreparedRequest, RESERVE, StartRefusal, UnknownReason,
-    Verdict, http::Method,
+    UnsentReason, Verdict, http::Method,
 };
 use peer::{Peer, Step, assert_within_reserve, limit, millis, write};
 use std::{
@@ -52,10 +52,12 @@ fn kept(slot: &Kept) -> OperationContext {
     slot.lock().unwrap().clone().expect("the decision ran")
 }
 
-/// The exchange ended, the peer closed its side, and no request reached it.
+/// The exchange ended, the peer closed its side, and not one request byte
+/// reached it: no complete request and no abandoned partial one.
 async fn assert_no_request(peer: &Peer) {
     peer.wait_closed(1).await;
     assert!(peer.requests().is_empty(), "{:?}", peer.requests());
+    assert!(peer.partial().is_empty(), "partial: {:?}", peer.partial());
 }
 
 #[tokio::test]
@@ -120,15 +122,18 @@ async fn the_decisions_own_run_stops_at_the_exchange_deadline() {
         })
         .await;
     assert_within_reserve(operation.context().deadline(), Instant::now());
-    // The decision stopped itself at the exchange deadline and returned in
-    // the poll that observed it, so its verdict is reported.
+    // The decision's own deadline and the exchange's are the same instant.
+    // If the decision observed it first, its verdict is reported; if the
+    // exchange's timer was seen while the decision was still pending, the
+    // decision was dropped. Both are documented, and neither sends.
     assert!(
         matches!(
-            outcome,
+            &outcome,
             DecidedExchange::Refused(Interruption::DeadlineExceeded, _)
-        ),
+        ) || matches!(&outcome, DecidedExchange::Undecided(undecided) if undecided.reason() == StartRefusal::DeadlineTooClose),
         "{outcome:?}"
     );
+    assert!(outcome.proves_unsent());
     assert_eq!(operation.context().check(), Ok(()));
     assert_no_request(&peer).await;
 }
@@ -157,8 +162,37 @@ async fn a_decision_that_observes_cancellation_is_reported_with_its_verdict() {
     assert_no_request(&peer).await;
 }
 
+/// The gate checks the caller's cancellation after the verdict, so an allow
+/// verdict returned after the decision saw the cancellation is not handed off.
 #[tokio::test]
-async fn cancellation_while_deciding_is_undecided_and_ends_the_decision_scope() {
+async fn an_allow_verdict_after_observed_cancellation_is_not_handed_off() {
+    let peer = Peer::start([Step::Read, Step::Hold]).await;
+    let request = effect(&peer);
+    let operation = owner(Duration::from_secs(5));
+    let (started, decision_started) = oneshot::channel();
+    let (outcome, ()) = tokio::join!(
+        request.send_decided_in(operation.context(), limit(1024), async move |decision| {
+            started.send(()).unwrap();
+            decision.cancelled().await;
+            Verdict::<_, ()>::Allow("grant")
+        }),
+        async {
+            decision_started.await.unwrap();
+            operation.cancel();
+        },
+    );
+    assert!(
+        matches!(&outcome, DecidedExchange::AllowedUnsent("grant", unsent) if unsent.reason() == UnsentReason::Cancelled),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.label(), "allowed_unsent.cancelled");
+    assert_no_request(&peer).await;
+}
+
+/// The decision's context observes the caller's cancellation. Its own scope
+/// ending is shown under stops that leave the caller's context alone.
+#[tokio::test]
+async fn cancellation_while_deciding_is_undecided_and_reaches_the_decision_context() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
     let request = effect(&peer);
     let operation = owner(Duration::from_secs(5));
@@ -182,6 +216,29 @@ async fn cancellation_while_deciding_is_undecided_and_ends_the_decision_scope() 
     );
     assert_eq!(outcome.label(), "undecided.cancelled");
     assert_eq!(kept(&slot).check(), Err(Interruption::Cancelled));
+    assert_no_request(&peer).await;
+}
+
+/// The exchange deadline drops a pending decision without cancelling the
+/// caller. The decision's scope is still cancelled, not merely expired.
+#[tokio::test]
+async fn the_decision_scope_is_cancelled_when_the_deadline_drops_the_decision() {
+    let peer = Peer::start([Step::Read, Step::Hold]).await;
+    let request = effect(&peer);
+    let operation = owner(millis(600));
+    let slot = Kept::default();
+    let keep = slot.clone();
+    let outcome = request
+        .send_decided_in(operation.context(), limit(1024), async move |decision| {
+            keep.lock().unwrap().replace(decision);
+            pending::<Verdict<(), ()>>().await
+        })
+        .await;
+    assert_eq!(outcome.label(), "undecided.deadline", "{outcome:?}");
+    // Past its deadline an uncancelled scope reports DeadlineExceeded;
+    // Cancelled shows the library ended it.
+    assert_eq!(kept(&slot).check(), Err(Interruption::Cancelled));
+    assert_ne!(operation.context().check(), Err(Interruption::Cancelled));
     assert_no_request(&peer).await;
 }
 

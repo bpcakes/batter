@@ -92,8 +92,11 @@ no await. Decided unsent proof rests only on `send_request` never being called;
 never derive it from `try_send_request`'s returned request, `is_closed`,
 `poll_ready` or a hyper error. Every variant for which `proves_unsent()` holds
 carries package-constructed, non-Clone evidence; never add one that holds only
-application values. The decision has no budget of its own. The gate owns only
-the decision's placement; what it checks stays application policy.
+application values, and do not claim the evidence is tied to its exchange.
+Describe peer-end detection only as far as the runtime has delivered the end
+before the verdict's poll; Tokio reads a socket only after readiness. The
+decision has no budget of its own. The gate owns only the decision's
+placement; what it checks stays application policy.
 
 Preserve one head/body deadline, bounded body buffering, status retention,
 sensitive header values and value-free formatting, including a decision's
