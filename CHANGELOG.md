@@ -98,7 +98,8 @@ contracts, capability facts and validation history.
   fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<T, Self::Error>) -> Self::Error;
   fn commit_unconfirmed(&self, output: T, cause: SqlxFailure) -> Self::Error;
   // scope_lost_after_body keeps its signature; it now receives only an
-  // observed transaction change.
+  // observed or unexcluded transaction change: no reading identified the
+  // original transaction while the connection could still answer.
   ```
 
   The low-level owner's `commit` returns `PgCommitError`:

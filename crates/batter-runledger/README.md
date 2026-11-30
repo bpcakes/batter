@@ -99,7 +99,7 @@ with package-constructed `PgCommitNotSubmitted` evidence, unless, after body
 SQL, no continuity reading identified the original transaction while the
 connection could still answer, which stays uncertain. `PgAtomicUncertainty`
 retains the domain result/error and cause of an unconfirmed commit or rollback
-and of an observed transaction change. Caught terminal failures retain the first
+and of an observed or unexcluded transaction change. Caught terminal failures retain the first
 database poison cause; abandoned operations are classified separately.
 `PgScopeFailure` never represents a recovered application rejection; its
 `Recovery` variant keeps an operation's own error only beside the failed recovery.

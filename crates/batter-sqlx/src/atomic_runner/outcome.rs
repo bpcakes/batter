@@ -252,9 +252,9 @@ impl<T, E> PgCommitNotSubmitted<T, E> {
 
 impl<T, E> PgAtomicError<T, E> {
     // The scope lost its owner before completion. The runner never submitted
-    // COMMIT; only observed change evidence leaves disposition uncertain. The
-    // evidence travels beside the cause: a native cause followed by a probe
-    // that observed change stays uncertain and keeps that native cause.
+    // COMMIT; only change evidence, observed or not excluded, leaves
+    // disposition uncertain. The evidence travels beside the cause: a native
+    // cause that no reading resolved stays uncertain and keeps that cause.
     pub(crate) fn scope_lost(result: Result<T, E>, poison: Poison) -> Self {
         let (cause, evidence) = poison.into_parts();
         match evidence {

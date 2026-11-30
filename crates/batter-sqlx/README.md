@@ -53,9 +53,10 @@ opaque `PgCommitNotSubmitted` evidence retains the body result and first loss
 cause, has no public constructor, and means the transaction did not commit
 unless the body issued transaction control itself; it is not rollback
 acknowledgement. Unconfirmed commit (only after `COMMIT` was submitted),
-unconfirmed rollback and an observed transaction change retain the body output
-or rejection with the original cause, under `PgAtomicError::Uncertain` and the
-narrow `PgAtomicUncertainty` enum. A lost scope retains the callback result and
+unconfirmed rollback and an observed or unexcluded transaction change (no
+reading identified the original transaction while the connection could still
+answer) retain the body output or rejection with the original cause, under
+`PgAtomicError::Uncertain` and the narrow `PgAtomicUncertainty` enum. A lost scope retains the callback result and
 the first terminal database cause even if the callback catches it. Dropping a
 polled operation records `PgScopeLoss::OperationAbandoned` instead of inventing
 a database failure. Later operations return the retained loss without running SQL.
@@ -84,7 +85,7 @@ For one consumer error type across the entire workflow, use
 that error and native SQLx `?` uses its ordinary `From<sqlx::Error>` conversion.
 The six required policy methods cover begin failure, terminal scope failure,
 a `COMMIT` that was never submitted, commit uncertainty, rollback uncertainty,
-and an observed transaction change after the body. There are no default
+and an observed or unexcluded transaction change after the body. There are no default
 handlers. `commit_not_submitted` receives the opaque `PgCommitNotSubmitted`
 evidence; the last three receive the provisional output or rejection with the
 original cause; a failed scope recovery receives

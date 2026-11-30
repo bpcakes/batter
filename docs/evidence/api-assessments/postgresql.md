@@ -355,8 +355,10 @@ native failure that follows body SQL:
 `PgAtomicError::CommitNotSubmitted` carries opaque `PgCommitNotSubmitted`
 evidence; `CommitUnconfirmed` (runner variant and low-level struct) exists only
 after `COMMIT` was handed to the connection and carries the native
-`SqlxFailure`; `ScopeLost` keeps only observed transaction changes, including
-one found before `COMMIT`; the low-level owner returns the same three cases as
+`SqlxFailure`; `ScopeLost` keeps only observed or unexcluded transaction
+changes (no reading identified the original transaction while the connection
+could still answer), including one found before `COMMIT`; the low-level owner
+returns the same three cases as
 `PgCommitError`. `PgFailurePolicy` gains the required `commit_not_submitted`.
 `run_atomic_profiled_rerun_in` owns the one authorized rerun.
 

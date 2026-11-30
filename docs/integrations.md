@@ -453,13 +453,15 @@ owns generic coherent read-only inspections. See the
 
 Match `PgAtomicError` exhaustively instead of classifying causes or SQLSTATEs
 yourself. `CommitNotSubmitted` is the runner's evidence that it retired the
-session without submitting `COMMIT` and saw no change to the transaction, also
-through the continuity probe it runs on the same session after a native
-failure that follows body SQL; if the body issued no transaction control,
-nothing of it committed, so a caller whose body has no external effects may
-run the workflow again. `Uncertain` (an unconfirmed commit or rollback, or an
-observed transaction change, including a body `COMMIT` the probe found)
-still requires reconciliation and never authorizes replay. To have the library own
+session without submitting `COMMIT` and saw no change to the transaction: after
+a native failure that follows body SQL, a continuity reading of the same
+session identified the original transaction or the connection itself failed;
+if the body issued no transaction control, nothing of it committed, so a
+caller whose body has no external effects may run the workflow again.
+`Uncertain` (an unconfirmed commit or rollback, or an observed or unexcluded
+transaction change, including a body `COMMIT` the probe found or a block no
+reading identified while the connection could still answer) still requires
+reconciliation and never authorizes replay. To have the library own
 that one rerun, use `run_atomic_profiled_rerun_in` with
 `PgRerunAuthorization::transaction_scoped_body()`: it reruns at most once, on
 a fresh session under the same context, only when the body returned no

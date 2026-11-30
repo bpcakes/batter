@@ -100,11 +100,14 @@ pub trait PgFailurePolicy<T> {
     /// The runner retired its session without submitting `COMMIT` and never
     /// observed that the body changed the transaction: an abandoned operation,
     /// or a native failure in a scope operation or in the validation before
-    /// `COMMIT`. A native failure after body SQL arrives here only when the
-    /// runner's continuity probe of the same session found no change. The
-    /// evidence retains the body's provisional result and the
-    /// first loss cause, and cannot be constructed outside this package; read
-    /// [`PgCommitNotSubmitted`] for what it proves.
+    /// `COMMIT`. A native failure after body SQL arrives here only when a
+    /// continuity reading of the same session identified the original
+    /// transaction, or when the connection itself failed (an I/O error kind
+    /// that ends it), including a failed `RELEASE` of the operation savepoint
+    /// on such a connection. A successful rollback to the runner's savepoint
+    /// identifies nothing by itself. The evidence retains the body's
+    /// provisional result and the first loss cause, and cannot be constructed
+    /// outside this package; read [`PgCommitNotSubmitted`] for what it proves.
     ///
     /// Migration: these outcomes reached `scope_lost_after_body` or, for a
     /// native failure of the validation before `COMMIT`, `commit_unconfirmed`.
@@ -126,15 +129,23 @@ pub trait PgFailurePolicy<T> {
         cause: PgTransactionError,
     ) -> Self::Error;
 
-    /// The runner observed that SQL it did not issue changed its transaction
-    /// (ended or replaced it, or changed its isolation or access mode), in a
-    /// scope, in the continuity probe after a native failure that followed body
-    /// SQL, or in the validation before `COMMIT`. Neither the body's success
-    /// nor its rejection proves disposition: the changed transaction may have
-    /// committed. `cause` is the independently retained first cause, even when
-    /// the body caught the mapped scope error; after a probe it is the original
-    /// native failure. Abandonment and native failures without such evidence
-    /// reach [`Self::commit_not_submitted`] instead.
+    /// The runner observed, or could not exclude while the session could still
+    /// answer, that SQL it did not issue changed its transaction. Observed: the
+    /// transaction ended or was replaced, or its isolation or access mode
+    /// changed, in a scope, in the continuity probe after a native failure
+    /// that followed body SQL, or in the validation before `COMMIT`. Not
+    /// excluded: after body SQL no continuity reading identified the original
+    /// transaction although the connection could still answer, or the runner's
+    /// `RELEASE` of its operation savepoint failed without a failed connection
+    /// because the body released or rolled past that savepoint. Neither the
+    /// body's success nor its rejection proves disposition: a changed
+    /// transaction may have committed. `cause` is the independently retained
+    /// first cause, even when the body caught the mapped scope error; after a
+    /// probe or a failed `RELEASE` it is the original native failure.
+    /// Abandonment, native failures with no body SQL since a reading
+    /// identified the original transaction, and native failures after which a
+    /// reading identified it or the connection failed reach
+    /// [`Self::commit_not_submitted`] instead.
     fn scope_lost_after_body(
         &self,
         result: Result<T, Self::Error>,
