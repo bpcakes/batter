@@ -82,11 +82,14 @@ documentation before adding `PgDecisionRead`:
   column names and order; the decision read withholds it, so the decision
   connection describes its own statement. `resolve.rs:166-169` formats a
   declared array element type name into `E'...'` without `escape_default`
-  (unchanged in 0.9.1). The name is application source text
-  (`PgTypeInfo::array_of` takes `&'static str`, and the derive emits its
-  attribute literal), and the lookup runs before Parse, so a declared name
-  containing a quote fails that lookup and the read before the decision
-  statement is sent. A `try_map` mapper may return any `sqlx::Error`, an encode
+  (unchanged in 0.9.1) and runs the lookup through `raw_sql` before the
+  decision's Parse. The name need not be a source constant: with the `offline`
+  feature `PgTypeInfo` and `PgArrayOf` deserialize from owned strings
+  (`type_info.rs:43`, `:189`; sqlx-core `ext/ustr.rs:101`), and
+  `Encode::produces` supplies per-value metadata (`arguments.rs:83`). A name
+  containing a quote therefore changes the lookup's SQL. `PgArguments.types` is
+  `pub(crate)`, so the read cannot inspect it: the type metadata is a caller
+  trust boundary until SQLx escapes or binds the name. A `try_map` mapper may return any `sqlx::Error`, an encode
   error included, after the response was drained, so a statement error's native
   variant does not show whether the statement ran.
 - SQLx 0.9.0 transaction status: `Connection::is_in_transaction` counts SQLx's

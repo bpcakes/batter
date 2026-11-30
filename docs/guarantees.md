@@ -1874,7 +1874,9 @@ lookups for uncached result types run as simple queries between Parse and Bind
 and destroy an unnamed one, and never reuses a value's prepared metadata, so
 SQLx describes the statement on the decision connection. The one-command bound
 covers the decision statement; SQLx's lookups are separate statements built
-from static type declarations. The
+from the arguments' type metadata, into which SQLx 0.9 interpolates array
+element type names unescaped, so that metadata is a caller trust boundary the
+read cannot inspect. The
 consuming fetch method retires the connection in the poll that observes the
 result, for every outcome: no pool return, no normalization handshake and no
 await after the result. The read checks the exact clock and cancellation before

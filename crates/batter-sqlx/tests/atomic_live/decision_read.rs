@@ -275,9 +275,9 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
         let cancelled = OperationOwner::new(BUDGET)?;
         let retained =
             PgDecisionRead::within(&database, cancelled.context(), BUDGET, "decision.retain")?
-                .fetch_one(sqlx::query(PID).map(|row: PgRow| {
+                .fetch_one(sqlx::query(PID).try_map(|row: PgRow| {
                     cancelled.cancel();
-                    row.get::<i32, _>(0)
+                    row.try_get::<i32, _>(0)
                 }))
                 .await?;
         require!(
@@ -315,9 +315,10 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
             current_setting('statement_timeout'), current_setting('app.decision')";
         let read = PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.profile")?;
         let (observed, executed) =
-            statements(read.fetch_one(sqlx::query(observe).map(|row: PgRow| {
-                let text = |index: usize| row.get::<String, _>(index);
-                (row.get::<i32, _>(0), [text(1), text(2), text(3), text(4)])
+            statements(read.fetch_one(sqlx::query(observe).try_map(|row: PgRow| {
+                let text = |index: usize| row.try_get::<String, _>(index);
+                let settings = [text(1)?, text(2)?, text(3)?, text(4)?];
+                Ok((row.try_get::<i32, _>(0)?, settings))
             })))
             .await;
         let (pid, settings) = observed?;

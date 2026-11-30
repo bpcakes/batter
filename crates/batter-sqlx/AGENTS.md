@@ -49,6 +49,10 @@ PostgreSQL 18 is the minimum supported server.
   `DISCARD ALL`, `SET ROLE`) by their first word, so it records but does not
   validate them; the live cases in `tests/atomic_live/decision_{read,table}.rs`
   supply the server evidence for the reset.
+- `tests/atomic_live/decision_objects.rs`: the live decision cases' ownership
+  ledger: an object is owned only when its CREATE and a nonce COMMENT commit
+  together (or the catalog shows the nonce after an error), and teardown drops
+  owned objects in reverse order with RESTRICT.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.
 
@@ -124,7 +128,10 @@ diagnostic. It checks the exact clock and cancellation before every poll of its
 work. The executor needs SQLx's `offline` feature: this crate fixes it with
 feature-only `sqlx-core` and `sqlx-postgres` dependencies, naming no item of
 either, and SQLx's `macros` feature for every driver selected through `sqlx`;
-never enable it on any other internal SQLx crate directly.
+never enable it on any other internal SQLx crate directly. SQLx 0.9 interpolates
+array element type names into its catalog lookups unescaped, and a name can be a
+runtime value; keep that documented as the caller's trust obligation and never
+describe the lookups as safe.
 Canonical entry points (`PgLease::acquire`, `PgQueryHandle` helpers,
 `PgDecisionRead` fetch methods, every `run_atomic*`) heap-allocate their whole
 operation exactly once on first poll;

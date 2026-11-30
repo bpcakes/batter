@@ -62,11 +62,10 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   profile checks, SQLx's idle-connection ping when enabled) and SQLx's own
 ///   preparation of the statement precede it. That preparation includes catalog
 ///   lookups for custom types SQLx has not cached: separate statements SQLx
-///   builds from the application's static type declarations, which on a new
+///   builds from the type metadata the arguments carry, which on a new
 ///   connection run between Parse and Bind and would destroy an unnamed
-///   statement. SQLx 0.9 does not escape array element type names in those
-///   lookups, so a declared name containing a quote fails the read before its
-///   Parse.
+///   statement. What those lookups may contain is the caller's obligation
+///   below.
 /// - **Retirement, with no await after the result.** In the poll that observes
 ///   the statement's result, the connection is detached from the pool and
 ///   dropped, and the result is returned. The connection never returns to the
@@ -83,6 +82,15 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///
 /// What rests on the caller, on PostgreSQL and on SQLx:
 ///
+/// - **Trusted type metadata.** SQLx 0.9 interpolates an array element type
+///   name, unescaped, into the catalog lookup it runs before Parse for a type
+///   it has not cached, and a name need not be a source constant: a
+///   deserialized `PgTypeInfo` or one a custom `Encode::produces` returns is a
+///   runtime value. A name containing a quote therefore changes that lookup's
+///   SQL on the decision connection. The read cannot inspect argument types,
+///   so the type metadata the query's arguments carry must be trusted
+///   application constants, never built from untrusted input. The defect is
+///   SQLx's; the one-command bound covers the decision statement.
 /// - **The command's own transaction semantics.** An ordinary query or DML
 ///   statement runs in its own implicit transaction, which closes at the
 ///   statement's `Sync` before the server waits for another message, so a

@@ -1,54 +1,21 @@
 //! Decision reads that create server objects: what committed, what never ran,
 //! statements whose result types a new connection does not know yet, and a
-//! statement prepared elsewhere. Each case records the objects it created in a
-//! `Created` ledger, so teardown drops exactly those on every path.
+//! statement prepared elsewhere. Each case owns only the objects it proves it
+//! created (see `decision_objects`), and every observation inside a body is
+//! fallible, so teardown runs and drops exactly those objects on every path.
 use super::{
+    decision_objects::{Created, Kind, Object, run},
     decision_read::{close, code, profiled},
     fixture,
     support::{Result, bounded, combine, require},
 };
 use batter_core::operation::OperationOwner;
 use batter_sqlx::{PgDecisionError, PgDecisionRead};
-use sqlx::{AssertSqlSafe, Executor, PgConnection, Row, SqlSafeStr, Statement, postgres::PgRow};
+use sqlx::{AssertSqlSafe, Executor, Row, SqlSafeStr, Statement, postgres::PgRow};
 use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(5);
 const PID: &str = "SELECT pg_backend_pid()";
-
-async fn run(observer: &mut PgConnection, sql: String) -> Result {
-    bounded(sqlx::raw_sql(AssertSqlSafe(sql)).execute(observer))
-        .await
-        .and_then(|result| result.map(|_| ()).map_err(Into::into))
-}
-
-/// The server objects a test created, as the DROPs that remove them. A DROP is
-/// recorded only after its CREATE succeeded, so teardown never removes an
-/// object the test did not create; drops run in reverse order.
-#[derive(Default)]
-struct Created {
-    drops: Vec<String>,
-}
-
-impl Created {
-    async fn create(
-        &mut self,
-        observer: &mut PgConnection,
-        create: String,
-        drop: String,
-    ) -> Result {
-        run(observer, create).await?;
-        self.drops.push(drop);
-        Ok(())
-    }
-
-    async fn remove(self, observer: &mut PgConnection) -> Result {
-        let mut outcome = Ok(());
-        for drop in self.drops.into_iter().rev() {
-            outcome = combine(outcome, run(observer, drop).await);
-        }
-        outcome
-    }
-}
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
@@ -64,8 +31,9 @@ async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_st
     let body = async {
         let create =
             format!("CREATE TABLE {table}(marker text PRIMARY KEY, backend integer NOT NULL)");
+        let object = Object::new(Kind::Table, &table);
         created
-            .create(&mut fixture.observer, create, format!("DROP TABLE {table}"))
+            .create(&mut fixture.observer, object, create)
             .await?;
         // Through the native escape hatch, leave a raw transaction holding an
         // uncommitted write on the pool's only session, then return it.
@@ -128,8 +96,9 @@ async fn decision_read_refuses_two_commands_and_runs_neither() -> Result {
     let mut created = Created::default();
     let body = async {
         let create = format!("CREATE TABLE {table}(marker text PRIMARY KEY)");
+        let object = Object::new(Kind::Table, &table);
         created
-            .create(&mut fixture.observer, create, format!("DROP TABLE {table}"))
+            .create(&mut fixture.observer, object, create)
             .await?;
         let owner = OperationOwner::new(Duration::from_secs(30))?;
         let read = || PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.two");
@@ -138,7 +107,7 @@ async fn decision_read_refuses_two_commands_and_runs_neither() -> Result {
         let text = || AssertSqlSafe(two.clone());
         // Any caller can drain a sealed value through SQLx's public `Execute`.
         let mut plain = sqlx::query(text());
-        let mut mapped = sqlx::query(text()).map(|row: PgRow| row.get::<i64, _>(0));
+        let mut mapped = sqlx::query(text()).try_map(|row: PgRow| row.try_get::<i64, _>(0));
         let mut scalar = sqlx::query_scalar::<_, i64>(text());
         sqlx::Execute::take_arguments(&mut plain)?;
         sqlx::Execute::take_arguments(&mut mapped)?;
@@ -255,7 +224,11 @@ async fn decision_read_runs_custom_result_types_on_new_connections() -> Result {
     let body = async {
         let create = format!("CREATE TYPE {kind} AS ENUM ('ready')");
         created
-            .create(&mut fixture.observer, create, format!("DROP TYPE {kind}"))
+            .create(
+                &mut fixture.observer,
+                Object::new(Kind::Type, &kind),
+                create,
+            )
             .await?;
         let owner = OperationOwner::new(Duration::from_secs(30))?;
         let read = || PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.kind");
@@ -267,7 +240,7 @@ async fn decision_read_runs_custom_result_types_on_new_connections() -> Result {
         let row = read()?.fetch_one(unnamed).await?;
         let state: String = row.try_get_unchecked(0)?;
         require!(state == "ready", "a persistent(false) value still runs")?;
-        let mapped = sqlx::query(AssertSqlSafe(select)).map(|_: PgRow| ());
+        let mapped = sqlx::query(AssertSqlSafe(select)).try_map(|_: PgRow| Ok(()));
         let result = read()?.execute(mapped).await?;
         require!(result.rows_affected() == 1, "execute(Map) still runs")?;
         require!(database.pool().size() == 0, "nothing returned to the pool")?;
@@ -298,29 +271,19 @@ async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_conne
         // opposite values.
         let public = format!("public.{name}");
         let create = format!("CREATE TABLE {public}(approved boolean, blocked boolean)");
+        let object = Object::new(Kind::Table, &public);
+        created.create(&mut fixture.observer, object, create).await?;
+        let object = Object::new(Kind::Schema, &schema);
         created
-            .create(
-                &mut fixture.observer,
-                create,
-                format!("DROP TABLE {public}"),
-            )
-            .await?;
-        let create = format!("CREATE SCHEMA {schema}");
-        created
-            .create(
-                &mut fixture.observer,
-                create,
-                format!("DROP SCHEMA {schema} CASCADE"),
-            )
+            .create(&mut fixture.observer, object, format!("CREATE SCHEMA {schema}"))
             .await?;
         let other = format!("{schema}.{name}");
+        let create = format!("CREATE TABLE {other}(blocked boolean, approved boolean)");
+        let object = Object::new(Kind::Table, &other);
+        created.create(&mut fixture.observer, object, create).await?;
         run(
             &mut fixture.observer,
-            format!(
-                "INSERT INTO {public} VALUES (true, false); \
-                 CREATE TABLE {other}(blocked boolean, approved boolean); \
-                 INSERT INTO {other} VALUES (true, false)"
-            ),
+            format!("INSERT INTO {public} VALUES (true, false); INSERT INTO {other} VALUES (true, false)"),
         )
         .await?;
         // Prepare on a connection whose search path finds the other relation.
@@ -336,7 +299,7 @@ async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_conne
                 .fetch_one(
                     statement
                         .query()
-                        .map(|row: PgRow| row.get::<bool, _>("approved")),
+                        .try_map(|row: PgRow| row.try_get::<bool, _>("approved")),
                 )
                 .await?;
         require!(
@@ -358,32 +321,85 @@ async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_conne
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result {
     let mut fixture = fixture().await?;
-    let table = format!("public.batter_decision_existing_{}", fixture.key);
-    // An object this case creates outside any ledger, with a row in it.
-    let create = format!("CREATE TABLE {table}(marker text)");
-    if let Err(error) = run(&mut fixture.observer, create.clone()).await {
-        return fixture.finish(Err(error)).await;
-    }
+    let existing = format!("public.batter_decision_existing_{}", fixture.key);
+    let schema = format!("batter_decision_owned_{}", fixture.key);
+    let inner = format!("{schema}.batter_decision_inner");
+    let view = format!("public.batter_decision_dependent_{}", fixture.key);
+    // `direct` owns what this case creates for itself; `created` is under test.
+    let mut direct = Created::default();
+    let mut created = Created::default();
     let body = async {
+        let create = format!("CREATE TABLE {existing}(marker text)");
+        let object = Object::new(Kind::Table, &existing);
+        direct
+            .create(&mut fixture.observer, object, create.clone())
+            .await?;
         run(
             &mut fixture.observer,
-            format!("INSERT INTO {table} VALUES ('kept')"),
+            format!("INSERT INTO {existing} VALUES ('kept')"),
         )
         .await?;
-        let mut created = Created::default();
-        let collided = created
-            .create(&mut fixture.observer, create, format!("DROP TABLE {table}"))
-            .await;
-        require!(collided.is_err(), "a colliding CREATE fails")?;
-        created.remove(&mut fixture.observer).await?;
-        let count = format!("SELECT count(*) FROM {table} WHERE marker = 'kept'");
-        let kept: i64 =
-            bounded(sqlx::query_scalar(AssertSqlSafe(count)).fetch_one(&mut fixture.observer))
-                .await??;
-        require!(kept == 1, "the existing object and its row survive")?;
+        // The existing table carries another nonce, so a colliding CREATE never owns it.
+        let object = Object::new(Kind::Table, &existing);
+        let collided = created.create(&mut fixture.observer, object, create).await;
+        require!(
+            collided.is_err() && created.is_empty(),
+            "a colliding object is not owned"
+        )?;
+        // A CREATE acknowledged after the local bound is still proven ours by its nonce.
+        let late = format!("public.batter_decision_late_{}", fixture.key);
+        let slow = format!("CREATE TABLE {late}(marker text); SELECT pg_sleep(2.5)");
+        let object = Object::new(Kind::Table, &late);
+        let acknowledged_late = created.create(&mut fixture.observer, object, slow).await;
+        require!(
+            acknowledged_late.is_err() && created.owns(&late),
+            "a CREATE acknowledged after the bound is owned"
+        )?;
+        let object = Object::new(Kind::Schema, &schema);
+        created
+            .create(
+                &mut fixture.observer,
+                object,
+                format!("CREATE SCHEMA {schema}"),
+            )
+            .await?;
+        let object = Object::new(Kind::Table, &inner);
+        created
+            .create(
+                &mut fixture.observer,
+                object,
+                format!("CREATE TABLE {inner}(marker text)"),
+            )
+            .await?;
+        let object = Object::new(Kind::View, &view);
+        let dependent = format!("CREATE VIEW {view} AS SELECT marker FROM {inner}");
+        direct
+            .create(&mut fixture.observer, object, dependent)
+            .await?;
+        // RESTRICT refuses to drop what an object the fixture does not own depends on.
+        let refused = created.remove(&mut fixture.observer).await;
+        require!(
+            refused.is_err() && !created.is_empty(),
+            "teardown never drops an unowned dependent object"
+        )?;
+        let survivors = format!(
+            "SELECT (SELECT count(*) FROM {existing} WHERE marker = 'kept') \
+             + (to_regclass($1) IS NOT NULL)::int"
+        );
+        let kept: i64 = bounded(
+            sqlx::query_scalar(AssertSqlSafe(survivors))
+                .bind(&view)
+                .fetch_one(&mut fixture.observer),
+        )
+        .await??;
+        require!(kept == 2, "the existing row and the dependent view survive")?;
         Ok(())
     }
     .await;
-    let dropped = run(&mut fixture.observer, format!("DROP TABLE {table}")).await;
-    fixture.finish(combine(body, dropped)).await
+    // This case's own objects first (the view holds the dependency), then the fixture's.
+    let direct_removed = direct.remove(&mut fixture.observer).await;
+    let removed = created.remove(&mut fixture.observer).await;
+    fixture
+        .finish(combine(combine(body, direct_removed), removed))
+        .await
 }

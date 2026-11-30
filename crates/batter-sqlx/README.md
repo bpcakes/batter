@@ -145,9 +145,12 @@ destroy an unnamed statement. It never reuses a value's prepared metadata, so
 SQLx describes the statement on the decision connection and a statement
 prepared under another search path cannot map columns in another order. The
 one-command bound is about the decision statement: those lookups are separate
-statements SQLx builds from the application's static type declarations, and
-SQLx 0.9 does not escape array element type names in them, so a declared name
-containing a quote fails the read before its Parse. The read adds no `BEGIN`,
+statements SQLx builds from the arguments' type metadata, and SQLx 0.9
+interpolates array element type names into them unescaped. A name can be a
+runtime value (a deserialized `PgTypeInfo`, or one a custom `Encode::produces`
+returns), and a quote in it changes the lookup's SQL, so that metadata must be
+trusted, never built from untrusted input; the read cannot inspect it, and the
+defect is SQLx's. The read adds no `BEGIN`,
 savepoint or validation
 statement. In the poll that observes the result, the connection is detached and
 dropped for every outcome: it never returns to the pool, no normalization
