@@ -40,7 +40,7 @@
 //! the pool's `max_connections`. Applications own remote outcome reconciliation.
 //!
 //! For the last decision before an irreversible external effect, use
-//! [`PgDecisionRead`]: one autocommitted native statement whose connection is
+//! [`PgDecisionRead`]: one prepared native statement whose connection is
 //! retired for every outcome, with nothing awaited after its result.
 //!
 #![forbid(unsafe_code)]

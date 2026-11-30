@@ -3,13 +3,15 @@
 //! Every read runs on the canonical path, a `PgProfiledPool`, and the peer
 //! answers the profile's reset, settings and verification statements as a
 //! session that satisfies it. The peer records every frontend message on each
-//! connection and how the connection ended. Each case shows that the profile
-//! was verified before the decision statement, that nothing follows that
-//! statement on its session (the transcript ends at its Sync and the socket
+//! connection and how the connection ended. Each case that sends the decision
+//! statement shows that the profile was verified before it, that nothing
+//! follows it on its session (the transcript ends at its Sync and the socket
 //! closes without Terminate), and that the connection never returns to the pool
-//! (the pool holds nothing at once, and every read uses its own connection). A
-//! pooled-query control on the same peer shows that a pool-return handshake
-//! would appear in the transcript.
+//! (the pool holds nothing at once, and every read uses its own connection).
+//! `statement.rs` adds what reaches the wire as that statement, the refusal of
+//! drained query values before connecting, and an exact-clock deadline winning
+//! over a result already written to the socket. A pooled-query control on the
+//! same peer shows that a pool-return handshake would appear in the transcript.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -17,6 +19,8 @@
 mod peer;
 #[path = "decision_read/protocol.rs"]
 mod protocol;
+#[path = "decision_read/statement.rs"]
+mod statement;
 
 use batter_core::operation::{Interruption, OperationContext, OperationOwner, RootDeadline};
 use batter_sqlx::{

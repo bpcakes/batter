@@ -18,17 +18,24 @@ autoexamples = false
 workspace = true
 
 [features]
-test-support = ["dep:postgres-test-harness", "dep:batter-test-support", "dep:tokio", "dep:futures-util"]
+test-support = ["dep:postgres-test-harness", "dep:batter-test-support", "dep:tokio"]
 
 [dependencies]
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.11.0"
-futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 postgres-test-harness = { version = "0.2.0", git = "https://github.com/bpcakes/postgres-test-harness.git", rev = "3d525e6fc5745ce2e2437c7997de5cccdecff4ac", default-features = false, optional = true }
 batter-test-support = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 batter-core.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
+# The decision read owns a private SQLx executor. SQLx declares
+# `Executor::describe` only with sqlx-core's `offline` feature, and
+# sqlx-postgres's executor must agree, so both are fixed on here: otherwise the
+# trait's shape would depend on unrelated crates in the build graph. Neither
+# feature changes how a query runs.
+sqlx-core = { version = "0.9.0", default-features = false, features = ["offline"] }
+sqlx-postgres = { version = "0.9.0", default-features = false, features = ["offline"] }
 
 [dev-dependencies]
 tracing.workspace = true

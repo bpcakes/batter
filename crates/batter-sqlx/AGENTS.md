@@ -20,11 +20,15 @@ PostgreSQL 18 is the minimum supported server.
 - `src/native_query.rs`, `src/pooled_query.rs`: sealed native query dispatch, fixed
   error mapping and parent-clamped query/cleanup budgets; retain observed results
   before pool-return cleanup without exposing the native owner.
-- `src/decision_read.rs`: `PgDecisionRead`, the consuming one-statement decision
-  read for a last decision before an irreversible effect, on a `PgProfiledPool`
-  only: autocommit, retirement for every outcome, no await after the result, and
-  the explicit `PgDecisionStage`/`PgDecisionError` outcome. It reuses the pooled
-  fetch shapes and `PgLease`'s retire-on-drop disposition.
+- `src/decision_read.rs`, `src/decision_read/`: `PgDecisionRead`, the consuming
+  one-statement decision read for a last decision before an irreversible effect,
+  on a `PgProfiledPool` only: retirement for every outcome, no await after the
+  result, an exact clock and cancellation check before every poll, and the
+  explicit `PgDecisionStage`/`PgDecisionError` outcome (`error.rs`).
+  `prepared.rs` is the private SQLx executor that resupplies the arguments the
+  read took before acquiring, so the statement always uses the extended
+  protocol. It reuses the pooled fetch shapes and `PgLease`'s retire-on-drop
+  disposition.
 - `src/session.rs`: low-level opaque session execution; no public transaction-start authority.
 - `src/atomic.rs`, `src/atomic/`: owned READ COMMITTED scopes, XID continuity,
   savepoint recovery and terminal completion evidence.
@@ -37,10 +41,10 @@ PostgreSQL 18 is the minimum supported server.
   serving-authority inspection; validated policy construction and canonical
   limits are in the README.
 - `tests/postgres_live.rs`: explicitly selected external-database contracts.
-- `tests/decision_read.rs`, `tests/decision_read/{peer,protocol}.rs`: offline
-  wire transcripts of decision reads from a scripted protocol peer that answers
-  the profile's reset, settings and verification statements by their exact
-  text; live cases are in `tests/atomic_live/decision_read.rs`.
+- `tests/decision_read.rs`, `tests/decision_read/{peer,protocol,statement}.rs`:
+  offline wire transcripts of decision reads from a scripted protocol peer that
+  answers the profile's reset, settings and verification statements by their
+  exact text; live cases are in `tests/atomic_live/decision_{read,table}.rs`.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.
 
@@ -104,6 +108,11 @@ BEGIN, savepoint or validation statement, and detaches its connection in the
 poll that observes the result, for every outcome. Never add pool return, a
 cleanup await or a second statement to it; its private stage moves from
 Acquisition to Statement only immediately before the statement's first poll.
+It takes the value's arguments before acquiring and refuses a value without
+them; the statement reaches SQLx only through its private executor, whose
+`Execute` value never reports absent arguments. Never pass the value straight
+to a connection or let SQLx choose the simple protocol for it. It checks the
+exact clock and cancellation before every poll of its work.
 Canonical entry points (`PgLease::acquire`, `PgQueryHandle` helpers,
 `PgDecisionRead` fetch methods, every `run_atomic*`) heap-allocate their whole
 operation exactly once on first poll;

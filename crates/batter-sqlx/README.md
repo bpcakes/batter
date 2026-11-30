@@ -124,17 +124,38 @@ configured and verified by `after_connect` before acquisition returns it. An
 idle one was admitted only after `after_release` ran that reset (`ROLLBACK`
 first) and verification, or after `after_connect` for `min_connections`, and
 acquisition verifies it again. The statement therefore starts with no open
-transaction, under the verified profile. The statement runs in autocommit mode with no
-`BEGIN`, savepoint or validation statement; SQLx sends it through the extended
-query protocol, which admits one SQL command. In the poll that observes the
-result, the connection is detached and dropped for every outcome: it never
-returns to the pool, no normalization handshake runs and nothing is awaited
-after the result. A result observed in the poll that cancels or expires the
-context is still returned; an interruption already present when a poll begins
-wins over a result not yet read. `PgDecisionError` separates `Acquisition`
-(never sent), `Interrupted` with its reason and `PgDecisionStage`
+transaction, under the verified profile.
+
+The read enforces one SQL command. Before acquiring, it takes the value's bind
+arguments. A value whose arguments were already taken through
+`sqlx::Execute::take_arguments` would run through SQLx's simple query protocol,
+which executes every command in its text, so the read refuses it as
+`PgDecisionError::ArgumentsTaken` and sends nothing. Otherwise the value
+reaches the connection only through the read's private SQLx executor, which
+supplies those arguments, so SQLx sends it through the extended query
+protocol, whose Parse admits one command (PostgreSQL refuses more with SQLSTATE
+42601 before running any). The read adds no `BEGIN`, savepoint or validation
+statement. In the poll that observes the result, the connection is detached and
+dropped for every outcome: it never returns to the pool, no normalization
+handshake runs and nothing is awaited after the result. Before every poll of
+its work the read checks the exact clock and cancellation, so a deadline or
+cancellation present when a poll begins wins over a result not yet read, even
+within the timer's millisecond rounding; a result observed by a poll that began
+in time is returned. `PgDecisionError` separates `ArgumentsTaken` and
+`Acquisition` (never sent), `Interrupted` with its reason and `PgDecisionStage`
 (`Acquisition`: never sent; `Statement`: may have run and, for a write,
 committed) and the native `Statement` failure, all with fixed diagnostics.
+
+The command's own transaction semantics stay with the application. An ordinary
+query or DML statement runs in its own implicit transaction, which ends at the
+statement's Sync, so `idle_in_transaction_session_timeout` has nothing to end.
+`BEGIN` or `START TRANSACTION` would leave a transaction open, which retirement
+rolls back, and `CALL` or `DO` can commit or roll back inside the command. The
+read cannot observe either: SQLx 0.9 does not expose the transaction status the
+server reports after the command, and asking with another statement would await
+after the result, so passing such a command is application misuse. In READ
+COMMITTED each query inside a `VOLATILE` function that the command calls takes
+its own snapshot.
 
 `PgLease::with_connection` and `PgQueryHandle` await a `BEGIN`/`ROLLBACK`
 pool-return handshake after their result, and a `with_retiring_connection`
@@ -146,8 +167,8 @@ one physical connection, so it is not for hot read paths. Retirement does not
 cancel a statement the server is still running. `tests/decision_read.rs`
 records wire transcripts with a scripted protocol peer that answers the
 profile's statements; the live PostgreSQL cases, including a raw transaction
-abandoned on the pool before a decision, are in
-`tests/atomic_live/decision_read.rs`.
+abandoned on the pool before a decision and drained two-command values, are in
+`tests/atomic_live/decision_{read,table}.rs`.
 
 ### Future size and composition depth
 
@@ -775,7 +796,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 68-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 69-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.

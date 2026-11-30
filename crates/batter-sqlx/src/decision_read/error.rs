@@ -1,0 +1,141 @@
+//! The exhaustive outcome of a decision read that returned no result.
+use crate::SqlxFailure;
+use batter_core::operation::Interruption;
+use std::{error::Error, fmt};
+
+/// How far an interrupted decision read got.
+///
+/// Only [`Self::Acquisition`] shows that the statement was never sent:
+///
+/// ```
+/// use batter_core::operation::Interruption;
+/// use batter_sqlx::{PgDecisionError, PgDecisionStage};
+///
+/// fn never_sent(error: &PgDecisionError) -> bool {
+///     matches!(
+///         error,
+///         PgDecisionError::ArgumentsTaken
+///             | PgDecisionError::Acquisition(_)
+///             | PgDecisionError::Interrupted { stage: PgDecisionStage::Acquisition, .. }
+///     )
+/// }
+/// let error = PgDecisionError::Interrupted {
+///     reason: Interruption::DeadlineExceeded,
+///     stage: PgDecisionStage::Statement,
+/// };
+/// assert!(!never_sent(&error));
+/// assert_eq!(
+///     error.to_string(),
+///     "PostgreSQL decision read exceeded its deadline after its statement may have been sent",
+/// );
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PgDecisionStage {
+    /// Stopped before a connection was acquired, including before the read
+    /// started and during the profiled pool's session checks. SQLx never
+    /// received the statement, so the server cannot have run it.
+    Acquisition,
+    /// Stopped after SQLx received the statement on the acquired connection
+    /// and before its result was observed. The server may have received it,
+    /// may have run it or may still be running it; an autocommitted write may
+    /// commit after the interruption.
+    Statement,
+}
+
+/// Why a decision read returned no result, as one exhaustive state.
+///
+/// Debug and Display are fixed and omit native contents. The [`SqlxFailure`]
+/// payloads and [`Error::source`] keep the native cause for explicit, trusted
+/// inspection. No variant authorizes a retry.
+///
+/// ```no_run
+/// use batter_sqlx::{PgDecisionError, PgDecisionRead, PgDecisionStage};
+/// # async fn example(decision: PgDecisionRead<'_>) {
+/// match decision.fetch_optional(sqlx::query_scalar::<_, i64>("SELECT 1")).await {
+///     Ok(row) => {
+///         // Act on the observed result.
+///         let _ = row;
+///     }
+///     Err(PgDecisionError::ArgumentsTaken)
+///     | Err(PgDecisionError::Acquisition(_))
+///     | Err(PgDecisionError::Interrupted { stage: PgDecisionStage::Acquisition, .. }) => {
+///         // The statement was never sent.
+///     }
+///     Err(PgDecisionError::Interrupted { stage: PgDecisionStage::Statement, .. }) => {
+///         // It may have run, and a write may have committed: there is no decision.
+///     }
+///     Err(PgDecisionError::Statement(failure)) => {
+///         // Trusted code may inspect failure.native(); class() never authorizes replay.
+///         let _ = failure.class();
+///     }
+/// }
+/// # }
+/// ```
+pub enum PgDecisionError {
+    /// The query value carried no bind arguments, because they had already
+    /// been taken through `sqlx::Execute::take_arguments`. SQLx would send such
+    /// a value through the simple query protocol, which runs every command in
+    /// its text, so the read refused it before acquiring a connection: nothing
+    /// was sent.
+    ArgumentsTaken,
+    /// The pool supplied no connection, so the statement was never sent: SQLx's
+    /// acquisition error, such as a closed pool, a refused login, or its own
+    /// acquire timeout, which is also what a profiled pool's repeatedly failing
+    /// session setup produces.
+    Acquisition(SqlxFailure),
+    /// Cancellation or the deadline stopped the read before it observed a result.
+    Interrupted {
+        /// Which of the two stopped it.
+        reason: Interruption,
+        /// Whether SQLx could have sent the statement.
+        stage: PgDecisionStage,
+    },
+    /// SQLx reported an error for the statement, from encoding its arguments
+    /// to reading the server's response: a bind error, found before
+    /// acquisition, so nothing was sent; a database error, such as SQLSTATE
+    /// 42601 for more than one command; `RowNotFound` from `fetch_one`; a
+    /// decode or mapping error; or a transport failure. Only the native cause
+    /// tells which. A transport failure leaves a write's outcome unknown, and
+    /// so does a decode or mapping error from `fetch_all`, which SQLx reports
+    /// as soon as it reaches the failing row, before the command may have
+    /// completed.
+    Statement(SqlxFailure),
+}
+
+impl fmt::Debug for PgDecisionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for PgDecisionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ArgumentsTaken => f.write_str(
+                "PostgreSQL decision read refused a query without bind arguments; nothing was sent",
+            ),
+            Self::Acquisition(_) => f.write_str("PostgreSQL decision read acquired no connection"),
+            Self::Interrupted { reason, stage } => {
+                let reason = match reason {
+                    Interruption::Cancelled => "cancelled",
+                    Interruption::DeadlineExceeded => "exceeded its deadline",
+                };
+                let stage = match stage {
+                    PgDecisionStage::Acquisition => "before its statement was sent",
+                    PgDecisionStage::Statement => "after its statement may have been sent",
+                };
+                write!(f, "PostgreSQL decision read {reason} {stage}")
+            }
+            Self::Statement(_) => f.write_str("PostgreSQL decision statement failed"),
+        }
+    }
+}
+
+impl Error for PgDecisionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Acquisition(failure) | Self::Statement(failure) => Some(failure),
+            Self::ArgumentsTaken | Self::Interrupted { .. } => None,
+        }
+    }
+}

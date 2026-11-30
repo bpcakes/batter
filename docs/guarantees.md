@@ -1860,16 +1860,27 @@ was admitted only after `after_release` did the same (`ROLLBACK` first), or
 after `after_connect` for minimum connections, and `before_acquire` verifies it
 again. The statement therefore starts with no open transaction, under the
 verified profile. One parent-clamped budget bounds acquisition and exactly one
-sealed native statement, which runs in autocommit mode with no `BEGIN`,
-savepoint or validation statement; SQLx sends it through the extended query
-protocol, which admits one SQL command. The consuming fetch
-method retires the connection in the poll that observes the result, for every
-outcome: no pool return, no normalization handshake and no await after the
-result. A result observed in the poll that cancels or expires the context wins;
-an interruption present when a poll begins wins over an unread result.
-`PgDecisionError` keeps acquisition failure, interruption with its
-`PgDecisionStage` (never sent, or may have run and, for a write, committed) and
-the native statement failure apart, with fixed diagnostics. It gives no
+sealed native statement, with no `BEGIN`, savepoint or validation statement
+added. The read takes the value's bind arguments before acquiring and refuses a
+value whose arguments were already taken (`ArgumentsTaken`, nothing sent),
+because SQLx would run it through the simple query protocol, which executes
+every command in its text. Every other value reaches the connection only
+through the read's private executor, which supplies those arguments, so SQLx
+uses the extended query protocol, whose Parse admits one SQL command. The
+consuming fetch method retires the connection in the poll that observes the
+result, for every outcome: no pool return, no normalization handshake and no
+await after the result. The read checks the exact clock and cancellation before
+every poll of its work: an interruption present when a poll begins wins over an
+unread result, even within the timer's millisecond rounding, and a result
+observed by a poll that began in time is returned. `PgDecisionError` keeps the
+refused value, acquisition failure, interruption with its `PgDecisionStage`
+(never sent, or may have run and, for a write, committed) and the native
+statement failure apart, with fixed diagnostics. Autocommit is PostgreSQL's
+behaviour for an ordinary query or DML statement, whose implicit transaction
+ends at its Sync. `BEGIN`, `START TRANSACTION`, `CALL` and `DO` can leave a
+transaction open or commit inside the command; the read cannot observe that,
+because SQLx 0.9 exposes no server transaction status and asking would await
+after the result, so such commands are application misuse. It gives no
 transaction, snapshot or lock beyond the statement, no evidence about later
 awaits and no connection reuse. Retirement neither cancels nor proves the end
 of a statement still running on the server, and no outcome authorizes replay.

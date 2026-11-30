@@ -8,7 +8,7 @@ use batter_core::{
     ConfigurationError,
     operation::{OperationContext, OperationError},
 };
-use sqlx::{PgConnection, PgPool, postgres::PgQueryResult};
+use sqlx::{Executor, PgConnection, PgPool, Postgres, postgres::PgQueryResult};
 use std::{sync::Mutex, time::Duration};
 
 /// Native queries with one total operation budget and one consumer error mapping.
@@ -145,13 +145,23 @@ async fn pooled<Q: PgNativeQuery, C: NativeCall<Q>>(
 
 // Selects the native helper without an async closure: the erased operation must
 // prove `Send`, which cannot be expressed for the future of an `AsyncFnOnce`.
-// Pooled queries and decision reads share these four fetch shapes.
+// Pooled queries run on the leased connection itself; decision reads pass
+// their own executor. Both share these four fetch shapes.
 pub(crate) trait NativeCall<Q: PgNativeQuery>: Send {
     type Output: Send;
-    fn call<'e>(self, query: Q, connection: &'e mut PgConnection) -> QueryFuture<'e, Self::Output>
+    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Self::Output>
     where
         Q: 'e,
-        Self::Output: 'e;
+        Self::Output: 'e,
+        X: 'e + Executor<'e, Database = Postgres>;
+    fn call<'e>(self, query: Q, connection: &'e mut PgConnection) -> QueryFuture<'e, Self::Output>
+    where
+        Self: Sized,
+        Q: 'e,
+        Self::Output: 'e,
+    {
+        self.call_with(query, connection)
+    }
 }
 
 pub(crate) struct FetchOne;
@@ -161,48 +171,48 @@ pub(crate) struct Execute;
 
 impl<Q: PgNativeQuery> NativeCall<Q> for FetchOne {
     type Output = Q::Output;
-    fn call<'e>(self, query: Q, connection: &'e mut PgConnection) -> QueryFuture<'e, Q::Output>
+    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Q::Output>
     where
         Q: 'e,
         Q::Output: 'e,
+        X: 'e + Executor<'e, Database = Postgres>,
     {
-        query.fetch_one_on(connection)
+        query.fetch_one_with(executor)
     }
 }
 
 impl<Q: PgNativeQuery> NativeCall<Q> for FetchOptional {
     type Output = Option<Q::Output>;
-    fn call<'e>(
-        self,
-        query: Q,
-        connection: &'e mut PgConnection,
-    ) -> QueryFuture<'e, Option<Q::Output>>
+    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Option<Q::Output>>
     where
         Q: 'e,
         Q::Output: 'e,
+        X: 'e + Executor<'e, Database = Postgres>,
     {
-        query.fetch_optional_on(connection)
+        query.fetch_optional_with(executor)
     }
 }
 
 impl<Q: PgNativeQuery> NativeCall<Q> for FetchAll {
     type Output = Vec<Q::Output>;
-    fn call<'e>(self, query: Q, connection: &'e mut PgConnection) -> QueryFuture<'e, Vec<Q::Output>>
+    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Vec<Q::Output>>
     where
         Q: 'e,
         Q::Output: 'e,
+        X: 'e + Executor<'e, Database = Postgres>,
     {
-        query.fetch_all_on(connection)
+        query.fetch_all_with(executor)
     }
 }
 
 impl<Q: PgNativeQuery> NativeCall<Q> for Execute {
     type Output = PgQueryResult;
-    fn call<'e>(self, query: Q, connection: &'e mut PgConnection) -> QueryFuture<'e, PgQueryResult>
+    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, PgQueryResult>
     where
         Q: 'e,
+        X: 'e + Executor<'e, Database = Postgres>,
     {
-        query.execute_on(connection)
+        query.execute_with(executor)
     }
 }
 

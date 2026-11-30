@@ -215,10 +215,11 @@ bounded probes and protected profiled-pool construction; `pool_in` registers
 closure before returning `PgProfiledPool`, and native Runledger can share that
 pool through `RunledgerDatabase::from_profiled`; `session.rs` owns opaque SQL execution
 and transaction completion without native replacement; server-session termination remains separate.
-`decision_read.rs` owns `PgDecisionRead`, the consuming one-statement autocommitted
-read for a last decision before an irreversible effect, which acquires only from a
-`PgProfiledPool` and retires its connection for every outcome with no await after
-the result.
+`decision_read.rs` and `decision_read/` own `PgDecisionRead`, the consuming
+one-statement read for a last decision before an irreversible effect, which
+acquires only from a `PgProfiledPool`, refuses a value without bind arguments,
+sends the rest only through its private extended-protocol executor and retires
+its connection for every outcome with no await after the result.
 `managed.rs` and `managed/` own the pure managed routine/trigger manifest and
 `PgLease::migrate_and_apply`, which applies it only after the application's
 migrator on the same lease; `verification/managed_objects.rs` verifies it

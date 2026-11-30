@@ -12,9 +12,14 @@ For `batter-0naj.3`, checked the locked SQLx 0.9.0 sources and PostgreSQL 18
 documentation before adding `PgDecisionRead`:
 
 - SQLx 0.9.0 `sqlx-core/src/query.rs` and `sqlx-postgres/src/connection/executor.rs`:
-  `query`, `query_scalar` and the query macros always carry arguments, so every
-  `PgNativeQuery` value is prepared (Parse, Describe, Sync) and executed (Bind,
-  Execute, Close, Sync) through the extended protocol. `fetch_optional`,
+  `query`, `query_scalar` and the query macros create values that carry
+  arguments, but the public `Execute::take_arguments` drains them (`Map` and
+  `QueryScalar` delegate to their inner query), and `PgConnection::run` sends a
+  value without arguments as one simple `Query` message, whose text can carry
+  several commands. With arguments it prepares (Parse, Describe, Sync) and
+  executes (Bind, Execute, Close, Sync) through the extended protocol.
+  `Map::persistent` reports whether its inner query still holds arguments,
+  which only selects SQLx's statement cache. `fetch_optional`,
   `fetch_all` and `execute` complete only after ReadyForQuery; type lookups for
   uncached custom types precede Bind. `sqlx-core/src/pool/connection.rs`:
   `PoolConnection::detach` releases pool accounting synchronously, and dropping
@@ -37,6 +42,32 @@ documentation before adding `PgDecisionRead`:
   for a client query) within an open transaction"; `transaction_timeout` also
   applies "to an implicitly started transaction corresponding to a single
   statement".
+- SQLx 0.9.0 `sqlx-core/src/executor.rs`: `Executor::describe` exists only with
+  sqlx-core's `offline` feature and has no default body; `sqlx-macros-core`
+  enables that feature, and `sqlx-postgres`'s `offline` feature must match for
+  its own executors. `Map`, `QueryAs` and `QueryScalar` fetch by passing their
+  inner query to `Executor::fetch_many` or `fetch_optional`, then apply their
+  mapper or decoding to the rows returned.
+- SQLx 0.9.0 transaction status: `Connection::is_in_transaction` counts SQLx's
+  own `begin` depth (`sqlx-postgres/src/transaction.rs`); the ReadyForQuery
+  status that `PgConnection` records is read only by the `pub(crate)`
+  `in_transaction` (`sqlx-postgres/src/connection/mod.rs`). No public read of
+  the server's transaction status after a command exists without another
+  statement.
+- [PL/pgSQL transaction management](https://www.postgresql.org/docs/18/plpgsql-transactions.html):
+  "In procedures invoked by the `CALL` command as well as in anonymous code
+  blocks (`DO` command), it is possible to end transactions using the commands
+  `COMMIT` and `ROLLBACK`." [CALL](https://www.postgresql.org/docs/18/sql-call.html):
+  "Transaction control statements are only allowed if `CALL` is executed in its
+  own transaction."
+- [Function volatility](https://www.postgresql.org/docs/18/xfunc-volatility.html):
+  "`STABLE` and `IMMUTABLE` functions use a snapshot established as of the start
+  of the calling query, whereas `VOLATILE` functions obtain a fresh snapshot at
+  the start of each query they execute."
+- Tokio 1.54.1 `src/runtime/time/source.rs`: `deadline_to_tick` rounds a timer
+  deadline up to the end of its millisecond, so a timer for an instant that is
+  not on a millisecond boundary fires after that instant; only a direct clock
+  comparison sees the deadline at once.
 
 Executed against PostgreSQL 18.7: a two-command decision statement fails with
 SQLSTATE 42601, and an interrupted decision statement still waits on its server

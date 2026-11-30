@@ -498,9 +498,13 @@ release hook rolls back before the session is reused.
 The connection never returns to the pool and nothing is awaited after the
 result, so neither a pool-return handshake (as after `with_connection` and
 `PgQueryHandle`) nor a second statement (as a `with_retiring_connection`
-closure allows) sits between the decision and the effect. Treat an interruption
-at `PgDecisionStage::Statement` as an unknown outcome. The read is one
-statement, not a transaction, lock or fence: the application still owns the
+closure allows) sits between the decision and the effect. Pass the query value
+as built: one whose arguments were taken through `sqlx::Execute` is refused as
+`PgDecisionError::ArgumentsTaken`, since SQLx would run its text through the
+simple protocol. Pass an ordinary query or DML statement, not `BEGIN`, `CALL`
+or `DO`, whose transaction effects the read cannot observe. Treat an
+interruption at `PgDecisionStage::Statement` as an unknown outcome. The read is
+one statement, not a transaction, lock or fence: the application still owns the
 protocol that keeps its effect correct when the state changes after the read.
 
 SQLx 0.9 ordinary pool return pings before releasing capacity and can wait behind

@@ -14,12 +14,42 @@ contracts, capability facts and validation history.
   maximum, "operation")?` takes only a `PgProfiledPool`, whose hooks roll back
   any raw transaction a returned session still holds and verify the profile
   before the session is reused. One consuming `fetch_one`, `fetch_optional`,
-  `fetch_all` or `execute` then runs exactly one sealed native query value in
-  autocommit mode under one parent-clamped budget, and retires the connection
-  in the poll that observes the result, for every outcome, with no pool-return
-  handshake and no await after the result. `PgDecisionError` separates acquisition failure,
+  `fetch_all` or `execute` then runs exactly one sealed native query value
+  under one parent-clamped budget, and retires the connection in the poll that
+  observes the result, for every outcome, with no pool-return handshake and no
+  await after the result. The read takes the value's bind arguments before
+  acquiring and refuses a value whose arguments were already taken through
+  `sqlx::Execute::take_arguments`, which SQLx would run through the simple
+  query protocol, where one text can carry several commands. Every other value
+  reaches the connection only through the read's private executor, so SQLx
+  uses the extended protocol, which admits one command. The read checks the
+  exact clock and cancellation before every poll of its work. `PgDecisionError`
+  separates the refused value (`ArgumentsTaken`), acquisition failure,
   interruption with its `PgDecisionStage` and the native statement failure.
-  Additive: no existing item changes.
+  An ordinary query or DML statement autocommits; `BEGIN`, `START
+  TRANSACTION`, `CALL` and `DO` are application misuse that the read cannot
+  observe. Additive: no existing item changes.
+- **Breaking:** `batter-sqlx` enables the `offline` feature of `sqlx-core` and
+  `sqlx-postgres` (`batter-0naj.3`), as SQLx's default `macros` feature already
+  does, because the decision read implements `sqlx::Executor`. With that
+  feature SQLx declares `Executor::describe` without a default body, so a
+  crate that implements `sqlx::Executor` itself, in a build that previously
+  lacked SQLx macros, stops compiling until it adds the method. No Batter item
+  changes.
+
+  ```rust
+  // Before: `impl<'c> sqlx::Executor<'c> for Wrapped<'c>` without `describe`.
+  // After, inside that impl, delegating to the wrapped connection:
+  fn describe<'e>(
+      self,
+      sql: sqlx::SqlStr,
+  ) -> futures_util::future::BoxFuture<'e, Result<sqlx::Describe<sqlx::Postgres>, sqlx::Error>>
+  where
+      'c: 'e,
+  {
+      self.connection.describe(sql)
+  }
+  ```
 
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the
   `KeyHasher` as its third argument, and the subject selector receives a
