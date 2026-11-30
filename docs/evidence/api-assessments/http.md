@@ -1211,7 +1211,10 @@ and scope ended between the verdict and the handoff, and that setup stops and
 the early cancellation guard were untested; after the repair, removing each of
 eight further guards failed its test, deriving `Clone` for `Undecided` made its
 doctest compile, and nine of the first ten guards, re-run on the repaired tree,
-still failed theirs.
+still failed theirs. The second round found that the decision phase's
+cancellation-future poll, which since that repair only registers the
+exchange's current waker, had no failing test; a test now parks an exchange
+on a decision that registers no waker, and removing that poll fails it.
 Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
 addition is not a hard cut: `Exchange`, its twelve labels and plain
 `send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built

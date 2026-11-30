@@ -1,9 +1,10 @@
 //! The decided composition with controlled I/O and a paused clock: setup that
 //! stops before the decision is asked, a decision that spends the task's
-//! cooperative budget, cleanup that the exchange defers past the handoff, and
-//! a delivered end that a spent budget withholds. The connection here has no
-//! writer guard; `transport/decision_tests.rs` runs the decision phase over
-//! the production guard.
+//! cooperative budget, cancellation waking an exchange parked on a decision,
+//! cleanup that the exchange defers past the handoff, and a delivered end that
+//! a spent budget withholds. The connection here has no writer guard;
+//! `transport/decision_tests.rs` runs the decision phase over the production
+//! guard.
 
 use super::*;
 use crate::{Handed, ResponseLimit, UnknownReason, send::await_setup};
@@ -13,12 +14,16 @@ use std::{
     future::{pending, ready},
     io,
     pin::pin,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    task::{Context, Waker},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Wake, Waker},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    sync::watch,
     task::coop::{consume_budget, has_budget_remaining},
     time::advance,
 };
@@ -225,6 +230,74 @@ async fn a_decision_that_spends_the_budget_is_still_stopped_at_the_deadline() {
         panic!("a decision that spent the budget outlived the deadline");
     };
     assert_eq!(outcome.label(), "undecided.deadline", "{outcome:?}");
+    assert!(
+        written(peer).await.is_empty(),
+        "an undecided exchange wrote"
+    );
+}
+
+/// Counts the wakes of the waker it backs.
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The decision phase holds no waker of its own while a decision is pending:
+/// it polls the cancellation future so that cancellation wakes the exchange.
+/// The decision here never registers a waker, the cancellation future is
+/// first polled by the decision phase, and the exchange is polled with a
+/// counting waker, so only that poll can make cancellation wake it.
+#[tokio::test(start_paused = true)]
+async fn cancellation_wakes_an_exchange_parked_on_a_silent_decision() {
+    let (cancel, cancellation) = watch::channel(false);
+    let gate = Gate {
+        deadline: Instant::now() + BUDGET,
+        is_cancelled: || *cancellation.borrow(),
+    };
+    let mut watched = cancellation.clone();
+    let cancelled = async move {
+        // The sender outlives the exchange, so only `true` ends this wait.
+        let _ = watched.wait_for(|cancelled| *cancelled).await;
+    };
+    let (connection, peer) = idle().await;
+    let timer = sleep_until(gate.deadline);
+    tokio::pin!(timer, cancelled);
+    let silent = |_| ((), pending::<Choice>());
+    let exchange = decide_on(
+        connection,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        silent,
+    );
+    tokio::pin!(exchange);
+    let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    let started = Instant::now();
+    assert!(exchange.as_mut().poll(&mut cx).is_pending(), "too soon");
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "woken before cancellation"
+    );
+    cancel.send(true).unwrap();
+    let woken = wakes.0.load(Ordering::SeqCst);
+    assert!(woken > 0, "cancellation did not wake the parked exchange");
+    let Poll::Ready(outcome) = exchange.as_mut().poll(&mut cx) else {
+        panic!("cancellation did not end the exchange");
+    };
+    assert_eq!(outcome.label(), "undecided.cancelled", "{outcome:?}");
+    assert_eq!(Instant::now(), started, "the exchange waited for the clock");
     assert!(
         written(peer).await.is_empty(),
         "an undecided exchange wrote"

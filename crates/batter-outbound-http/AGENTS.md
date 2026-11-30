@@ -52,8 +52,9 @@ ownership and deadline correction belong to `batter-u387`.
   a connection ending while deciding, drop and polling ownership.
 - `src/send/decided/tests.rs`: the decided composition over unguarded duplex
   I/O and a paused clock: setup stops through `await_setup` and `after_setup`,
-  a decision that spends the cooperative budget, cleanup deferred past the
-  handoff and a delivered end withheld by a spent budget.
+  a decision that spends the cooperative budget, cancellation waking an
+  exchange parked on a silent decision, cleanup deferred past the handoff and
+  a delivered end withheld by a spent budget.
 - `src/transport/tls_write_tests.rs`: real TLS buffered-request/error-read
   regressions using the same TLS assembly and driver as production.
 - `src/send/tests.rs`: a ready setup poll that consumes its connect budget.
@@ -97,10 +98,12 @@ the decision, then the stops: a completed decision is always reported, and a
 pending one is dropped at a stop. Read the stops through `gate.stopped()`
 while the decision is pending, never only through the timer: a decision that
 spends the cooperative budget makes Tokio's `Sleep` report pending after its
-deadline. After an allow verdict only `gate.stopped()` and the
-`Driver::Finished` check precede `send_request`, with no await, and the
-exchange keeps the completed decision future and its scope until right after
-the handoff, so no application destructor runs in between. Decided unsent proof rests only on `send_request` never being called;
+deadline. Keep polling the cancellation future and the timer there too: they
+register the exchange's current waker. After an allow verdict only
+`gate.stopped()` and the `Driver::Finished` check precede `send_request`, with
+no await, and the exchange keeps the completed decision future and its scope
+until right after the handoff, so no application destructor runs in between.
+Decided unsent proof rests only on `send_request` never being called;
 never derive it from `try_send_request`'s returned request, `is_closed`,
 `poll_ready` or a hyper error. Every variant for which `proves_unsent()` holds
 carries package-constructed, non-Clone evidence; never add one that holds only

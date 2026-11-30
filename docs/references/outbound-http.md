@@ -322,6 +322,16 @@ driving, completed-decision precedence, the gate's cancellation-before-clock
 order, both post-verdict checks and their order, the scope's cancellation and
 the context form's cancellation probe each still failed their tests.
 
+The second round found one more unpinned guard. Since the gate read detects a
+stop, the decision phase's poll of the cancellation future only registers the
+exchange's current waker; deleting it left every crate test passing, because
+the private cancellation futures register no waker and the loopback tests are
+woken by other registrations. The test now parks an exchange on a decision
+that registers no waker, polls it with a counting waker and requires
+cancellation to wake it before any clock movement and end it as
+`undecided.cancelled`; with the poll deleted it fails (local macOS arm64,
+recorded in `batter-0naj.1`).
+
 ## Capacity and blocking work (2026-11-11)
 
 - [AWS NAT gateway basics](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-basics.html)

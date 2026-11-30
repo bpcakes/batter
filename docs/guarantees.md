@@ -602,14 +602,18 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   the deadline or cancellation, is `NotAsked` with no invocation and no byte
   written, with an on-time control that asks once. A pending decision that
   spends the whole cooperative budget of every poll is still `Undecided` at
-  the deadline. Cleanup in the decision future or in its scope that outlasts
+  the deadline. Cancellation wakes an exchange parked on a decision that
+  registers no waker, before any clock movement, because the decision phase
+  keeps polling the cancellation future. Cleanup in the decision future or in
+  its scope that outlasts
   the deadline runs after the handoff, so the request is handed off. With the
   task's budget spent before the verdict's poll, a delivered peer close is not
   seen and the allowed request is `Handed(Unknown(Transport))`, never unsent;
   the control with budget is `AllowedUnsent(ConnectionEnded)`. Removing the
-  pending decision's gate read, dropping the decision or its scope before the
-  post-verdict gate, losing a reason in the setup conversion or invoking the
-  decision after a setup failure each failed the matching test
+  pending decision's gate read or its cancellation-future poll, dropping the
+  decision or its scope before the post-verdict gate, losing a reason in the
+  setup conversion or invoking the decision after a setup failure each failed
+  the matching test
   ([references](references.md#outbound-decision-gate-2026-11-30)).
 - `tests/decided.rs` and `tests/decided_operation.rs` show against the loopback
   peer that entry refusal, a refused connection and a stalled TLS handshake
