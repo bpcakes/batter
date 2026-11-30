@@ -90,7 +90,7 @@ Harness findings at the sync commit are listed under "Row-shape harness" below.
 
 ## Coverage record
 
-**Sync commit:** pending. This describes PR 1 of `batter-grnu.10`, based on `0faf3bea`. When PR 1 is committed, follow [Moving the sync commit](#moving-the-sync-commit) and record its hash. The previous sync commit was `d5a44143`.
+**Sync commit:** `7e3edd03` (branch `refactor/runledger-claim-identity-grnu.10`, PR 1 of `batter-grnu.10`). The verification below was last confirmed to describe the code at this commit. The previous sync commit was `d5a44143`.
 
 | Model step (LeaseHandoff.tla) | Code it stands for |
 |---|---|
