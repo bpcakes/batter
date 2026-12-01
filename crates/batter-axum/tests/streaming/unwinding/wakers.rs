@@ -271,55 +271,42 @@ fn releasing_the_previous_waker_counts_against_the_current_frame_deadline() {
             std::thread::sleep(Duration::from_millis(300));
         }
     }
-    struct PendingOnce {
-        first_poll: bool,
-        body: Body,
+    type SourcePoll = Poll<Option<Result<Frame<Bytes>, std::io::Error>>>;
+    struct ScriptedAnswer {
+        polls: std::array::IntoIter<SourcePoll, 2>,
+        reports_end: bool,
     }
-    impl PendingOnce {
-        fn before(body: Body) -> Body {
+    impl ScriptedAnswer {
+        fn after_pending(
+            answer: Option<Result<Frame<Bytes>, std::io::Error>>,
+            reports_end: bool,
+        ) -> Body {
             Body::new(Self {
-                first_poll: true,
-                body,
+                polls: [Poll::Pending, Poll::Ready(answer)].into_iter(),
+                reports_end,
             })
         }
     }
-    impl HttpBody for PendingOnce {
+    impl HttpBody for ScriptedAnswer {
         type Data = Bytes;
-        type Error = axum::Error;
+        type Error = std::io::Error;
 
-        fn poll_frame(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-            if std::mem::take(&mut self.first_poll) {
-                Poll::Pending
-            } else {
-                Pin::new(&mut self.body).poll_frame(cx)
-            }
+        fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> SourcePoll {
+            self.polls.next().unwrap_or(Poll::Ready(None))
         }
 
         fn is_end_stream(&self) -> bool {
-            self.body.is_end_stream()
+            self.reports_end && self.polls.len() == 0
         }
     }
 
-    let sources: [fn() -> Body; 3] = [
-        || {
-            PendingOnce::before(Body::from_stream(futures_util::stream::iter([Ok::<
-                _,
-                Infallible,
-            >(
-                "data"
-            )])))
-        },
-        || PendingOnce::before(Body::from("data")),
-        || {
-            Body::new(PendingThenTrailers {
-                polled: false,
-                _destroyed: Marker,
-                _panics: None,
-            })
-        },
+    let sources: [fn() -> Body; 6] = [
+        || ScriptedAnswer::after_pending(Some(Ok(Frame::data(Bytes::from_static(b"data")))), false),
+        || ScriptedAnswer::after_pending(Some(Ok(Frame::data(Bytes::from_static(b"data")))), true),
+        || ScriptedAnswer::after_pending(Some(Ok(Frame::trailers(HeaderMap::new()))), true),
+        || ScriptedAnswer::after_pending(Some(Ok(Frame::data(Bytes::new()))), true),
+        || ScriptedAnswer::after_pending(None, true),
+        || ScriptedAnswer::after_pending(Some(Err(std::io::Error::other("source failed"))), true),
     ];
     for (total, outcome) in [(200, "deadline_exceeded"), (60_000, "idle_timeout")] {
         for source in sources {

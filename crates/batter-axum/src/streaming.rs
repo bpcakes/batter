@@ -54,9 +54,10 @@ impl AdmittedRequest {
     ///   answer is destroyed like the body, below. A wait starts with the poll
     ///   that first asks for the next frame, so synchronous work the source
     ///   does inside that poll counts; a poll that never returns cannot be
-    ///   ended. Preparing data or trailers and releasing the preceding pending
-    ///   wait both count against the frame's bounds. Once a terminal frame
-    ///   is accepted, the completion event and source teardown follow.
+    ///   ended. A ready source answer (data, trailers, EOF or error) must
+    ///   finish preparation and release the previous pending wait within both
+    ///   bounds. Once a terminal answer is accepted, the completion event and
+    ///   source teardown follow.
     ///   An empty data frame is no progress: it does not restart the
     ///   idle wait, and a final one ends the message only if destroying it
     ///   and asking the source for its end stayed inside both bounds. Each

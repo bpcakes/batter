@@ -1,7 +1,7 @@
 //! One poll of an owned body's source: the bounds around it, what each
 //! answer means for the body, and the wait a pending answer leaves.
 
-use super::{BodyEnd, OwnedBody, Source};
+use super::{BodyEnd, OwnedBody, Source, yielded::ReadyAnswer};
 use axum::body::{Bytes, HttpBody};
 use http_body::Frame;
 use std::{
@@ -65,27 +65,26 @@ impl OwnedBody {
                     return this.interrupt(end);
                 }
                 let ended = live.query_source(HttpBody::is_end_stream);
+                if ended {
+                    return this.commit_answer(ReadyAnswer::Eof, idle_deadline);
+                }
                 if let Some(end) = live.overdue(idle_deadline) {
                     return this.interrupt(end);
-                }
-                if ended {
-                    let end = live.yielded_end();
-                    this.finish(end);
-                    return Poll::Ready(None);
                 }
                 if let Some(end) = live.wait(cx, idle_deadline) {
                     return this.interrupt(end);
                 }
                 cx.waker().wake_by_ref();
-                Poll::Pending
+                match live.overdue(idle_deadline) {
+                    Some(end) => this.interrupt(end),
+                    None => Poll::Pending,
+                }
             }
             Poll::Ready(Some(Ok(frame))) => this.yield_frame(frame, idle_deadline),
-            Poll::Ready(Some(Err(error))) => this.reject(BodyEnd::Failed, [error]),
-            Poll::Ready(None) => {
-                let end = live.yielded_end();
-                this.finish(end);
-                Poll::Ready(None)
+            Poll::Ready(Some(Err(error))) => {
+                this.commit_answer(ReadyAnswer::Failed(error), idle_deadline)
             }
+            Poll::Ready(None) => this.commit_answer(ReadyAnswer::Eof, idle_deadline),
             Poll::Pending => match live.wait(cx, idle_deadline) {
                 Some(end) => this.interrupt(end),
                 None => Poll::Pending,

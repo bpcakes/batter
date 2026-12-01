@@ -8,6 +8,21 @@ use http_body::Frame;
 use std::task::Poll;
 use tokio::time::Instant;
 
+/// A ready source answer whose application queries are complete. All of these
+/// must settle the preceding wait before the body commits its outcome.
+pub(super) enum ReadyAnswer {
+    Data {
+        bytes: Bytes,
+        ended: bool,
+    },
+    Trailers {
+        detached: HeaderMap,
+        originals: Vec<HeaderValue>,
+    },
+    Eof,
+    Failed(axum::Error),
+}
+
 impl OwnedBody {
     pub(super) fn yield_frame(
         &mut self,
@@ -15,49 +30,87 @@ impl OwnedBody {
         idle_deadline: Instant,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let live = self.live_mut();
-        let mut frame = match frame.into_trailers() {
-            Ok(mut trailers) => {
+        let mut bytes = match frame.into_data() {
+            Ok(bytes) => bytes,
+            Err(frame) => {
+                let mut detached = frame
+                    .into_trailers()
+                    .expect("HTTP body frame is data or trailers");
                 let mut originals = Vec::new();
-                if let Err(end) = detach_trailers(&mut trailers, &mut originals, || {
+                if let Err(end) = detach_trailers(&mut detached, &mut originals, || {
                     live.overdue(idle_deadline)
                 }) {
-                    return self.reject_trailers(end, trailers, originals);
+                    return self.reject_trailers(end, detached, originals);
                 }
-                if let Some(end) = live.finish_frame_wait(idle_deadline) {
-                    return self.reject_trailers(end, trailers, originals);
-                }
-                let detached = Frame::trailers(trailers);
-                let end = live.yielded_end();
-                let answer = self.finish_destroying(end, originals, detached);
-                return Poll::Ready(Some(Ok(answer)));
+                return self.commit_answer(
+                    ReadyAnswer::Trailers {
+                        detached,
+                        originals,
+                    },
+                    idle_deadline,
+                );
             }
-            Err(frame) => frame,
         };
-        if let Some(data) = frame.data_mut() {
-            // bytes reports custom owners as non-unique. Only native uniquely
-            // mutable storage can pass through without retaining a destructor.
-            if !data.is_unique() {
-                let detached = Bytes::copy_from_slice(data);
-                if let Some(end) = live.overdue(idle_deadline) {
-                    return self.reject(end, [frame]);
-                }
-                live.discard(std::mem::replace(data, detached));
-            }
+        // Custom owners are non-unique. Only native uniquely mutable storage
+        // can pass through without retaining an application destructor.
+        if !bytes.is_unique() {
+            let detached = Bytes::copy_from_slice(&bytes);
             if let Some(end) = live.overdue(idle_deadline) {
-                return self.reject(end, [frame]);
+                return self.reject(end, [bytes]);
             }
-            let ended = live.query_source(HttpBody::is_end_stream);
-            if let Some(end) = live.finish_frame_wait(idle_deadline) {
-                return self.reject(end, [frame]);
-            }
-            live.bytes = live.bytes.saturating_add(data.len() as u64);
-            if ended {
-                let end = live.yielded_end();
-                let answer = self.finish_holding(end, frame);
-                return Poll::Ready(Some(Ok(answer)));
-            }
+            live.discard(std::mem::replace(&mut bytes, detached));
         }
-        Poll::Ready(Some(Ok(frame)))
+        if let Some(end) = live.overdue(idle_deadline) {
+            return self.reject(end, [bytes]);
+        }
+        let ended = live.query_source(HttpBody::is_end_stream);
+        self.commit_answer(ReadyAnswer::Data { bytes, ended }, idle_deadline)
+    }
+
+    pub(super) fn commit_answer(
+        &mut self,
+        answer: ReadyAnswer,
+        idle_deadline: Instant,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let live = self.live_mut();
+        if let Some(end) = live.finish_frame_wait(idle_deadline) {
+            return match answer {
+                ReadyAnswer::Data { bytes, .. } => self.reject(end, [bytes]),
+                ReadyAnswer::Trailers {
+                    detached,
+                    originals,
+                } => self.reject_trailers(end, detached, originals),
+                ReadyAnswer::Eof => self.interrupt(end),
+                ReadyAnswer::Failed(error) => self.reject(end, [error]),
+            };
+        }
+        match answer {
+            ReadyAnswer::Data { bytes, ended } => {
+                live.bytes = live.bytes.saturating_add(bytes.len() as u64);
+                let frame = Frame::data(bytes);
+                let frame = if ended {
+                    let end = live.yielded_end();
+                    self.finish_holding(end, frame)
+                } else {
+                    frame
+                };
+                Poll::Ready(Some(Ok(frame)))
+            }
+            ReadyAnswer::Trailers {
+                detached,
+                originals,
+            } => {
+                let end = live.yielded_end();
+                let frame = self.finish_destroying(end, originals, Frame::trailers(detached));
+                Poll::Ready(Some(Ok(frame)))
+            }
+            ReadyAnswer::Eof => {
+                let end = live.yielded_end();
+                self.finish(end);
+                Poll::Ready(None)
+            }
+            ReadyAnswer::Failed(error) => self.reject(BodyEnd::Failed, [error]),
+        }
     }
 
     /// Late frames can contain original trailers even before detachment begins.
