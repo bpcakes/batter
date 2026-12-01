@@ -187,9 +187,8 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 /// outcome before deadline and cancellation resolution, as its own operation
 /// boundary under `operation`. The rerun runs only when all of these hold:
 ///
-/// - the first attempt ended [`PgAtomicError::CommitNotSubmitted`]: the runner
-///   retired its session without submitting `COMMIT` and observed no change to
-///   the transaction;
+/// - the first attempt ended [`PgAtomicError::CommitNotSubmitted`], whose
+///   rustdoc states when the runner reports it;
 /// - the body did not return a rejection: its retained result is `Ok` or
 ///   `Err(PgScopeError::Terminal(..))`. Only `Err(PgScopeError::Application(..))`
 ///   is a rejection, and it is final;
@@ -208,8 +207,7 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 ///
 /// It never reruns after success, [`PgAtomicError::Rejected`],
 /// [`PgAtomicError::Begin`], an interruption, or any
-/// [`PgAtomicError::Uncertain`] outcome, including an unconfirmed commit and
-/// observed transaction control. The rerun shares the original deadline; it
+/// [`PgAtomicError::Uncertain`] outcome. The rerun shares the original deadline; it
 /// gets no fresh budget, and its outcome is final. It can wait for locks the
 /// retired first session still holds until the server ends that session.
 /// Without the caller's

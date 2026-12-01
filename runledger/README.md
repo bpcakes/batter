@@ -161,8 +161,8 @@ Record required intents with `record_required_job_enqueue_intent` on the initial
 Both phases support savepoint-protected `application` SQL. Direct SQL against
 Runledger tables remains a low-level escape hatch, not a named lock-order guarantee.
 The runner releases outputs only after acknowledged commit, and rejections only
-after acknowledged rollback. `PgAtomicError::CommitNotSubmitted` reports a session
-retired before `COMMIT` was submitted, with no observed change to the transaction;
+after acknowledged rollback. `PgAtomicError::CommitNotSubmitted` reports a
+`COMMIT` the runner never submitted, as `batter-sqlx`'s rustdoc for it states;
 `PgAtomicError::Uncertain(PgAtomicUncertainty)` retains
 provisional results/errors and the disposition cause. A caught terminal scope
 failure cannot erase the runner's original poison cause; an abandoned operation

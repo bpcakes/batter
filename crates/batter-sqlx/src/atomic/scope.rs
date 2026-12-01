@@ -1,4 +1,5 @@
 use super::PgTransactionError;
+use crate::profile::{ProfileGate, ProfileReading};
 use sqlx::{Connection, Executor, PgConnection, Postgres, Row};
 
 /// Native SQL execution confined to a library-owned scope.
@@ -120,36 +121,27 @@ impl ScopeSavepoint {
 
 /// Revalidate the same transaction after arbitrary scoped SQL.
 ///
-/// Evidence of a changed transaction outranks profile drift observed in the
-/// same statement: a replaced transaction may have committed work, so it must
-/// never be reported as the native failure a profile mismatch produces. The
-/// profiled statement does not even evaluate the profile when continuity
-/// differs.
+/// The profiled statement does not even evaluate the profile when continuity
+/// differs; see [`Continuity::check_profiled`] for how its answer is decided.
 pub(crate) async fn validate_transaction(
     connection: &mut PgConnection,
     expected_xid: &str,
     profile: Option<&crate::PgSessionProfile>,
 ) -> Result<(), PgTransactionError> {
-    let (continuity, profile) = if let Some(profile) = profile {
-        let observed = profile
-            .observe(
-                connection,
-                crate::profile::ProfileGate::Continuity(expected_xid),
-            )
-            .await?;
-        let continuity = Continuity {
-            xid: observed.xid,
-            isolation: observed.isolation,
-            read_only: observed.read_only,
-        };
-        (continuity, observed.profile)
-    } else {
-        (Continuity::read(connection).await?, Ok(()))
-    };
-    continuity.check(expected_xid)?;
-    // The transaction is still the original: drift is a native policy failure.
-    profile?;
-    Ok(())
+    match profile {
+        None => Continuity::read(connection).await?.check(expected_xid),
+        Some(profile) => {
+            let observed = profile
+                .observe(connection, ProfileGate::Continuity(expected_xid))
+                .await?;
+            Continuity {
+                xid: observed.xid,
+                isolation: observed.isolation,
+                read_only: observed.read_only,
+            }
+            .check_profiled(expected_xid, observed.profile)
+        }
+    }
 }
 
 // The continuity reading; see `Continuity::read` for why it is written so.
@@ -197,6 +189,27 @@ impl Continuity {
             return Err(PgTransactionError::TransactionAccessChanged);
         }
         Ok(())
+    }
+
+    /// Decide one profiled observation from this reading and its profile
+    /// part. A changed transaction outranks whatever that part holds: a
+    /// replaced transaction may have committed work, so it is never reported
+    /// as the native failure drift produces. In the original transaction the
+    /// gate was open, so the facts must be there, and their verdict, drift
+    /// included, is a native failure.
+    pub(crate) fn check_profiled(
+        &self,
+        expected_xid: &str,
+        profile: ProfileReading,
+    ) -> Result<(), PgTransactionError> {
+        match (self.check(expected_xid), profile) {
+            (Err(change), _) => Err(change),
+            (Ok(()), ProfileReading::Evaluated(verdict)) => Ok(verdict?),
+            (Ok(()), ProfileReading::Withheld) => Err(sqlx::Error::Protocol(
+                "profile observation withheld the facts of the original transaction".into(),
+            )
+            .into()),
+        }
     }
 }
 

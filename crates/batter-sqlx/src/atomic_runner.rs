@@ -10,22 +10,18 @@ use sqlx::PgPool;
 
 /// Execute one atomic workflow, releasing its output only after COMMIT is
 /// acknowledged. A rejection is returned only after acknowledged ROLLBACK.
-/// When the runner lost its owner before completion, or failed the validation
-/// before `COMMIT`, without seeing a change to the transaction, the workflow
-/// returns [`PgAtomicError::CommitNotSubmitted`] whatever the body returned;
-/// an observed or unexcluded change is [`PgAtomicUncertainty::ScopeLost`].
-/// Uncertainty retains the body's result without presenting it as committed.
+/// The workflow can also end as [`PgAtomicError::CommitNotSubmitted`] or
+/// [`PgAtomicError::Uncertain`]; [`PgAtomicError`]'s rustdoc states when each
+/// outcome applies, including for transaction control the body issues and
+/// application savepoints inside a scope. Uncertainty retains the body's
+/// result without presenting it as committed.
 ///
-/// Within the guarantees, transaction control the body issues (such as
-/// `COMMIT` or `ROLLBACK`, with or without `AND CHAIN`) and application
-/// savepoints inside a scope are detected, including a rollback to an earlier
-/// application savepoint that removes the runner's own. The runner's savepoint
-/// names are generated and never given to the body: a body that obtains one
-/// and releases, rolls back to or recreates that savepoint, or that forges
-/// other runner-owned session state such as the runner's prepared statements,
-/// is outside the guarantees, as a body that breaks the rerun assertion is.
-/// The runner detects a removed savepoint only when one of its own statements
-/// touches it.
+/// The runner's savepoint names are generated and never given to the body: a
+/// body that obtains one and releases, rolls back to or recreates that
+/// savepoint, or that forges other runner-owned session state such as the
+/// runner's prepared statements, is outside the guarantees, as a body that
+/// breaks the rerun assertion is. The runner detects a removed savepoint only
+/// when one of its own statements touches it.
 ///
 /// Bound this entire future with an OperationContext when needed. Cancellation
 /// or panic retires the session and returns no output; neither proves rollback.

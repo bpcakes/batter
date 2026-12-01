@@ -21,14 +21,14 @@ use std::{error::Error, fmt, sync::Arc};
 /// other documents summarize and link here.
 ///
 /// Interruption is not one of these outcomes. Dropping a runner's future
-/// yields no outcome. A budgeted runner (`run_atomic_in` and its siblings)
-/// resolves an interruption only after it retained what the runner already
-/// acknowledged: with nothing acknowledged it returns
-/// `OperationError::Interrupted`, and an acknowledged result, such as a
-/// fail-fast rejection whose `ROLLBACK` was acknowledged before cancellation,
-/// is kept. Neither is ever [`Self::CommitNotSubmitted`]. A scope operation
-/// dropped inside a body that then continues is
-/// [`PgScopeLoss::OperationAbandoned`] and ends as
+/// yields nothing. When the budget of a budgeted runner (`run_atomic_in` and
+/// its siblings) ends, the runner returns the result its workflow had already
+/// completed, whatever it is, [`Self::CommitNotSubmitted`] included; without
+/// one, a fail-fast policy runner whose whole `ROLLBACK` was acknowledged
+/// first returns the policy error built from [`crate::PgScopeRolledBack`];
+/// otherwise it returns `OperationError::Interrupted`, which is never
+/// [`Self::CommitNotSubmitted`]. A scope operation dropped inside a body that
+/// then continues is [`PgScopeLoss::OperationAbandoned`] and ends as
 /// [`Self::CommitNotSubmitted`].
 ///
 /// ```no_run
@@ -51,21 +51,15 @@ pub enum PgAtomicError<T, E> {
     Begin(PgTransactionError),
     /// Domain rejection after acknowledged rollback of the original transaction.
     Rejected(E),
-    /// The runner retired its session without submitting `COMMIT` and observed
-    /// no change to the transaction: after body SQL, a continuity reading
-    /// identified the original transaction, with the savepoint the runner still
-    /// held, or the connection failed or the operation was abandoned before one
-    /// could. Retains the body's provisional result and the first loss cause.
+    /// The runner retired its session without submitting `COMMIT`.
+    /// [`PgCommitNotSubmitted`] states when, and what that proves. Retains the
+    /// body's provisional result and the first loss cause.
     ///
     /// Migration: an abandoned operation or a native statement failure that
     /// ended a scope was `PgAtomicUncertainty::ScopeLost`, and a native failure
     /// of the validation before `COMMIT` was `PgAtomicUncertainty::CommitUnconfirmed`.
-    /// They are now this variant, except a native failure after body SQL that
-    /// leaves a change observed or not excluded, which stays `ScopeLost`: the
-    /// probe found the transaction ended, replaced or changed, or no reading
-    /// identified it while the session still answered, or it could not confirm
-    /// the savepoint the runner still held, or the runner's `RELEASE` of its
-    /// operation savepoint failed without a failed connection. Exhaustive matches on
+    /// They are now this variant, except where [`PgCommitNotSubmitted`] says
+    /// they stay [`PgAtomicUncertainty::ScopeLost`]. Exhaustive matches on
     /// `PgAtomicError` must handle this variant.
     CommitNotSubmitted(PgCommitNotSubmitted<T, E>),
     /// Disposition was not acknowledged; retains provisional output/rejection

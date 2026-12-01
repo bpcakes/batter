@@ -31,17 +31,13 @@ SQL capability as `run_atomic`. Dropping the outer future still loses its result
 Use `run_atomic(&pool, async |scope| ...)` for application and library writes
 that share one READ COMMITTED transaction. The callback uses
 `scope.application(async |sql| ...)` and ordinary SQLx queries through
-`sql.executor()`. Outputs are provisional inside the callback; the runner
-returns `Ok(T)` only after acknowledged commit. It returns `Rejected(E)` only
-after acknowledged rollback. A workflow the runner retired without submitting
-`COMMIT` and without seeing a change to the transaction returns
-`PgAtomicError::CommitNotSubmitted`; an observed or unexcluded change is
-uncertain. After body SQL, a native failure is classified only after a probe of
-the same session, none of whose statements can commit, and every reading is
-parsed afresh from `pg_catalog`-qualified text. When each outcome applies, and
-what `CommitNotSubmitted` proves, is stated in the rustdoc of `PgAtomicError`,
-`PgAtomicUncertainty` and `PgCommitNotSubmitted`; `PgAtomicTransaction::operation`
-lists the probe's statements.
+`sql.executor()`. Outputs are provisional inside the callback. The workflow
+returns `Ok(T)` or one of `PgAtomicError`'s variants: `Begin`, `Rejected(E)`,
+`CommitNotSubmitted` for a `COMMIT` the runner never submitted, and
+`Uncertain`. When each applies, and what `CommitNotSubmitted` proves, is stated
+in the rustdoc of `PgAtomicError`, `PgAtomicUncertainty` and
+`PgCommitNotSubmitted`; `PgAtomicTransaction::operation` lists the statements
+of the probe the runner can run before it classifies a native failure.
 
 Guarantee boundary: the runner's savepoint names are generated and never
 given to the body. A body that obtains one, from monitoring views for example,
@@ -53,10 +49,9 @@ and a savepoint recreated under its name is not detected at all;
 `PgScopedSql` is not a sandbox against such manipulation. Its
 opaque `PgCommitNotSubmitted` evidence retains the body result and first loss
 cause and has no public constructor; its rustdoc states what it proves and what
-it does not. Unconfirmed commit (only after `COMMIT` was submitted), unconfirmed
-rollback and an observed or unexcluded transaction change retain the body output
-or rejection with the original cause, under `PgAtomicError::Uncertain` and the
-narrow `PgAtomicUncertainty` enum. A lost scope retains the callback result and
+it does not. The uncertain outcomes of the narrow `PgAtomicUncertainty` enum,
+under `PgAtomicError::Uncertain`, retain the body output or rejection with the
+original cause. A lost scope retains the callback result and
 the first terminal database cause even if the callback catches it. Dropping a
 polled operation records `PgScopeLoss::OperationAbandoned` instead of inventing
 a database failure. Later operations return the retained loss without running SQL.

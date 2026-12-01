@@ -70,8 +70,7 @@ let found = uncertain.source().and_then(|cause| cause.downcast_ref::<SqlxFailure
 ```
 
 A wildcard match still compiles and now receives never-submitted outcomes in
-its catch-all arm; a profile drift inside the transaction (for example a body
-`RESET ROLE`) is one of them. The fixed `Display` text for these outcomes is
+its catch-all arm. The fixed `Display` text for these outcomes is
 "PostgreSQL atomic workflow ended before COMMIT was submitted". No deprecated
 alias is kept. See the root changelog for the complete call shapes.
 

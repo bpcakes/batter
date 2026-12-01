@@ -484,16 +484,31 @@ session drop a declared schema the body never uses while an operation runs;
 the operation rejects, recovery rolls back to and releases its savepoint, and
 the identifying validation then fails on the missing schema in the still
 original transaction: the outcome is `CommitNotSubmitted` with the operation's
-`Recovery` error, the shared native cause and no committed row. Offline tests in
-`profile/validation/tests.rs` check that the profiled reading has no parameter,
-no unqualified type or operator, escape-string literals for declared names and
-only the functions its bound form called, that rendering fills each
-placeholder once, in template order, without searching a literal it already
-inlined, and that inside a transaction the profile part is gated on the
-expected XID, read committed and read write through the name-to-text equality
-the schema lookup already uses. Offline tests in `atomic/scope/tests.rs` check that a reading of the
-original XID with any other isolation or with read-only access is a change, and
-that another or no transaction outranks the modes. Offline tests in
+`Recovery` error, the shared native cause and no committed row. The
+`validation` case `inlined_names_keep_their_boundaries_under_client_encodings`
+declares a schema whose name puts `世` beside a backslash and a quote, renders
+the observation with the production renderer (compiled into the suite from
+`profile/validation/render.rs`) and, under UTF8 and each of the seven
+client-only encodings set with `SET LOCAL client_encoding`, reads one literal
+back as hex beside a following column and runs the observation: under UTF8 both
+read the name exactly, and under every other encoding the statement fails as a
+whole or reads a different name, with the next column, the name's verbatim
+tail and the observation's row structure intact. Offline tests in
+`profile/validation/tests.rs` check that the profiled reading has no parameter
+or stray `$` outside its literals, that every inlined value is a dollar-quoted
+literal whose delimiter occurs exactly twice and belongs to no other literal,
+with the value written raw, that a value holding the statement's random
+delimiter part is refused in every position, that no type or operator is
+unqualified and that it calls only the functions its bound form called, that
+rendering fills each placeholder once, in template order, without searching a
+literal it already inlined, and that inside a transaction the profile part is
+gated on the expected XID, read committed and read write through the
+name-to-text equality the schema lookup already uses. Offline tests in
+`atomic/scope/tests.rs` check that a reading of the original XID with any other
+isolation or with read-only access is a change, that another or no transaction
+outranks the modes, that a changed transaction outranks every profile part,
+and that in the original transaction a withheld profile part or drift is a
+native failure. Offline tests in
 `atomic/continuity/tests.rs` read representative `sqlx::Error` variants (one
 wildcard arm treats every variant other than `Io` as unresolved) and the I/O kinds,
 classify a failed `RELEASE` after identification and walk every probe path for

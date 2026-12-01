@@ -421,17 +421,39 @@ Against the proactive review:
    `pg_temp`. Every runner reading now goes through the simple-query protocol
    with only `pg_catalog`-qualified names, so it is parsed afresh on every call
    and runs no body code (assessment #2 on the owning Bead). The profiled
-   reading inlines declared names as escape-string literals, returns
-   continuity in a row with no profile fact, evaluates and sends the profile
-   only while continuity matches (contract answer q3), and returns the
-   session facts once and each declared setting as a scalar
+   reading returns continuity in a row with no profile fact, evaluates and
+   sends the profile only while continuity matches (contract answer q3), and
+   returns the session facts once and each declared setting as a scalar
    column of its own detail row; an intermediate form that hex-encoded them
    called functions the bound statement never called, which a role without
    PUBLIC `EXECUTE` on them could not run, one column per setting exceeds the
    server's result-set column limit, and repeating the facts on every setting
-   row multiplied the result (assessment #4 on the owning Bead, which also
-   records the fallback: if the inlined form draws another defect, return to
-   the bound, qualified statement). Transaction
+   row multiplied the result (assessment #4 on the owning Bead, which recorded
+   a fallback to the bound, qualified statement if the inlined form drew
+   another defect). It did: escape-string literals put the declared names'
+   bytes into text the server reads under whatever `client_encoding` the body
+   set, and under a multibyte client encoding a doubled backslash or a closing
+   quote can merge into the character before it. The fallback was not taken
+   (coordinator decision, owner informed, reversible before merge; assessment
+   #7 on the owning Bead): a persistent prepared statement would bring back the
+   forged-statement reading two live cases pin, and a non-persistent one adds a
+   round trip to every validation. An ASCII-only rendering through Unicode
+   escapes was rejected because PostgreSQL refuses non-ASCII Unicode escapes in
+   a SQL_ASCII database, which the released bound statement served. Each
+   inlined value is now a dollar-quoted literal with a delimiter of its own, a
+   value holding the statement's random delimiter part is refused before
+   anything is sent, and the client-encoding limit is stated once, on
+   `PgSessionProfile`. A recorded probe showed why one shared delimiter is not
+   enough: BIG5 read into EUC_TW merges a lead byte with a following `$` or
+   quote, so a shared delimiter let the next literal close the current one;
+   with a delimiter per literal the statement fails as a whole instead.
+   Regression evidence: offline tests that every delimiter occurs exactly
+   twice, that no two literals share one and that a value holding the random
+   part is refused; the live case
+   `inlined_names_keep_their_boundaries_under_client_encodings` under all seven
+   client-only encodings; mutation runs that restore the escape-string
+   renderer, share one delimiter or drop the refusal, each caught; and the
+   probes recorded in the PostgreSQL references. Transaction
    control is not provable when the connection failed or the operation is
    abandoned before the probe reads it, which is the documented residual.
    A further panel round found the probe's model incomplete (assessment #3 on

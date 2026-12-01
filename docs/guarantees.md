@@ -1795,19 +1795,14 @@ records `OperationAbandoned`, not a fabricated boundary-loss error. Ordinary
 application rejections and terminal scope failures use separate types.
 Recoverable operations use private savepoints and XID continuity.
 
-Outcomes are classified once at completion by the cause's variant and by the
-change evidence recorded beside it, never by error text or SQLSTATE. `Ok` and
-`Uncertain(CommitUnconfirmed)` follow a `COMMIT` the runner submitted; the other
-outcomes end without one. After body SQL, a native failure is classified only
-after a probe of the same session, none of whose statements can commit, and
-every reading is parsed afresh from text that names only `pg_catalog` objects.
-Profiled validation compares the transaction's continuity before the declared
-profile. When each outcome applies, and what `CommitNotSubmitted` proves and
-does not prove, is stated in one place: the rustdoc of `PgAtomicError`,
-`PgAtomicUncertainty` and `PgCommitNotSubmitted`
-(`crates/batter-sqlx/src/atomic_runner/outcome.rs`). This section summarizes
-and does not restate those rules. The behavior PostgreSQL and SQLx 0.9.0 give
-the classification is recorded against
+A workflow returns `Ok` or one of `PgAtomicError`'s variants: `Begin`,
+`Rejected`, `CommitNotSubmitted` for a `COMMIT` the runner never submitted, and
+`Uncertain` with a `PgAtomicUncertainty`. When each outcome applies, and what
+`CommitNotSubmitted` proves and does not prove, is stated in the rustdoc of
+`PgAtomicError`, `PgAtomicUncertainty` and `PgCommitNotSubmitted`
+(`crates/batter-sqlx/src/atomic_runner/outcome.rs`); this section does not
+restate it. The behavior PostgreSQL and SQLx 0.9.0 give the classification is
+recorded against
 [primary sources](references/postgresql.md#commit-submission-evidence-2026-11-30).
 
 The guarantee boundary is the runner's own session state. Its savepoint names
@@ -1828,13 +1823,12 @@ describes. `PgScopedSql` is not a sandbox against deliberate manipulation of
 the library's internal savepoints.
 
 `PgCommitNotSubmitted` is opaque, package-constructed evidence with no public
-constructor and no conversion from an uncertain outcome; its rustdoc states what
-it proves and what it does not. `CommitUnconfirmed` is constructed only after
-`COMMIT` was handed to the connection. An interrupted or dropped runner future is
-never `CommitNotSubmitted`, and a scope operation dropped inside a body that then
-continues is `OperationAbandoned` and ends as `CommitNotSubmitted`;
-`PgAtomicError`'s rustdoc states what a budgeted runner returns on interruption.
-The low-level owner's `commit` returns the same three cases as `PgCommitError`.
+constructor and no conversion from an uncertain outcome, as its compile-fail
+doctests show; its rustdoc states what it proves and what it does not.
+`PgAtomicError`'s rustdoc states what an interrupted or dropped runner returns
+and how a scope operation dropped inside a continuing body ends. The low-level
+owner's `commit` reports the same split as `PgCommitError`, whose rustdoc
+states its cases.
 
 `run_atomic_profiled_rerun_in` is the one library-owned rerun. It requires an
 explicit `PgRerunAuthorization::transaction_scoped_body()` assertion that the
@@ -1882,13 +1876,9 @@ guard at transaction birth, with no savepoint around each successful operation.
 The body and validation cost two statements for a one-query unprofiled call,
 three when profiled, excluding setup and completion. Ordinary rejection rolls
 back the guard, validates the original transaction, and acknowledges whole
-rollback before returning the original error. Missing guards and replaced
-transactions retain uncertainty: when guard recovery or validation fails
-natively after body SQL, the probe finds the session outside the original
-transaction or cannot identify its block. A connection that failed before the
-probe could identify the block, profile drift in an unchanged transaction, and
-abandonment end as `CommitNotSubmitted`. A consumer
-must implement `From<PgScopeRolledBack>`: catching a rejection cannot authorize
+rollback before returning the original error. Its losses reach the policy
+methods that correspond to the outcomes `PgAtomicError`'s rustdoc defines. A
+consumer must implement `From<PgScopeRolledBack>`: catching a rejection cannot authorize
 later SQL or turn the closed transaction into successful completion. This marker
 retains rollback evidence, not a clone of a deliberately discarded application
 error. `recoverable_sql` explicitly selects operation recovery but cannot reopen

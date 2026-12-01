@@ -45,17 +45,13 @@ impl Error for PgScopeRolledBack {}
 ///
 /// `scope.sql(...)` does not create a per-operation savepoint. One private guard
 /// is created at transaction birth so failed SQL cannot hide a replaced boundary.
-/// A loss is terminal. An observed transaction change, or a block no continuity
-/// reading identifies while the session can still answer (a missing guard
-/// included), reaches the policy's uncertain `scope_lost_after_body`. A native
-/// validation or cleanup failure after which a reading identified the original
-/// transaction, with the guard still in place, or the connection failed,
-/// profile drift in an unchanged transaction and an abandoned operation reach
-/// `commit_not_submitted`. An
-/// interrupted runner future returns no outcome. The guard's name is generated
-/// and never given to the body, and every application savepoint is newer, so
-/// only a body that obtains the name can remove the guard without ending the
-/// transaction; such a body is outside the guarantees. The runner detects a
+/// A loss is terminal and reaches the policy method for its outcome, such as
+/// `commit_not_submitted` or `scope_lost_after_body`;
+/// [`crate::PgAtomicError`]'s rustdoc states when each outcome applies,
+/// interruption included. The guard's name is generated and never given to
+/// the body, and every application savepoint is newer, so only a body that
+/// obtains the name can remove the guard without ending the transaction; such
+/// a body is outside the guarantees. The runner detects a
 /// removed guard only when one of its own statements touches it: a body that
 /// releases the guard and completes still commits its original transaction,
 /// which the validation before `COMMIT` identifies.

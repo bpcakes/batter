@@ -9,60 +9,32 @@ contracts, capability facts and validation history.
 ## Unreleased
 
 - **Breaking:** atomic outcomes now say whether the runner ever submitted
-  `COMMIT` (`batter-0naj.2`). The runner retires its session without
-  submitting `COMMIT` after an abandoned operation, a native statement failure
-  that ends a scope, or a native failure of the validation immediately before
-  `COMMIT`; each now ends as the new `PgAtomicError::CommitNotSubmitted`,
-  carrying the opaque, package-constructed `PgCommitNotSubmitted` evidence
-  (provisional result and first loss cause, no public constructor and no
-  conversion from uncertainty), unless a continuity probe observed a change.
-  After body SQL, a native failure of validation or savepoint recovery is
-  followed by that probe on the same session: a continuity `SELECT`; after an
-  original reading while the runner still holds its savepoint, `ROLLBACK TO
-  SAVEPOINT` on it to confirm that it still exists, which ends the probe; after
-  a failed reading while the savepoint is still held, `ROLLBACK TO SAVEPOINT`
-  to make the block readable, a second `SELECT` and, if either fails, a
-  `ROLLBACK`; after recovery has released the savepoint, a failed reading is
-  followed directly by `ROLLBACK`; none of these can commit. It
-  leaves the outcome never-submitted only when a continuity reading identifies
-  the original transaction by its XID, isolation and access mode, together
-  with a successful rollback to the savepoint the runner still held, or when a
-  probe statement fails with an `sqlx::Error::Io` whose kind shows the
-  connection is gone (end of stream, reset, aborted, broken pipe, not
-  connected, timed out), proving that nothing can answer on it. A successful
-  `ROLLBACK TO` the runner's savepoint identifies nothing by itself: a
-  replacement block can hold a savepoint of the same name. Every other result
-  keeps the outcome `ScopeLost` with the original native cause: no
-  transaction, another one or a changed isolation or access mode, a runner
-  savepoint found missing, and any probe failure of another variant or I/O
-  kind, which can be a stale response to an earlier statement, a notification
-  that reached the client first or a transient socket error. Every continuity
-  reading and profiled validation runs through the simple-query protocol from
-  text naming only `pg_catalog` types, functions and operators, with declared
-  profile names inlined as escape-string literals, the session facts returned
-  once in a row after the continuity row, evaluated only while continuity
-  matches, and each declared setting as a scalar column of its own
-  detail row, so no prepared statement answers for the transaction and no type
-  or operator the body placed in the search path can answer for it or run
-  inside the reading. The profile observation calls no function its bound form
-  did not, so no role needs a new grant, and statement counts are unchanged; a
-  validation now reads one row per declared setting plus the header. Savepoint
-  recovery now ends with that identifying reading inside the same boundary,
-  and a failed `RELEASE` of the runner's operation savepoint after a body that
-  returned `Ok` is uncertain unless the connection failed. Unless the body
-  issued transaction control itself and its connection failed, or its
-  operation was abandoned, before the probe could read it, a
-  `CommitNotSubmitted` transaction did not and cannot commit.
-  `CommitUnconfirmed` is now only a submitted `COMMIT` without
-  acknowledgement, and `PgAtomicUncertainty::ScopeLost` only an observed or
-  unexcluded change to the transaction (ended, replaced, isolation or access
-  mode, or no reading identified it while the connection could answer),
-  including one found by the validation before `COMMIT`.
-  Every atomic runner, the low-level owner and native Runledger's
-  `run_atomic`, `run_atomic_with` and `run_atomic_fail_fast_with` report the
-  same split. Successful operations, successful recovery and completion keep
-  their SQL, locking and statement counts; only the failure path above adds
-  the probe's statements, on the session being retired.
+  `COMMIT` (`batter-0naj.2`). An abandoned operation, a native statement
+  failure that ended a scope, and a native failure of the validation
+  immediately before `COMMIT` were `PgAtomicUncertainty::ScopeLost` or
+  `PgAtomicUncertainty::CommitUnconfirmed`. Such a workflow now ends as the new
+  `PgAtomicError::CommitNotSubmitted`, carrying the opaque, package-constructed
+  `PgCommitNotSubmitted` evidence (provisional result and first loss cause, no
+  public constructor and no conversion from uncertainty), or stays `ScopeLost`
+  where the runner observed, or could not exclude, a change to its
+  transaction. The exact rules, and what `CommitNotSubmitted` proves and does
+  not prove, are stated in the rustdoc of `PgAtomicError`,
+  `PgAtomicUncertainty` and `PgCommitNotSubmitted`. After body SQL, a native
+  failure of validation or savepoint recovery can now be followed by a
+  continuity probe on the same session, made of `SELECT`, `ROLLBACK TO
+  SAVEPOINT` and `ROLLBACK` statements, none of which can commit;
+  `PgAtomicTransaction::operation` lists them. Every continuity reading and
+  profiled validation runs through the simple-query protocol from text naming
+  only `pg_catalog` types, functions and operators, with declared profile names
+  inlined as dollar-quoted literals, each with a delimiter of its own. The
+  profile observation calls no function its bound form did not, so no role
+  needs a new grant; a validation now reads a continuity row, a facts row and
+  one row per declared setting. Every atomic runner, the low-level owner and
+  native Runledger's `run_atomic`, `run_atomic_with` and
+  `run_atomic_fail_fast_with` report the same split. Successful operations,
+  successful recovery and completion keep their SQL, locking and statement
+  counts; the probe's statements are added on the failure path, on the session
+  being retired.
 
   Matching a runner outcome adds one arm:
 
@@ -118,10 +90,8 @@ contracts, capability facts and validation history.
   // After:
   fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<T, Self::Error>) -> Self::Error;
   fn commit_unconfirmed(&self, output: T, cause: SqlxFailure) -> Self::Error;
-  // scope_lost_after_body keeps its signature; it now receives only an
-  // observed or unexcluded transaction change: no reading identified the
-  // original transaction while the connection could still answer, or a
-  // savepoint the runner held was gone.
+  // scope_lost_after_body keeps its signature; it receives the
+  // PgAtomicUncertainty::ScopeLost outcome, whose rustdoc states when.
   ```
 
   The low-level owner's `commit` returns `PgCommitError`:
@@ -263,8 +233,7 @@ contracts, capability facts and validation history.
   own error after its savepoint recovery failed, and is rerun; a body keeps
   such a rejection final by returning it as `Application`. It never reruns
   after success, a returned rejection, begin failure, interruption or any
-  uncertain outcome, including a body that ended its own transaction and then
-  failed, which the probe reports uncertain. `PgRerunOutcome` keeps the first
+  uncertain outcome. `PgRerunOutcome` keeps the first
   attempt's evidence when a rerun ran. No other runner reruns.
 
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the

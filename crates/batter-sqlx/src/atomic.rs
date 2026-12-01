@@ -245,12 +245,8 @@ impl PgAtomicTransaction {
     /// evidence. Dropping this future may lose acknowledgement even if
     /// PostgreSQL commits.
     ///
-    /// A failed validation is returned before `COMMIT` is submitted:
-    /// [`PgCommitError::NotSubmitted`] for a native failure,
-    /// [`PgCommitError::TransactionChanged`] when validation observed that
-    /// SQL this owner did not issue changed the transaction. Only a failure
-    /// after `COMMIT` was handed to the connection is
-    /// [`PgCommitError::Unconfirmed`]. Every outcome retires the session.
+    /// A failure returns [`PgCommitError`], whose rustdoc states which case
+    /// each variant reports.
     ///
     /// Migration: the error type was [`CommitUnconfirmed`] and is now
     /// [`PgCommitError`]; see its rustdoc for the exhaustive match.

@@ -4,19 +4,16 @@
 //! `ROLLBACK`, `PREPARE TRANSACTION`). Until continuity is confirmed again, a
 //! native failure of a runner statement shows nothing about whether it did:
 //! [`Unconfirmed`] holds the owner through that window and probes the same
-//! session before such a failure is classified. After body SQL, a loss is
-//! never-submitted only when a continuity reading identified the original
-//! transaction, together with the savepoint the runner still held at the
-//! failed step, or a failed connection proves that nothing can answer on it;
-//! every other result is uncertain. A body can remove that savepoint without
-//! naming it, by rolling back to an earlier application savepoint, so only a
-//! successful rollback to it shows that it is still there. A savepoint name
+//! session before such a failure is classified. Which results are
+//! never-submitted is stated on [`crate::PgCommitNotSubmitted`]; this module
+//! implements it. A body can remove the runner's savepoint without naming it,
+//! by rolling back to an earlier application savepoint, so a successful
+//! rollback to it is what shows that it is still there. A savepoint name
 //! identifies nothing by itself: a replacement block can create one with the
 //! same name. The runner notices a removed savepoint only through its own
 //! statements on that name; a body that uses the generated name is outside the
-//! runner's guarantees.
-//! Classification uses variants, I/O error kinds and probe replies only, never
-//! native error text or SQLSTATE.
+//! runner's guarantees. Classify by variants, I/O error kinds and probe
+//! replies; do not read native error text or SQLSTATE.
 use super::{
     PgAtomicTransaction, PgRollbackConfirmed, PgScopeFailure, PgScopeLoss, PgTransactionError,
     scope::{Continuity, ScopeSavepoint, command},

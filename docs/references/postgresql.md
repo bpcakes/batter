@@ -155,69 +155,133 @@ and the workspace-locked SQLx 0.9.0 registry source:
 Inference: a runner that never submitted `COMMIT` and retired its session
 leaves an open transaction block that the server rolls back when it ends the
 session, unless SQL the runner did not issue already ended the block with
-`COMMIT`, prepared it, or ran later statements outside it. No SQLSTATE is
-classified. When a runner statement fails natively after body SQL, the runner
-probes the same session before classifying. Its continuity `SELECT` reads NULL
-outside a transaction block and another XID in a replacement block: observed
-change. In a failed block every query is rejected, and only `ROLLBACK TO` the
-runner's own savepoint makes the block answer again without ending it. Its
-success does not identify the original: savepoint names resolve within the
-current transaction, so a body that commits, begins a replacement and
-recreates the generated name passes it too. Only the continuity reading after
-it identifies the transaction; when that reading or the rollback fails, a
-session that still answers `ROLLBACK` holds a block the probe cannot identify,
-which stays uncertain: once the runner's savepoint is gone, an aborted original
-and an aborted replacement after a body `COMMIT` look alike, the same limit the
+`COMMIT`, prepared it, or ran later statements outside it. The classification
+built on these facts is stated in the rustdoc of `PgAtomicError`,
+`PgAtomicUncertainty` and `PgCommitNotSubmitted`; this record keeps the
+PostgreSQL and SQLx behavior it relies on. A continuity `SELECT` reads NULL
+outside a transaction block and another XID in a replacement block. In a failed
+block every query is rejected, and `ROLLBACK TO` the runner's own savepoint
+makes the block answer again without ending it. Its success does not identify
+the original: savepoint names resolve within the current transaction, so a
+body that commits, begins a replacement and recreates the generated name passes
+it too, and once the runner's savepoint is gone an aborted original and an
+aborted replacement after a body `COMMIT` look alike, the same limit the
 2026-09-22 record below found for checking the original XID's status after a
-bare `ROLLBACK`. The same applies after savepoint recovery: the validation that
-follows it is the identifying reading. From the SQLx source, a failed probe
-statement is evidence of absence only as an `Error::Io` whose kind ends the
+bare `ROLLBACK`. From the SQLx source, a failed statement is evidence that
+nothing can answer on its connection only as an `Error::Io` whose kind ends the
 connection: every other variant can come from a connection that still
 answers, as a stale response to an earlier statement or as a notification that
 reached the client before a statement's `ReadyForQuery`, and `Error::Io` can
-carry a transient write error. The probe counts only `UnexpectedEof`,
-`ConnectionReset`, `ConnectionAborted`, `BrokenPipe`, `NotConnected` and
-`TimedOut` as proof that nothing can answer: the listener's four kinds plus a
-reset or unconnected socket, neither of which can carry another reply. It
-leaves every other failure unidentified and uncertain. Only such a failed
-connection, or an operation abandoned before the probe could read it, leaves
-`CommitNotSubmitted` resting on the body issuing no transaction control. A
-failed `RELEASE` of the runner's operation savepoint after a successful reading
-follows the same rule, because the body may have released or rolled past it.
-A reading of the original XID does not show that the runner's savepoint is
-still there: `RELEASE` and `ROLLBACK TO` an earlier savepoint remove every
+carry a transient write error. The kinds that end it are SQLx's listener's four
+(`ConnectionAborted`, `UnexpectedEof`, `TimedOut`, `BrokenPipe`) plus
+`ConnectionReset` and `NotConnected`, neither of which can carry another
+reply. A reading of the original XID does not show that the runner's savepoint
+is still there: `RELEASE` and `ROLLBACK TO` an earlier savepoint remove every
 later one, so a body can remove the runner's savepoint without naming it, by
 rolling back to an application savepoint made before it, and keep the original
-transaction open. While the runner still holds its savepoint, the probe
-therefore follows an original reading with `ROLLBACK TO` that savepoint, and
-only its success, or a failed connection, leaves the outcome never-submitted;
-"Specifying a savepoint name that has not been established is an error."
-A reading is only as trustworthy as its text: a cached prepared statement can
-be replaced by the body under the same name, and an unqualified type or
-operator can resolve to body-defined code, which in autocommit after a body
-`COMMIT` commits with the reading itself. Every runner reading therefore goes
-through `raw_sql` with only `pg_catalog`-qualified types, functions and
-operators. The profiled reading inlines its declared names as escape-string
-literals, which `standard_conforming_strings` cannot reinterpret, returns
-continuity in a row of its own, evaluates the profile only while continuity
-matches, and then returns the session facts once and each declared setting as a scalar
+transaction open; "Specifying a savepoint name that has not been established
+is an error." A reading is as trustworthy as its text: a cached prepared
+statement can be replaced by the body under the same name, and an unqualified
+type or operator can resolve to body-defined code, which in autocommit after a
+body `COMMIT` commits with the reading itself. Runner readings therefore go
+through `raw_sql` with `pg_catalog`-qualified types, functions and operators.
+The profiled reading inlines its declared names as dollar-quoted literals, each
+with a delimiter of its own (see the encoding record below), returns continuity
+in a row of its own, evaluates the profile only while continuity matches, and
+then returns the session facts once and each declared setting as a scalar
 column of its own detail row, which keeps a value spelled `NULL` apart from SQL
 NULL within the result-set column limit without repeating the facts per
 setting, and calls only the functions its bound form called, which leaves
-function grants unchanged. Savepoint identity remains outside what a reading can establish:
-names resolve to the most recent savepoint of that name in the current
-transaction, so a body that recreates the runner's generated name moves the
-runner's rollback target without changing the transaction ID. That, and any
-other use of a runner savepoint's generated name or forgery of runner-owned
-session state, is outside the guarantees: the runner detects a removed
-savepoint only when one of its own statements touches it. The 2026-09-22
-fail-fast record below therefore still holds: missing guards and replaced
-transactions retain uncertainty. The live `atomic_live` cases, including both
-notification orders, a savepoint removed by rolling back to an earlier one
-with and without profile drift, a recreated savepoint name kept as a
-documented limit, forged prepared statements and a shadowing domain, and the
-mutation runs on a local PostgreSQL 18.7 cluster, recorded in the owning Bead,
-are the executed evidence.
+function grants unchanged. Savepoint identity remains outside what a reading
+can establish: names resolve to the most recent savepoint of that name in the
+current transaction, so a body that recreates the runner's generated name
+moves the runner's rollback target without changing the transaction ID. That,
+and any other use of a runner savepoint's generated name or forgery of
+runner-owned session state, is outside the guarantees: the runner detects a
+removed savepoint only when one of its own statements touches it. The
+2026-09-22 fail-fast record below therefore still holds: missing guards and
+replaced transactions retain uncertainty. The live `atomic_live` cases,
+including both notification orders, a savepoint removed by rolling back to an
+earlier one with and without profile drift, a recreated savepoint name kept as
+a documented limit, forged prepared statements, a shadowing domain and inlined
+names under every client-only encoding, and the mutation runs on a local
+PostgreSQL 18.7 cluster, recorded in the owning Bead, are the executed
+evidence.
+
+### Inlined names under a changed client encoding, 2026-12-01
+
+A body can change `client_encoding`; SQLx 0.9.0 ignores the change and keeps
+sending UTF-8 (`connection/stream.rs`, line 147, leaves `client_encoding`
+changes unhandled). The server then reads the statement text in the encoding
+the body chose before it parses it, so text inlined into a reading must keep
+its boundaries under every encoding PostgreSQL accepts.
+
+- [Dollar-quoted string constants](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-DOLLAR-QUOTING):
+  a dollar-quoted string consists of a dollar sign, an optional tag, another
+  dollar sign, the content and the same delimiter, and "no characters inside a
+  dollar-quoted string are ever escaped: the string content is always written
+  literally". The PostgreSQL 18 lexer
+  (`src/backend/parser/scan.l`, lines 276-289 and 757-787) says the quoted
+  string "extends to the first occurrence of an identical string. There is
+  *no* processing of the quoted text", treats a `$tag$` that differs from the
+  opening one as content, and reports "unterminated dollar-quoted string" at
+  the end of input.
+- [backslash_quote](https://www.postgresql.org/docs/18/runtime-config-compatible.html#GUC-BACKSLASH-QUOTE):
+  "in some client character set encodings, there are multibyte characters in
+  which the last byte is numerically equivalent to ASCII `\`". Escape strings
+  depend on that byte; dollar quotes have none.
+- [Character set support](https://www.postgresql.org/docs/18/multibyte.html):
+  BIG5, GB18030, GBK, JOHAB, SJIS, SHIFT_JIS_2004 and UHC are client-only
+  encodings, and the built-in conversions take BIG5 to EUC_TW, MULE_INTERNAL
+  and UTF8, SJIS to EUC_JP, MULE_INTERNAL and UTF8, SHIFT_JIS_2004 to
+  EUC_JIS_2004 and UTF8, and the others to UTF8 only.
+- PostgreSQL 18 `src/common/wchar.c`: `pg_sjis_verifychar` (also used for
+  SHIFT_JIS_2004), `pg_gb18030_verifychar` and `pg_johab_verifychar` check the
+  trail byte's range, none of which includes `$` (0x24) or `'` (0x27);
+  `pg_big5_verifychar`, `pg_gbk_verifychar` and `pg_uhc_verifychar` reject only
+  a NUL trail byte. The conversions to UTF8 look each character up in a map
+  (`src/backend/utils/mb/conv.c`, `LocalToUtf`); BIG5 to EUC_TW and to
+  MULE_INTERNAL (`conversion_procs/euc_tw_and_big5/euc_tw_and_big5.c`) instead
+  compute a CNS code through `BIG5toCNS` (`big5.c`), whose `BinarySearchRange`
+  works by arithmetic on the trail byte.
+- Probes on PostgreSQL 18.7, recorded and not part of the live suite, whose
+  database is UTF8: for every lead byte 0x80-0xFF followed by `$` or by `'`,
+  `convert_from` from each client-only encoding to UTF8 converted none of the
+  128 pairs into a character that swallowed the second byte. Into EUC_TW and
+  into MULE_INTERNAL, 83 of 128 BIG5 pairs became a single character, for
+  example `convert_from('\xa224', 'BIG5')` gave EUC_TW `a2c4`; SJIS into EUC_JP
+  and MULE_INTERNAL and SHIFT_JIS_2004 into EUC_JIS_2004 swallowed none. SQLx
+  cannot connect to a MULE_INTERNAL database ("conversion between UTF8 and
+  MULE_INTERNAL is not supported"). Sending UTF-8 statement text under
+  `PGCLIENTENCODING=BIG5` to an EUC_TW database holding a schema named `丢`,
+  `ARRAY[$tq$丢$tq$, $tq$public$tq$, $tq$after$tq$]` failed with "syntax error
+  at or near "public$tq$"": the swallowed `$` let the second literal's opening
+  delimiter close the first, and the next name was read as SQL. The same
+  statement with a delimiter per literal failed with "unterminated
+  dollar-quoted string". The escape-string literals this branch used before
+  were exposed the same way through a swallowed closing quote; the released
+  statement bound the names as parameters.
+- The same probes for the name `世\name`: under SJIS the escape
+  string `E'世\\name'` read back as `e88db3e69ab40a616d65`, the doubled
+  backslash merged into a character and `\n` read as a newline, while the
+  dollar-quoted name read back as `e88db3e69ab46e616d65` with its tail intact;
+  BIG5, UHC and JOHAB refused the statement. In a SQL_ASCII database, a Unicode
+  escape such as `E'caf\u00E9'` fails with "conversion between UTF8 and
+  SQL_ASCII is not supported" while the raw name finds the schema, so an
+  ASCII-only rendering would have refused profiles that the released statement
+  verified.
+
+Inference: each inlined value is a dollar-quoted literal whose delimiter, `$t`,
+a random part drawn once per statement, `_` and the literal's position, is
+unique to that literal, and a value holding the random part is refused before
+anything is sent. A conversion can only merge a lead byte with the byte after
+it; every opening delimiter follows template ASCII, and if a merge takes the
+first `$` of a closing delimiter, that delimiter occurs nowhere later and the
+statement fails as a whole. With the client encoding unchanged the statement
+carries the bytes the released one bound, so every server encoding behaves as
+before, SQL_ASCII included. `PgSessionProfile` states the limit, and
+`inlined_names_keep_their_boundaries_under_client_encodings` checks it on the
+UTF8 database under all seven client-only encodings.
 
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 

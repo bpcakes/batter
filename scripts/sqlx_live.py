@@ -51,6 +51,7 @@ TARGETS = {
         "profiled_scope_checks_external_schema_loss_before_work",
         "profiled_schema_lookup_remains_index_eligible",
         "inlined_declarations_read_back_exactly",
+        "inlined_names_keep_their_boundaries_under_client_encodings",
         "transaction_profiles_distinguish_startup_defaults_session_settings_and_zero",
         "transaction_profiles_cover_pool_hooks_atomic_and_snapshot_work",
         "batched_profiles_preserve_large_declarations_and_statement_count",

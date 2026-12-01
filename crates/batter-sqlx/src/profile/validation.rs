@@ -1,4 +1,9 @@
-use super::{PgSessionProfile, mismatch};
+mod render;
+
+pub(crate) use render::ProfileGate;
+
+use super::{PgProfileError, PgSessionProfile, mismatch};
+use render::DelimiterCollision;
 use sqlx::{PgConnection, Row, postgres::PgRow};
 
 // All declared profile facts and atomic continuity come from one statement.
@@ -57,33 +62,39 @@ fn part(row: &PgRow, expected: i64) -> Result<(), sqlx::Error> {
     }
 }
 
-/// When the observation evaluates and sends the declared profile's facts.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ProfileGate<'a> {
-    /// Only while the session is still in the transaction with this XID, in
-    /// read committed and read write: a continuity mismatch returns the
-    /// continuity row alone, without evaluating or sending any profile fact.
-    Continuity(&'a str),
-    /// Always, for a check that compares no continuity (an idle session, or a
-    /// snapshot whose own transaction is read-only).
-    Unconditional,
+/// The declared profile's part of one observation.
+pub(crate) enum ProfileReading {
+    /// No profile row followed the continuity row: the server evaluated and
+    /// sent no profile fact. Under [`ProfileGate::Continuity`] that is the
+    /// answer for a changed transaction; under [`ProfileGate::Unconditional`]
+    /// the facts were required.
+    Withheld,
+    /// The facts were sent, and this is the declared profile's verdict on
+    /// them: drift and a value the session can no longer decode included.
+    Evaluated(Result<(), sqlx::Error>),
 }
 
 /// One validation statement's facts: the transaction's continuity, plus the
-/// declared profile's verdict. Callers inside a transaction check continuity
-/// first, so a profile mismatch can never hide a replaced transaction.
+/// declared profile's part. A caller inside a transaction decides both in one
+/// match, so a profile mismatch can never hide a replaced transaction.
 pub(crate) struct ProfiledContinuity {
     pub(crate) xid: Option<String>,
     pub(crate) isolation: String,
     pub(crate) read_only: String,
-    pub(crate) profile: Result<(), sqlx::Error>,
+    pub(crate) profile: ProfileReading,
 }
 
 impl PgSessionProfile {
     pub(crate) async fn verify(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        self.observe(connection, ProfileGate::Unconditional)
+        match self
+            .observe(connection, ProfileGate::Unconditional)
             .await?
             .profile
+        {
+            ProfileReading::Evaluated(verdict) => verdict,
+            // The unconditional gate is always open: the facts were required.
+            ProfileReading::Withheld => Err(sqlx::Error::RowNotFound),
+        }
     }
 
     pub(crate) async fn observe(
@@ -106,7 +117,12 @@ impl PgSessionProfile {
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         )
         .unzip();
-        let statement = observation(gate, &self.schemas, &timeout_names, &setting_names);
+        let statement = render::observation(gate, &self.schemas, &timeout_names, &setting_names)
+            .map_err(|DelimiterCollision| {
+                sqlx::Error::Configuration(Box::new(PgProfileError(
+                    "profile name holds the observation's delimiter",
+                )))
+            })?;
         let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
             .fetch_all(connection)
             .await?;
@@ -115,13 +131,12 @@ impl PgSessionProfile {
         let xid = continuity.try_get("xid")?;
         let isolation = continuity.try_get("isolation")?;
         let read_only = continuity.try_get("read_only")?;
-        // The gate withholds the profile part exactly when continuity differs,
-        // which callers compare first; reaching a withheld part means the two
-        // disagree, and counts as drift.
         let profile = match rest.split_first() {
-            Some((facts, details)) => ProfileFacts::from_rows(facts, details)
-                .and_then(|observed| self.check(&observed, &timeout_values, &setting_values)),
-            None => Err(sqlx::Error::RowNotFound),
+            Some((facts, details)) => ProfileReading::Evaluated(
+                ProfileFacts::from_rows(facts, details)
+                    .and_then(|observed| self.check(&observed, &timeout_values, &setting_values)),
+            ),
+            None => ProfileReading::Withheld,
         };
         Ok(ProfiledContinuity {
             xid,
@@ -163,97 +178,6 @@ impl PgSessionProfile {
         }
         Ok(())
     }
-}
-
-// The observation runs while body SQL controls the session, so it must not
-// depend on session state the body can change. The simple-query protocol
-// parses it afresh on every call, so no prepared statement the body could
-// deallocate and re-create under the same name answers for it; every type,
-// function and operator is `pg_catalog`-qualified, so neither `search_path`
-// nor `pg_temp` can redirect it; and declared names are inlined as escape-string
-// literals, which no `standard_conforming_strings` setting can reinterpret.
-// Continuity comes back in a row of its own, the profile only while the gate
-// is open: the session facts once, in a row after it, and each declared setting
-// as a scalar text column of its own detail row: text-format arrays could not
-// keep a value spelled `NULL` apart from SQL NULL, one column per setting would
-// meet the server's target-list limit, and repeating the facts on every row
-// would multiply the result. It calls only the functions the bound statement it
-// replaces called, so no role needs a new grant.
-const OBSERVATION: &str = include_str!("validation.sql");
-
-// The template's bind placeholders, in the order they appear in it.
-const PLACEHOLDERS: [&str; 4] = [
-    "$4::pg_catalog.bool",
-    "$1::pg_catalog.text[]",
-    "$2::pg_catalog.text[]",
-    "$3::pg_catalog.text[]",
-];
-
-// One pass over the template: each placeholder is searched for only in the
-// text after the previous one, never inside a literal already inlined, because
-// a declared name may itself spell a later placeholder.
-fn observation(
-    gate: ProfileGate<'_>,
-    schemas: &[String],
-    timeouts: &[&str],
-    settings: &[&str],
-) -> String {
-    let values = [
-        gate_condition(gate),
-        text_array(schemas.iter().map(String::as_str)),
-        text_array(timeouts.iter().copied()),
-        text_array(settings.iter().copied()),
-    ];
-    let mut rendered =
-        String::with_capacity(OBSERVATION.len() + values.iter().map(String::len).sum::<usize>());
-    let mut rest = OBSERVATION;
-    for (placeholder, value) in PLACEHOLDERS.into_iter().zip(&values) {
-        let (before, after) = rest
-            .split_once(placeholder)
-            .expect("validation.sql holds each placeholder once, in order");
-        rendered.push_str(before);
-        rendered.push_str(value);
-        rest = after;
-    }
-    rendered.push_str(rest);
-    rendered
-}
-
-// The gate compares the continuity columns with the expected transaction as
-// `name` literals, through the name-to-text equality the schema lookup already
-// uses, so it calls no further function. A missing XID makes it NULL: closed.
-fn gate_condition(gate: ProfileGate<'_>) -> String {
-    match gate {
-        ProfileGate::Unconditional => "true".to_owned(),
-        ProfileGate::Continuity(xid) => format!(
-            "({}::pg_catalog.name OPERATOR(pg_catalog.=) continuity.xid \
-             AND E'read committed'::pg_catalog.name OPERATOR(pg_catalog.=) continuity.isolation \
-             AND E'off'::pg_catalog.name OPERATOR(pg_catalog.=) continuity.read_only)",
-            literal(xid)
-        ),
-    }
-}
-
-fn text_array<'a>(values: impl Iterator<Item = &'a str>) -> String {
-    let elements: Vec<String> = values.map(literal).collect();
-    format!("ARRAY[{}]::pg_catalog.text[]", elements.join(", "))
-}
-
-// An escape-string literal: PostgreSQL always reads backslash escapes in `E''`
-// strings, whatever `standard_conforming_strings` says, so doubling every
-// backslash and quote keeps the value exact. It calls no function.
-fn literal(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 3);
-    quoted.push_str("E'");
-    for character in value.chars() {
-        match character {
-            '\\' => quoted.push_str("\\\\"),
-            '\'' => quoted.push_str("''"),
-            other => quoted.push(other),
-        }
-    }
-    quoted.push('\'');
-    quoted
 }
 
 #[cfg(test)]

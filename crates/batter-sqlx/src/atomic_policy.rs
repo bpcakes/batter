@@ -97,9 +97,8 @@ pub trait PgFailurePolicy<T> {
     /// independently retains the first loss cause even if this error is caught.
     fn scope_lost(&self, failure: PgScopeFailure<Self::Error>) -> Self::Error;
 
-    /// The runner retired its session without submitting `COMMIT` and never
-    /// observed that the body changed the transaction: the outcome
-    /// [`crate::PgAtomicError::CommitNotSubmitted`] describes. The evidence
+    /// The workflow ended as [`crate::PgAtomicError::CommitNotSubmitted`]: the
+    /// runner retired its session without submitting `COMMIT`. The evidence
     /// retains the body's provisional result and the first loss cause, and
     /// cannot be constructed outside this package; [`PgCommitNotSubmitted`]
     /// states when the runner reports it and what it proves.
@@ -124,13 +123,11 @@ pub trait PgFailurePolicy<T> {
         cause: PgTransactionError,
     ) -> Self::Error;
 
-    /// The runner observed, or could not exclude while the session could still
-    /// answer, that SQL it did not issue changed its transaction: the outcome
-    /// [`crate::PgAtomicUncertainty::ScopeLost`] describes, whose rustdoc states
-    /// when it applies. Neither the body's success nor its rejection proves
-    /// disposition: a changed transaction may have committed. `cause` is the
-    /// independently retained first cause, even when the body caught the mapped
-    /// scope error.
+    /// The workflow ended as [`crate::PgAtomicUncertainty::ScopeLost`], whose
+    /// rustdoc states when it applies. Neither the body's success nor its
+    /// rejection proves disposition: a changed transaction may have committed.
+    /// `cause` is the independently retained first cause, even when the body
+    /// caught the mapped scope error.
     fn scope_lost_after_body(
         &self,
         result: Result<T, Self::Error>,

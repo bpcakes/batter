@@ -91,50 +91,42 @@ Fail-fast runners keep one birth guard and omit per-operation savepoints on
 successful calls. A rejection acknowledges whole rollback before returning;
 caught rejections cannot regain SQL or commit authority. Explicit recoverable_sql
 retains operation recovery. Application savepoints may persist between fast calls.
-Observed boundary, isolation or access change remains uncertain wherever it is
-found, and profiled validation checks continuity before profile drift: the
-statement returns continuity in a row with no profile fact and evaluates and sends
-profile facts only while continuity matches (the gate), and Rust decodes every
-profile fact inside the profile verdict. A statement that fails as a whole is a
-native failure and is probed (contract answer q3). The exact outcome rules live in
-the outcome types' rustdoc; other documents summarize and link there. After body
-SQL, every native failure is probed on the same session before it is classified:
-keep body SQL and every runner statement up to the identifying continuity
-reading (validation, savepoint release, savepoint recovery and the reading after
-it) inside `Unconfirmed`, and never let an unidentified transaction block count
-as no change. Only a continuity reading identifies: a successful rollback to a
-runner savepoint does not, because a replacement block can reuse its name. But
-an original reading does not show that the runner's savepoint survived either:
-every exit passes the probe its explicit savepoint state, and while the runner
-holds its savepoint an original reading counts only after a rollback to that
-savepoint succeeds. Run every runner reading through `raw_sql` from text that
-names only `pg_catalog` types, functions and operators, with values inlined as
-escape-string (`E''`) literals and any value that may be spelled `NULL` read
-from a scalar column, never a text-format array; return shared facts once, in
-a row of their own, never repeated on each detail row; call no function the bound
-statement it replaces did not call; never a cached prepared statement, an
-unqualified cast or operator, or a bind parameter, all of which body SQL on the
-same session can redirect. A failed `RELEASE` of the runner's savepoint after
-that reading is uncertain unless the connection failed. The guarantee boundary
-is runner-owned session state: a body that uses a runner savepoint's generated
-name or forges other runner-owned state is outside the guarantees, and the
-runner detects a removed savepoint only when one of its own statements touches
-it; do not add machinery against such a body, and keep every case reachable
-without the names detected. Transport loss the probe cannot reach, other native
-failures with confirmed continuity and
-abandonment are `CommitNotSubmitted`, never known
-rollback: construct it only through the private completion classifier, never
-from text or SQLSTATE, and never from an uncertain outcome or an interruption.
-`CommitUnconfirmed` exists only after `COMMIT` was handed to the connection.
-The rerun runs at most once, only after `CommitNotSubmitted` whose body result is
-`Ok` or `PgScopeError::Terminal`, with a live context and the caller's explicit
-assertion. Only `PgScopeError::Application` is a final rejection: a propagated
-`Recovery` can carry an operation's own rejection and is rerun, so docs must say
-so; never add a rerun to a policy or fail-fast runner without a way to tell a
-rejection from a propagated loss. In the probe, only an `sqlx::Error::Io` whose
-kind shows the transport is gone (end of stream, reset, aborted, broken pipe,
-not connected, timed out) proves that nothing can answer; never let another
-failure variant or I/O kind end as no change.
+The exact outcome rules live only in the rustdoc of `PgAtomicError`,
+`PgAtomicUncertainty`, `PgCommitNotSubmitted` and the low-level `PgCommitError`;
+other documents, this guide included, say that an outcome exists and link
+there. When a rule changes, change it there and search the crate for any
+sentence that restates it. Maintainer rules that keep those outcomes true:
+profiled validation decides continuity before profile drift in one exhaustive
+match (`Continuity::check_profiled`), and the statement evaluates and sends
+profile facts only while its gate finds continuity unchanged (contract answer
+q3: a statement that fails as a whole is a native failure). Keep body SQL and
+every runner statement up to the identifying continuity reading (validation,
+savepoint release, savepoint recovery and the reading after it) inside
+`Unconfirmed`, pass the probe its explicit savepoint state, and do not let an
+unidentified transaction block count as no change. Run every runner reading
+through `raw_sql` from text that names only `pg_catalog` types, functions and
+operators; inline values only through `profile/validation/render.rs`, as
+dollar-quoted literals whose delimiters are unique to each literal, refusing a
+value that holds the statement's random part; read any value that may be
+spelled `NULL` from a scalar column, not a text-format array; return shared
+facts once, in a row of their own; and call no function the bound statement it
+replaces did not call. A cached prepared statement, an unqualified cast or
+operator, or a bind parameter can be redirected by body SQL on the same
+session. The guarantee boundary is runner-owned session state: a body that
+uses a runner savepoint's generated name or forges other runner-owned state is
+outside the guarantees, and the runner detects a removed savepoint only when
+one of its own statements touches it; do not add machinery against such a
+body, and keep every case reachable without the names detected. Construct
+`CommitNotSubmitted` only through the private completion classifier, from
+variants, I/O kinds and probe replies, not from text, SQLSTATE, an uncertain
+outcome or an interruption, and construct `CommitUnconfirmed` only after
+`COMMIT` was handed to the connection. The rerun runs at most once, only after
+`CommitNotSubmitted` whose body result is `Ok` or `PgScopeError::Terminal`,
+with a live context and the caller's explicit assertion. Only
+`PgScopeError::Application` is a final rejection: a propagated `Recovery` can
+carry an operation's own rejection and is rerun, so docs must say so; do not
+add a rerun to a policy or fail-fast runner without a way to tell a rejection
+from a propagated loss.
 Commit validates immediately before COMMIT; no await follows its acknowledgement.
 Never equate retirement, commit cancellation or an unconfirmed commit with rollback.
 Public lease closures never receive a native connection or transaction and the
