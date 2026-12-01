@@ -75,9 +75,11 @@ PostgreSQL 18 is the minimum supported server.
     the server answers it with success, or with an ERROR-severity refusal. So a
     give-up, a call dropped before its answer, a FATAL response and a client-side
     error each leave it abandoned, and a statement for an abandoned connection
-    is refused unsent. An abandoned connection stays open, so its PID cannot be
-    reused, until teardown has terminated its backend and seen it gone. The
-    backend is identified by the PID and start time recorded at connect.
+    is refused unsent. Teardown signals no backend. It closes the control
+    connection, then waits, within a bound, until the backend is gone, before
+    dropping anything. The backend is identified by the PID and start time
+    recorded at connect, so a reused PID does not count. If the backend does not
+    end within the bound, that is a teardown error.
   - Teardown drops the schema on a fresh connection. The control and teardown
     connections set the server timeouts a login may default to zero. These
     timeout and never-reused rules cover only the connections the case schema
@@ -164,8 +166,9 @@ It takes the value's arguments before acquiring and refuses a value without
 them; the statement reaches SQLx only through its private executor, whose
 `Execute` value never reports absent arguments, always names its statement and
 never forwards a value's prepared metadata. That fixes SQLx's column metadata
-only; a positional mapper (a query macro's build-time ordinals) needs a matching
-projection, which stays documented as the caller's obligation. The executor
+only. A positional mapper, a query macro's build-time ordinals decoded
+unchecked as the build-time types, needs a projection with matching order and
+compatible SQL types, which stays documented as the caller's obligation. The executor
 returns a result only
 after a completed command, reading the whole response first. Never pass the
 value straight to a connection or let SQLx choose the simple protocol, an

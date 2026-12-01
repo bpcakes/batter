@@ -29,11 +29,15 @@
 //! ERROR-severity refusal, after which the session continues. A statement the
 //! fixture gives up on, a call dropped before its answer, a FATAL response and
 //! a client-side error therefore all leave it abandoned. An abandoned
-//! connection is never used again. It stays open, so its backend's PID cannot
-//! be reused, until teardown has terminated that backend and seen it gone. The
-//! backend is identified by the PID and start time recorded at connect.
-//! Teardown then drops the schema on a fresh connection, so no late response is
-//! read, mistaken for another statement's or lost by a later step. Both
+//! connection is never used again. Teardown signals no backend. It closes the
+//! control connection, then waits on a fresh connection, within a bound, until
+//! the backend is gone. The backend is identified by the PID and start time
+//! recorded at connect, so a later backend that reuses the PID does not count.
+//! A statement still running on the server delays that end until the server
+//! finishes it and notices the closed connection. If the backend has not gone
+//! within the bound, teardown fails with that error and drops nothing.
+//! Otherwise it drops the schema on that fresh connection, so no late response
+//! is read, mistaken for another statement's or lost by a later step. Both
 //! connections disable the server timeouts a login may set by default, so only
 //! the local bound decides when the fixture gives up on them. These rules cover
 //! only the connections the case schema opens itself: its control connection
@@ -84,8 +88,6 @@ const PANICKED: &str = "the case body panicked";
 /// reuses the PID has another start time.
 const IDENTITY: &str = "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint \
      FROM pg_catalog.pg_stat_activity WHERE pid = pg_backend_pid()";
-const TERMINATE: &str = "SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity \
-     WHERE pid = $1 AND (extract(epoch FROM backend_start) * 1000000)::bigint = $2";
 const PRESENT: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity \
      WHERE pid = $1 AND (extract(epoch FROM backend_start) * 1000000)::bigint = $2)";
 
@@ -276,9 +278,9 @@ impl CaseSchema {
         }
     }
 
-    /// Tear the case down by its state: close a usable connection, or keep an
-    /// abandoned one open, and drop the schema on a fresh connection once the
-    /// control's backend is gone.
+    /// Tear the case down by its state: close the control connection, gracefully
+    /// when it is usable, then drop the schema on a fresh connection once its
+    /// backend is gone.
     async fn remove(self) -> Result {
         let Self {
             name,
@@ -306,16 +308,15 @@ impl CaseSchema {
                     (Err(closing), Err(dropping)) => combine(Err(closing), Err(dropping)),
                 }
             }
+            // Never read again: closing the socket lets its backend end once the
+            // server notices, after any statement it is still running.
             Phase::Abandoned => {
-                let dropped = teardown(&options, &name, backend, Existence::Acknowledged).await;
-                // Released only now that its backend has been seen gone.
                 drop(control);
-                dropped
+                teardown(&options, &name, backend, Existence::Acknowledged).await
             }
             Phase::Unknown => {
-                let dropped = teardown(&options, &name, backend, Existence::Possible).await;
                 drop(control);
-                dropped
+                teardown(&options, &name, backend, Existence::Possible).await
             }
         }
     }
@@ -346,7 +347,7 @@ async fn teardown(
     let mut fresh = bounded(PgConnection::connect_with(options)).await??;
     let dropped = async {
         bounded(sqlx::raw_sql(UNTIMED).execute(&mut fresh)).await??;
-        ended(&mut fresh, backend).await?;
+        gone(&mut fresh, backend).await?;
         let statement = match existence {
             Existence::Acknowledged => format!("DROP SCHEMA {name} CASCADE"),
             Existence::Possible => format!("DROP SCHEMA IF EXISTS {name} CASCADE"),
@@ -363,12 +364,9 @@ async fn teardown(
     }
 }
 
-/// Terminate `backend` if it is still there, and wait until it is gone.
-async fn ended(session: &mut PgConnection, backend: Backend) -> Result {
-    let terminate = sqlx::query(TERMINATE)
-        .bind(backend.pid)
-        .bind(backend.started);
-    bounded(terminate.execute(&mut *session)).await??;
+/// Wait, within the observation bound, until `backend` is gone. Nothing is
+/// signalled: its connection is already closed.
+async fn gone(session: &mut PgConnection, backend: Backend) -> Result {
     let deadline = Instant::now() + OBSERVE;
     loop {
         let present = sqlx::query_scalar(PRESENT)

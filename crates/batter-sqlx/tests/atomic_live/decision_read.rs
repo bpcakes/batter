@@ -19,7 +19,7 @@ use batter_sqlx::{
 };
 use sqlx::{
     PgConnection, PgPool, Row,
-    postgres::{PgPoolOptions, PgRow},
+    postgres::{PgConnectOptions, PgPoolOptions, PgRow},
 };
 use std::{
     fmt::Debug,
@@ -181,9 +181,31 @@ fn profiled_with(
     timeouts: PgSessionTimeouts,
     setting: Option<(&str, &str)>,
 ) -> Result<(CleanupStack, PgProfiledPool)> {
-    let options = fixture.pool.connect_options();
-    let login = options.get_username();
-    let mut profile = PgSessionProfile::new(login, login, vec![schema.into()], timeouts)?;
+    let options = (*fixture.pool.connect_options()).clone();
+    profiled_from(options, schema, timeouts, setting)
+}
+
+/// A profiled pool on the `public` path whose sessions never check for a
+/// closed client while a statement runs, whatever the login sets
+/// `client_connection_check_interval` to by default. A retired waiter therefore
+/// keeps waiting on the server after its socket closes.
+pub(super) fn profiled_keeping_waiters(
+    fixture: &Fixture,
+) -> Result<(CleanupStack, PgProfiledPool)> {
+    let options = (*fixture.pool.connect_options())
+        .clone()
+        .options([("client_connection_check_interval", "0")]);
+    profiled_from(options, "public", PgSessionTimeouts::disabled(), None)
+}
+
+fn profiled_from(
+    options: PgConnectOptions,
+    schema: &str,
+    timeouts: PgSessionTimeouts,
+    setting: Option<(&str, &str)>,
+) -> Result<(CleanupStack, PgProfiledPool)> {
+    let login = options.get_username().to_owned();
+    let mut profile = PgSessionProfile::new(&login, &login, vec![schema.into()], timeouts)?;
     if let Some((name, value)) = setting {
         profile = profile.with_setting(name, value)?;
     }
@@ -191,7 +213,7 @@ fn profiled_with(
     let database = pool_in(
         cleanup.reserve("decision.pool")?,
         PgPoolOptions::new().max_connections(1),
-        (*options).clone(),
+        options,
         profile,
     )?;
     Ok((cleanup, database))
@@ -360,7 +382,9 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
-    decision_case(|fixture, _| profiled(fixture), async |_, fixture, database| {
+    // Its retired waiters must outlive their closed sockets on the server.
+    let profile = |fixture: &Fixture, _: &str| profiled_keeping_waiters(fixture);
+    decision_case(profile, async |_, fixture, database| {
         let pool = database.pool();
         let mut held = bounded(pool.acquire()).await??;
         let owner = OperationOwner::new(Duration::from_secs(10))?;

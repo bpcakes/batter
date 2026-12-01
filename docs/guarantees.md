@@ -1877,9 +1877,12 @@ on every execution and looks up only on a cache miss.
 A lookup between Parse and Bind destroys an unnamed statement, so the read
 always prepares a named one, and it never reuses a value's prepared metadata,
 so SQLx describes the statement on the decision connection. That fixes SQLx's
-column metadata, not a positional mapper: a query macro's mapper reads columns
-at its build-time ordinals, so keeping the projection in that order is the
-caller's obligation. The one-command
+column metadata, not a positional mapper. A query macro's mapper reads columns
+at its build-time ordinals and decodes a column of known type unchecked as its
+build-time type, so a changed SQL type at the same ordinal is misdecoded without
+an error. Keeping the projection's order and compatible SQL types is the
+caller's obligation; where schemas can differ, a checked `Row::try_get` or an
+explicit SQL cast avoids it. The one-command
 bound covers the decision statement; SQLx's lookups stay SQLx's own statements.
 Its lookups by name are built from the arguments' type metadata, and SQLx 0.9
 interpolates array element type names into them unescaped. A legitimate name

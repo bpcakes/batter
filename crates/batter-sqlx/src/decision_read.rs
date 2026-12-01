@@ -95,9 +95,13 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 /// - **Positional mappers.** A fresh description fixes SQLx's column
 ///   metadata, not a mapper that reads columns by position. The mapper a query
 ///   macro (`query!`, `query_as!`) generates reads each field at the ordinal
-///   checked when it was built, so the decision statement's projection must
-///   keep that order on the decision connection: name the columns rather than
-///   `SELECT *`, or read them by name.
+///   checked when it was built and, for a column of a known type, decodes it
+///   unchecked as that build-time type (`try_get_unchecked`). A changed SQL type
+///   at the same ordinal is then decoded as the old type without an error. The
+///   decision statement's projection must therefore keep both that order and
+///   compatible SQL types on the decision connection: name the columns rather
+///   than `SELECT *`. Where the schema there can differ, read the columns with
+///   the checked `Row::try_get`, or cast them explicitly in the SQL.
 /// - **Trusted type metadata.** SQLx 0.9 interpolates an array element type
 ///   name, unescaped, into its lookups by name, which it sends as simple
 ///   queries whose text may hold several commands: before Parse for an

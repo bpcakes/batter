@@ -155,8 +155,11 @@ decision connection and its column metadata (names, types and order) is that
 connection's, even for a statement prepared under another search path. That
 fixes access by column name, not a positional mapper: a query macro's mapper
 (`query!`, `query_as!`) reads each field at the ordinal checked when it was
-built, so the decision statement's projection must keep that order (name the
-columns rather than `SELECT *`). The one-command bound is about the decision
+built and decodes a column of known type unchecked as its build-time type
+(`try_get_unchecked`). The decision statement's projection must therefore keep
+both that order and compatible SQL types (name the columns rather than
+`SELECT *`). Where the schema on the decision connection can differ, read with
+the checked `Row::try_get` or cast explicitly in the SQL. The one-command bound is about the decision
 statement; SQLx's lookups stay SQLx's own statements. Its lookups by name are
 built from the arguments' type metadata, and SQLx 0.9 interpolates array
 element type names into them unescaped, in a text that can hold several

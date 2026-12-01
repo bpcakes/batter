@@ -133,6 +133,13 @@ documentation before adding `PgDecisionRead`:
   return any `sqlx::Error`, an encode error included, after the response was
   drained, so a statement error's native variant does not show whether the
   statement ran.
+- sqlx-macros-core 0.9.0 `src/query/output.rs:152-163`: for a checked macro
+  column of exact type, the generated mapper reads
+  `row.try_get_unchecked::<T, _>(i)` at the build-time ordinal. Only a wildcard
+  type override falls back to the checked `row.try_get(i)`. A changed SQL type
+  at the same ordinal is therefore decoded as the build-time type without an
+  error, which is why the decision read's caller guidance asks for compatible
+  types as well as order.
 - SQLx 0.9.0 transaction status: `Connection::is_in_transaction` counts SQLx's
   own `begin` depth (`sqlx-postgres/src/transaction.rs`); the ReadyForQuery
   status that `PgConnection` records is read only by the `pub(crate)`
@@ -162,14 +169,11 @@ documentation before adding `PgDecisionRead`:
     objects", and "Using the `CASCADE` option might make the command remove
     objects in other schemas besides the one(s) named". With `IF EXISTS`, a
     missing schema raises only a notice.
-  - [pg_terminate_backend](https://www.postgresql.org/docs/18/functions-admin.html)
-    may target a backend of a role the caller is a member of. Without a timeout
-    it "returns `true` whether the process actually terminates or not", so the
-    fixture waits until the backend has left
-    [pg_stat_activity](https://www.postgresql.org/docs/18/monitoring-stats.html).
-    There, `backend_start` is the "Time when this process was started". Reading
-    it with the PID keeps a later backend that reuses the PID from being taken
-    for the one recorded. Activity "is collected when any such information is
+  - [pg_stat_activity](https://www.postgresql.org/docs/18/monitoring-stats.html):
+    after closing the control connection, teardown waits until its backend has
+    left the view; it signals no backend. `backend_start` is the "Time when this
+    process was started". Reading it with the PID keeps a later backend that
+    reuses the PID from being taken for the one recorded. Activity "is collected when any such information is
     first requested within a transaction", so each check is its own statement.
   - [Client connection defaults](https://www.postgresql.org/docs/18/runtime-config-client.html):
     for `statement_timeout`, `lock_timeout`,

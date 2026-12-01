@@ -1,7 +1,7 @@
 //! What reaches the wire as the decision statement, what must answer it before
 //! a result counts, and when the clock wins.
 use super::{
-    End, Frontend, Interruption, OperationOwner, Peer, PgDecisionError, PgDecisionRead,
+    End, Frontend, Interruption, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionRead,
     PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, VALIDATION, drive_until, interrupted,
     query, read, retired_after_statement, sent_statement, statement,
 };
@@ -372,4 +372,41 @@ async fn an_unencodable_argument_is_never_sent_unlike_a_mapper_error() {
         "{error:?}"
     );
     assert_eq!(peer.accepted(), 1, "the mapped read sent its statement");
+}
+
+#[tokio::test]
+async fn the_poll_that_reads_the_result_returns_it_with_the_connection_retired() {
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marking = {
+        let observed = observed.clone();
+        sqlx::query(SQL).map(move |row: PgRow| {
+            // SQLx has read the whole result: mark the poll that maps it.
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+            row.get::<i64, _>(0)
+        })
+    };
+    let mut pending = pin!(read(&database, owner.context()).fetch_one(marking));
+    let deadline = tokio::time::Instant::now() + OBSERVE;
+    loop {
+        let polled = futures_util::poll!(pending.as_mut());
+        if observed.load(std::sync::atomic::Ordering::SeqCst) {
+            // Nothing yields between the decision and its caller.
+            let Poll::Ready(value) = polled else {
+                panic!("the poll that read the result returned Pending");
+            };
+            assert_eq!(value.unwrap(), 42);
+            assert_eq!(database.pool().size(), 0, "retired within that poll");
+            break;
+        }
+        assert!(polled.is_pending(), "a result without its row: {polled:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the result never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    retired_after_statement(&peer, &database, 0).await;
 }
