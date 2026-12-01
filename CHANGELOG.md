@@ -30,6 +30,10 @@ contracts, capability facts and validation history.
   `ManagedObserver` / `ShutdownReport.managed` reconcile retained
   prior-interruption timestamps against the coordinator's final earliest stop
   clock across all managed components (`ManagedDisposition::reconcile_stop_clock`).
+  The coordinator samples that clock once after capturing every outcome, including
+  when a native owner finishes after the reap deadline (`batter-3wot`). Native
+  permit issuance also accounts for clocks forwarded after report delivery.
+  See the [Runledger changelog](runledger/CHANGELOG.md#shutdown-after-earlier-callback-interruptions).
 
   `batter::lifecycle::ShutdownOutcome` (`Clean(ShutdownSuccess)`,
   `CleanedUpAfterEarlierInterruptions(CleanedUpAfterEarlierInterruptions)`,

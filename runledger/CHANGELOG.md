@@ -8,6 +8,24 @@ All notable changes to this workspace are documented here.
 
 ### Shutdown after earlier callback interruptions
 
+- **Breaking:** an earlier enclosing clock forwarded before classification can
+  deny cleanup even after the terminal driver queued or delivered its report.
+  Both classifiers update the captured interruption evidence at consumption.
+  For a callback interrupted at or after `parent_started` in a queued report,
+  the same call now yields `Unsettled` (`batter-3wot`). This includes aborts
+  observed while a caller on a different Tokio runtime starts the terminal
+  driver. Both harvests timestamp their joins on the captured runtime clock
+  (`batter-sl4t`).
+
+  ```rust,ignore
+  shutdown.request_shutdown_since(parent_started);
+  let result = low_level::classify_assuming_owned_callbacks(driver.await);
+  // Before
+  assert!(matches!(result, RuntimeSettlement::StoppedWithFailures(_)));
+  // After
+  assert!(matches!(result, RuntimeSettlement::Unsettled(_)));
+  ```
+
 - Add `runledger_runtime::low_level::classify_assuming_owned_callbacks(RuntimeShutdownReport) -> RuntimeSettlement`,
   which consumes the report under the caller's explicit promise that main job
   handlers, `on_dead_letter` hooks, `JobLifecycleObserver` callbacks, and

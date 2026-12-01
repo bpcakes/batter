@@ -625,16 +625,24 @@ classification of a consumed `RuntimeShutdownReport`, and rejection of live
 supervisors or closures). `SupervisorShutdown::request_shutdown_since`
 records the enclosing parent stop timestamp inside one explicit
 `ShutdownRequest` state, and `TaskRegistry` samples `Instant::now()` and the
-stopping phase together under `ShutdownSignal`'s state mutex while bounding
+stopping phase together under `ShutdownSignal`'s state mutex. Sampling uses the
+captured native runtime clock even when a caller harvests a join on another
+runtime (`batter-sl4t`). The history bounds
 pre-forwarding callback panic messages (`MAX_PRIOR_PANIC_MESSAGE_BYTES = 1024`)
-and reconciling any callback interruption or best-effort abort recorded at or
+and reconciles any callback interruption or best-effort abort recorded at or
 after that timestamp into stop-time failures before report construction,
 exposing `RuntimeShutdownReport::callback_history()` (`RuntimeCallbackHistory::None`,
 `Exact`, or `UncertainBoundary` with proven inclusive bounds when three or more
 evicted entries span the stop boundary) and
 `RuntimeShutdownReport::truncated_callback_panic_bytes()` rather than
 retaining unbounded messages or fabricating exact counts or timestamps after
-mixed ring eviction. `classify_assuming_owned_callbacks` produces
+mixed ring eviction. A native driver can queue its report before the parent
+forwards its clock. Both native classifiers therefore keep the bounded historical
+evidence until consumption and apply the enclosing clock at that decision.
+At the process boundary, a peer can tighten the clock between two outcome
+captures after reap expires. The coordinator samples its clock once after
+collecting all outcomes and applies it to every record (`batter-3wot`).
+`classify_assuming_owned_callbacks` produces
 `RuntimeSettlement::StoppedWithFailures` carrying a genuine
 `RuntimeShutdownCleanupPermit` and
 `RuntimeShutdownFailure::EarlierCallbackInterruptions { count }` only when prior

@@ -64,8 +64,7 @@ impl TaskGroup {
     ) -> RuntimeShutdownReport {
         self.begin_immediate_shutdown(shutdown, descendants);
         descendants.abort_all();
-        let (descendant_records, mut unjoined, callback_observations) =
-            descendants.settlement_snapshot(shutdown.enclosing_requested_at());
+        let (descendant_records, mut unjoined) = descendants.settlement_snapshot();
         for task in self.tasks.drain(..) {
             let abort_requested = !task.handle.is_finished();
             if abort_requested {
@@ -99,7 +98,6 @@ impl TaskGroup {
                     .as_ref()
                     .and_then(ShutdownBudgetDecision::deadline_error),
             ),
-            callback_observations,
         )
     }
 
@@ -275,8 +273,7 @@ impl TaskGroup {
         #[cfg(test)]
         before_final_harvest.await;
         collect_finished(&mut joined, pending, records, shutdown);
-        let (descendant_records, mut unjoined, callback_observations) =
-            descendants.settlement_snapshot(shutdown.enclosing_requested_at());
+        let (descendant_records, mut unjoined) = descendants.settlement_snapshot();
         unjoined.extend(pending.iter().map(|(task, entry)| UnsettledRuntimeTask {
             task,
             id: entry.abort.id(),
@@ -298,7 +295,6 @@ impl TaskGroup {
                     .as_ref()
                     .and_then(ShutdownBudgetDecision::deadline_error),
             ),
-            callback_observations,
         )
     }
 }

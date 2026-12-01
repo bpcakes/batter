@@ -12,6 +12,7 @@ use std::{
 };
 
 mod panics;
+mod stop_clock;
 
 const UNOBSERVED: &str = "jobs runtime settlement completed after its report waiter was dropped";
 

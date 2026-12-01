@@ -513,8 +513,8 @@ impl SupervisorShutdown {
     /// The first native cause remains authoritative. Earlier enclosing timestamps
     /// tighten active phase deadlines in [`Supervisor::run_until_shutdown_report`];
     /// repeated later requests cannot restart that allowance.
-    /// Future timestamps are clamped to the current time.
-    /// This lets an adapter include scheduling delay in one parent allowance.
+    /// The captured runtime supplies the current time for clamping future timestamps,
+    /// including when another runtime forwards the parent’s clock.
     ///
     /// ```no_run
     /// # async fn stop(handle: runledger_runtime::SupervisorShutdown) {

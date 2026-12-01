@@ -404,9 +404,8 @@ fn register_peer_clock_workers(
                 pending(),
                 move |_started| {
                     if let Some(rx) = a_wrapper_observed_rx.take() {
-                        rx.recv_timeout(Duration::from_secs(5)).expect(
-                            "coordinator must harvest worker_a wrapper before worker_b tightens clock",
-                        );
+                        tokio::task::block_in_place(|| rx.recv_timeout(Duration::from_secs(5)))
+                            .expect("coordinator must harvest worker_a wrapper before worker_b tightens clock");
                     }
                     if let Some(tx) = b_stopped_tx.take() {
                         let _ = tx.send(());

@@ -349,8 +349,7 @@ async fn enclosing_stop_clock_reclassifies_same_poll_callback_and_abort_out_of_p
 
     shutdown.handle().request_since(enclosing_started);
 
-    let (descendants, pending, observations) =
-        registry.settlement_snapshot(shutdown.enclosing_requested_at());
+    let (observations, pending) = registry.settlement_snapshot();
     assert!(pending.is_empty());
     assert_eq!(
         observations.history,
@@ -362,16 +361,15 @@ async fn enclosing_stop_clock_reclassifies_same_poll_callback_and_abort_out_of_p
     );
     assert_eq!(observations.callback_failures.len(), 1);
     assert_eq!(observations.callback_failures[0].callback(), "job_handler");
-    assert_eq!(descendants.len(), 1);
-    assert_eq!(descendants[0].task, "terminal_observer");
+    assert_eq!(observations.records.len(), 1);
+    assert_eq!(observations.records[0].task, "terminal_observer");
 
     let report = RuntimeShutdownReport::from_observations(
         RuntimeShutdownCause::Requested,
         Vec::new(),
-        descendants,
+        observations,
         RuntimeShutdownSettlement::Settled,
         RuntimeShutdownObservations::default(),
-        observations,
     );
     assert!(matches!(
         crate::low_level::classify_assuming_owned_callbacks(report),
@@ -396,15 +394,13 @@ async fn ring_overflow_after_enclosing_stop_reports_truncation_without_claiming_
         });
     }
     shutdown.handle().request_since(enclosing_started);
-    let (descendants, _, observations) =
-        registry.settlement_snapshot(shutdown.enclosing_requested_at());
+    let (observations, _) = registry.settlement_snapshot();
     let report = RuntimeShutdownReport::from_observations(
         RuntimeShutdownCause::Requested,
         Vec::new(),
-        descendants,
+        observations,
         RuntimeShutdownSettlement::Settled,
         RuntimeShutdownObservations::default(),
-        observations,
     );
     assert_eq!(report.prior_callback_interruptions(), 0);
     assert!(report.latest_prior_callback_interruption_at().is_none());
@@ -435,15 +431,13 @@ async fn ring_overflow_after_enclosing_stop_reports_truncation_without_claiming_
     }
     abort_registry.collect_finished();
     abort_shutdown.handle().request_since(abort_started);
-    let (abort_descendants, _, abort_obs) =
-        abort_registry.settlement_snapshot(abort_shutdown.enclosing_requested_at());
+    let (abort_obs, _) = abort_registry.settlement_snapshot();
     let abort_report = RuntimeShutdownReport::from_observations(
         RuntimeShutdownCause::Requested,
         Vec::new(),
-        abort_descendants,
+        abort_obs,
         RuntimeShutdownSettlement::Settled,
         RuntimeShutdownObservations::default(),
-        abort_obs,
     );
     assert_eq!(abort_report.prior_callback_interruptions(), 0);
     assert_eq!(abort_report.descendants().len(), MAX_RECENT_PRIOR_RECORDS);
@@ -477,8 +471,7 @@ async fn historical_ring_overflow_before_enclosing_stop_preserves_prior_count() 
     hist_shutdown
         .handle()
         .request_since(tokio::time::Instant::now());
-    let (hist_descendants, _, hist_obs) =
-        hist_registry.settlement_snapshot(hist_shutdown.enclosing_requested_at());
+    let (hist_obs, _) = hist_registry.settlement_snapshot();
     let hist_report = RuntimeShutdownReport::from_observations(
         RuntimeShutdownCause::Requested,
         vec![RuntimeLoopRecord {
@@ -486,10 +479,9 @@ async fn historical_ring_overflow_before_enclosing_stop_preserves_prior_count() 
             result: Ok(RuntimeLoopExit::Shutdown),
             abort_requested: false,
         }],
-        hist_descendants,
+        hist_obs,
         RuntimeShutdownSettlement::Settled,
         RuntimeShutdownObservations::default(),
-        hist_obs,
     );
     assert_eq!(
         hist_report.prior_callback_interruptions(),
@@ -535,15 +527,13 @@ async fn two_entry_boundary_eviction_remains_exact() {
         });
     }
     two_shutdown.handle().request_since(two_started);
-    let (two_desc, _, two_obs) =
-        two_registry.settlement_snapshot(two_shutdown.enclosing_requested_at());
+    let (two_obs, _) = two_registry.settlement_snapshot();
     let two_report = RuntimeShutdownReport::from_observations(
         RuntimeShutdownCause::Requested,
         Vec::new(),
-        two_desc,
+        two_obs,
         RuntimeShutdownSettlement::Settled,
         RuntimeShutdownObservations::default(),
-        two_obs,
     );
     assert_eq!(
         two_report.callback_history(),
@@ -580,15 +570,13 @@ async fn mixed_ring_eviction_across_stop_boundary_reports_uncertainty_bounds() {
         });
     }
     mixed_shutdown.handle().request_since(mixed_started);
-    let (mixed_desc, _, mixed_obs) =
-        mixed_registry.settlement_snapshot(mixed_shutdown.enclosing_requested_at());
+    let (mixed_obs, _) = mixed_registry.settlement_snapshot();
     let mixed_report = RuntimeShutdownReport::from_observations(
         RuntimeShutdownCause::Requested,
         Vec::new(),
-        mixed_desc,
+        mixed_obs,
         RuntimeShutdownSettlement::Settled,
         RuntimeShutdownObservations::default(),
-        mixed_obs,
     );
     // Callback ring evicted 3 records (1..=2 prior, 1..=2 stop-time), plus 1 exact prior abort -> 2..=3 prior!
     assert_eq!(
@@ -620,7 +608,7 @@ async fn mixed_ring_eviction_across_stop_boundary_reports_uncertainty_bounds() {
 async fn shutdown_request_state_tightens_clocks_monotonically_and_preserves_first_cause() {
     let (shutdown, _rx) = crate::shutdown::ShutdownSignal::channel();
     assert!(shutdown.requested_at().is_none());
-    assert!(shutdown.enclosing_requested_at().is_none());
+    assert!(shutdown.enclosing_clock().started_at().is_none());
 
     let t1 = tokio::time::Instant::now();
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -630,19 +618,19 @@ async fn shutdown_request_state_tightens_clocks_monotonically_and_preserves_firs
 
     shutdown.request_with(RuntimeShutdownCause::LoopFailure("worker"));
     assert_eq!(shutdown.requested_at(), Some(t3));
-    assert!(shutdown.enclosing_requested_at().is_none());
+    assert!(shutdown.enclosing_clock().started_at().is_none());
 
     assert_eq!(shutdown.handle().request_since(t2), t2);
     assert_eq!(shutdown.requested_at(), Some(t2));
-    assert_eq!(shutdown.enclosing_requested_at(), Some(t2));
+    assert_eq!(shutdown.enclosing_clock().started_at(), Some(t2));
 
     assert_eq!(shutdown.handle().request_since(t3), t2);
     assert_eq!(shutdown.requested_at(), Some(t2));
-    assert_eq!(shutdown.enclosing_requested_at(), Some(t2));
+    assert_eq!(shutdown.enclosing_clock().started_at(), Some(t2));
 
     assert_eq!(shutdown.handle().request_since(t1), t1);
     assert_eq!(shutdown.requested_at(), Some(t1));
-    assert_eq!(shutdown.enclosing_requested_at(), Some(t1));
+    assert_eq!(shutdown.enclosing_clock().started_at(), Some(t1));
     assert_eq!(
         shutdown.cause(),
         RuntimeShutdownCause::LoopFailure("worker")
@@ -676,14 +664,14 @@ async fn oversized_prior_callback_panics_bound_retained_bytes_and_report_promote
     // 1. Historical stop after `latest_at`: messages stay unpromoted, omitted bytes = 0.
     tokio::time::advance(Duration::from_secs(1)).await;
     let after_all = tokio::time::Instant::now();
-    let (_, _, hist_obs) = registry.settlement_snapshot(Some(after_all));
+    shutdown.handle().request_since(after_all);
+    let (hist_obs, _) = registry.settlement_snapshot();
     let hist_report = RuntimeShutdownReport::from_observations(
         RuntimeShutdownCause::Requested,
         Vec::new(),
-        Vec::new(),
+        hist_obs,
         RuntimeShutdownSettlement::Settled,
         RuntimeShutdownObservations::default(),
-        hist_obs,
     );
     assert_eq!(
         hist_report.prior_callback_interruptions(),
@@ -696,14 +684,14 @@ async fn oversized_prior_callback_panics_bound_retained_bytes_and_report_promote
     assert_eq!(hist_report.truncated_callback_panic_bytes(), 0);
 
     // 2. Enclosing stop at `earliest_at`: all 64 promote with bounded UTF-8 messages and exact omitted byte total.
-    let (_, _, prom_obs) = registry.settlement_snapshot(Some(earliest_at));
+    shutdown.handle().request_since(earliest_at);
+    let (prom_obs, _) = registry.settlement_snapshot();
     let prom_report = RuntimeShutdownReport::from_observations(
         RuntimeShutdownCause::Requested,
         Vec::new(),
-        Vec::new(),
+        prom_obs,
         RuntimeShutdownSettlement::Settled,
         RuntimeShutdownObservations::default(),
-        prom_obs,
     );
     assert_eq!(
         prom_report.callback_failures().len(),
@@ -719,8 +707,8 @@ async fn oversized_prior_callback_panics_bound_retained_bytes_and_report_promote
     )));
 }
 
-#[test]
-fn concurrent_callback_recording_and_stop_request_serialize_stopping_phase() {
+#[tokio::test]
+async fn concurrent_callback_recording_and_stop_request_serialize_stopping_phase() {
     use std::sync::{Arc, Barrier};
 
     for _ in 0..256 {
@@ -754,9 +742,38 @@ fn concurrent_callback_recording_and_stop_request_serialize_stopping_phase() {
         let requested_at = shutdown.requested_at().expect("shutdown requested");
         let (during_stop, prior_count) = registry.callback_snapshot();
         assert_eq!(during_stop.len() as u64 + prior_count, 2);
-        let (_, _, observations) = registry.settlement_snapshot(None);
+        let (observations, _) = registry.settlement_snapshot();
         if let Some(latest_prior) = observations.history.exact_latest_prior_at() {
             assert!(latest_prior <= requested_at);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn registry_snapshot_reads_the_clock_after_harvesting_its_last_join() {
+    #[derive(Clone)]
+    struct ForwardOnHarvest(crate::shutdown::ShutdownHandle, Instant);
+    impl Drop for ForwardOnHarvest {
+        fn drop(&mut self) {
+            self.0.request_since(self.1);
+        }
+    }
+
+    let (shutdown, _) = crate::shutdown::ShutdownSignal::channel();
+    let registry = crate::settlement::TaskRegistry::supervised(shutdown.clone());
+    let boundary = Instant::now();
+    registry.record_callback(RuntimeCallbackFailure::TimedOut {
+        callback: "handler",
+    });
+    let clock = ForwardOnHarvest(shutdown.handle(), boundary);
+    let task = registry.spawn("clock_source", async move { clock });
+    while !task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    drop(task);
+    let (observed, pending) = registry.settlement_snapshot();
+    assert!(pending.is_empty());
+    assert_eq!(shutdown.enclosing_clock().started_at(), Some(boundary));
+    assert_eq!(observed.history, RuntimeCallbackHistory::default());
+    assert_eq!(observed.callback_failures[0].callback(), "handler");
 }

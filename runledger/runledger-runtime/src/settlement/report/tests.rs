@@ -345,8 +345,8 @@ fn abort_timeout_evidence_rejects_an_empty_collection() {
     ));
 }
 
-#[test]
-fn interrupted_settlement_with_no_known_tasks_never_authorizes_cleanup() {
+#[tokio::test]
+async fn interrupted_settlement_with_no_known_tasks_never_authorizes_cleanup() {
     let (shutdown, _receiver) = crate::shutdown::ShutdownSignal::channel();
     shutdown.request();
     let report = RuntimeShutdownReport::unavailable(&shutdown);

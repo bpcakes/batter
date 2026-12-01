@@ -826,8 +826,8 @@ for live supervisors and closures, plus runtime task-count observations.
 
 `ShutdownReport.managed` freezes each component's observed initialization,
 original typed native report, `ManagedDisposition`, additional failures and pending settlement at the
-end of bounded observation, after reconciling every component's retained
-prior-interruption timestamp against the coordinator's final earliest stop clock.
+end of bounded observation. It captures all outcomes first, then reads the
+coordinator’s earliest stop clock once and applies it to every frozen record.
 `ManagedSettlement::disposition` classifies native
 settlement into one exhaustive `ManagedDisposition` (`Clean`,
 `CleanupPermittedAfterEarlierInterruptions { count, latest_at }`,
@@ -867,7 +867,14 @@ signal panics, failed loop or descendant joins, abort timeouts and interrupted
 settlement still deny cleanup (`Unsettled`), whereas cooperatively joined
 failures (such as a joined signal error, a sibling component returning an error
 during drain, or a failed finalizer) still run finalizers while classifying
-overall `ShutdownOutcome` as `Failed`. On `RuntimeShutdownCause::Requested`,
+overall `ShutdownOutcome` as `Failed`. The native registry samples the enclosing
+clock under its lock after the final join harvest. The supervisor timestamps
+callback interruptions, best-effort abort joins and native stop requests on its
+captured Tokio runtime, including joins harvested by a caller on another
+runtime. It clamps forwarded timestamps to the current time on that same clock. Both native classifiers
+reconcile that captured inventory with the latest enclosing clock when they
+consume the report, including clocks forwarded after report delivery.
+On `RuntimeShutdownCause::Requested`,
 `RuntimeShutdownReport::failure()` orders drain-time loop, descendant and signal
 failures ahead of `EarlierCallbackInterruptions`. A component observer can retain a late report;
 it never changes the frozen process outcome or runs skipped finalizers afterward.

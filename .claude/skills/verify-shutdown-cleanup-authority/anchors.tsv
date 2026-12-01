@@ -1,0 +1,48 @@
+# file	count	exact text	model element that depends on it
+crates/batter-core/src/lifecycle/state.rs	1	*started = (*started).min(candidate);	CoreRequestSince: the stop clock only moves earlier
+crates/batter-core/src/lifecycle/state.rs	1	latest_prior_interruption.is_some_and(|interruption| interruption >= *started)	CoreRequestSince: overlap after tightening
+crates/batter-core/src/lifecycle/state.rs	1	updated >= *started	DriveFinishes: overlap when a prior interruption is recorded
+crates/batter-core/src/lifecycle/state.rs	1	let started = started.min(Instant::now());	CoreRequestSince: Min(t, now)
+crates/batter-core/src/lifecycle/state.rs	1	if self.stop_clock.tighten(started) {	CoreRequestSince: sets failed
+crates/batter-core/src/lifecycle/state.rs	1	if state.stop_clock.record_prior_interruption(latest_at) {	DriveFinishes: sets failed
+crates/batter-core/src/lifecycle/managed/report.rs	1	.is_some_and(|latest_at| latest_at >= stop_started)	Reconcile
+crates/batter-core/src/lifecycle/managed/report.rs	3	snapshot.reconcile_stop_clock(started);	Reconcile is applied by ManagedObserver::snapshot and ::wait
+crates/batter-core/src/lifecycle/managed/report.rs	2	| Self::CleanupPermittedAfterEarlierInterruptions { .. }	AllowsCleanup and StoppedCooperatively
+crates/batter-core/src/lifecycle/managed/report.rs	1	| Self::FailedWithCleanupPermitted { .. }	AllowsCleanup
+crates/batter-core/src/lifecycle/managed/report.rs	1	| Self::CleanupSkippedAfterEarlierInterruptions { .. }	StoppedCooperatively
+crates/batter-core/src/lifecycle/managed/drive.rs	2	coordinator.shared.request();	DriveRequestsDrain
+crates/batter-core/src/lifecycle/managed/drive.rs	1	.stop_started()	DriveRequestsDrain: reads the clock after its own request
+crates/batter-core/src/lifecycle/managed/drive.rs	1	coordinator.shared.request_since(native_started);	DrivePublishesNativeClock
+crates/batter-core/src/lifecycle/managed/drive.rs	1	Some(native_started.min(started))	DrivePublishesNativeClock: dAck
+crates/batter-core/src/lifecycle/managed/drive.rs	1	earlier = coordinator.shared.stop_before(	DriveSeesEarlierClock
+crates/batter-core/src/lifecycle/managed/drive.rs	1	.record_managed_prior_interruption(latest_at);	DriveFinishes
+crates/batter-core/src/lifecycle/managed.rs	1	.until(coordinator.shared.phase_elapsed(allowance))	UnfinishedWrappersAborted: freeze waits before it reads
+crates/batter-core/src/lifecycle/managed.rs	1	let outcome = observer.completion.borrow().clone();	FreezeCaptures
+crates/batter-core/src/lifecycle/managed.rs	1	if outcome.clean_stop_disposition().is_some() {	WrapperReturns
+crates/batter-core/src/lifecycle/tasks.rs	1	&& tasks.ordinary_work_settled(coordinator)	SupportCheckBegins
+crates/batter-core/src/lifecycle/tasks.rs	1	.all(|(_, observer)| observer.snapshot().allows_dependency_cleanup())	SupportCheckReads
+crates/batter-core/src/lifecycle.rs	1	let unsafe_exit = !abort_requested.is_empty()	FinalizersDecided
+crates/batter-core/src/lifecycle.rs	1	.any(|record| !record.outcome.allows_dependency_cleanup());	FinalizersDecided
+crates/batter-core/src/lifecycle.rs	1	_ = self.coordinator.shared.draining() => break ShutdownCause::Requested,	Classify: the cause is always Requested
+crates/batter-core/src/lifecycle/report.rs	1	_ if *cause != ShutdownCause::Requested || *forced_cancellation =>	Classify
+crates/batter-core/src/lifecycle/report.rs	1	.all(|hook| hook.reason == SkipReason::UnsafeTaskExit)	Classify
+crates/batter-runledger/src/lib.rs	1	async move { stopping.requested().await },	DriveLeavesWait
+crates/batter-runledger/src/lib.rs	1	move |started| stop.request_shutdown_since(started),	DriveCallsNativeStop
+crates/batter-runledger/src/lib.rs	1	CallbackCleanupPolicy::Conservative => native.classify(),	NativeClassifies: policy
+runledger/runledger-runtime/src/shutdown.rs	1	(self.now(), state.request.is_some())	CallbackInterrupted: instant and phase sampled together
+runledger/runledger-runtime/src/shutdown.rs	1	request.started_at = request.started_at.min(started);	DriveCallsNativeStop
+runledger/runledger-runtime/src/shutdown.rs	1	EnclosingClock::Since(current.min(parent_started))	DriveCallsNativeStop
+runledger/runledger-runtime/src/settlement.rs	2	let (now, stopping) = shutdown.sample_stopping_at();	CallbackInterrupted
+runledger/runledger-runtime/src/settlement/callbacks.rs	1	self.retained.partition_point(|(at, _)| *at < started)	Historical: strictly before the enclosing clock
+runledger/runledger-runtime/src/settlement/report.rs	1	&& matches!(policy, PriorInterruptionsPolicy::AssumeOwnedCallbacks)	NativeDisposition: policyAllows
+runledger/runledger-runtime/src/settlement/report.rs	1	RuntimeCallbackHistory::UncertainBoundary { .. } => false,	scope: lossy history always denies cleanup
+runledger/runledger-runtime/src/settlement/report.rs	1	&& self.callback_failures().is_empty()	NativeDisposition: permits
+runledger/runledger-runtime/src/task_group/report.rs	2	descendants.settlement_snapshot();	NativeSnapshots: both terminal paths harvest before reading the clock
+crates/batter-core/src/lifecycle/managed.rs	1	.expect("freeze follows drain");	FreezeReconciles: one stop clock after capture
+crates/batter-core/src/lifecycle/managed.rs	1	record.outcome.reconcile_stop_clock(started);	FreezeReconciles: all frozen dispositions
+runledger/runledger-runtime/src/settlement.rs	1	.snapshot(state.shutdown.as_ref(), &state.records);	NativeSnapshots: inventory under registry lock
+runledger/runledger-runtime/src/settlement/callbacks.rs	1	prior.reconcile(clock.started_at(), &mut observed);	NativeSnapshots: clock under registry lock
+runledger/runledger-runtime/src/settlement/report.rs	1	self.descendants.finalize();	NativeClassifies: both policies consume frozen evidence
+runledger/runledger-runtime/src/settlement/callbacks.rs	1	prior.reconcile(clock.started_at(), self);	NativeClassifies: final cutoff
+runledger/runledger-runtime/src/supervisor/preparation.rs	1	ShutdownSignal::channel_on(runtime.clone())	CallbackInterrupted: captured runtime owns the clock
+runledger/runledger-runtime/src/shutdown.rs	1	let _entered = self.runtime.enter();	CallbackInterrupted: timestamp domain for every registry insertion

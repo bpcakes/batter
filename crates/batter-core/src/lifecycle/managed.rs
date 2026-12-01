@@ -1,6 +1,8 @@
 //! Adapter-owned native runtimes with settlement retained outside their waiter.
 
 mod drive;
+#[cfg(test)]
+mod freeze_tests;
 mod report;
 
 pub use report::{
@@ -30,14 +32,34 @@ pub(super) async fn freeze(
             .until(coordinator.shared.phase_elapsed(allowance))
             .await;
     }
-    observers
+    freeze_records(observers, coordinator)
+}
+
+fn freeze_records(
+    observers: impl IntoIterator<Item = (&'static str, ManagedObserver)>,
+    coordinator: &super::LifecycleCoordinator,
+) -> Vec<ManagedRecord> {
+    let mut records: Vec<_> = observers
         .into_iter()
-        .map(|(name, observer)| ManagedRecord {
-            name,
-            outcome: observer.snapshot(),
-            observer,
+        .map(|(name, observer)| {
+            let outcome = observer.completion.borrow().clone();
+            ManagedRecord {
+                name,
+                outcome,
+                observer,
+            }
         })
-        .collect()
+        .collect();
+    // A native owner may publish an earlier clock and finish even after reap
+    // expires. Include the clock of every outcome captured above.
+    let started = coordinator
+        .shared
+        .stop_started()
+        .expect("freeze follows drain");
+    for record in &mut records {
+        record.outcome.reconcile_stop_clock(started);
+    }
+    records
 }
 
 /// Native adapter evidence about all work owned by its runtime, including its

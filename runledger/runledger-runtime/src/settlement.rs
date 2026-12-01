@@ -23,7 +23,7 @@ mod callbacks;
 mod report;
 mod task_set;
 use callbacks::CallbackHistory;
-pub(crate) use callbacks::CallbackObservations;
+pub(crate) use callbacks::DescendantObservations;
 pub use callbacks::RuntimeCallbackHistory;
 pub(crate) use report::RuntimeShutdownObservations;
 pub use report::{
@@ -676,18 +676,13 @@ impl TaskRegistry {
 
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> (Vec<RuntimeTaskRecord>, Vec<UnsettledRuntimeTask>) {
-        let (descendants, pending, _) = self.settlement_snapshot(None);
-        (descendants, pending)
+        let (observed, pending) = self.settlement_snapshot();
+        (observed.records, pending)
     }
 
     pub(crate) fn settlement_snapshot(
         &self,
-        enclosing_stop_started: Option<tokio::time::Instant>,
-    ) -> (
-        Vec<RuntimeTaskRecord>,
-        Vec<UnsettledRuntimeTask>,
-        CallbackObservations,
-    ) {
+    ) -> (DescendantObservations, Vec<UnsettledRuntimeTask>) {
         self.collect(true);
         let state = self.0.state.lock().expect("task registry is not poisoned");
         let pending = state
@@ -699,10 +694,10 @@ impl TaskRegistry {
                 abort_requested: entry.aborted,
             })
             .collect();
-        let (descendants, observations) = state
+        let observed = state
             .callbacks
-            .reconcile(enclosing_stop_started, &state.records);
-        (descendants, pending, observations)
+            .snapshot(state.shutdown.as_ref(), &state.records);
+        (observed, pending)
     }
 }
 

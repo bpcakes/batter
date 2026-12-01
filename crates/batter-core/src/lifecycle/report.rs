@@ -93,6 +93,24 @@ pub(super) enum ReportClassification {
     Failed,
 }
 
+enum EarlierInterruptions {
+    None,
+    Permit(NonZeroU64),
+    Skip(NonZeroU64),
+}
+
+impl EarlierInterruptions {
+    fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::None, other) | (other, Self::None) => other,
+            (Self::Permit(a), Self::Permit(b)) => Self::Permit(a.saturating_add(b.get())),
+            (Self::Skip(a), Self::Permit(b) | Self::Skip(b)) | (Self::Permit(a), Self::Skip(b)) => {
+                Self::Skip(a.saturating_add(b.get()))
+            }
+        }
+    }
+}
+
 impl ShutdownReport {
     /// Success excludes early exits, returned errors, panics, aborts,
     /// unobserved termination, earlier callback interruptions, and incomplete cleanup.
@@ -121,55 +139,46 @@ impl ShutdownReport {
         {
             return ReportClassification::Failed;
         }
-        let mut earlier_interruptions = 0_u64;
-        let mut any_skipped_policy = false;
+        let mut earlier = EarlierInterruptions::None;
         for record in managed {
-            match record.outcome.clean_stop_disposition() {
-                Some(ManagedDisposition::Clean) => {}
+            let component = match record.outcome.clean_stop_disposition() {
+                Some(ManagedDisposition::Clean) => continue,
                 Some(ManagedDisposition::CleanupPermittedAfterEarlierInterruptions {
                     count,
                     ..
-                }) => {
-                    earlier_interruptions = earlier_interruptions.saturating_add(count.get());
-                }
+                }) => EarlierInterruptions::Permit(count),
                 Some(ManagedDisposition::CleanupSkippedAfterEarlierInterruptions {
                     count, ..
-                }) => {
-                    earlier_interruptions = earlier_interruptions.saturating_add(count.get());
-                    any_skipped_policy = true;
-                }
+                }) => EarlierInterruptions::Skip(count),
                 Some(
                     ManagedDisposition::FailedWithCleanupPermitted { .. }
                     | ManagedDisposition::Unsettled,
                 )
                 | None => return ReportClassification::Failed,
-            }
-        }
-        let Some(count) = NonZeroU64::new(earlier_interruptions) else {
-            return if cleanup.is_success() {
-                ReportClassification::Clean
-            } else {
-                ReportClassification::Failed
             };
-        };
-        if *cause != ShutdownCause::Requested || *forced_cancellation {
-            return ReportClassification::Failed;
+            earlier = earlier.merge(component);
         }
-        if any_skipped_policy {
-            if cleanup.records.is_empty()
-                && cleanup
-                    .skipped
-                    .iter()
-                    .all(|skipped| skipped.reason == SkipReason::UnsafeTaskExit)
+        match earlier {
+            EarlierInterruptions::None if cleanup.is_success() => ReportClassification::Clean,
+            EarlierInterruptions::None => ReportClassification::Failed,
+            _ if *cause != ShutdownCause::Requested || *forced_cancellation => {
+                ReportClassification::Failed
+            }
+            EarlierInterruptions::Permit(count) if cleanup.is_success() => {
+                ReportClassification::CleanedUpAfterEarlierInterruptions(count)
+            }
+            EarlierInterruptions::Skip(count)
+                if cleanup.records.is_empty()
+                    && cleanup
+                        .skipped
+                        .iter()
+                        .all(|hook| hook.reason == SkipReason::UnsafeTaskExit) =>
             {
                 ReportClassification::CleanupSkippedAfterEarlierInterruptions(count)
-            } else {
+            }
+            EarlierInterruptions::Permit(_) | EarlierInterruptions::Skip(_) => {
                 ReportClassification::Failed
             }
-        } else if cleanup.is_success() {
-            ReportClassification::CleanedUpAfterEarlierInterruptions(count)
-        } else {
-            ReportClassification::Failed
         }
     }
 

@@ -18,6 +18,10 @@ use crate::{RuntimeSettlement, RuntimeShutdownReport};
 /// accessing shared dependencies after the callback returns, panics, or is
 /// dropped on timeout or lease loss.
 ///
+/// This call checks the captured interruptions against the latest enclosing
+/// clock supplied through [`crate::SupervisorShutdown::request_shutdown_since`],
+/// including clocks forwarded after the terminal driver queued its report.
+///
 /// Earlier callback interruptions remain recorded on the report and still
 /// prevent [`RuntimeSettlement::Clean`], producing
 /// [`RuntimeSettlement::StoppedWithFailures`] with

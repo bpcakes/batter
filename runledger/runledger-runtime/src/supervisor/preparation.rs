@@ -78,7 +78,7 @@ impl PreparedSupervisor {
             registry,
             intent_promoter_config,
         } = self;
-        let (mut shutdown, shutdown_rx) = ShutdownSignal::channel();
+        let (mut shutdown, shutdown_rx) = ShutdownSignal::channel_on(runtime.clone());
         shutdown.track_startup(initialization.clone());
         let descendants = crate::settlement::TaskRegistry::supervised(shutdown.clone());
         let mut tasks = TaskGroup::new();

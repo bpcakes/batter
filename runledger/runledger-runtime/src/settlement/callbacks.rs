@@ -1,7 +1,10 @@
 //! Callback and best-effort abort history reconciled against enclosing stop clocks.
 
 use super::RuntimeTaskRecord;
-use crate::RuntimeCallbackFailure;
+use crate::{
+    RuntimeCallbackFailure,
+    shutdown::{EnclosingStopClock, ShutdownSignal},
+};
 use std::{collections::VecDeque, num::NonZeroU64};
 use tokio::time::Instant;
 
@@ -110,10 +113,36 @@ struct PriorInterruptions {
 }
 
 #[derive(Default)]
-pub(crate) struct CallbackObservations {
+pub(crate) struct DescendantObservations {
+    pub(crate) records: Vec<RuntimeTaskRecord>,
     pub(crate) callback_failures: Vec<RuntimeCallbackFailure>,
     pub(crate) history: RuntimeCallbackHistory,
     pub(crate) truncated_callback_panic_bytes: u64,
+    // Only the still-historical, bounded rings can change classification.
+    pending: Option<Box<(EnclosingStopClock, PriorHistory)>>,
+}
+
+impl DescendantObservations {
+    pub(crate) fn finalize(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            let (clock, mut prior) = *pending;
+            prior.reconcile(clock.started_at(), self);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        records: Vec<RuntimeTaskRecord>,
+        callback_failures: Vec<RuntimeCallbackFailure>,
+        history: RuntimeCallbackHistory,
+    ) -> Self {
+        Self {
+            records,
+            callback_failures,
+            history,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -260,6 +289,7 @@ impl RingAccounting {
     }
 }
 
+#[derive(Clone)]
 struct PriorRing<T> {
     evicted: Option<EvictedWindow>,
     retained: VecDeque<(Instant, T)>,
@@ -279,9 +309,9 @@ struct ReconciledRing<T> {
     accounting: RingAccounting,
 }
 
-impl<T: Clone> PriorRing<T> {
-    // Timestamps are sampled under `TaskRegistry`'s mutex so insertion order is
-    // monotonic in `Instant`.
+impl<T> PriorRing<T> {
+    // Every collector samples the supervisor's captured runtime clock while
+    // holding the registry mutex, including terminal harvests on other threads.
     fn push(&mut self, now: Instant, item: T) {
         if self.retained.len() == MAX_RECENT_PRIOR_RECORDS
             && let Some((evicted_at, _)) = self.retained.pop_front()
@@ -309,41 +339,13 @@ impl<T: Clone> PriorRing<T> {
             .saturating_add(self.retained.len() as u64)
     }
 
-    fn reconcile(&self, enclosing_stop_started: Option<Instant>) -> ReconciledRing<T> {
-        let Some(started) = enclosing_stop_started else {
-            let count = self
-                .evicted
-                .map_or(0, |window| window.count.get())
-                .saturating_add(self.retained.len() as u64);
-            let prior = NonZeroU64::new(count).map(|count| PriorInterruptions {
-                count,
-                latest_at: self
-                    .retained
-                    .back()
-                    .map(|(at, _)| *at)
-                    .or_else(|| self.evicted.map(|window| window.latest_at))
-                    .expect("nonzero prior ring retains a timestamp"),
-            });
-            return ReconciledRing {
-                promoted: Vec::new(),
-                accounting: RingAccounting::Exact {
-                    prior,
-                    truncated_during_stop: 0,
-                },
-            };
-        };
-
-        let mut retained_prior_latest = None;
-        let mut retained_prior_count = 0_u64;
-        let mut promoted = Vec::new();
-        for (at, item) in &self.retained {
-            if *at < started {
-                retained_prior_count = retained_prior_count.saturating_add(1);
-                retained_prior_latest = Some(*at);
-            } else {
-                promoted.push(item.clone());
-            }
-        }
+    fn reconcile(&mut self, enclosing_stop_started: Option<Instant>) -> ReconciledRing<T> {
+        let split = enclosing_stop_started.map_or(self.retained.len(), |started| {
+            self.retained.partition_point(|(at, _)| *at < started)
+        });
+        let promoted = self.retained.drain(split..).map(|(_, item)| item).collect();
+        let retained_prior_count = self.retained.len() as u64;
+        let retained_prior_latest = self.retained.back().map(|(at, _)| *at);
 
         let accounting = match self.evicted {
             None => RingAccounting::Exact {
@@ -353,17 +355,25 @@ impl<T: Clone> PriorRing<T> {
                 }),
                 truncated_during_stop: 0,
             },
-            Some(window) if window.latest_at < started => RingAccounting::Exact {
-                prior: Some(PriorInterruptions {
-                    count: window.count.saturating_add(retained_prior_count),
-                    latest_at: retained_prior_latest.unwrap_or(window.latest_at),
-                }),
-                truncated_during_stop: 0,
-            },
-            Some(window) if window.earliest_at >= started => RingAccounting::Exact {
-                prior: None,
-                truncated_during_stop: window.count.get(),
-            },
+            Some(window)
+                if enclosing_stop_started.is_none_or(|started| window.latest_at < started) =>
+            {
+                RingAccounting::Exact {
+                    prior: Some(PriorInterruptions {
+                        count: window.count.saturating_add(retained_prior_count),
+                        latest_at: retained_prior_latest.unwrap_or(window.latest_at),
+                    }),
+                    truncated_during_stop: 0,
+                }
+            }
+            Some(window)
+                if enclosing_stop_started.is_some_and(|started| window.earliest_at >= started) =>
+            {
+                RingAccounting::Exact {
+                    prior: None,
+                    truncated_during_stop: window.count.get(),
+                }
+            }
             // Exactly two evicted records (`earliest_at < started <= latest_at`)
             // leave one historical record at `earliest_at` and one stop-time record.
             Some(window) if window.count.get() == 2 => RingAccounting::Exact {
@@ -408,8 +418,13 @@ fn merge_prior(
 #[derive(Default)]
 pub(super) struct CallbackHistory {
     during_stop: Vec<RuntimeCallbackFailure>,
-    prior_callbacks: PriorRing<PriorCallback>,
-    prior_aborts: PriorRing<RuntimeTaskRecord>,
+    prior: PriorHistory,
+}
+
+#[derive(Clone, Default)]
+struct PriorHistory {
+    callbacks: PriorRing<PriorCallback>,
+    aborts: PriorRing<RuntimeTaskRecord>,
 }
 
 impl CallbackHistory {
@@ -422,65 +437,73 @@ impl CallbackHistory {
         if stopping {
             self.during_stop.push(failure);
         } else {
-            self.prior_callbacks.push(now, PriorCallback::new(failure));
+            self.prior.callbacks.push(now, PriorCallback::new(failure));
         }
     }
 
     pub(super) fn record_prior_abort(&mut self, now: Instant, record: RuntimeTaskRecord) {
-        self.prior_aborts.push(now, record);
+        self.prior.aborts.push(now, record);
     }
 
     #[cfg(test)]
     pub(super) fn unreconciled_snapshot(&self) -> (Vec<RuntimeCallbackFailure>, u64) {
         (
             self.during_stop.clone(),
-            self.prior_callbacks
+            self.prior
+                .callbacks
                 .total_count()
-                .saturating_add(self.prior_aborts.total_count()),
+                .saturating_add(self.prior.aborts.total_count()),
         )
     }
 
     #[cfg(test)]
     pub(super) fn retained_panic_capacity(&self) -> usize {
-        self.prior_callbacks
+        self.prior
+            .callbacks
             .retained
             .iter()
             .map(|(_, entry)| entry.message_capacity())
             .sum()
     }
 
-    pub(super) fn reconcile(
+    pub(super) fn snapshot(
         &self,
-        enclosing_stop_started: Option<Instant>,
-        existing_descendants: &[RuntimeTaskRecord],
-    ) -> (Vec<RuntimeTaskRecord>, CallbackObservations) {
-        let callbacks = self.prior_callbacks.reconcile(enclosing_stop_started);
-        let aborts = self.prior_aborts.reconcile(enclosing_stop_started);
-
-        let mut truncated_callback_panic_bytes = 0_u64;
-        let mut callback_failures = Vec::with_capacity(
-            callbacks
-                .promoted
-                .len()
-                .saturating_add(self.during_stop.len()),
-        );
-        for entry in callbacks.promoted {
-            truncated_callback_panic_bytes =
-                truncated_callback_panic_bytes.saturating_add(entry.truncated_message_bytes);
-            callback_failures.push(entry.failure);
+        shutdown: Option<&ShutdownSignal>,
+        records: &[RuntimeTaskRecord],
+    ) -> DescendantObservations {
+        let mut observed = DescendantObservations {
+            records: records.to_vec(),
+            callback_failures: self.during_stop.clone(),
+            ..DescendantObservations::default()
+        };
+        if let Some(shutdown) = shutdown {
+            let clock = shutdown.enclosing_clock();
+            let mut prior = self.prior.clone();
+            prior.reconcile(clock.started_at(), &mut observed);
+            if observed.history.min_prior_count() > 0 {
+                observed.pending = Some(Box::new((clock, prior)));
+            }
         }
-        callback_failures.extend(self.during_stop.iter().cloned());
+        observed
+    }
+}
 
-        let mut descendants = aborts.promoted;
-        descendants.extend_from_slice(existing_descendants);
-
-        (
-            descendants,
-            CallbackObservations {
-                callback_failures,
-                history: callbacks.accounting.combine(aborts.accounting),
-                truncated_callback_panic_bytes,
-            },
-        )
+impl PriorHistory {
+    // Each tighter cutoff promotes an additional suffix. Keep the eviction
+    // windows intact so their bounds can be recomputed at the new cutoff.
+    fn reconcile(&mut self, started: Option<Instant>, observed: &mut DescendantObservations) {
+        let callbacks = self.callbacks.reconcile(started);
+        let aborts = self.aborts.reconcile(started);
+        observed.history = callbacks.accounting.combine(aborts.accounting);
+        observed.records.splice(..0, aborts.promoted);
+        observed.callback_failures.splice(
+            ..0,
+            callbacks.promoted.into_iter().map(|entry| {
+                observed.truncated_callback_panic_bytes = observed
+                    .truncated_callback_panic_bytes
+                    .saturating_add(entry.truncated_message_bytes);
+                entry.failure
+            }),
+        );
     }
 }

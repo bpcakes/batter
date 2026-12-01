@@ -1,5 +1,5 @@
 use super::{
-    CallbackObservations, RuntimeCallbackHistory, RuntimeTaskRecord, UnsettledRuntimeTask,
+    DescendantObservations, RuntimeCallbackHistory, RuntimeTaskRecord, UnsettledRuntimeTask,
 };
 
 /// A handler, observer or hook interrupted by native timeout, panic or lease
@@ -251,21 +251,15 @@ impl RuntimeShutdownSettlement {
 /// This is an internal report, not
 /// a wire payload. Retains every loop outcome and descendant failure observed in
 /// settlement; ordinary business outcomes remain durable job records.
+/// Before classification, interruption diagnostics describe the registry snapshot.
+/// The classified report includes earlier enclosing clocks received by classification.
 #[must_use = "inspect native settlement before releasing its dependencies"]
 pub struct RuntimeShutdownReport {
     cause: RuntimeShutdownCause,
     loops: Vec<RuntimeLoopRecord>,
-    descendants: Vec<RuntimeTaskRecord>,
+    descendants: DescendantObservations,
     settlement: RuntimeShutdownSettlement,
     observations: RuntimeShutdownObservations,
-    /// Callback interruptions observed after stopping began, with every cause retained.
-    callback_failures: Vec<RuntimeCallbackFailure>,
-    /// Pre-stop callback and best-effort-abort interruption accounting,
-    /// reconciled against any enclosing process stop clock.
-    callback_history: RuntimeCallbackHistory,
-    /// UTF-8 bytes omitted from promoted `callback_failures` panic messages by
-    /// bounded pre-forwarding storage.
-    truncated_callback_panic_bytes: u64,
 }
 
 /// Owner-held observations shared by every report path. Requiring the bundle
@@ -296,22 +290,20 @@ impl RuntimeShutdownReport {
         Self::from_observations(
             shutdown.cause(),
             Vec::new(),
-            Vec::new(),
+            DescendantObservations::default(),
             RuntimeShutdownSettlement::Interrupted {
                 unjoined: Vec::new(),
             },
             RuntimeShutdownObservations::from_shutdown(shutdown, None),
-            CallbackObservations::default(),
         )
     }
 
     pub(crate) fn from_observations(
         cause: RuntimeShutdownCause,
         loops: Vec<RuntimeLoopRecord>,
-        descendants: Vec<RuntimeTaskRecord>,
+        descendants: DescendantObservations,
         settlement: RuntimeShutdownSettlement,
         observations: RuntimeShutdownObservations,
-        callbacks: CallbackObservations,
     ) -> Self {
         Self {
             cause,
@@ -319,9 +311,6 @@ impl RuntimeShutdownReport {
             descendants,
             settlement,
             observations,
-            callback_failures: callbacks.callback_failures,
-            callback_history: callbacks.history,
-            truncated_callback_panic_bytes: callbacks.truncated_callback_panic_bytes,
         }
     }
 
@@ -335,25 +324,21 @@ impl RuntimeShutdownReport {
         callback_failures: Vec<RuntimeCallbackFailure>,
         prior_callback_interruptions: u64,
     ) -> Self {
-        Self {
+        let history = match std::num::NonZeroU64::new(prior_callback_interruptions) {
+            None => RuntimeCallbackHistory::default(),
+            Some(prior_count) => RuntimeCallbackHistory::Exact {
+                prior_count,
+                latest_prior_at: Instant::now(),
+                truncated_during_stop: 0,
+            },
+        };
+        Self::from_observations(
             cause,
             loops,
-            descendants,
+            DescendantObservations::for_test(descendants, callback_failures, history),
             settlement,
             observations,
-            callback_failures,
-            callback_history: match std::num::NonZeroU64::new(prior_callback_interruptions) {
-                None => RuntimeCallbackHistory::None {
-                    truncated_during_stop: 0,
-                },
-                Some(prior_count) => RuntimeCallbackHistory::Exact {
-                    prior_count,
-                    latest_prior_at: Instant::now(),
-                    truncated_during_stop: 0,
-                },
-            },
-            truncated_callback_panic_bytes: 0,
-        }
+        )
     }
 
     /// The first observed reason native shutdown began.
@@ -371,7 +356,7 @@ impl RuntimeShutdownReport {
     /// Every observed native descendant outcome, in observation order.
     #[must_use]
     pub fn descendants(&self) -> &[RuntimeTaskRecord] {
-        &self.descendants
+        &self.descendants.records
     }
 
     /// The mutually exclusive terminal settlement state.
@@ -430,7 +415,7 @@ impl RuntimeShutdownReport {
     /// Callback interruptions observed after shutdown began.
     #[must_use]
     pub fn callback_failures(&self) -> &[RuntimeCallbackFailure] {
-        &self.callback_failures
+        &self.descendants.callback_failures
     }
 
     /// Proven lower bound on callback interruptions observed before shutdown
@@ -438,7 +423,7 @@ impl RuntimeShutdownReport {
     /// [`RuntimeCallbackHistory::UncertainBoundary`].
     #[must_use]
     pub fn prior_callback_interruptions(&self) -> u64 {
-        self.callback_history.min_prior_count()
+        self.descendants.history.min_prior_count()
     }
 
     /// Monotonic timestamp of the most recent prior callback or best-effort
@@ -450,7 +435,7 @@ impl RuntimeShutdownReport {
     /// timestamp is unrecoverable.
     #[must_use]
     pub fn latest_prior_callback_interruption_at(&self) -> Option<Instant> {
-        self.callback_history.exact_latest_prior_at()
+        self.descendants.history.exact_latest_prior_at()
     }
 
     /// Exhaustive pre-forwarding callback and best-effort-abort history
@@ -470,7 +455,7 @@ impl RuntimeShutdownReport {
     /// ```
     #[must_use]
     pub fn callback_history(&self) -> RuntimeCallbackHistory {
-        self.callback_history
+        self.descendants.history
     }
 
     /// Total UTF-8 bytes omitted from [`Self::callback_failures`] panic
@@ -484,10 +469,12 @@ impl RuntimeShutdownReport {
     /// ```
     #[must_use]
     pub fn truncated_callback_panic_bytes(&self) -> u64 {
-        self.truncated_callback_panic_bytes
+        self.descendants.truncated_callback_panic_bytes
     }
 
     /// Consume this report into the single authoritative shutdown outcome.
+    /// Classification reconciles the captured interruption history against the
+    /// enclosing stop clock at this call, including updates since report delivery.
     /// Historical callback interruptions remain `Unsettled`, even if every
     /// tracked task subsequently joins: untracked children cannot be accounted for.
     ///
@@ -520,7 +507,8 @@ impl RuntimeShutdownReport {
         self.classify_with_policy(PriorInterruptionsPolicy::AssumeOwnedCallbacks)
     }
 
-    fn classify_with_policy(self, policy: PriorInterruptionsPolicy) -> RuntimeSettlement {
+    fn classify_with_policy(mut self, policy: PriorInterruptionsPolicy) -> RuntimeSettlement {
+        self.descendants.finalize();
         match (self.permits_cleanup_under(policy), self.failure()) {
             (true, None) => RuntimeSettlement::Clean(RuntimeCleanSettlement {
                 report: self,
@@ -540,7 +528,7 @@ impl RuntimeShutdownReport {
         }
     }
 
-    /// Whether shutdown succeeded.
+    /// Whether shutdown succeeded at the report boundary.
     ///
     /// Success implies dependency cleanup eligibility, but the typed
     /// [`Self::classify`] remains the authority to use at that boundary.
@@ -553,7 +541,10 @@ impl RuntimeShutdownReport {
             && self.deadline_error().is_none()
             && self.signal_error().is_none()
             && self.loops.iter().all(|record| !record.failed())
-            && self.descendants.iter().all(|record| record.error.is_none())
+            && self
+                .descendants()
+                .iter()
+                .all(|record| record.error.is_none())
     }
 
     /// The primary retained reason this report is not a success, classified for
@@ -593,11 +584,11 @@ impl RuntimeShutdownReport {
         };
         during_stop
             .or_else(|| {
-                self.callback_history.has_truncated_during_stop().then_some(
-                    RuntimeShutdownFailure::CallbackInterrupted {
+                self.callback_history()
+                    .has_truncated_during_stop()
+                    .then_some(RuntimeShutdownFailure::CallbackInterrupted {
                         callback: "truncated_stop_history",
-                    },
-                )
+                    })
             })
             .or_else(|| self.earlier_callback_failure())
     }
@@ -616,7 +607,7 @@ impl RuntimeShutdownReport {
                 .find(|record| record.task == *task)
                 .and_then(RuntimeLoopRecord::failure),
             RuntimeShutdownCause::DescendantFailure { id, task } => self
-                .descendants
+                .descendants()
                 .iter()
                 .find(|record| record.id == *id)
                 .and_then(RuntimeTaskRecord::failure)
@@ -651,7 +642,7 @@ impl RuntimeShutdownReport {
             .filter(|record| keep(record.cancelled_by_abort()))
             .find_map(RuntimeLoopRecord::failure)
             .or_else(|| {
-                self.descendants
+                self.descendants()
                     .iter()
                     .filter(|record| keep(record.cancelled_by_abort()))
                     .find_map(RuntimeTaskRecord::failure)
@@ -684,7 +675,7 @@ impl RuntimeShutdownReport {
         if let Some(failure) = self.signal_failure() {
             return Some(failure);
         }
-        if let Some(interrupted) = self.callback_failures.first() {
+        if let Some(interrupted) = self.callback_failures().first() {
             return Some(RuntimeShutdownFailure::CallbackInterrupted {
                 callback: interrupted.callback(),
             });
@@ -693,7 +684,7 @@ impl RuntimeShutdownReport {
     }
 
     fn earlier_callback_failure(&self) -> Option<RuntimeShutdownFailure> {
-        let count = self.callback_history.min_prior_count();
+        let count = self.prior_callback_interruptions();
         (count > 0).then_some(RuntimeShutdownFailure::EarlierCallbackInterruptions { count })
     }
 
@@ -725,7 +716,7 @@ impl RuntimeShutdownReport {
     }
 
     fn permits_cleanup_under(&self, policy: PriorInterruptionsPolicy) -> bool {
-        let history_allows = match self.callback_history {
+        let history_allows = match self.callback_history() {
             RuntimeCallbackHistory::None {
                 truncated_during_stop,
             } => truncated_during_stop == 0,
@@ -739,14 +730,17 @@ impl RuntimeShutdownReport {
             RuntimeCallbackHistory::UncertainBoundary { .. } => false,
         };
         history_allows
-            && self.callback_failures.is_empty()
+            && self.callback_failures().is_empty()
             && self.signal_panic().is_none()
             && matches!(
                 self.settlement,
                 RuntimeShutdownSettlement::Settled | RuntimeShutdownSettlement::GracefulTimeout
             )
             && self.loops.iter().all(|record| record.result.is_ok())
-            && self.descendants.iter().all(|record| record.error.is_none())
+            && self
+                .descendants()
+                .iter()
+                .all(|record| record.error.is_none())
     }
 }
 
@@ -761,20 +755,20 @@ impl std::fmt::Debug for RuntimeShutdownReport {
         f.debug_struct("RuntimeShutdownReport")
             .field("cause", &self.cause)
             .field("loops", &self.loops)
-            .field("descendants", &self.descendants)
+            .field("descendants", &self.descendants.records)
             .field("settlement", &self.settlement)
             .field("deadline_failed", &self.deadline_error().is_some())
             .field("signal_failed", &self.signal_error().is_some())
             .field("signal_panic", &self.signal_panic())
-            .field("callback_failures", &self.callback_failures)
+            .field("callback_failures", &self.descendants.callback_failures)
             .field(
                 "prior_callback_interruptions",
                 &self.prior_callback_interruptions(),
             )
-            .field("callback_history", &self.callback_history)
+            .field("callback_history", &self.descendants.history)
             .field(
                 "truncated_callback_panic_bytes",
-                &self.truncated_callback_panic_bytes,
+                &self.descendants.truncated_callback_panic_bytes,
             )
             .finish()
     }

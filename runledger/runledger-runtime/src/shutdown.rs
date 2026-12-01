@@ -6,6 +6,7 @@ use tokio::time::sleep;
 
 #[derive(Clone)]
 pub(crate) struct ShutdownSignal {
+    runtime: tokio::runtime::Handle,
     shutdown_tx: watch::Sender<bool>,
     startup: Option<crate::startup::Initialization>,
     state: Arc<Mutex<ShutdownState>>,
@@ -62,22 +63,55 @@ impl ShutdownState {
     }
 }
 
+/// Read-only view shared with an unclassified report. Holding it keeps the
+/// final clock observable without keeping the shutdown watch channel open.
+pub(crate) struct EnclosingStopClock(Arc<Mutex<ShutdownState>>);
+
+impl EnclosingStopClock {
+    pub(crate) fn started_at(&self) -> Option<tokio::time::Instant> {
+        match self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .request
+            .as_ref()?
+            .enclosing
+        {
+            EnclosingClock::Absent => None,
+            EnclosingClock::Since(started) => Some(started),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ShutdownHandle {
     signal: ShutdownSignal,
 }
 
 impl ShutdownSignal {
+    #[cfg(test)]
     pub(crate) fn channel() -> (Self, watch::Receiver<bool>) {
+        Self::channel_on(tokio::runtime::Handle::current())
+    }
+
+    pub(crate) fn channel_on(runtime: tokio::runtime::Handle) -> (Self, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         (
             Self {
+                runtime,
                 shutdown_tx,
                 startup: None,
                 state: Arc::new(Mutex::new(ShutdownState::default())),
             },
             shutdown_rx,
         )
+    }
+
+    // Terminal activation, join harvest and handle requests can run on a caller
+    // with a different Tokio clock. Keep each sample in the native timer domain.
+    fn now(&self) -> tokio::time::Instant {
+        let _entered = self.runtime.enter();
+        tokio::time::Instant::now()
     }
 
     pub(crate) fn track_startup(&mut self, startup: crate::startup::Initialization) {
@@ -126,7 +160,7 @@ impl ShutdownSignal {
         };
         if state.request.is_none() {
             task_state.mark_initiating();
-            state.record_request(tokio::time::Instant::now(), cause, EnclosingClock::Absent);
+            state.record_request(self.now(), cause, EnclosingClock::Absent);
         }
         drop(state);
         self.publish_request();
@@ -166,7 +200,7 @@ impl ShutdownSignal {
     pub(crate) fn request_with(&self, cause: crate::RuntimeShutdownCause) {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.record_request(tokio::time::Instant::now(), cause, EnclosingClock::Absent);
+            state.record_request(self.now(), cause, EnclosingClock::Absent);
         }
         self.publish_request();
     }
@@ -179,7 +213,7 @@ impl ShutdownSignal {
     ) {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let clamped = started.min(tokio::time::Instant::now());
+            let clamped = started.min(self.now());
             state.record_request(clamped, cause, EnclosingClock::Absent);
         }
         self.publish_request();
@@ -200,7 +234,7 @@ impl ShutdownSignal {
     /// one synchronization point under the shutdown state mutex.
     pub(crate) fn sample_stopping_at(&self) -> (tokio::time::Instant, bool) {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        (tokio::time::Instant::now(), state.request.is_some())
+        (self.now(), state.request.is_some())
     }
 
     pub(crate) fn requested_at(&self) -> Option<tokio::time::Instant> {
@@ -212,18 +246,8 @@ impl ShutdownSignal {
             .map(|request| request.started_at)
     }
 
-    pub(crate) fn enclosing_requested_at(&self) -> Option<tokio::time::Instant> {
-        match self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .request
-            .as_ref()?
-            .enclosing
-        {
-            EnclosingClock::Absent => None,
-            EnclosingClock::Since(started) => Some(started),
-        }
+    pub(crate) fn enclosing_clock(&self) -> EnclosingStopClock {
+        EnclosingStopClock(self.state.clone())
     }
 
     pub(crate) fn request_enclosing_since(
@@ -232,7 +256,7 @@ impl ShutdownSignal {
     ) -> tokio::time::Instant {
         let earliest = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let clamped = started.min(tokio::time::Instant::now());
+            let clamped = started.min(self.now());
             state.record_request(
                 clamped,
                 crate::RuntimeShutdownCause::Requested,
@@ -263,9 +287,7 @@ impl ShutdownSignal {
             let started = self
                 .requested_at()
                 .expect("phase wait follows a stop request");
-            let deadline = started
-                .checked_add(allowance)
-                .unwrap_or_else(tokio::time::Instant::now);
+            let deadline = started.checked_add(allowance).unwrap_or_else(|| self.now());
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => return,
@@ -336,8 +358,8 @@ mod tests {
         id
     }
 
-    #[test]
-    fn signal_error_trigger_commits_one_legal_winning_state() {
+    #[tokio::test]
+    async fn signal_error_trigger_commits_one_legal_winning_state() {
         let (signal, _) = ShutdownSignal::channel();
         let task_state = crate::shutdown_signal::ShutdownSignalTaskState::pending_for_tests();
 
@@ -353,8 +375,8 @@ mod tests {
         assert!(task_state.is_initiating());
     }
 
-    #[test]
-    fn signal_error_trigger_commits_one_legal_losing_state() {
+    #[tokio::test]
+    async fn signal_error_trigger_commits_one_legal_losing_state() {
         let (signal, _) = ShutdownSignal::channel();
         let task_state = crate::shutdown_signal::ShutdownSignalTaskState::pending_for_tests();
         signal.request_with(crate::RuntimeShutdownCause::LoopFailure("first"));
@@ -478,8 +500,8 @@ mod tests {
         handle.requested().await;
     }
 
-    #[test]
-    fn repeated_requests_keep_watch_state_observable() {
+    #[tokio::test]
+    async fn repeated_requests_keep_watch_state_observable() {
         let (shutdown, mut receiver) = ShutdownSignal::channel();
 
         shutdown.request();
@@ -526,8 +548,8 @@ mod tests {
         assert!(*receiver.borrow_and_update());
     }
 
-    #[test]
-    fn request_is_retained_after_all_receivers_are_dropped() {
+    #[tokio::test]
+    async fn request_is_retained_after_all_receivers_are_dropped() {
         let (shutdown, receiver) = ShutdownSignal::channel();
         drop(receiver);
 
@@ -538,8 +560,8 @@ mod tests {
         assert!(*replacement_receiver.borrow());
     }
 
-    #[test]
-    fn sender_and_receiver_clones_keep_channel_open_until_the_last_drop() {
+    #[tokio::test]
+    async fn sender_and_receiver_clones_keep_channel_open_until_the_last_drop() {
         let (shutdown, receiver) = ShutdownSignal::channel();
         let handle = shutdown.handle();
         let surviving_receiver = receiver.clone();
