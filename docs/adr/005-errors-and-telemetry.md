@@ -41,5 +41,4 @@ statement of `main`. It prints a panic's location and never its payload. Batter
 still installs no hook and still claims no whole-process panic redaction: an
 uninstalled, replaced or wrapping hook, Rust's own payload output in a child
 that `std::process::Command` forks, and formatting of a retained Tokio
-`JoinError` remain outside it. See the
-[ADR-010 assessment](010-agent-only-consumption.md#redacting-panic-hook-assessment-batter-4q78).
+`JoinError` remain outside it; see [ADR-014](014-reuse-after-two-consumers.md).
