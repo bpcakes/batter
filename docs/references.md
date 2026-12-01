@@ -90,6 +90,7 @@ have been removed; Git retains their history.
 
 ## Build, verification and repository tooling
 
+- [Cargo test target selection, 2026-12-01](references/tooling.md#cargo-test-target-selection-2026-12-01)
 - <a id="cargo-test-artifacts-and-profiles-2026-09-24"></a>[Cargo test artifacts and profiles, 2026-09-24](references/tooling.md#cargo-test-artifacts-and-profiles-2026-09-24)
 - <a id="rust-minimum-toolchain-reviewed-2026-11-02"></a>[Rust minimum toolchain: reviewed 2026-11-02](references/tooling.md#rust-minimum-toolchain-reviewed-2026-11-02)
 - <a id="github-actions-ci-scope-selection-reviewed-2026-11-02"></a>[GitHub Actions CI scope selection: reviewed 2026-11-02](references/tooling.md#github-actions-ci-scope-selection-reviewed-2026-11-02)

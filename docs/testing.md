@@ -50,6 +50,23 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 Use a focused part while developing; it does not replace a required complete run.
 
+On local runs, the workspace and minimal-core suites first build their full Cargo
+selection, then run the resulting test targets in parallel through Cargo. The
+default is one Cargo process per two available CPUs, up to four. Each process
+runs whole test executables, so native PostgreSQL tests in an executable still
+share their process-owned container. The build, every shard and its sibling
+commands finish before the next batch starts.
+
+Use `python3 scripts/test_matrix.py workspace --jobs 2` to limit concurrency
+on a busy host. With `--jobs 1`, Cargo builds and runs the original selection
+in a single invocation. The same option applies to `no-default-features`.
+
+Full verification also runs `python3 scripts/test_matrix.py doctests consumers runlimit`.
+This pairs the archive build with isolated feature checks, and workspace
+doctests with the external single-dependency consumer. The two Docker consumers
+run in separate batches. Adding `--jobs 1` runs the three focused parts in
+order. Each part can still be run on its own.
+
 | Matrix part | Scope |
 | --- | --- |
 | `workspace` | All-feature workspace tests, reference-runner controls, hostile configuration and optimized adapter future-size tests. |
@@ -404,7 +421,7 @@ Graph and tool controls run in the ordinary matrix.
 builds the [external sources](../consumers/README.md) from temporary manifests
 declaring only `batter`. It checks feature reachability, native type identity and
 protected composition. The consumer owns a disposable PostgreSQL container and
-runs in its own matrix batch. This is executable adoption evidence, not a
+runs alongside doctests during full verification. This is executable adoption evidence, not a
 population-wide agent-usability result.
 
 ## Native Runlimit workspace verification
