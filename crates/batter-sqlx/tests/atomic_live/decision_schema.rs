@@ -13,9 +13,9 @@
 //!
 //! This fixture is test infrastructure. Its teardown and abandonment behaviour
 //! has no live tests of its own and is unverified. The decision cases exercise
-//! its success path on every run, and an offline test checks that combining
-//! the steps' results keeps every error. What follows describes what the code
-//! does; the boundary below is all it promises.
+//! its success path on every run, and an offline test in `tests/offline.rs`
+//! checks that combining the steps' results keeps every error. What follows
+//! describes what the code does; the boundary below is all it promises.
 //!
 //! Each schema is named `batter_decision_<UUID v4>` in the test process, and a
 //! case creates every persistent object there, never in `public`. Teardown is
@@ -56,7 +56,7 @@
 use super::{
     decision_read::close,
     fixture,
-    support::{Fixture, OBSERVE, Result, bounded, combine, errors, require},
+    support::{Fixture, OBSERVE, Result, Steps, bounded, combine, require},
 };
 use batter_core::{BoxError, cleanup::CleanupStack};
 use batter_sqlx::PgProfiledPool;
@@ -101,24 +101,6 @@ pub(super) async fn decision_case(
     let mut fixture = fixture().await?;
     let steps = steps(&mut fixture, profile, body).await;
     fixture.finish(steps.combined()).await
-}
-
-/// What each step of a decision case returned, kept apart until they are
-/// combined.
-struct Steps {
-    /// The body's result, or the failure that kept it from running: the
-    /// profile or the schema's creation.
-    body: Result,
-    /// Closing the profiled pool. Nothing to close when the profile failed.
-    closed: Result,
-    /// Removing the case schema. Nothing to remove when none was created.
-    removed: Result,
-}
-
-impl Steps {
-    fn combined(self) -> Result {
-        combine(combine(self.body, self.closed), self.removed)
-    }
 }
 
 /// The steps of a decision case, in the only order they run: build the pool,
@@ -415,26 +397,4 @@ async fn caught(body: impl Future<Output = Result>) -> Result {
 
 fn local(message: &str) -> BoxError {
     std::io::Error::other(message.to_owned()).into()
-}
-
-/// The one property of the fixture tested on its own, offline: combining the
-/// three step results keeps every error, in step order.
-#[test]
-fn combined_steps_keep_every_error() {
-    let steps = Steps {
-        body: Err(local("body")),
-        closed: Err(local("closed")),
-        removed: Err(local("removed")),
-    };
-    let combined = steps.combined();
-    let kept: Vec<String> = combined
-        .as_ref()
-        .err()
-        .map(|error| errors(error).iter().map(ToString::to_string).collect())
-        .unwrap_or_default();
-    assert_eq!(
-        kept,
-        ["body", "closed", "removed"],
-        "combining the three step results keeps every error"
-    );
 }

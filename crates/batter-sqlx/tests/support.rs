@@ -162,11 +162,39 @@ pub fn combine(body: Result, cleanup: Result) -> Result {
         .map_err(|error| Box::new(error) as BoxError)
 }
 
+/// What each step of a live decision case returned, kept apart until they are
+/// combined. The runner in `atomic_live/decision_schema.rs` fills it; the
+/// offline target tests the combination.
+#[allow(
+    dead_code,
+    reason = "shared support; only the live decision runner and the offline target use step results"
+)]
+pub struct Steps {
+    /// The body's result, or the failure that kept it from running: the
+    /// profile or the schema's creation.
+    pub body: Result,
+    /// Closing the profiled pool. Nothing to close when the profile failed.
+    pub closed: Result,
+    /// Removing the case schema. Nothing to remove when none was created.
+    pub removed: Result,
+}
+
+#[allow(
+    dead_code,
+    reason = "shared support; only the live decision runner and the offline target use step results"
+)]
+impl Steps {
+    /// Every step's result, combined so that none is lost.
+    pub fn combined(self) -> Result {
+        combine(combine(self.body, self.closed), self.removed)
+    }
+}
+
 /// Every error a combined result holds, in the order it was combined: each
 /// side of a combination is walked, and anything else is one error.
 #[allow(
     dead_code,
-    reason = "shared support; only the decision runner's offline test reads a combination"
+    reason = "shared support; only the offline target reads a combination"
 )]
 pub fn errors(error: &BoxError) -> Vec<&(dyn std::error::Error + 'static)> {
     let mut found = Vec::new();
@@ -176,7 +204,7 @@ pub fn errors(error: &BoxError) -> Vec<&(dyn std::error::Error + 'static)> {
 
 #[allow(
     dead_code,
-    reason = "shared support; only the decision runner's offline test reads a combination"
+    reason = "shared support; only the offline target reads a combination"
 )]
 fn gather<'a>(
     error: &'a (dyn std::error::Error + 'static),

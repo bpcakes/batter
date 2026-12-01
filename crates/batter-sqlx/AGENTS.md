@@ -58,9 +58,9 @@ PostgreSQL 18 is the minimum supported server.
   PostgreSQL drops it when that session ends. The fixture is test
   infrastructure: its teardown and abandonment behaviour has no live tests of
   its own and is unverified. The decision cases exercise its success path on
-  every run, and an offline test checks that combining the steps' results keeps
-  every error. The points below describe what the code does; the boundary is
-  all it promises.
+  every run, and an offline test in `tests/offline.rs` checks that combining
+  the steps' results keeps every error. The points below describe what the
+  code does; the boundary is all it promises.
   - Every live decision case runs through one runner,
     `decision_case(profile, body)`. The profile is the case's: the case schema
     as search path, or `public`. The runner builds the pool, creates the schema

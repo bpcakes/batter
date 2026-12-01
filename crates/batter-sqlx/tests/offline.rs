@@ -14,6 +14,15 @@ use batter_sqlx::{FailureClass, PgLease, SqlxFailure, probe};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{error::Error, time::Duration};
 
+// Shared live support, compiled here for its step combination alone.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_macros,
+    reason = "the offline target uses only the step combination of the shared live support"
+)]
+mod support;
+
 #[test]
 fn diagnostics_hide_contents_and_keep_the_native_cause() {
     let error = SqlxFailure::from(sqlx::Error::Protocol("secret-protocol-marker".into()));
@@ -206,3 +215,31 @@ fn legacy_registration_signature_remains_exact() {
 
 use batter_sqlx::low_level::pool_in;
 use batter_sqlx::low_level::register_pool_close;
+
+/// The live decision runner combines its three step results (the body's, the
+/// pool close's and the schema removal's) with `support::Steps`. Combining keeps
+/// every error, in step order. This is the one property of the decision fixture
+/// tested on its own; it needs no server.
+#[test]
+fn decision_runner_steps_keep_every_error_when_combined() {
+    let failed = |message: &str| -> support::Result {
+        Err(std::io::Error::other(message.to_owned()).into())
+    };
+    let steps = support::Steps {
+        body: failed("body"),
+        closed: failed("closed"),
+        removed: failed("removed"),
+    };
+    let combined = steps.combined();
+    let kept: Vec<String> = combined
+        .as_ref()
+        .err()
+        .map(|error| {
+            support::errors(error)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(kept, ["body", "closed", "removed"]);
+}

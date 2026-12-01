@@ -153,8 +153,9 @@ session ends. See the
 [case schema fixture](../crates/batter-sqlx/tests/atomic_live/decision_schema.rs).
 The fixture is test infrastructure. Its teardown and abandonment behaviour has
 no live tests of its own and is unverified. The decision cases exercise its
-success path on every run, and an offline test checks that combining the steps'
-results keeps every error. Its timeout and never-reused rules cover only the
+success path on every run, and an offline test in
+[the offline target](../crates/batter-sqlx/tests/offline.rs) checks that
+combining the steps' results keeps every error. Its timeout and never-reused rules cover only the
 connections the case schema opens itself, its control connection and its
 teardown connection. The support fixture's blocker and observer are shared base
 support, whose behaviour this change does not alter. Its boundary has five
