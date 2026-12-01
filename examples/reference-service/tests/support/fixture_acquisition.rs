@@ -19,9 +19,9 @@ use super::{ProbeResult, fixture_run};
 const PROJECT: &str = "batter_creation";
 
 #[derive(Clone, Copy)]
-enum Creation {
+enum Creation<T = ()> {
     Empty,
-    Clone,
+    Clone(T),
     Template,
 }
 
@@ -47,18 +47,15 @@ async fn inventory(observer: &PgPool) -> Result<Vec<String>, sqlx::Error> {
 
 async fn create(
     scope: &mut FixtureScope,
-    mode: Creation,
-    template: Option<FixtureTemplate>,
+    mode: Creation<FixtureTemplate>,
 ) -> Result<(), FixtureError> {
     let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
     match mode {
         Creation::Empty => {
             scope.empty(&plan).await?;
         }
-        Creation::Clone => {
-            scope
-                .from_template(&template.expect("clone template"), &plan)
-                .await?;
+        Creation::Clone(template) => {
+            scope.from_template(&template, &plan).await?;
         }
         Creation::Template => {
             scope
@@ -91,7 +88,7 @@ async fn blocked_creation(
 }
 
 pub async fn cancelled_creation() -> ProbeResult {
-    for mode in [Creation::Empty, Creation::Clone, Creation::Template] {
+    for mode in [Creation::Empty, Creation::Clone(()), Creation::Template] {
         cancelled(mode).await?;
     }
     Ok(())
@@ -104,12 +101,12 @@ async fn cancelled(mode: Creation) -> ProbeResult {
     // Stable inputs are reused; no random template identity is introduced.
     cleanup_stale_databases(&url, PROJECT, Duration::ZERO).await?;
     let observer = super::admin_pool(&harness, 2).await?;
-    let (suite, template) = prepare_suite(harness.clone(), mode).await?;
+    let (suite, prepared) = prepare_suite(harness.clone(), mode).await?;
     let before = inventory(&observer).await?;
     let (lock, blocker) = catalog_lock(&observer).await?;
     let (cancel_sender, cancel_receiver) = oneshot::channel();
     let (body_sender, body_receiver) = oneshot::channel();
-    let mut run = start_creation(suite, mode, template, cancel_receiver, body_sender);
+    let mut run = start_creation(suite, prepared, cancel_receiver, body_sender);
     let observed = blocked_creation(&observer, blocker, &before).await;
     let _ = cancel_sender.send(());
     let body_exited = tokio::time::timeout(Duration::from_secs(2), body_receiver).await;
@@ -152,31 +149,30 @@ async fn catalog_lock(
 async fn prepare_suite(
     harness: PostgresHarness,
     mode: Creation,
-) -> Result<(FixtureSuite, Option<FixtureTemplate>), FixtureError> {
+) -> Result<(FixtureSuite, Creation<FixtureTemplate>), FixtureError> {
     let mut suite = FixtureSuite::new(harness);
-    let template = if matches!(mode, Creation::Clone) {
-        Some(
+    let prepared = match mode {
+        Creation::Empty => Creation::Empty,
+        Creation::Clone(()) => Creation::Clone(
             suite
                 .template(template_spec(&[], "clone-source-v1"), async |_| Ok(()))
                 .await?,
-        )
-    } else {
-        None
+        ),
+        Creation::Template => Creation::Template,
     };
-    Ok((suite, template))
+    Ok((suite, prepared))
 }
 
 fn start_creation(
     suite: FixtureSuite,
-    mode: Creation,
-    template: Option<FixtureTemplate>,
+    mode: Creation<FixtureTemplate>,
     cancel_receiver: oneshot::Receiver<()>,
     body_sender: oneshot::Sender<()>,
 ) -> batter::sqlx::test_support::FixtureRun<(), FixtureError> {
     suite.start(move |scope| {
         Box::pin(async move {
             let result = tokio::select! {
-                result = create(scope, mode, template) => result,
+                result = create(scope, mode) => result,
                 _ = cancel_receiver => Err(FixtureError::ObservationTimeout),
             };
             let _ = body_sender.send(());

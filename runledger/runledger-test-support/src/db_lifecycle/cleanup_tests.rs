@@ -87,3 +87,34 @@ async fn acquired_cleanup_survives_refused_environment() {
     }
     catalog.close().await;
 }
+
+#[tokio::test]
+async fn standalone_cleanup_ignores_a_longer_name_with_an_existing_prefix() {
+    let admin = fixture_options(admin_database_url().await).expect("resolve fixture admin");
+    let pool = connect_admin_pool(admin)
+        .await
+        .expect("connect fixture admin");
+    let limit: i32 = sqlx::query_scalar("SELECT current_setting('max_identifier_length')::int")
+        .fetch_one(&pool)
+        .await
+        .expect("server identifier length");
+    let mut name = DatabaseName::generate("exact_cleanup_").as_str().to_owned();
+    name.extend(std::iter::repeat_n('x', limit as usize - name.len()));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&pool)
+        .await
+        .expect("create the database at the identifier limit");
+
+    let attempt = drop_database(&format!("{name}z")).await;
+    let retained = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM pg_catalog.pg_database WHERE datname::text = $1)",
+    )
+    .bind(&name)
+    .fetch_one(&pool)
+    .await;
+    let cleanup = drop_database(&name).await;
+    pool.close().await;
+    cleanup.expect("remove the exact database");
+    attempt.expect("nonexistent database is a no-op");
+    assert!(retained.expect("observe the database at the identifier limit"));
+}

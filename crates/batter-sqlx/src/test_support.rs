@@ -36,10 +36,7 @@ mod sessions;
 mod template;
 mod verification;
 
-pub use endpoint::{
-    HarnessEndpointReason, UnsupportedHarnessEndpoint, harness_admin_connect_options,
-    harness_connect_options,
-};
+pub use endpoint::{HarnessEndpointReason, UnsupportedHarnessEndpoint};
 pub use plan::{ConnectionPlan, LeaseDatabaseMismatch, PlanDeclaration, PlannedPool, PoolKey};
 pub use sessions::{CleanupPhase, DatabaseProgress, SessionObserver};
 pub use template::{FixtureTemplate, TemplateTarget};
@@ -47,6 +44,7 @@ pub use template::{FixtureTemplate, TemplateTarget};
 /// Caller-owned fixture connections. Prefer [`TemplateTarget::executor`]
 /// and [`TemplateTarget::migrate`] for library-owned initialization.
 pub mod low_level {
+    pub use super::endpoint::{harness_admin_connect_options, harness_connect_options};
     pub use super::template::template_connect_options;
 }
 

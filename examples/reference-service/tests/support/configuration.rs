@@ -58,7 +58,7 @@ pub async fn failed_startup_closes_pool_before_lease() -> ProbeResult {
     // PG* variables), not through a fixture helper. The options it yields must
     // reach the endpoint the harness parse names for this lease, so a parser
     // difference fails the probe instead of testing another server.
-    let expected = batter::sqlx::test_support::harness_connect_options(&harness, &lease);
+    let expected = batter::sqlx::test_support::low_level::harness_connect_options(&harness, &lease);
     let body = match expected {
         Ok(expected) => observe_failed_startup(lease.database_url(), &expected).await,
         Err(error) => Err(error.into()),
@@ -66,10 +66,9 @@ pub async fn failed_startup_closes_pool_before_lease() -> ProbeResult {
     // Native lease remains owned until awaited startup/pool closure is inspected.
     let cleanup = lease.cleanup().await;
     let drain = harness.drain_deferred_cleanup().await;
-    let observer = super::pool(batter::sqlx::test_support::harness_admin_connect_options(
-        &harness,
-    ))
-    .await;
+    let observer =
+        super::pool(batter::sqlx::test_support::low_level::harness_admin_connect_options(&harness))
+            .await;
     let absence = match observer {
         Ok(observer) => {
             let result = fixture_run::absent(&observer, &name).await;

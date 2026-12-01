@@ -306,6 +306,8 @@ fn ephemeral_db_connection_budget_size() -> usize {
 /// Drop a database by name on the currently admitted admin endpoint.
 /// Lowercase fixture identifiers are used exactly, including consecutive
 /// underscores. Other free-form input uses the historical prefix normalization.
+/// A name with no exact catalog entry is a no-op, including an overlength
+/// identifier that PostgreSQL would truncate when parsing a DDL statement.
 /// Migration: `drop_database("fixture__1")` now removes that exact identifier.
 /// Pass `"fixture_1"` to remove the previously normalized name.
 /// Prefer [`EphemeralDatabase::teardown`] for an acquired fixture.
@@ -329,17 +331,29 @@ async fn drop_database_at(
 }
 
 async fn terminate_and_drop(admin_pool: &PgPool, name: &DatabaseName) -> Result<(), sqlx::Error> {
+    // Compare as text: casting the input to PostgreSQL's name type would
+    // truncate it. Only a catalog-confirmed, quoted identifier reaches DDL.
+    let identifier: Option<String> = sqlx::query_scalar(
+        "SELECT pg_catalog.quote_ident(datname::text) FROM pg_catalog.pg_database WHERE datname::text = $1",
+    )
+    .bind(name.as_str())
+    .fetch_optional(admin_pool)
+    .await?;
+    let Some(identifier) = identifier else {
+        return Ok(());
+    };
+
     sqlx::query(
         "SELECT pg_terminate_backend(pid)
          FROM pg_stat_activity
-         WHERE datname = $1
+         WHERE datname::text = $1
            AND pid <> pg_backend_pid()",
     )
     .bind(name.as_str())
     .execute(admin_pool)
     .await?;
 
-    let drop_sql = format!("DROP DATABASE IF EXISTS {}", name.as_str());
+    let drop_sql = format!("DROP DATABASE IF EXISTS {identifier}");
     sqlx::raw_sql(sqlx::AssertSqlSafe(drop_sql))
         .execute(admin_pool)
         .await?;

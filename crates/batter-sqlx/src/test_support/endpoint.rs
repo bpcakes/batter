@@ -53,12 +53,15 @@ const DEFAULT_PORT: u16 = 5432;
 /// selects something these
 /// options cannot carry faithfully; see [`HarnessEndpointReason`].
 ///
+/// Migration: `test_support::harness_connect_options` moved to
+/// `test_support::low_level::harness_connect_options`.
+///
 /// ```no_run
 /// # fn example(
 /// #     harness: &postgres_test_harness::PostgresHarness,
 /// #     lease: &postgres_test_harness::DatabaseLease,
 /// # ) -> Result<(), sqlx::Error> {
-/// let options = batter_sqlx::test_support::harness_connect_options(harness, lease)?;
+/// let options = batter_sqlx::test_support::low_level::harness_connect_options(harness, lease)?;
 /// let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options);
 /// # drop(pool);
 /// # Ok(())
@@ -96,11 +99,14 @@ fn lease_options(
 /// [`HarnessEndpointReason::DatabaseParameter`]). Use it for observer pools
 /// that inspect the catalog beside a fixture.
 ///
+/// Migration: `test_support::harness_admin_connect_options` moved to
+/// `test_support::low_level::harness_admin_connect_options`.
+///
 /// ```no_run
 /// # async fn example(
 /// #     harness: &postgres_test_harness::PostgresHarness,
 /// # ) -> Result<(), sqlx::Error> {
-/// let options = batter_sqlx::test_support::harness_admin_connect_options(harness)?;
+/// let options = batter_sqlx::test_support::low_level::harness_admin_connect_options(harness)?;
 /// let observer = sqlx::postgres::PgPoolOptions::new()
 ///     .max_connections(1)
 ///     .connect_with(options)

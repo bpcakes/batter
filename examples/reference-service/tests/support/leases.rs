@@ -2,7 +2,9 @@ use postgres_test_harness::PostgresHarness;
 use sqlx::PgPool;
 
 use super::{ProbeResult, harness, pool};
-use batter::sqlx::test_support::{harness_admin_connect_options, harness_connect_options};
+use batter::sqlx::test_support::low_level::{
+    harness_admin_connect_options, harness_connect_options,
+};
 
 pub async fn probe() -> ProbeResult {
     let harness = harness().await?;

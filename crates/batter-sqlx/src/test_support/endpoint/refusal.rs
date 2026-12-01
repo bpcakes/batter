@@ -16,8 +16,8 @@ pub(super) fn configuration(refusal: UnsupportedHarnessEndpoint) -> sqlx::Error 
 /// refuses its endpoint before provisioning a database or looking up a
 /// template, and carried inside `sqlx::Error::Configuration` by later checks:
 /// pool resolution, the target handed to a template initializer,
-/// [`crate::test_support::harness_connect_options`] and
-/// [`crate::test_support::harness_admin_connect_options`]. Every
+/// [`crate::test_support::low_level::harness_connect_options`] and
+/// [`crate::test_support::low_level::harness_admin_connect_options`]. Every
 /// refusal happens before any pool or caller code exists. Formatting names no
 /// URL part.
 ///

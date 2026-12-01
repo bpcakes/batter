@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use batter_sqlx::test_support::{
     ConnectionPlan, FixtureError, FixtureSuite, HarnessEndpointReason,
-    harness_admin_connect_options, template_spec,
+    low_level::harness_admin_connect_options, template_spec,
 };
 use postgres_test_harness::{
     BoxError, HarnessConfig, POSTGRES_TEST_ADMIN_URL_ENV, PostgresHarness, cleanup_stale_databases,

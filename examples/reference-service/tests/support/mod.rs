@@ -73,7 +73,7 @@ pub async fn admin_pool(
     max_connections: u32,
 ) -> Result<PgPool, sqlx::Error> {
     diagnostic_pool(
-        batter::sqlx::test_support::harness_admin_connect_options(harness),
+        batter::sqlx::test_support::low_level::harness_admin_connect_options(harness),
         max_connections,
     )
     .await
