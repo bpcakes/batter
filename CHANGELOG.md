@@ -13,7 +13,10 @@ contracts, capability facts and validation history.
   irreversible external effect. `PgDecisionRead::within(&database, &parent,
   maximum, "operation")?` takes only a `PgProfiledPool`, whose hooks roll back
   any raw transaction a returned session still holds and verify the profile
-  before the session is reused. One consuming `fetch_one`, `fetch_optional`,
+  before the session is reused. The endpoint must preserve backend session
+  affinity for the lifetime of the SQLx connection. For projections whose order
+  may vary, `batter_sqlx::try_get_unique` checks that the requested label occurs
+  exactly once before SQLx decodes the field. One consuming `fetch_one`, `fetch_optional`,
   `fetch_all` or `execute` then runs exactly one sealed native query value
   under one parent-clamped budget, and retires the connection in the poll that
   observes the result, for every outcome, with no pool-return handshake and no

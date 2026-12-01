@@ -80,7 +80,7 @@ pub use atomic_runner::{
 /// Caller-owned transactions and pools. These entry points require explicit
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].
 pub mod low_level;
-pub use decision_read::{PgDecisionError, PgDecisionRead, PgDecisionStage};
+pub use decision_read::{PgDecisionError, PgDecisionRead, PgDecisionStage, try_get_unique};
 pub use failure::{FailureClass, SqlxFailure};
 pub use native_query::PgNativeQuery;
 pub use pooled_query::PgQueryHandle;
@@ -536,6 +536,7 @@ pub async fn probe(
 /// registration with this function. Native-hook construction is deliberately
 /// confined to [`low_level::pool_in`]. No deprecated shim preserves that gap.
 ///
+/// Configure a direct or session-pooled endpoint as required by [`PgProfiledPool`].
 /// The pre-reserved slot cannot reject registration. Positive capacity is
 /// validated before SQLx construction; construction and registration never yield.
 /// All three session hooks are library-owned; other native pool options remain.

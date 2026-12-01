@@ -1,7 +1,9 @@
 //! One prepared decision command on a connection retired for every outcome.
+mod column;
 mod error;
 mod prepared;
 
+pub use column::try_get_unique;
 pub use error::{PgDecisionError, PgDecisionStage};
 
 use crate::{
@@ -48,7 +50,10 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   another connection's. A mapper that reads columns by position is the
 ///   caller's obligation below. This bound is about the decision statement;
 ///   SQLx's own preparation statements, below, are separate.
-/// - **A known start state.** It acquires only through the profiled pool,
+/// - **A known start state on a session-affine endpoint.** As [`PgProfiledPool`]
+///   requires, the deployment must keep the SQLx connection on one PostgreSQL
+///   backend across profile verification and the decision. On that endpoint
+///   the read acquires only through the profiled pool,
 ///   whose library-owned SQLx hooks control every way a session reaches it (its
 ///   constructors replace any caller hooks). A new connection runs
 ///   `after_connect` (`ROLLBACK`, statement-cache clear, `DISCARD ALL`,
@@ -100,7 +105,8 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   still calls `Decode`. Incompatible bytes can yield an error or a wrong
 ///   value. List columns in the expected order and use explicit SQL casts
 ///   where needed to keep their types compatible. If the order can vary,
-///   use a checked read by name, e.g. `row.try_get::<bool, _>("approved")`.
+///   give decision fields distinct SQL aliases and use [`try_get_unique`]
+///   to reject an absent or ambiguous name before decoding.
 /// - **Trusted type metadata.** SQLx 0.9 interpolates an array element type
 ///   name, unescaped, into its lookups by name, which it sends as simple
 ///   queries whose text may hold several commands: before Parse for an
@@ -122,8 +128,8 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   profile's `statement_timeout` and `transaction_timeout` bound it on the
 ///   server only when they are nonzero; the read's budget bounds only the local
 ///   wait.
-///   `BEGIN` or `START TRANSACTION` instead leaves a transaction open, which
-///   retirement rolls back, and `CALL` or `DO` can commit or roll back
+///   `BEGIN` or `START TRANSACTION` leaves a transaction open at Sync.
+///   `CALL` or `DO` can commit or roll back
 ///   transactions of its own. The read cannot observe either: SQLx 0.9 does
 ///   not expose the transaction status the server reports after the command,
 ///   and asking with another statement would await after the result. Passing
@@ -157,7 +163,8 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 /// - a snapshot shared with any later statement, including another decision
 ///   read: each read is one statement on its own connection;
 /// - a lock held after the statement ends: its row locks end with its implicit
-///   transaction, and a session-level lock ends with the retired session;
+///   transaction. A session-level lock belongs to the backend until released
+///   or disconnected. A session pooler can retain that backend after retirement;
 /// - any proof about what the caller awaits after it returns: the state it
 ///   read can change as soon as the statement ends;
 /// - connection reuse: each call consumes one physical connection that the
@@ -305,7 +312,8 @@ impl<'pool> PgDecisionRead<'pool> {
     /// Buffer the raw rows through successful completion of the response, then
     /// decode or map them in order. A database or transport error drops the
     /// buffer before any mapper runs. Bound the result set in SQL to limit
-    /// memory for the buffered rows and the output vector.
+    /// memory for the buffered rows and the output vector. This batch selects
+    /// the first 100 pending IDs in ID order, or fewer if fewer match.
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -314,13 +322,14 @@ impl<'pool> PgDecisionRead<'pool> {
     /// let decision = batter_sqlx::PgDecisionRead::within(
     ///     database, context, std::time::Duration::from_millis(500), "batch.decide",
     /// )?;
-    /// let pending: Vec<i64> = decision
+    /// let pending_batch: Vec<i64> = decision
     ///     .fetch_all(
-    ///         sqlx::query_scalar("SELECT id FROM requests WHERE batch = $1 AND state = 'pending'")
-    ///             .bind(batch),
+    ///         sqlx::query_scalar(
+    ///             "SELECT id FROM requests WHERE batch = $1 AND state = 'pending' ORDER BY id LIMIT 100",
+    ///         ).bind(batch),
     ///     )
     ///     .await?;
-    /// # Ok(pending) }
+    /// # Ok(pending_batch) }
     /// ```
     pub async fn fetch_all<Q: PgNativeQuery>(
         self,

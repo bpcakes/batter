@@ -10,7 +10,7 @@ use super::{
     support::{Result, bounded, require},
 };
 use batter_core::operation::OperationOwner;
-use batter_sqlx::{PgDecisionError, PgDecisionRead};
+use batter_sqlx::{PgDecisionError, PgDecisionRead, try_get_unique};
 use sqlx::{AssertSqlSafe, Connection, Executor, Row, SqlSafeStr, Statement, postgres::PgRow};
 use std::time::Duration;
 
@@ -335,7 +335,7 @@ async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_conne
                 .fetch_one(
                     statement
                         .query()
-                        .try_map(|row: PgRow| row.try_get::<bool, _>("approved")),
+                        .try_map(|row: PgRow| try_get_unique::<bool>(&row, "approved")),
                 )
                 .await?;
         require!(
@@ -343,6 +343,45 @@ async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_conne
             "the decision connection's own column order decides, not the foreign statement's"
         )?;
         require!(database.pool().size() == 0, "nothing returned to the pool")?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn decision_read_requires_one_matching_field_for_a_named_decision() -> Result {
+    decision_case(profiled_on, async |_, _, database| {
+        let owner = OperationOwner::new(Duration::from_secs(30))?;
+        let read = |text: &'static str| {
+            let query = sqlx::query(text).try_map(|row| try_get_unique::<bool>(&row, "approved"));
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.field")
+                .map(|decision| decision.fetch_one(query))
+        };
+        for text in [
+            "SELECT true AS approved, false AS blocked",
+            "SELECT false AS blocked, true AS approved",
+        ] {
+            require!(read(text)?.await?, "distinct names survive reordering")?;
+        }
+        let ambiguous = read("SELECT true AS approved, false AS approved")?.await;
+        require!(
+            matches!(ambiguous, Err(PgDecisionError::Statement(ref failure))
+                if matches!(failure.native(), sqlx::Error::ColumnDecode { index, .. } if index == "approved")),
+            "reject duplicate Boolean names before returning a decision"
+        )?;
+        let missing = read("SELECT true AS blocked")?.await;
+        require!(
+            matches!(missing, Err(PgDecisionError::Statement(ref failure))
+                if matches!(failure.native(), sqlx::Error::ColumnNotFound(name) if name == "approved")),
+            "report the missing decision field"
+        )?;
+        let incompatible = read("SELECT 1::integer AS approved")?.await;
+        require!(
+            matches!(incompatible, Err(PgDecisionError::Statement(ref failure))
+                if matches!(failure.native(), sqlx::Error::ColumnDecode { .. })),
+            "check the SQL type after resolving the name"
+        )?;
         Ok(())
     })
     .await

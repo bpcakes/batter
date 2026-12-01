@@ -1770,7 +1770,8 @@ The optional `batter-sqlx` package owns checked-out client disposition and prote
 pool acquisition. `pool_in` synchronously consumes a prevalidated cleanup slot,
 constructs a lazy `PgProfiledPool` from native options and an explicit profile,
 and registers awaited `Pool::close` before returning the pool. All three session
-hooks are library-owned. `RunledgerDatabase::from_profiled` checks the existing
+hooks are library-owned. Their session policy requires the deployment to keep
+each client connected to one backend for its lifetime. `RunledgerDatabase::from_profiled` checks the existing
 one-schema rule and shares capacity, profile and closure without another finalizer.
 This establishes neither connectivity nor readiness. SQLx may
 start native minimum-connection maintenance during construction; constructor
@@ -1854,7 +1855,10 @@ reset is claimed. Transaction workflows belong in atomic runners.
 irreversible external effect; neither `PgLease::with_connection` nor
 `PgQueryHandle` is, because each awaits a pool-return handshake after its result.
 It takes only a `PgProfiledPool`: on a plain pool, SQLx's release ping leaves a
-raw transaction open, so the statement could run inside it. The profiled pool's
+raw transaction open, so the statement could run inside it. These guarantees
+require a direct or session-pooled endpoint that assigns one PostgreSQL backend
+session to each SQLx connection for its lifetime. Transaction or statement
+pooling can separate the decision from the backend just verified. The pool's
 `after_connect` resets, configures and verifies a new session; an idle session
 was admitted only after `after_release` did the same (`ROLLBACK` first), or
 after `after_connect` for minimum connections, and `before_acquire` verifies it
@@ -1885,8 +1889,10 @@ read fields at build-time ordinals. For known types they skip the runtime SQL
 type check and call `Decode`, which can fail or return a wrong value if the
 type changed. Callers must project columns in the expected order with
 compatible SQL types, using explicit casts where necessary. If the order can
-vary, read by name with `row.try_get::<bool, _>("approved")`: two boolean
-columns can trade positions and both pass an ordinal type check. The one-command
+vary, give decision fields distinct aliases and use
+`try_get_unique::<bool>(&row, "approved")`. It requires exactly one match
+before the SQLx type check and decode. Two Boolean fields can trade positions
+and both pass an ordinal type check. The one-command
 bound covers the decision statement; SQLx's lookups stay SQLx's own statements.
 Its lookups by name are built from the arguments' type metadata, and SQLx 0.9
 interpolates array element type names into them unescaped. A legitimate name

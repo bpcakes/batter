@@ -163,7 +163,8 @@ class ShippedOutboundSelectionTests(unittest.TestCase):
 class SqlxOfflineTests(unittest.TestCase):
     @staticmethod
     def metadata(*dependencies):
-        return {"packages": [{"name": "batter-sqlx", "dependencies": list(dependencies)}]}
+        return {"workspace_members": ["adapter"],
+                "packages": [{"id": "adapter", "name": "batter-sqlx", "dependencies": list(dependencies)}]}
 
     SQLX = {"name": "sqlx", "kind": None, "features": ["runtime-tokio", "postgres", "macros"],
             "uses_default_features": False}
@@ -202,41 +203,44 @@ class SqlxOfflineTests(unittest.TestCase):
 
 
 class SqlxResolvedShapeTests(unittest.TestCase):
-    REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+    @staticmethod
+    def graph(*, adapter_core="core", driver_core="core", core_kind=None):
+        names = {"adapter": "batter-sqlx", "tool": "other-tool", "driver": "sqlx", "pg": "sqlx-postgres",
+                 "core": "sqlx-core", "other-source": "sqlx-core", "old-core": "sqlx-core",
+                 "old-driver": "sqlx", "old-pg": "sqlx-postgres", "old-adapter": "batter-sqlx"}
 
-    @classmethod
-    def graph(cls, *packages):
-        """Packages as (name, version) or (name, version, source)."""
-        listed = []
-        for package in packages:
-            name, version, source = (*package, cls.REGISTRY)[:3]
-            listed.append({"id": f"{source}#{name}@{version}", "name": name, "version": version})
-        return {"packages": listed, "resolve": {"nodes": [{"id": package["id"]} for package in listed]}}
+        def edge(pkg, kind=None):
+            return {"name": names[pkg].replace("-", "_"), "pkg": pkg, "dep_kinds": [{"kind": kind}]}
 
-    def test_two_sources_at_one_version_are_two_copies(self):
-        for name in ("sqlx-core", "sqlx-postgres"):
-            vendored = (name, "0.9.0", f"path+file:///vendor/{name}")
-            graph = self.graph(("sqlx", "0.9.0"), ("sqlx-core", "0.9.0"), ("sqlx-postgres", "0.9.0"), vendored)
-            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, f"one resolved {name} package"):
-                facade.resolved_sqlx_shape(graph)
+        deps = {"adapter": [edge("driver"), edge("pg"), edge("old-driver", "dev")],
+                "driver": [edge("pg")], "tool": [edge("old-adapter")],
+                "old-adapter": [edge("old-driver")], "old-driver": [edge("old-core"), edge("old-pg")]}
+        if adapter_core:
+            deps["adapter"].append(edge(adapter_core, core_kind))
+        if driver_core:
+            deps["driver"].append(edge(driver_core))
+        return {"workspace_members": ["adapter", "tool"],
+                "packages": [{"id": pkg, "name": name, "version": "0.8.0" if pkg.startswith("old-") else "0.9.0"}
+                             for pkg, name in names.items()],
+                "resolve": {"nodes": [{"id": pkg, "deps": deps.get(pkg, [])} for pkg in names]}}
 
-    def test_one_copy_of_each_at_the_sqlx_version_passes(self):
-        facade.resolved_sqlx_shape(self.graph(
-            ("sqlx", "0.9.0"), ("sqlx-core", "0.9.0"), ("sqlx-postgres", "0.9.0")))
+    def test_independent_graph_and_dev_edges_do_not_change_the_adapters_driver(self):
+        facade.resolved_sqlx_shape(self.graph())
+        facade.resolved_sqlx_shape(self.graph(adapter_core="old-core", core_kind="build"))
 
-    def test_a_second_copy_of_an_edge_crate_is_rejected(self):
-        for name in ("sqlx-core", "sqlx-postgres"):
-            others = [(other, "0.10.0") for other in ("sqlx-core", "sqlx-postgres") if other != name]
-            graph = self.graph(("sqlx", "0.10.0"), (name, "0.10.0"), (name, "0.9.3"), *others)
-            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, f"one resolved {name}"):
-                facade.resolved_sqlx_shape(graph)
+    def test_feature_only_edges_are_optional_when_macros_provides_offline(self):
+        facade.resolved_sqlx_shape(self.graph(adapter_core=None))
 
-    def test_an_edge_crate_at_another_version_than_sqlx_is_rejected(self):
-        graph = self.graph(("sqlx", "0.10.0"), ("sqlx-core", "0.10.0"), ("sqlx-postgres", "0.9.3"))
-        with self.assertRaisesRegex(RuntimeError, "sqlx-postgres 0.9.3"):
-            facade.resolved_sqlx_shape(graph)
+    def test_mismatched_package_ids_on_the_normal_edges_are_rejected(self):
+        for other in ("other-source", "old-core"):
+            with self.subTest(other=other), self.assertRaisesRegex(RuntimeError, "sqlx-core package ID mismatch"):
+                facade.resolved_sqlx_shape(self.graph(adapter_core=other))
 
-    def test_the_workspace_graph_resolves_one_copy_at_the_sqlx_version(self):
+    def test_a_missing_driver_edge_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "sqlx-core package ID mismatch"):
+            facade.resolved_sqlx_shape(self.graph(driver_core=None))
+
+    def test_the_workspace_adapter_and_driver_resolve_the_same_packages(self):
         metadata = json.loads(facade.execute(
             ["cargo", "metadata", "--format-version", "1", "--locked"], facade.ROOT))
         facade.resolved_sqlx_shape(metadata)

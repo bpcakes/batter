@@ -465,7 +465,9 @@ For a declared session policy, use `PgSessionProfile::new` with
 `PgSessionTimeouts` (`PgSessionTimeouts::new` for statement, lock,
 idle-in-transaction and total-transaction timeouts together, or
 `PgSessionTimeouts::disabled()` when all four are explicitly disabled) and
-`PgProfiledPool`. Zero explicitly disables the selected limit. Pool hooks and
+`PgProfiledPool` on a direct or session-pooled endpoint. The SQLx connection
+must keep one PostgreSQL backend for its lifetime. Zero explicitly disables
+the selected limit. Pool hooks and
 profiled atomic/snapshot checks apply and verify the same declaration, so no
 checkout callback is needed. `PgSessionProfile` requires PostgreSQL's
 `transaction_timeout` (17+; native evidence uses 18).
@@ -494,7 +496,10 @@ For the last decision before an irreversible external effect, use
 service's `PgProfiledPool`, await one consuming fetch method with one SQLx query
 value, and act on its result. A plain `PgPool` does not compile there: its
 returned sessions can still hold a raw transaction, which the profiled pool's
-release hook rolls back before the session is reused.
+release hook rolls back before the session is reused. Profile checks and the decision are separate
+autocommit statements. With transaction
+or statement pooling the decision can run under a different role or search
+path from the one just verified.
 The connection never returns to the pool and nothing is awaited after the
 result, so neither a pool-return handshake (as after `with_connection` and
 `PgQueryHandle`) nor a second statement (as a `with_retiring_connection`
@@ -518,7 +523,8 @@ commands on the decision connection. A query macro's mapper (`query!`,
 description. For a known type it skips the runtime SQL type check, so a type
 change can cause a decode error or a wrong value. List columns in the expected
 order with compatible types, using casts where needed. Where the order can
-vary, read by name with `row.try_get::<bool, _>("approved")`.
+vary, use distinct SQL aliases and `try_get_unique::<bool>(&row, "approved")`
+so an ambiguous name fails before decoding.
 A text without a command returns `PgDecisionError::NoCommand`, never
 an empty result. Treat an
 interruption at `PgDecisionStage::Statement` as an unknown outcome. Use an

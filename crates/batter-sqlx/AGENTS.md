@@ -155,6 +155,8 @@ Never equate retirement, commit cancellation or an unconfirmed commit with rollb
 Public lease closures never receive a native connection or transaction and the
 opaque wrappers never implement native `DerefMut`/`AsMut`; disposition must apply
 to the same physical connection that was acquired.
+Profile setup and verification require backend session affinity for the lifetime
+of each SQLx connection. Direct connections and session pooling provide it.
 A decision read takes exactly one sealed native query value, never a closure or
 session, and only a `PgProfiledPool`, whose hooks roll back a returned session's
 raw transaction before reuse; never add a plain-`PgPool` constructor. It adds no
@@ -171,8 +173,8 @@ them; the statement reaches SQLx only through its private executor, whose
 never forwards a value's prepared metadata. That fixes SQLx's column metadata
 only. Query macros read by build-time ordinal and skip the runtime SQL type
 check for known types. Decoding can still fail. Require matching projection
-order and compatible types for these mappers, and recommend checked reads by
-column name when order can vary. The executor
+order and compatible types for these mappers. For variable order, use unique SQL
+aliases and `try_get_unique` to check the selected name before decoding. The executor
 returns a result only
 after a completed command and successful end of response. Gate every mapper
 and decoder behind that same boundary. Multi-row fetches buffer raw rows,

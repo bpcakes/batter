@@ -14,6 +14,10 @@ With an existing operation budget, prefer
 `run_atomic_in(&pool, &context, "operation.name", async |scope| ...)`.
 For declared database authority, construct `PgProfiledPool` with `pool_in` and use
 `run_atomic_profiled_in(&database, &context, "operation.name", ...)` instead.
+Use a direct PostgreSQL connection or session pooling so each SQLx connection
+keeps one backend session for its lifetime. The profile hooks rely on this
+deployment property. Transaction and statement pooling can route the next
+command to a different backend after a successful check.
 Its pool and atomic work share the owner's immutable profile. All three native
 pool hooks are owned by the foundation, including normalization before idle
 admission for fast acquisitions. There is no constructor from an arbitrary pool.
@@ -118,8 +122,8 @@ maximum and a static operation label, then await exactly one consuming
 query value. That one parent-clamped budget bounds acquisition and the
 statement. A plain `PgPool` is not accepted: SQLx's release ping does not end a
 raw transaction, so a session returned with one open would run the decision
-inside it, and a write that `Ok` reported would roll back at retirement. The
-profiled pool's library-owned hooks rule that out. A new session is reset,
+inside it, and a write that `Ok` reported could still roll back. The
+profiled pool's library-owned hooks rule that out on a session-affine endpoint. A new session is reset,
 configured and verified by `after_connect` before acquisition returns it. An
 idle one was admitted only after `after_release` ran that reset (`ROLLBACK`
 first) and verification, or after `after_connect` for `min_connections`, and
@@ -160,7 +164,9 @@ macros (`query!`, `query_as!`) still read fields at build-time ordinals. For
 known types, `try_get_unchecked` skips the runtime SQL type check. Decoding
 can fail or yield a wrong value after a type change. List columns in the
 expected order and cast explicitly where necessary to keep types compatible.
-If the order can vary, read by name with `row.try_get::<bool, _>("approved")`.
+If the order can vary, project distinct SQL aliases and read decision fields
+with `try_get_unique::<bool>(&row, "approved")`. Ordinary SQLx named reads
+can select one of several same-named columns even when their values disagree.
 The one-command bound is about the decision
 statement; SQLx's lookups stay SQLx's own statements. Its lookups by name are
 built from the arguments' type metadata, and SQLx 0.9 interpolates array
@@ -189,8 +195,8 @@ statement ran, all with fixed diagnostics.
 The command's own transaction semantics stay with the application. An ordinary
 query or DML statement runs in its own implicit transaction, which ends at the
 statement's Sync, so `idle_in_transaction_session_timeout` has nothing to end.
-`BEGIN` or `START TRANSACTION` would leave a transaction open, which retirement
-rolls back, and `CALL` or `DO` can commit or roll back inside the command. The
+`BEGIN` or `START TRANSACTION` leaves a transaction open at Sync.
+`CALL` or `DO` can commit or roll back inside the command. The
 read cannot observe either: SQLx 0.9 does not expose the transaction status the
 server reports after the command, and asking with another statement would await
 after the result, so passing such a command is application misuse.
@@ -210,7 +216,8 @@ closure can issue several statements or open a transaction, so none of them is
 this read. A decision read gives no transaction beyond its statement's implicit
 one, no snapshot shared with a later statement, no lock after the statement
 ends and no proof about anything awaited after it returns. Each call consumes
-one physical connection, so it is not for hot read paths. Retirement does not
+one SQLx connection, so it is not for hot read paths. A session pooler may
+retain its backend when the client disconnects. Retirement does not
 cancel a statement the server is still running. `tests/decision_read.rs`
 records wire transcripts with a scripted protocol peer that answers the
 profile's statements; the live PostgreSQL cases, including a raw transaction

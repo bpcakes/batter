@@ -150,6 +150,14 @@ documentation before adding `PgDecisionRead`:
   0.9.0 `src/row.rs`, `try_get_unchecked` skips the SQL type compatibility
   check and still calls `Decode::decode`, which can fail. Either ordinal read
   can return the wrong field if columns of the same type change places.
+- In SQLx 0.9.0, `sqlx-postgres/src/connection/resolve.rs` inserts each
+  described column's name and ordinal into a map. Its `src/row.rs` resolves a
+  name from this map, so duplicate labels lose their earlier ordinals. The
+  ordered list from `row.columns()` retains every occurrence.
+- Profile hooks and decision statements rely on one backend per client
+  connection. PgBouncer assigns a backend for the client's lifetime in session
+  mode and may release it at each transaction boundary in transaction mode.
+  [PgBouncer pooling modes](https://www.pgbouncer.org/features.html).
 - SQLx 0.9.0 transaction status: `Connection::is_in_transaction` counts SQLx's
   own `begin` depth (`sqlx-postgres/src/transaction.rs`); the ReadyForQuery
   status that `PgConnection` records is read only by the `pub(crate)`

@@ -746,11 +746,16 @@ SQLX_INTERNAL_CRATES = {"sqlx-core", "sqlx-macros", "sqlx-macros-core", "sqlx-my
 SQLX_SHAPE_CRATES = {"sqlx-core", "sqlx-postgres"}
 
 
+def workspace_sqlx_adapter(metadata: dict) -> dict:
+    members = set(metadata["workspace_members"])
+    adapters = [p for p in metadata["packages"] if p["name"] == "batter-sqlx" and p["id"] in members]
+    if len(adapters) != 1:
+        raise RuntimeError("expected exactly one batter-sqlx workspace member")
+    return adapters[0]
+
+
 def declared_sqlx_offline(metadata: dict) -> None:
-    packages = [package for package in metadata["packages"] if package["name"] == "batter-sqlx"]
-    if len(packages) != 1:
-        raise RuntimeError("expected exactly one batter-sqlx package")
-    normal = [dependency for dependency in packages[0]["dependencies"] if dependency["kind"] is None]
+    normal = [dep for dep in workspace_sqlx_adapter(metadata)["dependencies"] if dep["kind"] is None]
     internal = sorted(dependency["name"] for dependency in normal
                       if dependency["name"] in SQLX_INTERNAL_CRATES
                       and (dependency["name"] not in SQLX_SHAPE_CRATES
@@ -766,28 +771,25 @@ def declared_sqlx_offline(metadata: dict) -> None:
 
 
 def resolved_sqlx_shape(metadata: dict) -> None:
-    """Require the offline edges to resolve to the copies sqlx itself uses.
+    """Check feature unification on the adapter's own normal dependency edges."""
+    adapter = workspace_sqlx_adapter(metadata)["id"]
+    names = {package["id"]: package["name"] for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
 
-    The two edges carry their own version requirement outside the workspace
-    table. A SQLx bump that missed them would resolve a second copy; `offline`
-    would then shape a trait the decision read does not implement, and only
-    sqlx's `macros` feature would still keep the build compiling.
-    """
-    packages = {package["id"]: package for package in metadata["packages"]}
-    resolved = [packages[node["id"]] for node in metadata["resolve"]["nodes"]]
-    # Cargo features attach to a package identity, not a version: two copies
-    # at one version from different sources are still two copies.
-    versions = {}
-    for name in ("sqlx", *sorted(SQLX_SHAPE_CRATES)):
-        identities = sorted({package["id"] for package in resolved if package["name"] == name})
-        if len(identities) != 1:
-            raise RuntimeError(f"expected exactly one resolved {name} package, observed {identities}")
-        versions[name] = packages[identities[0]]["version"]
-    drift = sorted(f"{name} {versions[name]}" for name in SQLX_SHAPE_CRATES
-                   if versions[name] != versions["sqlx"])
-    if drift:
-        raise RuntimeError(f"the offline edges must resolve at sqlx {versions['sqlx']}, "
-                           f"observed {drift}")
+    def normal_ids(owner: str, package: str) -> set[str]:
+        return {edge["pkg"] for edge in nodes[owner]["deps"]
+                if names[edge["pkg"]] == package and any(k["kind"] is None for k in edge["dep_kinds"])}
+
+    drivers = normal_ids(adapter, "sqlx")
+    if len(drivers) != 1:
+        raise RuntimeError(f"expected one normal sqlx dependency of batter-sqlx, observed {sorted(drivers)}")
+    driver = drivers.pop()
+    for name in sorted(SQLX_SHAPE_CRATES):
+        native = normal_ids(driver, name)
+        direct = normal_ids(adapter, name)
+        if len(native) != 1 or (direct and direct != native):
+            raise RuntimeError(f"{name} package ID mismatch: {driver} uses {sorted(native)}, "
+                               f"batter-sqlx uses {sorted(direct)}")
 
 
 def internal_batter_crate_roots(metadata: dict) -> tuple[str, ...]:
