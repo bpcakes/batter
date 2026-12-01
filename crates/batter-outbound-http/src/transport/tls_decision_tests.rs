@@ -163,6 +163,15 @@ impl Server {
         records
     }
 
+    /// How many decrypted plaintext bytes wait to be read, without reading
+    /// them.
+    fn buffered(&mut self) -> usize {
+        self.tls
+            .process_new_packets()
+            .unwrap()
+            .plaintext_bytes_to_read()
+    }
+
     /// The plaintext the client has sent so far.
     fn plaintext(&mut self) -> Vec<u8> {
         let mut plaintext = Vec::new();
@@ -385,12 +394,13 @@ async fn a_close_notify_while_deciding_ends_the_connection_and_the_request_is_un
 }
 
 /// The fixture control behind "no plaintext reached the server": the drain
-/// counts plaintext that a handshake read already decrypted. A client driven
-/// by hand sends its Finished and a short application record in one write and
-/// closes; the server's last handshake read takes both, and the drain must
-/// still report the fragment.
+/// counts plaintext that earlier reads already decrypted. A client driven by
+/// hand sends its Finished and a short application record in one write and
+/// closes. However TCP splits that write, the server reads until rustls holds
+/// the record's three plaintext bytes, so the drain always starts with them
+/// buffered and must still report them.
 #[tokio::test(flavor = "current_thread")]
-async fn the_drain_counts_plaintext_decrypted_by_a_handshake_read() {
+async fn the_drain_counts_plaintext_decrypted_before_it_starts() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (server_config, client_config, _stored) = trusted_pair(&rustls::version::TLS13, 0);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -431,6 +441,15 @@ async fn the_drain_counts_plaintext_decrypted_by_a_handshake_read() {
         let server = async {
             let mut server = Server::accept(&listener, server_config).await;
             server.handshake(4096).await;
+            // The precondition: the record is decrypted and buffered before
+            // the drain starts.
+            while server.buffered() < 3 {
+                assert!(
+                    server.receive(4096).await > 0,
+                    "the client closed before its record arrived"
+                );
+            }
+            assert_eq!(server.buffered(), 3, "more plaintext than the record");
             server.drain().await
         };
         let ((), plaintext) = tokio::join!(client, server);

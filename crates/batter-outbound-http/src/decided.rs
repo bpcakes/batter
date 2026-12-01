@@ -404,19 +404,26 @@ impl AllowedUnsent {
     }
 }
 
-/// Why an allowed request was not handed off.
+/// Why an allowed request was not handed off: what the exchange observed when
+/// the verdict arrived, not which event happened first. Cancellation outranks
+/// the deadline, and either outranks an ended connection, so a connection that
+/// ended before the deadline passed still yields `DeadlineTooClose` once both
+/// hold.
 ///
 /// ```
 /// use batter_outbound_http::UnsentReason;
 ///
 /// fn describe(reason: UnsentReason) -> &'static str {
 ///     match reason {
-///         UnsentReason::DeadlineTooClose => "the exchange deadline passed first",
-///         UnsentReason::Cancelled => "the operation was cancelled first",
-///         UnsentReason::ConnectionEnded => "the connection ended first",
+///         UnsentReason::DeadlineTooClose => "the exchange deadline had passed at the verdict",
+///         UnsentReason::Cancelled => "cancellation had been observed at the verdict",
+///         UnsentReason::ConnectionEnded => "the connection had been seen to end before the verdict",
 ///     }
 /// }
-/// assert_eq!(describe(UnsentReason::ConnectionEnded), "the connection ended first");
+/// assert_eq!(
+///     describe(UnsentReason::ConnectionEnded),
+///     "the connection had been seen to end before the verdict"
+/// );
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsentReason {

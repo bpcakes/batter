@@ -257,6 +257,31 @@ async fn the_decision_runs_on_the_established_connection_and_an_allowed_request_
     assert_eq!(request.body(), br#"{"effect":"example"}"#);
 }
 
+/// The caller's response limit reaches the handed-off exchange: a body larger
+/// than the limit is reported as too large, with the grant and the status.
+#[tokio::test]
+async fn an_allowed_request_keeps_the_callers_response_limit() {
+    let peer = Peer::start([Step::Read, write(OK)]).await;
+    let request = effect(&peer.client());
+    // The peer's body is six bytes.
+    let outcome = request
+        .send_decided(after(Duration::from_secs(2)), limit(4), async |_| {
+            Verdict::<_, ()>::Allow("grant")
+        })
+        .await;
+    assert_eq!(
+        outcome.label(),
+        "handed.responded.body_too_large",
+        "{outcome:?}"
+    );
+    let DecidedExchange::Handed("grant", Handed::Responded(response)) = &outcome else {
+        unreachable!("checked by the label");
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let request = peer.single_request().await;
+    assert_eq!(request.request_line(), "POST /v1/effects HTTP/1.1");
+}
+
 #[tokio::test]
 async fn a_refusal_sends_no_request() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;

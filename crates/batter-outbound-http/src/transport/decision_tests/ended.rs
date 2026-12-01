@@ -1,7 +1,7 @@
-//! A connection that ends while the decision runs: before the verdict's poll
-//! it leaves the allowed request unsent, a stop still outranks it, and an
-//! end that arrives during the verdict's own poll, after its idle read, does
-//! not prevent the handoff.
+//! A connection that ends while the decision runs, through a read or a failed
+//! flush: before the verdict's poll it leaves the allowed request unsent, a
+//! stop still outranks it, and an end that arrives during the verdict's own
+//! poll, after its idle read, does not prevent the handoff.
 
 use super::*;
 
@@ -162,4 +162,104 @@ async fn an_end_arriving_during_the_verdicts_poll_is_not_read_before_the_handoff
     .await;
     assert!(matches!(outcome, Decided::Handed(GRANT, _)), "{outcome:?}");
     assert_eq!(handoffs(), before + 1, "not one send_request call");
+}
+
+/// Whether the transport below the guard still works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    Working,
+    /// Every flush fails from now on; reads and writes still pass through.
+    Broken,
+}
+
+/// Duplex I/O whose flush fails once the test breaks its link.
+struct BreakableFlush {
+    inner: DuplexStream,
+    link: Arc<std::sync::Mutex<Link>>,
+}
+
+impl AsyncRead for BreakableFlush {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for BreakableFlush {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let link = *self.link.lock().unwrap();
+        match link {
+            Link::Working => Pin::new(&mut self.inner).poll_flush(cx),
+            Link::Broken => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A connection can also fail while its idle read stays pending: here the
+/// idle poll's flush fails. The exchange takes the end from the connection
+/// future itself, not from a read, so the allowed request is unsent.
+#[tokio::test(start_paused = true)]
+async fn a_connection_whose_idle_flush_fails_while_deciding_is_unsent() {
+    let cancel = AtomicBool::new(false);
+    let gate = gate(&cancel);
+    let (stream, peer) = tokio::io::duplex(4096);
+    let link = Arc::new(std::sync::Mutex::new(Link::Working));
+    let io = BreakableFlush {
+        inner: stream,
+        link: link.clone(),
+    };
+    let connected = http1::handshake(TokioIo::new(Guarded {
+        inner: io,
+        gate: &gate,
+    }))
+    .await
+    .unwrap();
+    let timer = sleep_until(gate.deadline);
+    let cancelled = cancellation(&cancel);
+    tokio::pin!(timer, cancelled);
+    let (answer, answers) = oneshot::channel();
+    let decide = answered_by(answers);
+    let before = handoffs();
+    let exchange = decide_on(
+        connected,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        move |deadline| ((), invoke(decide, deadline)),
+    );
+    tokio::pin!(exchange);
+    assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
+    *link.lock().unwrap() = Link::Broken;
+    // The idle poll's read stays pending and its flush fails.
+    assert!(
+        poll_once(exchange.as_mut()).await.is_pending(),
+        "the failure alone decided"
+    );
+    answer.send(Verdict::Allow(GRANT)).unwrap();
+    let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
+        panic!("the verdict did not end the exchange");
+    };
+    assert!(
+        matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
+        "{outcome:?}"
+    );
+    assert_eq!(handoffs(), before, "an unsent exchange called send_request");
+    assert!(written(peer).await.is_empty(), "wrote");
 }

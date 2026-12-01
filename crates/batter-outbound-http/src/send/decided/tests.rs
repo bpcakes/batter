@@ -341,6 +341,49 @@ async fn cancellation_wakes_an_exchange_parked_on_a_silent_decision() {
     );
 }
 
+/// The public entry gives its setup wait the client's connect deadline, not
+/// the exchange deadline. Every poll here comes with the task's budget spent,
+/// so the setup to a listener that never accepts makes no progress, and only
+/// the setup wait's direct reads can end it: at the connect timeout, long
+/// before the exchange deadline, without asking the decision.
+#[tokio::test(start_paused = true)]
+async fn a_starved_setup_through_the_public_entry_ends_at_the_connect_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = crate::Origin::https(&format!("https://{}", listener.local_addr().unwrap()));
+    let connect = crate::ConnectTimeout::new(CONNECT).unwrap();
+    let client = crate::Client::new(origin.unwrap(), connect).unwrap();
+    let prepared = client
+        .request(http::Method::POST, ["v1", "effects"])
+        .prepare()
+        .unwrap();
+    let invoked = AtomicUsize::new(0);
+    let exchange = prepared.send_decided(Instant::now() + BUDGET * 10, limit(), async |_| {
+        invoked.fetch_add(1, Ordering::SeqCst);
+        Choice::Refuse(REFUSAL)
+    });
+    let mut exchange = pin!(exchange);
+    starve().await;
+    assert!(
+        poll_once(exchange.as_mut()).await.is_pending(),
+        "the setup ended before its connect timeout"
+    );
+    advance(CONNECT).await;
+    starve().await;
+    let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
+        panic!("a starved setup outlived the client's connect timeout");
+    };
+    assert_eq!(outcome.label(), "not_asked.connect_timeout", "{outcome:?}");
+    assert_eq!(invoked.load(Ordering::SeqCst), 0, "asked during setup");
+}
+
+/// Spend the rest of this task's cooperative budget without yielding, so the
+/// next poll from this task has none.
+async fn starve() {
+    while tokio::task::coop::has_budget_remaining() {
+        tokio::task::coop::consume_budget().await;
+    }
+}
+
 mod answered;
 mod budget;
 mod teardown;

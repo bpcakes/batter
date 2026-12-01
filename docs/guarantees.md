@@ -614,8 +614,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   ([testing](testing.md#outbound-decision-gate-guard-mutations)). The server's
   drain starts from plaintext its handshake reads already decrypted. A control
   drives a rustls client by hand to send its Finished and a short application
-  record in one write and then close, and the drain must report the fragment;
-  without the buffered start it reports nothing. The fixture's decision fails
+  record in one write and then close. The server reads until the fragment is
+  decrypted and buffered, however TCP split the write, and the drain must
+  report it; without the buffered start it reports nothing. The fixture's decision fails
   on a dropped release rather than treating it as an allow. These tests also
   require the handoff count unchanged for the unsent outcome and one call for
   the handoff.
@@ -648,7 +649,8 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   An allow verdict whose own poll outlasts the deadline never hands off, with an
   on-time control that does. Over that I/O, which delivers a peer's close or
   unsolicited response at once, either is `AllowedUnsent(ConnectionEnded)`,
-  also when it is ready in the same poll as the verdict. With an allow verdict,
+  also when it is ready in the same poll as the verdict, and so is a
+  connection whose idle flush fails while its read stays pending. With an allow verdict,
   a stop and an ended connection together, the stop is reported. Dropping the
   exchange drops the decision and the connection, and nothing but the exchange
   polls the decision. Test builds count the decided path's `send_request`
@@ -683,7 +685,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   been read, a poll without budget takes a ready verdict at once. In
   `answered`, with one budget unit left on every poll, a decision already
   holding Allow on a Tokio oneshot is handed off before the clock moves,
-  because the deferral spends no budget. In
+  because the deferral spends no budget. Through the public `send_decided`,
+  a setup whose every poll comes with the budget spent ends at the client's
+  connect timeout, before the exchange deadline, without asking. In
   `send/decided/tests/teardown.rs`, the request is queued before the scope ends, observed through
   the wake that queuing gives the connection's receiver. An allow verdict
   after a stop, the deadline or cancellation, is never queued: no such wake
@@ -704,7 +708,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   cancellation and scope, that an allow verdict returned after observed
   cancellation is not handed off, also when the cancellation first happens
   inside the decision's own final poll (the gate reads it afresh after the
-  verdict), that both forms run on spawned tasks, and
+  verdict), that an allowed request keeps the caller's response limit (a
+  larger body is `handed.responded.body_too_large`), that both forms run on
+  spawned tasks, and
   that a decision panic propagates. Cancellation during a stalled TLS
   handshake never invokes the decision, and the connection carried exactly one
   ClientHello in whole records with no request marker, as do the stalled
