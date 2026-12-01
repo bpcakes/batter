@@ -10,9 +10,8 @@ their own Beads.
 ## Context
 
 Speculative caches, batching, construction graphs and adapter wrappers increase
-API surface before shared semantics are known. The
-[integration contract](../integrations.md) therefore requires two different
-application composition roots before an adapter is promoted. `batter-hq3` asks
+API surface before shared semantics are known. Promoting a shared adapter
+therefore requires two different application composition roots. `batter-hq3` asks
 which construction- or framework-level reuse, if any, that evidence justifies.
 It also asks how stable adapter promotion differs from the focused experimental
 extraction already delivered under `batter-7r3` and the `consumer-feedback`
@@ -22,8 +21,7 @@ Beads.
 
 On 2026-10-31, three independently maintained downstream Tokio/Axum/SQLx/
 PostgreSQL applications that pin Batter by Git revision were surveyed
-read-only. As with the [design evidence](../design-evidence.md), their
-identities, paths and commits stay outside this repository.
+read-only. Their identities, paths and commits stay outside this repository.
 
 - **Consumer A** is pinned at `1e78d46` (2026-10-05). That is 165 commits and 10
   `Breaking` changelog entries behind `ae000c7`.
@@ -120,9 +118,8 @@ All three consumers install a process panic hook.
   loading, some B modes return before installing, and one B operator
   binary installs none.
 
-[Guarantees](../guarantees.md) and [operations](../operations.md) already state
-that native panic-hook output carries no redaction promise, and they ask
-applications to keep credentials out of panic messages. Two of three consumers
+Native panic-hook output carries no redaction promise, and asking
+applications to keep credentials out of panic messages was insufficient: two of three consumers
 still emit payloads at panic time. Under [ADR-010](010-agent-only-consumption.md),
 a repeated caller instruction that is not followed is a signal to change the
 API.
@@ -135,9 +132,7 @@ sanitized. Those limits stay explicit in `batter-4q78`.
 Delivered under `batter-4q78` as `redacting_panic_hook`, which every checked-in
 executable root in this repository that consumes Batter installs as the first
 statement of `main`, except three named tooling roots. It removes the formatting and delegation failure
-class; installation timing and omission stay with each root. See its
-[ADR-010 assessment](010-agent-only-consumption.md#redacting-panic-hook-assessment-batter-4q78)
-and the structured-record follow-up `batter-krpp`.
+class; installation timing and omission stay with each root (structured-record follow-up: `batter-krpp`).
 
 ### Accepted: bounded blocking work
 
@@ -163,8 +158,7 @@ unrepresentable. It must not claim to cancel blocking work: an abandoned caller
 discards the result while the closure runs to completion.
 
 Delivered under `batter-0772` as `Bulkhead::run_blocking`, returning
-`Result<T, BlockingError>`; see its
-[ADR-010 assessment](010-agent-only-consumption.md#bounded-blocking-work-assessment-batter-0772).
+`Result<T, BlockingError>`.
 Shutdown settlement stays on the watch list below with its trigger unchanged.
 
 ### Watch list
@@ -219,8 +213,7 @@ Three tracks are kept distinct:
 1. **Focused experimental extraction** under `batter-7r3` and the
    `consumer-feedback` Beads proceeds under its own Beads. This record neither
    blocks nor recreates it.
-2. **Stable or public promotion** of an adapter follows the
-   [integration contract](../integrations.md): two application composition
+2. **Stable or public promotion** of an adapter requires two application composition
    roots, exercised partial-startup and shutdown failures, and a documented
    external version contract. Two-consumer evidence applies only to the APIs
    actually proposed for release (`batter-ddc`).
@@ -246,8 +239,7 @@ predate later hard cuts.
 
 ## Consequences
 
-- The "Cache/batching/service graph" [status](../status.md) row stays
-  unimplemented and cites this record.
+- Cache, batching, and service-graph frameworks remain out of scope and cite this record.
 - `batter-4q78` and `batter-0772` each carry their own ADR-010 invalid-state
   review, rustdoc, example, failure-path tests and `scripts/verify.sh` evidence.
 - Watch-list items live here, not as backlog Beads.

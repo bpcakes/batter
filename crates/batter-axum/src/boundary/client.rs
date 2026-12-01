@@ -297,12 +297,22 @@ impl InProcessClient {
     /// copied, since Axum keeps its record private: set the limit with a
     /// `DefaultBodyLimit` layer on the boundary's own routes instead.
     ///
-    /// Never copy an arrival's `RequestInterruptionResponder`: a request
-    /// carrying one is refused. Its `OperationContext` is not needed by a
-    /// destination with its own admission, such as this boundary, which
-    /// installs a fresh one. A router without admission whose handlers read
-    /// the context gets none from a rebuilt request, unless the caller
-    /// composes admission into it or passes a context on by type.
+    /// Never copy an arrival's `RequestInterruptionResponder`, whether with a
+    /// whole map, from a live request handed on from behind
+    /// `request_admission`, or by type: a request carrying one is refused. A
+    /// handler that renders an interruption reads its own destination's
+    /// responder instead:
+    /// [`AdmittedRequest::interruption_responder`](crate::AdmittedRequest::interruption_responder)
+    /// under this boundary, or under `request_admission` inside
+    /// `operational_http`; `Extension<RequestInterruptionResponder>` behind
+    /// `request_admission` alone, where no admission record exists for
+    /// `AdmittedRequest`. A destination with no admission has none.
+    ///
+    /// An arrival's `OperationContext` is not needed by a destination with
+    /// its own admission, such as this boundary, which installs a fresh one.
+    /// A router without admission whose handlers read the context gets none
+    /// from a rebuilt request, unless the caller composes admission into it
+    /// or passes a live context on by type, which is accepted.
     ///
     /// The detection is a run-time check because the records cannot be reset
     /// individually: Axum keeps its path-parameter record and its nested

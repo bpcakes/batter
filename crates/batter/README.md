@@ -1,88 +1,54 @@
 # batter
 
-`batter` is the public facade for the native Tokio operational toolkit. It
-keeps the established `batter::...` foundation paths while optional at-rest,
-outbound HTTP, Axum, SQLx, Runledger, Runlimit, and test-support namespaces are selected
-through additive facade features.
+`batter` is the public facade for the native Rust/Tokio operational toolkit.
+Foundation types live in [`batter-core`](../batter-core) and are re-exported here
+at `batter::*`; optional adapters and native subsystem bridges are selected
+through additive Cargo features.
 
-The implementation of the foundation lives in [`batter-core`](../batter-core).
-The facade only re-exports that implementation and owns the runnable foundation
-examples, so applications and adapters share one concrete set of types.
-Owned service roots await `wait_checked().await?` or request
-`shutdown_checked().await?`; successful completion retains its report, and
-unsuccessful completion keeps the original report or coordinator error.
+This crate follows the workspace's [Unix-only platform policy](../../README.md#platform-support).
+Item-level contracts and `Migration:` notes live in rustdoc and the runnable
+examples under `crates/batter/examples/`.
 
-The default feature set is empty. The available feature/module pairs are:
+## Feature matrix
+
+The default feature set is empty (`batter-core` only).
 
 | Feature | Namespace or capability |
 | --- | --- |
-| `at-rest` | `batter::at_rest`, preserving direct `batter_at_rest` type identity; [MIT-licensed dependency](../batter-at-rest/LICENSE) |
-| `axum` | `batter::axum` |
-| `metrics` | `batter::telemetry::metrics`: bounded foundation outcome metrics through the `metrics` facade; no recorder or exporter is installed |
-| `outbound-http` | `batter::outbound_http`, preserving direct `batter_outbound_http` type identity, with its `operation` bridge selected so `PreparedRequest::send_in` takes `batter::operation::OperationContext` |
-| `sqlx` | `batter::sqlx` |
-| `runledger` | `batter::runledger` and `batter::runledger::native::{core, postgres, runtime}`, plus the required `batter::sqlx` capability |
-| `runledger-test-support` | `batter::runledger::test_support`: drive one job handler without a worker, queue or database; and `batter::runledger::native::test_support`: test-only reachability for Runledger's own PostgreSQL support |
-| `runlimit` | `batter::runlimit` and `batter::runlimit::native` |
-| `runlimit-memory` | native memory error bridge plus `batter::runlimit::memory` |
-| `runlimit-postgres` | native PostgreSQL error bridge plus `batter::runlimit::postgres`, `batter::runlimit::attempts`, `batter::runlimit::grants` and `batter::runlimit::maintenance` |
-| `runlimit-axum` | `batter::runlimit::http` and `batter::axum` |
-| `runlimit-native-http` | `batter::runlimit::native_transport::http`: native response metadata, no transport framework |
-| `runlimit-native-axum` | `batter::runlimit::native_transport::axum`: the native caller-controlled layer, without `batter::axum` |
-| `test-support` | `batter::test_support` |
-| `sqlx-test-support` | `batter::sqlx::test_support` plus generic support |
-| `otlp` | `batter::otlp`: explicit bounded metrics export through `batter::service::start` |
+| `at-rest` | `batter::at_rest` ([`batter-at-rest`](../batter-at-rest/README.md)) |
+| `outbound-http` | `batter::outbound_http` with its `operation` bridge ([`batter-outbound-http`](../batter-outbound-http/README.md)) |
+| `axum` | `batter::axum` ([`batter-axum`](../batter-axum/README.md)) |
+| `metrics` | `batter::telemetry::metrics` (`metrics` 0.24 outcome catalog; no recorder installed) |
+| `otlp` | `batter::otlp` bounded metrics export via `batter::service::start` ([`batter-otlp`](../batter-otlp/README.md)) |
+| `sqlx` | `batter::sqlx` ([`batter-sqlx`](../batter-sqlx/README.md)) |
+| `sqlx-test-support` | `batter::sqlx::test_support` + `batter::test_support` |
+| `runledger` | `batter::runledger`, `batter::runledger::native::{core, postgres, runtime}`, and `batter::sqlx` ([`batter-runledger`](../batter-runledger/README.md)) |
+| `runledger-test-support` | `batter::runledger::test_support` (worker-free handler runner) + `batter::runledger::native::test_support` |
+| `runlimit` | `batter::runlimit` and `batter::runlimit::native` ([`batter-runlimit`](../batter-runlimit/README.md)) |
+| `runlimit-memory` | `batter::runlimit::memory` + memory error bridge |
+| `runlimit-postgres` | `batter::runlimit::{postgres, attempts, grants, maintenance}` |
+| `runlimit-axum` | `batter::runlimit::http` + `batter::axum` |
+| `runlimit-native-http` | `batter::runlimit::native_transport::http` (caller-controlled response metadata) |
+| `runlimit-native-axum` | `batter::runlimit::native_transport::axum` (caller-controlled layer) |
+| `test-support` | `batter::test_support` ([`batter-test-support`](../batter-test-support/README.md)) |
 
-For example:
+The `native`, `memory`, `postgres`, and `native_transport` namespaces re-export
+the native workspace crates directly so single-dependency consumers need no
+`[patch]` or separate native dependency declarations; prefer the protected
+`batter::runledger::register_in` and `batter::runlimit::http` entry points for
+application roots.
 
-```toml
-[dependencies]
-batter = { path = "../batter", features = ["axum", "runlimit-axum"] }
-```
-
-The facade selects namespaces; `batter-at-rest`, `batter-outbound-http`, native Axum, SQLx,
-Runledger, Runlimit and the external PostgreSQL harness remain direct ecosystem
-dependencies with their existing ownership and configuration.
-
-The `native`, `memory`, `postgres` and `native_transport` namespaces are the
-native packages themselves, so one `batter` dependency needs no direct
-native-package declaration and no `[patch]`; see the
-[single-dependency recipe](../../docs/reference-compatibility.md#single-dependency-recipe).
-They are deliberately low-level and do not move ownership:
-`batter::runledger::register_in` remains the protected registration path and
-`batter::runlimit::http` the protected quota-before-body assembly, while each
-native module documents the obligations its callers take on.
-
-The standalone encryption package can be selected directly as `batter-at-rest`,
-and the outbound exchange as `batter-outbound-http`, which depends on no Batter
-package unless its `operation` feature is selected; the facade always retains
-its normal `batter-core` dependency. Cargo unifies
-dependency features, so audit the final application's resolved graph. Feature
-isolation in this facade is not a security boundary. The outbound client uses
-its own *ring* rustls configuration and never a process-default crypto
-provider; if the application's graph also compiles aws-lc-rs into rustls, for
-example through reqwest's `rustls` feature, crates that build a rustls
-configuration without naming a provider need the application root to install a
-process default first.
-
-This crate follows the workspace's [Unix-only platform policy](../../README.md#platform-support).
-Windows is unsupported and not planned.
-
-From the workspace root:
+## Examples and tests
 
 ```sh
-cargo test -p batter --locked
+cargo test -p batter --all-features --locked
 cargo run -p batter --example worker
 cargo run -p batter --example process_owned
 cargo run -p batter --example operation_budget
 cargo run -p batter --example finite_command
+cargo run -p batter --features axum --example http_service
+cargo run -p batter --features runlimit-memory,runlimit-axum --example quota_service
 cargo run -p batter --features outbound-http --example outbound_exchange
 ```
 
-Version 0.0.1; Rust 1.100.0 minimum; the manifest targets crates.io. MIT licensed,
-including the optional `batter-at-rest` dependency.
-
-Select `otlp` for `batter::otlp`: explicit bounded metrics export through
-`batter::service::start`. Core owns protected startup through diagnostic completion;
-application configuration and exit policy remain at the root. See the
-[adapter guide](../batter-otlp/README.md).
+Version 0.0.1; Rust 1.100.0 minimum; MIT licensed.

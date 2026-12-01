@@ -282,7 +282,7 @@ fn database(slot: batter::cleanup::CleanupSlot<'_>, url: &str) -> Outcome<Runled
 
 /// Apply the Runledger history first, then Runlimit's history: Runlimit's
 /// migrator ignores the versions Runledger already recorded, while a strict host
-/// migrator would reject them. See `docs/reference-compatibility.md`.
+/// migrator would reject them.
 async fn migrate(database: &RunledgerDatabase, limiter: &PostgresLimiter) -> Outcome {
     migrate_after_idempotency_cutover(database).await?;
     // The snapshot is one observed compatible state, not a future promise.
