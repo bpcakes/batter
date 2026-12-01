@@ -211,7 +211,9 @@ impl<E: Error + 'static> Error for PgScopeFailure<E> {
 /// Migration: `commit` returned `Result<PgCommitConfirmed, CommitUnconfirmed>`
 /// and now returns `Result<PgCommitConfirmed, PgCommitError>`. A failed
 /// validation before `COMMIT` used to be reported as [`CommitUnconfirmed`];
-/// it is now [`Self::NotSubmitted`] or [`Self::TransactionChanged`].
+/// it is now [`Self::NotSubmitted`] or [`Self::TransactionChanged`], printing
+/// "PostgreSQL commit not submitted" or "PostgreSQL transaction changed before
+/// commit" where it printed "PostgreSQL commit unconfirmed".
 ///
 /// ```no_run
 /// use batter_sqlx::{PgCommitError, low_level::PgAtomicTransaction};
@@ -370,8 +372,9 @@ impl Error for CommitNotSubmitted {
 /// Migration: the retained cause is the native [`SqlxFailure`] that ended the
 /// submitted `COMMIT`. [`Self::cause`] and [`Self::into_cause`] returned
 /// `PgTransactionError`; replace `PgTransactionError::Query(failure)` patterns
-/// with the failure itself. A failed validation before `COMMIT` is no longer
-/// reported here; see [`PgCommitError`].
+/// with the failure itself; its `source()` is that failure too, so downcast to
+/// `SqlxFailure`. A failed validation before `COMMIT` is no longer reported
+/// here; see [`PgCommitError`].
 ///
 /// ```no_run
 /// use batter_sqlx::{PgCommitError, low_level::PgAtomicTransaction};

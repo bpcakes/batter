@@ -17,8 +17,9 @@ use std::{error::Error, fmt, sync::Arc};
 /// transaction control the body issued itself are a separate question:
 /// [`PgCommitNotSubmitted`]'s rustdoc states when its evidence excludes them
 /// and when it does not. This rustdoc, its variants' and
-/// [`PgCommitNotSubmitted`]'s are where the classification rules are stated;
-/// other documents summarize and link here.
+/// [`PgCommitNotSubmitted`]'s state the classification rules. Match the
+/// variants exhaustively, as below, instead of classifying causes, error text
+/// or SQLSTATEs to decide whether a workflow committed.
 ///
 /// Interruption is not one of these outcomes. Dropping a runner's future
 /// yields nothing. When the budget of a budgeted runner (`run_atomic_in` and
@@ -60,10 +61,14 @@ pub enum PgAtomicError<T, E> {
     /// of the validation before `COMMIT` was `PgAtomicUncertainty::CommitUnconfirmed`.
     /// They are now this variant, except where [`PgCommitNotSubmitted`] says
     /// they stay [`PgAtomicUncertainty::ScopeLost`]. Exhaustive matches on
-    /// `PgAtomicError` must handle this variant.
+    /// `PgAtomicError` must handle this variant; a wildcard arm now receives
+    /// it, and its fixed `Display` text is "PostgreSQL atomic workflow ended
+    /// before COMMIT was submitted" where those outcomes printed "PostgreSQL
+    /// atomic workflow disposition unconfirmed".
     CommitNotSubmitted(PgCommitNotSubmitted<T, E>),
     /// Disposition was not acknowledged; retains provisional output/rejection
-    /// and its original failure.
+    /// and its original failure. Reconcile it; do not rerun the workflow on
+    /// this outcome.
     Uncertain(PgAtomicUncertainty<T, E>),
 }
 
@@ -96,10 +101,11 @@ pub enum PgAtomicUncertainty<T, E> {
     /// server error answering `COMMIT`. No automatic replay.
     ///
     /// Migration: `cause` was `PgTransactionError`; it is now the native
-    /// [`SqlxFailure`] that `PgTransactionError::Query` used to hold. A failed
-    /// validation before `COMMIT` is no longer reported here: a native failure
-    /// is [`PgAtomicError::CommitNotSubmitted`] and a transaction change is
-    /// [`Self::ScopeLost`].
+    /// [`SqlxFailure`] that `PgTransactionError::Query` used to hold, and so is
+    /// the outcome's `source()`: downcast it to `SqlxFailure`, not
+    /// `PgTransactionError`. A failed validation before `COMMIT` is no longer
+    /// reported here: a native failure is [`PgAtomicError::CommitNotSubmitted`]
+    /// and a transaction change is [`Self::ScopeLost`].
     CommitUnconfirmed {
         /// Provisional body output; not evidence of durable effects.
         output: T,

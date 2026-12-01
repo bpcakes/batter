@@ -66,8 +66,7 @@ impl std::error::Error for DelimiterCollision {}
 /// every opening delimiter follows template ASCII. A delimiter per literal,
 /// not one per statement, is what keeps a byte merged under another client
 /// encoding from moving a boundary; `PgSessionProfile`'s rustdoc states what
-/// such an encoding can still do, and `docs/references/postgresql.md` records
-/// the probes.
+/// such an encoding can still do.
 pub(crate) struct Literals {
     random: String,
     written: usize,

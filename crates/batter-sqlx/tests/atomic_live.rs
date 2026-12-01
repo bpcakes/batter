@@ -7,6 +7,16 @@ mod cancellation;
 mod commit;
 #[path = "atomic_live/commit_submission.rs"]
 mod commit_submission;
+#[path = "atomic_live/decision_backend.rs"]
+mod decision_backend;
+#[path = "atomic_live/decision_read.rs"]
+mod decision_read;
+#[path = "atomic_live/decision_schema.rs"]
+mod decision_schema;
+#[path = "atomic_live/decision_table.rs"]
+mod decision_table;
+#[path = "atomic_live/decision_types.rs"]
+mod decision_types;
 #[path = "atomic_live/fail_fast.rs"]
 mod fail_fast;
 #[path = "atomic_live/fail_fast_context.rs"]
@@ -87,6 +97,10 @@ async fn unwound(body: impl Future<Output = Result>) -> Result {
 }
 
 async fn fixture() -> Result<Fixture> {
+    versioned_fixture().await
+}
+
+async fn versioned_fixture<T>() -> Result<Fixture<T>> {
     let mut fixture = Fixture::new().await?;
     let version: String = sqlx::query_scalar("SHOW server_version")
         .fetch_one(&mut fixture.observer)

@@ -73,7 +73,6 @@
 //! - [Enqueue a workflow DAG](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/workflow_dag.rs)
 //! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
 //! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
-//! - [Adopt continuation, coordination, replay, and recovery](https://github.com/bpcakes/batter/blob/master/runledger/docs/downstream-agent-guide.md)
 //!
 //! Import `runledger_runtime::prelude::*` and use
 //! [the worker binary example](https://github.com/bpcakes/batter/blob/master/runledger/runledger-runtime/examples/worker_binary.rs)
@@ -311,9 +310,8 @@
 //!   new lineage-linked run rather than rewriting source history.
 //!
 //! The caller-transaction variants of recovery and replay require PostgreSQL
-//! `READ COMMITTED`. See the
-//! [downstream guide](https://github.com/bpcakes/batter/blob/master/runledger/docs/downstream-agent-guide.md)
-//! for rollout fences, request idempotency, and retention behavior.
+//! `READ COMMITTED`; see each function's rustdoc for request idempotency and
+//! retention rules.
 //!
 //! # Handle Errors Safely
 //!

@@ -171,12 +171,11 @@ pub(crate) struct Unconfirmed<'s> {
 }
 
 /// What a failed probe statement shows about its connection, decided by the
-/// `sqlx::Error` variant and, for `Io`, the error kind alone. In SQLx 0.9.0 a
-/// failed statement can be one the server executed (an asynchronous
+/// `sqlx::Error` variant and, for `Io`, the error kind alone. In the pinned
+/// driver a failed statement can be one the server executed (an asynchronous
 /// notification without a listener buffer ends it in `Protocol`), or one never
 /// sent (a stale error response to an earlier statement is returned first),
-/// and a socket write error of any kind but `WouldBlock` is returned as `Io`;
-/// see the primary-source record.
+/// and a socket write error of any kind but `WouldBlock` is returned as `Io`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
     /// `sqlx::Error::Io` whose kind shows the transport is gone: end of stream,

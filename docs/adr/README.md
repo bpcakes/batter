@@ -21,6 +21,5 @@ These decisions govern the source implementation and future work.
 | [015](015-outbound-transport-evidence.md) | Own only the transport evidence of one outbound HTTP request, in an experimental standalone leaf with a fixed send-once client and an exhaustive outcome; provider meaning, replay, idempotency, fences and reconciliation stay downstream. |
 
 Changes to these decisions require a new or amended ADR, corresponding contract
-tests, an update to the implemented status, and executed checks recorded in the
-owning Bead. Do not silently weaken them in the name of convenience or compiler
-compatibility.
+tests, and executed checks recorded in the owning Bead. Do not silently weaken
+them in the name of convenience or compiler compatibility.

@@ -185,7 +185,10 @@ impl PgAtomicTransaction {
     /// either of those fails, a final `ROLLBACK` shows whether the connection
     /// still answers. After recovery has released the savepoint, a failed
     /// reading is followed directly by that `ROLLBACK`. None of these can
-    /// commit. The canonical runners use the result to classify the loss; this
+    /// commit. A refused probe statement can add a server `ERROR` line for an
+    /// aborted transaction or a missing savepoint, and the final `ROLLBACK` a
+    /// `WARNING` that no transaction is in progress, for the session being
+    /// retired. The canonical runners use the result to classify the loss; this
     /// method returns the original failure unchanged.
     ///
     /// ```no_run

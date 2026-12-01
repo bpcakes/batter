@@ -22,11 +22,9 @@ pub use reconciliation::{
 
 /// Run application writes and Runledger operations in one owned transaction.
 /// Outputs leave this runner only after acknowledged commit; rejections only
-/// after acknowledged rollback. A workflow whose owner was lost before
-/// completion, or whose validation before `COMMIT` failed, without an observed
-/// or unexcluded change to the transaction returns
-/// [`PgAtomicError::CommitNotSubmitted`], exactly as the foundation runner
-/// classifies it; uncertainty retains the provisional result.
+/// after acknowledged rollback. The runner can return
+/// [`PgAtomicError::CommitNotSubmitted`], and [`PgCommitNotSubmitted`]'s
+/// rustdoc states when. Uncertainty retains the provisional result.
 /// Cancellation retires the connection and returns no result, not rollback proof.
 ///
 /// Record intents in the initial phase, then consume it with [`PgIntentScope::queue`]

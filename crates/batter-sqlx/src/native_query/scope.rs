@@ -1,3 +1,4 @@
+use super::Dispatch;
 use crate::{PgAtomicScope, PgFailurePolicy, PgNativeQuery, PgPolicyScope, PgScopeError};
 use sqlx::postgres::PgQueryResult;
 
@@ -5,6 +6,9 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
     /// Fetch one native SQLx row; absence is `sqlx::Error::RowNotFound`.
     /// Uses the runner-selected scope behavior and fixed consumer error type.
     /// Returned values remain provisional until the atomic runner succeeds.
+    ///
+    /// Migration: Replace `query.fetch_one_on(connection)` or `query.fetch_one_with(executor)`
+    /// with `scope.fetch_one(query)` in this transaction.
     ///
     /// ```no_run
     /// async fn read<P: batter_sqlx::PgFailurePolicy<i64>>(
@@ -21,8 +25,7 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
         P::Error: From<sqlx::Error>,
     {
         self.sql(async move |sql| {
-            query
-                .fetch_one_on(sql.native_connection())
+            Q::Driver::fetch_one(query, sql.native_connection())
                 .await
                 .map_err(Into::into)
         })
@@ -32,6 +35,9 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
     /// Fetch an optional native SQLx row.
     /// Uses the runner-selected scope behavior and fixed consumer error type.
     /// Returned values remain provisional until the atomic runner succeeds.
+    ///
+    /// Migration: Replace `query.fetch_optional_on(connection)` or `query.fetch_optional_with(executor)`
+    /// with `scope.fetch_optional(query)` in this transaction.
     pub async fn fetch_optional<Q: PgNativeQuery>(
         &mut self,
         query: Q,
@@ -40,8 +46,7 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
         P::Error: From<sqlx::Error>,
     {
         self.sql(async move |sql| {
-            query
-                .fetch_optional_on(sql.native_connection())
+            Q::Driver::fetch_optional(query, sql.native_connection())
                 .await
                 .map_err(Into::into)
         })
@@ -51,6 +56,9 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
     /// Fetch all native SQLx rows into an in-memory vector.
     /// Uses the runner-selected scope behavior and fixed consumer error type.
     /// Returned values remain provisional until the atomic runner succeeds.
+    ///
+    /// Migration: Replace `query.fetch_all_on(connection)` or `query.fetch_all_with(executor)`
+    /// with `scope.fetch_all(query)` in this transaction.
     pub async fn fetch_all<Q: PgNativeQuery>(
         &mut self,
         query: Q,
@@ -59,8 +67,7 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
         P::Error: From<sqlx::Error>,
     {
         self.sql(async move |sql| {
-            query
-                .fetch_all_on(sql.native_connection())
+            Q::Driver::fetch_all(query, sql.native_connection())
                 .await
                 .map_err(Into::into)
         })
@@ -70,13 +77,15 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyScope<'_, T, P> {
     /// Execute and discard rows/mappers, returning native affected-row information.
     /// Uses the runner-selected scope behavior and fixed consumer error type.
     /// Returned values remain provisional until the atomic runner succeeds.
+    ///
+    /// Migration: Replace `query.execute_on(connection)` or `query.execute_with(executor)`
+    /// with `scope.execute(query)` in this transaction.
     pub async fn execute<Q: PgNativeQuery>(&mut self, query: Q) -> Result<PgQueryResult, P::Error>
     where
         P::Error: From<sqlx::Error>,
     {
         self.sql(async move |sql| {
-            query
-                .execute_on(sql.native_connection())
+            Q::Driver::execute(query, sql.native_connection())
                 .await
                 .map_err(Into::into)
         })
@@ -88,6 +97,9 @@ impl PgAtomicScope {
     /// Fetch one native SQLx row; absence is `sqlx::Error::RowNotFound`.
     /// Uses the same savepoint recovery as `Self::application`.
     /// Returned values remain provisional until the atomic runner succeeds.
+    ///
+    /// Migration: Replace `query.fetch_one_on(connection)` or `query.fetch_one_with(executor)`
+    /// with `scope.fetch_one(query)` in this transaction.
     ///
     /// ```no_run
     /// # async fn example(pool: &sqlx::PgPool) -> Result<i64, Box<dyn std::error::Error>> {
@@ -101,40 +113,55 @@ impl PgAtomicScope {
         &mut self,
         query: Q,
     ) -> Result<Q::Output, PgScopeError<sqlx::Error>> {
-        self.application(async move |sql| query.fetch_one_on(sql.native_connection()).await)
-            .await
+        self.application(async move |sql| {
+            Q::Driver::fetch_one(query, sql.native_connection()).await
+        })
+        .await
     }
 
     /// Fetch an optional native SQLx row.
     /// Uses the same savepoint recovery as `Self::application`.
     /// Returned values remain provisional until the atomic runner succeeds.
+    ///
+    /// Migration: Replace `query.fetch_optional_on(connection)` or `query.fetch_optional_with(executor)`
+    /// with `scope.fetch_optional(query)` in this transaction.
     pub async fn fetch_optional<Q: PgNativeQuery>(
         &mut self,
         query: Q,
     ) -> Result<Option<Q::Output>, PgScopeError<sqlx::Error>> {
-        self.application(async move |sql| query.fetch_optional_on(sql.native_connection()).await)
-            .await
+        self.application(async move |sql| {
+            Q::Driver::fetch_optional(query, sql.native_connection()).await
+        })
+        .await
     }
 
     /// Fetch all native SQLx rows into an in-memory vector.
     /// Uses the same savepoint recovery as `Self::application`.
     /// Returned values remain provisional until the atomic runner succeeds.
+    ///
+    /// Migration: Replace `query.fetch_all_on(connection)` or `query.fetch_all_with(executor)`
+    /// with `scope.fetch_all(query)` in this transaction.
     pub async fn fetch_all<Q: PgNativeQuery>(
         &mut self,
         query: Q,
     ) -> Result<Vec<Q::Output>, PgScopeError<sqlx::Error>> {
-        self.application(async move |sql| query.fetch_all_on(sql.native_connection()).await)
-            .await
+        self.application(async move |sql| {
+            Q::Driver::fetch_all(query, sql.native_connection()).await
+        })
+        .await
     }
 
     /// Execute and discard rows/mappers, returning native affected-row information.
     /// Uses the same savepoint recovery as `Self::application`.
     /// Returned values remain provisional until the atomic runner succeeds.
+    ///
+    /// Migration: Replace `query.execute_on(connection)` or `query.execute_with(executor)`
+    /// with `scope.execute(query)` in this transaction.
     pub async fn execute<Q: PgNativeQuery>(
         &mut self,
         query: Q,
     ) -> Result<PgQueryResult, PgScopeError<sqlx::Error>> {
-        self.application(async move |sql| query.execute_on(sql.native_connection()).await)
+        self.application(async move |sql| Q::Driver::execute(query, sql.native_connection()).await)
             .await
     }
 }

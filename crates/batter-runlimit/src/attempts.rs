@@ -299,7 +299,11 @@ impl AttemptRunner {
 
     /// Observe native admission and committed completion without exposing raw
     /// subjects or application data. Completion is emitted only after commit
-    /// acknowledgement. Observer panics cannot replace the durable outcome.
+    /// acknowledgement. An uncertain, interrupted or never-submitted
+    /// (`PgAtomicError::CommitNotSubmitted`) completion is observed as
+    /// `AttemptObservation::CommitUncertain`: `decide` runs arbitrary
+    /// application SQL, so the runner cannot assert that it issued no
+    /// transaction control. Observer panics cannot replace the durable outcome.
     pub fn with_observer(mut self, observer: Arc<dyn AttemptObserver>) -> Self {
         self.limiter = self.limiter.with_observer(observer.clone());
         self.observer = Some(observer);

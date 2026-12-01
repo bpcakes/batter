@@ -56,4 +56,4 @@ release or upstream repository archival. README developer paths and agent guidan
 are adapted to the shared root; the changelog is retained as historical evidence.
 
 [ADR-012](../docs/adr/012-native-runlimit-workspace.md) preserves native ownership.
-Execution results belong to the owning Beads and root status/testing pages.
+Execution results belong to the owning Beads.
