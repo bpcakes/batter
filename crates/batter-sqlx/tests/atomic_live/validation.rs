@@ -137,6 +137,75 @@ async fn atomic_scope_statement_counts_include_recovery_and_completion() -> Resu
     fixture.finish(body).await
 }
 
+// Declared names are inlined as escape strings and each setting returns as a
+// scalar column of its own row: a schema name holding a backslash and a quote,
+// values spelled like SQL or array syntax, and a body that turns
+// standard_conforming_strings off leave what validation reads unchanged.
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn inlined_declarations_read_back_exactly() -> Result {
+    let mut fixture = fixture().await?;
+    let schema = format!(r"spelled\'{}", fixture.key);
+    let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {quoted}")))
+        .execute(&mut fixture.observer)
+        .await?;
+    let body = async {
+        let login = fixture.pool.connect_options().get_username().to_owned();
+        let mut profile = PgSessionProfile::new(
+            &login,
+            &login,
+            vec!["public".into(), schema.clone()],
+            PgSessionTimeouts::disabled(),
+        )?;
+        let values = [
+            "NULL",
+            "null",
+            "",
+            "{a,NULL}",
+            r"back\slash",
+            "quote ' and \"",
+            "E'x'",
+        ];
+        for (index, value) in values.into_iter().enumerate() {
+            profile = profile.with_setting(format!("spelled.value_{index}"), value)?;
+        }
+        // Applying the profile ends with the observation, and so does every
+        // scope: each one read every declaration back exactly.
+        let tx = PgAtomicTransaction::begin_profiled(&fixture.pool, &profile).await?;
+        let (tx, ()) = tx
+            .application(async |sql| {
+                sqlx::raw_sql("SET LOCAL standard_conforming_strings = off")
+                    .execute(sql.executor())
+                    .await?;
+                Ok::<_, sqlx::Error>(())
+            })
+            .await?;
+        let (tx, ()) = tx.application(async |_| Ok::<_, sqlx::Error>(())).await?;
+        // A value changed to another spelling is still drift.
+        let drifted = tx
+            .application(async |sql| {
+                sqlx::raw_sql("SET LOCAL spelled.value_0 = 'null'")
+                    .execute(sql.executor())
+                    .await?;
+                Ok::<_, sqlx::Error>(())
+            })
+            .await;
+        assert!(matches!(
+            drifted,
+            Err(batter_sqlx::PgScopeError::Terminal(_))
+        ));
+        Ok(())
+    }
+    .await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {quoted}"
+    )))
+    .execute(&mut fixture.observer)
+    .await?;
+    fixture.finish(body).await
+}
+
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profiled_scope_checks_external_schema_loss_before_work() -> Result {

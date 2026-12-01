@@ -102,7 +102,8 @@ pub trait PgFailurePolicy<T> {
     /// or a native failure in a scope operation or in the validation before
     /// `COMMIT`. A native failure after body SQL arrives here only when a
     /// continuity reading of the same session identified the original
-    /// transaction, or when the connection itself failed (an I/O error kind
+    /// transaction, with a successful rollback to the savepoint the runner
+    /// still held, or when the connection itself failed (an I/O error kind
     /// that ends it), including a failed `RELEASE` of the operation savepoint
     /// on such a connection. A successful rollback to the runner's savepoint
     /// identifies nothing by itself. The evidence retains the body's
@@ -135,9 +136,10 @@ pub trait PgFailurePolicy<T> {
     /// changed, in a scope, in the continuity probe after a native failure
     /// that followed body SQL, or in the validation before `COMMIT`. Not
     /// excluded: after body SQL no continuity reading identified the original
-    /// transaction although the connection could still answer, or the runner's
-    /// `RELEASE` of its operation savepoint failed without a failed connection
-    /// because the body released or rolled past that savepoint. Neither the
+    /// transaction although the connection could still answer, or the
+    /// savepoint the runner still held was gone, as after a body that rolled
+    /// back to an earlier application savepoint, or the runner's `RELEASE` of
+    /// its operation savepoint failed without a failed connection. Neither the
     /// body's success nor its rejection proves disposition: a changed
     /// transaction may have committed. `cause` is the independently retained
     /// first cause, even when the body caught the mapped scope error; after a
@@ -308,6 +310,10 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyScope<'a, T, P> {
     /// Explicitly recover this operation using a private savepoint, including
     /// when the runner selected fail-fast SQL. A prior fail-fast rejection still
     /// prevents invocation; this method cannot resurrect a rolled-back owner.
+    /// Under fail-fast SQL, an application savepoint from an earlier fast call
+    /// predates the private one: work that rolls back to it removes the private
+    /// savepoint, and the scope is then lost uncertainly whatever the work
+    /// returns.
     pub async fn recoverable_sql<U>(
         &mut self,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,

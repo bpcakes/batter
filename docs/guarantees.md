@@ -1815,20 +1815,28 @@ body SQL since a continuity reading last identified the original transaction
 `ROLLBACK` after a fail-fast rejection, or a profile check that failed while
 the transaction was unchanged); or a native failure of the validation or
 savepoint recovery that follows body SQL, when the runner's probe of the same
-session then identified the original transaction or proved that nothing can
-answer. The probe runs one continuity `SELECT`; if that fails it rolls back to
-the runner's own savepoint and reads again; if the rollback or the second
-reading fails it sends `ROLLBACK` to learn whether the connection still
-answers. None of these statements can commit. Every continuity reading, the
-validations included, is parsed afresh through the simple-query protocol from
-text that names only `pg_catalog` types, functions and operators, with
-declared profile names inlined as hex-decoded literals: no prepared statement
-the body deallocated and re-created under the same name answers for it, and no
-type or operator the body placed in the search path or `pg_temp` runs inside
-it. Only a continuity reading
+session then identified the original transaction, with the savepoint the
+runner still held, or proved that nothing can answer. The probe runs one
+continuity `SELECT`; if it finds the original transaction while the runner
+still holds its savepoint, it rolls back to that savepoint to confirm that the
+savepoint still exists; if the `SELECT` fails it rolls back to the savepoint
+and reads again; if a rollback or the second reading fails it sends `ROLLBACK`
+to learn whether the connection still answers. After recovery has released the
+savepoint, a failed reading goes straight to that `ROLLBACK`. None of these
+statements can commit.
+Every continuity reading, the validations included, is parsed afresh through
+the simple-query protocol from text that names only `pg_catalog` types,
+functions and operators, with declared profile names inlined as escape-string
+literals and each declared setting returned as a scalar column of its own row:
+no prepared statement answers for it, and no type or operator the body placed
+in the search path or `pg_temp` runs inside it. The profile observation calls
+only `pg_has_role`, `current_setting`, `has_schema_privilege`, `unnest` and
+`pg_current_xact_id_if_assigned`, as its bound form did, so it needs no further
+function grant. Only a continuity reading
 identifies the original transaction: a successful rollback to the savepoint
-only makes a failed block readable again, because a replacement block after a
-body `COMMIT` can hold a savepoint of the same name. Only a probe statement
+only makes a failed block readable again, or confirms that a savepoint the
+runner still holds exists, because a replacement block after a body `COMMIT`
+can hold a savepoint of the same name. Only a probe statement
 failing with an `sqlx::Error::Io` whose kind shows the connection is gone (end
 of stream, reset, aborted, broken pipe, not connected, timed out) proves that
 nothing can answer; any other failure leaves the block unidentified, because a
@@ -1838,20 +1846,33 @@ arrives first, and SQLx 0.9.0 returns any socket write error but `WouldBlock`,
 including transient ones, as `Io`. When the probe reads no transaction, another
 one, or a changed isolation or access mode, or no reading identifies the block
 while the connection can still answer, the outcome is the uncertain
-`ScopeLost`, holding the original native cause. A body that releases or rolls
-past the runner's savepoint while its transaction stays open is therefore
-reported uncertain too, whatever it returns: after a rejection the aborted
-original block cannot be told from an aborted replacement, and after `Ok` the
-runner's `RELEASE` of that savepoint fails, which is uncertain unless the
-connection failed. The runner notices a removed savepoint only through its
-own statements on that name, and PostgreSQL exposes no other savepoint
-identity: a body that recreates a savepoint under the runner's generated name
-(readable from monitoring views) makes recovery succeed at the recreated
-position, and a fail-fast body that releases the guard and then completes
-commits its original transaction, which the validation immediately before
-`COMMIT` identifies. `PgScopedSql` is not a sandbox against such deliberate
-manipulation of the library's internal savepoints. The opaque
-`PgCommitNotSubmitted` evidence has no public constructor and no conversion
+`ScopeLost`, holding the original native cause. A body that removes the
+runner's savepoint without naming it, by rolling back to an earlier
+application savepoint (a fail-fast workflow's recoverable operation can reach
+one from an earlier fast call), while its transaction stays open, is therefore
+reported uncertain too, whatever it returns and whatever profile drift comes
+with it: after a rejection recovery's rollback to that savepoint fails, and
+after `Ok` either the runner's `RELEASE` of it fails or, when validation failed
+first, the probe's rollback to it does; each is uncertain unless the
+connection failed.
+
+The guarantee boundary is the runner's own session state. Its savepoint names
+are generated (`batter_` and a random UUID) and never given to the body. A body
+that obtains one, from monitoring views for example, and releases, rolls back
+to or recreates that savepoint, or that forges other runner-owned session state
+such as the runner's prepared statements, is outside these guarantees, as a
+body that breaks the rerun assertion is. The runner detects a removed savepoint
+only when one of its own statements touches it, and PostgreSQL exposes no other
+savepoint identity: a body that recreates a savepoint under the runner's
+generated name makes recovery succeed at the recreated position, and a
+fail-fast body that releases the guard and then completes commits its original
+transaction, which the validation immediately before `COMMIT` identifies.
+Within the boundary, transaction control the body issues and application
+savepoints inside a scope stay detected as described here. `PgScopedSql` is not
+a sandbox against deliberate manipulation of the library's internal
+savepoints.
+
+The opaque `PgCommitNotSubmitted` evidence has no public constructor and no conversion
 from an uncertain outcome. It proves that no command of the runner can commit
 that transaction and, when the body issued no transaction control, that the
 transaction did not and cannot commit: PostgreSQL rolls back an open

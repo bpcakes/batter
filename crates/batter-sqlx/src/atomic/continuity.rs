@@ -6,9 +6,15 @@
 //! [`Unconfirmed`] holds the owner through that window and probes the same
 //! session before such a failure is classified. After body SQL, a loss is
 //! never-submitted only when a continuity reading identified the original
-//! transaction, or a failed connection proves that nothing can answer on it;
-//! every other result is uncertain. A savepoint name identifies nothing by
-//! itself: a replacement block can create one with the same name.
+//! transaction, together with the savepoint the runner still held at the
+//! failed step, or a failed connection proves that nothing can answer on it;
+//! every other result is uncertain. A body can remove that savepoint without
+//! naming it, by rolling back to an earlier application savepoint, so only a
+//! successful rollback to it shows that it is still there. A savepoint name
+//! identifies nothing by itself: a replacement block can create one with the
+//! same name. The runner notices a removed savepoint only through its own
+//! statements on that name; a body that uses the generated name is outside the
+//! runner's guarantees.
 //! Classification uses variants, I/O error kinds and probe replies only, never
 //! native error text or SQLSTATE.
 use super::{
@@ -27,14 +33,15 @@ use std::{io, sync::Arc};
 pub(crate) enum ChangeEvidence {
     /// No check observed a change: no body SQL ran since a continuity reading
     /// last identified the original transaction; a reading after the failure
-    /// identified it; or nothing could be probed, because the connection
-    /// itself failed or the operation was abandoned. That last case cannot
-    /// exclude a body that ended the transaction itself first.
+    /// identified it, with a successful rollback to the savepoint the runner
+    /// still held; or nothing could be probed, because the connection itself
+    /// failed or the operation was abandoned. That last case cannot exclude a
+    /// body that ended the transaction itself first.
     NoneObserved,
     /// The transaction ended or was replaced, or its isolation or access mode
     /// changed; or no reading identified the session's transaction block as
-    /// the original while the connection could still answer, including after
-    /// the body removed the runner's savepoint. Work may have committed.
+    /// the original while the connection could still answer; or the savepoint
+    /// the runner still held was gone. Work may have committed.
     Observed,
 }
 
@@ -234,6 +241,19 @@ impl Answer {
     }
 }
 
+/// Whether the runner still holds its savepoint at the step that failed. While
+/// it does, the savepoint's presence is part of what identifies the original
+/// block: a body can remove it without naming it, by rolling back to an
+/// earlier application savepoint, and leave the transaction open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Savepoint {
+    /// Not yet released: validation before release, or recovery's own
+    /// `ROLLBACK TO` or `RELEASE` failed.
+    Held,
+    /// Recovery rolled back to it and released it; only its reading remained.
+    Released,
+}
+
 /// The probe as an explicit state machine. Each state names the statement to
 /// issue next; each transition consumes that statement's classified reply and
 /// is pure. Only `SELECT`, `ROLLBACK TO SAVEPOINT` and `ROLLBACK` are issued,
@@ -248,6 +268,9 @@ enum Probe {
     /// The rewind succeeded: read again. Only the reading identifies, because
     /// a replacement block can hold a savepoint of the same name.
     Reread,
+    /// The reading found the original transaction while the runner still holds
+    /// its savepoint: roll back to it to confirm that it still exists.
+    Verify,
     /// Nothing identified the transaction: does the connection still answer?
     Rollback,
     /// Classified.
@@ -255,13 +278,25 @@ enum Probe {
 }
 
 impl Probe {
-    fn after_read(answer: Answer) -> Self {
-        match answer {
-            Answer::Original | Answer::Failed(Failure::Disconnected) => {
+    fn after_read(answer: Answer, savepoint: Savepoint) -> Self {
+        match (answer, savepoint) {
+            (Answer::Original, Savepoint::Held) => Self::Verify,
+            (Answer::Original, Savepoint::Released)
+            | (Answer::Failed(Failure::Disconnected), _) => {
                 Self::Decided(ChangeEvidence::NoneObserved)
             }
-            Answer::Changed => Self::Decided(ChangeEvidence::Observed),
-            Answer::Failed(Failure::Unresolved) => Self::Rewind,
+            (Answer::Changed, _) => Self::Decided(ChangeEvidence::Observed),
+            (Answer::Failed(Failure::Unresolved), Savepoint::Held) => Self::Rewind,
+            // A released savepoint cannot make a failed block answer again.
+            (Answer::Failed(Failure::Unresolved), Savepoint::Released) => Self::Rollback,
+        }
+    }
+
+    fn after_verify(reply: Result<(), Failure>) -> Self {
+        match reply {
+            Ok(()) | Err(Failure::Disconnected) => Self::Decided(ChangeEvidence::NoneObserved),
+            // The held savepoint is gone while the session answers.
+            Err(Failure::Unresolved) => Self::Decided(ChangeEvidence::Observed),
         }
     }
 
@@ -307,7 +342,7 @@ impl<'s> Unconfirmed<'s> {
     pub(crate) async fn confirm(mut self) -> Result<PgAtomicTransaction, Classified> {
         match self.owner.validate().await {
             Ok(()) => Ok(self.owner),
-            Err(cause) => Err(self.classify(cause).await),
+            Err(cause) => Err(self.classify(cause, Savepoint::Held).await),
         }
     }
 
@@ -325,11 +360,12 @@ impl<'s> Unconfirmed<'s> {
     }
 
     /// The body returned `Err`: roll back to and release the savepoint, then
-    /// read continuity. Only that reading identifies the original transaction.
+    /// read continuity. The rollback shows that the savepoint was still there;
+    /// only the reading identifies the original transaction.
     pub(crate) async fn recover(mut self) -> Result<PgAtomicTransaction, Classified> {
         match self.rewind_and_read().await {
             Ok(()) => Ok(self.owner),
-            Err(cause) => Err(self.classify(cause).await),
+            Err((cause, savepoint)) => Err(self.classify(cause, savepoint).await),
         }
     }
 
@@ -337,8 +373,8 @@ impl<'s> Unconfirmed<'s> {
     /// whole transaction back with no statement between that reading and
     /// `ROLLBACK`, so a failed `ROLLBACK` is classified by its variant.
     pub(crate) async fn reject(mut self) -> Result<PgRollbackConfirmed, Classified> {
-        if let Err(cause) = self.rewind_and_read().await {
-            return Err(self.classify(cause).await);
+        if let Err((cause, savepoint)) = self.rewind_and_read().await {
+            return Err(self.classify(cause, savepoint).await);
         }
         match command(self.owner.lease.connection_mut(), "ROLLBACK").await {
             Ok(()) => Ok(PgRollbackConfirmed(())),
@@ -346,32 +382,40 @@ impl<'s> Unconfirmed<'s> {
         }
     }
 
-    // Savepoint rollback and release, then the identifying reading.
-    async fn rewind_and_read(&mut self) -> Result<(), PgTransactionError> {
-        self.savepoint
-            .rollback(self.owner.lease.connection_mut())
-            .await?;
-        self.owner.validate().await
+    // Savepoint rollback and release, then the identifying reading. A failure
+    // says whether the runner still held its savepoint at that step; a failed
+    // RELEASE may or may not have removed it, so it still counts as held.
+    async fn rewind_and_read(&mut self) -> Result<(), (PgTransactionError, Savepoint)> {
+        let connection = self.owner.lease.connection_mut();
+        let held = |cause| (cause, Savepoint::Held);
+        self.savepoint.rewind(connection).await.map_err(held)?;
+        self.savepoint.release(connection).await.map_err(held)?;
+        self.owner
+            .validate()
+            .await
+            .map_err(|cause| (cause, Savepoint::Released))
     }
 
     // A change variant is evidence by itself; a native failure is probed. The
     // retained cause is always the original failure, never a probe result.
-    async fn classify(mut self, cause: PgTransactionError) -> Classified {
+    async fn classify(mut self, cause: PgTransactionError, savepoint: Savepoint) -> Classified {
         let probe = match cause.change_evidence() {
             ChangeEvidence::Observed => ChangeEvidence::Observed,
-            ChangeEvidence::NoneObserved => self.probe().await,
+            ChangeEvidence::NoneObserved => self.probe(savepoint).await,
         };
         Classified::probed(cause, probe)
     }
 
     // Drive the probe to a decision. The owner is retired afterwards either way.
-    async fn probe(&mut self) -> ChangeEvidence {
+    async fn probe(&mut self, savepoint: Savepoint) -> ChangeEvidence {
         let connection = self.owner.lease.connection_mut();
         let expected = self.owner.xid.as_str();
         let mut state = Probe::Read;
         loop {
             state = match state {
-                Probe::Read => Probe::after_read(Answer::read(connection, expected).await),
+                Probe::Read => {
+                    Probe::after_read(Answer::read(connection, expected).await, savepoint)
+                }
                 Probe::Rewind => Probe::after_rewind(
                     self.savepoint
                         .rewind(connection)
@@ -379,6 +423,12 @@ impl<'s> Unconfirmed<'s> {
                         .map_err(|error| Failure::of_statement(&error)),
                 ),
                 Probe::Reread => Probe::after_reread(Answer::read(connection, expected).await),
+                Probe::Verify => Probe::after_verify(
+                    self.savepoint
+                        .rewind(connection)
+                        .await
+                        .map_err(|error| Failure::of_statement(&error)),
+                ),
                 Probe::Rollback => Probe::after_rollback(
                     command(connection, "ROLLBACK")
                         .await

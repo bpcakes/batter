@@ -157,21 +157,32 @@ impl PgAtomicTransaction {
     /// Run a composable library operation inside its own savepoint.
     ///
     /// `Ok((owner, Err(error)))` means savepoint rollback and revalidation both
-    /// succeeded, so none of this operation's transactional writes remain,
-    /// unless the work released the operation's savepoint and recreated its
-    /// generated name: the rollback then stops at the recreated savepoint.
-    /// [`PgScopedSql`] is not a sandbox against such deliberate manipulation of
-    /// internal savepoints.
+    /// succeeded, so the rollback found the operation's savepoint and none of
+    /// this operation's transactional writes remain. Work that removes that
+    /// savepoint without naming it, by rolling back to an earlier application
+    /// savepoint, makes the rollback fail instead.
+    ///
+    /// Guarantee boundary: the savepoint's name is generated and never given
+    /// to the work. Work that obtains it, from monitoring views for example,
+    /// and releases, rolls back to or recreates that savepoint, or that forges
+    /// other runner-owned session state, is outside these guarantees. The
+    /// owner detects a removed savepoint only when one of its own statements
+    /// touches it, and a savepoint recreated under that name stops the
+    /// rollback at the recreated position. [`PgScopedSql`] is not a sandbox
+    /// against such deliberate manipulation.
+    ///
     /// Nontransactional effects such as sequence increments are not reversed.
     /// Terminal errors preserve the primary error when recovery also fails.
     /// Cancellation never returns an owner, including during savepoint cleanup.
     ///
     /// When validation or savepoint recovery fails natively after the work ran,
     /// the owner first probes the same session before it is retired: one
-    /// continuity `SELECT`; if that fails, `ROLLBACK TO SAVEPOINT` on its own
-    /// savepoint and a second `SELECT`; if either of those fails, a `ROLLBACK`.
-    /// None of these can commit. The canonical runners use the result to
-    /// classify the loss; this method returns the original failure unchanged.
+    /// continuity `SELECT`; if it finds the original transaction while the
+    /// savepoint is still held, `ROLLBACK TO SAVEPOINT` on it to confirm that it
+    /// still exists; if the `SELECT` fails, `ROLLBACK TO SAVEPOINT` and a second
+    /// `SELECT`; if either of those fails, a `ROLLBACK`. None of these can
+    /// commit. The canonical runners use the result to classify the loss; this
+    /// method returns the original failure unchanged.
     ///
     /// ```no_run
     /// # async fn example(tx: batter_sqlx::low_level::PgAtomicTransaction) -> Result<(), Box<dyn std::error::Error>> {

@@ -16,6 +16,17 @@ use sqlx::PgPool;
 /// an observed or unexcluded change is [`PgAtomicUncertainty::ScopeLost`].
 /// Uncertainty retains the body's result without presenting it as committed.
 ///
+/// Within the guarantees, transaction control the body issues (such as
+/// `COMMIT` or `ROLLBACK`, with or without `AND CHAIN`) and application
+/// savepoints inside a scope are detected, including a rollback to an earlier
+/// application savepoint that removes the runner's own. The runner's savepoint
+/// names are generated and never given to the body: a body that obtains one
+/// and releases, rolls back to or recreates that savepoint, or that forges
+/// other runner-owned session state such as the runner's prepared statements,
+/// is outside the guarantees, as a body that breaks the rerun assertion is.
+/// The runner detects a removed savepoint only when one of its own statements
+/// touches it.
+///
 /// Bound this entire future with an OperationContext when needed. Cancellation
 /// or panic retires the session and returns no output; neither proves rollback.
 /// There is no await after completion acknowledgement. Deliberate external side

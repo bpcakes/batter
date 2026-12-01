@@ -40,15 +40,19 @@ pub enum PgAtomicError<T, E> {
     Rejected(E),
     /// The runner retired its session without submitting `COMMIT` and observed
     /// no change to the transaction: after body SQL, a continuity reading
-    /// identified the original transaction, or the connection failed or the
-    /// operation was abandoned before one could. Retains the body's
-    /// provisional result and the first loss cause.
+    /// identified the original transaction, with the savepoint the runner still
+    /// held, or the connection failed or the operation was abandoned before one
+    /// could. Retains the body's provisional result and the first loss cause.
     ///
     /// Migration: an abandoned operation or a native statement failure that
     /// ended a scope was `PgAtomicUncertainty::ScopeLost`, and a native failure
     /// of the validation before `COMMIT` was `PgAtomicUncertainty::CommitUnconfirmed`.
-    /// They are now this variant, except a native failure after body SQL whose
-    /// probe observed a change, which stays `ScopeLost`. Exhaustive matches on
+    /// They are now this variant, except a native failure after body SQL that
+    /// leaves a change observed or not excluded, which stays `ScopeLost`: the
+    /// probe found the transaction ended, replaced or changed, or no reading
+    /// identified it while the session still answered, or the savepoint the
+    /// runner still held was gone, or the runner's `RELEASE` of its operation
+    /// savepoint failed without a failed connection. Exhaustive matches on
     /// `PgAtomicError` must handle this variant.
     CommitNotSubmitted(PgCommitNotSubmitted<T, E>),
     /// Disposition was not acknowledged; retains provisional output/rejection
@@ -118,10 +122,12 @@ pub enum PgAtomicUncertainty<T, E> {
     /// [`PgTransactionError`], or a native failure after body SQL that no
     /// reading resolved: the runner's probe of the same session found the
     /// transaction ended, replaced or changed, or could not read it while the
-    /// connection still answered; or the runner's `RELEASE` of its operation
-    /// savepoint failed without a failed connection, because the body released
-    /// or rolled past that savepoint. Abandonment and native failures without
-    /// such evidence are [`PgAtomicError::CommitNotSubmitted`] instead.
+    /// connection still answered, or found the savepoint the runner still held
+    /// gone; or the runner's `RELEASE` of its operation savepoint failed without
+    /// a failed connection. Either savepoint case follows a body that rolled
+    /// back past the savepoint, for example to an earlier application
+    /// savepoint. Abandonment and native failures without such evidence are
+    /// [`PgAtomicError::CommitNotSubmitted`] instead.
     ScopeLost {
         /// Provisional result, including any returned operation/cleanup causes.
         result: Result<T, E>,
@@ -144,9 +150,10 @@ pub enum PgAtomicUncertainty<T, E> {
 ///   transaction is such a native failure;
 /// - the failure was in the validation or savepoint recovery that follows
 ///   body SQL, and the runner then probed the same session: a continuity
-///   reading, directly or after rolling back to the runner's savepoint, found
-///   the original transaction, or a probe statement failed with an
-///   `sqlx::Error::Io` whose kind shows that the connection itself is gone
+///   reading found the original transaction and, if the runner still held its
+///   savepoint at the failed step, a rollback to that savepoint succeeded,
+///   before that reading or right after it; or a probe statement failed with
+///   an `sqlx::Error::Io` whose kind shows that the connection itself is gone
 ///   (end of stream, reset, aborted, broken pipe, not connected, timed out),
 ///   so that nothing can answer on it;
 /// - the runner's `RELEASE` of its operation savepoint, right after a reading
@@ -163,10 +170,17 @@ pub enum PgAtomicUncertainty<T, E> {
 /// replacement block can hold a savepoint of the same name.
 ///
 /// Every reading is parsed afresh through the simple-query protocol from text
-/// that names only `pg_catalog` objects, so a prepared statement the body
-/// re-created under the runner's statement name, or a type or operator it
-/// placed in the search path, can neither answer for the original transaction
-/// nor run inside the reading.
+/// that names only `pg_catalog` objects, so no prepared statement answers for
+/// it, and a type or operator the body placed in the search path can neither
+/// answer for the original transaction nor run inside the reading.
+///
+/// Guarantee boundary: the runner's savepoint names are generated and never
+/// given to the body. A body that obtains one, from monitoring views for
+/// example, and releases, rolls back to or recreates that savepoint, or that
+/// forges other runner-owned session state such as the runner's prepared
+/// statements, is outside these guarantees. The runner detects a removed
+/// savepoint only when one of its own statements touches it, and a savepoint
+/// recreated under the runner's name is not detected at all.
 ///
 /// What it proves: no command from this runner can commit the transaction. It
 /// never submitted `COMMIT`, and the session holding the transaction is retired
@@ -240,6 +254,27 @@ impl<T, E> PgCommitNotSubmitted<T, E> {
     /// The body's provisional result. The runner never committed it; unless the
     /// body issued transaction control itself before a loss the probe could
     /// not read, nothing of it committed. Never publish it as a result.
+    ///
+    /// Inspect it by reference, for example to log which way the body ended,
+    /// while the evidence stays whole:
+    ///
+    /// ```no_run
+    /// use batter_sqlx::{PgAtomicError, run_atomic};
+    /// # async fn example(pool: &sqlx::PgPool) {
+    /// let outcome = run_atomic(pool, async |scope| {
+    ///     scope.fetch_one(sqlx::query_scalar::<_, i64>("SELECT 42::bigint")).await
+    /// }).await;
+    /// if let Err(PgAtomicError::CommitNotSubmitted(evidence)) = &outcome {
+    ///     let ended = match evidence.result() {
+    ///         // An output the runner never committed: not a value to return.
+    ///         Ok(_provisional) => "returned an uncommitted output",
+    ///         // The error the body returned after the loss.
+    ///         Err(_rejection) => "returned an error after the loss",
+    ///     };
+    ///     let _ = ended;
+    /// }
+    /// # }
+    /// ```
     pub fn result(&self) -> &Result<T, E> {
         &self.result
     }

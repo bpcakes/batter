@@ -1,41 +1,78 @@
 //! The profile observation's text, without a server: parameters inlined as
-//! literals the session cannot reinterpret, and every name qualified.
+//! literals the session cannot reinterpret, every name qualified, and no
+//! function the bound statement did not already call.
 use super::*;
+use std::collections::BTreeSet;
 
 #[test]
 fn inlined_observation_has_no_parameter_left() {
     let rendered = observation(
         &["public".to_owned(), "app's \\ \"schema\"".to_owned()],
         &["statement_timeout"],
-        &[],
+        &["app.mode"],
     );
     assert!(!rendered.contains('$'), "{rendered}");
-    // Only hex digits reach the text: no quote or backslash of a declared name.
-    assert!(rendered.contains(&format!(
-        "pg_catalog.decode('{}', 'hex')",
-        hex("app's \\ \"schema\"")
-    )));
-    assert!(!rendered.contains("app's"));
     assert!(
-        rendered.contains("ARRAY[]::pg_catalog.text[]"),
+        rendered.contains(r#"ARRAY[E'public', E'app''s \\ "schema"']::pg_catalog.text[]"#),
+        "quote and backslash doubled inside an escape string: {rendered}"
+    );
+    assert!(
+        rendered.contains("unnest(ARRAY[E'app.mode']::pg_catalog.text[])"),
         "{rendered}"
+    );
+    let empty = observation(&[], &[], &[]);
+    assert_eq!(
+        empty.matches("ARRAY[]::pg_catalog.text[]").count(),
+        3,
+        "empty arrays stay typed: {empty}"
     );
 }
 
 #[test]
-fn hex_matches_postgresql_lower_case_encoding() {
-    assert_eq!(hex(""), "");
-    assert_eq!(hex("off"), "6f6666");
-    assert_eq!(hex("read committed"), "7265616420636f6d6d6974746564");
-    assert_eq!(hex("NULL"), "4e554c4c");
-    assert_eq!(hex("é"), "c3a9");
+fn escape_strings_double_backslashes_and_quotes_only() {
+    assert_eq!(literal(""), "E''", "empty");
+    assert_eq!(literal("read committed"), "E'read committed'", "plain");
+    assert_eq!(literal("it's"), "E'it''s'", "quote");
+    assert_eq!(literal(r"a\b"), r"E'a\\b'", "backslash");
+    assert_eq!(literal("NULL"), "E'NULL'", "a value, not SQL NULL");
 }
 
 // Types and operators resolve through search_path, and types also through
 // pg_temp, unless qualified; a body can create either before a reading.
 #[test]
 fn every_type_and_operator_is_qualified() {
+    let rendered = observation(&["public".to_owned()], &["lock_timeout"], &["row_security"]);
     for unqualified in ["::text", "::interval", "::bigint", "::int8", " = ", " * "] {
-        assert!(!OBSERVATION.contains(unqualified), "{unqualified}");
+        assert!(
+            !rendered.contains(unqualified),
+            "{unqualified} in {rendered}"
+        );
     }
+}
+
+// A role whose PUBLIC EXECUTE on a built-in function was revoked must keep
+// working: the observation calls exactly the functions the bound statement it
+// replaces called, and no other.
+#[test]
+fn the_observation_needs_no_new_function_grant() {
+    let rendered = observation(&["public".to_owned()], &["lock_timeout"], &["row_security"]);
+    let called: BTreeSet<&str> = rendered
+        .split("pg_catalog.")
+        .skip(1)
+        .filter_map(|tail| {
+            let name = tail
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()?;
+            tail[name.len()..].starts_with('(').then_some(name)
+        })
+        .collect();
+    let base: BTreeSet<&str> = [
+        "current_setting",
+        "has_schema_privilege",
+        "pg_current_xact_id_if_assigned",
+        "pg_has_role",
+        "unnest",
+    ]
+    .into();
+    assert_eq!(called, base, "{rendered}");
 }

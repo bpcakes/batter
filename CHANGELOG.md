@@ -17,26 +17,31 @@ contracts, capability facts and validation history.
   (provisional result and first loss cause, no public constructor and no
   conversion from uncertainty), unless a continuity probe observed a change.
   After body SQL, a native failure of validation or savepoint recovery is
-  followed by that probe on the same session: a continuity `SELECT`, then if
-  needed `ROLLBACK TO SAVEPOINT` on the runner's own savepoint, a second
-  `SELECT` and a `ROLLBACK`, none of which can commit. It leaves the outcome
-  never-submitted only when a continuity reading identifies the original
-  transaction by its XID, isolation and access mode, or when a probe statement
-  fails with an `sqlx::Error::Io` whose kind shows the connection is gone (end
-  of stream, reset, aborted, broken pipe, not connected, timed out), proving
-  that nothing can answer on it. A successful `ROLLBACK TO` the runner's
-  savepoint only makes a failed block readable again: a replacement block can
-  hold a savepoint of the same name. Every other result keeps the outcome
-  `ScopeLost` with the original native cause: no transaction, another one or a
-  changed isolation or access mode, and any probe failure of another variant or
-  I/O kind, which can be a stale response to an earlier statement, a
-  notification that reached the client first or a transient socket error. Every
-  continuity reading and profiled validation runs through the simple-query
-  protocol from text naming only `pg_catalog` types, functions and operators,
-  with declared profile names inlined as hex-decoded literals, so neither a
-  prepared statement the body re-created under the runner's statement name nor
-  a type or operator it placed in the search path can answer for the
-  transaction or run inside the reading; statement counts are unchanged. Savepoint
+  followed by that probe on the same session: a continuity `SELECT`, then as
+  needed `ROLLBACK TO SAVEPOINT` on the runner's own savepoint (to confirm that
+  a savepoint the runner still holds exists, or to make a failed block
+  readable), a second `SELECT` and a `ROLLBACK`, none of which can commit. It
+  leaves the outcome never-submitted only when a continuity reading identifies
+  the original transaction by its XID, isolation and access mode, together
+  with a successful rollback to the savepoint the runner still held, or when a
+  probe statement fails with an `sqlx::Error::Io` whose kind shows the
+  connection is gone (end of stream, reset, aborted, broken pipe, not
+  connected, timed out), proving that nothing can answer on it. A successful
+  `ROLLBACK TO` the runner's savepoint identifies nothing by itself: a
+  replacement block can hold a savepoint of the same name. Every other result
+  keeps the outcome `ScopeLost` with the original native cause: no
+  transaction, another one or a changed isolation or access mode, a runner
+  savepoint found missing, and any probe failure of another variant or I/O
+  kind, which can be a stale response to an earlier statement, a notification
+  that reached the client first or a transient socket error. Every continuity
+  reading and profiled validation runs through the simple-query protocol from
+  text naming only `pg_catalog` types, functions and operators, with declared
+  profile names inlined as escape-string literals and each declared setting
+  returned as a scalar column of its own row, so no prepared statement answers
+  for the transaction and no type or operator the body placed in the search
+  path can answer for it or run inside the reading. The profile observation
+  calls no function its bound form did not, so no role needs a new grant, and
+  statement counts are unchanged. Savepoint
   recovery now ends with that identifying reading inside the same boundary,
   and a failed `RELEASE` of the runner's operation savepoint after a body that
   returned `Ok` is uncertain unless the connection failed. Unless the body
@@ -79,7 +84,11 @@ contracts, capability facts and validation history.
 
   Matching `PgAtomicUncertainty`: the cause of an unconfirmed commit is the
   native failure itself, and an abandoned or natively failed scope is no
-  longer a member unless the probe observed a change.
+  longer a member unless a change was observed or not excluded: the probe saw
+  the transaction ended, replaced or changed, read nothing while the session
+  still answered, or found a savepoint the runner still held missing, or the
+  runner's `RELEASE` of its operation savepoint failed without a failed
+  connection.
 
   ```rust,ignore
   // Before:
@@ -87,7 +96,8 @@ contracts, capability facts and validation history.
   PgAtomicUncertainty::ScopeLost { result, cause: PgScopeLoss::OperationAbandoned } => ..
   // After:
   PgAtomicUncertainty::CommitUnconfirmed { output, cause: native } => .. // native: SqlxFailure
-  // A change variant, or a native failure after which the probe saw a change:
+  // A change variant, or a native failure after which a change was observed
+  // or not excluded:
   PgAtomicUncertainty::ScopeLost { result, cause: PgScopeLoss::Transaction(cause) } => ..
   // An abandoned operation now arrives as PgAtomicError::CommitNotSubmitted,
   // with evidence.cause() == &PgScopeLoss::OperationAbandoned.
@@ -105,7 +115,8 @@ contracts, capability facts and validation history.
   fn commit_unconfirmed(&self, output: T, cause: SqlxFailure) -> Self::Error;
   // scope_lost_after_body keeps its signature; it now receives only an
   // observed or unexcluded transaction change: no reading identified the
-  // original transaction while the connection could still answer.
+  // original transaction while the connection could still answer, or a
+  // savepoint the runner held was gone.
   ```
 
   The low-level owner's `commit` returns `PgCommitError`:
@@ -123,17 +134,34 @@ contracts, capability facts and validation history.
   }
   ```
 
+  The borrowed accessor on `CommitUnconfirmed` changes type the same way:
+
+  ```rust,ignore
+  // Before: the borrowed cause was the transaction error.
+  if let PgTransactionError::Query(native) = unconfirmed.cause() {
+      inspect(native);
+  }
+  // After: it is the native failure itself.
+  let native: &SqlxFailure = unconfirmed.cause();
+  inspect(native);
+  ```
+
   This is also a runtime break for wildcard matches, which still compile:
   outcomes that used to reach an `Uncertain` arm or `scope_lost_after_body`
-  now reach the new variant or method. A missing savepoint or fail-fast guard
-  and a replaced transaction still retain uncertainty, now because the probe
-  observes them; a body that releases or rolls past the runner's savepoint
-  while its transaction stays open is uncertain too, whatever it returns: after
-  a rejection the probe cannot tell that aborted block from a replacement, and
-  after `Ok` the runner's `RELEASE` of that savepoint fails. A fail-fast body
-  that releases the guard and then completes still commits its original
-  transaction, which the validation before `COMMIT` identifies. No SQLSTATE is
-  classified.
+  now reach the new variant or method. A replaced transaction still retains
+  uncertainty, now because the probe observes it, and so does a runner
+  savepoint the body removed without naming it, by rolling back to an earlier
+  application savepoint while its transaction stays open, whatever the body
+  returns and whatever profile drift comes with it: recovery's rollback to the
+  savepoint, the runner's `RELEASE` of it or the probe's rollback to it then
+  fails. The guarantee boundary is the runner's own session state: its
+  savepoint names are generated and never given to the body, and a body that
+  obtains one and releases, rolls back to or recreates that savepoint, or that
+  forges other runner-owned session state such as its prepared statements, is
+  outside the guarantees. The runner detects a removed savepoint only when one
+  of its own statements touches it, so a fail-fast body that releases the
+  guard and then completes still commits its original transaction, which the
+  validation before `COMMIT` identifies. No SQLSTATE is classified.
   Profiled validation
   now reports an observed transaction change before profile drift seen in the
   same statement, so such a case is `ScopeLost` with `TransactionBoundaryLost`

@@ -152,18 +152,29 @@ async fn lost_submission(
 }
 
 // Every failure of one probe step, so a failed check never hides a failed
-// teardown, or the other way round.
-#[derive(Debug)]
+// teardown, or the other way round. Formatting gives only the count, since a
+// retained native error can carry database contents; the first failure is the
+// source, and every one stays in the field.
 struct Failures(Vec<Box<dyn std::error::Error + Send + Sync>>);
 
 impl fmt::Display for Failures {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let messages: Vec<String> = self.0.iter().map(ToString::to_string).collect();
-        write!(f, "{}", messages.join("; "))
+        write!(f, "{} probe failures retained", self.0.len())
     }
 }
 
-impl std::error::Error for Failures {}
+impl fmt::Debug for Failures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Failures({})", self.0.len())
+    }
+}
+
+impl std::error::Error for Failures {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let primary: &(dyn std::error::Error + Send + Sync + 'static) = self.0.first()?.as_ref();
+        Some(primary)
+    }
+}
 
 fn retained_failures<T>(primary: TestResult<T>, teardown: [TestResult; 3]) -> TestResult<T> {
     let mut failures: Vec<_> = teardown.into_iter().filter_map(Result::err).collect();

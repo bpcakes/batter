@@ -98,13 +98,23 @@ keep body SQL and every runner statement up to the identifying continuity
 reading (validation, savepoint release, savepoint recovery and the reading after
 it) inside `Unconfirmed`, and never let an unidentified transaction block count
 as no change. Only a continuity reading identifies: a successful rollback to a
-runner savepoint does not, because a replacement block can reuse its name. Run
-every runner reading through `raw_sql` from text that names only `pg_catalog`
-types, functions and operators, with values inlined as hex-decoded literals;
-never a cached prepared statement, an unqualified cast or operator, or a bind
-parameter, all of which body SQL on the same session can redirect. A
-failed `RELEASE` of the runner's savepoint after that reading is uncertain unless
-the connection failed. Transport loss the probe cannot reach, other native
+runner savepoint does not, because a replacement block can reuse its name. But
+an original reading does not show that the runner's savepoint survived either:
+every exit passes the probe its explicit savepoint state, and while the runner
+holds its savepoint an original reading counts only after a rollback to that
+savepoint succeeds. Run every runner reading through `raw_sql` from text that
+names only `pg_catalog` types, functions and operators, with values inlined as
+escape-string (`E''`) literals and any value that may be spelled `NULL` read
+from a scalar column, never a text-format array; call no function the bound
+statement it replaces did not call; never a cached prepared statement, an
+unqualified cast or operator, or a bind parameter, all of which body SQL on the
+same session can redirect. A failed `RELEASE` of the runner's savepoint after
+that reading is uncertain unless the connection failed. The guarantee boundary
+is runner-owned session state: a body that uses a runner savepoint's generated
+name or forges other runner-owned state is outside the guarantees, and the
+runner detects a removed savepoint only when one of its own statements touches
+it; do not add machinery against such a body, and keep every case reachable
+without the names detected. Transport loss the probe cannot reach, other native
 failures with confirmed continuity and
 abandonment are `CommitNotSubmitted`, never known
 rollback: construct it only through the private completion classifier, never

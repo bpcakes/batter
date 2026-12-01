@@ -38,21 +38,33 @@ submitted `COMMIT`, with no observed change to the transaction, returns
 `PgAtomicError::CommitNotSubmitted`: an abandoned operation, a native failure
 that ended a scope, or a native failure of the validation before `COMMIT`.
 After body SQL, a native failure of validation or savepoint recovery is first
-followed by a continuity probe of the same session (a `SELECT`, then if needed
-`ROLLBACK TO SAVEPOINT` on the runner's savepoint, a second `SELECT` and
-`ROLLBACK`). It stays never-submitted only when a continuity reading identifies
-the original transaction, or a probe statement fails with an `sqlx::Error::Io`
-whose kind shows the connection is gone (end of stream, reset, aborted, broken
-pipe, not connected, timed out), proving that nothing can answer. A successful
-rollback to the runner's savepoint identifies nothing by itself, since a
-replacement block can hold a savepoint of that name. Each reading is parsed
-afresh through the simple-query protocol from `pg_catalog`-qualified text, so a
-prepared statement or a type the body replaced cannot answer for it. A changed
-transaction, a block no reading identifies while the connection can still
-answer, and a failed `RELEASE` of the runner's operation savepoint after the
-body removed it keep the outcome uncertain. A body that recreates a runner
-savepoint under its generated name, which only monitoring views reveal, is not
-detected; `PgScopedSql` is not a sandbox against such manipulation. Its
+followed by a continuity probe of the same session (a `SELECT`; then
+`ROLLBACK TO SAVEPOINT` on the runner's savepoint, to confirm that a savepoint
+the runner still holds exists or to make a failed block readable, a second
+`SELECT` and `ROLLBACK` as needed). It stays never-submitted only when a
+continuity reading identifies the original transaction, together with a
+successful rollback to the savepoint the runner still held, or a probe
+statement fails with an `sqlx::Error::Io` whose kind shows the connection is
+gone (end of stream, reset, aborted, broken pipe, not connected, timed out),
+proving that nothing can answer. A successful rollback to the runner's
+savepoint identifies nothing by itself, since a replacement block can hold a
+savepoint of that name. Each reading is parsed afresh through the
+simple-query protocol from `pg_catalog`-qualified text, so no prepared
+statement answers for it and no type the body placed in the search path runs
+in it. A changed transaction, a block no reading identifies while the
+connection can still answer, and a runner savepoint the body removed without
+naming it (by rolling back to an earlier application savepoint, which a
+fail-fast workflow's recoverable operation can do) keep the outcome uncertain,
+whatever the body returned and whatever profile drift came with it.
+
+Guarantee boundary: the runner's savepoint names are generated and never
+given to the body. A body that obtains one, from monitoring views for example,
+and releases, rolls back to or recreates that savepoint, or that forges other
+runner-owned session state such as the runner's prepared statements, is outside
+the guarantees, as a body that breaks the rerun assertion is. The runner
+detects a removed savepoint only when one of its own statements touches it,
+and a savepoint recreated under its name is not detected at all;
+`PgScopedSql` is not a sandbox against such manipulation. Its
 opaque `PgCommitNotSubmitted` evidence retains the body result and first loss
 cause, has no public constructor, and means the transaction did not commit
 unless the body issued transaction control itself; it is not rollback

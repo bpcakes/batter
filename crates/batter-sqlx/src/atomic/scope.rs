@@ -7,7 +7,12 @@ use sqlx::{Connection, Executor, PgConnection, Postgres, Row};
 /// Arbitrary SQL can have irreversible effects (including an explicit COMMIT).
 /// The owner detects broken transaction boundaries before returning usable state;
 /// this capability is not a sandbox against deliberate manipulation of the
-/// library's internal savepoints or database administration.
+/// library's internal savepoints or database administration. The library's
+/// savepoint names are generated and never given to this capability: SQL that
+/// obtains one and releases, rolls back to or recreates that savepoint, or that
+/// forges other library-owned session state, is outside the runners'
+/// guarantees, and the owner detects a removed savepoint only when one of its
+/// own statements touches it.
 ///
 /// ```compile_fail,E0451
 /// fn forge(connection: &mut sqlx::PgConnection) {

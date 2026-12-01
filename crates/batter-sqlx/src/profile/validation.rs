@@ -1,5 +1,5 @@
 use super::{PgSessionProfile, mismatch};
-use sqlx::{FromRow, PgConnection, Row, postgres::PgRow};
+use sqlx::{PgConnection, Row, postgres::PgRow};
 
 // All declared profile facts and atomic continuity come from one statement.
 // Arrays preserve declaration order and missing timeout rows remain explicit;
@@ -11,15 +11,24 @@ struct Observation {
     path: String,
     schemas: Vec<bool>,
     timeouts: Vec<Option<i64>>,
-    // Hex-encoded values; see `OBSERVATION`.
+    // One value per returned setting row, in declaration order.
     settings: Vec<String>,
     xid: Option<String>,
     isolation: String,
     read_only: String,
 }
 
-impl FromRow<'_, PgRow> for Observation {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+impl Observation {
+    // Every row repeats the same session facts and carries one declared
+    // setting; with no declared setting, one row carries none.
+    fn from_rows(rows: &[PgRow]) -> Result<Self, sqlx::Error> {
+        let row = rows.first().ok_or(sqlx::Error::RowNotFound)?;
+        let mut settings = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.try_get::<Option<i64>, _>("setting_position")?.is_some() {
+                settings.push(row.try_get("setting")?);
+            }
+        }
         Ok(Self {
             login: row.try_get("login")?,
             role: row.try_get("role")?,
@@ -27,7 +36,7 @@ impl FromRow<'_, PgRow> for Observation {
             path: row.try_get("path")?,
             schemas: row.try_get("schemas")?,
             timeouts: row.try_get("timeouts")?,
-            settings: row.try_get("settings")?,
+            settings,
             xid: row.try_get("xid")?,
             isolation: row.try_get("isolation")?,
             read_only: row.try_get("read_only")?,
@@ -70,10 +79,10 @@ impl PgSessionProfile {
         )
         .unzip();
         let statement = observation(&self.schemas, &timeout_names, &setting_names);
-        let row = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .fetch_one(connection)
+        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .fetch_all(connection)
             .await?;
-        let observed = Observation::from_row(&row)?;
+        let observed = Observation::from_rows(&rows)?;
         let profile = self.check(&observed, &timeout_values, &setting_values);
         Ok(ProfiledContinuity {
             xid: observed.xid,
@@ -109,12 +118,7 @@ impl PgSessionProfile {
                 .iter()
                 .zip(timeout_values)
                 .any(|(actual, expected)| *actual != Some(i64::from(*expected)))
-            || observed.settings.len() != setting_values.len()
-            || observed
-                .settings
-                .iter()
-                .zip(setting_values)
-                .any(|(actual, expected)| *actual != hex(expected))
+            || observed.settings != setting_values
         {
             return Err(mismatch());
         }
@@ -127,10 +131,13 @@ impl PgSessionProfile {
 // parses it afresh on every call, so no prepared statement the body could
 // deallocate and re-create under the same name answers for it; every type,
 // function and operator is `pg_catalog`-qualified, so neither `search_path`
-// nor `pg_temp` can redirect it; and the declared names are inlined as
-// hex-decoded literals, which no `standard_conforming_strings` setting can
-// reinterpret. Setting values come back hex-encoded for the same reason: a
-// value spelled like `NULL` must not read as a missing array element.
+// nor `pg_temp` can redirect it; and declared names are inlined as escape-string
+// literals, which no `standard_conforming_strings` setting can reinterpret.
+// Each declared setting comes back as a scalar text column in its own row:
+// text-format arrays could not keep a value spelled `NULL` apart from SQL NULL,
+// and one column per setting would meet the server's target-list limit. It
+// calls only the functions the bound statement it replaces called, so no role
+// needs a new grant.
 const OBSERVATION: &str = include_str!("validation.sql");
 
 fn observation(schemas: &[String], timeouts: &[&str], settings: &[&str]) -> String {
@@ -153,26 +160,25 @@ fn observation(schemas: &[String], timeouts: &[&str], settings: &[&str]) -> Stri
 }
 
 fn text_array<'a>(values: impl Iterator<Item = &'a str>) -> String {
-    let elements: Vec<String> = values
-        .map(|value| {
-            format!(
-                "pg_catalog.convert_from(pg_catalog.decode('{}', 'hex'), 'UTF8')",
-                hex(value)
-            )
-        })
-        .collect();
+    let elements: Vec<String> = values.map(literal).collect();
     format!("ARRAY[{}]::pg_catalog.text[]", elements.join(", "))
 }
 
-// Lower-case hex, as PostgreSQL's `encode(..., 'hex')` writes it.
-fn hex(value: &str) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(value.len() * 2);
-    for byte in value.bytes() {
-        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+// An escape-string literal: PostgreSQL always reads backslash escapes in `E''`
+// strings, whatever `standard_conforming_strings` says, so doubling every
+// backslash and quote keeps the value exact. It calls no function.
+fn literal(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 3);
+    quoted.push_str("E'");
+    for character in value.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '\'' => quoted.push_str("''"),
+            other => quoted.push(other),
+        }
     }
-    encoded
+    quoted.push('\'');
+    quoted
 }
 
 #[cfg(test)]

@@ -436,27 +436,40 @@ recovery is never-submitted. The `probe_notifications` cases make a committed
 body listen for notifications, sent by its own session or concurrently by
 others, so probe statements end in client errors after the server ran them or
 are never sent behind a stale error; the outcome stays uncertain and the rerun
-entry point runs the body once. The `savepoint_identity` cases release or roll
-past the operation savepoint from a body that returns `Ok`, in both runners,
-and recreate the runner's savepoint name in a replacement block the body then
-aborts: after `Ok` the validation fails natively and the probe's rollback to
-the recreated name succeeds, so only the reading after it shows the
-replacement; after a rejection, recovery's own reading does. Both runners stay
-uncertain with those causes, and a probe that took a successful rollback as
-identification fails the case. The `session_tampering` cases commit from
-the body and then re-create every prepared statement that reads the
-transaction ID so it answers with the original one, or place a `text` domain
-whose check records a row first in the search path: the outcome stays
-uncertain, the rerun entry point runs once, and no reading runs the body's
-check, in the plain and the profiled runner. Offline tests in
-`profile/validation/tests.rs` check that the profiled reading has no
-parameter, no unqualified type or operator and only hex digits for declared
-names. Offline tests in
+entry point runs the body once. The `savepoint_identity` case
+`rolled_past_operation_savepoint_stays_uncertain` keeps an application
+savepoint in a fail-fast call and has a recoverable operation roll back to it,
+which removes the operation savepoint without naming it, and return `Ok`,
+through the plain and the profiled runner and with a declared setting changed
+as well: each stays uncertain with no row committed, and a probe that took an
+original reading as identification while the savepoint was gone fails the
+case. The other two cases use the runner's generated savepoint name, which
+puts the body outside the guarantees, and document that boundary rather than
+a guarantee: a release by name is noticed only because the runner's own
+`RELEASE` touches the savepoint, and a name recreated in a replacement block
+the body then aborts is passed by the probe's rollback, so only the reading
+after it shows the replacement. The `session_tampering` cases commit from
+the body and then place a `text` domain whose check records a row first in the
+search path, or re-create every prepared statement that reads the transaction
+ID with only that expression replaced by the original one (forged runner-owned
+state, outside the guarantees, kept to pin that every reading, the profiled
+observation included, is parsed afresh): the outcome stays uncertain, the
+rerun entry point runs once, no reading runs the body's check, and fail-fast
+calls that return `Ok` after forging, validated by the plain reading and by the
+profiled observation, stay uncertain. The `validation` case
+`inlined_declarations_read_back_exactly` declares a schema name holding a
+backslash and a quote and setting values spelled `NULL`, empty or like array or
+escape syntax, turns `standard_conforming_strings` off in a scope, and checks
+that every validation still reads them exactly and still finds drift. Offline
+tests in `profile/validation/tests.rs` check that the profiled reading has no
+parameter, no unqualified type or operator, escape-string literals for declared
+names and only the functions its bound form called. Offline tests in
 `atomic/continuity/tests.rs` read representative `sqlx::Error` variants (one
 wildcard arm treats every variant other than `Io` as unresolved) and the I/O kinds,
-classify a failed `RELEASE` after identification and walk every probe path,
-asserting that only a reading of the original transaction or an `Io` kind that
-ends the connection yields no change. The `rerun_rules` cases
+classify a failed `RELEASE` after identification and walk every probe path for
+a held and a released savepoint, asserting that only a reading of the original
+transaction, with a successful rollback to the savepoint while it is held, or
+an `Io` kind that ends the connection yields no change. The `rerun_rules` cases
 pin that a propagated recovery loss after an operation's own rejection is rerun,
 that the same rejection returned as `Application` is final, and that a budget
 ending during the first attempt stops the rerun after its outcome is retained.

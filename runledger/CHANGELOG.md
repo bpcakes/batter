@@ -14,9 +14,12 @@ All notable changes to this workspace are documented here.
 submitted, through an abandoned operation or a native statement failure,
 including a failed validation before `COMMIT`, ends as
 `PgAtomicError::CommitNotSubmitted` instead of `PgAtomicError::Uncertain`,
-unless, after body SQL, the foundation's continuity probe finds that the
-transaction ended, was replaced or changed, or no continuity reading
-identifies it while the connection can still answer, which stays uncertain.
+unless, after body SQL, a change is observed or not excluded, which stays
+uncertain: the foundation's continuity probe finds that the transaction ended,
+was replaced or changed, or that a savepoint the runner still held is gone, or
+no continuity reading identifies the transaction while the connection can
+still answer, or the runner's `RELEASE` of its operation savepoint fails
+without a failed connection.
 `PgAtomicUncertainty::CommitUnconfirmed` now carries the native `SqlxFailure`,
 and the re-exported `PgFailurePolicy` has a sixth required method. The crate
 root and `prelude` re-export the new `PgCommitNotSubmitted`; the crate root

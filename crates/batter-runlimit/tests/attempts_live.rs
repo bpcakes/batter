@@ -453,7 +453,9 @@ async fn claim_before_expiry_holds_authority_through_slow_transaction() {
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn never_submitted_completion_is_observed_as_uncertain_without_replaying() {
-    let f = Fixture::new("commit-not-submitted", 2000).await;
+    // The lease and the operation outlast the termination wait several times
+    // over, so the final checks see the lost completion, not an expiry.
+    let f = Fixture::new("commit-not-submitted", 30_000).await;
     // Every check returns its failure, so the pool closes before the test fails.
     let checked = never_submitted_checks(&f).await;
     f.pool.close().await;
@@ -462,12 +464,35 @@ async fn never_submitted_completion_is_observed_as_uncertain_without_replaying()
     }
 }
 
-// How the wait for the ended backend finished inside the decide callback.
+// The wait for the ended backend inside the decide callback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Termination {
     NotRequested,
+    // `pg_terminate_backend` returned; the backend may still be listed.
+    Requested,
+    // The backend is no longer listed.
     Observed,
     TimedOut,
+}
+
+// One existence check of the backend, with the deadline as it stood then.
+#[derive(Clone, Copy, Debug)]
+enum Check {
+    Gone,
+    ListedBeforeDeadline,
+    ListedAtDeadline,
+}
+
+impl Termination {
+    // One existence check while requested; every other state is final.
+    fn after_check(self, check: Check) -> Self {
+        match (self, check) {
+            (Self::Requested, Check::Gone) => Self::Observed,
+            (Self::Requested, Check::ListedAtDeadline) => Self::TimedOut,
+            (Self::Requested, Check::ListedBeforeDeadline) => Self::Requested,
+            (Self::NotRequested | Self::Observed | Self::TimedOut, _) => self,
+        }
+    }
 }
 
 async fn never_submitted_checks(f: &Fixture) -> Result<(), String> {
@@ -488,7 +513,7 @@ async fn never_submitted_checks(f: &Fixture) -> Result<(), String> {
     // uncommitted audit row and the lease the lost completion left busy.
     let result = runner
         .run(
-            &context(2000),
+            &context(30_000),
             f.subject(),
             |_| async { Ok::<_, Infallible>(()) },
             async |sql, ()| {
@@ -505,20 +530,24 @@ async fn never_submitted_checks(f: &Fixture) -> Result<(), String> {
                     .bind(backend)
                     .execute(&f.pool)
                     .await?;
-                termination = Termination::Observed;
+                termination = Termination::Requested;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                while sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
-                )
-                .bind(backend)
-                .fetch_one(&f.pool)
-                .await?
-                {
-                    if tokio::time::Instant::now() >= deadline {
-                        termination = Termination::TimedOut;
-                        break;
+                while termination == Termination::Requested {
+                    let listed = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                    )
+                    .bind(backend)
+                    .fetch_one(&f.pool)
+                    .await?;
+                    let check = match (listed, tokio::time::Instant::now() >= deadline) {
+                        (false, _) => Check::Gone,
+                        (true, false) => Check::ListedBeforeDeadline,
+                        (true, true) => Check::ListedAtDeadline,
+                    };
+                    termination = termination.after_check(check);
+                    if termination == Termination::Requested {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 Ok::<Authentication<_, ()>, sqlx::Error>(Authentication::Accepted("provisional"))
             },

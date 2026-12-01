@@ -419,34 +419,52 @@ Against the proactive review:
    statement a body can deallocate and re-create under the same name, and its
    unqualified casts and operators resolved through the body's search path or
    `pg_temp`. Every runner reading now goes through the simple-query protocol
-   with only `pg_catalog`-qualified names and hex-decoded inlined profile
-   values, so it is parsed afresh on every call and runs no body code
-   (assessment #2 on the owning Bead). Transaction control is not provable
-   when the connection failed or the operation is abandoned before the probe
-   reads it, which is the documented residual.
-   A runner savepoint the body releases or rolls past while the original block
-   stays open is reported uncertain whatever the body returns: after a
-   rejection SQL cannot tell that aborted block from a replacement after a body
-   `COMMIT`, and after `Ok` the runner's `RELEASE` fails without a failed
-   connection. Savepoint identity itself is not observable: names resolve to
-   the most recent savepoint of that name, so a body that recreates the
-   runner's generated name (readable from monitoring views) moves recovery's
-   target, and a fail-fast body that releases the guard and then completes
-   still commits its original transaction, identified by the validation before
-   `COMMIT`. `PgScopedSql` already disclaims such deliberate manipulation of
-   internal savepoints. Whether the guarantees should exclude it explicitly, or
-   pay for partial detection (a guard `RELEASE` in every fail-fast completion,
-   which still trusts the name), is an open contract decision recorded on the
-   owning Bead; a second savepoint made at birth would not identify a recreated
-   name either. No SQLSTATE is classified. Server lock release after retirement
-   is PostgreSQL behavior.
+   with only `pg_catalog`-qualified names, so it is parsed afresh on every call
+   and runs no body code (assessment #2 on the owning Bead). The profiled
+   reading inlines declared names as escape-string literals and returns each
+   declared setting as a scalar column of its own row; an intermediate form
+   that hex-encoded them called functions the bound statement never called,
+   which a role without PUBLIC `EXECUTE` on them could not run, and one column
+   per setting exceeds the server's result-set column limit. Transaction
+   control is not provable when the connection failed or the operation is
+   abandoned before the probe reads it, which is the documented residual.
+   A further panel round found the probe's model incomplete (assessment #3 on
+   the owning Bead): it equated an original reading with identification,
+   although a body can remove the runner's savepoint without naming it, by
+   rolling back to an earlier application savepoint (a fail-fast workflow's
+   recoverable operation can reach one from an earlier fast call), and keep
+   the original transaction open. With profile drift the validation failed
+   before the runner's `RELEASE`, and the original reading then classified
+   the loss as never-submitted. The probe now carries an explicit savepoint
+   state from every exit (held before release or when recovery's own rollback
+   or release failed, released after recovery): while the savepoint is held,
+   an original reading is followed by a rollback to it, and only its success
+   or a failed connection allows never-submitted. Such a body is therefore
+   reported uncertain whatever it returns and whatever drift comes with it.
+   The guarantee boundary is decided (coordinator decision, owner informed,
+   reversible before merge): the runner's savepoint names are generated
+   (`batter_` and a random UUID) and never given to the body, and a body that
+   obtains one, from monitoring views for example, and releases, rolls back to
+   or recreates that savepoint, or that forges other runner-owned session
+   state such as the runner's prepared statements, is outside the guarantees,
+   as a body that breaks the rerun assertion is. The runner detects a removed
+   savepoint only when one of its own statements touches it: names resolve to
+   the most recent savepoint of that name, so a recreated name moves recovery's
+   target undetected, and a fail-fast body that releases the guard and then
+   completes still commits its original transaction, identified by the
+   validation before `COMMIT`. No machinery is added against such a body;
+   everything a body can do without the runner's names, its own transaction
+   control and application savepoints included, stays inside and detected.
+   The live cases that use a generated name are labelled as documented
+   limits, not guarantees. No SQLSTATE is classified. Server lock release
+   after retirement is PostgreSQL behavior.
 
 Executed evidence: offline classifier, probe state-machine and
 rerun-orchestration unit tests, compile-fail doctests with their error codes
 checked on the pinned compiler, live `atomic_live` (`commit_submission`,
 `recovery_probe`, `probe_notifications`, `savepoint_identity`,
-`session_tampering`, `rerun`, `rerun_rules` and the reclassified existing
-cases), probe, reading and rerun mutation
+`session_tampering`, `validation`, `rerun`, `rerun_rules` and the reclassified
+existing cases), probe, savepoint-verification, reading and rerun mutation
 runs, Runledger Docker and Runlimit `attempts_live` cases, and the reference
 service's lost-session probes (fresh and replayed key) on PostgreSQL 18.7,
 recorded in the owning Bead. Fresh-agent usability evaluation remains proposed

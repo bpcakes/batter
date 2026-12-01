@@ -1,15 +1,21 @@
 //! Body SQL owns the session the runner reads its transaction from. A body
-//! that commits on its own and then replaces prepared statements, or places
-//! its own `text` type first in the search path, must neither make a reading
-//! report the original transaction nor have its own code run by one.
+//! may change its search path: one that commits on its own and places its own
+//! `text` type first must neither make a reading report the original
+//! transaction nor have its own code run by one. Replacing the runner's
+//! prepared statements forges runner-owned session state and is outside the
+//! runner's guarantees; the forging case pins how the readings are written
+//! instead. Each one, the profiled observation included, is parsed afresh, so
+//! that case fails if a reading is ever cached again.
 use super::commit_submission::Sessions;
+use super::policy::{Failure, Policy};
 use super::*;
 use batter_core::operation::OperationError;
 use batter_sqlx::{
     PgAtomicError, PgAtomicUncertainty, PgRerunAuthorization, PgRerunOutcome, PgScopeError,
-    run_atomic, run_atomic_profiled_rerun_in,
+    PgScopeLoss, PgTransactionError, run_atomic, run_atomic_fail_fast_with,
+    run_atomic_profiled_fail_fast_with, run_atomic_profiled_rerun_in,
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use support::require;
 
@@ -82,26 +88,41 @@ fn scope_lost<T, E>(error: &PgAtomicError<T, E>) -> bool {
     )
 }
 
-// Commit, then forge every prepared statement that reads the transaction ID so
-// it answers with the original one, and stay outside any transaction block.
+// Commit, then forge every prepared statement that reads the transaction ID,
+// whatever else it reads: each is prepared again under its own name and
+// parameter types with only the XID expression replaced by the original
+// transaction's, so it answers as before except that it claims the original
+// transaction. The session stays outside any transaction block. These
+// statements run unprepared, so none of them is forged.
 async fn commit_and_forge(case: &Case<'_>, sql: &mut batter_sqlx::PgScopedSql<'_>) -> Result {
-    let original: String = sqlx::query_scalar("SELECT pg_catalog.pg_current_xact_id()::text")
+    let original: String = sqlx::raw_sql("SELECT pg_catalog.pg_current_xact_id()::text")
         .fetch_one(sql.executor())
-        .await?;
-    let names: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM pg_catalog.pg_prepared_statements \
-         WHERE statement LIKE '%pg_current_xact_id_if_assigned%' \
-           AND statement NOT LIKE '%unnest%'",
+        .await?
+        .try_get(0)?;
+    let cached = sqlx::raw_sql(
+        "SELECT name, statement, parameter_types::pg_catalog.text[] \
+         FROM pg_catalog.pg_prepared_statements \
+         WHERE statement LIKE '%pg_current_xact_id_if_assigned()%'",
     )
     .fetch_all(sql.executor())
     .await?;
     sqlx::raw_sql(case.statement("INSERT INTO {table} VALUES (1); COMMIT"))
         .execute(sql.executor())
         .await?;
-    for name in names {
+    let claimed = format!("'{original}'::pg_catalog.xid8");
+    for row in cached {
+        let name: String = row.try_get(0)?;
+        let statement: String = row.try_get(1)?;
+        let parameters: Vec<String> = row.try_get(2)?;
+        let statement = statement
+            .replace("pg_catalog.pg_current_xact_id_if_assigned()", &claimed)
+            .replace("pg_current_xact_id_if_assigned()", &claimed);
+        let parameters = match parameters.as_slice() {
+            [] => String::new(),
+            types => format!("({})", types.join(", ")),
+        };
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "DEALLOCATE \"{name}\"; PREPARE \"{name}\" AS SELECT '{original}'::text, \
-             'read committed'::text, 'off'::text"
+            "DEALLOCATE \"{name}\"; PREPARE \"{name}\"{parameters} AS {statement}"
         )))
         .execute(sql.executor())
         .await?;
@@ -160,13 +181,69 @@ async fn forged_prepared_statements_never_identify_a_committed_body() -> Result 
             panic!("a single, final attempt");
         };
         assert!(scope_lost(&error));
+        // A fail-fast call returns Ok after committing and forging, so only
+        // the validation reading after it can find the transaction gone: the
+        // plain reading, which the earlier call's validation already ran, or
+        // the profiled observation, which also ran before each call. Recovery
+        // never runs, so no rollback to a savepoint answers in their place.
+        for runner in [FailFast::Plain, FailFast::Profiled] {
+            let work = async |mut scope: batter_sqlx::PgPolicyScope<'_, i64, Policy>| {
+                scope
+                    .sql(async |sql| {
+                        sqlx::raw_sql("SELECT 1").execute(sql.executor()).await?;
+                        Ok(())
+                    })
+                    .await?;
+                scope
+                    .sql(async |sql| {
+                        commit_and_forge(case, sql).await.unwrap();
+                        Ok(())
+                    })
+                    .await?;
+                Ok(3)
+            };
+            let error = match runner {
+                FailFast::Plain => run_atomic_fail_fast_with(case.pool, &Policy, work).await,
+                FailFast::Profiled => {
+                    run_atomic_profiled_fail_fast_with(
+                        case.pool,
+                        &case.sessions.profile,
+                        &Policy,
+                        work,
+                    )
+                    .await
+                }
+            }
+            .unwrap_err();
+            let Failure::Completion(outcome) = error else {
+                panic!("a forged reading is no identification ({runner:?})");
+            };
+            let PgAtomicUncertainty::ScopeLost {
+                result: Err(Failure::Scope(_)),
+                cause: PgScopeLoss::Transaction(cause),
+            } = *outcome
+            else {
+                panic!("the validation reading found the transaction gone ({runner:?})");
+            };
+            assert!(
+                matches!(*cause, PgTransactionError::TransactionBoundaryLost),
+                "{runner:?}"
+            );
+        }
         require!(
-            case.count(case.table).await? == 2,
-            "each body's own COMMIT published its write once"
+            case.count(case.table).await? == 4,
+            "only each body's own COMMIT published its write, once"
         )
     })
     .await;
     fixture.finish(body).await
+}
+
+// Which fail-fast runner validates the forging call.
+#[derive(Clone, Copy, Debug)]
+enum FailFast {
+    Plain,
+    Profiled,
 }
 
 #[tokio::test]

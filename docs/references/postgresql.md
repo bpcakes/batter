@@ -37,6 +37,8 @@ and the workspace-locked SQLx 0.9.0 registry source:
   NULL if no ID is assigned yet."
 - [ROLLBACK TO SAVEPOINT](https://www.postgresql.org/docs/18/sql-rollback-to.html):
   "The savepoint remains valid and can be rolled back to again later";
+  "`ROLLBACK TO SAVEPOINT` implicitly destroys all savepoints that were
+  established after the named savepoint";
   "Specifying a savepoint name that has not been established is an error."
   The [transactions tutorial](https://www.postgresql.org/docs/18/tutorial-transactions.html):
   "ROLLBACK TO is the only way to regain control of a transaction block that
@@ -108,6 +110,34 @@ and the workspace-locked SQLx 0.9.0 registry source:
   (`listener.rs`, lines 284-293) therefore checks the kind and treats only
   `ConnectionAborted`, `UnexpectedEof`, `TimedOut` and `BrokenPipe` as a dead
   connection, citing the ERRORS section of tcp(7).
+- [Escape string constants](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS-ESCAPE):
+  "An escape string constant is specified by writing the letter `E` (upper or
+  lower case) just before the opening single quote"; "Within an escape string,
+  a backslash character (`\`) begins a C-like backslash escape sequence"; and
+  with `standard_conforming_strings` on, "backslash escapes are recognized only
+  in escape string constants", while off they are recognized "in both regular
+  and escape string constants". A doubled backslash and a doubled quote
+  ("write two adjacent single quotes") therefore read the same either way.
+- [Array output](https://www.postgresql.org/docs/18/arrays.html#ARRAYS-IO):
+  "The array output routine will put double quotes around element values if
+  they are empty strings, contain curly braces, delimiter characters, double
+  quotes, backslashes, or white space, or match the word `NULL`." SQLx 0.9.0
+  `sqlx-postgres/src/types/array.rs` decodes a text-format array by dropping
+  the quotes (lines 286-288) and then reading an element equal to `NULL` as a
+  missing value (lines 310-314), so a text-format array cannot carry a setting
+  value spelled `NULL`. A scalar column can: SQL NULL travels as a length, not
+  as text.
+- [Limits](https://www.postgresql.org/docs/18/limits.html): "columns in a
+  result set" are limited to 1,664; the server refused a 1,700-column
+  observation with "target lists can have at most 1664 entries", so one column
+  per declared setting cannot serve large declarations.
+- [Privileges](https://www.postgresql.org/docs/18/ddl-priv.html): `EXECUTE`
+  "Allows calling a function or procedure, including use of any operators that
+  are implemented on top of the function"; PUBLIC holds "`EXECUTE` privilege
+  for functions and procedures" by default, and "The object owner can, of
+  course, `REVOKE` both default and expressly granted privileges." A reading
+  that calls a function its bound form did not call can fail for a role that
+  worked before.
 
 Inference: a runner that never submitted `COMMIT` and retired its session
 leaves an open transaction block that the server rolls back when it ends the
@@ -141,23 +171,38 @@ connection, or an operation abandoned before the probe could read it, leaves
 `CommitNotSubmitted` resting on the body issuing no transaction control. A
 failed `RELEASE` of the runner's operation savepoint after a successful reading
 follows the same rule, because the body may have released or rolled past it.
+A reading of the original XID does not show that the runner's savepoint is
+still there: `RELEASE` and `ROLLBACK TO` an earlier savepoint remove every
+later one, so a body can remove the runner's savepoint without naming it, by
+rolling back to an application savepoint made before it, and keep the original
+transaction open. While the runner still holds its savepoint, the probe
+therefore follows an original reading with `ROLLBACK TO` that savepoint, and
+only its success, or a failed connection, leaves the outcome never-submitted;
+"Specifying a savepoint name that has not been established is an error."
 A reading is only as trustworthy as its text: a cached prepared statement can
 be replaced by the body under the same name, and an unqualified type or
 operator can resolve to body-defined code, which in autocommit after a body
 `COMMIT` commits with the reading itself. Every runner reading therefore goes
 through `raw_sql` with only `pg_catalog`-qualified types, functions and
-operators, and the profiled reading inlines its declared names as hex digits
-decoded by `pg_catalog.decode`, so neither `standard_conforming_strings` nor the
-search path can reinterpret them. Savepoint identity remains outside what a
-reading can establish: names resolve to the most recent savepoint of that name
-in the current transaction, so a body that recreates the runner's generated
-name moves the runner's rollback target without changing the transaction ID.
-The 2026-09-22 fail-fast record below therefore still holds: missing guards and
-replaced transactions retain uncertainty. The live `atomic_live` cases,
-including both notification orders, a recreated savepoint name, forged
-prepared statements and a shadowing domain, and the mutation runs on a local
-PostgreSQL 18.7 cluster, recorded in the owning Bead, are the executed
-evidence.
+operators. The profiled reading inlines its declared names as escape-string
+literals, which `standard_conforming_strings` cannot reinterpret, returns each
+declared setting as a scalar column of its own row, which keeps a value
+spelled `NULL` apart from SQL NULL within the result-set column limit, and
+calls only the functions its bound form called, which leaves function grants
+unchanged. Savepoint identity remains outside what a reading can establish:
+names resolve to the most recent savepoint of that name in the current
+transaction, so a body that recreates the runner's generated name moves the
+runner's rollback target without changing the transaction ID. That, and any
+other use of a runner savepoint's generated name or forgery of runner-owned
+session state, is outside the guarantees: the runner detects a removed
+savepoint only when one of its own statements touches it. The 2026-09-22
+fail-fast record below therefore still holds: missing guards and replaced
+transactions retain uncertainty. The live `atomic_live` cases, including both
+notification orders, a savepoint removed by rolling back to an earlier one
+with and without profile drift, a recreated savepoint name kept as a
+documented limit, forged prepared statements and a shadowing domain, and the
+mutation runs on a local PostgreSQL 18.7 cluster, recorded in the owning Bead,
+are the executed evidence.
 
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 

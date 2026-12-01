@@ -49,11 +49,16 @@ impl Error for PgScopeRolledBack {}
 /// reading identifies while the session can still answer (a missing guard
 /// included), reaches the policy's uncertain `scope_lost_after_body`. A native
 /// validation or cleanup failure after which a reading identified the original
-/// transaction or the connection failed, profile drift in an unchanged
-/// transaction and an abandoned operation reach `commit_not_submitted`. An
-/// interrupted runner future returns no outcome. A body that releases the guard
-/// and completes still commits its original transaction, which the validation
-/// before `COMMIT` identifies; the guard matters only to a later failure.
+/// transaction, with the guard still in place, or the connection failed,
+/// profile drift in an unchanged transaction and an abandoned operation reach
+/// `commit_not_submitted`. An
+/// interrupted runner future returns no outcome. The guard's name is generated
+/// and never given to the body, and every application savepoint is newer, so
+/// only a body that obtains the name can remove the guard without ending the
+/// transaction; such a body is outside the guarantees. The runner detects a
+/// removed guard only when one of its own statements touches it: a body that
+/// releases the guard and completes still commits its original transaction,
+/// which the validation before `COMMIT` identifies.
 /// Success still requires acknowledged commit. Use
 /// [`PgPolicyScope::recoverable_sql`] for an explicitly recoverable operation, or
 /// [`super::run_atomic_with`] for the existing recoverable default.
