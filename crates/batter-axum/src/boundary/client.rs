@@ -180,10 +180,24 @@ impl InProcessClient {
     /// a map that no longer carries any routing record and a live request
     /// that a service behind one of the `low_level` wrappers that write one
     /// hands on whole. [`RouterClient::request`] names those wrappers;
-    /// `request_admission` alone writes none. Public
-    /// values such as a [`CorrelationId`](crate::CorrelationId) are not among
-    /// them; a copied one is not refused, and the boundary generates its own
-    /// identity.
+    /// `request_admission` alone writes none.
+    ///
+    /// One public value is detected too: the
+    /// [`RequestInterruptionResponder`](crate::RequestInterruptionResponder)
+    /// that request admission installs. It has no public constructor, so one
+    /// is present only in a request that admission already processed, or in a
+    /// map copied from one, and admission always inserts it beside its
+    /// `OperationContext`. That refuses a map captured behind
+    /// `request_admission` alone, and a live request handed on whole from
+    /// behind it, before a rendered probe, the fallback renderer or one of
+    /// admission's own renderers can receive the earlier request's context.
+    ///
+    /// Public values a caller can build are not among them. A copied
+    /// [`CorrelationId`](crate::CorrelationId) is not refused, and the
+    /// boundary generates its own identity. Nor is an `OperationContext`
+    /// inserted on its own: an admitted route gets a fresh context in its
+    /// place, and a rendered probe or the fallback renderer, which run
+    /// outside admission, see the one the caller chose.
     ///
     /// Application extensions, such as a chosen
     /// [`ConnectInfo`](axum::extract::ConnectInfo) or an application's own

@@ -2371,8 +2371,9 @@ request metadata, including the generated `CorrelationId`, but without the
 body or any private request record that `InProcessClient::request` lists. A
 probe is never admitted, so an arriving probe request carries no
 `OperationContext` or `RequestInterruptionResponder`; an in-process request
-built from a map captured behind `low_level::request_admission` carries the
-earlier request's (`batter-nff2.1`). The renderer
+built from a map captured behind `low_level::request_admission` is refused
+at entry, so the renderer never receives the earlier request's. Only an
+`OperationContext` a caller inserts on its own reaches it. The renderer
 returns the response body and headers, for example an OpenAPI-documented JSON
 document, but not the probe's outcome. The boundary then sets liveness to 200
 and removes any `HttpObservationLevel` override from it, so its completion
@@ -2513,19 +2514,23 @@ path-parameter and nested matched-path records private and `http` 1.5.0
 `Extensions` has no iteration or retain, so individual records cannot be reset
 while keeping unknown application extensions.
 
-Public values are not refused. A `CorrelationId` copied by type is accepted,
-and the boundary generates its own identity. A map captured behind
-`low_level::request_admission` alone carries no private record: outside
-`operational_http` that layer inserts only its public `OperationContext` and
-`RequestInterruptionResponder`, which are accepted. The boundary's admission
-gives admitted routes fresh values, but renderers still receive the arriving
-metadata: rendered probes and the metadata-only fallback renderer, which run
-outside admission, and admission's own failure and interruption renderers
-receive the earlier request's context and responder (the interruption case is
-read from the code, not tested), and a caller-composed router without
-admission hands that context to its handlers. The context is cancelled
-once the earlier request has finished. This residual is tracked as
-`batter-nff2.1`.
+Public values a caller can build are not refused. A `CorrelationId` copied by
+type is accepted, and the boundary generates its own identity. One public
+value is refused: the `RequestInterruptionResponder` that request admission
+installs. It has no public constructor, so one is present only in a request
+admission already processed, or in a map copied from one, and both admission
+entry points insert it beside the `OperationContext`. A map captured behind
+`low_level::request_admission` alone carries no private record, only those
+two values, and is refused through the responder, as is a live request handed
+on whole from behind that layer. Rendered probes, the metadata-only fallback
+renderer, admission's own failure renderer and a caller-composed router
+without admission therefore no longer receive the earlier request's context,
+which is cancelled once that request has finished. Admission's interruption
+renderer builds from the same arriving parts; that it is covered is read from
+the code, not tested. An `OperationContext` inserted on its own is not
+refused, because a caller can build one: admission gives an admitted route a
+fresh context in its place, and code outside admission, and a router that
+does not admit the request again, receive the caller's.
 
 The status and body of a
 refusal are those of any sanitized internal failure, so only the marker

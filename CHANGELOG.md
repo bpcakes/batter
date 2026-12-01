@@ -8,6 +8,62 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- **Breaking:** refuse in-process requests that carry request admission's
+  interruption responder (`batter-nff2.1`;
+  [ADR-010 assessment](docs/evidence/api-assessments/http.md#in-process-admission-value-assessment-batter-nff21)).
+  This is a runtime break: nothing stops compiling, but two request shapes
+  that were served now get the sanitized 500 carrying `InProcessRefusal` on
+  every call. A map captured behind `low_level::request_admission` alone
+  carries no private record, only the public `OperationContext` and
+  `RequestInterruptionResponder`, so
+  `batter_axum::low_level::RouterClient::request`, which
+  `InProcessClient::request` and `batter_runlimit::http::TestClient::request`
+  delegate to, accepted it. Rendered probes, the metadata-only fallback
+  renderer, admission's own failure renderer and a caller-composed router
+  without admission then received the earlier request's context, which is
+  cancelled once that request has finished. `RequestInterruptionResponder` has
+  no public constructor, so one is present only in a request admission already
+  processed, or in a map copied from one, and admission always inserts it
+  beside the context; the entry check now refuses a request that carries it,
+  before the router or any application code is polled. An `OperationContext`
+  inserted on its own is still accepted, because a caller can build one:
+  admission gives an admitted route a fresh context in its place, and code
+  outside admission receives the caller's. The refusal logs the same fixed
+  ERROR message as the other entry refusals, `in-process request refused: the
+  request is not arrival-shaped`. No public signature changed.
+
+  Newly refused, each with its replacement:
+
+  ```rust,ignore
+  // Before: a map captured behind `request_admission` alone, reused whole.
+  // It was served; now refused.
+  *next.extensions_mut() = earlier.clone();
+  let response = client.request(next).await;
+
+  // After: a fresh request with each application extension copied by type.
+  // Do not copy the earlier request's `OperationContext`.
+  if let Some(label) = earlier.get::<Label>() {
+      next.extensions_mut().insert(label.clone());
+  }
+  let response = client.request(next).await;
+  ```
+
+  ```rust,ignore
+  // Before: a service behind `request_admission` passed its live request to
+  // the client whole. It was served; now refused.
+  let response = client.request(arrival).await;
+
+  // After: a fresh request from the arrival's own parts.
+  let (parts, body) = arrival.into_parts();
+  let mut next = Request::builder()
+      .method(parts.method)
+      .version(parts.version)
+      .uri(parts.uri)
+      .body(body)?;
+  *next.headers_mut() = parts.headers;
+  let response = client.request(next).await;
+  ```
+
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the
   `KeyHasher` as its third argument, and the subject selector receives a
   `SubjectDeriver` for the policy it checks instead of `&L::Policy` and
@@ -256,13 +312,10 @@ contracts, capability facts and validation history.
   router or any application code is polled. The filter that strips those
   records for renderers and the new check are generated from one type list,
   so they cannot diverge. Public values copied by type, such as
-  `CorrelationId`, are not refused, and a map captured behind
+  `CorrelationId`, are not refused. At this change a map captured behind
   `low_level::request_admission` alone, which carries only the public
-  `OperationContext` and `RequestInterruptionResponder`, stays accepted; the
-  rendered probes, fallback renderer, admission's failure and interruption
-  renderers and caller-composed routers that
-  receive its earlier, possibly cancelled, context are tracked as
-  `batter-nff2.1`. No public signature changed.
+  `OperationContext` and `RequestInterruptionResponder`, stayed accepted; the
+  `batter-nff2.1` entry above refuses it. No public signature changed.
 
   Newly refused, each with its replacement:
 

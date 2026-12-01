@@ -48,10 +48,11 @@ checks an unbound or foreign-policy key. It rejects empty and mixed-mode policy
 sets at construction. Call `.with_public_probes(PublicProbes::new().get("/live",
 handler)?)` before `prepare` to deliberately add a public GET/HEAD probe. Probes
 bypass lifecycle/deadline admission, authentication and quota, and receive no
-protected `OperationContext` from the assembly; an in-process request built from
-a map captured behind `request_admission` alone still carries the earlier
-request's context into them (`batter-nff2.1`; tested in `batter-axum`, not
-through Runlimit). The builder accepts only literal GET paths and returns a
+protected `OperationContext` from the assembly. An in-process request built from
+a map captured behind `request_admission` alone is refused by the adapter's
+entry check before a probe runs (tested in `batter-axum`, not through
+Runlimit); only an `OperationContext` a caller inserts on its own reaches them.
+The builder accepts only literal GET paths and returns a
 typed error for capture or wildcard patterns. It cannot accept an arbitrary
 Router or fallback. A public and protected GET at the same path panic during
 `prepare`, before serving. Use distinct GET paths. Handler principals arrive

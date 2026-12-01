@@ -636,16 +636,15 @@ Public values are not refused. A `CorrelationId` copied by type is accepted,
 and the boundary generates its own identity. A map captured behind
 `low_level::request_admission` alone carries no private record: outside
 `operational_http` that layer inserts only its public `OperationContext` and
-`RequestInterruptionResponder`, which are accepted like any application
-extension. The boundary's admission gives admitted routes fresh values, but
-renderers still receive the arriving metadata: rendered probes and the
-metadata-only fallback renderer, which run outside admission, and admission's
-own failure and interruption renderers receive the earlier request's context
-and responder (the interruption case is read from the code, not tested), and
-a caller-composed router without admission hands that
-context to its handlers.
-The context is cancelled once the earlier request has finished (tracked as
-`batter-nff2.1`).
+`RequestInterruptionResponder`. It is refused all the same, through the
+responder. That type has no public constructor, so one is present only in a
+request admission already processed, or in a map copied from one, and
+admission always inserts it beside the context. A live request handed on
+whole from behind `request_admission` is refused the same way and must be
+rebuilt. An `OperationContext` on its own is not refused: a caller can build
+one, so inserting it is a caller's choice. Admission gives an admitted route a
+fresh context in its place; a rendered probe, the fallback renderer and a
+caller-composed router without admission receive the caller's.
 
 The refusal is the sanitized `HttpFailure::Internal` response of
 `render_infrastructure_failure` with no correlation identifier, carrying the

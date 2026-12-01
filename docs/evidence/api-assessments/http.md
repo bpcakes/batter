@@ -945,12 +945,13 @@ Decisions recorded with it:
   builds its interruption responder from the same arriving parts, so the
   interruption renderer sees them too; that case is read from the code, not
   tested. The third review round found the admission renderers, which the
-  earlier text omitted. That is left as a residual, tracked as
-  `batter-nff2.1`, not refused here: both are public types a caller may insert
-  deliberately, and
-  refusing them would make the check name caller-visible values, which the
-  `CorrelationId` decision above rejects. Guarded handlers read
-  `AdmittedRequest`, which is not affected.
+  earlier text omitted. That was left as a residual at this delivery, not
+  refused: both are public types, and refusing them was taken to make the
+  check name caller-visible values, which the `CorrelationId` decision above
+  rejects. Guarded handlers read `AdmittedRequest`, which is not affected. The
+  [admission-value follow-up](#in-process-admission-value-assessment-batter-nff21)
+  closed it by refusing the responder, which no caller can build, and inverted
+  the characterization test.
 
 Evidence: in-crate tests require one fixture per type in the shared list,
 each holding exactly its named record; refuse each through `RouterClient`
@@ -966,7 +967,8 @@ the arrival's method, version, target, header, body and copied extension,
 also through `nest` and `nest_service`, where the target is the path below
 the mount; accept a `request_admission`-only map and give its admitted route
 a live context; characterize the inherited context a rendered probe and the
-fallback renderer receive; and accept a copied public `CorrelationId`.
+fallback renderer receive (both since inverted by the admission-value
+follow-up); and accept a copied public `CorrelationId`.
 Runlimit's test first asserts that no Axum record is left, then refuses the
 same map with no authentication, quota check, handler or probe run. The
 reference service's request client has two tests. One replays the map of a
@@ -995,6 +997,67 @@ Unverified: detection of Axum's routing records is checked against Axum 0.8.9
 only, while the dependency requirement admits later 0.8 releases. Fresh-agent
 usability evaluation of the refusal and both migrations remains proposed and
 unexecuted.
+
+## In-process admission-value assessment (`batter-nff2.1`)
+
+The entry-check follow-up left one known-invalid input reaching execution. A
+map captured behind `low_level::request_admission` alone carries no private
+record, only the public `OperationContext` and `RequestInterruptionResponder`,
+so the in-process clients accepted it. Its context is cancelled once the
+earlier request has finished. A characterization test showed that context and
+responder reaching a rendered liveness probe, the metadata-only fallback
+renderer and admission's failure renderer on a boundary that is still
+starting, where an arriving request carries neither, and the cancelled context
+reaching the handler of a caller-composed router without admission.
+
+The earlier assessment declined to refuse them because both types are public
+and a public value is a caller's choice. That reason holds for only one of the
+two. A caller can build an `OperationContext` through the foundation's
+admission. `RequestInterruptionResponder` has no public constructor: one is
+present only in a request that request admission already processed, or in a
+map copied from one, which is the property that justifies refusing the private
+records. Both admission entry points, `request_admission` and `request_scope`,
+insert it beside the context.
+
+`low_level::RouterClient::request` therefore also refuses a request carrying
+that responder, before the router or any application code is polled, with the
+same `InProcessRefusal` response and static ERROR event. `InProcessClient` and
+Runlimit's `TestClient` inherit it by delegating. Nothing is stripped and no
+signature changed. Because admission always writes the two values together,
+this refuses every whole map that carries an inherited admission context and
+every live request handed on whole from behind `request_admission`, which now
+matches the four record-writing wrappers and has the same rebuilt-request
+migration.
+
+The check is separate from the `private_records!` list. That list also
+generates the renderer filter, and removing the responder from renderer
+metadata would change what a renderer inside a nested low-level admission
+receives, which this change does not need.
+
+Recorded residual, as application policy: an `OperationContext` on its own is
+not refused. A caller can build one, so a request carrying only that is a
+deliberate synthetic extension like a chosen `ConnectInfo`. Request admission
+gives an admitted route a fresh context in its place. Code that runs outside
+admission (rendered probes and the fallback renderer) and a caller-composed
+router that does not admit the request again receive the caller's, whether
+copied and cancelled or built and live. Refusing it would name a value callers
+can legitimately construct, and the common misuse, reusing a whole map or
+forwarding a live request, no longer reaches execution without it.
+
+Evidence: `tests/route_groups/reused_admission_values.rs` refuses a
+`request_admission`-only map before an admitted route, a rendered probe, the
+rendered fallback, admission's failure renderer and a bare `RouterClient`
+router, each next to an arriving request that is served; refuses a live
+request forwarded whole from behind `request_admission` and serves the rebuilt
+one; refuses the responder alone; and serves a copied and a built context
+alone, showing what a probe and the fallback receive and that an admitted
+route sees a live context. A hand-run negative control, not part of the suite:
+with the responder check disabled, four of those five tests fail.
+
+Unverified: that admission's interruption renderer is covered is read from the
+code, since it builds from the same arriving parts as the failure renderer.
+Runlimit's public probes are covered through the shared client, not by a
+Runlimit test. Fresh-agent usability evaluation is unexecuted.
 
 ## Public-origin invalid-state review (`batter-321j`)
 

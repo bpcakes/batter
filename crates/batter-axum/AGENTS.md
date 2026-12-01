@@ -154,12 +154,14 @@ Windows support and non-Unix fallbacks are out of scope.
   `Router`, of a live request an outer router or one of those wrappers
   forwards whole, the rebuilt request they must send instead (method,
   version, target, headers, body and a copied extension, also under `nest`
-  and `nest_service`), the accepted public values a `request_admission`-only
-  map carries, replaced by a live context for an admitted route, the
-  inherited context that rendered probes, the fallback renderer, admission's
-  failure renderer and a
-  router without admission receive (`batter-nff2.1`), and a copied public
-  `CorrelationId` that is not refused; `src/correlation/tests.rs` requires one
+  and `nest_service`), and a copied public `CorrelationId` that is not
+  refused. `reused_admission_values.rs` covers the refusal of a
+  `request_admission`-only map before an admitted route, rendered probes, the
+  fallback renderer, admission's failure renderer and a router without
+  admission, of a live request forwarded from behind `request_admission` with
+  its rebuilt replacement, and of the interruption responder alone, and the
+  accepted operation context alone, copied or built, that code outside
+  admission then sees and an admitted route does not; `src/correlation/tests.rs` requires one
   fixture per listed private record, holding only that record, refuses each
   alone, and checks that the renderer filter keeps public values.
   The pattern unit tests also compare the parser with Axum's own route
@@ -277,14 +279,20 @@ one `private_records!` list in `src/correlation.rs`; add a new private request
 record there, with its fixture in `src/correlation/tests.rs`, name it in the
 one documented list in `InProcessClient::request`'s rustdoc (other documents
 refer to that list rather than repeating it), and never add a public type to
-it: a public value is a caller's choice. No test proves the list complete:
+it: a public value a caller can build is a caller's choice. The one public
+value the entry check refuses is `RequestInterruptionResponder`, through its
+own `carries_admission_responder` check in `low_level/router_client.rs`, not
+the list: it has no public constructor, so only request admission can have
+made one. Keep it without a public constructor, keep both admission entry
+points inserting it beside the context, and do not refuse an
+`OperationContext` on its own, which a caller can build. No test proves the list complete:
 the fixture test covers only listed types, so check every new request
 extension a layer inserts against the list in review (`batter-o47m` tracks an
 enforced insertion path). Keep refusing a live
 request that an outer Axum router or one of the four record-writing
 `low_level` wrappers forwards whole; it carries that dispatch's records.
-`request_admission` alone writes only public values, so its forwarded request
-is accepted (`batter-nff2.1`). Do not describe the rebuild migration as
+`request_admission` alone writes only public values, and its forwarded
+request is refused through the interruption responder. Do not describe the rebuild migration as
 preventing serving: a router that rebuilds into the client can still be
 served. The refusal is
 `render_infrastructure_failure(HttpFailure::Internal, None)` with the

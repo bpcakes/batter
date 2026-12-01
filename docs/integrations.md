@@ -284,7 +284,8 @@ under the boundary's existing dispatch and observation ownership, spawning
 nothing. It accepts only an arrival-shaped request: a request whose extensions
 carry an Axum routing record from an earlier dispatch (the path-parameter record
 that `RawPathParams` reads, `MatchedPath`, `NestedPath` or `OriginalUri`), or
-one of the adapter's own private request records, is
+one of the adapter's own private request records, or request admission's
+interruption responder, is
 refused whole at entry, before any layer or handler runs, with the sanitized
 `HttpFailure::Internal` infrastructure response carrying the
 `InProcessRefusal` response extension and one static ERROR event, and no
@@ -418,7 +419,8 @@ with `AssembledHttp::in_process` and wraps the adapter's opaque
 request; it owns insertion of the exact `ConnectInfo<SocketAddr>` and exposes
 neither the adapter client nor a router. It delegates every request to the
 adapter client, so it inherits that client's refusal of requests carrying Axum
-routing records or one of the adapter's own private request records.
+routing records, one of the adapter's own private request records or request
+admission's interruption responder.
 A synthetic peer is not evidence of a remote client, and an in-process response
 is not evidence of serving.
 `MockConnectInfo` affects extractor
