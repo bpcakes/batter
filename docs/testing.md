@@ -145,10 +145,11 @@ requires `DATABASE_URL`, `BATTER_SQLX_AUTH_ACCEPT_URL` and
 and its selected schema/authority policy. Never point these commands at a
 non-disposable database. Provisioning remains external to Batter.
 
-Each live decision case that creates objects does so in a schema of its own.
-One runner names that schema at random in the test process and drops it with
-`DROP SCHEMA ... CASCADE` after the body, whatever the body did. Cases that
-create nothing keep their own profiled-pool sequence. See the
+Every live decision case runs through one runner, which gives it a schema of
+its own, named at random in the test process. After the body, whatever the body
+did, the runner drops that schema with `DROP SCHEMA ... CASCADE`. A temporary
+table belongs to the session that created it, and PostgreSQL drops it when that
+session ends. See the
 [case schema fixture](../crates/batter-sqlx/tests/atomic_live/decision_schema.rs).
 Its boundary has five parts:
 - The suite runs in a disposable database that only the suite uses.

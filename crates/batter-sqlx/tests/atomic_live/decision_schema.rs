@@ -1,18 +1,22 @@
 //! The schema a live decision case creates its objects in, and the runner that
-//! owns its lifecycle.
+//! owns every live decision case's lifecycle.
 //!
-//! [`decision_case`] gives a case body a created schema, the fixture and a
-//! profiled pool whose search path is that schema. Whatever the body does,
-//! even if it panics, the runner then closes the pool, tears the schema down
-//! and finishes the fixture, combining every result. No case orders or skips
-//! those steps itself. Only the runner and the fixture's own cases, in the
-//! child module `decision_fixtures`, can create or remove a schema.
+//! Every live decision case runs through [`decision_case`]. The runner builds
+//! the case's profiled pool from a profile the case chooses: one whose search
+//! path is the case schema, or the `public` path for a case that names nothing
+//! unqualified. It gives the body the created schema, the fixture and that
+//! pool. Whatever the body does, even if it panics, the runner then closes the
+//! pool, tears the schema down and finishes the fixture, combining every
+//! result. A case that creates nothing still gets a schema, which costs two
+//! statements. No case orders or skips those steps itself. Only the runner and
+//! the fixture's own cases, in the child module `decision_fixtures`, can create
+//! or remove a schema.
 //!
 //! Each schema is named `batter_decision_<UUID v4>` in the test process, and a
-//! case creates every object there, never in `public`. Teardown is one `DROP
-//! SCHEMA <name> CASCADE`. Inside a namespace that no other session knows, what
-//! CASCADE removes is the case's own objects and what PostgreSQL created with
-//! them.
+//! case creates every persistent object there, never in `public`. Teardown is
+//! one `DROP SCHEMA <name> CASCADE`. Inside a namespace that no other session
+//! knows, what CASCADE removes is the case's own objects and what PostgreSQL
+//! created with them.
 //!
 //! Statements run on one control connection within the shared local bound.
 //! From the moment a statement is sent, the connection counts as abandoned
@@ -26,13 +30,16 @@
 //! Teardown then drops the schema on a fresh connection, so no late response is
 //! read, mistaken for another statement's or lost by a later step. Every
 //! session the fixture opens disables the server timeouts a login may set by
-//! default, so only the local bound decides when the fixture gives up.
+//! default, so only the local bound decides when the fixture gives up. The
+//! runner sets the same policy on the support fixture's blocker and observer.
+//! A case's long-held sessions of its own set it themselves.
 //!
 //! The boundary:
 //! - The live suite runs in a disposable database that only the suite uses.
 //! - A case never drops an object outside its own schema, except dependents
 //!   created as described in the next point, and it attempts teardown on every
-//!   path.
+//!   path. A temporary table belongs to the session that created it, not to
+//!   the schema: PostgreSQL drops it when that session ends.
 //! - It does not defend against a session that looks a case's schema up in the
 //!   catalogs and alters it or makes its own objects depend on it; CASCADE
 //!   drops such dependents wherever they are.
@@ -41,11 +48,11 @@
 //! - If teardown itself fails, its error is in the result, and the schema may
 //!   remain in the disposable database.
 use super::{
-    decision_read::{close, profiled_on},
+    decision_read::close,
     fixture,
     support::{Fixture, OBSERVE, Result, bounded, combine, require},
 };
-use batter_core::BoxError;
+use batter_core::{BoxError, cleanup::CleanupStack};
 use batter_sqlx::PgProfiledPool;
 use futures_util::FutureExt;
 use sqlx::{
@@ -79,29 +86,70 @@ const TERMINATE: &str = "SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_sta
 const PRESENT: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity \
      WHERE pid = $1 AND (extract(epoch FROM backend_start) * 1000000)::bigint = $2)";
 
-/// Run one live decision case. `body` gets a created schema, the fixture and a
-/// profiled pool whose search path is that schema. Afterwards, whatever the
-/// body did, the pool is closed, the schema torn down and the fixture
-/// finished, and every result is combined.
+/// Run one live decision case. `profile` builds its profiled pool from the
+/// fixture and the case schema's name. `body` gets the created schema, the
+/// fixture and that pool. Afterwards, whatever the body did, the pool is
+/// closed, the schema torn down and the fixture finished, and every result is
+/// combined.
 pub(super) async fn decision_case(
+    profile: impl FnOnce(&Fixture, &str) -> Result<(CleanupStack, PgProfiledPool)>,
     body: impl AsyncFnOnce(&mut CaseSchema, &mut Fixture, &PgProfiledPool) -> Result,
 ) -> Result {
     let mut fixture = fixture().await?;
-    let mut schema = CaseSchema::new(&fixture);
-    let (cleanup, database) = match profiled_on(&fixture, &schema.name) {
+    let steps = steps(&mut fixture, profile, body).await;
+    fixture.finish(steps.combined()).await
+}
+
+/// What each step of a decision case returned, kept apart so the fixture's
+/// own cases can match which step failed, and with what.
+struct Steps {
+    /// The body's result, or the failure that kept it from running: the
+    /// profile, the session policy or the schema's creation.
+    body: Result,
+    /// Closing the profiled pool. Nothing to close when the profile failed.
+    closed: Result,
+    /// Removing the case schema. Nothing to remove when none was created.
+    removed: Result,
+}
+
+impl Steps {
+    fn combined(self) -> Result {
+        combine(combine(self.body, self.closed), self.removed)
+    }
+}
+
+/// The steps of a decision case, in the only order they run: build the pool,
+/// set the fixture sessions' policy, create the schema, run the body (a panic
+/// becomes an error), close the pool and remove the schema.
+async fn steps(
+    fixture: &mut Fixture,
+    profile: impl FnOnce(&Fixture, &str) -> Result<(CleanupStack, PgProfiledPool)>,
+    body: impl AsyncFnOnce(&mut CaseSchema, &mut Fixture, &PgProfiledPool) -> Result,
+) -> Steps {
+    let mut schema = CaseSchema::new(fixture);
+    let (cleanup, database) = match profile(fixture, &schema.name) {
         Ok(owned) => owned,
-        Err(error) => return fixture.finish(Err(error)).await,
+        Err(error) => {
+            return Steps {
+                body: Err(error),
+                closed: Ok(()),
+                removed: Ok(()),
+            };
+        }
     };
     let body = caught(async {
+        fixture.policy(UNTIMED).await?;
         schema.create().await?;
-        body(&mut schema, &mut fixture, &database).await
+        body(&mut schema, fixture, &database).await
     })
     .await;
     let closed = close(cleanup).await;
     let removed = schema.remove().await;
-    fixture
-        .finish(combine(combine(body, closed), removed))
-        .await
+    Steps {
+        body,
+        closed,
+        removed,
+    }
 }
 
 /// The backend behind a control connection, as recorded at connect.
@@ -267,7 +315,12 @@ impl CaseSchema {
                     .await
                     .and_then(|closed| closed.map_err(Into::into));
                 let dropped = teardown(&options, &name, backend, Existence::Acknowledged).await;
-                combine(closed, dropped)
+                // A single failure stays as it is; two are combined.
+                match (closed, dropped) {
+                    (Ok(()), dropped) => dropped,
+                    (Err(closing), Ok(())) => Err(closing),
+                    (Err(closing), Err(dropping)) => combine(Err(closing), Err(dropping)),
+                }
             }
             Phase::Abandoned => {
                 let dropped = teardown(&options, &name, backend, Existence::Acknowledged).await;

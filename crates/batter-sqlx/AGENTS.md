@@ -51,18 +51,19 @@ PostgreSQL 18 is the minimum supported server.
   supply the server evidence for the reset. The transcripts bind no type
   declared by name; `tests/atomic_live/decision_types.rs` shows SQLx looking one
   up between Parse and Bind when it is nested in a composite argument.
-- `tests/atomic_live/decision_schema.rs`: the schema that a live decision
-  case creates its objects in, when it creates any. Its name is
-  `batter_decision_<UUID v4>`, generated in the test process. Nothing goes in
-  `public`, and no name derives from a PID. Cases that create nothing (the
-  text-without-a-command case and those in `decision_read.rs`) keep their own
-  profiled-pool sequence.
-  - Every case that creates objects runs through one runner, `decision_case`.
-    The runner creates the schema and gives the body the schema, the fixture and
-    a profiled pool on that schema. Then, whatever the body did, it closes the
-    pool, tears the schema down and finishes the fixture. Creating and removing
-    a schema are private to that module and its child test module, so no case
-    orders or skips those steps.
+- `tests/atomic_live/decision_schema.rs`: the schema each live decision case
+  creates its objects in. Its name is `batter_decision_<UUID v4>`, generated in
+  the test process. No persistent object goes in `public`, and no name derives
+  from a PID. A temporary table belongs to the session that created it, and
+  PostgreSQL drops it when that session ends.
+  - Every live decision case runs through one runner,
+    `decision_case(profile, body)`. The profile is the case's: the case schema
+    as search path, or `public`. The runner builds the pool and sets the
+    timeout policy on the support fixture's blocker and observer. It then
+    creates the schema and gives the body the schema, the fixture and the pool.
+    Whatever the body did, it closes the pool, tears the schema down and
+    finishes the fixture. Creating and removing a schema are private to that
+    module and its child test module, so no case orders or skips those steps.
   - Teardown is one `DROP SCHEMA <name> CASCADE`, with `IF EXISTS` only when the
     outcome of CREATE SCHEMA is unknown.
   - Statements run on one control connection within the shared local bound.
@@ -74,7 +75,8 @@ PostgreSQL 18 is the minimum supported server.
     reused, until teardown has terminated its backend and seen it gone. The
     backend is identified by the PID and start time recorded at connect.
   - Teardown drops the schema on a fresh connection. Every session the fixture
-    opens sets the server timeouts a login may default to zero.
+    opens, and the support fixture's blocker and observer, set the server
+    timeouts a login may default to zero.
   - One explicit state, matched exhaustively by teardown. Either the schema was
     not created (CREATE SCHEMA never sent, or refused with ERROR severity), or
     the connection is open with phase unknown, usable or abandoned. A panicking
@@ -90,11 +92,13 @@ PostgreSQL 18 is the minimum supported server.
   - Never drop by name outside the case's schema, and never reuse a connection
     the fixture gave up on.
 - `tests/atomic_live/decision_fixtures.rs`, a child module of
-  `decision_schema`: that fixture's own live contract.
-  - Teardown follows a failed or panicking body.
-  - An abandoned CREATE SCHEMA, or an abandoned statement in a created schema,
-    leaves nothing behind. This holds whether the fixture gave up on it, its
-    call was dropped, or the server ended the session.
+  `decision_schema`: that fixture's own live contract, one boundary statement
+  per case. The cases match the runner's steps as typed results and use only
+  their own evidence and bounded observations.
+  - Teardown follows a body that fails with an error or a panic.
+  - A statement the fixture gives up on fails the case with the budget error
+    alone, and nothing it created remains.
+  - A CREATE SCHEMA the fixture gives up on leaves nothing behind.
   - A teardown failure is kept with the body's result.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.

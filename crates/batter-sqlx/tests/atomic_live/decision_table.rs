@@ -1,15 +1,13 @@
 //! Decision reads that create server objects: what committed, what never ran,
 //! statements whose result types a new connection does not know yet, and a
-//! statement prepared elsewhere. Each case that creates objects runs through
-//! `decision_case`, which gives it a schema of its own and tears that schema
-//! down after the body, whatever the body did. The text-without-a-command case
-//! creates nothing and keeps its own profiled-pool sequence. Every observation
-//! inside a body is fallible.
+//! statement prepared elsewhere, plus a text without a command. Each case runs
+//! through `decision_case`, which gives it a schema of its own and tears that
+//! schema down after the body, whatever the body did. Every observation inside
+//! a body is fallible.
 use super::{
-    decision_read::{close, code, profiled},
+    decision_read::{code, profiled, profiled_on},
     decision_schema::decision_case,
-    fixture,
-    support::{Result, bounded, combine, require},
+    support::{Result, bounded, require},
 };
 use batter_core::operation::OperationOwner;
 use batter_sqlx::{PgDecisionError, PgDecisionRead};
@@ -23,7 +21,7 @@ const PID: &str = "SELECT pg_backend_pid()";
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_stale_rows() -> Result
 {
-    decision_case(async |schema, fixture, database| {
+    decision_case(profiled_on, async |schema, fixture, database| {
         let table = schema.object("decided");
         let columns = "(marker text PRIMARY KEY, backend integer NOT NULL)";
         schema
@@ -90,7 +88,7 @@ async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_st
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_refuses_two_commands_and_runs_neither() -> Result {
-    decision_case(async |schema, fixture, database| {
+    decision_case(profiled_on, async |schema, fixture, database| {
         let table = schema.object("pair");
         schema
             .run(format!("CREATE TABLE {table} (marker text PRIMARY KEY)"))
@@ -143,68 +141,65 @@ async fn decision_read_refuses_two_commands_and_runs_neither() -> Result {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_reports_a_text_without_a_command() -> Result {
-    let fixture = fixture().await?;
-    let (cleanup, database) = match profiled(&fixture) {
-        Ok(owned) => owned,
-        Err(error) => return fixture.finish(Err(error)).await,
-    };
-    let body = async {
-        let owner = OperationOwner::new(Duration::from_secs(30))?;
-        let read = || PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.empty");
-        // PostgreSQL answers these with EmptyQueryResponse: no command ran.
-        for text in ["", "-- no command", ";"] {
-            let outcomes = [
-                read()?.execute(sqlx::query(text)).await.map(|_| ()),
-                read()?
-                    .fetch_optional(sqlx::query_scalar::<_, i32>(text))
-                    .await
-                    .map(|_| ()),
-                read()?.fetch_all(sqlx::query(text)).await.map(|_| ()),
-                read()?
-                    .fetch_one(sqlx::query_scalar::<_, i32>(text))
-                    .await
-                    .map(|_| ()),
-            ];
+    decision_case(
+        |fixture, _| profiled(fixture),
+        async |_, _, database| {
+            let owner = OperationOwner::new(Duration::from_secs(30))?;
+            let read =
+                || PgDecisionRead::within(database, owner.context(), BUDGET, "decision.empty");
+            // PostgreSQL answers these with EmptyQueryResponse: no command ran.
+            for text in ["", "-- no command", ";"] {
+                let outcomes = [
+                    read()?.execute(sqlx::query(text)).await.map(|_| ()),
+                    read()?
+                        .fetch_optional(sqlx::query_scalar::<_, i32>(text))
+                        .await
+                        .map(|_| ()),
+                    read()?.fetch_all(sqlx::query(text)).await.map(|_| ()),
+                    read()?
+                        .fetch_one(sqlx::query_scalar::<_, i32>(text))
+                        .await
+                        .map(|_| ()),
+                ];
+                require!(
+                    outcomes
+                        .iter()
+                        .all(|outcome| matches!(outcome, Err(PgDecisionError::NoCommand))),
+                    "a text without a command is no decision"
+                )?;
+            }
+            // A command that completes without rows is still a decision.
+            let empty = "SELECT 1 WHERE false";
+            let none = read()?
+                .fetch_optional(sqlx::query_scalar::<_, i32>(empty))
+                .await?;
+            require!(none.is_none(), "a completed command without rows")?;
+            let result = read()?.execute(sqlx::query(empty)).await?;
             require!(
-                outcomes
-                    .iter()
-                    .all(|outcome| matches!(outcome, Err(PgDecisionError::NoCommand))),
-                "a text without a command is no decision"
+                result.rows_affected() == 0,
+                "a completed command affecting none"
             )?;
-        }
-        // A command that completes without rows is still a decision.
-        let empty = "SELECT 1 WHERE false";
-        let none = read()?
-            .fetch_optional(sqlx::query_scalar::<_, i32>(empty))
-            .await?;
-        require!(none.is_none(), "a completed command without rows")?;
-        let result = read()?.execute(sqlx::query(empty)).await?;
-        require!(
-            result.rows_affected() == 0,
-            "a completed command affecting none"
-        )?;
-        let missing = read()?
-            .fetch_one(sqlx::query_scalar::<_, i32>(empty))
-            .await
-            .err()
-            .ok_or("fetch_one returned a row from a command without rows")?;
-        require!(
-            matches!(&missing, PgDecisionError::Statement(failure)
+            let missing = read()?
+                .fetch_one(sqlx::query_scalar::<_, i32>(empty))
+                .await
+                .err()
+                .ok_or("fetch_one returned a row from a command without rows")?;
+            require!(
+                matches!(&missing, PgDecisionError::Statement(failure)
                 if matches!(failure.native(), sqlx::Error::RowNotFound)),
-            "fetch_one on a completed command without rows is RowNotFound, not NoCommand"
-        )?;
-        require!(database.pool().size() == 0, "nothing returned to the pool")?;
-        Ok(())
-    }
-    .await;
-    let closed = close(cleanup).await;
-    fixture.finish(combine(body, closed)).await
+                "fetch_one on a completed command without rows is RowNotFound, not NoCommand"
+            )?;
+            require!(database.pool().size() == 0, "nothing returned to the pool")?;
+            Ok(())
+        },
+    )
+    .await
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_runs_custom_result_types_on_new_connections() -> Result {
-    decision_case(async |schema, _, database| {
+    decision_case(profiled_on, async |schema, _, database| {
         let kind = schema.object("kind");
         schema
             .run(format!("CREATE TYPE {kind} AS ENUM ('ready')"))
@@ -231,7 +226,7 @@ async fn decision_read_runs_custom_result_types_on_new_connections() -> Result {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_connection() -> Result {
-    decision_case(async |schema, fixture, database| {
+    decision_case(profiled_on, async |schema, fixture, database| {
         // Two relations named flags with their columns in opposite orders: the
         // case schema's, which the profile's search path finds, and a
         // temporary one, which the preparing session's search path finds first.

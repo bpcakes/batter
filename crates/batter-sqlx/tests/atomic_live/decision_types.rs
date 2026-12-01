@@ -4,6 +4,7 @@
 //! has not cached. The read's named statement survives that lookup; an
 //! unnamed one would not.
 use super::{
+    decision_read::profiled_on,
     decision_schema::decision_case,
     support::{Fixture, Result, bounded, require},
 };
@@ -87,7 +88,7 @@ async fn control(fixture: &Fixture, schema: &str) -> Result<PgConnection> {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind() -> Result {
-    decision_case(async |schema, fixture, database| {
+    decision_case(profiled_on, async |schema, fixture, database| {
         let field = schema.object("decision_state");
         let composite = schema.object("decision_holder");
         schema
