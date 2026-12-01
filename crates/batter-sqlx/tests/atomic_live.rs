@@ -5,8 +5,6 @@
 mod cancellation;
 #[path = "atomic_live/commit.rs"]
 mod commit;
-#[path = "atomic_live/decision_fixtures.rs"]
-mod decision_fixtures;
 #[path = "atomic_live/decision_read.rs"]
 mod decision_read;
 #[path = "atomic_live/decision_schema.rs"]

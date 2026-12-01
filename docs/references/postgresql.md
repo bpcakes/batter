@@ -185,6 +185,16 @@ documentation before adding `PgDecisionRead`:
     transaction, the would-be inserter must wait to see if that transaction
     commits. If it rolls back then there is no conflict." The fixture's own
     cases hold a schema name that way, so that CREATE SCHEMA outlasts the bound.
+  - [Message severity levels](https://www.postgresql.org/docs/18/runtime-config-logging.html):
+    `ERROR` "Reports an error that caused the current command to abort",
+    `FATAL` "Reports an error that caused the current session to abort" and
+    `PANIC` "Reports an error that caused all database sessions to abort".
+    PostgreSQL 18 `src/backend/tcop/postgres.c` (`exec_simple_query`) closes
+    down the transaction of a query string's last statement "before reporting
+    command-complete". A missing CommandComplete therefore does not show that
+    nothing committed. Only an `ERROR` response leaves the fixture's connection
+    usable, or its schema known to be absent. Every other error leaves the
+    connection abandoned, or the schema's existence unknown.
 
 Executed against PostgreSQL 18.7: a two-command decision statement fails with
 SQLSTATE 42601, and an interrupted decision statement still waits on its server

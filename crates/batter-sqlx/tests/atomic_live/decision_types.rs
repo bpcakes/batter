@@ -4,10 +4,8 @@
 //! has not cached. The read's named statement survives that lookup; an
 //! unnamed one would not.
 use super::{
-    decision_read::{close, profiled_on},
-    decision_schema::{CaseSchema, caught},
-    fixture,
-    support::{Fixture, Result, bounded, combine, require},
+    decision_schema::decision_case,
+    support::{Fixture, Result, bounded, require},
 };
 use batter_core::operation::OperationOwner;
 use batter_sqlx::PgDecisionRead;
@@ -89,16 +87,9 @@ async fn control(fixture: &Fixture, schema: &str) -> Result<PgConnection> {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind() -> Result {
-    let fixture = fixture().await?;
-    let mut schema = CaseSchema::new(&fixture);
-    let field = schema.object("decision_state");
-    let composite = schema.object("decision_holder");
-    let (cleanup, database) = match profiled_on(&fixture, schema.name()) {
-        Ok(owned) => owned,
-        Err(error) => return fixture.finish(Err(error)).await,
-    };
-    let body = caught(async {
-        schema.create().await?;
+    decision_case(async |schema, fixture, database| {
+        let field = schema.object("decision_state");
+        let composite = schema.object("decision_holder");
         schema
             .run(format!(
                 "CREATE TYPE {field} AS ENUM ('ready'); CREATE TYPE {composite} AS (state {field})"
@@ -111,7 +102,7 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
         let select = "SELECT ($1).state::text";
         // Plain SQLx on a new connection with an unnamed statement: the lookup
         // between Parse and Bind destroys the statement before Bind.
-        let mut plain = control(&fixture, schema.name()).await?;
+        let mut plain = control(fixture, schema.name()).await?;
         let unnamed = bounded(
             sqlx::query_scalar::<_, String>(select)
                 .bind(holder)
@@ -134,7 +125,7 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
             composite: holder.composite,
             field: "decision_state",
         };
-        let mut plain = control(&fixture, schema.name()).await?;
+        let mut plain = control(fixture, schema.name()).await?;
         let survived = bounded(
             sqlx::query_scalar::<_, String>(select)
                 .bind(cached)
@@ -149,7 +140,7 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
         )?;
         // The read always names its statement, which survives that lookup.
         let owner = OperationOwner::new(Duration::from_secs(30))?;
-        let state = PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.nested")?
+        let state = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.nested")?
             .fetch_one(
                 sqlx::query_scalar::<_, String>(select)
                     .bind(holder)
@@ -163,10 +154,5 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
         require!(database.pool().size() == 0, "nothing returned to the pool")?;
         Ok(())
     })
-    .await;
-    let closed = close(cleanup).await;
-    let dropped = schema.remove().await;
-    fixture
-        .finish(combine(combine(body, closed), dropped))
-        .await
+    .await
 }

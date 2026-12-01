@@ -54,18 +54,28 @@ PostgreSQL 18 is the minimum supported server.
 - `tests/atomic_live/decision_schema.rs`: the schema each live decision case
   creates its objects in. Its name is `batter_decision_<UUID v4>`, generated in
   the test process. Nothing goes in `public`, and no name derives from a PID.
+  - Every schema case runs through one runner, `decision_case`. The runner
+    creates the schema and gives the body the schema, the fixture and a profiled
+    pool on that schema. Then, whatever the body did, it closes the pool, tears
+    the schema down and finishes the fixture. Creating and removing a schema are
+    private to that module and its child test module, so no case orders or skips
+    those steps.
   - Teardown is one `DROP SCHEMA <name> CASCADE`, with `IF EXISTS` only when the
     outcome of CREATE SCHEMA is unknown.
   - Statements run on one control connection within the shared local bound.
-    When the fixture gives up on one, the case fails with the budget error, and
-    the connection is never used again. It stays open, so its PID cannot be
+    The connection counts as abandoned from the moment a statement is sent until
+    the server answers it with success, or with an ERROR-severity refusal. So a
+    give-up, a call dropped before its answer, a FATAL response and a client-side
+    error each leave it abandoned, and a statement for an abandoned connection
+    is refused unsent. An abandoned connection stays open, so its PID cannot be
     reused, until teardown has terminated its backend and seen it gone. The
     backend is identified by the PID and start time recorded at connect.
   - Teardown drops the schema on a fresh connection. Every session the fixture
     opens sets the server timeouts a login may default to zero.
-  - One explicit state, matched exhaustively by teardown: not created, usable,
-    abandoned, or unknown. A panicking body becomes an error, so teardown
-    follows every body outcome.
+  - One explicit state, matched exhaustively by teardown. Either the schema was
+    not created (CREATE SCHEMA never sent, or refused with ERROR severity), or
+    the connection is open with phase unknown, usable or abandoned. A panicking
+    body becomes an error, so teardown follows every body outcome.
   - Boundary: the live suite runs in a disposable database that only the suite
     uses. A case never drops an object outside its own schema, except the
     dependents described next, and it attempts teardown on every path. It does
@@ -76,10 +86,13 @@ PostgreSQL 18 is the minimum supported server.
     its error is in the result, and the schema may remain.
   - Never drop by name outside the case's schema, and never reuse a connection
     the fixture gave up on.
-- `tests/atomic_live/decision_fixtures.rs`: that fixture's own live contract.
-  Teardown follows a failed or panicking body; abandoned statements that create
-  a schema or an object in it leave nothing behind; a teardown failure is kept
-  with the body's result.
+- `tests/atomic_live/decision_fixtures.rs`, a child module of
+  `decision_schema`: that fixture's own live contract.
+  - Teardown follows a failed or panicking body.
+  - An abandoned CREATE SCHEMA, or an abandoned statement in a created schema,
+    leaves nothing behind. This holds whether the fixture gave up on it, its
+    call was dropped, or the server ended the session.
+  - A teardown failure is kept with the body's result.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.
 

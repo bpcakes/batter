@@ -1,11 +1,11 @@
 //! Decision reads that create server objects: what committed, what never ran,
 //! statements whose result types a new connection does not know yet, and a
-//! statement prepared elsewhere. Each case creates its objects in a schema of
-//! its own (see `decision_schema`), and every observation inside a body is
-//! fallible, so teardown follows the body on every path.
+//! statement prepared elsewhere. Each case runs through `decision_case`, which
+//! gives it a schema of its own and tears that schema down after the body,
+//! whatever the body did; every observation inside a body is fallible.
 use super::{
-    decision_read::{close, code, profiled, profiled_on},
-    decision_schema::{CaseSchema, caught},
+    decision_read::{close, code, profiled},
+    decision_schema::decision_case,
     fixture,
     support::{Result, bounded, combine, require},
 };
@@ -21,15 +21,8 @@ const PID: &str = "SELECT pg_backend_pid()";
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_stale_rows() -> Result
 {
-    let mut fixture = fixture().await?;
-    let mut schema = CaseSchema::new(&fixture);
-    let table = schema.object("decided");
-    let (cleanup, database) = match profiled(&fixture) {
-        Ok(owned) => owned,
-        Err(error) => return fixture.finish(Err(error)).await,
-    };
-    let body = caught(async {
-        schema.create().await?;
+    decision_case(async |schema, fixture, database| {
+        let table = schema.object("decided");
         let columns = "(marker text PRIMARY KEY, backend integer NOT NULL)";
         schema
             .run(format!("CREATE TABLE {table} {columns}"))
@@ -68,7 +61,7 @@ async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_st
             "INSERT INTO {table} SELECT 'decided', pg_backend_pid() \
              WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE marker = 'stale')"
         );
-        let decided = PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.reset")?
+        let decided = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.reset")?
             .execute(sqlx::query(AssertSqlSafe(decide)))
             .await?;
         require!(
@@ -89,31 +82,19 @@ async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_st
         fixture.retired.push(stale);
         Ok(())
     })
-    .await;
-    let closed = close(cleanup).await;
-    let dropped = schema.remove().await;
-    fixture
-        .finish(combine(combine(body, closed), dropped))
-        .await
+    .await
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_refuses_two_commands_and_runs_neither() -> Result {
-    let mut fixture = fixture().await?;
-    let mut schema = CaseSchema::new(&fixture);
-    let table = schema.object("pair");
-    let (cleanup, database) = match profiled(&fixture) {
-        Ok(owned) => owned,
-        Err(error) => return fixture.finish(Err(error)).await,
-    };
-    let body = caught(async {
-        schema.create().await?;
+    decision_case(async |schema, fixture, database| {
+        let table = schema.object("pair");
         schema
             .run(format!("CREATE TABLE {table} (marker text PRIMARY KEY)"))
             .await?;
         let owner = OperationOwner::new(Duration::from_secs(30))?;
-        let read = || PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.two");
+        let read = || PgDecisionRead::within(database, owner.context(), BUDGET, "decision.two");
         let two =
             format!("INSERT INTO {table} VALUES ('first'); INSERT INTO {table} VALUES ('second')");
         let text = || AssertSqlSafe(two.clone());
@@ -154,12 +135,7 @@ async fn decision_read_refuses_two_commands_and_runs_neither() -> Result {
         require!(database.pool().size() == 0, "nothing returned to the pool")?;
         Ok(())
     })
-    .await;
-    let closed = close(cleanup).await;
-    let dropped = schema.remove().await;
-    fixture
-        .finish(combine(combine(body, closed), dropped))
-        .await
+    .await
 }
 
 #[tokio::test]
@@ -226,20 +202,13 @@ async fn decision_read_reports_a_text_without_a_command() -> Result {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_runs_custom_result_types_on_new_connections() -> Result {
-    let fixture = fixture().await?;
-    let mut schema = CaseSchema::new(&fixture);
-    let kind = schema.object("kind");
-    let (cleanup, database) = match profiled(&fixture) {
-        Ok(owned) => owned,
-        Err(error) => return fixture.finish(Err(error)).await,
-    };
-    let body = caught(async {
-        schema.create().await?;
+    decision_case(async |schema, _, database| {
+        let kind = schema.object("kind");
         schema
             .run(format!("CREATE TYPE {kind} AS ENUM ('ready')"))
             .await?;
         let owner = OperationOwner::new(Duration::from_secs(30))?;
-        let read = || PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.kind");
+        let read = || PgDecisionRead::within(database, owner.context(), BUDGET, "decision.kind");
         let select = format!("SELECT 'ready'::{kind} AS state");
         // Each read opens a new connection, whose SQLx type cache does not know
         // the enum: SQLx looks it up between Parse and Bind with simple queries,
@@ -254,29 +223,17 @@ async fn decision_read_runs_custom_result_types_on_new_connections() -> Result {
         require!(database.pool().size() == 0, "nothing returned to the pool")?;
         Ok(())
     })
-    .await;
-    let closed = close(cleanup).await;
-    let dropped = schema.remove().await;
-    fixture
-        .finish(combine(combine(body, closed), dropped))
-        .await
+    .await
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_connection() -> Result {
-    let fixture = fixture().await?;
-    let mut schema = CaseSchema::new(&fixture);
-    let flags = schema.object("flags");
-    let (cleanup, database) = match profiled_on(&fixture, schema.name()) {
-        Ok(owned) => owned,
-        Err(error) => return fixture.finish(Err(error)).await,
-    };
-    let body = caught(async {
-        schema.create().await?;
+    decision_case(async |schema, fixture, database| {
         // Two relations named flags with their columns in opposite orders: the
         // case schema's, which the profile's search path finds, and a
         // temporary one, which the preparing session's search path finds first.
+        let flags = schema.object("flags");
         let columns = "(approved boolean, blocked boolean)";
         schema
             .run(format!(
@@ -296,7 +253,7 @@ async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_conne
         drop(elsewhere);
         let owner = OperationOwner::new(Duration::from_secs(30))?;
         let approved =
-            PgDecisionRead::within(&database, owner.context(), BUDGET, "decision.prepared")?
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.prepared")?
                 .fetch_one(
                     statement
                         .query()
@@ -310,10 +267,5 @@ async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_conne
         require!(database.pool().size() == 0, "nothing returned to the pool")?;
         Ok(())
     })
-    .await;
-    let closed = close(cleanup).await;
-    let dropped = schema.remove().await;
-    fixture
-        .finish(combine(combine(body, closed), dropped))
-        .await
+    .await
 }

@@ -1,12 +1,18 @@
-//! The live decision cases' schema fixture (see `decision_schema`) tested on
-//! its own: teardown follows a body that fails or panics, an abandoned
-//! statement leaves nothing behind, and a teardown failure is kept with the
-//! body's result.
-use super::{
-    decision_schema::{ABANDONED, CaseSchema, PANICKED, UNTIMED, caught},
+//! The case schema fixture (the parent module) tested on its own:
+//! - teardown follows a body that fails or panics;
+//! - an abandoned CREATE SCHEMA, or an abandoned statement in a created schema,
+//!   leaves nothing behind, whether the fixture gave up on it or its call was
+//!   dropped;
+//! - a teardown failure is kept with the body's result.
+//!
+//! The runner covers the paths a case can reach. The schema's own steps are
+//! used directly only where a scenario must act between them.
+use super::{ABANDONED, CaseSchema, PANICKED, UNTIMED, caught, decision_case};
+use crate::{
     fixture,
-    support::{OBSERVE, Result, bounded, combine, require, retained},
+    support::{Fixture, OBSERVE, Result, bounded, combine, require, retained},
 };
+use batter_core::BoxError;
 use sqlx::{AssertSqlSafe, PgConnection};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -30,13 +36,18 @@ fn objects(schema: &CaseSchema) -> String {
     )
 }
 
-/// Wait until `check`, one boolean about `name`, holds.
-async fn observed(session: &mut PgConnection, check: &'static str, name: &str) -> Result {
+/// What an error keeps, or nothing for a success.
+fn causes(outcome: &Result) -> Vec<String> {
+    outcome.as_ref().err().map(retained).unwrap_or_default()
+}
+
+/// Wait until `check`, one boolean about `value`, holds.
+async fn observed(session: &mut PgConnection, check: &'static str, value: &str) -> Result {
     let deadline = Instant::now() + OBSERVE;
     loop {
         let holds: bool = bounded(
             sqlx::query_scalar(check)
-                .bind(name)
+                .bind(value)
                 .fetch_one(&mut *session),
         )
         .await??;
@@ -59,63 +70,64 @@ async fn gone(session: &mut PgConnection, names: &[String]) -> Result<bool> {
     Ok(none == Some(true))
 }
 
-#[tokio::test]
-#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn decision_fixtures_drop_the_schema_after_a_failed_or_panicking_body() -> Result {
+/// Finish a fresh fixture with `checked`: the schemas `names` are gone, and
+/// the cases' results kept exactly what they should.
+async fn concluded(names: &[String], checked: Result) -> Result {
     let mut fixture = fixture().await?;
-    let mut failing = CaseSchema::new(&fixture);
-    let mut panicking = CaseSchema::new(&fixture);
-    let names = [failing.name().to_owned(), panicking.name().to_owned()];
-    let failed = caught(async {
-        failing.create().await?;
-        failing.run(objects(&failing)).await?;
-        failing.run("SELECT 1 / 0".to_owned()).await
-    })
-    .await;
-    let panicked = caught(async {
-        panicking.create().await?;
-        panicking.run(objects(&panicking)).await?;
-        panic!("a case body panics on purpose");
-    })
-    .await;
-    let failed = combine(failed, failing.remove().await);
-    let panicked = combine(panicked, panicking.remove().await);
-    let checked = async {
-        let failed = failed.as_ref().err().map(retained).unwrap_or_default();
-        let panicked = panicked.as_ref().err().map(retained).unwrap_or_default();
+    let gone = async {
         require!(
-            failed == ["22012", "division by zero"],
-            "the failed body's error is kept, and teardown adds none"
-        )?;
-        require!(
-            panicked == [PANICKED],
-            "the panicking body's failure is kept, and teardown adds none"
-        )?;
-        require!(
-            gone(&mut fixture.observer, &names).await?,
-            "teardown dropped both schemas and everything in them"
+            gone(&mut fixture.observer, names).await?,
+            "teardown left no schema and nothing created in one"
         )
     }
     .await;
-    fixture.finish(checked).await
+    fixture.finish(combine(checked, gone)).await
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn decision_fixtures_leave_nothing_from_an_abandoned_statement() -> Result {
+async fn decision_fixtures_drop_the_schema_after_a_failed_or_panicking_body() -> Result {
+    let (mut failing, mut panicking) = (String::new(), String::new());
+    let failed = decision_case(async |schema, _, _| {
+        failing = schema.name().to_owned();
+        let created = objects(schema);
+        schema.run(created).await?;
+        schema.run("SELECT 1 / 0".to_owned()).await
+    })
+    .await;
+    let panicked = decision_case(async |schema, _, _| {
+        panicking = schema.name().to_owned();
+        let created = objects(schema);
+        schema.run(created).await?;
+        panic!("a case body panics on purpose");
+    })
+    .await;
+    let checked = require!(
+        causes(&failed) == ["22012", "division by zero"],
+        "the failed body's error is kept, and nothing else failed"
+    )
+    .and_then(|()| {
+        require!(
+            causes(&panicked) == [PANICKED],
+            "the panicking body's failure is kept, and nothing else failed"
+        )
+    });
+    concluded(&[failing, panicking], checked).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn decision_fixtures_leave_nothing_from_an_abandoned_create_schema() -> Result {
     let mut fixture = fixture().await?;
     let mut committed = CaseSchema::new(&fixture);
+    let mut cut = CaseSchema::new(&fixture);
     let mut never = CaseSchema::new(&fixture);
-    let mut abandoned = CaseSchema::new(&fixture);
-    let names = [committed.name(), never.name(), abandoned.name()].map(str::to_owned);
-    let late = abandoned.object("late");
-    // Sessions holding a schema's name in an open transaction. The one that
-    // stays is ended only after teardown.
+    let names = [committed.name(), cut.name(), never.name()].map(str::to_owned);
+    // Sessions holding each schema's name in an open transaction, so CREATE
+    // SCHEMA waits. The last is ended only after teardown.
     let mut holders = Vec::new();
     let body = caught(async {
-        // Each CREATE SCHEMA waits past the bound while another transaction
-        // holds its name.
-        for name in [committed.name(), never.name()] {
+        for name in &names {
             let mut holder = bounded(fixture.pool.acquire()).await??.detach();
             bounded(sqlx::raw_sql(UNTIMED).execute(&mut holder)).await??;
             let claim = format!("BEGIN; CREATE SCHEMA {name}");
@@ -124,60 +136,42 @@ async fn decision_fixtures_leave_nothing_from_an_abandoned_statement() -> Result
         }
         for schema in [&mut committed, &mut never] {
             let gave_up = schema.create().await;
-            let causes = gave_up.as_ref().err().map(retained).unwrap_or_default();
-            require!(causes == [EXPIRED], "the fixture gave up on CREATE SCHEMA")?;
+            require!(
+                causes(&gave_up) == [EXPIRED],
+                "the fixture gave up on CREATE SCHEMA"
+            )?;
         }
-        // One name is released, so its abandoned CREATE SCHEMA commits; the
-        // other's never does, and teardown ends it while it still waits.
-        let mut released = holders.remove(0);
-        bounded(sqlx::raw_sql("ROLLBACK").execute(&mut released)).await??;
-        drop(released);
+        // A create call dropped while its CREATE SCHEMA waits.
+        let waiting = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity \
+                       WHERE wait_event_type = 'Lock' AND query = $1)";
+        let statement = format!("CREATE SCHEMA {}", cut.name());
+        tokio::select! {
+            created = cut.create() => created.and(Err(BoxError::from(
+                "the create call returned while its CREATE SCHEMA should still wait",
+            )))?,
+            seen = observed(&mut fixture.observer, waiting, &statement) => seen?,
+        }
+        // Two names are released, so their abandoned CREATE SCHEMA statements
+        // commit; the third never does, and teardown ends it while it waits.
+        for mut released in holders.drain(..2) {
+            bounded(sqlx::raw_sql("ROLLBACK").execute(&mut released)).await??;
+        }
         let exists = "SELECT to_regnamespace($1) IS NOT NULL";
-        observed(&mut fixture.observer, exists, committed.name()).await?;
-        // A table created in the schema by a statement still running when the
-        // fixture gives up, which commits afterwards.
-        abandoned.create().await?;
-        let slow = format!("CREATE TABLE {late} (marker text); SELECT pg_sleep(2.5)");
-        let gave_up = abandoned.run(slow).await;
-        let causes = gave_up.as_ref().err().map(retained).unwrap_or_default();
-        require!(causes == [EXPIRED], "the fixture gave up on the statement")?;
-        let refused = abandoned.run("SELECT 1".to_owned()).await;
-        let causes = refused.as_ref().err().map(retained).unwrap_or_default();
-        require!(
-            causes == [ABANDONED],
-            "a connection the fixture gave up on is refused"
-        )?;
-        observed(
-            &mut fixture.observer,
-            "SELECT to_regclass($1) IS NOT NULL",
-            &late,
-        )
-        .await?;
-        // Its backend's last statement is still the abandoned one: the refused
-        // statement never reached it.
-        let last = "SELECT count(*) FROM pg_catalog.pg_stat_activity \
-                    WHERE state = 'idle' AND strpos(query, $1) > 0 AND pid <> pg_backend_pid()";
-        let idle: i64 = bounded(
-            sqlx::query_scalar(last)
-                .bind(&late)
-                .fetch_one(&mut fixture.observer),
-        )
-        .await??;
-        require!(
-            idle == 1,
-            "the abandoned connection ran nothing after the statement given up on"
-        )
+        for name in &names[..2] {
+            observed(&mut fixture.observer, exists, name).await?;
+        }
+        Ok(())
     })
     .await;
     let removed = combine(
-        combine(committed.remove().await, never.remove().await),
-        abandoned.remove().await,
+        combine(committed.remove().await, cut.remove().await),
+        never.remove().await,
     );
     drop(holders);
     let checked = async {
         require!(
             gone(&mut fixture.observer, &names).await?,
-            "teardown left no schema and nothing the abandoned statements created"
+            "teardown left no schema behind"
         )
     }
     .await;
@@ -186,33 +180,117 @@ async fn decision_fixtures_leave_nothing_from_an_abandoned_statement() -> Result
         .await
 }
 
+/// After the fixture abandoned `schema`'s connection: a further statement is
+/// refused unsent, the abandoned statement still commits `late`, and its
+/// backend's last statement stays the abandoned one.
+async fn abandoned_afterwards(
+    schema: &mut CaseSchema,
+    fixture: &mut Fixture,
+    late: &str,
+) -> Result {
+    let refused = schema.run("SELECT 1".to_owned()).await;
+    require!(
+        causes(&refused) == [ABANDONED],
+        "an abandoned connection is refused"
+    )?;
+    let exists = "SELECT to_regclass($1) IS NOT NULL";
+    observed(&mut fixture.observer, exists, late).await?;
+    let last = "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+                WHERE state = 'idle' AND strpos(query, $1) > 0 AND pid <> pg_backend_pid()";
+    let idle: i64 = bounded(
+        sqlx::query_scalar(last)
+            .bind(late)
+            .fetch_one(&mut fixture.observer),
+    )
+    .await??;
+    require!(
+        idle == 1,
+        "the abandoned connection ran nothing after the abandoned statement"
+    )
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn decision_fixtures_leave_nothing_from_an_abandoned_statement() -> Result {
+    let (mut given_up, mut cut, mut severed) = (String::new(), String::new(), String::new());
+    let running = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity \
+                   WHERE state = 'active' AND query = $1)";
+    // A statement still running when the fixture gives up on it.
+    let gave_up = decision_case(async |schema, fixture, _| {
+        given_up = schema.name().to_owned();
+        let late = schema.object("late");
+        let slow = format!("CREATE TABLE {late} (marker text); SELECT pg_sleep(2.5)");
+        let expired = schema.run(slow).await;
+        require!(
+            causes(&expired) == [EXPIRED],
+            "the fixture gave up on the statement"
+        )?;
+        abandoned_afterwards(schema, fixture, &late).await
+    })
+    .await;
+    // A statement whose call is dropped while the server runs it.
+    let dropped = decision_case(async |schema, fixture, _| {
+        cut = schema.name().to_owned();
+        let late = schema.object("late");
+        let slow = format!("CREATE TABLE {late} (marker text); SELECT pg_sleep(1)");
+        tokio::select! {
+            ran = schema.run(slow.clone()) => ran.and(Err(BoxError::from(
+                "the statement was answered before its call was dropped",
+            )))?,
+            seen = observed(&mut fixture.observer, running, &slow) => seen?,
+        }
+        abandoned_afterwards(schema, fixture, &late).await
+    })
+    .await;
+    // A statement whose session the server ends while it runs: an answer, but
+    // not a refusal that leaves the session usable.
+    let ended = decision_case(async |schema, fixture, _| {
+        severed = schema.name().to_owned();
+        let slow = format!(
+            "CREATE TABLE {} (marker text); SELECT pg_sleep(5)",
+            schema.object("late")
+        );
+        let terminate = "SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity \
+                         WHERE state = 'active' AND query = $1";
+        let (ran, terminated) = tokio::join!(schema.run(slow.clone()), async {
+            observed(&mut fixture.observer, running, &slow).await?;
+            let terminate = sqlx::query(terminate).bind(&slow);
+            bounded(terminate.execute(&mut fixture.observer)).await??;
+            Ok::<(), BoxError>(())
+        });
+        terminated?;
+        require!(
+            causes(&ran).first().map(String::as_str) == Some("57P01"),
+            "the server ended the session while the statement ran"
+        )?;
+        let refused = schema.run("SELECT 1".to_owned()).await;
+        require!(
+            causes(&refused) == [ABANDONED],
+            "a connection whose session ended is abandoned"
+        )
+    })
+    .await;
+    let answered = combine(combine(gave_up, dropped), ended);
+    concluded(&[given_up, cut, severed], answered).await
+}
+
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_fixtures_keep_a_teardown_failure_with_the_body_result() -> Result {
-    let mut fixture = fixture().await?;
-    let mut schema = CaseSchema::new(&fixture);
-    let name = schema.name().to_owned();
-    let body = caught(async {
-        schema.create().await?;
+    let mut name = String::new();
+    let outcome = decision_case(async |schema, _, _| {
+        name = schema.name().to_owned();
         // The body drops its schema itself, so teardown finds none to drop: it
         // adds IF EXISTS only for a schema whose creation is unknown.
-        schema.run(format!("DROP SCHEMA {name} CASCADE")).await?;
+        let dropped = format!("DROP SCHEMA {} CASCADE", schema.name());
+        schema.run(dropped).await?;
         schema.run("SELECT 1 / 0".to_owned()).await
     })
     .await;
-    let outcome = combine(body, schema.remove().await);
-    let causes = outcome.as_ref().err().map(retained).unwrap_or_default();
-    let checked = async {
-        require!(
-            matches!(causes.as_slice(), [body, _, teardown, _]
-                if body == "22012" && teardown == "3F000"),
-            "the teardown failure is kept after the body's error"
-        )?;
-        require!(
-            gone(&mut fixture.observer, &[name]).await?,
-            "nothing of the case remains"
-        )
-    }
-    .await;
-    fixture.finish(checked).await
+    let checked = require!(
+        matches!(causes(&outcome).as_slice(), [body, _, teardown, _]
+            if body == "22012" && teardown == "3F000"),
+        "the teardown failure is kept after the body's error"
+    );
+    concluded(&[name], checked).await
 }

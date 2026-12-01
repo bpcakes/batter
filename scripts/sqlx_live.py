@@ -35,6 +35,7 @@ TARGETS = {
         "decision_read_describes_a_statement_prepared_elsewhere_on_its_own_connection",
         "decision_fixtures_drop_the_schema_after_a_failed_or_panicking_body",
         "decision_read_resolves_types_nested_in_arguments_between_parse_and_bind",
+        "decision_fixtures_leave_nothing_from_an_abandoned_create_schema",
         "decision_fixtures_leave_nothing_from_an_abandoned_statement",
         "decision_fixtures_keep_a_teardown_failure_with_the_body_result",
         "native_query_macros_preserve_scope_modes_and_statement_counts",

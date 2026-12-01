@@ -1,26 +1,38 @@
-//! The schema a live decision case creates its objects in, and its teardown.
+//! The schema a live decision case creates its objects in, and the runner that
+//! owns its lifecycle.
 //!
-//! Each case creates one schema, named `batter_decision_<UUID v4>` in the test
-//! process, and creates every object it needs there, never in `public`.
-//! Teardown is one `DROP SCHEMA <name> CASCADE`. Inside a namespace that no
-//! other session knows, what CASCADE removes is the case's own objects and
-//! what PostgreSQL created with them.
+//! [`decision_case`] gives a case body a created schema, the fixture and a
+//! profiled pool whose search path is that schema. Whatever the body does,
+//! even if it panics, the runner then closes the pool, tears the schema down
+//! and finishes the fixture, combining every result. No case orders or skips
+//! those steps itself. Only the runner and the fixture's own cases, in the
+//! child module `decision_fixtures`, can create or remove a schema.
 //!
-//! The case's statements run on one control connection within the shared local
-//! bound. When the fixture gives up on one, the case fails with the budget
-//! error, and the connection is never used again. It stays open, so its
-//! backend's PID cannot be reused, until teardown has terminated that backend
-//! and seen it gone. The backend is identified by the PID and start time
-//! recorded at connect. Teardown then drops the schema on a fresh connection,
-//! so no late response is read, mistaken for another statement's or lost by a
-//! later step. Every session the fixture opens disables the server timeouts a
-//! login may set by default; only the local bound decides when it gives up.
+//! Each schema is named `batter_decision_<UUID v4>` in the test process, and a
+//! case creates every object there, never in `public`. Teardown is one `DROP
+//! SCHEMA <name> CASCADE`. Inside a namespace that no other session knows, what
+//! CASCADE removes is the case's own objects and what PostgreSQL created with
+//! them.
+//!
+//! Statements run on one control connection within the shared local bound.
+//! From the moment a statement is sent, the connection counts as abandoned
+//! until the server answers within the bound, with success or with an
+//! ERROR-severity refusal, after which the session continues. A statement the
+//! fixture gives up on, a call dropped before its answer, a FATAL response and
+//! a client-side error therefore all leave it abandoned. An abandoned
+//! connection is never used again. It stays open, so its backend's PID cannot
+//! be reused, until teardown has terminated that backend and seen it gone. The
+//! backend is identified by the PID and start time recorded at connect.
+//! Teardown then drops the schema on a fresh connection, so no late response is
+//! read, mistaken for another statement's or lost by a later step. Every
+//! session the fixture opens disables the server timeouts a login may set by
+//! default, so only the local bound decides when the fixture gives up.
 //!
 //! The boundary:
 //! - The live suite runs in a disposable database that only the suite uses.
 //! - A case never drops an object outside its own schema, except dependents
 //!   created as described in the next point, and it attempts teardown on every
-//!   path: teardown follows a body that fails or panics.
+//!   path.
 //! - It does not defend against a session that looks a case's schema up in the
 //!   catalogs and alters it or makes its own objects depend on it; CASCADE
 //!   drops such dependents wherever they are.
@@ -28,25 +40,35 @@
 //!   error. What the server reported afterwards is not collected.
 //! - If teardown itself fails, its error is in the result, and the schema may
 //!   remain in the disposable database.
-use super::support::{Fixture, OBSERVE, Result, bounded, combine, require};
+use super::{
+    decision_read::{close, profiled_on},
+    fixture,
+    support::{Fixture, OBSERVE, Result, bounded, combine, require},
+};
 use batter_core::BoxError;
+use batter_sqlx::PgProfiledPool;
 use futures_util::FutureExt;
-use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgConnectOptions};
+use sqlx::{
+    AssertSqlSafe, Connection, PgConnection,
+    postgres::{PgConnectOptions, PgDatabaseError, PgSeverity},
+};
 use std::{future::Future, panic::AssertUnwindSafe, time::Duration};
 use tokio::time::Instant;
 
+#[path = "decision_fixtures.rs"]
+mod decision_fixtures;
+
 /// Server timeouts a login may set by default, disabled on a session so that
-/// only the local bound ends a wait. A case sets them on its own long-held
-/// sessions too.
-pub(super) const UNTIMED: &str = "SET statement_timeout = 0; SET lock_timeout = 0; \
+/// only the local bound ends a wait.
+const UNTIMED: &str = "SET statement_timeout = 0; SET lock_timeout = 0; \
      SET idle_in_transaction_session_timeout = 0; SET transaction_timeout = 0; \
      SET idle_session_timeout = 0";
 
-/// The refusal of a statement on a connection the fixture gave up on.
-pub(super) const ABANDONED: &str = "the fixture gave up on a statement on the case's connection";
+/// The refusal of a statement on a connection the fixture abandoned.
+const ABANDONED: &str = "the fixture abandoned the case's connection";
 
 /// The error a panicking case body becomes; its payload is dropped unread.
-pub(super) const PANICKED: &str = "the case body panicked";
+const PANICKED: &str = "the case body panicked";
 
 /// A backend's PID and start time in microseconds: a later backend that
 /// reuses the PID has another start time.
@@ -57,6 +79,31 @@ const TERMINATE: &str = "SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_sta
 const PRESENT: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity \
      WHERE pid = $1 AND (extract(epoch FROM backend_start) * 1000000)::bigint = $2)";
 
+/// Run one live decision case. `body` gets a created schema, the fixture and a
+/// profiled pool whose search path is that schema. Afterwards, whatever the
+/// body did, the pool is closed, the schema torn down and the fixture
+/// finished, and every result is combined.
+pub(super) async fn decision_case(
+    body: impl AsyncFnOnce(&mut CaseSchema, &mut Fixture, &PgProfiledPool) -> Result,
+) -> Result {
+    let mut fixture = fixture().await?;
+    let mut schema = CaseSchema::new(&fixture);
+    let (cleanup, database) = match profiled_on(&fixture, &schema.name) {
+        Ok(owned) => owned,
+        Err(error) => return fixture.finish(Err(error)).await,
+    };
+    let body = caught(async {
+        schema.create().await?;
+        body(&mut schema, &mut fixture, &database).await
+    })
+    .await;
+    let closed = close(cleanup).await;
+    let removed = schema.remove().await;
+    fixture
+        .finish(combine(combine(body, closed), removed))
+        .await
+}
+
 /// The backend behind a control connection, as recorded at connect.
 #[derive(Clone, Copy)]
 struct Backend {
@@ -64,31 +111,33 @@ struct Backend {
     started: i64,
 }
 
-/// What the case has established about its schema and the connection its
-/// statements run on. An unknown schema with a usable connection cannot be
-/// represented: giving up on CREATE SCHEMA abandons the connection.
+/// What the case has established about its schema.
 enum State {
-    /// CREATE SCHEMA was never sent, or the server refused it: nothing exists
-    /// and no connection is held.
+    /// CREATE SCHEMA was never sent, or the server refused it with an
+    /// ERROR-severity response: nothing exists, and no connection is held.
     NotCreated,
-    /// The server acknowledged CREATE SCHEMA, and every statement since then
-    /// within the bound.
-    Usable {
+    /// The control connection is open, its backend recorded; `phase` says
+    /// what the server has answered on it.
+    Open {
         control: PgConnection,
         backend: Backend,
+        phase: Phase,
     },
-    /// The server acknowledged CREATE SCHEMA, but the fixture gave up on a
-    /// later statement. The connection is held open and never used again.
-    Abandoned {
-        control: PgConnection,
-        backend: Backend,
-    },
-    /// The fixture gave up on CREATE SCHEMA itself, so the schema may exist.
-    /// The connection is held open and never used again.
-    Unknown {
-        control: PgConnection,
-        backend: Backend,
-    },
+}
+
+/// What the server has answered on an open control connection.
+enum Phase {
+    /// CREATE SCHEMA was sent but neither acknowledged nor refused: it is in
+    /// flight, was given up on, its call was dropped, or another error ended
+    /// it. The schema may exist, and the connection is never used again.
+    Unknown,
+    /// The schema exists, and the server answered every statement since then
+    /// within the bound, with success or an ERROR-severity refusal.
+    Usable,
+    /// The schema exists, but a statement on the connection got no such
+    /// answer: it was given up on, its call was dropped first, or another
+    /// error ended it. The connection is never used again.
+    Abandoned,
 }
 
 /// What teardown knows about the schema's existence.
@@ -107,7 +156,7 @@ pub(super) struct CaseSchema {
 
 impl CaseSchema {
     /// A fresh random name. Nothing is sent before [`Self::create`].
-    pub(super) fn new(fixture: &Fixture) -> Self {
+    fn new(fixture: &Fixture) -> Self {
         Self {
             name: format!("batter_decision_{}", uuid::Uuid::new_v4().simple()),
             options: (*fixture.pool.connect_options()).clone(),
@@ -126,91 +175,125 @@ impl CaseSchema {
 
     /// Open the control connection, disable its server timeouts, record its
     /// backend and create the schema. A connection given up on before CREATE
-    /// SCHEMA is sent is dropped: nothing it ran can touch the schema.
-    pub(super) async fn create(&mut self) -> Result {
+    /// SCHEMA is sent is dropped: nothing it ran can touch the schema. Once
+    /// CREATE SCHEMA is sent, the connection lives in the state, and only the
+    /// server's acknowledgement or refusal settles the schema's existence.
+    async fn create(&mut self) -> Result {
         match self.state {
             State::NotCreated => {}
-            State::Usable { .. } | State::Abandoned { .. } | State::Unknown { .. } => {
-                return Err(local("the case schema was created already"));
-            }
+            State::Open { .. } => return Err(local("the case schema was created already")),
         }
         let mut control = bounded(PgConnection::connect_with(&self.options)).await??;
         bounded(sqlx::raw_sql(UNTIMED).execute(&mut control)).await??;
         let (pid, started): (i32, i64) =
             bounded(sqlx::query_as(IDENTITY).fetch_one(&mut control)).await??;
-        let backend = Backend { pid, started };
         let create = format!("CREATE SCHEMA {}", self.name);
-        match bounded(sqlx::raw_sql(AssertSqlSafe(create)).execute(&mut control)).await {
-            Ok(Ok(_)) => {
-                self.state = State::Usable { control, backend };
+        self.state = State::Open {
+            control,
+            backend: Backend { pid, started },
+            phase: Phase::Unknown,
+        };
+        let (control, phase) = self.open()?;
+        match bounded(sqlx::raw_sql(AssertSqlSafe(create)).execute(control)).await? {
+            Ok(_) => {
+                *phase = Phase::Usable;
                 Ok(())
             }
-            // Refused within the bound: nothing was created.
-            Ok(Err(refused)) => Err(refused.into()),
-            Err(budget) => {
-                self.state = State::Unknown { control, backend };
-                Err(budget)
+            Err(error) => {
+                // A refusal rolled CREATE SCHEMA back; any other error leaves
+                // the schema unknown, with the connection held.
+                if refused(&error) {
+                    self.state = State::NotCreated;
+                }
+                Err(error.into())
             }
         }
     }
 
-    /// Run `sql` on the control connection within the shared bound. Giving up
-    /// on it abandons the connection, and a statement for an abandoned one is
-    /// refused without using it.
+    /// Run `sql` on the control connection within the shared bound. Until the
+    /// server answers, the connection counts as abandoned, and a statement for
+    /// an abandoned connection is refused unsent.
     pub(super) async fn run(&mut self, sql: String) -> Result {
-        let control = match &mut self.state {
-            State::Usable { control, .. } => control,
-            State::NotCreated => return Err(local("the case schema was not created")),
-            State::Abandoned { .. } | State::Unknown { .. } => return Err(local(ABANDONED)),
-        };
-        match bounded(sqlx::raw_sql(AssertSqlSafe(sql)).execute(control)).await {
-            // Answered within the bound, success or not: still usable.
-            Ok(answered) => answered.map(|_| ()).map_err(Into::into),
-            Err(budget) => {
-                self.abandon();
-                Err(budget)
+        let (control, phase) = self.open()?;
+        match phase {
+            Phase::Usable => {}
+            Phase::Unknown | Phase::Abandoned => return Err(local(ABANDONED)),
+        }
+        *phase = Phase::Abandoned;
+        match bounded(sqlx::raw_sql(AssertSqlSafe(sql)).execute(control)).await? {
+            Ok(_) => {
+                *phase = Phase::Usable;
+                Ok(())
+            }
+            Err(error) => {
+                // After a refusal the session continues; after any other
+                // error part of the answer may remain unread.
+                if refused(&error) {
+                    *phase = Phase::Usable;
+                }
+                Err(error.into())
             }
         }
     }
 
-    fn abandon(&mut self) {
-        self.state = match std::mem::replace(&mut self.state, State::NotCreated) {
-            State::Usable { control, backend } => State::Abandoned { control, backend },
-            unchanged @ (State::NotCreated | State::Abandoned { .. } | State::Unknown { .. }) => {
-                unchanged
-            }
-        };
+    /// The open control connection and what the server has answered on it.
+    fn open(&mut self) -> Result<(&mut PgConnection, &mut Phase)> {
+        match &mut self.state {
+            State::Open { control, phase, .. } => Ok((control, phase)),
+            State::NotCreated => Err(local("the case schema was not created")),
+        }
     }
 
-    /// Tear the case down by its state: close or keep the control connection,
-    /// and drop the schema on a fresh connection once that backend is gone.
-    pub(super) async fn remove(self) -> Result {
+    /// Tear the case down by its state: close a usable connection, or keep an
+    /// abandoned one open, and drop the schema on a fresh connection once the
+    /// control's backend is gone.
+    async fn remove(self) -> Result {
         let Self {
             name,
             options,
             state,
         } = self;
-        match state {
-            State::NotCreated => Ok(()),
-            State::Usable { control, backend } => {
+        let (control, backend, phase) = match state {
+            State::NotCreated => return Ok(()),
+            State::Open {
+                control,
+                backend,
+                phase,
+            } => (control, backend, phase),
+        };
+        match phase {
+            Phase::Usable => {
                 let closed = bounded(control.close())
                     .await
                     .and_then(|closed| closed.map_err(Into::into));
                 let dropped = teardown(&options, &name, backend, Existence::Acknowledged).await;
                 combine(closed, dropped)
             }
-            State::Abandoned { control, backend } => {
+            Phase::Abandoned => {
                 let dropped = teardown(&options, &name, backend, Existence::Acknowledged).await;
                 // Released only now that its backend has been seen gone.
                 drop(control);
                 dropped
             }
-            State::Unknown { control, backend } => {
+            Phase::Unknown => {
                 let dropped = teardown(&options, &name, backend, Existence::Possible).await;
                 drop(control);
                 dropped
             }
         }
+    }
+}
+
+/// Whether the server refused the statement with an error response, which
+/// rolls it back and keeps the session. The end of the session, an error
+/// read from no complete answer, or any client-side failure leaves the
+/// statement's outcome unknown.
+fn refused(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Database(response) => response
+            .try_downcast_ref::<PgDatabaseError>()
+            .is_some_and(|response| matches!(response.severity(), PgSeverity::Error)),
+        _ => false,
     }
 }
 
@@ -268,7 +351,7 @@ async fn ended(session: &mut PgConnection, backend: Backend) -> Result {
 
 /// Run a case body; a panic becomes [`PANICKED`], so teardown still follows.
 /// The payload is dropped unread: it could hold a native query.
-pub(super) async fn caught(body: impl Future<Output = Result>) -> Result {
+async fn caught(body: impl Future<Output = Result>) -> Result {
     match AssertUnwindSafe(body).catch_unwind().await {
         Ok(outcome) => outcome,
         Err(_) => Err(local(PANICKED)),

@@ -205,11 +205,12 @@ without a command, custom result types on new connections and a statement
 prepared under another search path, are in
 `tests/atomic_live/decision_{read,table}.rs`; a type declared by name nested in
 a composite argument, which SQLx looks up between Parse and Bind, is in
-`tests/atomic_live/decision_types.rs`. Each of these cases creates its objects
-in a schema of its own, named at random in the test process and dropped with
-`DROP SCHEMA ... CASCADE` (`tests/atomic_live/decision_schema.rs`, which states
-the fixture's boundary). That fixture's own contract is tested in
-`tests/atomic_live/decision_fixtures.rs`.
+`tests/atomic_live/decision_types.rs`. Each of these cases runs through one
+runner, `decision_case` in `tests/atomic_live/decision_schema.rs`, which gives
+it a schema of its own, named at random in the test process, and tears the
+schema down with `DROP SCHEMA ... CASCADE` after the body, whatever the body
+did. That module states the fixture's boundary, and its child module
+`tests/atomic_live/decision_fixtures.rs` tests the fixture's own contract.
 
 ### Future size and composition depth
 
@@ -837,7 +838,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 76-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 77-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.
