@@ -15,7 +15,7 @@ completion or socket closure.
 Resolved Axum 0.8.9 spawns connection tasks. Its graceful serving future waits
 for connection-completion receivers to drop, but aborting that future does not
 join those connections. Its returned `io::Result` is not a connection-error
-aggregate. See [versioned primary sources](../references.md#http11-transport-ownership-reviewed-2026-09-10).
+aggregate.
 
 ## Decision
 
@@ -34,8 +34,7 @@ closure could otherwise satisfy every admission test.
 Cooperative handler/body release follows a native connection-task graceful
 milestone and a bounded held-work checkpoint. The shared observation helper
 requires a current-thread runtime and the resolved Axum 0.8.9 trace/call ordering;
-producer and accept-loop events cannot substitute. See [testing](../testing.md)
-and follow-up `batter-mhp` for the repaired synchronization and mutation evidence.
+producer and accept-loop events cannot substitute.
 
 The measured HTTP/1.1 behaviors are:
 
