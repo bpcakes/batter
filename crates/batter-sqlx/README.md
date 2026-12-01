@@ -205,7 +205,8 @@ without a command, custom result types on new connections and a statement
 prepared under another search path, are in
 `tests/atomic_live/decision_{read,table}.rs`; a type declared by name nested in
 a composite argument, which SQLx looks up between Parse and Bind, is in
-`tests/atomic_live/decision_types.rs`.
+`tests/atomic_live/decision_types.rs`; the fixtures' own ownership contract is
+tested in `tests/atomic_live/decision_fixtures.rs`.
 
 ### Future size and composition depth
 
@@ -833,7 +834,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 75-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 76-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.

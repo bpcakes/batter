@@ -40,7 +40,9 @@ contracts, capability facts and validation history.
   and a crafted one can add commands on the decision connection.
   An ordinary query or DML statement autocommits; `BEGIN`, `START
   TRANSACTION`, `CALL` and `DO` are application misuse that the read cannot
-  observe. Additive: no existing item changes.
+  observe, because SQLx 0.9 exposes no await-free server transaction status
+  and asking with another statement would await after the result. Additive:
+  no existing item changes.
 - **Breaking:** `batter-sqlx` turns on SQLx's `offline` feature
   (`batter-0naj.3`), because the decision read implements `sqlx::Executor`,
   whose `describe` method SQLx declares only with that feature. It depends on

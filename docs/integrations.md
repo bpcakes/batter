@@ -503,7 +503,8 @@ as built: one whose arguments were taken through `sqlx::Execute` is refused as
 `PgDecisionError::ArgumentsTaken`, since SQLx would run its text through the
 simple protocol. Pass an ordinary query or DML statement, not `BEGIN`,
 `START TRANSACTION`, `CALL` or `DO`, whose transaction effects the read cannot
-observe. Keep the type metadata of bound values trusted (type names, a
+observe: SQLx 0.9 exposes no await-free server transaction status, and asking
+with another statement would await after the result. Keep the type metadata of bound values trusted (type names, a
 deserialized `PgTypeInfo`, a custom `Encode::produces`). SQLx 0.9 interpolates
 array element type names unescaped into the lookups by name it runs as simple
 queries, before Parse for an argument's own type and between Parse and Bind for

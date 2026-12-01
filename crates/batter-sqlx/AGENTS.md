@@ -51,21 +51,26 @@ PostgreSQL 18 is the minimum supported server.
   supply the server evidence for the reset. The transcripts bind no type
   declared by name; `tests/atomic_live/decision_types.rs` shows SQLx looking one
   up between Parse and Bind when it is nested in a composite argument.
+- `tests/atomic_live/decision_fixtures.rs`: the ownership ledger's own live
+  contract (replacements, attached dependents, late outcomes, kept errors).
 - `tests/atomic_live/decision_objects.rs`: the live decision cases' ownership
   ledger. A fresh nonce is each object's identity from creation to removal: an
   object is owned only when `CREATE <kind> <name>` and a nonce COMMENT commit
   together (or a nonce carrier exists once the observer's pending responses
   have arrived), and an attempt whose outcome cannot be established stays
-  `Unresolved` with its nonce. When ownership is first observed the attempt
-  records its drop set (the carrier and its automatic, internal and partition
-  dependents in `pg_depend`), because RESTRICT does not refuse those. Removal,
-  in reverse order, finds the object that carries the nonce wherever it now is,
-  renames it to a fresh name, verifies its identity and its unchanged drop set
-  and drops it with RESTRICT in one transaction, so neither a replacement that
-  took a name the case used nor an object attached to the carrier is ever
-  dropped. A removal's error is always kept, even when the drop took effect
-  late; a nonce check only decides whether the attempt stays recorded. Never
-  drop by name.
+  `Unresolved` with its nonce. The CREATE's own transaction writes the nonce
+  and the object's drop set (the object and its automatic, internal and
+  partition dependents in `pg_depend`, which RESTRICT does not refuse) into the
+  object's comment, and every later decision reads that evidence by nonce;
+  none adopts a later observation. Removal pins the observer to READ COMMITTED,
+  then, in reverse order and in one transaction per object, finds the object
+  that carries the nonce wherever it now is, renames it to a fresh name,
+  verifies its identity and its recorded drop set and drops it with RESTRICT.
+  A replacement that took a name the case used and a separately created object
+  attached to the carrier are never dropped. A removal's error is always kept,
+  even when the drop took effect late. The guarantee covers objects with their
+  own identity; parts and properties of a case's own objects (columns, enum
+  labels, privileges, comments, options) go with them. Never drop by name.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.
 

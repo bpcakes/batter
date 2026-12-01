@@ -1,37 +1,42 @@
 //! Server objects the decision live cases create, and the proof that a case
 //! created them.
 //!
-//! A fresh nonce is each object's identity, from creation to removal. Each
-//! attempt runs `CREATE <kind> <name>`, the case's definition and a COMMENT
-//! carrying the nonce in one implicit transaction. The CREATE comes first, so
-//! the COMMENT can only mark an object that statement created: a colliding
-//! object fails the CREATE and never carries the nonce.
+//! The evidence lives with the object. Each attempt runs `CREATE <kind>
+//! <name>`, the case's definition and, in the same implicit transaction, a
+//! COMMENT holding a fresh nonce and the object's drop set: the objects a DROP
+//! of it removes without asking, which are the object and, recursively, its
+//! automatic, internal and partition dependents in pg_depend. The CREATE comes
+//! first, so the COMMENT can only mark an object that statement created; a
+//! colliding object fails the CREATE and never carries the nonce.
 //!
 //! An attempt is owned on its acknowledgement. After any error, a late
 //! acknowledgement included, it is owned when an object carrying its nonce
 //! exists once every response still pending on the observer has arrived, and
-//! it stays unresolved when even that check fails. When ownership is first
-//! observed, the attempt records its drop set: the objects a DROP of the
-//! carrier removes without asking, which are the carrier and, recursively, its
-//! automatic, internal and partition dependents. RESTRICT refuses only normal
-//! dependents, so another session's attachments (an OWNED BY sequence, an
-//! index, a trigger, a policy) would otherwise vanish with it.
+//! it stays unresolved when even that check fails. Every decision reads the
+//! evidence the CREATE recorded and never adopts a later observation.
 //!
-//! Removal looks only for the object that carries the nonce, wherever it now
-//! is. In one transaction it renames that object to a fresh name, verifies
-//! that the renamed object is the carrier and that its drop set is still the
-//! recorded one, and drops it with RESTRICT, never CASCADE or IF EXISTS. A
-//! replacement that merely took a name the case used is never dropped, and any
-//! refusal rolls the rename back. A removal's error is always kept. The
-//! carrier is then looked up again: an attempt whose carrier is gone is
-//! forgotten, one whose carrier still exists stays owned, and one whose check
-//! fails stays unresolved.
+//! Removal pins the observer to READ COMMITTED, then looks only for the object
+//! that carries the nonce, wherever it now is. In one transaction it renames
+//! that object to a fresh name, verifies that the renamed object is the
+//! carrier and that its drop set is still the one recorded with it, and drops
+//! it with RESTRICT, never CASCADE or IF EXISTS. RESTRICT refuses only normal
+//! dependents, so the comparison is what keeps a separately created object
+//! attached to the carrier (an OWNED BY sequence, an index, a trigger, a
+//! policy) from vanishing with it. A replacement that merely took a name the
+//! case used is never dropped either, and any refusal rolls the rename back. A
+//! removal's error is always kept; the carrier is then looked up again: an
+//! attempt whose carrier is gone is forgotten, one whose carrier still exists
+//! stays owned, and one whose check fails stays unresolved.
+//!
+//! The guarantee covers objects with their own identity. Parts and properties
+//! of an object the case created (its columns, enum labels, privileges,
+//! comments or options) belong to that object and go with it; the disposable
+//! database runs only the live suite, and no case alters another's objects.
 //!
 //! Every statement waits for responses still pending from an earlier one, so a
 //! late error is never mistaken for the next statement's.
-use super::support::{Result, bounded, combine, require};
-use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
-use std::time::Duration;
+use super::support::{Result, bounded, combine};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 /// Run `sql` on the observer within the shared bound, once nothing an earlier
 /// statement left pending remains.
@@ -84,6 +89,15 @@ impl Kind {
         }
     }
 
+    /// SQL for the identifier of the object of this kind called `name`.
+    fn identifier(self, name: &str) -> String {
+        match self {
+            Self::Table | Self::View | Self::Sequence => format!("'{name}'::regclass::oid"),
+            Self::Type => format!("'{name}'::regtype::oid"),
+            Self::Schema => format!("'{name}'::regnamespace::oid"),
+        }
+    }
+
     /// SQL naming the object with identifier `target` as it is called now.
     fn current(self) -> &'static str {
         match self {
@@ -129,29 +143,36 @@ struct Attempt {
     state: State,
 }
 
-/// What the case has established about an attempt's object.
-#[derive(Clone, PartialEq, Eq)]
+/// What the case has established about an attempt's object. The drop set is
+/// not held here: it lives with the object, recorded by its CREATE.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// An object carrying the nonce existed, and dropping it would remove
-    /// exactly these objects, as first observed.
-    Owned { removes: Vec<String> },
+    /// An object carrying the nonce existed when last checked.
+    Owned,
     /// The outcome was not observed: an object carrying the nonce may exist.
     Unresolved,
 }
 
-/// SQL for the object of `catalog` that carries `nonce`, NULL when none does.
+/// Whether an object carrying a nonce exists.
+enum Carrier {
+    Exists,
+    Absent,
+}
+
+/// SQL for the object of `catalog` whose comment starts with `nonce`, NULL
+/// when there is none.
 fn carrier_of(catalog: &str, nonce: &str) -> String {
     format!(
         "(SELECT d.objoid FROM pg_catalog.pg_description d \
          WHERE d.classoid = 'pg_catalog.{catalog}'::regclass AND d.objsubid = 0 \
-         AND d.description = '{nonce}')"
+         AND split_part(d.description, ' ', 1) = '{nonce}')"
     )
 }
 
 /// SQL evaluating to the sorted names of every object that dropping `root`
 /// (an object identifier expression in `catalog`) removes without asking: the
 /// object itself and, recursively, its automatic, internal and partition
-/// dependents in pg_depend. NULL when `root` is NULL.
+/// dependents in pg_depend.
 fn drop_set(catalog: &str, root: &str) -> String {
     format!(
         "(WITH RECURSIVE removed(classid, objid) AS ( \
@@ -170,36 +191,36 @@ fn drop_set(catalog: &str, root: &str) -> String {
 
 impl Attempt {
     /// One transaction that drops the object carrying this attempt's nonce,
-    /// wherever it is, and only that object. It renames the carrier to a fresh
-    /// name, verifies that the renamed object is the carrier and that dropping
-    /// it removes exactly `removes`, then drops it with RESTRICT; anything else
-    /// rolls the rename back.
-    fn removal(&self, removes: &[String]) -> String {
+    /// wherever it is, and only that object. It reads the drop set recorded
+    /// with the object, renames the carrier to a fresh name, verifies that the
+    /// renamed object is the carrier and that its drop set is unchanged, then
+    /// drops it with RESTRICT; anything else rolls the rename back.
+    fn removal(&self) -> String {
         let kind = self.object.kind;
         let (keyword, catalog) = (kind.keyword(), kind.catalog());
         let (current, name) = (kind.current(), kind.name());
         let (nonce, fresh) = (&self.nonce, fresh_name());
         let carrier = carrier_of(catalog, nonce);
         let present = drop_set(catalog, "target");
-        let expected = removes
-            .iter()
-            .map(|entry| format!("'{entry}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
         format!(
             "DO $removal$
-            DECLARE target oid;
+            DECLARE
+                target oid;
+                recorded text[];
             BEGIN
                 target := {carrier};
                 IF target IS NULL THEN
                     RETURN;
                 END IF;
+                recorded := string_to_array(
+                    split_part(obj_description(target, '{catalog}'), ' ', 2), ',');
                 EXECUTE format('ALTER {keyword} %s RENAME TO %I', {current}, '{fresh}');
                 IF {name} IS DISTINCT FROM '{fresh}'
-                    OR obj_description(target, '{catalog}') IS DISTINCT FROM '{nonce}' THEN
+                    OR split_part(obj_description(target, '{catalog}'), ' ', 1)
+                        IS DISTINCT FROM '{nonce}' THEN
                     RAISE EXCEPTION 'the renamed object does not carry the attempt''s nonce';
                 END IF;
-                IF {present} IS DISTINCT FROM ARRAY[{expected}]::text[] THEN
+                IF {present} IS DISTINCT FROM recorded THEN
                     RAISE EXCEPTION 'dropping it would also remove objects the case did not create';
                 END IF;
                 EXECUTE format('DROP {keyword} %s RESTRICT', {current});
@@ -227,21 +248,23 @@ impl Created {
 
     /// The case owns the object it created under `name`.
     pub(super) fn owns(&self, name: &str) -> bool {
-        self.attempts.iter().any(|attempt| {
-            attempt.object.name == name && matches!(attempt.state, State::Owned { .. })
-        })
+        self.recorded(name, State::Owned)
     }
 
     /// An attempt on `name` is recorded, but its outcome is not yet known.
     pub(super) fn unresolved(&self, name: &str) -> bool {
-        self.attempts
-            .iter()
-            .any(|attempt| attempt.object.name == name && attempt.state == State::Unresolved)
+        self.recorded(name, State::Unresolved)
     }
 
-    /// Run `CREATE <kind> <name> <definition>`, marked with a fresh nonce and
-    /// with its drop set recorded in the same implicit transaction, and record
-    /// what the attempt proved.
+    fn recorded(&self, name: &str, state: State) -> bool {
+        self.attempts
+            .iter()
+            .any(|attempt| attempt.object.name == name && attempt.state == state)
+    }
+
+    /// Run `CREATE <kind> <name> <definition>` and, in the same implicit
+    /// transaction, record a fresh nonce and the new object's drop set in its
+    /// comment; then record what the attempt proved.
     pub(super) async fn create(
         &mut self,
         observer: &mut PgConnection,
@@ -249,31 +272,31 @@ impl Created {
         definition: &str,
     ) -> Result {
         let nonce = format!("batter-decision-fixture-{}", uuid::Uuid::new_v4());
-        let (keyword, name) = (object.kind.keyword(), &object.name);
-        let removes = drop_set(
-            object.kind.catalog(),
-            &carrier_of(object.kind.catalog(), &nonce),
-        );
+        let kind = object.kind;
+        let (keyword, name) = (kind.keyword(), &object.name);
+        let removes = drop_set(kind.catalog(), &kind.identifier(name));
         let marked = format!(
-            "CREATE {keyword} {name} {definition}; \
-             COMMENT ON {keyword} {name} IS '{nonce}'; SELECT {removes}"
+            "CREATE {keyword} {name} {definition};
+            DO $evidence$
+            BEGIN
+                EXECUTE format('COMMENT ON {keyword} {name} IS %L',
+                    '{nonce} ' || array_to_string({removes}, ','));
+            END
+            $evidence$"
         );
-        let created = match fetch_set(observer, marked).await {
-            Ok(Some(removes)) => {
-                self.attempts.push(Attempt {
-                    object,
-                    nonce,
-                    state: State::Owned { removes },
-                });
-                return Ok(());
-            }
-            Ok(None) => Err("the created object does not carry its nonce".into()),
-            Err(error) => Err(error),
-        };
+        let created = run(observer, marked).await;
+        if created.is_ok() {
+            self.attempts.push(Attempt {
+                object,
+                nonce,
+                state: State::Owned,
+            });
+            return created;
+        }
         // The CREATE may have committed after the bound gave up on it.
-        let (state, checked) = match carrier(observer, object.kind, &nonce).await {
-            Ok(Some(removes)) => (State::Owned { removes }, Ok(())),
-            Ok(None) => return created,
+        let (state, checked) = match carrier(observer, kind, &nonce).await {
+            Ok(Carrier::Exists) => (State::Owned, Ok(())),
+            Ok(Carrier::Absent) => return created,
             Err(error) => (State::Unresolved, Err(error)),
         };
         self.attempts.push(Attempt {
@@ -284,39 +307,29 @@ impl Created {
         combine(created, checked)
     }
 
-    /// Remove every recorded attempt's object in reverse order of creation.
-    /// An unresolved attempt is first checked by its nonce, which records the
-    /// drop set it first observes. A removal's error is always kept; a nonce
-    /// check then decides the attempt: forgotten when no carrier is left, owned
-    /// when its carrier exists, unresolved when the check fails.
+    /// Remove every recorded attempt's object in reverse order of creation,
+    /// each by the evidence recorded with it. A removal's error is always
+    /// kept; a nonce check then decides the attempt: forgotten when no carrier
+    /// is left, owned when its carrier exists, unresolved when the check fails.
     pub(super) async fn remove(&mut self, observer: &mut PgConnection) -> Result {
+        // The drop set is compared after the rename's lock wait; a REPEATABLE
+        // READ snapshot taken before that wait could hide an attachment that
+        // DROP's own catalog scan would then remove.
+        let pinned = "SET default_transaction_isolation TO 'read committed'";
+        run(observer, pinned.to_owned()).await?;
         let mut outcome = Ok(());
         let mut retained = Vec::new();
         while let Some(mut attempt) = self.attempts.pop() {
-            let kind = attempt.object.kind;
-            let removes = match &attempt.state {
-                State::Owned { removes } => removes.clone(),
-                State::Unresolved => match carrier(observer, kind, &attempt.nonce).await {
-                    Ok(Some(removes)) => removes,
-                    // Nothing carries the nonce: the CREATE never committed.
-                    Ok(None) => continue,
-                    Err(error) => {
-                        outcome = combine(outcome, Err(error));
-                        retained.push(attempt);
-                        continue;
-                    }
-                },
-            };
-            let Err(error) = run(observer, attempt.removal(&removes)).await else {
+            let Err(error) = run(observer, attempt.removal()).await else {
                 continue;
             };
             outcome = combine(outcome, Err(error));
-            match carrier(observer, kind, &attempt.nonce).await {
-                // The removal took effect after the bound gave up on it; its
-                // error is kept all the same.
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    attempt.state = State::Owned { removes };
+            match carrier(observer, attempt.object.kind, &attempt.nonce).await {
+                // Gone: the removal took effect late, or the CREATE never
+                // committed. The error is kept all the same.
+                Ok(Carrier::Absent) => {}
+                Ok(Carrier::Exists) => {
+                    attempt.state = State::Owned;
                     retained.push(attempt);
                 }
                 Err(check) => {
@@ -332,68 +345,17 @@ impl Created {
     }
 }
 
-/// The drop set of the object of `kind` that carries `nonce`, or `None` when
-/// no object does, read once every response still pending on the observer
-/// has arrived, so an earlier attempt's transaction has ended.
-async fn carrier(
-    observer: &mut PgConnection,
-    kind: Kind,
-    nonce: &str,
-) -> Result<Option<Vec<String>>> {
-    let catalog = kind.catalog();
-    fetch_set(
-        observer,
-        format!("SELECT {}", drop_set(catalog, &carrier_of(catalog, nonce))),
-    )
-    .await
-}
-
-/// Run `sql`, whose last statement selects one drop set, on the observer
-/// within the shared bound, once nothing an earlier statement left pending
-/// remains.
-async fn fetch_set(observer: &mut PgConnection, sql: String) -> Result<Option<Vec<String>>> {
+/// Whether an object of `kind` carries `nonce`, read once every response still
+/// pending on the observer has arrived, so an earlier attempt's transaction
+/// has ended.
+async fn carrier(observer: &mut PgConnection, kind: Kind, nonce: &str) -> Result<Carrier> {
     settle(observer).await?;
-    let rows = bounded(sqlx::raw_sql(AssertSqlSafe(sql)).fetch_all(&mut *observer)).await??;
-    let row = rows.last().ok_or("the drop set query returned no row")?;
-    Ok(row.try_get::<Option<Vec<String>>, _>(0)?)
-}
-
-#[tokio::test]
-#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn decision_fixtures_keep_the_error_of_a_drop_completed_late() -> Result {
-    let mut fixture = super::fixture().await?;
-    let held = format!("public.batter_decision_held_{}", fixture.key);
-    let mut created = Created::default();
-    let body = async {
-        let object = Object::new(Kind::Table, &held);
-        created
-            .create(&mut fixture.observer, object, "(marker text)")
-            .await?;
-        // Another session holds a lock on the table past the bound, then
-        // releases it: the drop completes late.
-        let mut holder = bounded(fixture.pool.acquire()).await??.detach();
-        let lock = format!("BEGIN; LOCK TABLE {held} IN ACCESS SHARE MODE");
-        bounded(sqlx::raw_sql(AssertSqlSafe(lock)).execute(&mut holder)).await??;
-        let release = async {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            bounded(sqlx::raw_sql("COMMIT").execute(&mut holder)).await
-        };
-        let (late, released) = tokio::join!(created.remove(&mut fixture.observer), release);
-        released??;
-        drop(holder);
-        let gone: bool = bounded(
-            sqlx::query_scalar("SELECT to_regclass($1) IS NULL")
-                .bind(&held)
-                .fetch_one(&mut fixture.observer),
-        )
-        .await??;
-        require!(
-            late.is_err() && created.is_empty() && gone,
-            "a drop completed after the bound is forgotten and its timeout is kept"
-        )?;
-        Ok(())
-    }
-    .await;
-    let removed = created.remove(&mut fixture.observer).await;
-    fixture.finish(combine(body, removed)).await
+    let check = format!("SELECT {} IS NOT NULL", carrier_of(kind.catalog(), nonce));
+    let exists: bool =
+        bounded(sqlx::query_scalar(AssertSqlSafe(check)).fetch_one(&mut *observer)).await??;
+    Ok(if exists {
+        Carrier::Exists
+    } else {
+        Carrier::Absent
+    })
 }

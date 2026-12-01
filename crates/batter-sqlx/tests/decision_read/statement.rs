@@ -2,7 +2,7 @@
 //! a result counts, and when the clock wins.
 use super::{
     End, Frontend, Interruption, OperationOwner, Peer, PgDecisionError, PgDecisionRead,
-    PgDecisionStage, PgProfiledPool, PgRow, Row, Script, VALIDATION, drive_until, interrupted,
+    PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, VALIDATION, drive_until, interrupted,
     query, read, retired_after_statement, sent_statement, statement,
 };
 use sqlx::{
@@ -254,6 +254,32 @@ async fn an_error_after_the_row_is_the_outcome() {
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let mut pending = pin!(read(&database, owner.context()).fetch_optional(query()));
+    drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
+    let early = tokio::time::timeout(Duration::from_millis(50), pending.as_mut()).await;
+    assert!(early.is_err(), "returned before acknowledgement: {early:?}");
+    peer.release();
+    let error = pending.await.unwrap_err();
+    let code = match &error {
+        PgDecisionError::Statement(failure) => failure
+            .native()
+            .as_database_error()
+            .and_then(|error| error.code().map(|code| code.into_owned())),
+        _ => None,
+    };
+    assert_eq!(code.as_deref(), Some("23503"), "{error:?}");
+    retired_after_statement(&peer, &database, 0).await;
+}
+
+/// `execute` returns the affected-row result only after the response ends, so
+/// an error that follows CommandComplete, as a deferred constraint's does at
+/// commit, is its outcome; a result taken at CommandComplete would claim a
+/// write that never committed.
+#[tokio::test]
+async fn execute_reports_an_error_after_its_command_completed() {
+    let peer = Peer::start(Script::RowThenDeferredError(42)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let mut pending = pin!(read(&database, owner.context()).execute(sqlx::query(SQL)));
     drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
     let early = tokio::time::timeout(Duration::from_millis(50), pending.as_mut()).await;
     assert!(early.is_err(), "returned before acknowledgement: {early:?}");
