@@ -241,11 +241,12 @@ timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
 2. The decision future is polled inside the exchange future, never spawned.
    Each poll drives the idle connection first, then the decision. A peer
    close, bytes sent before any request or a connection failure that the
-   runtime has delivered is therefore read, and recorded, before a verdict in
-   the same poll. Tokio's read stops when the task's cooperative budget is
-   spent, so while no stop is ready, a poll that leaves no budget does not ask
-   the decision: it yields first. Once cancellation or the deadline is ready
-   no handoff can follow, so the decision is asked as usual. A completed
+   runtime had recorded when the poll began is therefore read, and recorded,
+   before a verdict in that poll. Tokio's read skips readiness when the
+   task's cooperative budget is spent, so while the connection runs and no
+   stop is ready, the decision is asked only past Tokio's yield point, which
+   then yields. Once cancellation or the deadline is ready, or the connection
+   has ended, no handoff can follow, so the decision is asked as usual. A completed
    decision is always reported, even when a stop is ready in the same poll. A decision still pending at
    cancellation or the exchange deadline is dropped; while it is pending,
    the cancellation future and the timer are polled so that they hold the
@@ -284,13 +285,21 @@ genuine outcome can move its evidence, once, into another outcome value, as
 with `NotStarted` and `NotDispatched` in `Exchange`. Report each exchange's own
 outcome. `Debug` never formats `a`, `r`, URLs, headers or bodies.
 
-The exchange sees what the runtime has delivered before the verdict's poll:
-Tokio reads a socket only after its I/O driver reported it ready, and the
-exchange hands an allowed request off only after a read that stopped for lack
-of input, not for lack of cooperative budget. A peer close or early bytes delivered
-during or after the verdict's poll are not seen. The allowed request is then
-handed off, and what follows is ordinary post-handoff evidence: `Unknown`, or
-`Responded` when bytes the peer sent early are read as the response.
+The exchange sees what the runtime had recorded as ready when the verdict's
+poll began: Tokio reads a socket only after its I/O driver reported it ready,
+and the exchange hands an allowed request off only after a read that stopped
+for lack of input, not for lack of cooperative budget. Over TLS a
+`close_notify` ends the connection although the socket stays open, while a
+post-handshake record without plaintext, such as a session ticket, does not.
+The yield point past which the decision is asked also yields in a poll traced
+by Tokio's unstable task dump, where reads return pending without looking;
+that follows from the pinned Tokio source and has not been run. On a
+multi-thread runtime, readiness recorded while the verdict's poll runs is seen
+only if it comes before that poll's read. A peer close or early bytes recorded
+later are not seen. The allowed request is then handed off, and what follows
+is ordinary post-handoff evidence: `Unknown`, or `Responded` when bytes the
+peer sent early are read as the response. A missed end never produces an
+unsent outcome.
 
 The gate owns only where the decision runs. What it checks, anything it
 changed before an `Undecided`, dispatch fences and reconciliation stay with the
@@ -350,6 +359,13 @@ one release-build measurement.
   exchange can drop a pending decision but cannot stop work it spawned or a
   remote effect it started. An allow verdict returned after the deadline is
   `AllowedUnsent`; a late refusal is `Refused`.
+- While the decision has been invoked, the connection runs and no stop is
+  ready, other work in the task that leaves it no cooperative budget defers
+  the decision; a task that never yields budget to it gets, at the first stop,
+  the decision's verdict if it is ready then and `Undecided` otherwise. A
+  setup still pending at a stop is `NotAsked` without invoking the decision,
+  and once the connection has been seen to end, a ready allow verdict is
+  `AllowedUnsent(ConnectionEnded)` before any stop.
 - Without cooperative budget, `send`, `send_in` and every exchange after its
   handoff observe their stops only in polls that have budget, because their
   waits are `tokio::select!` and Tokio timers; a task that never leaves the
@@ -398,7 +414,10 @@ reqwest 0.13.5 is dev-only.
 The package's own tests compile its gzip/HTTP2 features as unification controls;
 the facade example executes the owned transport without that control client.
 Tests also exercise real TLS 1.2/1.3 with untrusted certificate rejection and a
-private explicitly trusting verifier, including a readable response at expiry.
+private explicitly trusting verifier, including a readable response at expiry,
+and a decided exchange whose peer sends a session ticket (handed off and
+answered) or a `close_notify` with TCP left open (`AllowedUnsent`, no request
+byte) while the decision waits.
 Response-body wiping is observed by private unit tests recorded in `batter-53nf`;
 when that work was recorded (2026-11-09) they had not been executed on macOS.
 They are unconditional package tests, so the local macOS arm64 runs of the

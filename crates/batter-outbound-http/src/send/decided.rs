@@ -16,8 +16,8 @@ use bytes::Bytes;
 use http_body_util::Full;
 use std::{
     future::{Future, poll_fn},
-    pin::Pin,
-    task::Poll,
+    pin::{Pin, pin},
+    task::{Context, Poll},
 };
 use tokio::{
     task::coop,
@@ -189,13 +189,16 @@ where
 /// Poll the decision inside this future while driving the idle connection.
 ///
 /// Each poll drives the connection first, so a peer close, bytes sent before
-/// any request or a failure that the runtime has delivered is read, and the
-/// connection recorded as ended, before a verdict in the same poll can reach
-/// the handoff. Tokio's read stops at an exhausted cooperative budget without
-/// looking at readiness, so while the connection runs and the gate is open, a
-/// poll that leaves the task without budget does not ask the decision: it
-/// yields, as Tokio's own resources do. A handoff therefore only follows a read
-/// that stopped for lack of input. Once the gate has stopped no handoff can
+/// any request or a failure whose readiness the runtime has recorded is read,
+/// and the connection recorded as ended, before a verdict in the same poll can
+/// reach the handoff; no read follows before it. Tokio's read stops without
+/// looking at readiness when the task's cooperative budget is spent or a task
+/// dump is tracing the poll, so while the connection runs and the gate is
+/// open, the decision is asked only past Tokio's yield point, which is pending
+/// in exactly those polls: the exchange then yields, as Tokio's own resources
+/// do. A handoff therefore only follows a read that stopped for lack of input.
+/// The task-dump half rests on the pinned Tokio source and has not been run.
+/// Once the gate has stopped, or the connection has finished, no handoff can
 /// follow, so the decision is asked as usual. A completed decision wins over a
 /// stop that is ready in the same poll. While it is pending, the cancellation
 /// future and the timer are polled so that they hold the exchange's current
@@ -217,15 +220,14 @@ where
 {
     poll_fn(|cx| {
         driver.poll(cx);
-        // Only while the gate is open could a verdict lead to a handoff after
-        // a read that stopped for lack of budget. Then yield: poll_proceed is
-        // pending with no budget and wakes the task once the runtime has
-        // polled its drivers. A stopped gate stays stopped, so the decision is
-        // then asked as usual and a ready verdict reported.
+        // Only while the connection runs and the gate is open could a verdict
+        // lead to a handoff after a read that never looked at readiness. Then
+        // yield at Tokio's own yield point. A stopped gate stays stopped and a
+        // finished connection needs no read, so the decision is then asked as
+        // usual and a ready verdict reported.
         if let Driver::Running(_) = driver
-            && !coop::has_budget_remaining()
             && gate.stopped().is_none()
-            && coop::poll_proceed(cx).is_pending()
+            && yield_point(cx).is_pending()
         {
             return Poll::Pending;
         }
@@ -244,6 +246,15 @@ where
         }
     })
     .await
+}
+
+/// Tokio's cooperative yield point, `consume_budget`, polled once. Tokio's
+/// resources return pending without looking at readiness when the task's
+/// budget is spent, or when a task dump is tracing the poll, and this point is
+/// pending in exactly those polls, waking the task afterwards. Otherwise it
+/// takes one unit of budget.
+fn yield_point(cx: &mut Context<'_>) -> Poll<()> {
+    pin!(coop::consume_budget()).poll(cx)
 }
 
 fn stopped(reason: StartRefusal) -> UnsentReason {

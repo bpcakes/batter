@@ -269,11 +269,15 @@ fences and reconciliation stay application-owned, and a decision that was
 dropped while pending may already have acted. Plain `send` and `send_in`,
 `Exchange` and its twelve labels are unchanged; the new API is additive, so
 no hard cut, `Migration:` note or shim applies. The exchange sees a peer's
-close or early bytes that the runtime delivered before the poll that produces
-the verdict: Tokio reads a socket only after its I/O driver reports it ready,
-and the exchange hands an allowed request off only after a read that stopped
-for lack of input rather than of cooperative budget. An end delivered during or after that
-poll is not seen: the allowed request is handed off and the outcome is
-post-handoff evidence, `Unknown` or `Responded` when early bytes are read as
-the response. The idle read itself stays cooperative, because tokio-rustls
-relies on that budget to bound its read loop.
+close or early bytes that the runtime had recorded as ready when the poll
+that produces the verdict began: Tokio reads a socket only after its I/O
+driver reports it ready, and the exchange asks the decision only past Tokio's
+yield point, so a handoff follows a read that stopped for lack of input
+rather than of cooperative budget. The same point yields in a poll traced by
+Tokio's unstable task dump; that is read from the pinned source and
+unexecuted. On a multi-thread runtime, an end recorded while that poll runs
+is seen only if it precedes the poll's read. An end recorded later is not
+seen: the allowed request is handed off and the outcome is post-handoff
+evidence, `Unknown` or `Responded` when early bytes are read as the response,
+never an unsent claim. The idle read itself stays cooperative, because
+tokio-rustls relies on that budget to bound its read loop.

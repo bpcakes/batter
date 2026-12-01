@@ -61,6 +61,9 @@ ownership and deadline correction belong to `batter-u387`.
   ended before the decision future on every exit.
 - `src/transport/tls_write_tests.rs`: real TLS buffered-request/error-read
   regressions using the same TLS assembly and driver as production.
+- `src/transport/tls_decision_tests.rs`: a decided exchange over real
+  loopback TLS whose peer sends a session ticket (handed off) or a
+  `close_notify` with TCP open (`AllowedUnsent`) while the decision waits.
 - `src/send/tests.rs`: a ready setup poll that consumes its connect budget.
 - `src/send/body_storage_tests.rs`: body storage wiped on every exchange outcome,
   through real hyper over controlled I/O and a paused clock.
@@ -107,10 +110,11 @@ that they hold the exchange's current waker; the gate read after them
 decides, so a stop arriving while they are polled still ends the poll. The
 setup wait reads its stops directly before every poll too, because
 `tokio::select!` polls no branch without budget. While the connection
-runs and the gate is open, a poll whose idle read leaves no cooperative
-budget must not ask the decision: yield, so no handoff follows a read that
-stopped for lack of budget. With the gate stopped, ask as usual, so a ready
-verdict is still reported. After an allow verdict only
+runs and the gate is open, ask the decision only past Tokio's yield point
+(`coop::consume_budget`) after the idle read, so no handoff follows a read
+that skipped readiness for lack of budget or, per the pinned source and
+unexecuted here, under a task dump's trace. With the gate stopped or the
+connection finished, ask as usual, so a ready verdict is still reported. After an allow verdict only
 `gate.stopped()` and the `Driver::Finished` check precede `send_request`, with
 no await, and the exchange keeps the completed decision future and its scope
 until right after the handoff, so no application destructor runs in between;
@@ -120,9 +124,10 @@ never derive it from `try_send_request`'s returned request, `is_closed`,
 `poll_ready` or a hyper error. Every variant for which `proves_unsent()` holds
 carries package-constructed, non-Clone evidence; never add one that holds only
 application values, and do not claim the evidence is tied to its exchange.
-Describe peer-end detection as far as the runtime delivered the end before
-the verdict's poll; Tokio reads a socket only after readiness, and a
-handoff only follows a read that stopped for lack of input. Keep that
+Describe peer-end detection as far as the runtime had recorded the end when
+the verdict's poll began; Tokio reads a socket only after readiness, a
+handoff only follows a read that stopped for lack of input, and a missed end
+must lead to `Handed`, never to an unsent outcome. Keep that
 read cooperative: tokio-rustls relies on the budget to bound its read loop. The
 decision has no budget of its own. The gate owns only the decision's
 placement; what it checks stays application policy.

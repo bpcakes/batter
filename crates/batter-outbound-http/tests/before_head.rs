@@ -14,8 +14,8 @@ use batter_outbound_http::{
     UnknownReason, http::Method,
 };
 use peer::{
-    Peer, RefusingPort, Step, after, assert_client_hello_only, assert_within_reserve, limit,
-    millis, write,
+    Peer, RefusingPort, Step, after, assert_client_hello_only, assert_client_hello_then_alerts,
+    assert_within_reserve, limit, millis, write,
 };
 use std::time::Duration;
 use tokio::time::Instant;
@@ -91,11 +91,15 @@ async fn refused_connection_is_not_dispatched() {
     refusing.assert_reserved().await;
 }
 
+/// The peer answers the ClientHello with HTTP and then keeps reading until the
+/// client closes, so the whole stream is checked: one ClientHello, then at most
+/// the TLS alerts a failed handshake may send, and no HTTP byte.
 #[tokio::test]
 async fn failed_tls_handshake_is_not_dispatched_and_sends_no_http() {
     let peer = Peer::start([
         Step::Sniff,
         write("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n"),
+        Step::Hold,
     ])
     .await;
     let client = peer.tls_client(Duration::from_secs(2));
@@ -105,23 +109,39 @@ async fn failed_tls_handshake_is_not_dispatched_and_sends_no_http() {
         "{outcome:?}"
     );
     assert!(outcome.proves_unsent());
-    assert_first_read_is_a_client_hello(&peer).await;
+    peer.wait_closed(1).await;
+    assert_eq!(peer.connections(), 1);
+    assert_client_hello_then_alerts(&peer.stream(0));
 }
 
-/// The connection's first read carried a TLS handshake record and no HTTP
-/// request. A failed handshake may legitimately add a TLS alert after it.
-async fn assert_first_read_is_a_client_hello(peer: &Peer) {
-    peer.wait_sniffed(1).await;
-    assert_eq!(peer.connections(), 1);
-    let sniffed = peer.sniffed();
-    assert_eq!(sniffed.len(), 1);
-    assert_eq!(
-        sniffed[0].first(),
-        Some(&0x16),
-        "not a TLS handshake record"
-    );
-    let text = String::from_utf8_lossy(&sniffed[0]);
-    assert!(!text.contains("HTTP/1.1") && !text.contains("/v1/effects"));
+/// The failed-handshake check accepts one ClientHello, whole or split across
+/// records, followed by nothing or by whole alerts, and rejects a request
+/// fragment after the hello or after an alert, another record type, an alert
+/// before the hello, a malformed alert and a cut alert.
+#[test]
+fn the_failed_handshake_check_allows_only_alerts_after_the_hello() {
+    let whole = [22, 3, 1, 0, 6, 1, 0, 0, 2, 0xaa, 0xbb];
+    let split = [22, 3, 1, 0, 5, 1, 0, 0, 2, 0xaa, 22, 3, 1, 0, 1, 0xbb];
+    let alert = [21, 3, 3, 0, 2, 2, 50];
+    for accepted in [
+        whole.to_vec(),
+        [&whole[..], &alert].concat(),
+        [&split[..], &alert, &alert].concat(),
+    ] {
+        assert_client_hello_then_alerts(&accepted);
+    }
+    for rejected in [
+        [&whole[..], b"POST "].concat(),
+        [&whole[..], &alert, b"POST "].concat(),
+        [&whole[..], &[23, 3, 3, 0, 1, 0]].concat(),
+        [&alert[..], &whole].concat(),
+        [&whole[..], &[21, 3, 3, 0, 3, 2, 50, 0]].concat(),
+        [&whole[..], &[21, 3, 3, 0, 2, 0, 50]].concat(),
+        [&whole[..], &alert[..alert.len() - 1]].concat(),
+    ] {
+        let checked = std::panic::catch_unwind(|| assert_client_hello_then_alerts(&rejected));
+        assert!(checked.is_err(), "accepted {rejected:?}");
+    }
 }
 
 #[tokio::test]

@@ -246,26 +246,41 @@ are source observations.
   calls the transport's flush with an empty buffer. Every write goes through
   the gated transport. With real TLS 1.2 and 1.3 peers, an independent review
   saw no ciphertext written while the exchange polled the idle connection,
-  including after a `close_notify`.
+  including after a `close_notify`. The suite's `transport/tls_decision_tests.rs`
+  now pins the outcomes: a session ticket read while deciding leaves the
+  connection running, and a `close_notify` with TCP open ends it.
 - Tokio 1.54.1 reads a socket only after its I/O driver has reported it ready,
-  and only while the task has cooperative budget: `TcpStream::poll_read` goes
-  through `PollEvented::poll_read` (`src/io/poll_evented.rs:161-172`) to
-  `Registration::poll_read_ready` (`src/runtime/io/registration.rs:120`), whose
-  `poll_ready` (`:155-170`) calls `coop::poll_proceed` (`:162`) before it reads
-  readiness, so a spent budget returns `Pending` without looking. `DuplexStream`
-  reads, which the private tests use, check the budget the same way
-  (`src/io/util/mem.rs:403`). A read that stopped at a spent budget therefore
-  says nothing about delivered input, and other work in the same task can
-  spend the budget before the exchange is polled. The exchange owns that
-  case: after the idle read, while the connection is running, the gate is
-  open and `tokio::task::coop::has_budget_remaining()` is false, it returns
-  `Pending` through `coop::poll_proceed`, which wakes the task once the
-  runtime has polled its drivers, instead of polling the decision. A handoff
+  and only while the task has cooperative budget and no task dump is tracing
+  the poll: `TcpStream::poll_read` goes through `PollEvented::poll_read`
+  (`src/io/poll_evented.rs:161-172`) to `Registration::poll_read_ready`
+  (`src/runtime/io/registration.rs:120`), whose `poll_ready` (`:155-170`)
+  calls `trace::trace_leaf` (`:160`) and then `coop::poll_proceed` (`:162`)
+  before it reads readiness. A spent budget returns `Pending` without looking.
+  So does `trace_leaf` inside a dump's trace poll
+  (`src/runtime/task/trace/mod.rs:299-328`; dumps poll each idle task through
+  `Trace::capture`, `:459`), which exists only with `--cfg tokio_unstable`,
+  the `taskdump` feature, `rt`, Linux and four architectures
+  (`src/macros/cfg.rs:530-544`); in every other build `trace_leaf` is a
+  ready no-op (`src/lib.rs:630-640`). `DuplexStream` reads, which the private
+  tests use, check both the same way (`src/io/util/mem.rs:402-403`). A read
+  that returned `Pending` for either reason says nothing about delivered
+  input, and other work in the same task can spend the budget before the
+  exchange is polled. The exchange owns both cases: after the idle read,
+  while the connection is running and the gate is open, it polls Tokio's
+  yield point `tokio::task::coop::consume_budget`
+  (`src/task/coop/consume_budget.rs:25-39`), which calls `trace_leaf` and
+  then `poll_proceed`, and returns `Pending` when either is pending, waking
+  the task afterwards, instead of polling the decision. Otherwise it takes one
+  unit of budget (`made_progress`). Without the dump configuration this is the
+  earlier check exactly: pending only when the budget is spent. A handoff
   therefore only follows a read that stopped for lack of input, so a peer
-  close or unsolicited bytes whose readiness the runtime delivered before the
-  verdict's poll are read first. With the gate stopped, cancellation being
+  close or unsolicited bytes whose readiness the runtime had recorded when the
+  verdict's poll began are read first. The task-dump half is inferred from
+  this source and unexecuted: no build or test of this repository enables
+  `tokio_unstable`. With the gate stopped, cancellation being
   sticky and the clock monotonic, no handoff can follow, so the decision is
-  polled as usual and a ready verdict is reported. An independent review
+  polled as usual and a ready verdict is reported; the same holds once the
+  connection future has finished. An independent review
   removed the 100 ms pause from the
   checked-in peer-end test: 232 of 300 current-thread runs then handed the
   request off and read the peer's early answer as `handed.responded`, and a
@@ -403,6 +418,28 @@ stalled-TLS cancellation tests now keep
 every byte the connection carried and require exactly one ClientHello in whole
 handshake records, and a fixture test shows that check rejecting a request
 after the hello, another record type, a second message and a cut record.
+
+The third terminal review (Codex) found that a poll traced by Tokio's task
+dump skips the idle read with budget left, that the failed-handshake test
+read only its first chunk, that the documentation gave a fixed outcome for an
+end recorded while the verdict's poll runs and overstated the zero-budget
+deferral, and that no decided test covered a TLS control record or a
+`close_notify`. In round 7 the deferral passes `consume_budget`. Each of
+these mutations, run alone and restored, failed its test (local macOS arm64,
+recorded in `batter-0naj.1`): removing the yield point (the spent-budget and
+read-spends-the-budget tests); moving it before the idle read (the
+read-spends-the-budget test); dropping its Running condition (the test whose
+end was read first) or its gate condition (the zero-budget deadline and
+ready-at-a-stop tests); keeping only its task-dump half,
+`coop::unconstrained(consume_budget())` (the two budget tests); removing the
+ended-connection check before `send_request` (the TLS `close_notify` test and
+four earlier tests); counting every later decision-phase poll as an ended
+connection (the TLS session-ticket test alone); and writing `POST ` to the
+raw stream after a failed handshake (the failed-handshake test, which passed
+before the peer kept reading to the close). Adding a second yield point
+before the idle read, with the first kept, only defers more and failed no
+test. Reverting to the earlier budget-only check cannot fail any local test,
+because the trace half is unreachable without `tokio_unstable`.
 
 ## Capacity and blocking work (2026-11-11)
 

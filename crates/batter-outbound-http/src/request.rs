@@ -305,16 +305,22 @@ impl PreparedRequest {
     /// succeeded, `decide` is invoked with the exchange deadline, `deadline`
     /// minus [`crate::RESERVE`], and its future is polled inside this
     /// exchange future, never spawned. No request byte can be written while it
-    /// decides. The idle connection is driven alongside it, so a peer close,
-    /// bytes the peer sent before any request or a connection failure that the
-    /// runtime has delivered before the poll that produces the verdict is
-    /// seen, and an allowed request is then not handed off. While it could
-    /// still hand off, the exchange asks the decision only after a read of the
-    /// connection that stopped for lack of input: when other work in the task
-    /// has spent its cooperative budget, it yields instead. An end delivered during or after
-    /// the verdict's poll is not seen: the request is handed off, and what
-    /// follows is ordinary post-handoff evidence, `Unknown`, or `Responded`
-    /// when bytes the peer sent early are read as the response.
+    /// decides. Each poll reads the idle connection before it asks the
+    /// decision, and no read follows before the handoff, so a peer close (a TLS
+    /// `close_notify` included), bytes the peer sent before any request or a
+    /// connection failure that the runtime had recorded as ready when the
+    /// verdict's poll began is seen, and an allowed request is then not handed
+    /// off. While it could still hand off, the exchange asks the decision only
+    /// past Tokio's cooperative yield point, so when other work in the task
+    /// has spent its budget, and the read skipped readiness, it yields instead.
+    /// That point also yields in a poll traced by Tokio's unstable task dump;
+    /// this follows from the pinned Tokio source and has not been run. On a
+    /// multi-thread runtime, an end recorded while the verdict's poll runs is
+    /// seen only if it is recorded before that poll's read. An end recorded
+    /// later is not seen: the request is handed off, and what follows is
+    /// ordinary post-handoff evidence, `Unknown`, or `Responded` when bytes the
+    /// peer sent early are read as the response. A missed end never produces
+    /// an unsent outcome.
     ///
     /// - A decision still pending when the exchange deadline passes is
     ///   dropped: [`DecidedExchange::Undecided`]. The clock is read directly,

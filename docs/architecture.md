@@ -553,10 +553,13 @@ silent resend behavior. See [guarantees](guarantees.md#outbound-provider-exchang
 `send_decided` and `send_decided_in` place an application decision between
 setup and that gate, inside the same future (`batter-0naj.1`). The decision is
 invoked only after setup succeeds and is polled with the idle connection, so a
-peer close that the runtime delivered before the verdict's poll is observed
-before handoff; one delivered later is not. While no stop is ready, a poll
-whose read stopped at a spent cooperative budget does not ask the decision;
-while the decision is
+peer close that the runtime had recorded when the verdict's poll began is
+observed before handoff; one recorded later, or during that poll after its
+read, is not, and the request is then handed off, never reported unsent.
+While the connection runs and no stop is ready, the decision is asked only
+past Tokio's yield point, which yields after a read that stopped at a spent
+cooperative budget (and, from the pinned source but unexecuted, in a poll
+traced by Tokio's unstable task dump); while the decision is
 pending the stops are read through the gate, not only through Tokio's
 budget-checked timer. Only synchronous checks follow an allow verdict, and
 the exchange keeps the decision's scope and the completed decision future

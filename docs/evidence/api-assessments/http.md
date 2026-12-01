@@ -1187,11 +1187,13 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
    composition.
 5. What the decision checks, the side effects of a decision dropped as
    `Undecided`, fences, replay and reconciliation are application policy. The
-   exchange sees a peer's end that the runtime delivered before the verdict's
-   poll; it hands an allowed request off only after a read that stopped for
-   lack of input, so a caller that spent its task's cooperative budget cannot
-   hide such an end. An end delivered later leaves a handed-off request, `Unknown` or
-   `Responded` when early bytes are read as the response. Work the decision
+   exchange sees a peer's end that the runtime had recorded when the verdict's
+   poll began; it asks the decision only past Tokio's yield point, so a
+   caller that spent its task's cooperative budget cannot hide such an end
+   (nor, from the pinned source but unexecuted, a poll traced by Tokio's
+   unstable task dump). An end recorded later, or during that poll after its
+   read, leaves a handed-off request, `Unknown` or `Responded` when early
+   bytes are read as the response, never an unsent claim. Work the decision
    spawned is unsupervised.
 
 Residual misuses still compile and are documented rather than prevented:
@@ -1236,7 +1238,15 @@ terminal review found the same budget gap in the setup wait and between the
 gate read and the timer; the decided path now reads its stops directly before
 every setup poll and after polling its stop sources, and each removal fails a
 test. The same limit in `send`, `send_in` and every wait after the handoff is
-documented, since the contract keeps those `send`'s.
+documented, since the contract keeps those `send`'s. The third terminal
+review found that a poll traced by Tokio's unstable task dump also skips the
+idle read with budget left. The deferral now passes Tokio's yield point,
+`consume_budget`, which yields for a spent budget as before and, by the
+pinned source, for such a trace; no run covers the trace. Every missed end
+found so far, by budget or by trace, leads to a handoff and `Handed`, never
+to an unsent claim. The same review added real-TLS cases while deciding (a
+session ticket keeps the connection, a `close_notify` ends it) and a
+whole-stream check of a failed handshake.
 Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
 addition is not a hard cut: `Exchange`, its twelve labels and plain
 `send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built
