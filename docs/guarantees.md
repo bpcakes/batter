@@ -1869,20 +1869,22 @@ through the read's private executor, which supplies those arguments, so SQLx
 uses the extended query protocol, whose Parse admits one SQL command. The
 executor returns a result only after PostgreSQL reported a completed command; a
 text without one gets EmptyQueryResponse and becomes `NoCommand` rather than an
-empty result. It always prepares a named statement, since SQLx's catalog
-lookups for uncached result types run as simple queries between Parse and Bind
-and destroy an unnamed one, and never reuses a value's prepared metadata, so
-SQLx describes the statement on the decision connection. The one-command bound
-covers the decision statement; SQLx's lookups are separate statements built
-from the arguments' type metadata, into which SQLx 0.9 interpolates array
-element type names unescaped, so that metadata is a caller trust boundary the
-read cannot inspect. The
-consuming fetch method retires the connection in the poll that observes the
-result, for every outcome: no pool return, no normalization handshake and no
-await after the result. The read checks the exact clock and cancellation before
-every poll of its work: an interruption present when a poll begins wins over an
-unread result, even within the timer's millisecond rounding, and a result
-observed by a poll that began in time is returned. `PgDecisionError` keeps the
+empty result. It always prepares a named statement, since SQLx's lookups by
+OID of uncached described parameter and result types run as simple queries
+between Parse and Bind and destroy an unnamed one, and never reuses a value's
+prepared metadata, so SQLx describes the statement on the decision connection.
+The one-command bound covers the decision statement. SQLx's lookups of
+uncached argument types declared by name run before Parse as separate simple
+queries built from the arguments' type metadata; SQLx 0.9 interpolates array
+element type names into them unescaped, so a crafted name can add commands on
+the decision connection, and that metadata is a caller trust boundary the read
+cannot inspect. The consuming fetch method retires the connection in the poll
+that observes the result, for every outcome: no pool return, no normalization
+handshake and no await after the result. The read checks the exact clock and
+cancellation before every poll of its work: an interruption present when a
+poll begins wins over an unread result, even within the timer's millisecond
+rounding, and a result observed by a poll that began in time is returned.
+`PgDecisionError` keeps the
 refused value, arguments that failed to encode before acquisition, acquisition
 failure, a text without a command, interruption with its `PgDecisionStage`
 (never sent, or may have run and, for a write, committed) and the native

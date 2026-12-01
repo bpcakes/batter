@@ -139,21 +139,23 @@ reports a completed command: a text with none (empty, `;` or only a comment)
 gets EmptyQueryResponse, which SQLx ignores, and the read reports
 `PgDecisionError::NoCommand` instead of an empty result that would look like a
 negative decision. It always prepares a named statement, which ends with the
-retired session, because SQLx's catalog lookups for custom types it has not
-cached run between Parse and Bind on a new connection as simple queries, which
-destroy an unnamed statement. It never reuses a value's prepared metadata, so
-SQLx describes the statement on the decision connection and a statement
-prepared under another search path cannot map columns in another order. The
-one-command bound is about the decision statement: those lookups are separate
-statements SQLx builds from the arguments' type metadata, and SQLx 0.9
-interpolates array element type names into them unescaped. A name can be a
-runtime value (a deserialized `PgTypeInfo`, or one a custom `Encode::produces`
-returns), and a quote in it changes the lookup's SQL, so that metadata must be
+retired session: between Parse and Bind on a new connection, SQLx looks up by
+OID the parameter and result types PostgreSQL describes that it has not cached,
+as simple queries, which destroy an unnamed statement. It never reuses a
+value's prepared metadata, so SQLx describes the statement on the decision
+connection and a statement prepared under another search path cannot map
+columns in another order. The one-command bound is about the decision
+statement. Before Parse, SQLx also looks up argument types declared by name
+that it has not cached, with statements it builds from the arguments' type
+metadata: SQLx 0.9 interpolates array element type names into them unescaped
+and runs them as simple queries, whose text can hold several commands. A name
+can be a runtime value (a deserialized `PgTypeInfo`, or one a custom
+`Encode::produces` returns), and a quote in it changes that SQL and can add
+commands that run on the decision connection, so that metadata must be
 trusted, never built from untrusted input; the read cannot inspect it, and the
-defect is SQLx's. The read adds no `BEGIN`,
-savepoint or validation
-statement. In the poll that observes the result, the connection is detached and
-dropped for every outcome: it never returns to the pool, no normalization
+defect is SQLx's. The read adds no `BEGIN`, savepoint or validation
+statement. In the poll that observes the result, the connection is detached
+and dropped for every outcome: it never returns to the pool, no normalization
 handshake runs and nothing is awaited after the result. Before every poll of
 its work the read checks the exact clock and cancellation, so a deadline or
 cancellation present when a poll begins wins over a result not yet read, even

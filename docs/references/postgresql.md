@@ -20,8 +20,9 @@ documentation before adding `PgDecisionRead`:
   executes (Bind, Execute, Close, Sync) through the extended protocol.
   `Map::persistent` reports whether its inner query still holds arguments.
   Persistence selects the statement name: `prepare` uses the unnamed statement
-  when it is false (`executor.rs:31-37`), then resolves uncached result types
-  with `raw_sql` simple queries between Parse and Bind (`executor.rs:78-81`,
+  when it is false (`executor.rs:31-37`), then resolves the parameter and
+  result types PostgreSQL described that it has not cached, by OID, with
+  `raw_sql` simple queries between Parse and Bind (`executor.rs:82-84`,
   `resolve.rs:423`). Plain SQLx reproduces the consequence against PostgreSQL
   18.7: an enum result on a new connection fails with SQLSTATE 26000 under
   `persistent(false)` and succeeds under a named statement, so the decision
@@ -30,8 +31,9 @@ documentation before adding `PgDecisionRead`:
   soon as its ErrorResponse arrives, and a `fetch_all` mapper or decode error at
   the failing row. `run` yields a query result only for CommandComplete and
   ignores EmptyQueryResponse (`executor.rs:315-327`), so a text without a
-  command would otherwise end with an empty result. Type lookups for uncached
-  parameter types precede Parse. `sqlx-core/src/pool/connection.rs`:
+  command would otherwise end with an empty result. Lookups of uncached
+  argument types declared by name precede Parse (`resolve_types`,
+  `executor.rs:42`). `sqlx-core/src/pool/connection.rs`:
   `PoolConnection::detach` releases pool accounting synchronously, and dropping
   the raw connection closes its socket without Terminate. Pool return runs
   `after_release`, then `ping` (a lone Sync), which does not end a transaction
@@ -39,6 +41,14 @@ documentation before adding `PgDecisionRead`:
   succeeds or, for `min_connections`, after `after_connect`, and acquisition runs
   `before_acquire` on idle connections and `after_connect` on new ones
   (`sqlx-core/src/pool/inner.rs`). A `PgProfiledPool` sets all three hooks.
+  `PgConnection::ping` writes that Sync and waits until ready
+  (`connection/mod.rs:180-188`), reading first every response a call that gave
+  up left pending; `recv` returns a pending ErrorResponse as a database error
+  (`stream.rs:123-131`) and leaves its ReadyForQuery to the next wait, as
+  `run` does before every statement (`executor.rs:210`). The live decision
+  fixtures rely on this: they read an attempt's nonce, and send each statement,
+  only after such a wait, and treat a database error it returns as the earlier
+  statement's outcome.
 - [Message flow](https://www.postgresql.org/docs/18/protocol-flow.html): "The
   query string contained in a Parse message cannot include more than one SQL
   statement; else a syntax error is reported." "An unnamed prepared statement
@@ -82,14 +92,24 @@ documentation before adding `PgDecisionRead`:
   column names and order; the decision read withholds it, so the decision
   connection describes its own statement. `resolve.rs:166-169` formats a
   declared array element type name into `E'...'` without `escape_default`
-  (unchanged in 0.9.1) and runs the lookup through `raw_sql` before the
-  decision's Parse. The name need not be a source constant: with the `offline`
+  (unchanged in 0.9.1) and runs the lookup through `raw_sql`, one simple
+  `Query` message, before the decision's Parse (`resolve_types`,
+  `executor.rs:42`). The name need not be a source constant: with the `offline`
   feature `PgTypeInfo` and `PgArrayOf` deserialize from owned strings
   (`type_info.rs:43`, `:189`; sqlx-core `ext/ustr.rs:101`), and
   `Encode::produces` supplies per-value metadata (`arguments.rs:83`). A name
-  containing a quote therefore changes the lookup's SQL. `PgArguments.types` is
-  `pub(crate)`, so the read cannot inspect it: the type metadata is a caller
-  trust boundary until SQLx escapes or binds the name. A `try_map` mapper may return any `sqlx::Error`, an encode
+  containing a quote therefore changes the lookup's SQL, and since PostgreSQL
+  runs every command a simple `Query` message holds ([multiple statements in a
+  simple Query](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT)),
+  it can add commands that run on the decision connection before Parse.
+  Observed once against PostgreSQL 18.7 with plain SQLx 0.9.0 on a new
+  connection: a bound value whose `Encode::produces` returned
+  `PgTypeInfo::array_of` of a crafted runtime string made SQLx run an added
+  `INSERT`, which committed, before the statement's Parse; the statement then
+  failed with SQLx's `TypeNotFound`. The scratch program is not kept in the
+  repository, so no working name is published here. `PgArguments.types` is `pub(crate)`, so
+  the read cannot inspect it: the type metadata is a caller trust boundary until
+  SQLx escapes or binds the name. A `try_map` mapper may return any `sqlx::Error`, an encode
   error included, after the response was drained, so a statement error's native
   variant does not show whether the statement ran.
 - SQLx 0.9.0 transaction status: `Connection::is_in_transaction` counts SQLx's

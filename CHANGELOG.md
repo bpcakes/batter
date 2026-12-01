@@ -33,8 +33,9 @@ contracts, capability facts and validation history.
   a text without a command (`NoCommand`), interruption with its
   `PgDecisionStage` and the native statement failure, whose cause is a
   diagnostic only. The type metadata a query's arguments carry is a caller
-  trust boundary: SQLx 0.9 interpolates array element type names into its
-  catalog lookups unescaped.
+  trust boundary: SQLx 0.9 interpolates array element type names unescaped
+  into the catalog lookups it runs as simple queries before Parse, so a
+  crafted name can add commands on the decision connection.
   An ordinary query or DML statement autocommits; `BEGIN`, `START
   TRANSACTION`, `CALL` and `DO` are application misuse that the read cannot
   observe. Additive: no existing item changes.

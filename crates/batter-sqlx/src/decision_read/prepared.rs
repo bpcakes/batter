@@ -206,9 +206,10 @@ impl<'q, E: Execute<'q, Postgres>> Execute<'q, Postgres> for Bound<E> {
         }
     }
 
-    // Always a named statement. SQLx resolves uncached result types between
-    // Parse and Bind with simple queries, and a simple query destroys the
-    // unnamed statement; a named one ends with the retired session.
+    // Always a named statement. Between Parse and Bind, SQLx looks up by OID
+    // the described types it has not cached with simple queries, and a simple
+    // query destroys the unnamed statement; a named one ends with the retired
+    // session.
     fn persistent(&self) -> bool {
         true
     }
