@@ -1149,9 +1149,16 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
    forged `Undecided`, `Refused` and `AllowedUnsent` evidence, the bare
    `Refused(r)` shape, `NotAsked` holding an `Exchange`, `Handed::Unknown`
    holding unsent evidence, and cloning `Undecided`, `AllowedUnsent` or
-   `Refused`. Stable
-   rustdoc does not check a `compile_fail` block's error code, so each block
-   was also compiled with rustc 1.100.0 and failed with the code it names.
+   `Refused`. Stable rustdoc does not compare a `compile_fail` block's error
+   code with the one it names; with `RUSTC_BOOTSTRAP=1` the pinned 1.100.0
+   rustdoc applies that comparison. On 2026-12-01 (local macOS arm64),
+   `RUSTC_BOOTSTRAP=1 cargo test -p batter-outbound-http --all-features --doc`
+   passed all twelve `compile_fail` blocks of the package with the codes they
+   name: nine in `decided.rs`, one in `exchange.rs` and two in `request.rs`.
+   It ran with a separate `CARGO_TARGET_DIR`. As a control, naming `E0451` on
+   the `E0061` block failed it with "Some expected error codes were not
+   found", so the comparison was active. This is a manual check, not part of
+   `scripts/verify.sh`.
 
    Evidence is not bound to its exchange or to the application value beside
    it. Binding was assessed and not adopted. Making each unsent variant opaque

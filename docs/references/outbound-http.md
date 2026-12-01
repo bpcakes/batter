@@ -290,9 +290,9 @@ are source observations.
 
   The idle poll can also see the connection fail without its read returning
   an end. Hyper's `poll_loop` flushes the transport on every iteration
-  (`src/proto/h1/dispatch.rs:173-175`; `io.rs:274` flushes even an empty write
-  buffer). rustls 0.23.46 queues a warning alert in reply to a TLS 1.2
-  renegotiation request (`src/common_state.rs:203-206`), and tokio-rustls
+  (`src/proto/h1/dispatch.rs:173-175`; `io.rs:274-275` flushes even an empty
+  write buffer). rustls 0.23.46 queues a warning alert in reply to a TLS 1.2
+  renegotiation request (`src/common_state.rs:203-214`), and tokio-rustls
   0.26.6's `poll_flush` returns a failed write of it
   (`src/common/mod.rs:351-356`). So a peer that sends such a request and then
   resets ends the connection future in a poll whose read returned `Pending`.
