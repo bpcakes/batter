@@ -21,6 +21,26 @@ use std::{error::Error, fmt, sync::Arc};
 /// variants exhaustively, as below, instead of classifying causes, error text
 /// or SQLSTATEs to decide whether a workflow committed.
 ///
+/// After body SQL has run, the runner's next statement is a continuity reading
+/// that takes no values and is parsed afresh; when the operation returned
+/// `Err`, only the rollback to and release of the runner's own savepoint come
+/// before it. The declared profile's bound check runs before each scope
+/// operation's work and before `COMMIT`, where no body SQL has run since such
+/// a reading, and never after body SQL. Profile drift a body makes inside an
+/// operation is therefore found by the next check, before the next operation's
+/// work or before `COMMIT` is submitted, and the workflow ends
+/// [`Self::CommitNotSubmitted`]. A rejection's `ROLLBACK` follows a continuity
+/// reading without a profile check. A body that replaces the prepared profile
+/// check can hide profile drift from it.
+///
+/// Migration: profile drift that a body made inside a scope operation failed
+/// that operation. The operation now returns its result, and the drift fails
+/// the next operation before its work or the validation before `COMMIT`. A
+/// profiled rejection no longer checks the profile before `ROLLBACK`: drift
+/// made in the operation before it, or by another session, now ends as
+/// [`Self::Rejected`], where it ended as a failed operation or as
+/// [`PgAtomicUncertainty::RollbackUnconfirmed`].
+///
 /// Interruption is not one of these outcomes. Dropping a runner's future
 /// yields nothing. When the budget of a budgeted runner (`run_atomic_in` and
 /// its siblings) ends, the runner returns the result its workflow had already
@@ -144,12 +164,9 @@ pub enum PgAtomicUncertainty<T, E> {
     /// Abandonment and native failures without such evidence are
     /// [`PgAtomicError::CommitNotSubmitted`] instead.
     ///
-    /// Profiled validation compares continuity before the declared profile: when
-    /// the validation statement returns its observation, the XID, isolation and
-    /// access mode are checked first, and the statement evaluates and sends no
-    /// profile fact at all when they differ from the original transaction. A
-    /// validation statement that fails as a whole is a native failure and is
-    /// probed; [`PgCommitNotSubmitted`] states how that ends.
+    /// No profile check runs after body SQL, so a changed transaction is never
+    /// reported as profile drift; [`PgCommitNotSubmitted`] states how
+    /// validation reads and how a failed validation ends.
     ScopeLost {
         /// Provisional result, including any returned operation/cleanup causes.
         result: Result<T, E>,
@@ -168,8 +185,8 @@ pub enum PgAtomicUncertainty<T, E> {
 /// - the failure came with no body SQL since a continuity reading last
 ///   identified the original transaction: the validation immediately before
 ///   `COMMIT`, the setup of a later scope operation, or the whole `ROLLBACK`
-///   after a fail-fast rejection. A failed profile check with an unchanged
-///   transaction is such a native failure;
+///   after a fail-fast rejection. The declared profile's check runs only at
+///   the first two, so its failure is always such a native failure;
 /// - the failure was in the validation or savepoint recovery that follows
 ///   body SQL, and the runner then probed the same session: a continuity
 ///   reading found the original transaction and, if the runner still held its
@@ -181,15 +198,24 @@ pub enum PgAtomicUncertainty<T, E> {
 /// - the runner's `RELEASE` of its operation savepoint, right after a reading
 ///   identified the original transaction, failed in such a failed connection.
 ///
-/// A validation statement that fails as a whole, profiled or not and for any
-/// reason, is such a native failure. The probe's rollback to the runner's
-/// savepoint undoes what the body changed inside the operation, its access
-/// mode and settings included, so a reading after it that identifies the
-/// original transaction ends here. That is accurate: nothing committed, and
-/// PostgreSQL's protocol reports nothing more about a statement that failed as
-/// a whole. A rollback to a savepoint cannot hide a commit, or an ended or
-/// replaced transaction: those are found by the reading and stay
-/// [`PgAtomicUncertainty::ScopeLost`].
+/// After body SQL has run, the runner's next statement is a continuity
+/// reading; when the operation returned `Err`, only the rollback to and
+/// release of its own savepoint come before it. The declared profile's bound
+/// check runs before each scope operation's work and before `COMMIT`, where no
+/// body SQL has run since such a reading, and never after body SQL, so a
+/// changed transaction is never reported as profile drift. Drift a body makes
+/// inside an operation is found by the next check, as a failure of the first
+/// kind above, before more work runs and before `COMMIT` is submitted; a
+/// rejection's `ROLLBACK` follows a continuity reading without a profile
+/// check. A reading, or a savepoint statement before it, that fails as a
+/// whole, for any reason, is a native failure of the second kind above and is
+/// probed. The probe's rollback to the runner's savepoint undoes what the body
+/// changed inside the operation, its access mode and settings included, so a
+/// reading after it that identifies the original transaction ends here. That
+/// is accurate: nothing committed, and PostgreSQL's protocol reports nothing
+/// more about a statement that failed as a whole. A rollback to a savepoint
+/// cannot hide a commit, or an ended or replaced transaction: those are found
+/// by the reading and stay [`PgAtomicUncertainty::ScopeLost`].
 ///
 /// Every other result is [`PgAtomicUncertainty::ScopeLost`] with the same
 /// native cause: a transaction found ended, replaced or changed, and also any
@@ -201,10 +227,15 @@ pub enum PgAtomicUncertainty<T, E> {
 /// rollback to the runner's savepoint identifies nothing by itself: a
 /// replacement block can hold a savepoint of the same name.
 ///
-/// Every reading is parsed afresh through the simple-query protocol from text
-/// that names only `pg_catalog` objects, so no prepared statement answers for
-/// it, and a type or operator the body placed in the search path can neither
-/// answer for the original transaction nor run inside the reading.
+/// Every continuity reading is parsed afresh through the simple-query protocol
+/// from text that names only `pg_catalog` objects, so no prepared statement
+/// answers for it, and a type or operator the body placed in the search path
+/// can neither answer for the original transaction nor run inside the reading.
+/// The profile check is the prepared statement the pool's hooks also run, and
+/// the runner compares no continuity from it. A body that replaces it can hide
+/// profile drift from the check; it cannot make a committed body look
+/// uncommitted, because a continuity reading after the body's SQL has already
+/// identified the original transaction.
 ///
 /// Guarantee boundary: the runner's savepoint names are generated and never
 /// given to the body. A body that obtains one, from monitoring views for

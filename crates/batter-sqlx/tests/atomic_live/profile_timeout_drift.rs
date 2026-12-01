@@ -16,7 +16,10 @@ async fn transaction_timeout_drift_poison_retains_cause_and_retires() -> Result 
             let mut original = None;
             let mut previous = None;
             let error = run_atomic_profiled(&fixture.pool, &profile, async |scope| {
-                let failure = scope
+                // No profile check runs after body SQL: the drifting operation
+                // returns, and the next one's check finds the drift before its
+                // work runs.
+                scope
                     .application(async |sql| {
                         previous = Some(super::pid(sql).await?);
                         sqlx::query("SELECT set_config($1, '0', false)")
@@ -24,6 +27,14 @@ async fn transaction_timeout_drift_poison_retains_cause_and_retires() -> Result 
                             .execute(sql.executor())
                             .await?;
                         Ok::<_, sqlx::Error>(())
+                    })
+                    .await
+                    .expect("the drifting operation itself returns");
+                let failure = scope
+                    .application(async |_| {
+                        panic!("timeout drift must be found before work");
+                        #[expect(unreachable_code, reason = "names the return type")]
+                        Ok::<(), ()>(())
                     })
                     .await
                     .expect_err("timeout drift must poison the scope");

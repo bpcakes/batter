@@ -2,8 +2,9 @@
 //! a result counts, and when the clock wins.
 use super::{
     End, Frontend, Interruption, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionRead,
-    PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, drive_until, ended_with_unread_reply,
-    interrupted, query, read, retired_after_statement, sent_statement, statement, verification,
+    PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, VALIDATION, drive_until,
+    ended_with_unread_reply, interrupted, query, read, retired_after_statement, sent_statement,
+    statement,
 };
 use sqlx::{
     Postgres,
@@ -120,8 +121,9 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
         Frontend::Sync,
     ];
     assert_eq!(messages[start..], prepared, "one statement, then nothing");
+    let verification = Frontend::NamedParse(VALIDATION.into());
     assert!(
-        messages[..start].iter().any(verification::sent),
+        messages[..start].contains(&verification),
         "profile verified first"
     );
     assert_eq!(transcript.end, End::BoundaryEof);
@@ -223,13 +225,8 @@ async fn only_acquisition_precedes_the_decision_statement() {
     retired_after_statement(&peer, &database, 1).await;
     let messages = peer.ended(1).await.messages;
     let before = &messages[..messages.len() - statement().len()];
-    // Each verification draws its own random delimiter part.
-    let fixed = |messages: &[Frontend]| -> Vec<Frontend> {
-        messages.iter().map(verification::fixed_random).collect()
-    };
     assert_eq!(
-        fixed(before),
-        fixed(&acquisition),
+        before, acquisition,
         "only acquisition precedes the decision"
     );
 }

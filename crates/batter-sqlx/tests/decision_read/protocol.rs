@@ -2,42 +2,38 @@
 //! messages and `encode.rs` builds the backend replies.
 //!
 //! The adapter's own profile statements are recognized by their exact text and
-//! answered as a session that matches [`LOGIN`]'s profile: the prepared
-//! settings statements here, the verification's one simple Query in
-//! `verification.rs`. Every other statement is the decision, answered as its
-//! `Script` says.
+//! answered as a session that matches [`LOGIN`]'s profile; every other
+//! statement is the decision, answered as its `Script` says.
 
 use crate::encode::{
-    INT8, TEXT, TEXT_ARRAY, data_row, error, error_with_routine, message, parameter_description,
-    row,
+    BOOL, BOOL_ARRAY, INT8, INT8_ARRAY, TEXT, TEXT_ARRAY, data_row, error, error_with_routine,
+    message, parameter_description, row, verification_row,
 };
 use crate::frontend::{Target, Wire};
 use crate::peer::{Script, StalePlan};
-use crate::verification;
 use std::collections::HashMap;
 
 /// Login and effective role of the profile every peer session satisfies: one
 /// trusted `public` schema, all four timeouts disabled, no custom settings.
 pub const LOGIN: &str = "decision";
-/// The profile verification's template. The adapter sends the verification
-/// only as one rendered simple Query, so a Parse of this text is a regression
-/// to the bound form, and the peer refuses it with [`BOUND_VERIFICATION`].
+/// The profile verification statement, as the adapter sends it.
 pub const VALIDATION: &str = include_str!("../../src/profile/validation.sql");
-pub const APPLY: &str = include_str!("../../src/profile/apply.sql");
+const APPLY: &str = include_str!("../../src/profile/apply.sql");
 const REVALIDATE: &str = include_str!("../../src/profile/revalidate_settings.sql");
-/// The SQLSTATE refusing a prepared profile verification.
-pub const BOUND_VERIFICATION: &str = "0A000";
 
 /// What a prepared statement is, recognized from its text.
 #[derive(Clone, Copy)]
 enum Kind {
     Profile,
+    Verification,
     Decision,
 }
 
 impl Kind {
     fn of(sql: &str) -> Self {
-        if sql == APPLY || sql == REVALIDATE {
+        if sql == VALIDATION {
+            Self::Verification
+        } else if sql == APPLY || sql == REVALIDATE {
             Self::Profile
         } else {
             Self::Decision
@@ -51,6 +47,7 @@ pub const PARAMETERIZED: &str = "SELECT $1::bigint";
 /// Other scripted decision texts use the parameter types supplied by the client.
 fn described_parameters(sql: &str, declared: &[u32]) -> Vec<u32> {
     let inferred: &[u32] = match sql {
+        VALIDATION => &[TEXT_ARRAY; 3],
         APPLY => &[TEXT_ARRAY; 2],
         REVALIDATE => &[TEXT_ARRAY],
         PARAMETERIZED => &[INT8],
@@ -194,10 +191,6 @@ impl Conversation {
                 sql,
                 parameters,
             } => {
-                if sql == VALIDATION {
-                    self.fail(out, BOUND_VERIFICATION);
-                    return Flush::Later;
-                }
                 if !name.is_empty() && self.statements.contains_key(name) {
                     self.fail(out, "42P05");
                     return Flush::Later;
@@ -251,15 +244,6 @@ impl Conversation {
                 } else {
                     self.statements.remove("");
                 }
-                if verification::observation(sql) {
-                    if self.script == Script::SilentVerification {
-                        self.silence(out);
-                        return Flush::Later;
-                    }
-                    verification::reply(out);
-                    ready(out, status);
-                    return Flush::Now;
-                }
                 let tag = sql
                     .split_whitespace()
                     .next()
@@ -304,6 +288,13 @@ impl Conversation {
     fn execute(&mut self, out: &mut Vec<u8>) -> Flush {
         match self.portal {
             Portal::Bound(Kind::Profile) => message(out, b'C', b"SELECT 0\0"),
+            Portal::Bound(Kind::Verification) if self.script == Script::SilentVerification => {
+                self.silence(out);
+            }
+            Portal::Bound(Kind::Verification) => {
+                verification_row(out);
+                message(out, b'C', b"SELECT 1\0");
+            }
             Portal::Bound(Kind::Decision) => match self.script {
                 Script::Row(value) => row(out, value),
                 Script::Rows(first, second) => {
@@ -376,12 +367,24 @@ fn ready(out: &mut Vec<u8>, status: Status) {
 fn columns(kind: Kind, script: Script) -> &'static [(&'static str, u32, i16)] {
     match kind {
         Kind::Profile => &[("set_config", TEXT, -1)],
+        Kind::Verification => &[
+            ("login", TEXT, -1),
+            ("role", TEXT, -1),
+            ("can_set_role", BOOL, 1),
+            ("path", TEXT, -1),
+            ("schemas", BOOL_ARRAY, -1),
+            ("timeouts", INT8_ARRAY, -1),
+            ("settings", TEXT_ARRAY, -1),
+            ("xid", TEXT, -1),
+            ("isolation", TEXT, -1),
+            ("read_only", TEXT, -1),
+        ],
         Kind::Decision if script == Script::Empty => &[],
         Kind::Decision => &[("value", INT8, 8)],
     }
 }
 
-pub fn row_description(out: &mut Vec<u8>, fields: &[(&str, u32, i16)]) {
+fn row_description(out: &mut Vec<u8>, fields: &[(&str, u32, i16)]) {
     let mut body = i16::try_from(fields.len()).unwrap().to_be_bytes().to_vec();
     for (name, oid, size) in fields {
         body.extend_from_slice(name.as_bytes());

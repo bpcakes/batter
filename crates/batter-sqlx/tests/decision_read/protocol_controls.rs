@@ -39,17 +39,23 @@ fn failure(code: &str) -> Vec<u8> {
 #[test]
 fn bind_must_match_the_prepared_parameters_and_served_columns() {
     let (mut peer, _) = Conversation::start(Script::Row(1));
-    // The settings statement binds two text arrays and serves one column.
     for (sql, oids, count, formats, refusal) in [
         (PARAMETERIZED, &[][..], 0, &[1][..], Some("08P01")),
         (PARAMETERIZED, &[INT8], 1, &[1], None),
-        (APPLY, &[], 1, &[1], Some("08P01")),
-        (APPLY, &[], 3, &[1], Some("08P01")),
-        (APPLY, &[], 2, &[1], None),
-        (APPLY, &[], 2, &[1; 2], Some("08P01")),
-        (APPLY, &[], 2, &[], Some("0A000")),
-        (APPLY, &[], 2, &[0], Some("0A000")),
-        (APPLY, &[], 2, &[0, 1], Some("08P01")),
+        (VALIDATION, &[], 2, &[1], Some("08P01")),
+        (VALIDATION, &[], 4, &[1], Some("08P01")),
+        (VALIDATION, &[], 3, &[1], None),
+        (VALIDATION, &[], 3, &[1; 10], None),
+        (VALIDATION, &[], 3, &[1; 2], Some("08P01")),
+        (VALIDATION, &[], 3, &[], Some("0A000")),
+        (VALIDATION, &[], 3, &[0], Some("0A000")),
+        (
+            VALIDATION,
+            &[],
+            3,
+            &[1, 1, 1, 1, 1, 0, 1, 1, 1, 1],
+            Some("0A000"),
+        ),
     ] {
         assert_eq!(send(&mut peer, b'P', &parse("", sql, oids)), b"1\0\0\0\x04");
         let reply = send(&mut peer, b'B', &bind(count, formats));
@@ -67,7 +73,7 @@ fn named_parse_preserves_an_occupied_statement_and_unnamed_parse_replaces_it() {
         let (mut peer, _) = Conversation::start(Script::Row(1));
         let describe = format!("S{name}\0");
         assert_eq!(
-            send(&mut peer, b'P', &parse(name, APPLY, &[])),
+            send(&mut peer, b'P', &parse(name, VALIDATION, &[])),
             b"1\0\0\0\x04"
         );
         let original = send(&mut peer, b'D', describe.as_bytes());
@@ -142,77 +148,4 @@ fn discard_all_releases_named_statements_while_other_simple_queries_keep_them() 
     assert_eq!(send(&mut peer, b'D', b"Ss\0"), failure("26000"));
     send(&mut peer, b'S', b"");
     assert_eq!(send(&mut peer, b'P', &named), b"1\0\0\0\x04");
-}
-
-fn query_body(sql: &str) -> Vec<u8> {
-    format!("{sql}\0").into_bytes()
-}
-
-// What every other simple Query receives: its command tag, then ReadyForQuery.
-fn completed(tag: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    message(&mut out, b'C', format!("{tag}\0").as_bytes());
-    ready(&mut out, Status::Idle);
-    out
-}
-
-#[test]
-fn the_exact_verification_is_answered_and_a_one_character_change_is_not() {
-    let sql = crate::verification::rendered();
-    let mut answered = Vec::new();
-    crate::verification::reply(&mut answered);
-    ready(&mut answered, Status::Idle);
-    let (mut peer, _) = Conversation::start(Script::Row(1));
-    assert_eq!(send(&mut peer, b'Q', &query_body(&sql)), answered);
-    assert!(
-        answered.starts_with(b"T"),
-        "the row description comes first"
-    );
-    // A changed value, a changed template character and a delimiter whose
-    // random part differs from the others are all ordinary simple queries.
-    let random = sql
-        .split_once("$t")
-        .unwrap()
-        .1
-        .get(..32)
-        .unwrap()
-        .to_owned();
-    let mut other = random.clone().into_bytes();
-    other[0] = if other[0] == b'a' { b'b' } else { b'a' };
-    let other = String::from_utf8(other).unwrap();
-    let last = sql.rfind(&random).unwrap();
-    let mut changed_delimiter = sql.clone();
-    changed_delimiter.replace_range(last..last + random.len(), &other);
-    let changed_template = format!("{}X", &sql[..sql.len() - 1]);
-    for variant in [
-        sql.replacen("public", "publid", 1),
-        changed_template,
-        changed_delimiter,
-    ] {
-        assert_eq!(variant.len(), sql.len(), "one character differs");
-        assert!(!crate::verification::observation(&variant));
-        let (mut peer, _) = Conversation::start(Script::Row(1));
-        assert_eq!(
-            send(&mut peer, b'Q', &query_body(&variant)),
-            completed("WITH")
-        );
-    }
-}
-
-#[test]
-fn a_prepared_verification_is_refused_and_a_silent_one_never_answers() {
-    for name in ["", "s"] {
-        let (mut peer, _) = Conversation::start(Script::Row(1));
-        assert_eq!(
-            send(&mut peer, b'P', &parse(name, VALIDATION, &[])),
-            failure(BOUND_VERIFICATION)
-        );
-    }
-    let (mut peer, _) = Conversation::start(Script::SilentVerification);
-    let sql = crate::verification::rendered();
-    assert!(send(&mut peer, b'Q', &query_body(&sql)).is_empty());
-    assert!(
-        send(&mut peer, b'S', b"").is_empty(),
-        "nothing more is answered"
-    );
 }

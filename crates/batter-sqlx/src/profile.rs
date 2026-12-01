@@ -1,8 +1,6 @@
 //! Declarative session policy, not evidence about an arbitrary borrowed resource.
 mod validation;
 
-pub(crate) use validation::{ProfileGate, ProfileReading};
-
 use sqlx::{Connection, PgConnection};
 use std::{collections::BTreeMap, fmt, time::Duration};
 
@@ -138,13 +136,6 @@ impl PgSessionTimeouts {
 /// identifiers; setting values are bound parameters. No setup callback can run
 /// application SQL before the policy is checked.
 /// PostgreSQL 18 is the minimum supported server.
-///
-/// Validation reads the session through one statement that inlines the
-/// declared schema and setting names as literals, each with a delimiter of its
-/// own. After body SQL changes `client_encoding`, a non-ASCII declared name can
-/// read as a different name or make that statement fail as a whole; it cannot
-/// change the statement's syntax. [`crate::PgCommitNotSubmitted`] states how
-/// the atomic runners classify such a failure.
 ///
 /// Search-path schemas are a trust declaration: only include schemas whose
 /// object creators you trust. `pg_catalog` is implicitly searched first and

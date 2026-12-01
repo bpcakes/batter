@@ -177,8 +177,9 @@ pub async fn run_atomic_with<T, P: PgFailurePolicy<T>>(
     Box::pin(with(pool, None, policy, work)).await
 }
 
-/// Profiled counterpart of [`run_atomic_with`]. Setup and revalidation use the
-/// declared profile, with the same guarantees as [`crate::run_atomic_profiled`].
+/// Profiled counterpart of [`run_atomic_with`]. Setup and the checks before
+/// each operation's work and before `COMMIT` use the declared profile, with the
+/// same guarantees as [`crate::run_atomic_profiled`].
 ///
 /// ```no_run
 /// async fn append<P: batter_sqlx::PgFailurePolicy<i64>>(

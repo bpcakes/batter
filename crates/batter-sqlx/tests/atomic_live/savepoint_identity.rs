@@ -95,9 +95,9 @@ enum RolledPast {
     Plain,
     // The same through the profiled reading.
     Profiled,
-    // The body also changes a declared setting: validation fails on profile
-    // drift before the RELEASE, so only the probe can notice that the
-    // savepoint is gone.
+    // The body also changes a declared setting. No profile check runs after
+    // body SQL, so the runner's RELEASE still finds the savepoint gone, and
+    // the drift is never what is reported.
     ProfiledDrift,
 }
 
@@ -169,7 +169,7 @@ async fn rolled_past_operation_savepoint_stays_uncertain() -> Result {
                 panic!("the operation's loss ends the scope ({runner:?})");
             };
             assert!(Arc::ptr_eq(&cause, &received), "{runner:?}");
-            // The failed RELEASE, or the drift the validation found.
+            // The failed RELEASE.
             assert!(matches!(*cause, PgTransactionError::Query(_)), "{runner:?}");
         }
         require!(case.rows().await? == 0, "no original transaction committed")

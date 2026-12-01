@@ -28,15 +28,8 @@ mod observation;
 mod peer;
 #[path = "decision_read/protocol.rs"]
 mod protocol;
-// The adapter's own observation renderer, so the peer recognizes the profile
-// verification by its exact text.
-#[allow(dead_code, reason = "shared renderer; this suite uses part of it")]
-#[path = "../src/profile/validation/render.rs"]
-mod render;
 #[path = "decision_read/statement.rs"]
 mod statement;
-#[path = "decision_read/verification.rs"]
-mod verification;
 
 use batter_core::operation::{Interruption, OperationContext, OperationOwner, RootDeadline};
 use batter_sqlx::{
@@ -44,6 +37,7 @@ use batter_sqlx::{
 };
 use frontend::Frontend;
 use peer::{End, MARKER, OBSERVE, Peer, Script};
+use protocol::VALIDATION;
 use sqlx::{
     Postgres, Row,
     postgres::{PgArguments, PgRow},
@@ -94,10 +88,8 @@ async fn statement_end(peer: &Peer, database: &PgProfiledPool, index: usize) -> 
     let messages = &transcript.messages;
     assert!(sent_statement(messages), "nothing follows: {messages:?}");
     let setup = &messages[..messages.len() - statement().len()];
-    assert!(
-        setup.iter().any(verification::sent),
-        "profile verified first"
-    );
+    let verification = Frontend::NamedParse(VALIDATION.into());
+    assert!(setup.contains(&verification), "profile verified first");
     assert!(
         !setup.iter().any(|message| message.carries_sql(SQL)),
         "one statement"
@@ -372,10 +364,14 @@ async fn interruptions_before_the_read_starts_never_connect() {
 #[tokio::test]
 async fn interruption_while_acquiring_reports_the_acquisition_stage() {
     let started: fn(&[Frontend]) -> bool = |m| m.contains(&Frontend::Startup);
-    let verifying: fn(&[Frontend]) -> bool = |m| m.iter().any(verification::sent);
-    // Silent before the greeting, then silent at the profile verification,
-    // whose one Query arrives and is never answered: both are acquisition,
-    // before the decision statement exists.
+    let verifying: fn(&[Frontend]) -> bool = |m| {
+        let verification = m
+            .iter()
+            .position(|m| *m == Frontend::NamedParse(VALIDATION.into()));
+        verification.is_some_and(|start| m[start..].contains(&Frontend::Execute))
+    };
+    // Silent before the greeting, then silent at the profile verification:
+    // both are acquisition, before the decision statement exists.
     for (script, reached) in [
         (Script::SilentStartup, started),
         (Script::SilentVerification, verifying),

@@ -4,15 +4,16 @@
 //! transaction nor have its own code run by one. Replacing the runner's
 //! prepared statements forges runner-owned session state and is outside the
 //! runner's guarantees; the forging case pins how the readings are written
-//! instead. Each one, the profiled observation included, is parsed afresh, so
-//! that case fails if a reading is ever cached again.
+//! instead. Every continuity reading is parsed afresh, so that case fails if
+//! one is ever cached again; the profiled runners' prepared profile check,
+//! which the case forges too, never runs after body SQL.
 use super::commit_submission::Sessions;
 use super::policy::{Failure, Policy};
 use super::*;
 use batter_core::operation::OperationError;
 use batter_sqlx::{
     PgAtomicError, PgAtomicUncertainty, PgRerunAuthorization, PgRerunOutcome, PgScopeError,
-    PgScopeLoss, PgTransactionError, run_atomic, run_atomic_fail_fast_with,
+    PgScopeLoss, PgTransactionError, run_atomic, run_atomic_fail_fast_with, run_atomic_profiled,
     run_atomic_profiled_fail_fast_with, run_atomic_profiled_rerun_in,
 };
 use sqlx::{PgPool, Row};
@@ -181,62 +182,103 @@ async fn forged_prepared_statements_never_identify_a_committed_body() -> Result 
             panic!("a single, final attempt");
         };
         assert!(scope_lost(&error));
-        // A fail-fast call returns Ok after committing and forging, so only
-        // the validation reading after it can find the transaction gone: the
-        // plain reading, which the earlier call's validation already ran, or
-        // the profiled observation, which also ran before each call. Recovery
-        // never runs, so no rollback to a savepoint answers in their place.
-        for runner in [FailFast::Plain, FailFast::Profiled] {
-            let work = async |mut scope: batter_sqlx::PgPolicyScope<'_, i64, Policy>| {
-                scope
-                    .sql(async |sql| {
-                        sqlx::raw_sql("SELECT 1").execute(sql.executor()).await?;
-                        Ok(())
-                    })
-                    .await?;
-                scope
-                    .sql(async |sql| {
-                        commit_and_forge(case, sql).await.unwrap();
-                        Ok(())
-                    })
-                    .await?;
-                Ok(3)
-            };
-            let error = match runner {
-                FailFast::Plain => run_atomic_fail_fast_with(case.pool, &Policy, work).await,
-                FailFast::Profiled => {
-                    run_atomic_profiled_fail_fast_with(
-                        case.pool,
-                        &case.sessions.profile,
-                        &Policy,
-                        work,
-                    )
-                    .await
-                }
-            }
-            .unwrap_err();
-            let Failure::Completion(outcome) = error else {
-                panic!("a forged reading is no identification ({runner:?})");
-            };
-            let PgAtomicUncertainty::ScopeLost {
-                result: Err(Failure::Scope(_)),
-                cause: PgScopeLoss::Transaction(cause),
-            } = *outcome
-            else {
-                panic!("the validation reading found the transaction gone ({runner:?})");
-            };
-            assert!(
-                matches!(*cause, PgTransactionError::TransactionBoundaryLost),
-                "{runner:?}"
-            );
-        }
+        forged_operations_that_return(case).await;
+        forged_fail_fast_calls(case).await;
         require!(
-            case.count(case.table).await? == 4,
+            case.count(case.table).await? == 6,
             "only each body's own COMMIT published its write, once"
         )
     })
     .await;
     fixture.finish(body).await
+}
+
+// A recoverable operation returns Ok after committing and forging: the reading
+// after it, before the runner's RELEASE touches the savepoint, finds the
+// transaction gone, with or without a profile.
+async fn forged_operations_that_return(case: &Case<'_>) {
+    for profiled in [false, true] {
+        let work = async |scope: &mut batter_sqlx::PgAtomicScope| {
+            scope
+                .application(async |sql| {
+                    sqlx::raw_sql("SELECT 1").execute(sql.executor()).await?;
+                    Ok::<_, sqlx::Error>(())
+                })
+                .await?;
+            scope
+                .application(async |sql| {
+                    commit_and_forge(case, sql).await.unwrap();
+                    Ok::<_, sqlx::Error>(())
+                })
+                .await?;
+            Ok::<_, PgScopeError<sqlx::Error>>(2)
+        };
+        let error = if profiled {
+            run_atomic_profiled(case.pool, &case.sessions.profile, work).await
+        } else {
+            run_atomic(case.pool, work).await
+        }
+        .unwrap_err();
+        let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
+            cause: PgScopeLoss::Transaction(cause),
+            ..
+        }) = error
+        else {
+            panic!("a forged reading is no identification (profiled: {profiled})");
+        };
+        assert!(
+            matches!(*cause, PgTransactionError::TransactionBoundaryLost),
+            "the reading, not the RELEASE, found it (profiled: {profiled})"
+        );
+    }
+}
+
+// A fail-fast call returns Ok after committing and forging, so only the
+// reading after it can find the transaction gone: the continuity reading,
+// which the earlier call's validation already ran, in both runners. The
+// profiled one's prepared profile check ran before each call and is forged,
+// but never runs after body SQL. Recovery never runs, so no rollback to a
+// savepoint answers in their place.
+async fn forged_fail_fast_calls(case: &Case<'_>) {
+    for runner in [FailFast::Plain, FailFast::Profiled] {
+        let work = async |mut scope: batter_sqlx::PgPolicyScope<'_, i64, Policy>| {
+            scope
+                .sql(async |sql| {
+                    sqlx::raw_sql("SELECT 1").execute(sql.executor()).await?;
+                    Ok(())
+                })
+                .await?;
+            scope
+                .sql(async |sql| {
+                    commit_and_forge(case, sql).await.unwrap();
+                    Ok(())
+                })
+                .await?;
+            Ok(3)
+        };
+        let error = match runner {
+            FailFast::Plain => run_atomic_fail_fast_with(case.pool, &Policy, work).await,
+            FailFast::Profiled => {
+                run_atomic_profiled_fail_fast_with(case.pool, &case.sessions.profile, &Policy, work)
+                    .await
+            }
+        }
+        .unwrap_err();
+        let Failure::Completion(outcome) = error else {
+            panic!("a forged reading is no identification ({runner:?})");
+        };
+        let PgAtomicUncertainty::ScopeLost {
+            result: Err(Failure::Scope(_)),
+            cause: PgScopeLoss::Transaction(cause),
+        } = *outcome
+        else {
+            panic!("the validation reading found the transaction gone ({runner:?})");
+        };
+        assert!(
+            matches!(*cause, PgTransactionError::TransactionBoundaryLost),
+            "{runner:?}"
+        );
+    }
 }
 
 // Which fail-fast runner validates the forging call.
@@ -272,8 +314,8 @@ async fn shadowed_catalog_names_never_run_body_code_in_a_reading() -> Result {
         .await
         .unwrap_err();
         assert!(scope_lost(&error));
-        // The profiled runner: the body returns Ok, and the profiled
-        // observation validates the session.
+        // The profiled runner: the body returns Ok, and the reading after it
+        // is the continuity reading alone.
         let outcome = run_atomic_profiled_rerun_in(
             &case.sessions.database,
             case.sessions.owner.context(),

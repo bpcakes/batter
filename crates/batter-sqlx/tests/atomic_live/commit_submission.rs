@@ -298,7 +298,8 @@ async fn observed_transaction_change_outranks_profile_drift() -> Result {
     .await?;
     let sessions = Sessions::new(&fixture.pool)?;
     // Commit the transaction, then drift the profile in the same statement:
-    // one validation observes both, and the change must win.
+    // the reading after the body finds the change, and the drift is never
+    // checked in its place.
     let escape = format!("INSERT INTO {table} VALUES (1); COMMIT; SET search_path = pg_catalog");
     let body = unwound(async {
         let error =
@@ -383,11 +384,10 @@ enum Drift {
 }
 
 // A body can make its transaction read-only mid-way. With the profile drifted
-// in the same statement, the reading still finds the original XID, so only the
-// access-mode comparison tells the change apart, and it must outrank the
-// drift: uncertain, with the access change retained. The continuity mismatch
-// closes the observation's profile gate, so no declared value is evaluated or
-// sent, whatever the session's encoding can carry.
+// as well, the reading still finds the original XID, so only the access-mode
+// comparison tells the change apart, and it must outrank the drift: uncertain,
+// with the access change retained. No profile check runs after body SQL, so
+// no declared value is sent, whatever the session's encoding can carry.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn active_access_change_outranks_profile_drift() -> Result {
@@ -454,89 +454,83 @@ async fn active_access_change_outranks_profile_drift() -> Result {
     fixture.finish(body).await
 }
 
-// Recovery that rolls back to and releases its savepoint, and whose identifying
-// validation then fails natively, hands the probe a released savepoint: the
-// probe must not look for it again, and an original reading is then enough.
-// Here another session drops a declared schema the body never uses while the
-// operation runs; the operation rejects, recovery succeeds, and validation
-// finds the schema gone in the still-original transaction.
+// Another session drops a declared schema the body never uses while an
+// operation runs, and the operation rejects. Recovery rolls back to and
+// releases its savepoint, and its continuity reading identifies the original
+// transaction, so the rejection comes back and the scope stays usable: no
+// profile check runs after body SQL. The check before COMMIT finds the drift,
+// and a rejection's ROLLBACK follows a continuity reading alone. Neither
+// attempt commits anything.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
-async fn validation_failure_after_released_recovery_never_submits() -> Result {
+async fn external_drift_during_a_rejected_operation_never_commits() -> Result {
     let mut fixture = fixture().await?;
-    let schema = format!("released_{}", fixture.key);
     let table = format!("batter_released_{}", fixture.key);
+    let schemas = [false, true].map(|reject| format!("released_{}_{reject}", fixture.key));
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE SCHEMA {schema}; CREATE TABLE {table}(id integer)"
+        "CREATE SCHEMA {}; CREATE SCHEMA {}; CREATE TABLE {table}(id integer)",
+        schemas[0], schemas[1]
     )))
     .execute(&mut fixture.observer)
     .await?;
     let sessions = Sessions::new(&fixture.pool)?;
     let login = fixture.pool.connect_options().get_username().to_owned();
-    let profile = PgSessionProfile::new(
-        &login,
-        &login,
-        vec!["public".into(), schema.clone()],
-        PgSessionTimeouts::disabled(),
-    )?;
     let body = unwound(async {
-        let mut received = None;
-        let error = batter_sqlx::run_atomic_profiled(&fixture.pool, &profile, async |scope| {
-            let failure = scope
-                .application(async |sql| {
-                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                        "INSERT INTO {table} VALUES (1)"
-                    )))
-                    .execute(sql.executor())
-                    .await?;
-                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema}")))
-                        .execute(&sessions.observer)
-                        .await?;
-                    Err::<(), _>(sqlx::Error::Protocol("rejected".into()))
+        for (reject, schema) in [false, true].into_iter().zip(&schemas) {
+            let profile = PgSessionProfile::new(
+                &login,
+                &login,
+                vec!["public".into(), schema.clone()],
+                PgSessionTimeouts::disabled(),
+            )?;
+            let outcome =
+                batter_sqlx::run_atomic_profiled(&fixture.pool, &profile, async |scope| {
+                    let rejected = scope
+                        .application(async |sql| {
+                            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                                "INSERT INTO {table} VALUES (1)"
+                            )))
+                            .execute(sql.executor())
+                            .await?;
+                            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema}")))
+                                .execute(&sessions.observer)
+                                .await?;
+                            Err::<(), _>(sqlx::Error::Protocol("rejected".into()))
+                        })
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            rejected,
+                            PgScopeError::Application(sqlx::Error::Protocol(_))
+                        ),
+                        "recovery identified the original transaction ({reject})"
+                    );
+                    if reject { Err(rejected) } else { Ok(8) }
                 })
-                .await
-                .unwrap_err();
-            let PgScopeError::Terminal(PgScopeFailure::Recovery {
-                application,
-                recovery,
-            }) = failure
-            else {
-                panic!("the failed identifying validation ends the scope");
-            };
-            assert!(
-                matches!(application, sqlx::Error::Protocol(_)),
-                "the operation's own rejection is retained"
-            );
-            received = Some(recovery);
-            Ok::<_, PgScopeError<sqlx::Error>>(8)
-        })
-        .await
-        .unwrap_err();
-        let PgAtomicError::CommitNotSubmitted(evidence) = error else {
-            panic!("an original reading after released recovery is never-submitted");
-        };
-        let PgScopeLoss::Transaction(cause) = evidence.cause() else {
-            panic!("the native validation failure is the cause");
-        };
-        let received = received.ok_or("the body received the loss")?;
-        require!(
-            std::sync::Arc::ptr_eq(cause, &received),
-            "the retained cause is the one the body received"
-        )?;
-        require!(
-            matches!(**cause, PgTransactionError::Query(_)),
-            "the profile check failed natively"
-        )?;
+                .await;
+            if reject {
+                let Err(PgAtomicError::Rejected(PgScopeError::Application(_))) = outcome else {
+                    panic!("a rejection's ROLLBACK follows a continuity reading alone");
+                };
+            } else {
+                let Err(PgAtomicError::CommitNotSubmitted(evidence)) = outcome else {
+                    panic!("the check before COMMIT finds the drift");
+                };
+                never_submitted("run_atomic_profiled", &evidence, 8);
+            }
+        }
         let rows: i64 =
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
                 .fetch_one(&sessions.observer)
                 .await?;
-        require!(rows == 0, "nothing of the attempt committed")
+        require!(rows == 0, "nothing of either attempt committed")
     })
     .await;
     sessions.close().await;
     let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP TABLE {table}; DROP SCHEMA IF EXISTS {schema}"
+        "DROP TABLE {table}; DROP SCHEMA IF EXISTS {}; DROP SCHEMA IF EXISTS {}",
+        schemas[0], schemas[1]
     )))
     .execute(&mut fixture.observer)
     .await

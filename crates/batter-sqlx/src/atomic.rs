@@ -23,8 +23,10 @@ use sqlx::{PgPool, Row};
 /// Every SQL scope consumes the owner. Cancellation, panic, boundary loss and
 /// all completion paths retire the physical connection; retirement does not
 /// confirm server rollback. Acquisition resets session state before BEGIN. The
-/// top-level XID is assigned at birth and checked after every scope and before
-/// completion. Use PostgreSQL 18 or later.
+/// top-level XID is assigned at birth and read again after every scope's SQL,
+/// before `ROLLBACK`, and, without a declared profile, before `COMMIT`. A
+/// declared profile is checked before every scope's work and before `COMMIT`.
+/// Use PostgreSQL 18 or later.
 ///
 /// ```no_run
 /// use batter_sqlx::low_level::PgAtomicTransaction;
@@ -217,12 +219,11 @@ impl PgAtomicTransaction {
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
     ) -> Result<(Self, Result<T, E>), Lost<E>> {
         // No native connection escapes this owner, and every returning operation
-        // already validated session/transaction state. A profile also observes
-        // external schema existence/USAGE, which another session can change while
-        // this owner is idle; keep its opening check before invoking work.
-        if self.profile.is_some() {
-            self.validate().await?;
-        }
+        // already read continuity after its SQL. The profile is checked here,
+        // never after body SQL: it finds drift the previous operation's body
+        // made before more work runs, and external schema existence/USAGE,
+        // which another session can change while this owner is idle.
+        self.check_profile().await?;
         let savepoint = ScopeSavepoint::begin(self.lease.connection_mut()).await?;
         let result = work(&mut PgScopedSql {
             connection: self.lease.connection_mut(),
@@ -243,9 +244,11 @@ impl PgAtomicTransaction {
         }
     }
 
-    /// Validate continuity, then submit COMMIT with no intervening application
-    /// code. There is no await after the acknowledged COMMIT before returning
-    /// evidence. Dropping this future may lose acknowledgement even if
+    /// Check the declared profile, or without one read continuity again, then
+    /// submit COMMIT with no intervening application code. No application SQL
+    /// ran since the last scope's continuity reading identified this
+    /// transaction. There is no await after the acknowledged COMMIT before
+    /// returning evidence. Dropping this future may lose acknowledgement even if
     /// PostgreSQL commits.
     ///
     /// A failure returns [`PgCommitError`], whose rustdoc states which case
@@ -254,7 +257,7 @@ impl PgAtomicTransaction {
     /// Migration: the error type was [`CommitUnconfirmed`] and is now
     /// [`PgCommitError`]; see its rustdoc for the exhaustive match.
     pub async fn commit(mut self) -> Result<PgCommitConfirmed, PgCommitError> {
-        if let Err(cause) = self.validate().await {
+        if let Err(cause) = self.check_before_commit().await {
             // COMMIT was never submitted; dropping `self` retires the session.
             return Err(PgCommitError::before_submission(cause));
         }
@@ -276,12 +279,29 @@ impl PgAtomicTransaction {
         Ok(PgRollbackConfirmed(()))
     }
 
+    // The continuity reading, parsed afresh: after body SQL, before ROLLBACK,
+    // and before COMMIT without a profile.
     async fn validate(&mut self) -> Result<(), PgTransactionError> {
-        scope::validate_transaction(
-            self.lease.connection_mut(),
-            &self.xid,
-            self.profile.as_ref(),
-        )
-        .await
+        scope::validate_transaction(self.lease.connection_mut(), &self.xid).await
+    }
+
+    // The declared profile's bound check, sent only where no body SQL ran since
+    // a continuity reading identified this transaction. Continuity there rests
+    // on that reading, so the statement's own continuity columns are not
+    // compared: a body that replaced it must not be able to report a change.
+    async fn check_profile(&mut self) -> Result<(), PgTransactionError> {
+        match &self.profile {
+            None => Ok(()),
+            Some(profile) => Ok(profile.verify(self.lease.connection_mut()).await?),
+        }
+    }
+
+    // Immediately before COMMIT: the profile's check, or without a profile the
+    // continuity reading again.
+    async fn check_before_commit(&mut self) -> Result<(), PgTransactionError> {
+        match self.profile {
+            Some(_) => self.check_profile().await,
+            None => self.validate().await,
+        }
     }
 }

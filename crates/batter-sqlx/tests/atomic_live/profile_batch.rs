@@ -1,7 +1,6 @@
 use super::{
     fixture,
-    support::{Result, bounded, combine, require},
-    unwound,
+    support::{Result, bounded, combine},
     validation::counted,
 };
 use batter_sqlx::{PgSessionProfile, PgSessionTimeouts};
@@ -105,79 +104,6 @@ async fn batched_profiles_preserve_large_declarations_and_statement_count() -> R
     fixture.finish(body).await
 }
 
-// Every profiled validation runs the observation, so its result must not grow
-// with the declarations beyond one row per setting: the session facts come
-// once, in a facts row after the continuity row, and each detail row carries
-// only its setting; with the gate closed only the continuity row comes back.
-#[tokio::test]
-#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn profile_observation_returns_its_session_facts_once() -> Result {
-    let fixture = fixture().await?;
-    let body = unwound(async {
-        let mut connection = fixture.pool.acquire().await?;
-        let settings = vec!["search_path", "row_security", "timezone"];
-        let observe = async |connection: &mut sqlx::PgConnection, gate: bool| {
-            sqlx::query(include_str!("../../src/profile/validation.sql"))
-                .bind(vec!["public"])
-                .bind(vec!["lock_timeout"])
-                .bind(&settings)
-                .bind(gate)
-                .fetch_all(connection)
-                .await
-        };
-        // A closed gate returns the continuity row alone: no profile fact is
-        // evaluated or sent.
-        let closed = observe(&mut connection, false).await?;
-        require!(closed.len() == 1, "only the continuity row")?;
-        require!(
-            closed[0].try_get::<i64, _>("part")? == 0
-                && closed[0]
-                    .try_get::<Option<String>, _>("isolation")?
-                    .is_some()
-                && closed[0].try_get::<Option<String>, _>("path")?.is_none(),
-            "the continuity row holds no profile fact"
-        )?;
-        let rows = observe(&mut connection, true).await?;
-        let [continuity, facts, details @ ..] = rows.as_slice() else {
-            return Err("a continuity row and a facts row".into());
-        };
-        require!(
-            details.len() == settings.len(),
-            "one detail row per declared setting"
-        )?;
-        require!(
-            continuity.try_get::<i64, _>("part")? == 0
-                && continuity.try_get::<Option<String>, _>("path")?.is_none(),
-            "the continuity row comes first and holds no profile fact"
-        )?;
-        require!(
-            facts.try_get::<i64, _>("part")? == 1
-                && facts.try_get::<Option<String>, _>("path")?.is_some()
-                && facts.try_get::<Option<String>, _>("isolation")?.is_none()
-                && facts
-                    .try_get::<Option<i64>, _>("setting_position")?
-                    .is_none(),
-            "the facts row carries the session facts once and no setting"
-        )?;
-        for (index, row) in details.iter().enumerate() {
-            require!(
-                row.try_get::<i64, _>("part")? == 2
-                    && row.try_get::<Option<String>, _>("path")?.is_none()
-                    && row.try_get::<Option<Vec<bool>>, _>("schemas")?.is_none()
-                    && row.try_get::<Option<Vec<i64>>, _>("timeouts")?.is_none(),
-                "a detail row repeats no session fact"
-            )?;
-            require!(
-                row.try_get::<i64, _>("setting_position")? == i64::try_from(index + 1)?,
-                "detail rows follow the declaration order"
-            )?;
-        }
-        Ok(())
-    })
-    .await;
-    fixture.finish(body).await
-}
-
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profile_timeout_display_units_preserve_exact_milliseconds() -> Result {
@@ -212,7 +138,7 @@ async fn profile_timeout_display_units_preserve_exact_milliseconds() -> Result {
                     .await?;
                 // Exercise the production conversion, including all declared
                 // timeout slots, so it cannot diverge from a test-only replica.
-                let rows = sqlx::query(include_str!("../../src/profile/validation.sql"))
+                let observed = sqlx::query(include_str!("../../src/profile/validation.sql"))
                     .bind(vec!["public"])
                     .bind(vec![
                         "statement_timeout",
@@ -221,11 +147,8 @@ async fn profile_timeout_display_units_preserve_exact_milliseconds() -> Result {
                         "transaction_timeout",
                     ])
                     .bind(Vec::<String>::new())
-                    .bind(true)
-                    .fetch_all(&mut *connection)
+                    .fetch_one(&mut *connection)
                     .await?;
-                // The facts row follows the continuity row.
-                let observed = rows.get(1).ok_or("no facts row")?;
                 let timeouts: Vec<Option<i64>> = observed.try_get("timeouts")?;
                 assert_eq!(
                     timeouts,

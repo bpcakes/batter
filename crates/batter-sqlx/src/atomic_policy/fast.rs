@@ -54,7 +54,7 @@ impl Error for PgScopeRolledBack {}
 /// a body is outside the guarantees. The runner detects a
 /// removed guard only when one of its own statements touches it: a body that
 /// releases the guard and completes still commits its original transaction,
-/// which the validation before `COMMIT` identifies.
+/// which the continuity reading after its SQL identifies.
 /// Success still requires acknowledged commit. Use
 /// [`PgPolicyScope::recoverable_sql`] for an explicitly recoverable operation, or
 /// [`super::run_atomic_with`] for the existing recoverable default.

@@ -51,7 +51,7 @@ pub enum Script {
     RejectLogin,
     /// Never answer the startup message.
     SilentStartup,
-    /// Answer startup, never the profile verification's Query.
+    /// Answer startup, never the profile verification's execution.
     SilentVerification,
     /// Answer startup and the profile, never a decision execution.
     SilentExecution,

@@ -24,9 +24,7 @@ impl PgAtomicTransaction {
         guard: &ScopeSavepoint,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
     ) -> Result<FastOperation<T, E>, Lost<E>> {
-        if self.profile.is_some() {
-            self.validate().await?;
-        }
+        self.check_profile().await?;
         let result = work(&mut PgScopedSql {
             connection: self.lease.connection_mut(),
         })

@@ -17,6 +17,20 @@ fn not_submitted_by_drift(error: Failure) {
     assert!(matches!(**cause, PgTransactionError::Query(_)));
 }
 
+// What follows a call that changes a declared setting. No profile check runs
+// after body SQL, so a call that returns Ok leaves the drift to the next check.
+#[derive(Clone, Copy, Debug)]
+enum Then {
+    // The call rejects: the fail-fast rollback discards the change.
+    CallRejects,
+    // The call returns Ok and the body completes: the check before COMMIT
+    // finds the drift.
+    BodyCompletes,
+    // The call returns Ok and the body rejects: the rejection's ROLLBACK
+    // follows a continuity reading alone.
+    BodyRejects,
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn fail_fast_profile_checks_before_work_and_restores_rejected_changes() -> Result {
@@ -34,7 +48,7 @@ async fn fail_fast_profile_checks_before_work_and_restores_rejected_changes() ->
             PgSessionTimeouts::disabled(),
         )?
         .with_setting("app.tenant", "original")?;
-        for rejection in [true, false] {
+        for then in [Then::CallRejects, Then::BodyCompletes, Then::BodyRejects] {
             let error = run_atomic_profiled_fail_fast_with(
                 &fixture.pool,
                 &profile,
@@ -45,22 +59,28 @@ async fn fail_fast_profile_checks_before_work_and_restores_rejected_changes() ->
                             sqlx::query("SELECT set_config('app.tenant', 'changed', true)")
                                 .execute(sql.executor())
                                 .await?;
-                            if rejection {
-                                Err(Failure::Rejected("restore settings"))
-                            } else {
-                                Ok(())
+                            match then {
+                                Then::CallRejects => Err(Failure::Rejected("restore settings")),
+                                Then::BodyCompletes | Then::BodyRejects => Ok(()),
                             }
                         })
                         .await?;
-                    Ok(1)
+                    match then {
+                        Then::BodyRejects => Err(Failure::Rejected("rejected after drift")),
+                        Then::CallRejects | Then::BodyCompletes => Ok(1),
+                    }
                 },
             )
             .await
             .unwrap_err();
-            if rejection {
-                assert!(matches!(error, Failure::Rejected("restore settings")));
-            } else {
-                not_submitted_by_drift(error);
+            match then {
+                Then::CallRejects => {
+                    assert!(matches!(error, Failure::Rejected("restore settings")));
+                }
+                Then::BodyCompletes => not_submitted_by_drift(error),
+                Then::BodyRejects => {
+                    assert!(matches!(error, Failure::Rejected("rejected after drift")));
+                }
             }
         }
         let error = run_atomic_profiled_fail_fast_with(

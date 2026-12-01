@@ -179,37 +179,6 @@ async fn acquisition(pool: &PgPool) -> Result<Vec<String>> {
     Ok(executed)
 }
 
-/// The statements with each delimiter's random part, `$t` and 32 lowercase hex
-/// digits before `_`, replaced by a fixed token: every profile verification
-/// draws its own, so two acquisitions compare equal only after it.
-fn fixed_random(statements: &[String]) -> Vec<String> {
-    statements
-        .iter()
-        .map(|statement| {
-            let mut fixed = String::with_capacity(statement.len());
-            let mut rest = statement.as_str();
-            while let Some(at) = rest.find("$t") {
-                let (head, tail) = rest.split_at(at + 2);
-                fixed.push_str(head);
-                rest = match (tail.get(..32), tail.get(32..)) {
-                    (Some(random), Some(after)) if is_random(random) && after.starts_with('_') => {
-                        fixed.push_str("RANDOM");
-                        after
-                    }
-                    _ => tail,
-                };
-            }
-            fixed.push_str(rest);
-            fixed
-        })
-        .collect()
-}
-
-fn is_random(part: &str) -> bool {
-    part.bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 /// The decision was the last statement SQLx executed, and the only time it ran;
 /// whatever precedes it is the profiled pool's acquisition work.
 fn decided_last(executed: &[String], sql: &str) -> bool {
@@ -366,7 +335,7 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
         )?;
         require!(
             matches!(executed.split_last(), Some((last, before))
-                if last == &observe && fixed_random(before) == fixed_random(&acquired)),
+                if last == &observe && before == acquired.as_slice()),
             "only acquisition precedes the decision; nothing follows it"
         )?;
         require!(
