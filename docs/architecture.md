@@ -555,8 +555,10 @@ setup and that gate, inside the same future (`batter-0naj.1`). The decision is
 invoked only after setup succeeds and is polled with the idle connection. An
 end that the exchange's own idle read returned before the verdict yields
 `AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a refusal
-in the same situation is `Refused`. An end that read did not return leaves the
-request handed off (`Unknown` or `Responded`), never reported unsent. While the
+in the same situation is `Refused`. A stop that is ready when an allow verdict
+arrives outranks the end: the outcome is then `AllowedUnsent` with the stop's
+reason. An allow verdict that arrives with no stop ready and no end returned by
+that read is handed off (`Unknown` or `Responded`), never reported unsent. While the
 connection runs, no stop is ready and the task has no cooperative budget left,
 the exchange yields instead of asking the decision; while the decision is
 pending the stops are read through the gate, not only through Tokio's

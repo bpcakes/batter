@@ -1,7 +1,19 @@
 //! Checks of the raw TLS records a client sent: whole records only, one
-//! ClientHello, and after a failed handshake nothing but alerts.
+//! ClientHello, after a failed handshake nothing but alerts, and no request
+//! marker anywhere.
 
 const HANDSHAKE: u8 = 22;
+
+/// Assert that neither `target` nor an HTTP version appears anywhere in a TLS
+/// connection's captured stream. Record framing alone accepts a well-framed
+/// handshake that carries them, so every whole-stream TLS check pairs the two.
+pub fn assert_no_request_markers(bytes: &[u8], target: &str) {
+    let text = String::from_utf8_lossy(bytes);
+    assert!(
+        !text.contains("HTTP/1.1") && !text.contains(target),
+        "request markers in the TLS stream"
+    );
+}
 const ALERT: u8 = 21;
 const CLIENT_HELLO: u8 = 1;
 

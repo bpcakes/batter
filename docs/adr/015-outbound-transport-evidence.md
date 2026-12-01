@@ -271,12 +271,14 @@ dropped while pending may already have acted. Plain `send` and `send_in`,
 no hard cut, `Migration:` note or shim applies. An end that the exchange's
 own idle read returned before the verdict yields
 `AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a refusal
-in the same situation is `Refused`. An end that read did not return leaves the
-request handed off: the outcome is post-handoff evidence, `Unknown` or
+in the same situation is `Refused`. A stop that is ready when an allow verdict
+arrives outranks the end: the outcome is then `AllowedUnsent` with the stop's
+reason. An allow verdict that arrives with no stop ready and no end returned by
+that read is handed off: the outcome is post-handoff evidence, `Unknown` or
 `Responded` when early bytes are read as the response, never an unsent claim.
 Which ends Tokio's read returns is upstream runtime behaviour, recorded in
 [the outbound references](../references/outbound-http.md); the package implies
-no stronger local guarantee. While the task has no cooperative budget left the
-exchange yields instead of asking the decision, so the next poll's read can
-look. This bound is a coordinator decision for `batter-0naj.1`, made with the
+no stronger local guarantee. While the connection runs, the gate is open and
+the task has no cooperative budget left, the exchange yields instead of asking
+the decision, so the next poll's read can look. This bound is a coordinator decision for `batter-0naj.1`, made with the
 owner informed, and it is reversible.

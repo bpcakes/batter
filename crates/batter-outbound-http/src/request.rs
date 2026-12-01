@@ -311,9 +311,11 @@ impl PreparedRequest {
     /// TLS `close_notify` included, bytes sent before any request, or a
     /// connection failure) yields `AllowedUnsent(ConnectionEnded)` with no
     /// request bytes at the peer; a refusal in the same situation is
-    /// `Refused`. An end that read did not return leaves the request handed
-    /// off: `Handed` with `Unknown`, or `Responded` when bytes the peer sent
-    /// early are read as the response. While the connection runs, no stop is
+    /// `Refused`. A stop that is ready when an allow verdict arrives outranks
+    /// the end: the outcome is then `AllowedUnsent` with the stop's reason.
+    /// An allow verdict that arrives with no stop ready and no end returned by
+    /// that read is handed off: `Handed` with `Unknown`, or `Responded` when
+    /// bytes the peer sent early are read as the response. While the connection runs, no stop is
     /// ready and the task has no cooperative budget left, the exchange yields
     /// instead of asking the decision, so the next poll's read can look. Which
     /// ends Tokio's read returns is recorded in the workspace's

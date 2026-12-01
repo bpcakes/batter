@@ -203,6 +203,79 @@ async fn the_request_is_queued_before_the_scope_ends_and_then_the_decision_is_de
     );
 }
 
+/// Which stop is ready before an allow verdict arrives.
+#[derive(Clone, Copy, Debug)]
+enum StoppedBy {
+    Deadline,
+    Cancellation,
+}
+
+/// An allow verdict that arrives once the exchange has stopped is reported and
+/// never handed off: the request is not even queued. Queuing it would wake the
+/// connection's request receiver, which the idle read registered with this
+/// counting waker, between the verdict and the end of the scope, as the
+/// handoff test above shows.
+#[tokio::test(start_paused = true)]
+async fn an_allow_verdict_after_a_stop_never_queues_the_request() {
+    for (stop, label) in [
+        (StoppedBy::Deadline, "allowed_unsent.deadline"),
+        (StoppedBy::Cancellation, "allowed_unsent.cancelled"),
+    ] {
+        let cancel = AtomicBool::new(false);
+        let gate = gate(&cancel);
+        let (connection, peer) = idle().await;
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let (marks, recorded_marks) = mpsc::channel();
+        let recorder = Recorder {
+            marks,
+            wakes: wakes.clone(),
+        };
+        match stop {
+            StoppedBy::Deadline => advance(BUDGET).await,
+            StoppedBy::Cancellation => cancel.store(true, Ordering::SeqCst),
+        }
+        let outcome = {
+            let timer = sleep_until(gate.deadline);
+            let cancelled = cancellation(&cancel);
+            tokio::pin!(timer, cancelled);
+            let exchange = decide_on(
+                connection,
+                request(),
+                &gate,
+                limit(),
+                timer,
+                cancelled,
+                |_| recorded(recorder, Reply::Allow),
+            );
+            tokio::pin!(exchange);
+            let waker = Waker::from(wakes);
+            let Poll::Ready(outcome) = exchange.as_mut().poll(&mut Context::from_waker(&waker))
+            else {
+                panic!("{stop:?}: a stopped exchange kept deciding");
+            };
+            outcome
+        };
+        assert_eq!(outcome.label(), label, "{stop:?}: {outcome:?}");
+        let marks: Vec<Mark> = recorded_marks.try_iter().collect();
+        let &[
+            Mark::Verdict(verdict),
+            Mark::ScopeEnded(scope),
+            Mark::DecisionDestroyed(_),
+        ] = marks.as_slice()
+        else {
+            panic!("{stop:?}: not verdict, scope, decision: {marks:?}");
+        };
+        assert_eq!(
+            scope, verdict,
+            "{stop:?}: the request was queued after the verdict: {marks:?}"
+        );
+        assert!(
+            written(peer).await.is_empty(),
+            "{stop:?}: a stopped exchange wrote"
+        );
+    }
+}
+
 /// How the decision phase is left without a handoff.
 #[derive(Clone, Copy, Debug)]
 enum Exit {

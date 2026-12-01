@@ -18,7 +18,10 @@ use batter_outbound_http::{
     DecidedExchange, Handed, NotAsked, PreparedRequest, RESERVE, StartRefusal, UnknownReason,
     UnsentReason, Verdict, http::Method,
 };
-use peer::{Peer, Step, assert_client_hello_only, assert_within_reserve, limit, millis, write};
+use peer::{
+    Peer, Step, assert_client_hello_only, assert_no_request_markers, assert_within_reserve, limit,
+    millis, write,
+};
 use std::{
     convert::Infallible,
     future::pending,
@@ -328,9 +331,11 @@ async fn cancellation_during_tls_setup_never_invokes_the_decision() {
         "asked before TLS completed"
     );
     assert_eq!(peer.connections(), 1);
-    // The connection carried its ClientHello and nothing after it.
+    // The connection carried its ClientHello, nothing after it and no
+    // request marker anywhere.
     peer.wait_closed(1).await;
     assert_client_hello_only(&peer.stream(0));
+    assert_no_request_markers(&peer.stream(0), "/v1/effects");
 }
 
 #[tokio::test]

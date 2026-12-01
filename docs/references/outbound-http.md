@@ -219,17 +219,21 @@ are source observations.
   still records "the connection ended" from that observation, the owned fact
   that the `Connection` future completed, so its evidence does not depend on
   hyper's channel state, and it uses neither `is_closed` nor `poll_ready`.
-- [poll_ready](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.poll_ready),
-  `ready` and `is_ready` report want's `poll_want` and `is_wanting`: ready once
-  the dispatcher has polled for a request, an error after the receiver closed.
-  The first `send_request` is accepted without readiness (`Sender::can_send`,
-  `buffered_once`).
+- [poll_ready](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.poll_ready)
+  (`src/client/conn/http1.rs:164`) and `ready` (`:173`) report want's
+  `poll_want`: ready once the dispatcher has polled for a request, an error
+  after the receiver closed. `is_ready` (`:184`) returns a `bool` from want
+  0.3.1's `is_wanting` (`src/lib.rs:262`), which is `false` once closed, not an
+  error. The first `send_request` is accepted without readiness
+  (`Sender::can_send`, `buffered_once`).
 - [send_request](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.send_request)
-  queues the request on an unbounded channel synchronously. A closed channel
-  returns the request as a canceled "connection was not ready" error, and
-  [try_send_request](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.try_send_request)
-  hands it back inside `TrySendError`. Neither is used as unsent proof: only the
-  exchange's own record that it never called `send_request` is.
+  queues the request on an unbounded channel synchronously. On a closed channel
+  it drops the request and returns only a canceled "connection was not ready"
+  error (`src/client/conn/http1.rs:242-245`), so the caller cannot recover the
+  request. [try_send_request](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.try_send_request)
+  instead returns it inside `TrySendError` (`:272-278`). Neither readiness nor
+  either error is used as unsent proof: only the exchange's own record that it
+  never called `send_request` is.
 - Polling a [Connection](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.Connection.html)
   with no request queued runs `Dispatcher::poll_loop`. The client's
   `can_read_head` is false while nothing was written, so
@@ -270,9 +274,11 @@ are source observations.
   - readiness recorded after that read is not read before the handoff,
     because no other read precedes it.
 
-  An end the read did not return leaves the request handed off: `Handed` with
-  `Unknown`, or `Responded` when bytes the peer sent early are read as the
-  response. Every unsent return precedes `send_request`, so a missed end never
+  A stop that is ready when an allow verdict arrives outranks the end: the
+  outcome is then `AllowedUnsent` with the stop's reason. An allow verdict
+  that arrives with no stop ready and no end returned by that read is handed
+  off: `Handed` with `Unknown`, or `Responded` when bytes the peer sent early
+  are read as the response. Every unsent return precedes `send_request`, so a missed end never
   produces an unsent claim. Over TLS, tokio-rustls returns end of stream for a
   `close_notify` although TCP stays open. A post-handshake record without
   plaintext, such as a session ticket, makes the read return `Pending`, so the
@@ -307,7 +313,9 @@ are source observations.
   the peer's early answer as `handed.responded`, and a peer that sent FIN and
   kept reading got the request in 96 of 100 runs. With a 20 ms pause before
   the verdict, all 100 runs were `allowed_unsent.connection_ended`. No outcome
-  claimed unsent with request bytes at the peer.
+  claimed unsent with request bytes at the peer. A pause is not an
+  observation, so that test was replaced by the private socket tests. They
+  release the decision only after the client's own read has returned the end.
 
   A synchronous socket check after the verdict was assessed and not added:
   - without `unsafe` it needs a second, duplicated file descriptor per
@@ -490,6 +498,32 @@ Each of these round-8 mutations, run alone and restored, failed its test
 
 A checker test shows the marker check rejecting a well-framed hello that
 carries the request target or `HTTP/1.1`, which framing alone accepts.
+
+The terminal review of round 8 found no behaviour defect, and nothing that
+claimed unsent for a request that reached `send_request`. It found five gaps:
+- moving `send_request` before the gate check passed every test (verified:
+  the whole package suite stayed green);
+- the socket tests took a decision poll, or a 100 ms pause, as proof of
+  what the client had read;
+- four TLS setup checks lacked the marker check;
+- the peer-end wording omitted that a ready stop outranks an end;
+- this record misstated two hyper return values.
+
+Round 9 adds a stopped-allow test that watches for the queuing wake. It
+composes the socket tests from the production pieces with observed reads, so
+each case is released on what the client's read returned, and replaces the
+pause-based test with them. It shares the marker check across every TLS setup
+check and corrects the wording.
+
+Each of these mutations, run alone and restored (local macOS arm64), failed:
+
+| Mutation | Failing tests |
+| --- | --- |
+| Queuing before the gate check | the stopped-allow test, alone |
+| Removing the ended-connection check | six tests, among them both observed socket cases and the TLS `close_notify` case |
+| Counting later decision-phase polls as ended | both TLS tests |
+| Restoring the spending probe | the one-unit test |
+| A fragment after a failed handshake | the failed-handshake test |
 
 ## Capacity and blocking work (2026-11-11)
 

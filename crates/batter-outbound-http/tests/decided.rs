@@ -17,8 +17,8 @@ use batter_outbound_http::{
     http::{Method, StatusCode},
 };
 use peer::{
-    Peer, RefusingPort, Step, after, assert_client_hello_only, assert_within_reserve, limit,
-    millis, write,
+    Peer, RefusingPort, Step, after, assert_client_hello_only, assert_no_request_markers,
+    assert_within_reserve, limit, millis, write,
 };
 use std::{
     future::{pending, poll_fn},
@@ -169,9 +169,11 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
         !invoked.load(Ordering::SeqCst),
         "asked before TLS completed"
     );
-    // The connection carried its ClientHello and nothing after it.
+    // The connection carried its ClientHello, nothing after it and no
+    // request marker anywhere.
     peer.wait_closed(1).await;
     assert_client_hello_only(&peer.stream(0));
+    assert_no_request_markers(&peer.stream(0), "/v1/effects");
     // The exchange deadline ends it while the connect timeout is longer.
     let peer = Peer::start([Step::Sniff, Step::Hold]).await;
     let deadline = after(millis(600));
@@ -186,6 +188,7 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
     );
     peer.wait_closed(1).await;
     assert_client_hello_only(&peer.stream(0));
+    assert_no_request_markers(&peer.stream(0), "/v1/effects");
 }
 
 /// A task that never leaves the exchange cooperative budget still sees the
@@ -344,10 +347,12 @@ impl Ending {
     }
 }
 
-/// The exchange sees only socket events the runtime has delivered to it, so
-/// a verdict that follows the peer's end with no pause can go either way. In
+/// A verdict that follows the peer's end with no pause can go either way,
+/// because the exchange sees only an end its own idle read has returned. In
 /// every run, an outcome that claims unsent left no request byte at the peer,
-/// and any other outcome is a handoff.
+/// and any other outcome is a handoff. The private
+/// `transport/socket_decision_tests.rs` releases the verdict only after the
+/// client's read returned the end, and shows that case unsent.
 #[tokio::test]
 async fn a_peer_end_racing_the_verdict_never_claims_unsent_for_a_written_request() {
     for ending in [Ending::Close, Ending::Unsolicited] {
@@ -374,36 +379,6 @@ async fn a_peer_end_racing_the_verdict_never_claims_unsent_for_a_written_request
                 );
             }
         }
-    }
-}
-
-/// The documented detection on a real socket: an end the runtime has
-/// delivered before the poll that produces the verdict is read in that poll
-/// and seen, and the allowed request is not handed off. The decision waits for
-/// the peer's end and then pauses 100 ms of real time so the runtime's I/O
-/// driver delivers it. This test relies on that pause; the race without it is
-/// the previous test, the private decision tests show the delivered case over
-/// controlled I/O without any pause, and the private composition tests show it
-/// with the task's budget spent first.
-#[tokio::test]
-async fn a_peer_end_delivered_before_the_verdict_is_allowed_but_unsent() {
-    for ending in [Ending::Close, Ending::Unsolicited] {
-        let peer = Peer::start(ending.script()).await;
-        let request = effect(&peer.client());
-        let outcome = request
-            .send_decided(after(Duration::from_secs(2)), limit(1024), async |_| {
-                peer.wait_writes(1).await;
-                tokio::time::sleep(millis(100)).await;
-                Verdict::<_, ()>::Allow("grant")
-            })
-            .await;
-        assert!(
-            matches!(&outcome, DecidedExchange::AllowedUnsent("grant", unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
-            "{ending:?}: {outcome:?}"
-        );
-        assert_eq!(outcome.label(), "allowed_unsent.connection_ended");
-        assert!(outcome.proves_unsent());
-        assert_no_request(&peer).await;
     }
 }
 

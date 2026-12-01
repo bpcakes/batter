@@ -28,7 +28,9 @@ mod tls_records;
     unused_imports,
     reason = "shared support; each test crate uses part of it"
 )]
-pub use tls_records::{assert_client_hello_only, assert_client_hello_then_alerts};
+pub use tls_records::{
+    assert_client_hello_only, assert_client_hello_then_alerts, assert_no_request_markers,
+};
 
 /// How long a test waits for the peer to observe a connection event.
 const OBSERVE: Duration = Duration::from_secs(5);

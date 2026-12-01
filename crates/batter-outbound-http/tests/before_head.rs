@@ -15,7 +15,7 @@ use batter_outbound_http::{
 };
 use peer::{
     Peer, RefusingPort, Step, after, assert_client_hello_only, assert_client_hello_then_alerts,
-    assert_within_reserve, limit, millis, write,
+    assert_no_request_markers, assert_within_reserve, limit, millis, write,
 };
 use std::time::Duration;
 use tokio::time::Instant;
@@ -113,20 +113,11 @@ async fn failed_tls_handshake_is_not_dispatched_and_sends_no_http() {
     assert_eq!(peer.connections(), 1);
     let stream = peer.stream(0);
     assert_client_hello_then_alerts(&stream);
-    assert_no_request_markers(&stream);
+    assert_no_request_markers(&stream, TARGET);
 }
 
-/// Neither the request target nor an HTTP version appears anywhere in a TLS
-/// connection's captured stream, as the first-read check before the
-/// whole-stream checks required. Record framing alone accepts a well-framed
-/// handshake that carries them.
-fn assert_no_request_markers(bytes: &[u8]) {
-    let text = String::from_utf8_lossy(bytes);
-    assert!(
-        !text.contains("HTTP/1.1") && !text.contains("/v1/effects"),
-        "request markers in the TLS stream"
-    );
-}
+/// The request target every TLS check here looks for, beside `HTTP/1.1`.
+const TARGET: &str = "/v1/effects";
 
 /// A ClientHello record of `body`, framed correctly.
 fn hello_carrying(body: &[u8]) -> Vec<u8> {
@@ -142,12 +133,12 @@ fn hello_carrying(body: &[u8]) -> Vec<u8> {
 #[test]
 fn the_marker_check_rejects_a_request_inside_a_well_framed_hello() {
     let ordinary = hello_carrying(&[0xaa, 0xbb]);
-    assert_no_request_markers(&ordinary);
+    assert_no_request_markers(&ordinary, TARGET);
     for marker in [&b"POST /v1/effects"[..], b"HTTP/1.1"] {
         let carrying = hello_carrying(marker);
         assert_client_hello_only(&carrying);
         assert_client_hello_then_alerts(&carrying);
-        let checked = std::panic::catch_unwind(|| assert_no_request_markers(&carrying));
+        let checked = std::panic::catch_unwind(|| assert_no_request_markers(&carrying, TARGET));
         assert!(checked.is_err(), "accepted {carrying:?}");
     }
 }
@@ -225,7 +216,7 @@ async fn assert_only_a_client_hello(peer: &Peer) {
     assert_eq!(peer.connections(), 1);
     let stream = peer.stream(0);
     assert_client_hello_only(&stream);
-    assert_no_request_markers(&stream);
+    assert_no_request_markers(&stream, TARGET);
 }
 
 #[tokio::test]

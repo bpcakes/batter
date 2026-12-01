@@ -59,15 +59,23 @@ ownership and deadline correction belong to `batter-u387`.
   with the budget spent, and a delivered end read before asking.
   `tests/answered.rs`: a decision already holding Allow handed off with one
   unit of budget left.
-  `tests/teardown.rs`: the request queued before any cleanup and the scope
-  ended before the decision future on every exit.
+  `tests/teardown.rs`: the request queued before any cleanup, an allow verdict
+  after a stop never queued, and the scope ended before the decision future
+  on every exit.
 - `src/transport/tls_write_tests.rs`: real TLS buffered-request/error-read
   regressions using the same TLS assembly and driver as production.
-- `src/transport/tls_decision_tests.rs`: a decided exchange over real
-  loopback TLS against a hand-driven rustls server that reads the ClientHello
-  in small chunks and sends one record while the decision waits, in two
-  fragments: a session ticket (stored by the client, then handed off) or a
-  `close_notify` with TCP open (`AllowedUnsent`).
+- `src/transport/socket_decision_tests.rs`: the decision phase composed from
+  the production guard, HTTP/1 handshake and `decide_on` over real loopback
+  TCP, with the client's reads observed (`Observed`, `Seen`); a FIN or an
+  early answer the idle read returned leaves the allowed request unsent.
+  Release a decision only on such an observation, never on a poll count or a
+  pause.
+- `src/transport/tls_decision_tests.rs`: the same composition over the
+  production TLS assembly against a hand-driven rustls server that reads the
+  ClientHello in small chunks and sends one record while the decision waits,
+  in two fragments synchronised on the client's raw reads: a session ticket
+  (stored by the client, then handed off) or a `close_notify` with TCP open
+  (`AllowedUnsent` once the plaintext read returned the end).
 - `src/send/tests.rs`: a ready setup poll that consumes its connect budget.
 - `src/send/body_storage_tests.rs`: body storage wiped on every exchange outcome,
   through real hyper over controlled I/O and a paused clock.
@@ -131,8 +139,9 @@ application values, and do not claim the evidence is tied to its exchange.
 State peer-end detection in the words of the frozen property: an end that
 the exchange's own idle read returned before the verdict yields
 `AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a refusal
-in the same situation is `Refused`. A missed end must lead to `Handed`, never
-to an unsent outcome. Keep Tokio's read mechanics (readiness, budget, task-dump
+in the same situation is `Refused`. A stop ready when an allow verdict arrives
+outranks the end. A missed end must lead to `Handed`, never to an unsent
+outcome, and no unsent return may follow `send_request`. Keep Tokio's read mechanics (readiness, budget, task-dump
 tracing) in `docs/references/outbound-http.md` only, and point there. Keep the
 idle read cooperative: tokio-rustls relies on the budget to bound its read loop. The
 decision has no budget of its own. The gate owns only the decision's

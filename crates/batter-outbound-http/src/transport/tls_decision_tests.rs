@@ -1,18 +1,29 @@
-//! The decision phase over real TLS on loopback, through the production
-//! transport with only its verifier and session store replaced. The peer is a
-//! rustls server driven by hand: it reads the ClientHello in small chunks, so
-//! the hello always arrives split, completes the handshake, and then, while the
+//! The decision phase over real TLS on loopback, composed from the production
+//! pieces: the TLS assembly with both write guards (`secure`), hyper's HTTP/1
+//! handshake and the decision phase, with the production client profile whose
+//! verifier and session store alone are replaced. The client's raw reads below
+//! TLS and its plaintext reads above it are observed. The peer is a rustls
+//! server driven by hand: it reads the ClientHello in small chunks, so the
+//! hello always arrives split, completes the handshake, and then, while the
 //! decision waits, sends one record in two fragments, each only after the
-//! exchange has been polled for the one before. Nothing else wakes the exchange
-//! while it decides, and each poll reads the connection before the decision,
-//! so the whole record has been read when the decision is released. A session
-//! ticket carries no plaintext: the client stores it, and the allowed request
-//! is handed off and answered. A close_notify ends the TLS session although
-//! TCP stays open: the allowed request is not handed off.
+//! client has consumed everything sent before. The decision is released only
+//! once the client shows that it processed the whole record: the session store
+//! holds the ticket, or the plaintext read returned the end. A session ticket
+//! carries no plaintext, so the allowed request is handed off and answered. A
+//! close_notify ends the TLS session although TCP stays open, so the allowed
+//! request is not handed off.
 
-use crate::{
-    Client, ConnectTimeout, DecidedExchange, Handed, Origin, ResponseLimit, UnsentReason, Verdict,
+use super::{
+    secure,
+    socket_decision_tests::{
+        Asked, Decided, GRANT, Seen, limit, observed, observing, open_gate, released, request,
+    },
 };
+use crate::{
+    Client, ConnectTimeout, DecidedExchange, Handed, Origin, UnsentReason, send::decided::decide_on,
+};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
 use rustls::{
     NamedGroup, ServerConnection,
     client::{
@@ -21,28 +32,17 @@ use rustls::{
     },
     pki_types::ServerName,
 };
-use std::{
-    future::Future,
-    io::Read,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::{io::Read, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch},
-    time::Instant,
+    sync::watch,
+    time::sleep_until,
 };
-
-const GRANT: &str = "grant";
 
 /// The server reads at most this much at a time while it handshakes, so the
 /// ClientHello always arrives across several reads.
 const HANDSHAKE_CHUNK: usize = 64;
-
-type Decided = DecidedExchange<&'static str, &'static str>;
 
 /// The one record the server sends while the decision waits.
 #[derive(Clone, Copy, Debug)]
@@ -51,23 +51,6 @@ enum Record {
     SessionTicket,
     /// A close_notify alert. The server keeps the TCP connection open.
     CloseNotify,
-}
-
-/// A decision that counts its polls and allows once released.
-struct Released {
-    polls: watch::Sender<usize>,
-    release: oneshot::Receiver<()>,
-}
-
-impl Future for Released {
-    type Output = Verdict<&'static str, &'static str>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.polls.send_modify(|polls| *polls += 1);
-        Pin::new(&mut self.release)
-            .poll(cx)
-            .map(|_| Verdict::Allow(GRANT))
-    }
 }
 
 /// The client's session store, which also counts the TLS 1.3 tickets the
@@ -116,17 +99,24 @@ impl ClientSessionStore for ReportingStore {
     }
 }
 
-/// A rustls server driven by hand over one accepted connection.
+/// A rustls server driven by hand over one accepted connection, counting the
+/// bytes it has sent.
 struct Server {
     tcp: TcpStream,
     tls: ServerConnection,
+    sent: usize,
 }
 
 impl Server {
     async fn accept(listener: &TcpListener, config: Arc<rustls::ServerConfig>) -> Self {
         let (tcp, _) = listener.accept().await.unwrap();
         let tls = ServerConnection::new(config).unwrap();
-        Self { tcp, tls }
+        Self { tcp, tls, sent: 0 }
+    }
+
+    async fn send(&mut self, bytes: &[u8]) {
+        self.tcp.write_all(bytes).await.unwrap();
+        self.sent += bytes.len();
     }
 
     /// Complete the handshake on both sides, reading in small chunks. Records
@@ -136,7 +126,7 @@ impl Server {
         while self.tls.is_handshaking() {
             if self.tls.wants_write() {
                 let flight = self.take_records();
-                self.tcp.write_all(&flight).await.unwrap();
+                self.send(&flight).await;
             } else {
                 assert!(self.receive(HANDSHAKE_CHUNK).await > 0, "the client closed");
             }
@@ -146,7 +136,7 @@ impl Server {
         // session tickets there.
         if self.tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) {
             let finished = self.take_records();
-            self.tcp.write_all(&finished).await.unwrap();
+            self.send(&finished).await;
         }
     }
 
@@ -180,15 +170,15 @@ impl Server {
         plaintext
     }
 
-    /// Send `record` in two fragments, each only after the exchange has been
-    /// polled for what came before, and return once it has been polled for the
-    /// second, when the whole record has been read.
-    async fn send_in_two_fragments(&mut self, record: &[u8], polls: &mut watch::Receiver<usize>) {
+    /// Send `record` in two fragments, each once the client's raw reads have
+    /// consumed every byte sent before it, and return when they have consumed
+    /// the second.
+    async fn send_in_two_fragments(&mut self, record: &[u8], raw: &mut watch::Receiver<Seen>) {
         let (first, second) = record.split_at(record.len() / 2);
         for fragment in [first, second] {
-            let before = *polls.borrow_and_update();
-            self.tcp.write_all(fragment).await.unwrap();
-            polls.wait_for(|polls| *polls > before).await.unwrap();
+            self.send(fragment).await;
+            let sent = self.sent;
+            raw.wait_for(|seen| seen.bytes() >= sent).await.unwrap();
         }
     }
 
@@ -207,7 +197,7 @@ impl Server {
         let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
         std::io::Write::write_all(&mut self.tls.writer(), answer).unwrap();
         let reply = self.take_records();
-        self.tcp.write_all(&reply).await.unwrap();
+        self.send(&reply).await;
         received
     }
 
@@ -221,14 +211,17 @@ impl Server {
     }
 }
 
-/// A server config for `version` sending `tickets` TLS 1.3 tickets, and a
-/// client of the production profile that trusts only its certificate and
-/// reports the tickets it stores.
+/// A server config for `version` sending `tickets` TLS 1.3 tickets, and the
+/// production client profile trusting only its certificate, with a store that
+/// reports the tickets it holds.
 fn trusted_pair(
     version: &'static rustls::SupportedProtocolVersion,
     tickets: usize,
-    port: u16,
-) -> (Arc<rustls::ServerConfig>, Client, watch::Receiver<usize>) {
+) -> (
+    Arc<rustls::ServerConfig>,
+    Arc<rustls::ClientConfig>,
+    watch::Receiver<usize>,
+) {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -243,9 +236,8 @@ fn trusted_pair(
         .unwrap();
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
     server.send_tls13_tickets = tickets;
-    let origin = Origin::https(&format!("https://localhost:{port}")).unwrap();
-    let connect = ConnectTimeout::new(Duration::from_secs(2)).unwrap();
-    let mut client = Client::new(origin, connect).unwrap();
+    let origin = Origin::https("https://localhost:1").unwrap();
+    let client = Client::new(origin, ConnectTimeout::new(Duration::from_secs(2)).unwrap()).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
     let verifier =
@@ -260,74 +252,90 @@ fn trusted_pair(
     let mut config = (*client.tls).clone();
     config.dangerous().set_certificate_verifier(verifier);
     config.resumption = Resumption::store(Arc::new(store));
-    client.tls = Arc::new(config);
-    (Arc::new(server), client, stored)
+    (Arc::new(server), Arc::new(config), stored)
 }
 
-/// What one decided exchange saw while the server sent `record`.
-struct Seen {
-    outcome: Decided,
-    /// The plaintext the server received.
-    plaintext: Vec<u8>,
-    /// TLS 1.3 tickets the client had stored when the decision was released.
-    tickets_stored: usize,
-}
-
-/// Decide an exchange while the server sends `record` over `version`,
-/// releasing the decision only once the exchange has read the whole record.
-async fn allowed_after(record: Record, version: &'static rustls::SupportedProtocolVersion) -> Seen {
+/// Decide an exchange over TLS `version` while the server sends `record`,
+/// releasing the decision only once the client shows that it processed the
+/// whole record. Returns the outcome and the plaintext the server received.
+async fn allowed_after(
+    record: Record,
+    version: &'static rustls::SupportedProtocolVersion,
+) -> (Decided, Vec<u8>) {
     let tickets = match record {
         Record::SessionTicket => 1,
         Record::CloseNotify => 0,
     };
+    let (server_config, client_config, mut stored) = trusted_pair(version, tickets);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (config, client, stored) = trusted_pair(version, tickets, port);
-    let (polls, mut asked) = watch::channel(0);
-    let (allow, release) = oneshot::channel();
-    let decide = async move |_: Instant| Released { polls, release }.await;
-    let request = client
-        .request(http::Method::GET, ["effect"])
-        .prepare()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let limit = ResponseLimit::new(1024).unwrap();
-    let exchange = tokio::spawn(request.send_decided(deadline, limit, decide));
-    let mut server = Server::accept(&listener, config).await;
-    server.handshake().await;
-    asked.wait_for(|polls| *polls >= 1).await.unwrap();
-    let pending = match record {
-        Record::SessionTicket => server.take_records(),
-        Record::CloseNotify => {
-            server.tls.send_close_notify();
-            server.take_records()
+    let address = listener.local_addr().unwrap();
+    let gate = open_gate();
+    let (decision, mut asked, allow) = released();
+    let (raw_io, mut raw) = observed(TcpStream::connect(address).await.unwrap());
+    let (plain_seen, mut plain) = watch::channel(Seen::Bytes(0));
+    let client = async {
+        let name = ServerName::try_from("localhost").unwrap();
+        let secured = secure(raw_io, client_config, name, &gate).await.unwrap();
+        let plain_io = observing(secured, plain_seen);
+        let connected = http1::handshake(TokioIo::new(plain_io)).await.unwrap();
+        let timer = sleep_until(gate.deadline);
+        let cancelled = std::future::pending::<()>();
+        tokio::pin!(timer, cancelled);
+        decide_on(
+            connected,
+            request(),
+            &gate,
+            limit(),
+            timer,
+            cancelled,
+            |_| ((), decision),
+        )
+        .await
+    };
+    let server = async {
+        let mut server = Server::accept(&listener, server_config).await;
+        server.handshake().await;
+        asked
+            .wait_for(|asked| *asked == Asked::Asked)
+            .await
+            .unwrap();
+        let pending = match record {
+            Record::SessionTicket => server.take_records(),
+            Record::CloseNotify => {
+                server.tls.send_close_notify();
+                server.take_records()
+            }
+        };
+        assert!(!pending.is_empty(), "{record:?}: nothing to send");
+        server.send_in_two_fragments(&pending, &mut raw).await;
+        // The client-side sign that it processed the whole record.
+        match record {
+            Record::SessionTicket => {
+                stored.wait_for(|tickets| *tickets >= 1).await.unwrap();
+            }
+            Record::CloseNotify => {
+                plain
+                    .wait_for(|seen| matches!(seen, Seen::Ended(_)))
+                    .await
+                    .unwrap();
+            }
+        }
+        allow.send(()).unwrap();
+        match record {
+            Record::SessionTicket => server.answer().await,
+            Record::CloseNotify => server.drain().await,
         }
     };
-    assert!(!pending.is_empty(), "{record:?}: nothing to send");
-    server.send_in_two_fragments(&pending, &mut asked).await;
-    let tickets_stored = *stored.borrow();
-    allow.send(()).unwrap();
-    let plaintext = match record {
-        Record::SessionTicket => server.answer().await,
-        Record::CloseNotify => server.drain().await,
-    };
-    Seen {
-        outcome: exchange.await.unwrap(),
-        plaintext,
-        tickets_stored,
-    }
+    tokio::join!(client, server)
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_session_ticket_while_deciding_keeps_the_connection_and_the_request_is_handed_off() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let seen = allowed_after(Record::SessionTicket, &rustls::version::TLS13).await;
-        assert_eq!(
-            seen.tickets_stored, 1,
-            "the client had not stored the ticket"
-        );
-        let DecidedExchange::Handed(GRANT, Handed::Responded(response)) = &seen.outcome else {
-            panic!("{:?}", seen.outcome);
+        let (outcome, plaintext) =
+            allowed_after(Record::SessionTicket, &rustls::version::TLS13).await;
+        let DecidedExchange::Handed(GRANT, Handed::Responded(response)) = &outcome else {
+            panic!("{outcome:?}");
         };
         assert_eq!(
             response.body().complete().map(|body| &body[..]),
@@ -335,9 +343,9 @@ async fn a_session_ticket_while_deciding_keeps_the_connection_and_the_request_is
             "the answer was not read"
         );
         assert!(
-            seen.plaintext.starts_with(b"GET /effect HTTP/1.1\r\n"),
+            plaintext.starts_with(b"GET /effect HTTP/1.1\r\n"),
             "not one request: {:?}",
-            String::from_utf8_lossy(&seen.plaintext)
+            String::from_utf8_lossy(&plaintext)
         );
     })
     .await
@@ -348,16 +356,15 @@ async fn a_session_ticket_while_deciding_keeps_the_connection_and_the_request_is
 async fn a_close_notify_while_deciding_ends_the_connection_and_the_request_is_unsent() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
-            let seen = allowed_after(Record::CloseNotify, version).await;
+            let (outcome, plaintext) = allowed_after(Record::CloseNotify, version).await;
             assert!(
-                matches!(&seen.outcome, DecidedExchange::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
-                "{version:?}: {:?}",
-                seen.outcome
+                matches!(&outcome, DecidedExchange::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
+                "{version:?}: {outcome:?}"
             );
             assert!(
-                seen.plaintext.is_empty(),
+                plaintext.is_empty(),
                 "{version:?}: {} plaintext bytes reached the server",
-                seen.plaintext.len()
+                plaintext.len()
             );
         }
     })

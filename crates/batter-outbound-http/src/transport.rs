@@ -166,6 +166,9 @@ mod decision_tests;
 mod tls_tests;
 
 #[cfg(test)]
+mod socket_decision_tests;
+
+#[cfg(test)]
 mod tls_decision_tests;
 
 #[cfg(test)]

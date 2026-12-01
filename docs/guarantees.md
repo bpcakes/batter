@@ -534,9 +534,12 @@ application.
 An end that the exchange's own idle read returned before the verdict (a peer
 close, a TLS `close_notify` included, bytes sent before any request, or a
 connection failure) yields `AllowedUnsent(ConnectionEnded)` with no request
-bytes at the peer; a refusal in the same situation is `Refused`. An end that
-read did not return leaves the request handed off: `Handed` with `Unknown`, or
-`Responded` when bytes the peer sent early are read as the response. Every
+bytes at the peer; a refusal in the same situation is `Refused`. A stop that is
+ready when an allow verdict arrives outranks the end: the outcome is then
+`AllowedUnsent` with the stop's reason. An allow verdict that arrives with no
+stop ready and no end returned by that read is handed off: `Handed` with
+`Unknown`, or `Responded` when bytes the peer sent early are read as the
+response. Every
 unsent outcome returns before `send_request`, so a missed end never produces
 an unsent claim. A post-handshake TLS record without plaintext, such as a
 session ticket, is read without ending the connection. Which ends Tokio's read
@@ -587,17 +590,23 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
 - `owned_tls_verifies_certificates_and_keeps_readable_replies_after_expiry`
   rejects an untrusted self-signed certificate and exercises a private trusting
   control over TLS 1.2/1.3, including a readable body at expiry.
-- The private `transport/tls_decision_tests.rs` runs a decided exchange over
-  the same trusting control on real loopback TLS, against a rustls server
-  driven by hand that reads the ClientHello in 64-byte chunks, so the hello
-  always arrives split. While the decision waits, the server sends one record
-  and keeps TCP open, in two fragments, each only after the exchange was
-  polled for the one before, so the whole record has been read when the
-  decision is released.
+- The private `transport/socket_decision_tests.rs` and
+  `transport/tls_decision_tests.rs` compose a decided exchange from the
+  production pieces over real loopback sockets: the transport guard (and, for
+  TLS, the `secure` assembly with the trusting control), hyper's HTTP/1
+  handshake and the decision phase. The client's reads are observed, and the
+  decision is released only once the observation shows what its own idle
+  read returned. Over plain TCP, a FIN and an early answer the read returned
+  each leave the allowed request `AllowedUnsent(ConnectionEnded)` with no
+  request byte at the peer. Over TLS, a rustls server driven by hand reads the
+  ClientHello in 64-byte chunks, so the hello always arrives split. While the
+  decision waits, it sends one record and keeps TCP open, in two fragments,
+  each once the client's raw reads consumed everything sent before.
   - After a TLS 1.3 session ticket, which a reporting session store shows the
     client stored before the release, the allowed request is handed off and
     answered.
-  - After a `close_notify` (TLS 1.2 and 1.3) the outcome is
+  - After a `close_notify` (TLS 1.2 and 1.3), released once the client's
+    plaintext read returned the end, the outcome is
     `AllowedUnsent(ConnectionEnded)` with no plaintext at the peer.
 
   Counting every later decision-phase poll as an ended connection fails the
@@ -663,10 +672,12 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   holding Allow on a Tokio oneshot is handed off before the clock moves,
   because the deferral spends no budget. In
   `send/decided/tests/teardown.rs`, the request is queued before the scope ends, observed through
-  the wake that queuing gives the connection's receiver, and every exit, by
-  handoff, refusal, deadline, late allow or drop, ends the scope before it
-  destroys the decision future; cleanup that outlasts the deadline runs after
-  the handoff. Removing the gate read after the stop sources, the polls of the
+  the wake that queuing gives the connection's receiver. An allow verdict
+  after a stop, the deadline or cancellation, is never queued: no such wake
+  comes between the verdict and the end of the scope, so the unsent proof
+  holds. Every exit, by handoff, refusal, deadline, late allow or drop, ends
+  the scope before it destroys the decision future; cleanup that outlasts
+  the deadline runs after the handoff. Removing the gate read after the stop sources, the polls of the
   cancellation future or the timer, the budget deferral, its gate condition,
   its Running condition or its place after the idle read, the setup wait's
   direct reads or their order, binding the scope before the decision, ending
@@ -681,8 +692,8 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   cancellation is not handed off, that both forms run on spawned tasks, and
   that a decision panic propagates. Cancellation during a stalled TLS
   handshake never invokes the decision, and the connection carried exactly one
-  ClientHello in whole records, as do the stalled handshakes that end at the
-  connect timeout or the deadline; a setup starved of cooperative budget on
+  ClientHello in whole records with no request marker, as do the stalled
+  handshakes that end at the connect timeout or the deadline; a setup starved of cooperative budget on
   every poll still ends at the exchange deadline; a cancelled context is reported as cancelled
   even at the lowest representable deadline; after an allow verdict the
   decision's scope is already cancelled while the peer holds its reply, and a
@@ -690,10 +701,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   the exchange is dropped. The peer keeps every byte it reads per connection
   and records a request abandoned part-way, so "no request" means no request
   byte, also while the decision runs. A peer end racing the verdict never
-  yields an unsent outcome with request bytes at the peer; once the exchange's
-  own idle read has returned the end before the verdict, the allowed request
-  is `AllowedUnsent(ConnectionEnded)` (shown with a 100 ms real-time pause
-  before the verdict).
+  yields an unsent outcome with request bytes at the peer. The case in which
+  the exchange's own idle read returned the end before the verdict is the
+  observed socket tests above.
 
 The facade feature runner checks type identity and `send_in`, rejects imports
 without `outbound-http`, and checks that both the normal leaf graph and the
@@ -737,10 +747,10 @@ standalone no-default-features tests use no batter-core.
 - A decision runs inside the exchange's budget and stops only between its
   polls, so a blocking decision poll delays every outcome. The exchange drops
   a pending decision but cannot stop work it spawned or a remote effect it
-  started. An end that the exchange's own idle read did not return before
-  the verdict leaves the request handed off, and the outcome can be `Unknown`
-  or `Responded`; which ends that read returns is recorded in
-  [the outbound references](references/outbound-http.md).
+  started. An allow verdict that arrives with no stop ready and no end
+  returned by the exchange's own idle read is handed off, and the outcome
+  can be `Unknown` or `Responded`; which ends that read returns is recorded
+  in [the outbound references](references/outbound-http.md).
   While the decision has been invoked, the connection runs and no stop is
   ready, other work in the task that leaves it no cooperative budget defers
   the decision; a task that never yields budget to it gets, at the first

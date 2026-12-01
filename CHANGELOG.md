@@ -29,9 +29,12 @@ contracts, capability facts and validation history.
   to its exchange. An end that the exchange's own idle read returned before
   the verdict (a peer close, a TLS `close_notify` included) yields
   `AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a
-  refusal in the same situation is `Refused`. An end that read did not return
-  leaves the request handed off, never reported unsent. While the task has no
-  cooperative budget left, the exchange yields instead of asking the decision.
+  refusal in the same situation is `Refused`. A stop that is ready when an
+  allow verdict arrives outranks the end. An allow verdict that arrives with
+  no stop ready and no end returned by that read is handed off, never
+  reported unsent. While the connection runs, the gate is open and the task
+  has no cooperative budget left, the exchange yields instead of asking the
+  decision.
   New
   public items `Verdict`,
   `DecidedExchange`, `NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`,
