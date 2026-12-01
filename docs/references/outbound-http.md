@@ -199,414 +199,86 @@ limits are recorded in `batter-53nf`.
 
 `batter-0naj.1` asks an application decision between connection setup and
 `send_request`. Cargo resolves hyper 1.11.1, hyper-util 0.1.20, want 0.3.1,
-Tokio 1.54.1, tokio-util 0.7.19 and tokio-rustls 0.26.6. The exact downloaded
-registry sources were inspected; the docs.rs links name the same items. These
-are source observations.
+Tokio 1.54.1, tokio-rustls 0.26.6 and rustls 0.23.46, and the exact downloaded
+registry sources were inspected. This entry keeps only upstream behaviour that
+a decision-gate guarantee or guard relies on. Each item names its source and
+what relies on it. The guards' mutation runs are recorded in
+[testing](../testing.md#outbound-decision-gate-guard-mutations).
 
-- [SendRequest::is_closed](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.is_closed)
-  (`src/client/conn/http1.rs`) calls `dispatch::Sender::is_closed`, which is
-  want's `Giver::is_canceled` (`src/client/dispatch.rs`). It turns true only
-  when the connection's request receiver is closed or dropped.
-  `Client::recv_msg` closes it on a connection error with no request in flight
-  (`src/proto/h1/dispatch.rs:723-747`), dropping the `Connection` drops it,
-  and want 0.3.1's `Taker::cancel` and `Drop` set the closed state
-  (`src/lib.rs`). For the connection the exchange holds, which has never
-  carried a request, a peer close and unsolicited bytes are both connection
-  errors (next bullet), so `is_closed` turns true in the same dispatcher poll
-  in which the `Connection` future completes with `Err`; an independent review
-  observed exactly that, before and after an idle poll. `is_closed` therefore
-  reports nothing earlier than the exchange's own observation. The exchange
-  still records "the connection ended" from that observation, the owned fact
-  that the `Connection` future completed, so its evidence does not depend on
-  hyper's channel state, and it uses neither `is_closed` nor `poll_ready`.
-- [poll_ready](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.poll_ready)
-  (`src/client/conn/http1.rs:164`) and `ready` (`:173`) report want's
-  `poll_want`: ready once the dispatcher has polled for a request, an error
-  after the receiver closed. `is_ready` (`:184`) returns a `bool` from want
-  0.3.1's `is_wanting` (`src/lib.rs:262`), which is `false` once closed, not an
-  error. The first `send_request` is accepted without readiness
-  (`Sender::can_send`, `buffered_once`).
-- [send_request](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.send_request)
-  queues the request on an unbounded channel synchronously. On a closed channel
-  it drops the request and returns only a canceled "connection was not ready"
-  error (`src/client/conn/http1.rs:242-245`), so the caller cannot recover the
-  request. [try_send_request](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.SendRequest.html#method.try_send_request)
-  instead returns it inside `TrySendError` (`:272-278`). Neither readiness nor
-  either error is used as unsent proof: only the exchange's own record that it
-  never called `send_request` is.
-- Polling a [Connection](https://docs.rs/hyper/1.11.1/hyper/client/conn/http1/struct.Connection.html)
-  with no request queued runs `Dispatcher::poll_loop`. The client's
-  `can_read_head` is false while nothing was written, so
-  `poll_read_keep_alive` runs `require_empty_read` (`src/proto/h1/conn.rs:454-485`),
-  which reads from the transport. Any byte is an unexpected-message error, and
-  end of stream on a connection that never carried a request is an
-  incomplete-message error, because its keep-alive state starts busy. Either
-  goes through `poll_catch` (`src/proto/h1/dispatch.rs:123-141`) to
-  `Client::recv_msg`, which closes the request receiver, and the connection
-  future completes with `Err`; no shutdown is written on that path. A pending
-  read sets the buffer's read-blocked flag, so `Conn::maybe_notify`
-  (`conn.rs:517-562`) does not read again in the same loop. `poll_write` asks
-  the request receiver, finds nothing and writes no head, and `poll_flush`
-  calls the transport's flush with an empty buffer. Every write goes through
-  the gated transport. With real TLS 1.2 and 1.3 peers, an independent review
-  saw no ciphertext written while the exchange polled the idle connection,
-  including after a `close_notify`. The suite's `transport/tls_decision_tests.rs`
-  now pins the outcomes: a session ticket read while deciding leaves the
-  connection running, and a `close_notify` with TCP open ends it.
-- Which ends the exchange's idle read returns is Tokio's behaviour, recorded
-  here once; the other documents state only the property and point here. An
-  end is a peer close (a TLS `close_notify` included), bytes sent before any
-  request, or a connection failure. An end that the exchange's own idle read
-  returned before the verdict yields `AllowedUnsent(ConnectionEnded)` with no
-  request bytes at the peer; a refusal in the same situation is `Refused`.
-  Tokio 1.54.1's `TcpStream::poll_read` goes through `PollEvented::poll_read`
-  (`src/io/poll_evented.rs:161-172`) to `Registration::poll_read_ready`
-  (`src/runtime/io/registration.rs:120`). Its `poll_ready` (`:155-170`) calls
-  `trace::trace_leaf` (`:160`) and then `coop::poll_proceed` (`:162`), and only
-  then reads the readiness the I/O driver has recorded. `DuplexStream` reads,
-  which the private tests use, make the same two checks
-  (`src/io/util/mem.rs:402-403`). For one exchange poll:
-  - readiness recorded before the poll began is read by its idle read, unless
-    one of the two checks returns `Pending` first;
-  - readiness recorded while the poll runs, which another worker of a
-    multi-thread runtime can do, is read only if it comes before the idle read
-    checks it;
-  - readiness recorded after that read is not read before the handoff,
-    because no other read precedes it.
+- hyper's `SendRequest::send_request` queues the request synchronously. On a
+  closed channel it drops the request and returns only a canceled error
+  (`src/client/conn/http1.rs:242-245`). Relied on by unsent evidence, which
+  rests on the exchange's own record that it never called `send_request`, and
+  by the test builds' count of those calls: on an ended connection a call would
+  leave no request to observe.
+- Polling the connection with no request queued reads the transport in
+  `require_empty_read` (`src/proto/h1/conn.rs:454-485`). Any byte is an
+  unexpected-message error. End of stream is an incomplete-message error,
+  because a new connection's keep-alive state starts busy (`:57`,
+  `:201-204`). Either goes through `poll_catch`
+  (`src/proto/h1/dispatch.rs:123-141`) to the client's `recv_msg`, which closes
+  the request receiver (`:723-747`), and the connection future completes with
+  `Err`. No request head is written. Relied on by `Driver::Finished`, the
+  exchange's record that the connection ended, which decides
+  `AllowedUnsent(ConnectionEnded)`, and by the idle poll writing no request.
+- `poll_loop` flushes the transport on every iteration
+  (`src/proto/h1/dispatch.rs:173-175`), even with an empty write buffer
+  (`src/proto/h1/io.rs:274-275`). rustls queues a warning alert in reply to a
+  TLS 1.2 renegotiation request (rustls `src/common_state.rs:203-214`), and
+  tokio-rustls's `poll_flush` returns a failed write of it
+  (`src/common/mod.rs:351-356`). The connection can therefore end in a poll
+  whose read returned `Pending`. Relied on by the converse, which is stated on
+  the connection's state ("while the connection is still running"), and by
+  `UnsentReason::ConnectionEnded` covering a failed flush.
+- tokio-rustls returns end of stream once the session has received
+  `close_notify`, although TCP stays open (`src/common/mod.rs:212-216`).
+  Relied on by the property's "a TLS `close_notify` included".
+- Tokio's `Registration::poll_ready` (`src/runtime/io/registration.rs:155-170`)
+  calls `coop::poll_proceed` (`:162`) before it reads recorded readiness, as do
+  `DuplexStream` reads (`src/io/util/mem.rs:402-403`). With the task's budget
+  spent, the idle read returns `Pending` without looking. `poll_proceed`
+  spends no budget when it returns `Pending` and registers the task for
+  another poll (`src/task/coop/mod.rs:396-398`). Relied on by the budget
+  deferral: while the connection runs, the gate is open and
+  `coop::has_budget_remaining()` is false, the exchange returns `Pending`
+  through `coop::poll_proceed` instead of asking the decision.
+- `trace_leaf` (`src/runtime/io/registration.rs:160`) returns `Pending` inside
+  a poll traced by Tokio's unstable task dump
+  (`src/runtime/task/trace/mod.rs:299-328`). That code exists only with
+  `--cfg tokio_unstable` and the `taskdump` feature on Linux
+  (`src/macros/cfg.rs:530-544`); elsewhere `trace_leaf` is a ready no-op
+  (`src/lib.rs:630-640`). A traced poll can skip the idle read, and a ready
+  Allow is then `Handed`, never an unsent claim. Relied on by the property's
+  bound to the end the exchange's own idle read returned. This repository does
+  not build or test with `tokio_unstable`.
+- `Sleep::poll` (`src/time/sleep.rs:402`) and `tokio::select!`
+  (`src/macros/select.rs:667`) check the budget first and return `Pending`
+  once it is spent. Three things rely on this:
+  - the decision phase, which polls its cancellation future and timer only to
+    arrange another poll and then decides by reading cancellation and the
+    clock through its gate;
+  - the decided setup wait, which reads its stops directly before every poll;
+  - the documented limit of `send`'s waits.
+- The `coop` calls need Tokio's `rt` feature. The package names it, and
+  hyper-util 0.1.20's `tokio` feature already enables it (its `Cargo.toml`,
+  line 110), so `Cargo.lock` is unchanged. Relied on by the dependency
+  boundary.
 
-  A stop that is ready when an allow verdict arrives outranks the end: the
-  outcome is then `AllowedUnsent` with the stop's reason. An allow verdict
-  that arrives with no stop ready while the connection is still running is
-  handed off: `Handed` with `Unknown`, or `Responded` when bytes the peer sent early
-  are read as the response. Every unsent return precedes `send_request`, so a missed end never
-  produces an unsent claim. Over TLS, tokio-rustls returns end of stream for a
-  `close_notify` although TCP stays open. A post-handshake record without
-  plaintext, such as a session ticket, does not by itself end the session.
-  tokio-rustls keeps reading while the session wants input
-  (`src/common/mod.rs:197-210`) and then returns what is buffered (`:212`). A
-  ticket alone therefore leaves the read `Pending` and the connection running,
-  while a ticket followed by a `close_notify` in the same read is stored and
-  then returns end of stream.
+Assessed and not adopted, one line each:
 
-  The idle poll can also see the connection fail without its read returning
-  an end. Hyper's `poll_loop` flushes the transport on every iteration
-  (`src/proto/h1/dispatch.rs:173-175`; `io.rs:274-275` flushes even an empty
-  write buffer). rustls 0.23.46 queues a warning alert in reply to a TLS 1.2
-  renegotiation request (`src/common_state.rs:203-214`), and tokio-rustls
-  0.26.6's `poll_flush` returns a failed write of it
-  (`src/common/mod.rs:351-356`). So a peer that sends such a request and then
-  resets ends the connection future in a poll whose read returned `Pending`.
-  An allow verdict is then `AllowedUnsent(ConnectionEnded)`; nothing was handed
-  off, so the claim is true. "Still running" therefore means the connection
-  future has not finished. That future is the exchange's own record, which
-  `decide_on` checks.
-
-  A spent cooperative budget makes `poll_proceed` return `Pending` without
-  looking at readiness, and other work in the same task can spend the budget
-  before the exchange is polled. The exchange owns that case: after the idle
-  read, while the connection runs, the gate is open and
-  `tokio::task::coop::has_budget_remaining()` is false, it returns `Pending`
-  through `coop::poll_proceed` instead of asking the decision. That spends no
-  budget and arranges another poll, whose fresh budget lets the read look.
-  Where that wake lands depends on the scheduler context.
-  `poll_proceed` registers it through `context::defer`
-  (`src/task/coop/mod.rs:396-398`), which defers the wake when a scheduler
-  context is set and wakes at once when none is (`src/runtime/context.rs:173-183`).
-
-  - A spawned task has that context on either scheduler.
-  - A current-thread `block_on` root that owns the scheduler core is polled
-    under `set_scheduler` (`src/runtime/scheduler/current_thread/mod.rs:906`)
-    with a budget (`:830`). Its `park` wakes the deferred list after driving
-    I/O (`:465-473`).
-  - The root future of a multi-thread `Runtime::block_on`, or of a
-    current-thread one while another thread holds the core (`:211-222`), is
-    polled on the calling thread with a budget (`src/runtime/park.rs:376`) but
-    no scheduler context, so it is woken at once. Its next poll can come before
-    any I/O driver has processed new readiness.
-
-  The exchange needs only another poll, and nothing here assumes the order.
-  With the gate stopped no handoff can follow, so
-  the decision is asked as usual even without budget; the stop is then
-  reported, and it outranks an end anyway, because the gate is checked before
-  the connection-ended check. Once the connection future has finished, no read
-  is needed.
-
-  The other check is Tokio's unstable task-dump tracing. Inside a dump's trace
-  poll (`src/runtime/task/trace/mod.rs:299-328`; dumps poll each idle task
-  through `Trace::capture`, `:459`), `trace_leaf` returns `Pending` even with
-  budget left. That code exists only with `--cfg tokio_unstable`, the
-  `taskdump` feature, `rt`, Linux and four architectures
-  (`src/macros/cfg.rs:530-544`); everywhere else `trace_leaf` is a ready no-op
-  (`src/lib.rs:630-640`). A poll that Tokio's unstable task-dump tracing makes
-  can skip the idle read; a ready Allow is then handed off, and the outcome is
-  `Handed` (`Unknown` or `Responded`), never an unsent claim. This repository
-  does not build or test with `tokio_unstable`.
-
-  An independent review removed the 100 ms pause from the checked-in peer-end
-  test. 232 of 300 current-thread runs then handed the request off and read
-  the peer's early answer as `handed.responded`, and a peer that sent FIN and
-  kept reading got the request in 96 of 100 runs. With a 20 ms pause before
-  the verdict, all 100 runs were `allowed_unsent.connection_ended`. No outcome
-  claimed unsent with request bytes at the peer. A pause is not an
-  observation, so that test was replaced by the private socket tests. They
-  release the decision only after the client's own read has returned the end.
-
-  A synchronous socket check after the verdict was assessed and not added:
-  - without `unsafe` it needs a second, duplicated file descriptor per
-    exchange;
-  - under TLS it could treat only an end with nothing buffered ahead of it as
-    ended, because post-handshake records such as session tickets are
-    legitimate readable bytes;
-  - it would still leave the window after the check.
-
-  Reading the idle connection outside the budget was assessed and not adopted
-  either. tokio-rustls 0.26.6's `poll_fill_buf` (`src/common/mod.rs:191-210`)
-  loops `read_io` while the session wants to read and relies on the budget to
-  end that loop, so an unconstrained idle read would let a peer keep the
-  exchange's poll busy.
-
-  Tokio's `coop` API is available here: hyper-util 0.1.20's `tokio` feature,
-  which this package selects, enables `tokio/rt` (its `Cargo.toml`, line 110),
-  and the package also names `rt` itself for the calls above. An earlier
-  version of this record said the package did not enable `rt`; that was wrong.
-- Tokio's `Sleep::poll` (`src/time/sleep.rs:402`) calls `coop::poll_proceed`
-  before it reads or re-registers its timer entry. With the task's budget
-  spent, an elapsed `Sleep` therefore returns `Pending` without registering the
-  current waker. `poll_proceed` instead defers that waker with the scheduler
-  (`src/task/coop/mod.rs:396-398`), and the timer entry keeps whatever waker an
-  earlier poll registered.
-
-  A pending decision that spends the whole budget of every poll, such as a
-  loop over an always-ready channel, would keep the exchange alive past its
-  deadline. Tokio's own `Timeout` handles that case by polling its delay
-  unconstrained when the inner future spent the budget
-  (`src/time/timeout.rs:229-250`). The exchange instead does this while the
-  decision is pending:
-  - it polls the cancellation future and the timer only so that another poll
-    is arranged, through the timer's registration or the scheduler's deferred
-    wake;
-  - it then reads cancellation and the clock through its gate, which no
-    budget can hide and which decides.
-
-  A stop that arrives while they are polled, a token cancelled on another
-  thread or a deadline passing, is therefore still seen in that poll.
-- Tokio's `select!` begins every poll with `poll_budget_available`
-  (`src/macros/select.rs:667`) and returns `Pending`, polling no branch, once
-  the task's budget is spent. The setup wait is such a `select!`, so a task
-  that never leaves the exchange budget would keep a stalled setup past
-  cancellation and both deadlines. The decided path therefore reads
-  cancellation, the exchange deadline and the connect deadline directly
-  before every poll of its setup wait, keeping the setup I/O cooperative. Plain
-  `send` and `send_in`, and both paths after the handoff, keep `send`'s waits,
-  which observe their stops only in polls that have budget; that limit is
-  documented rather than changed here. tokio-util's `CancellationToken`
-  waits on Tokio's `Notified`, and `src/sync/notify.rs` has no budget check,
-  so only the timer was affected by the budget in practice.
-
-The private decision tests drive the production gate, guarded writer and
-driver over controlled I/O, which delivers a peer's end at once. Removing, in
-turn, the connection-first poll order, the idle-connection driving, the
-completed-decision precedence over a stop, cancellation's precedence over the
-timer, the post-verdict gate check, the post-verdict connection-ended check
-and the order of those two checks each failed the matching test; with the
-ended check removed, the outcome came from hyper's "connection was not ready"
-path, which is why that path is not evidence. Invoking the decision before
-setup failed the integration tests for a refused connection and a stalled TLS
-handshake; leaving the decision's child scope uncancelled failed the scope
-tests; and replacing the context form's cancellation probe with one that never
-reports cancellation failed the test of an allow verdict returned after
-observed cancellation. All were restored. These runs were local on macOS arm64
-and are recorded in `batter-0naj.1`.
-
-The first panel review round then found four ownership gaps, each repaired
-and mutation-checked on the repaired tree (local macOS arm64, recorded in
-`batter-0naj.1`). Removing the pending decision's gate read failed the test of
-a decision that spends the whole cooperative budget of every poll, whose
-deadline the timer alone no longer reported. Dropping the completed decision
-future, or its scope, before the post-verdict gate failed the test whose
-cleanup moves the paused clock past the deadline. Keeping the scope until the
-response was classified failed the integration test that reads a kept child
-context while the peer holds its reply. Removing `send_decided_in`'s early
-cancellation guard failed the test at the lowest representable deadline,
-where the reserve cannot be subtracted. In the setup composition, losing the
-stop reason or the setup failure in `into_not_asked`, or invoking the decision
-after a setup failure, failed the paused-clock setup tests, and deriving
-`Clone` for `Undecided` made its `compile_fail` doctest compile. The earlier
-guards were re-run on the repaired tree: the connection-first order, the idle
-driving, completed-decision precedence, the gate's cancellation-before-clock
-order, both post-verdict checks and their order, the scope's cancellation and
-the context form's cancellation probe each still failed their tests.
-
-The second round found one more unpinned guard. Deleting the decision
-phase's poll of the cancellation future left every crate test passing, because
-the private cancellation futures register no waker and the loopback tests are
-woken by other registrations. The test now parks an exchange on a decision
-that registers no waker, polls it with a counting waker and requires
-cancellation to wake it before any clock movement and end it as
-`undecided.cancelled`; with the poll deleted it fails (local macOS arm64,
-recorded in `batter-0naj.1`).
-
-The terminal review (Codex) found that the first round had only narrowed the
-documentation of the spent-budget case, which the frozen criterion does not
-allow, and that the decision future was destroyed before its scope ended. The
-third round repaired both in the decision phase, as described above, and
-added tests; each of these mutations, run alone and restored, failed its test
-(local macOS arm64, recorded in `batter-0naj.1`):
-
-- deleting the budget deferral: the spent-budget peer-end test, which now
-  requires `AllowedUnsent(ConnectionEnded)`;
-- deleting the deferral's own stop read: the test of an exchange only ever
-  polled without budget, which must still stop at its deadline;
-- binding the scope before the decision, so the decision future is destroyed
-  first: the private teardown tests and the two context-form tests whose
-  decision destructor reports its scope's state;
-- ending the scope between the post-verdict checks and `send_request`: the
-  test that counts the wake with which queuing the request reaches the
-  connection's receiver (hyper 1.11.1 queues through Tokio's unbounded
-  channel, whose send wakes the waiting receiver);
-- discarding a cancellation that becomes ready after the gate's read: the
-  same-poll race test; deleting that poll fails it and the wakeup test.
-
-The gate read after a pending decision and the scope's cancellation still
-failed their tests on that tree. The next review found that this first
-deferral read the stops before asking even when the gate had stopped, so a
-decision ready in that poll was reported `Undecided`; the deferral now yields
-only while the gate is open. With the round-3 early return restored, the
-spent-budget same-poll test fails for both stops and both verdicts, and
-without the gate condition the deferral never ends at a stop, failing that
-test and the deadline test of a task without budget. The second terminal
-review (Codex) then found the budget gap in two more waits and two unpinned
-deferral details. In round 6 the decided setup wait reads its stops directly,
-and the decision phase polls its stop sources for their wakers before the
-gate read decides. Each of these mutations, run alone and restored, failed its
-test (local macOS arm64, recorded in `batter-0naj.1`): removing the setup
-wait's gate read or connect-deadline read, or reading the connect deadline
-first (the zero-budget setup test); awaiting setup without the direct reads
-(the starved-setup integration test, by its five-second bound); removing the
-gate read after the stop sources (the deadline-passing, budget-spending and
-cancellation-race tests); not polling the timer or the cancellation future
-(the two wakeup tests); checking the budget before the idle read (the test
-whose read spends the budget on records); and dropping the deferral's Running
-condition (the test whose end was read before the budget ran out). The
-stalled-TLS cancellation tests now keep
-every byte the connection carried and require exactly one ClientHello in whole
-handshake records, and a fixture test shows that check rejecting a request
-after the hello, another record type, a second message and a cut record.
-
-The third terminal review (Codex) found that a poll traced by Tokio's task
-dump skips the idle read with budget left, that the failed-handshake test
-read only its first chunk, that the documentation gave a fixed outcome for an
-end recorded while the verdict's poll runs and overstated the zero-budget
-deferral, and that no decided test covered a TLS control record or a
-`close_notify`. Round 7 made the deferral pass `consume_budget`.
-
-The next terminal review found two problems with that:
-- the call spent the last budget unit, so a decision that already held Allow
-  on a Tokio oneshot, which checks the budget before its value
-  (`src/sync/oneshot.rs:1318-1320`), starved until the deadline; a temporary
-  test reproduced it with 0 request bytes at the peer;
-- its task-dump half could have no failing test without `tokio_unstable`.
-
-It also found request-marker assertions lost in the whole-stream TLS checks,
-TLS fixtures that a split hello or a fragmented record could desynchronise,
-and two wording gaps. Under a coordinator decision recorded in `batter-0naj.1`
-(owner informed, reversible), the peer-end property is now bounded to the end
-the exchange's own idle read returned before the verdict. Round 8 restored the
-budget-only deferral of rounds 3 to 6 and removed the task-dump half. It
-rewrote the TLS decision tests against a hand-driven server and restored the
-marker checks.
-
-Each of these round-8 mutations, run alone and restored, failed its test
-(local macOS arm64, recorded in `batter-0naj.1`):
-
-| Mutation | Failing tests |
-| --- | --- |
-| Removing the deferral | the spent-budget and read-spends-the-budget tests |
-| Moving the deferral before the idle read | the read-spends-the-budget test |
-| Dropping the deferral's Running condition | the test whose end was read first |
-| Dropping the deferral's gate condition | the zero-budget deadline and ready-at-a-stop tests |
-| Restoring the spending `consume_budget` probe | the one-unit starvation test, alone |
-| Removing the ended-connection check before `send_request` | the TLS `close_notify` test and four earlier tests |
-| Counting every later decision-phase poll as an ended connection | the TLS session-ticket test, alone |
-| Writing `POST ` to the raw stream after a failed handshake | the failed-handshake test |
-
-A checker test shows the marker check rejecting a well-framed hello that
-carries the request target or `HTTP/1.1`, which framing alone accepts.
-
-The terminal review of round 8 found no behaviour defect, and nothing that
-claimed unsent for a request that reached `send_request`. It found five gaps:
-- moving `send_request` before the gate check passed every test (verified:
-  the whole package suite stayed green);
-- the socket tests took a decision poll, or a 100 ms pause, as proof of
-  what the client had read;
-- four TLS setup checks lacked the marker check;
-- the peer-end wording omitted that a ready stop outranks an end;
-- this record misstated two hyper return values.
-
-Round 9 adds a stopped-allow test that watches for the queuing wake. It
-composes the socket tests from the production pieces with observed reads, so
-each case is released on what the client's read returned, and replaces the
-pause-based test with them. It shares the marker check across every TLS setup
-check and corrects the wording.
-
-Each of these mutations, run alone and restored (local macOS arm64), failed:
-
-| Mutation | Failing tests |
-| --- | --- |
-| Queuing before the gate check | the stopped-allow test, alone |
-| Removing the ended-connection check | six tests, among them both observed socket cases and the TLS `close_notify` case |
-| Counting later decision-phase polls as ended | both TLS tests |
-| Restoring the spending probe | the one-unit test |
-| A fragment after a failed handshake | the failed-handshake test |
-
-The terminal review of round 9 found no behaviour defect. It found three
-test gaps:
-- moving `send_request` between the gate check and the ended-connection
-  check passed every test, because hyper has closed the receiver on that path;
-- nothing pinned that no read follows the verdict;
-- two setup tests took their deadline before building the HTTPS client.
-
-It also found that the converse was stated on the read rather than on the
-connection's state (an idle flush can fail too), that the cooperative wake
-was overstated, and that the settlement example took any 2xx head as a
-receipt.
-
-Round 10 routes the call through `hand_off`, which test builds count. The
-unsent tests now require no call and a handoff exactly one. It adds a test in
-which an end arrives during the verdict's own poll, prepares those requests
-first, and corrects the wording and the example.
-
-Each of these mutations, run alone and restored (local macOS arm64), failed:
-
-| Mutation | Failing tests |
-| --- | --- |
-| The handoff before the gate check | the stopped-allow, late-allow and ended-connection tests |
-| The handoff between the gate check and the ended check | the ended-connection test, through the count alone |
-| Polling the connection again after a ready verdict | the during-the-verdict test, alone |
-| Removing the ended check | six tests |
-
-The terminal review of round 10 again found no behaviour defect. It found:
-- the two interrupted-decision tests did not count handoff calls;
-- nothing distinguished a fresh cancellation read after the verdict from one
-  cached at the start of the verdict's poll;
-- the TLS drain could miss plaintext that a handshake read had already
-  decrypted;
-- the fixture's decision treated a dropped release as an allow;
-- wording gaps: the `Verdict` rustdoc's converse, the `block_on` wake, a
-  ticket's read result, and the budget limit for plain sends.
-
-Round 11 counts handoffs in the interrupted tests. It adds a context-form test
-whose decision cancels the owner inside its own final poll, a hand-driven
-rustls client control for the drain, and an explicit release failure, and it
-corrects the wording.
-
-Each of these mutations, run alone and restored (local macOS arm64), failed:
-
-| Mutation | Failing tests |
-| --- | --- |
-| A handoff in the interruption branch | both interrupted-decision tests, through the count |
-| A cancellation read cached at the start of each decision-phase poll, the clock still read afresh | the final-poll cancellation test, alone |
-| The drain without its buffered start | the drain control, alone (3 of 3 runs) |
+- Readiness (`poll_ready`, `ready`, `is_ready` and `is_closed`:
+  `src/client/conn/http1.rs:164-191`), `try_send_request` (`:272-278`) and
+  hyper's error kinds as unsent proof: none reports an end before the
+  connection future that the exchange polls completes.
+- A synchronous socket check after the verdict needs a duplicated descriptor
+  without `unsafe`, cannot tell TLS records from an end, and leaves the window
+  after the check.
+- Reading the idle connection outside the budget lets a peer keep the poll
+  busy, because tokio-rustls's `poll_fill_buf` (`src/common/mod.rs:191-210`)
+  relies on the budget to end its read loop.
+- Round 7's `consume_budget` yield point spent the last budget unit. A decision
+  holding Allow on a Tokio oneshot, which checks the budget before its value
+  (`src/sync/oneshot.rs:1318-1320`), then starved until the deadline.
 
 ## Capacity and blocking work (2026-11-11)
 

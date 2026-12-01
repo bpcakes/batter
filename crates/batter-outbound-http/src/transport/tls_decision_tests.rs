@@ -14,6 +14,7 @@
 //! request is not handed off.
 
 use super::{
+    decision_tests::handoffs,
     secure,
     socket_decision_tests::{
         Asked, Decided, GRANT, Seen, limit, observed, observing, open_gate, released, request,
@@ -335,11 +336,13 @@ async fn allowed_after(
 #[tokio::test(flavor = "current_thread")]
 async fn a_session_ticket_while_deciding_keeps_the_connection_and_the_request_is_handed_off() {
     tokio::time::timeout(Duration::from_secs(10), async {
+        let before = handoffs();
         let (outcome, plaintext) =
             allowed_after(Record::SessionTicket, &rustls::version::TLS13).await;
         let DecidedExchange::Handed(GRANT, Handed::Responded(response)) = &outcome else {
             panic!("{outcome:?}");
         };
+        assert_eq!(handoffs(), before + 1, "not one send_request call");
         assert_eq!(
             response.body().complete().map(|body| &body[..]),
             Some(&b"hello"[..]),
@@ -359,10 +362,16 @@ async fn a_session_ticket_while_deciding_keeps_the_connection_and_the_request_is
 async fn a_close_notify_while_deciding_ends_the_connection_and_the_request_is_unsent() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let before = handoffs();
             let (outcome, plaintext) = allowed_after(Record::CloseNotify, version).await;
             assert!(
                 matches!(&outcome, DecidedExchange::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
                 "{version:?}: {outcome:?}"
+            );
+            assert_eq!(
+                handoffs(),
+                before,
+                "{version:?}: an unsent exchange called send_request"
             );
             assert!(
                 plaintext.is_empty(),

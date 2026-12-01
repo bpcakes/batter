@@ -7,7 +7,9 @@
 //! unsent. A verdict that races the peer, with nothing observed, is the public
 //! race test in `tests/decided.rs`.
 
-use super::{AsyncRead, AsyncWrite, Context, Gate, Guarded, Pin, Poll, ReadBuf};
+use super::{
+    AsyncRead, AsyncWrite, Context, Gate, Guarded, Pin, Poll, ReadBuf, decision_tests::handoffs,
+};
 use crate::{DecidedExchange, ResponseLimit, UnsentReason, Verdict, send::decided::decide_on};
 use bytes::Bytes;
 use http_body_util::Full;
@@ -236,12 +238,18 @@ async fn allowed_after(ending: Ending) -> (Decided, Vec<u8>) {
 async fn an_end_the_idle_read_returned_leaves_the_allowed_request_unsent() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for ending in [Ending::Close, Ending::Unsolicited] {
+            let before = handoffs();
             let (outcome, received) = allowed_after(ending).await;
             assert!(
                 matches!(&outcome, DecidedExchange::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
                 "{ending:?}: {outcome:?}"
             );
             assert_eq!(outcome.label(), "allowed_unsent.connection_ended");
+            assert_eq!(
+                handoffs(),
+                before,
+                "{ending:?}: an unsent exchange called send_request"
+            );
             assert!(
                 received.is_empty(),
                 "{ending:?}: {} request bytes reached the peer",

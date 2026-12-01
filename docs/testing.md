@@ -317,6 +317,69 @@ The example is also part of ordinary verification. It runs the owned transport
 without the outbound package's dev-only reqwest features. Package wire tests
 separately control handoff, TLS writes, deadline/cancellation and response bounds.
 
+## Outbound decision gate guard mutations
+
+On 2026-12-01 each guard of the decided send path was removed or reordered
+alone on the round-13 tree of `batter-0naj.1`. For each change,
+`cargo test -p batter-outbound-http --all-features --locked` ran (local macOS
+arm64, Rust 1.100.0), and the source was then restored. Every mutation failed
+the tests listed. Earlier per-round runs are recorded in `batter-0naj.1`.
+
+Test names are relative to the package:
+- `decision_tests`, `ended`, `socket_decision_tests` and `tls_decision_tests`
+  are under `transport`;
+- `budget`, `teardown`, `answered` and the setup tests are under
+  `send::decided::tests`;
+- the rest are integration tests.
+
+| Guard, and how it was removed | Failing tests |
+| --- | --- |
+| The idle connection is polled before the decision: polled only after a pending decision | `budget::a_read_that_spends_the_budget_defers_the_decision_until_the_close_is_read`, `budget::a_spent_budget_defers_the_decision_until_a_delivered_end_is_read`, `teardown::the_request_is_queued_before_the_scope_ends_and_then_the_decision_is_destroyed`, `ended::a_connection_that_ended_while_deciding_is_unsent_not_unknown` |
+| The idle connection is driven while deciding: not driven | the three `budget` tests that read an end, `teardown::the_request_is_queued_before_the_scope_ends_and_then_the_decision_is_destroyed`, `ended::a_connection_that_ended_while_deciding_is_unsent_not_unknown`, the socket test and both TLS decision tests |
+| The budget deferral: removed | `budget::a_read_that_spends_the_budget_defers_the_decision_until_the_close_is_read`, `budget::a_spent_budget_defers_the_decision_until_a_delivered_end_is_read` |
+| The deferral follows the idle read: moved before it | `budget::a_read_that_spends_the_budget_defers_the_decision_until_the_close_is_read` |
+| The deferral's running-connection condition: dropped | `budget::after_the_end_is_read_a_poll_without_budget_still_takes_the_verdict` |
+| The deferral's open-gate condition: dropped | `budget::an_exchange_polled_without_budget_still_stops_at_the_deadline`, `budget::with_the_budget_spent_a_decision_ready_at_a_stop_is_still_reported` |
+| A completed decision outranks a ready stop: stops read first | `budget::with_the_budget_spent_a_decision_ready_at_a_stop_is_still_reported`, `teardown::an_allow_verdict_after_a_stop_never_queues_the_request`, `teardown::every_exit_without_a_handoff_ends_the_scope_before_destroying_the_decision`, `decision_tests::a_completed_decision_is_reported_even_when_a_stop_is_ready_in_the_same_poll`, `ended::a_stop_is_reported_before_an_ended_connection_after_an_allow_verdict` |
+| The cancellation future is polled while the decision is pending: not polled | `a_cancellation_arriving_while_the_stops_are_polled_ends_that_poll`, `budget::a_deadline_passing_while_the_stops_are_polled_ends_that_poll`, `cancellation_wakes_an_exchange_parked_on_a_silent_decision` |
+| The timer is polled while the decision is pending: not polled | `the_deadline_wakes_an_exchange_parked_on_a_silent_decision`; `teardown::every_exit_without_a_handoff_ends_the_scope_before_destroying_the_decision` and `decision_tests::a_decision_pending_at_the_deadline_is_dropped_and_undecided` never finished and were stopped |
+| The gate read after the stop sources decides: the stop futures' own results decide | `budget::a_deadline_passing_while_the_stops_are_polled_ends_that_poll`, `budget::a_decision_that_spends_the_budget_is_still_stopped_at_the_deadline`, `budget::an_exchange_polled_without_budget_still_stops_at_the_deadline` |
+| The gate reads cancellation before the clock: clock first | `decision_tests::cancellation_wins_over_the_deadline_while_the_decision_is_pending` |
+| The gate check after an allow verdict: removed | `budget::with_the_budget_spent_a_decision_ready_at_a_stop_is_still_reported`, `teardown::an_allow_verdict_after_a_stop_never_queues_the_request`, `teardown::every_exit_without_a_handoff_ends_the_scope_before_destroying_the_decision`, `decision_tests::a_completed_decision_is_reported_even_when_a_stop_is_ready_in_the_same_poll`, `decision_tests::an_allow_verdict_after_the_deadline_never_hands_off`, `ended::a_stop_is_reported_before_an_ended_connection_after_an_allow_verdict` |
+| The connection-ended check after an allow verdict: removed | the three `budget` tests that read an end, `ended::a_connection_that_ended_while_deciding_is_unsent_not_unknown`, the socket test and the TLS `close_notify` test |
+| The gate check precedes the ended check: swapped | `ended::a_stop_is_reported_before_an_ended_connection_after_an_allow_verdict` |
+| The handoff follows both checks: made before the gate check | `teardown::an_allow_verdict_after_a_stop_never_queues_the_request`, `decision_tests::a_completed_decision_is_reported_even_when_a_stop_is_ready_in_the_same_poll`, `decision_tests::an_allow_verdict_after_the_deadline_never_hands_off`, `ended::a_connection_that_ended_while_deciding_is_unsent_not_unknown`, `ended::a_stop_is_reported_before_an_ended_connection_after_an_allow_verdict`, the socket test and the TLS `close_notify` test |
+| The handoff follows the ended check: made between the checks | `ended::a_connection_that_ended_while_deciding_is_unsent_not_unknown`, the socket test and the TLS `close_notify` test |
+| No read between the verdict and the handoff: the connection polled again after a ready verdict | `ended::an_end_arriving_during_the_verdicts_poll_is_not_read_before_the_handoff` |
+| An interrupted decision is never handed off: handoff in the interruption branch | `decision_tests::a_decision_pending_at_the_deadline_is_dropped_and_undecided`, `decision_tests::cancellation_while_deciding_drops_the_decision_and_is_undecided`, `decision_tests::cancellation_wins_over_the_deadline_while_the_decision_is_pending` |
+| The scope ends before the decision future is destroyed: scope bound first | `teardown::an_allow_verdict_after_a_stop_never_queues_the_request`, `teardown::every_exit_without_a_handoff_ends_the_scope_before_destroying_the_decision`, `teardown::the_request_is_queued_before_the_scope_ends_and_then_the_decision_is_destroyed` |
+| The scope is kept until right after `send_request`: dropped before it | `teardown::the_request_is_queued_before_the_scope_ends_and_then_the_decision_is_destroyed` |
+| The setup wait reads the gate before every poll: removed | `budget::a_stalled_setup_polled_without_budget_still_stops` |
+| The setup wait reads the connect deadline before every poll: removed | `budget::a_stalled_setup_polled_without_budget_still_stops` |
+| The setup wait's read order: connect deadline first | `budget::a_stalled_setup_polled_without_budget_still_stops` |
+| The decision is invoked only after setup succeeds: invoked after a setup failure | `budget::a_stalled_setup_polled_without_budget_still_stops`, `setup_still_pending_at_a_stop_never_asks_the_decision`, `setup_that_ends_late_never_asks_the_decision` |
+| A setup stop keeps its reason: replaced by the deadline | `budget::a_stalled_setup_polled_without_budget_still_stops`, `setup_still_pending_at_a_stop_never_asks_the_decision` |
+| A setup failure keeps its kind: replaced by a plain failure | `budget::a_stalled_setup_polled_without_budget_still_stops`, `setup_still_pending_at_a_stop_never_asks_the_decision`, `setup_that_ends_late_never_asks_the_decision` |
+| `send_decided_in` refuses an already-cancelled context first: guard removed | `decided_operation`: `cancellation_is_reported_where_no_exchange_deadline_can_be_derived` |
+| The context form reads cancellation afresh through its gate: never cancelled | `decided_operation`: `an_allow_verdict_after_observed_cancellation_is_not_handed_off`, `cancellation_during_the_verdicts_own_poll_is_seen_after_the_verdict`, `cancellation_while_deciding_is_undecided_and_reaches_the_decision_context` |
+| Dropping the decision's scope cancels it: not cancelled | `decided_scope`: `dropping_the_exchange_while_deciding_cancels_the_decision_scope`, `the_decision_scope_ends_right_after_an_allowed_request_is_handed_off`, `the_decision_scope_is_cancelled_when_a_refusal_ends_the_exchange`, `the_decision_scope_is_cancelled_when_the_deadline_drops_the_decision` |
+
+The three `budget` tests that read an end are
+`a_read_that_spends_the_budget_defers_the_decision_until_the_close_is_read`,
+`a_spent_budget_defers_the_decision_until_a_delivered_end_is_read` and
+`after_the_end_is_read_a_poll_without_budget_still_takes_the_verdict`. The
+socket test is `an_end_the_idle_read_returned_leaves_the_allowed_request_unsent`.
+
+Four controls check that the tests also catch defects outside these guards.
+Each failed only the tests listed:
+
+| Control | Failing tests |
+| --- | --- |
+| Round 7's budget-spending yield point restored | `answered::a_decision_already_answered_is_handed_off_with_one_unit_of_budget` |
+| Every later decision-phase poll counted as an ended connection | both TLS decision tests |
+| `POST ` written to the raw stream after a failed handshake | `before_head`: `failed_tls_handshake_is_not_dispatched_and_sends_no_http` |
+| The TLS test server's drain without its buffered start | `tls_decision_tests::the_drain_counts_plaintext_decrypted_by_a_handshake_read` |
+
 ## HTTP process smoke test
 
 ```sh

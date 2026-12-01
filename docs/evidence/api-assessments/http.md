@@ -1217,7 +1217,7 @@ evidence from another exchange (`NotStarted`/`NotDispatched`, `Undecided`,
 
 Private tests over the production gate, guarded writer and driver, and loopback
 integration suites, cover every variant. Ten behavioural guards were removed
-in turn and the matching tests failed ([references](../../references.md#outbound-decision-gate-2026-11-30)),
+in turn and the matching tests failed ([testing](../../testing.md#outbound-decision-gate-guard-mutations)),
 including the post-verdict check order and the context form's cancellation
 probe, which an independent review found unpinned. Making `Refused`'s private
 field public, or deriving `Clone` for it, made the matching `compile_fail`
@@ -1263,6 +1263,24 @@ verdict. Round 8 restored the budget-only deferral, which spends no budget and
 has a starvation regression test, and removed the task-dump half; the
 references record a traced poll's `Handed` outcome once. Every missed end
 found leads to `Handed`, never to an unsent claim.
+
+Later rounds found no behaviour defect; their findings concerned test
+evidence and the reference record, whose corrections kept adding statements
+for the next review to dispute. A coordinator direction (owner informed,
+reversible) cut the record to the upstream behaviour that a guarantee or
+guard relies on, each item naming its source and what relies on it. The
+rest was deleted rather than corrected:
+- where a deferred wake lands for each kind of `block_on` root;
+- readiness timing within one poll;
+- review run counts;
+- what a session ticket does to a read;
+- the `Timeout` and `Notify` comparisons;
+- hyper internals that no guard uses;
+- the per-round review history.
+
+The guard mutation record moved to [testing](../../testing.md#outbound-decision-gate-guard-mutations)
+as one sweep on the current tree. The private decision tests name the handoff
+count as the primary evidence that no request was sent.
 
 The real-TLS cases while deciding (a session ticket keeps the connection, a
 `close_notify` ends it) run against a hand-driven server that splits the hello

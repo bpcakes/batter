@@ -541,9 +541,8 @@ stop ready while the connection is still running is handed off: `Handed` with
 `Unknown`, or `Responded` when bytes the peer sent early are read as the
 response. Every
 unsent outcome returns before `send_request`, so a missed end never produces
-an unsent claim. A post-handshake TLS record without plaintext, such as a
-session ticket, does not by itself end the connection. Which ends Tokio's read
-returns is recorded in [the outbound references](references/outbound-http.md).
+an unsent claim. The upstream behaviour this relies on is recorded in
+[the outbound references](references/outbound-http.md).
 
 | `DecidedExchange` | Evidence |
 | --- | --- |
@@ -609,14 +608,17 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
     plaintext read returned the end, the outcome is
     `AllowedUnsent(ConnectionEnded)` with no plaintext at the peer.
 
-  Counting every later decision-phase poll as an ended connection fails the
-  ticket test alone; removing the ended-connection check before
-  `send_request` fails the `close_notify` test. The server's drain starts
-  from plaintext its handshake reads already decrypted. A control drives a
-  rustls client by hand to send its Finished and a short application record
-  in one write and then close, and the drain must report the fragment; without
-  the buffered start it reports nothing. The fixture's decision fails on a
-  dropped release rather than treating it as an allow.
+  Both TLS tests fail when every later decision-phase poll is counted as an
+  ended connection; the `close_notify` test also fails when the
+  ended-connection check before `send_request` is removed
+  ([testing](testing.md#outbound-decision-gate-guard-mutations)). The server's
+  drain starts from plaintext its handshake reads already decrypted. A control
+  drives a rustls client by hand to send its Finished and a short application
+  record in one write and then close, and the drain must report the fragment;
+  without the buffered start it reports nothing. The fixture's decision fails
+  on a dropped release rather than treating it as an allow. These tests also
+  require the handoff count unchanged for the unsent outcome and one call for
+  the handoff.
 - `failed_tls_handshake_is_not_dispatched_and_sends_no_http` keeps the peer
   reading after its HTTP answer until the client closes, and checks the whole
   stream as one ClientHello followed by nothing but TLS alerts. It also checks
@@ -655,9 +657,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   one for a handoff. On an ended connection hyper has
   closed the request receiver, so only the count would show a call. An end
   that arrives during the verdict's own poll, after its idle read, is handed
-  off, so no second read precedes the handoff. Removing each of seven guards
+  off, so no second read precedes the handoff. Removing each of these guards
   in turn failed the matching tests
-  ([references](references.md#outbound-decision-gate-2026-11-30)).
+  ([testing](testing.md#outbound-decision-gate-guard-mutations)).
 - The private `send/decided/tests.rs`, with its `answered`, `budget` and `teardown`
   modules, drives the decided composition over
   unguarded duplex I/O and a paused clock. Setup that ends past its connect
@@ -694,7 +696,7 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   direct reads or their order, binding the scope before the decision, ending
   the scope before `send_request`, losing a reason in the setup conversion or
   invoking the decision after a setup failure each failed the matching test
-  ([references](references.md#outbound-decision-gate-2026-11-30)).
+  ([testing](testing.md#outbound-decision-gate-guard-mutations)).
 - `tests/decided.rs`, `tests/decided_operation.rs` and `tests/decided_scope.rs`
   show against the loopback peer that entry refusal, a refused connection and
   a stalled TLS handshake never invoke the decision, that an allowed request

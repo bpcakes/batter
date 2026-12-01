@@ -2,6 +2,14 @@
 //! connection driver, with controlled I/O and a paused clock. The peer half
 //! never drives the client connection; a test that answers spawns only the
 //! peer.
+//!
+//! The primary evidence that an unsent outcome sent no request is the handoff
+//! count, `handoffs()`: test builds count every `send_request` call the
+//! decided path makes. Every unsent test in this module and in `ended`, the
+//! socket and TLS decision tests and the teardown test of an allow after a
+//! stop require that count unchanged, and a handoff adds exactly one. The
+//! peer-side byte checks beside it are secondary evidence: a gap in a peer
+//! fixture leaves the count's evidence intact.
 
 use super::*;
 use crate::{
@@ -184,7 +192,7 @@ async fn a_refusal_writes_no_request_and_returns_the_refusal() {
 
 /// `send_request` calls the decided path has made on this thread so far. Every
 /// unsent outcome must leave it unchanged, and a handoff adds exactly one.
-fn handoffs() -> usize {
+pub(super) fn handoffs() -> usize {
     HANDOFFS.with(std::cell::Cell::get)
 }
 
@@ -281,6 +289,7 @@ async fn cancellation_while_deciding_drops_the_decision_and_is_undecided() {
 #[tokio::test(start_paused = true)]
 async fn cancellation_wins_over_the_deadline_while_the_decision_is_pending() {
     let (_dropped, decide) = stalled();
+    let before = handoffs();
     deciding!(decide => exchange, cancel, _peer);
     assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
     cancel.store(true, Ordering::SeqCst);
@@ -289,6 +298,11 @@ async fn cancellation_wins_over_the_deadline_while_the_decision_is_pending() {
         panic!("neither stop ended the exchange");
     };
     assert_eq!(outcome.label(), "undecided.cancelled", "{outcome:?}");
+    assert_eq!(
+        handoffs(),
+        before,
+        "an undecided exchange called send_request"
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -317,6 +331,7 @@ async fn verdict_ready_with(verdict: Choice, stop: Stop) -> Decided {
 
 #[tokio::test(start_paused = true)]
 async fn a_completed_decision_is_reported_even_when_a_stop_is_ready_in_the_same_poll() {
+    let before = handoffs();
     for stop in [Stop::Deadline, Stop::Cancellation] {
         let refused = verdict_ready_with(Verdict::Refuse(REFUSAL), stop).await;
         let refused_kept = matches!(refused, Decided::Refused(REFUSAL, _));
@@ -332,6 +347,11 @@ async fn a_completed_decision_is_reported_even_when_a_stop_is_ready_in_the_same_
         );
         assert!(allowed.proves_unsent());
     }
+    assert_eq!(
+        handoffs(),
+        before,
+        "a verdict at a stop called send_request"
+    );
 }
 
 /// One decision poll consumes `elapsed` before returning an allow verdict,
