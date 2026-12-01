@@ -1891,7 +1891,8 @@ type changed. Callers must project columns in the expected order with
 compatible SQL types, using explicit casts where necessary. If the order can
 vary, give decision fields distinct aliases and use
 `try_get_unique::<bool>(&row, "approved")`. It requires exactly one match
-before the SQLx type check and decode. Two Boolean fields can trade positions
+and checks its described SQL type before decoding, including for NULL.
+Two Boolean fields can trade positions
 and both pass an ordinal type check. The one-command
 bound covers the decision statement; SQLx's lookups stay SQLx's own statements.
 Its lookups by name are built from the arguments' type metadata, and SQLx 0.9

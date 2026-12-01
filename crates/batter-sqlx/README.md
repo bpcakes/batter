@@ -165,7 +165,8 @@ known types, `try_get_unchecked` skips the runtime SQL type check. Decoding
 can fail or yield a wrong value after a type change. List columns in the
 expected order and cast explicitly where necessary to keep types compatible.
 If the order can vary, project distinct SQL aliases and read decision fields
-with `try_get_unique::<bool>(&row, "approved")`. Ordinary SQLx named reads
+with `try_get_unique::<bool>(&row, "approved")`. It checks the described type
+even for a NULL value. Ordinary SQLx named reads
 can select one of several same-named columns even when their values disagree.
 The one-command bound is about the decision
 statement; SQLx's lookups stay SQLx's own statements. Its lookups by name are
@@ -179,12 +180,14 @@ metadata must therefore be trusted, never built from untrusted input; the read
 cannot inspect it, and the defect is SQLx's. The read adds no `BEGIN`,
 savepoint or validation statement. In the poll that observes the result, the connection is detached
 and dropped for every outcome: it never returns to the pool, no normalization
-handshake runs and nothing is awaited after the result. Before every poll of
-its work the read checks the exact clock and cancellation, so a deadline or
+handshake runs and nothing is awaited after the result. Before each acquisition or statement poll, including the handoff within one
+poll of the read, it checks the exact clock and cancellation, so a deadline or
 cancellation present when a poll begins wins over a result not yet read, even
 within the timer's millisecond rounding; a result observed by a poll that began
 in time is returned. All fetch shapes drain the successful response before
-running any decoder or mapper. Bound multi-row reads in SQL because `fetch_all`
+running any decoder or mapper. `fetch_one` returns the first row and errors on
+zero rows. If the decision requires a unique match, enforce it in SQL or the
+schema. Bound multi-row reads in SQL because `fetch_all`
 buffers raw rows before constructing its output vector. `PgDecisionError` separates `ArgumentsTaken`,
 `Arguments`, `StatementCacheDisabled` and `Acquisition` (decision never sent), `NoCommand` (sent, nothing ran),
 `Interrupted` with its reason and `PgDecisionStage` (`Acquisition`: never sent;
@@ -861,7 +864,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 73-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+the exact atomic case inventory in `scripts/sqlx_live.py`, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.

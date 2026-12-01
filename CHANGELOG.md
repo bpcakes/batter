@@ -47,6 +47,30 @@ contracts, capability facts and validation history.
   observe, because SQLx 0.9 exposes no await-free server transaction status
   and asking with another statement would await after the result. Additive:
   no existing item changes.
+- **Breaking:** A decision interrupted during its final pool-acquisition poll
+  now retires the checkout before dispatch. The stage is `Acquisition` for all
+  four call shapes (`execute`, `fetch_one`, `fetch_optional`, `fetch_all`).
+  For example, cancellation at this handoff changes the outcome as follows.
+
+  ```rust
+  // Before: dispatch could start, leaving the write's outcome unknown.
+  PgDecisionError::Interrupted { reason: Interruption::Cancelled, stage: PgDecisionStage::Statement }
+  // After: the decision SQL was never submitted.
+  PgDecisionError::Interrupted { reason: Interruption::Cancelled, stage: PgDecisionStage::Acquisition }
+  ```
+
+  The diagnostic now ends in `before its statement was sent` for this race.
+- **Breaking:** `try_get_unique::<Option<bool>>(&row, "approved")` now returns
+  `sqlx::Error::ColumnDecode` for an incompatible nullable projection. The same
+  rule applies to other requested types. Correct the projection to match the
+  requested type. Batter emits no log message for this change.
+
+  ```sql
+  -- Before: an Option<bool> read previously returned None for this field.
+  SELECT NULL::integer AS approved;
+  -- After: the described field is Boolean, and the read returns None.
+  SELECT NULL::boolean AS approved;
+  ```
 - **Breaking:** Decision reads require an enabled prepared statement cache on
   their acquired connection. SQLx 0.9.1 otherwise uses an unnamed statement
   even for a persistent query. To migrate a zero-cache decision pool:

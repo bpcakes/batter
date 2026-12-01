@@ -153,7 +153,9 @@ documentation before adding `PgDecisionRead`:
 - In SQLx 0.9.0, `sqlx-postgres/src/connection/resolve.rs` inserts each
   described column's name and ordinal into a map. Its `src/row.rs` resolves a
   name from this map, so duplicate labels lose their earlier ordinals. The
-  ordered list from `row.columns()` retains every occurrence.
+  ordered list from `row.columns()` retains every occurrence. In sqlx-core
+  0.9.0 `src/row.rs`, `Row::try_get` skips the type check for a NULL value.
+  `try_get_unique` checks `T::compatible(column.type_info())` before decoding.
 - Profile hooks and decision statements rely on one backend per client
   connection. PgBouncer assigns a backend for the client's lifetime in session
   mode and may release it at each transaction boundary in transaction mode.

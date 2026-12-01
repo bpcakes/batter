@@ -5,10 +5,15 @@
 //! [`crate::protocol::Conversation`]. It is evidence about what the client
 //! sent on a socket, not a PostgreSQL server.
 
-use crate::protocol::{Conversation, Flush, Frontend, LOGIN, Wire};
+use crate::{
+    frontend::{Frontend, Wire},
+    observation,
+    protocol::{Conversation, Flush, LOGIN},
+};
 use batter_sqlx::{PgProfiledPool, PgSessionProfile, PgSessionTimeouts};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::{
+    io::ErrorKind,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -63,8 +68,14 @@ const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub enum End {
     /// Still open when observed.
     Open,
-    /// The client closed the socket without sending Terminate.
-    Closed,
+    /// The peer read EOF at a frame boundary without a Terminate message.
+    BoundaryEof,
+    /// TCP reported a reset while waiting for the first byte of a frame.
+    BoundaryReset,
+    /// The frame length was invalid or EOF arrived partway through a frame.
+    RejectedFrame,
+    /// A socket operation failed.
+    IoError,
     /// The client sent Terminate.
     Terminated,
 }
@@ -182,10 +193,12 @@ impl Peer {
     /// require that every byte reached the socket: a failed write must not
     /// pass for the response the test then races against.
     pub async fn replied(&self) {
-        tokio::time::timeout(OBSERVE, self.gates.replied.notified())
-            .await
-            .expect("peer flushed the held replies");
-        let reply = std::mem::replace(&mut *self.gates.reply.lock().unwrap(), Reply::Held);
+        let reply = observation::before(tokio::time::Instant::now() + OBSERVE, async {
+            self.gates.replied.notified().await;
+            std::mem::replace(&mut *self.gates.reply.lock().unwrap(), Reply::Held)
+        })
+        .await
+        .expect("peer flushed the held replies within the bound");
         assert_eq!(
             reply,
             Reply::Complete,
@@ -194,7 +207,7 @@ impl Peer {
     }
 
     async fn until(&self, done: impl Fn(&[Transcript]) -> bool) {
-        tokio::time::timeout(OBSERVE, async {
+        observation::before(tokio::time::Instant::now() + OBSERVE, async {
             while !done(&self.transcripts.lock().unwrap()) {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
@@ -244,17 +257,19 @@ impl Connection {
     }
 
     async fn converse(&self, socket: &mut TcpStream) -> End {
-        if read_startup(socket).await.is_none() {
-            return End::Closed;
+        if let Err(end) = read_startup(socket).await {
+            return end;
         }
         self.record(Frontend::Startup);
         let (mut conversation, greeting) = Conversation::start(self.script);
-        // A failed write means the client left; the next read observes it.
-        let _ = socket.write_all(&greeting).await;
+        if socket.write_all(&greeting).await.is_err() {
+            return End::IoError;
+        }
         let mut out = Vec::new();
         loop {
-            let Some(wire) = read_message(socket).await else {
-                return End::Closed;
+            let wire = match read_message(socket).await {
+                Ok(wire) => wire,
+                Err(end) => return end,
             };
             self.record(wire.recorded());
             if matches!(wire, Wire::Terminate) {
@@ -275,35 +290,62 @@ impl Connection {
                 };
                 self.gates.replied.notify_one();
             }
+            if written.is_err() {
+                return End::IoError;
+            }
         }
     }
 }
 
-// The startup message, after declining any TLS request; `None` at end of stream.
-async fn read_startup(socket: &mut TcpStream) -> Option<()> {
+async fn first_byte(socket: &mut TcpStream) -> Result<u8, End> {
+    socket.read_u8().await.map_err(|error| match error.kind() {
+        ErrorKind::UnexpectedEof => End::BoundaryEof,
+        ErrorKind::ConnectionReset => End::BoundaryReset,
+        _ => End::IoError,
+    })
+}
+
+fn unfinished_frame(error: std::io::Error) -> End {
+    match error.kind() {
+        ErrorKind::UnexpectedEof => End::RejectedFrame,
+        _ => End::IoError,
+    }
+}
+
+// The startup frame begins with the length itself, without a message tag.
+async fn read_startup(socket: &mut TcpStream) -> Result<(), End> {
     loop {
-        let body = read_body(socket).await?;
+        let mut length = [first_byte(socket).await?, 0, 0, 0];
+        socket
+            .read_exact(&mut length[1..])
+            .await
+            .map_err(unfinished_frame)?;
+        let body = read_body(socket, i32::from_be_bytes(length)).await?;
         if body != SSL_REQUEST {
-            return Some(());
+            return Ok(());
         }
-        socket.write_all(b"N").await.ok()?;
+        socket.write_all(b"N").await.map_err(|_| End::IoError)?;
     }
 }
 
-async fn read_message(socket: &mut TcpStream) -> Option<Wire> {
-    let kind = socket.read_u8().await.ok()?;
-    let body = read_body(socket).await?;
-    Some(Wire::decode(kind, &body))
+async fn read_message(socket: &mut TcpStream) -> Result<Wire, End> {
+    let kind = first_byte(socket).await?;
+    let length = socket.read_i32().await.map_err(unfinished_frame)?;
+    let body = read_body(socket, length).await?;
+    Wire::decode(kind, &body).ok_or(End::RejectedFrame)
 }
 
-async fn read_body(socket: &mut TcpStream) -> Option<Vec<u8>> {
-    let length = usize::try_from(socket.read_i32().await.ok()?).ok()?;
+async fn read_body(socket: &mut TcpStream, length: i32) -> Result<Vec<u8>, End> {
+    let length = usize::try_from(length).map_err(|_| End::RejectedFrame)?;
     if !(4..=MAX_FRAME_BYTES).contains(&length) {
-        return None;
+        return Err(End::RejectedFrame);
     }
     let mut body = vec![0; length - 4];
-    socket.read_exact(&mut body).await.ok()?;
-    Some(body)
+    socket
+        .read_exact(&mut body)
+        .await
+        .map_err(unfinished_frame)?;
+    Ok(body)
 }
 
 #[tokio::test]
@@ -313,6 +355,32 @@ async fn oversized_startup_frame_closes_before_reading_its_body() {
     let length = i32::try_from(MAX_FRAME_BYTES + 1).unwrap();
     socket.write_i32(length).await.unwrap();
     let transcript = peer.ended(0).await;
-    assert_eq!(transcript.end, End::Closed);
+    assert_eq!(transcript.end, End::RejectedFrame);
     assert!(transcript.messages.is_empty());
+}
+
+#[tokio::test]
+async fn only_boundary_eof_confirms_that_nothing_followed_sync() {
+    let peer = Peer::start(Script::SilentStartup).await;
+    for (index, (tail, expected)) in [
+        (&[][..], End::BoundaryEof),
+        (&b"Q\0\0"[..], End::RejectedFrame), // partial length
+        (&b"Q\0\0\0\x06a"[..], End::RejectedFrame), // partial body
+        (&b"S\0\0\0\x05!"[..], End::RejectedFrame), // nonempty Sync
+        (&b"E\0\0\0\x09\0\0\0\0\x01"[..], End::RejectedFrame), // limited Execute
+        (&b"X\0\0\0\x05!"[..], End::RejectedFrame), // nonempty Terminate
+        (&b"Q\0\0\0\x03"[..], End::RejectedFrame), // invalid length
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut socket = TcpStream::connect(peer.address).await.unwrap();
+        socket.write_all(b"\0\0\0\x09\0\x03\0\0\0").await.unwrap();
+        socket.write_all(b"S\0\0\0\x04").await.unwrap();
+        socket.write_all(tail).await.unwrap();
+        socket.shutdown().await.unwrap();
+        let transcript = peer.ended(index).await;
+        assert_eq!(transcript.messages, [Frontend::Startup, Frontend::Sync]);
+        assert_eq!(transcript.end, expected);
+    }
 }

@@ -33,9 +33,9 @@ use std::{error::Error, fmt};
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PgDecisionStage {
-    /// Stopped before a connection was acquired, including before the read
-    /// started and during the profiled pool's session checks. SQLx never
-    /// received the statement, so the server cannot have run it.
+    /// Stopped before statement dispatch, including during pool acquisition
+    /// or at the handoff from a verified checkout. SQLx never received the
+    /// decision statement, so the server cannot have run it.
     Acquisition,
     /// Stopped after SQLx received the statement on the acquired connection
     /// and before its result was observed. The server may have received it,

@@ -3,9 +3,9 @@ use sqlx::{Column, Decode, Postgres, Row, Type, postgres::PgRow};
 /// Decode a field whose output name must occur exactly once in the PostgreSQL row.
 ///
 /// Give decision fields distinct aliases when joining tables. This lookup checks
-/// the actual projection before using SQLx's type-checked ordinal read. A missing
-/// name yields [`sqlx::Error::ColumnNotFound`] and a duplicate yields
-/// [`sqlx::Error::ColumnDecode`], even if both columns have the requested type.
+/// the described column type even when the value is NULL. A missing name yields
+/// [`sqlx::Error::ColumnNotFound`]. A duplicate name or incompatible SQL type
+/// yields [`sqlx::Error::ColumnDecode`] before the value is decoded.
 ///
 /// ```no_run
 /// # async fn example(read: batter_sqlx::PgDecisionRead<'_>) -> Result<bool, batter_sqlx::PgDecisionError> {
@@ -30,5 +30,12 @@ where
             source: "ambiguous output column name".into(),
         });
     }
-    row.try_get(column.ordinal())
+    let ty = column.type_info();
+    if !T::compatible(ty) {
+        return Err(sqlx::Error::ColumnDecode {
+            index: name.into(),
+            source: sqlx::error::mismatched_types::<Postgres, T>(ty),
+        });
+    }
+    row.try_get_unchecked(column.ordinal())
 }

@@ -42,7 +42,7 @@
 //! the local bound decides when the fixture gives up on them. These rules cover
 //! only the connections the case schema opens itself: its control connection
 //! and its teardown connection. The support fixture's blocker and observer are
-//! shared base support, whose behaviour this change does not alter.
+//! shared base support and use the same observation deadline.
 //!
 //! The boundary:
 //! - The live suite runs in a disposable database that only the suite uses.
@@ -60,7 +60,7 @@
 use super::{
     decision_read::close,
     fixture,
-    support::{Fixture, OBSERVE, Result, Steps, bounded, combine, require},
+    support::{Fixture, Result, Steps, bounded, combine, observe},
 };
 use batter_core::{BoxError, cleanup::CleanupStack};
 use batter_sqlx::PgProfiledPool;
@@ -69,8 +69,7 @@ use sqlx::{
     AssertSqlSafe, Connection, PgConnection,
     postgres::{PgConnectOptions, PgDatabaseError, PgSeverity},
 };
-use std::{future::Future, panic::AssertUnwindSafe, time::Duration};
-use tokio::time::Instant;
+use std::{future::Future, panic::AssertUnwindSafe};
 
 /// Server timeouts a login may set by default, disabled on a session so that
 /// only the local bound ends a wait.
@@ -367,21 +366,15 @@ async fn teardown(
 /// Wait, within the observation bound, until `backend` is gone. Nothing is
 /// signalled: its connection is already closed.
 async fn gone(session: &mut PgConnection, backend: Backend) -> Result {
-    let deadline = Instant::now() + OBSERVE;
-    loop {
-        let present = sqlx::query_scalar(PRESENT)
+    observe("the case's control backend did not end", async || {
+        let present: bool = sqlx::query_scalar(PRESENT)
             .bind(backend.pid)
-            .bind(backend.started);
-        let present: bool = bounded(present.fetch_one(&mut *session)).await??;
-        if !present {
-            return Ok(());
-        }
-        require!(
-            Instant::now() < deadline,
-            "the case's control backend did not end"
-        )?;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+            .bind(backend.started)
+            .fetch_one(&mut *session)
+            .await?;
+        Ok((!present).then_some(()))
+    })
+    .await
 }
 
 /// Run a case body; a panic becomes [`PANICKED`], so teardown still follows.

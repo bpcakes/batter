@@ -3,11 +3,11 @@
 //! Every read runs on the canonical path, a `PgProfiledPool`, and the peer
 //! answers the profile's reset, settings and verification statements as a
 //! session that satisfies it. The peer records every frontend message on each
-//! connection and how the connection ended. Each case that sends the decision
-//! statement shows that the profile was verified before it, that nothing
-//! follows it on its session (the transcript ends at its Sync and the socket
-//! closes without Terminate), and that the connection never returns to the pool
-//! (the pool holds nothing at once, and every read uses its own connection).
+//! connection and how it ended. A complete retirement transcript records profile
+//! verification, the decision through Sync and boundary EOF. The pool holds
+//! nothing at once. The two deadline races that leave the reply unread can
+//! observe a TCP reset. Those cases check the received messages, the deadline
+//! decision and local pool disposition.
 //! `statement.rs` adds what reaches the wire as that statement, the refusal of
 //! drained query values before connecting, the physical cache requirement, empty
 //! commands, deadline precedence, the shared budget and argument encoding errors.
@@ -20,6 +20,10 @@
 mod acknowledgement;
 #[path = "decision_read/encode.rs"]
 mod encode;
+#[path = "decision_read/frontend.rs"]
+mod frontend;
+#[path = "support/observation.rs"]
+mod observation;
 #[path = "decision_read/peer.rs"]
 mod peer;
 #[path = "decision_read/protocol.rs"]
@@ -31,8 +35,9 @@ use batter_core::operation::{Interruption, OperationContext, OperationOwner, Roo
 use batter_sqlx::{
     FailureClass, PgDecisionError, PgDecisionRead, PgDecisionStage, PgProfiledPool, PgQueryHandle,
 };
+use frontend::Frontend;
 use peer::{End, MARKER, OBSERVE, Peer, Script};
-use protocol::{Frontend, VALIDATION};
+use protocol::VALIDATION;
 use sqlx::{
     Postgres, Row,
     postgres::{PgArguments, PgRow},
@@ -71,10 +76,9 @@ fn sent_statement(messages: &[Frontend]) -> bool {
     messages.ends_with(&statement())
 }
 
-/// The pool holds nothing as soon as the read returns, and connection `index`
-/// verified the profile, then received the decision statement and nothing
-/// after it before its socket closed.
-async fn retired_after_statement(peer: &Peer, database: &PgProfiledPool, index: usize) {
+/// Check local disposition and every message the peer received through its
+/// terminal read. The caller asserts the ending its scenario requires.
+async fn statement_end(peer: &Peer, database: &PgProfiledPool, index: usize) -> End {
     assert_eq!(
         database.pool().size(),
         0,
@@ -90,10 +94,24 @@ async fn retired_after_statement(peer: &Peer, database: &PgProfiledPool, index: 
         !setup.iter().any(|message| message.carries_sql(SQL)),
         "one statement"
     );
+    transcript.end
+}
+
+async fn retired_after_statement(peer: &Peer, database: &PgProfiledPool, index: usize) {
     assert_eq!(
-        transcript.end,
-        End::Closed,
+        statement_end(peer, database, index).await,
+        End::BoundaryEof,
         "retired by dropping the socket"
+    );
+}
+
+/// Dropping a socket with an unread reply can reset TCP. A reset is evidence
+/// of the transport outcome in this race. Only EOF gives a complete transcript.
+async fn ended_with_unread_reply(peer: &Peer, database: &PgProfiledPool) {
+    let end = statement_end(peer, database, 0).await;
+    assert!(
+        matches!(end, End::BoundaryEof | End::BoundaryReset),
+        "{end:?}"
     );
 }
 
@@ -115,7 +133,7 @@ async fn drive_until<F>(
 }
 
 async fn idle(database: &PgProfiledPool) {
-    tokio::time::timeout(OBSERVE, async {
+    observation::before(tokio::time::Instant::now() + OBSERVE, async {
         while database.pool().num_idle() != 1 {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -293,7 +311,7 @@ async fn acquisition_failures_never_send_the_statement() {
     assert_eq!(database.pool().size(), 0);
     let transcript = peer.ended(0).await;
     assert_eq!(transcript.messages, [Frontend::Startup]);
-    assert_eq!(transcript.end, End::Closed);
+    assert_eq!(transcript.end, End::BoundaryEof);
     database.pool().close().await;
     let error = read(&database, owner.context())
         .fetch_one(query())
@@ -390,7 +408,7 @@ async fn interruption_while_acquiring_reports_the_acquisition_stage() {
                     .iter()
                     .any(|message| message.carries_sql(SQL))
             );
-            assert_eq!(transcript.end, End::Closed);
+            assert_eq!(transcript.end, End::BoundaryEof);
         }
     }
 }
@@ -481,5 +499,5 @@ async fn interruption_present_when_a_poll_begins_wins_over_an_unread_result() {
         Interruption::DeadlineExceeded,
         PgDecisionStage::Statement,
     );
-    retired_after_statement(&peer, &database, 0).await;
+    ended_with_unread_reply(&peer, &database).await;
 }

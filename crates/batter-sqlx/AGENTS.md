@@ -42,13 +42,16 @@ PostgreSQL 18 is the minimum supported server.
   serving-authority inspection; validated policy construction and canonical
   limits are in the README.
 - `tests/postgres_live.rs`: explicitly selected external-database contracts.
-- `tests/decision_read.rs`, `tests/decision_read/{acknowledgement,encode,peer,protocol,statement}.rs`:
+- `tests/decision_read.rs`, `tests/decision_read/{acknowledgement,encode,frontend,peer,protocol,statement}.rs`:
   offline wire transcripts of decision reads from a scripted protocol peer that
   answers the profile's prepared settings and verification statements by their
   exact text and acknowledges its simple-query reset commands (`ROLLBACK`,
   `DISCARD ALL`, `SET ROLE`) by their first word, so it records but does not
   validate them; the live cases in `tests/atomic_live/decision_{read,table}.rs`
-  supply the server evidence for the reset. The transcripts bind no type
+  supply the server evidence for the reset. Retirement requires EOF at a frame
+  boundary. A rejected frame or failed write ends the transcript. The deadline
+  races with unread replies can observe a TCP reset and check local retirement.
+  The transcripts bind no type
   declared by name; `tests/atomic_live/decision_types.rs` shows SQLx looking one
   up between Parse and Bind when it is nested in a composite argument.
 - `tests/atomic_live/decision_schema.rs`: the schema each live decision case
@@ -58,8 +61,8 @@ PostgreSQL 18 is the minimum supported server.
   PostgreSQL drops it when that session ends. The fixture is test
   infrastructure: its teardown and abandonment behaviour has no live tests of
   its own and is unverified. The decision cases exercise its success path on
-  every run, and an offline test in `tests/offline.rs` checks that combining
-  the steps' results keeps every error. The points below describe what the
+  every run. Offline tests in `tests/offline.rs` check that combining the steps
+  keeps every error and that an observation at expiry fails. The points below describe what the
   code does; the boundary is all it promises.
   - Every live decision case runs through one runner,
     `decision_case(profile, body)`. The profile is the case's: the case schema
@@ -84,7 +87,7 @@ PostgreSQL 18 is the minimum supported server.
     connections set the server timeouts a login may default to zero. These
     timeout and never-reused rules cover only the connections the case schema
     opens itself. The support fixture's blocker and observer are shared base
-    support, whose behaviour this change does not alter.
+    support and use the same observation deadline.
   - One explicit state, matched exhaustively by teardown. Either the schema was
     not created (CREATE SCHEMA never sent, or refused with ERROR severity), or
     the connection is open with phase unknown, usable or abandoned. A panicking
@@ -174,7 +177,7 @@ never forwards a value's prepared metadata. That fixes SQLx's column metadata
 only. Query macros read by build-time ordinal and skip the runtime SQL type
 check for known types. Decoding can still fail. Require matching projection
 order and compatible types for these mappers. For variable order, use unique SQL
-aliases and `try_get_unique` to check the selected name before decoding. The executor
+aliases and `try_get_unique` to check the name and described type even for NULL. The executor
 returns a result only
 after a completed command and successful end of response. Gate every mapper
 and decoder behind that same boundary. Multi-row fetches buffer raw rows,
@@ -185,8 +188,8 @@ preparation requirement even after changes to the pool's connect options. Never 
 value straight to a connection or let SQLx choose the simple protocol, an
 unnamed statement or foreign metadata for it. A bind error found before
 acquisition is `Arguments`, the never-sent outcome; `Statement` stays a
-diagnostic. It checks the exact clock and cancellation before every poll of its
-work. The executor needs SQLx's `offline` feature: this crate fixes it with
+diagnostic. Independently gate acquisition and statement polls on the exact
+clock and cancellation, including their handoff in one poll of the read. The executor needs SQLx's `offline` feature: this crate fixes it with
 feature-only `sqlx-core` and `sqlx-postgres` dependencies, naming no item of
 either, and SQLx's `macros` feature for every driver selected through `sqlx`;
 never enable it on any other internal SQLx crate directly. SQLx runs three sets

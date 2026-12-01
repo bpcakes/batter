@@ -14,12 +14,12 @@ use batter_sqlx::{FailureClass, PgLease, SqlxFailure, probe};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{error::Error, time::Duration};
 
-// Shared live support, compiled here for its step combination alone.
+// Shared live support, compiled here for result combination and the observation clock.
 #[allow(
     dead_code,
     unused_imports,
     unused_macros,
-    reason = "the offline target uses only the step combination of the shared live support"
+    reason = "the offline target uses the result combination and observation clock of the shared live support"
 )]
 mod support;
 
@@ -218,8 +218,7 @@ use batter_sqlx::low_level::register_pool_close;
 
 /// The live decision runner combines its three step results (the body's, the
 /// pool close's and the schema removal's) with `support::Steps`. Combining keeps
-/// every error, in step order. This is the one property of the decision fixture
-/// tested on its own; it needs no server.
+/// every error, in step order.
 #[test]
 fn decision_runner_steps_keep_every_error_when_combined() {
     let failed = |message: &str| -> support::Result {
@@ -242,4 +241,35 @@ fn decision_runner_steps_keep_every_error_when_combined() {
         })
         .unwrap_or_default();
     assert_eq!(kept, ["body", "closed", "removed"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_observation_cannot_outlive_its_remaining_budget() {
+    use std::{pin::pin, time::Duration};
+    use tokio::{sync::Notify, time::advance};
+
+    for ready_at_expiry in [false, true] {
+        let release = Notify::new();
+        let mut samples = 0;
+        let mut observation = pin!(support::observe("observation expired", async || {
+            samples += 1;
+            if samples == 1 {
+                return Ok(None);
+            }
+            release.notified().await;
+            Ok(Some(()))
+        }));
+        assert!(futures_util::poll!(&mut observation).is_pending());
+        let remaining = Duration::from_millis(1);
+        advance(support::OBSERVE - remaining).await;
+        assert!(futures_util::poll!(&mut observation).is_pending());
+        advance(remaining).await;
+        if ready_at_expiry {
+            release.notify_one();
+        }
+        let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut observation) else {
+            panic!("the observation must fail at its deadline");
+        };
+        assert_eq!(error.to_string(), "observation expired");
+    }
 }

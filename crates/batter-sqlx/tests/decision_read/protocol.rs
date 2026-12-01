@@ -1,5 +1,5 @@
-//! The scripted peer's protocol: frontend decoding and the reply state machine;
-//! the backend messages it sends are built in `encode.rs`.
+//! The scripted peer's reply state machine. `frontend.rs` decodes the client
+//! messages and `encode.rs` builds the backend replies.
 //!
 //! The adapter's own profile statements are recognized by their exact text and
 //! answered as a session that matches [`LOGIN`]'s profile; every other
@@ -9,6 +9,7 @@ use crate::encode::{
     BOOL, BOOL_ARRAY, INT8, INT8_ARRAY, TEXT, TEXT_ARRAY, data_row, error, message,
     parameter_description, row, verification_row,
 };
+use crate::frontend::{Target, Wire};
 use crate::peer::Script;
 use std::collections::HashMap;
 
@@ -19,124 +20,6 @@ pub const LOGIN: &str = "decision";
 pub const VALIDATION: &str = include_str!("../../src/profile/validation.sql");
 const APPLY: &str = include_str!("../../src/profile/apply.sql");
 const REVALIDATE: &str = include_str!("../../src/profile/revalidate_settings.sql");
-
-/// One frontend message, as recorded in a transcript.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Frontend {
-    Startup,
-    NamedParse(String),
-    UnnamedParse(String),
-    Describe,
-    Bind,
-    Execute,
-    Close,
-    Sync,
-    Query(String),
-    Terminate,
-    Other(u8),
-}
-
-impl Frontend {
-    pub fn carries_sql(&self, sql: &str) -> bool {
-        matches!(self, Self::Query(text) | Self::NamedParse(text) | Self::UnnamedParse(text) if text == sql)
-    }
-}
-
-/// One decoded frontend message with the names its replies depend on;
-/// `Describe` and `Bind` carry their statement name.
-pub enum Wire {
-    Parse {
-        name: String,
-        sql: String,
-        parameters: Vec<u32>,
-    },
-    Describe(String),
-    Bind(String),
-    Execute,
-    Close(Target),
-    Sync,
-    Query(String),
-    Terminate,
-    Other(u8),
-}
-
-pub enum Target {
-    Statement(String),
-    Portal,
-}
-
-impl Wire {
-    pub fn decode(kind: u8, body: &[u8]) -> Self {
-        let mut fields = Fields(body);
-        match kind {
-            b'P' => Self::Parse {
-                name: fields.text(),
-                sql: fields.text(),
-                parameters: fields.oids(),
-            },
-            b'D' => {
-                fields.byte(); // 'S': a prepared statement, never a portal here
-                Self::Describe(fields.text())
-            }
-            b'B' => {
-                fields.text(); // the unnamed portal
-                Self::Bind(fields.text())
-            }
-            b'E' => Self::Execute,
-            b'C' => match fields.byte() {
-                b'S' => Self::Close(Target::Statement(fields.text())),
-                _ => Self::Close(Target::Portal),
-            },
-            b'S' => Self::Sync,
-            b'Q' => Self::Query(fields.text()),
-            b'X' => Self::Terminate,
-            other => Self::Other(other),
-        }
-    }
-
-    pub fn recorded(&self) -> Frontend {
-        match self {
-            Self::Parse { name, sql, .. } if name.is_empty() => Frontend::UnnamedParse(sql.clone()),
-            Self::Parse { sql, .. } => Frontend::NamedParse(sql.clone()),
-            Self::Describe(_) => Frontend::Describe,
-            Self::Bind(_) => Frontend::Bind,
-            Self::Execute => Frontend::Execute,
-            Self::Close(_) => Frontend::Close,
-            Self::Sync => Frontend::Sync,
-            Self::Query(sql) => Frontend::Query(sql.clone()),
-            Self::Terminate => Frontend::Terminate,
-            Self::Other(kind) => Frontend::Other(*kind),
-        }
-    }
-}
-
-struct Fields<'a>(&'a [u8]);
-
-impl Fields<'_> {
-    fn byte(&mut self) -> u8 {
-        let (first, rest) = self.0.split_first().unwrap_or((&0, &[]));
-        self.0 = rest;
-        *first
-    }
-
-    fn text(&mut self) -> String {
-        let end = self
-            .0
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(self.0.len());
-        let text = String::from_utf8_lossy(&self.0[..end]).into_owned();
-        self.0 = self.0.get(end + 1..).unwrap_or_default();
-        text
-    }
-
-    fn oids(&mut self) -> Vec<u32> {
-        let count = i16::from_be_bytes([self.byte(), self.byte()]);
-        (0..count)
-            .map(|_| u32::from_be_bytes([self.byte(), self.byte(), self.byte(), self.byte()]))
-            .collect()
-    }
-}
 
 /// What a prepared statement is, recognized from its text.
 #[derive(Clone, Copy)]

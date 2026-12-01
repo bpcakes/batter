@@ -11,7 +11,9 @@ use batter_core::BoxError;
 use batter_test_support::TestFailure;
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use std::{future::Future, time::Duration};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
+#[path = "support/observation.rs"]
+mod observation;
 
 pub type Result<T = ()> = std::result::Result<T, BoxError>;
 pub const LOCAL: Duration = Duration::from_secs(2);
@@ -31,6 +33,28 @@ pub async fn bounded<T>(future: impl Future<Output = T>) -> Result<T> {
         "local completion exceeded two-second budget",
     )?;
     Ok(value)
+}
+
+/// Poll within one observation window. Each sample also has the local query
+/// bound. Tokio may poll ready work at expiry, so check the clock both before
+/// starting a sample and before accepting its evidence.
+pub async fn observe<T>(
+    expired: &'static str,
+    mut sample: impl AsyncFnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    let deadline = Instant::now() + OBSERVE;
+    observation::before(deadline, async {
+        loop {
+            require!(Instant::now() < deadline, expired)?;
+            let evidence = bounded(sample()).await??;
+            if let Some(value) = evidence {
+                return Ok(value);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .ok_or_else(|| std::io::Error::other(expired))?
 }
 
 // No provisioning: two native control connections and one one-slot pool in an
@@ -74,20 +98,12 @@ impl Fixture {
     }
 
     pub async fn blocked(&mut self, pid: i32) -> Result {
-        let deadline = Instant::now() + OBSERVE;
-        loop {
-            let blocked: bool = bounded(sqlx::query_scalar(
+        observe("backend did not reach server lock", async || {
+            let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock')"
-            ).bind(pid).fetch_one(&mut self.observer)).await??;
-            if blocked {
-                return Ok(());
-            }
-            require!(
-                Instant::now() < deadline,
-                "backend did not reach server lock",
-            )?;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            ).bind(pid).fetch_one(&mut self.observer).await?;
+            Ok(blocked.then_some(()))
+        }).await
     }
 
     pub async fn replacement_and_close(&mut self) -> Result {
@@ -122,27 +138,21 @@ impl Fixture {
         // The ordinary-return control still owns pool-accounted sessions; close
         // those after unlock before waiting for their independent disappearance.
         let pool_close = bounded(self.pool.close()).await;
-        let deadline = Instant::now() + OBSERVE;
-        let disappeared = async {
-            loop {
-                let count: i64 = bounded(
+        let disappeared = observe(
+            "retired server sessions remained after unlock",
+            async || {
+                let count: i64 =
                     sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1)")
                         .bind(&self.retired)
-                        .fetch_one(&mut self.observer),
-                )
-                .await??;
-                if count == 0 {
-                    eprintln!("retired_sessions_disappeared count={}", self.retired.len());
-                    break Ok(());
-                }
-                require!(
-                    Instant::now() < deadline,
-                    "retired server sessions remained after unlock",
-                )?;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
+                        .fetch_one(&mut self.observer)
+                        .await?;
+                Ok((count == 0).then_some(()))
+            },
+        )
         .await;
+        if disappeared.is_ok() {
+            eprintln!("retired_sessions_disappeared count={}", self.retired.len());
+        }
         let observer_close = bounded(self.observer.close())
             .await
             .and_then(|result| result.map_err(Into::into));

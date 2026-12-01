@@ -2,8 +2,9 @@
 //! a result counts, and when the clock wins.
 use super::{
     End, Frontend, Interruption, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionRead,
-    PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, VALIDATION, drive_until, interrupted,
-    query, read, retired_after_statement, sent_statement, statement,
+    PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, VALIDATION, drive_until,
+    ended_with_unread_reply, interrupted, query, read, retired_after_statement, sent_statement,
+    statement,
 };
 use sqlx::{
     Postgres,
@@ -125,7 +126,7 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
         messages[..start].contains(&verification),
         "profile verified first"
     );
-    assert_eq!(transcript.end, End::Closed);
+    assert_eq!(transcript.end, End::BoundaryEof);
 }
 
 /// Pool options can change after a checkout opens. The acquired connection
@@ -150,7 +151,7 @@ async fn cache_requirement_follows_the_physical_connection() {
     );
     assert_eq!(pool.size(), 0, "the zero-cache checkout was retired");
     let transcript = peer.ended(0).await;
-    assert_eq!(transcript.end, End::Closed);
+    assert_eq!(transcript.end, End::BoundaryEof);
     assert!(
         !transcript
             .messages
@@ -205,7 +206,7 @@ async fn a_deadline_passed_within_a_timer_tick_wins_over_a_written_result() {
             Interruption::DeadlineExceeded,
             PgDecisionStage::Statement,
         );
-        retired_after_statement(&peer, &database, 0).await;
+        ended_with_unread_reply(&peer, &database).await;
         return;
     }
     panic!("three deadlines fell exactly on a timer tick");
@@ -266,7 +267,7 @@ async fn a_text_without_a_command_is_no_decision() {
             transcript.messages.contains(&parsed),
             "one prepared statement"
         );
-        assert_eq!(transcript.end, End::Closed);
+        assert_eq!(transcript.end, End::BoundaryEof);
     }
     assert_eq!(database.pool().size(), 0);
 }
@@ -400,6 +401,10 @@ async fn the_poll_that_reads_the_result_returns_it_with_the_connection_retired()
     let deadline = tokio::time::Instant::now() + OBSERVE;
     loop {
         let polled = futures_util::poll!(pending.as_mut());
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the result never arrived"
+        );
         if observed.load(std::sync::atomic::Ordering::SeqCst) {
             // Nothing yields between the decision and its caller.
             let Poll::Ready(value) = polled else {
@@ -410,10 +415,6 @@ async fn the_poll_that_reads_the_result_returns_it_with_the_connection_retired()
             break;
         }
         assert!(polled.is_pending(), "a result without its row: {polled:?}");
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the result never arrived"
-        );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     retired_after_statement(&peer, &database, 0).await;

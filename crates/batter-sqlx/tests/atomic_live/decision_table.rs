@@ -354,7 +354,8 @@ async fn decision_read_requires_one_matching_field_for_a_named_decision() -> Res
     decision_case(profiled_on, async |_, _, database| {
         let owner = OperationOwner::new(Duration::from_secs(30))?;
         let read = |text: &'static str| {
-            let query = sqlx::query(text).try_map(|row| try_get_unique::<bool>(&row, "approved"));
+            let query =
+                sqlx::query(text).try_map(|row| try_get_unique::<Option<bool>>(&row, "approved"));
             PgDecisionRead::within(database, owner.context(), BUDGET, "decision.field")
                 .map(|decision| decision.fetch_one(query))
         };
@@ -362,7 +363,7 @@ async fn decision_read_requires_one_matching_field_for_a_named_decision() -> Res
             "SELECT true AS approved, false AS blocked",
             "SELECT false AS blocked, true AS approved",
         ] {
-            require!(read(text)?.await?, "distinct names survive reordering")?;
+            require!(read(text)?.await? == Some(true), "distinct names survive reordering")?;
         }
         let ambiguous = read("SELECT true AS approved, false AS approved")?.await;
         require!(
@@ -376,12 +377,18 @@ async fn decision_read_requires_one_matching_field_for_a_named_decision() -> Res
                 if matches!(failure.native(), sqlx::Error::ColumnNotFound(name) if name == "approved")),
             "report the missing decision field"
         )?;
-        let incompatible = read("SELECT 1::integer AS approved")?.await;
         require!(
-            matches!(incompatible, Err(PgDecisionError::Statement(ref failure))
-                if matches!(failure.native(), sqlx::Error::ColumnDecode { .. })),
-            "check the SQL type after resolving the name"
+            read("SELECT NULL::boolean AS approved")?.await?.is_none(),
+            "a nullable Boolean field decodes to None"
         )?;
+        for text in ["SELECT 1::integer AS approved", "SELECT NULL::integer AS approved"] {
+            let incompatible = read(text)?.await;
+            require!(
+                matches!(incompatible, Err(PgDecisionError::Statement(ref failure))
+                    if matches!(failure.native(), sqlx::Error::ColumnDecode { index, .. } if index == "approved")),
+                "reject an incompatible projection regardless of the field value"
+            )?;
+        }
         Ok(())
     })
     .await

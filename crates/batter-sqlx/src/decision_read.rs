@@ -1,6 +1,7 @@
 //! One prepared decision command on a connection retired for every outcome.
 mod column;
 mod error;
+mod phases;
 mod prepared;
 
 pub use column::try_get_unique;
@@ -16,7 +17,7 @@ use batter_core::{
 };
 use prepared::{Completion, Prepared};
 use sqlx::postgres::PgQueryResult;
-use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration};
+use std::{fmt, sync::Mutex, time::Duration};
 
 /// The canonical read for a last decision before an irreversible external
 /// effect: exactly one prepared SQL command on a connection that is retired for
@@ -88,8 +89,9 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   dropped, and the result is returned. The connection never returns to the
 ///   pool and no normalization handshake runs; failure and interruption
 ///   retire it too.
-/// - **Precedence.** Before every poll of its work, the read checks the exact
-///   clock and cancellation. A deadline or cancellation already present when a
+/// - **Precedence.** Acquisition and statement execution each check the exact
+///   clock and cancellation before every poll, including when acquisition
+///   completes and the statement would start in the same poll. An interruption present when a
 ///   poll begins therefore wins over a result that poll has not read, even
 ///   within the timer's millisecond rounding, and the read reports
 ///   [`PgDecisionError::Interrupted`] with the stage reached. A result observed
@@ -293,14 +295,17 @@ impl<'pool> PgDecisionRead<'pool> {
         })
     }
 
-    /// Fetch exactly one row; absence is a [`PgDecisionError::Statement`]
-    /// carrying SQLx's `RowNotFound`.
+    /// Return the first row after the full response succeeds. Zero rows yield
+    /// [`PgDecisionError::Statement`] carrying SQLx's `RowNotFound`. Additional
+    /// rows are discarded. Enforce uniqueness in SQL or the schema when the
+    /// decision requires it, including for writes with `RETURNING`.
     pub async fn fetch_one<Q: PgNativeQuery>(self, query: Q) -> Result<Q::Output, PgDecisionError> {
         let read: SendFuture<'_, _> = Box::pin(decide(self, query, FetchOne));
         read.await
     }
 
-    /// Fetch at most one row.
+    /// Return the first row after the full response succeeds, or `None` for zero
+    /// rows. Additional rows are discarded.
     pub async fn fetch_optional<Q: PgNativeQuery>(
         self,
         query: Q,
@@ -407,36 +412,33 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
                         return Err(Stop::Failed(Native::Arguments(error)));
                     }
                 };
-                let mut work = pin!(async move {
-                    // The profiled pool's hooks own the session state acquisition hands out.
-                    let connection = crate::acquire(database.pool())
-                        .await
-                        .map_err(Native::Acquisition)?;
-                    let mut lease = PgLease {
-                        connection: Some(connection),
-                    };
-                    let mut completion = Completion::AwaitingCommand;
-                    let executor =
-                        Prepared::new(lease.connection_mut(), arguments, &mut completion)
-                            .ok_or(Native::StatementCacheDisabled)?;
-                    // Nothing yields between this transition and the statement's first poll.
-                    *progress.lock().expect("private decision stage") = PgDecisionStage::Statement;
-                    let outcome = call.call_with(query, executor).await;
-                    drop(lease);
-                    outcome.map_err(|error| match completion {
-                        Completion::NoCommand => Native::NoCommand,
-                        Completion::AwaitingCommand | Completion::CommandComplete => {
-                            Native::Statement(error)
-                        }
-                    })
-                });
-                // The boundary's own timer fires on a rounded millisecond tick.
-                // Checking the exact clock before each poll lets an elapsed
-                // deadline win over a result that poll has not read.
-                std::future::poll_fn(|cx| match scope.check() {
-                    Err(reason) => Poll::Ready(Err(Stop::Interrupted(reason))),
-                    Ok(()) => work.as_mut().poll(cx).map_err(Stop::Failed),
-                })
+                phases::run(
+                    &scope,
+                    async {
+                        let connection = crate::acquire(database.pool())
+                            .await
+                            .map_err(Native::Acquisition)?;
+                        Ok(PgLease {
+                            connection: Some(connection),
+                        })
+                    },
+                    async move |mut lease: PgLease| {
+                        let mut completion = Completion::AwaitingCommand;
+                        let executor =
+                            Prepared::new(lease.connection_mut(), arguments, &mut completion)
+                                .ok_or(Native::StatementCacheDisabled)?;
+                        *progress.lock().expect("private decision stage") =
+                            PgDecisionStage::Statement;
+                        let result = call.call_with(query, executor).await;
+                        drop(lease);
+                        result.map_err(|error| match completion {
+                            Completion::NoCommand => Native::NoCommand,
+                            Completion::AwaitingCommand | Completion::CommandComplete => {
+                                Native::Statement(error)
+                            }
+                        })
+                    },
+                )
                 .await
             },
             |boundary| match boundary {
