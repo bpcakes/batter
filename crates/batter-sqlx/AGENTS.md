@@ -162,6 +162,9 @@ BEGIN, savepoint or validation statement, and detaches its connection in the
 poll that observes the result, for every outcome. Never add pool return, a
 cleanup await or a second statement to it; its private stage moves from
 Acquisition to Statement only immediately before the statement's first poll.
+Keep command completion separate from READ COMMITTED row visibility. Scope the
+statement-start MVCC snapshot to ordinary nonlocking SELECTs. Locking reads
+and writes can recheck a concurrently updated target against older rows.
 It takes the value's arguments before acquiring and refuses a value without
 them; the statement reaches SQLx only through its private executor, whose
 `Execute` value never reports absent arguments, always names its statement and

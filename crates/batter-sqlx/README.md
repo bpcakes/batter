@@ -193,9 +193,16 @@ statement's Sync, so `idle_in_transaction_session_timeout` has nothing to end.
 rolls back, and `CALL` or `DO` can commit or roll back inside the command. The
 read cannot observe either: SQLx 0.9 does not expose the transaction status the
 server reports after the command, and asking with another statement would await
-after the result, so passing such a command is application misuse. In READ
-COMMITTED each query inside a `VOLATILE` function that the command calls takes
-its own snapshot.
+after the result, so passing such a command is application misuse.
+
+For a point-in-time comparison of table rows, use an ordinary nonlocking
+`SELECT`. Under READ COMMITTED it sees the rows as of statement start. Queries
+inside a `VOLATILE` function can take fresh snapshots. When a locking read or write waits
+for a concurrent updater, PostgreSQL can recheck the newer target row against
+other rows from the original snapshot.
+For example, a conditional `UPDATE` can affect zero rows even when its
+cross-row condition was true both before and after the writer committed.
+Use `PgReadOnlySnapshot` when several read-only queries need one MVCC snapshot.
 
 `PgLease::with_connection` and `PgQueryHandle` await a `BEGIN`/`ROLLBACK`
 pool-return handshake after their result, and a `with_retiring_connection`

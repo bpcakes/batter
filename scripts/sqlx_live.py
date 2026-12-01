@@ -29,6 +29,7 @@ TARGETS = {
         "decision_read_runs_under_the_verified_profile_and_retires",
         "decision_read_interruptions_report_their_stage_and_retire",
         "decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_stale_rows",
+        "decision_read_rechecks_target_rows_at_read_committed",
         "decision_read_refuses_two_commands_and_runs_neither",
         "decision_read_reports_a_text_without_a_command",
         "decision_read_runs_custom_result_types_on_new_connections",

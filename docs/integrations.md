@@ -521,7 +521,12 @@ order with compatible types, using casts where needed. Where the order can
 vary, read by name with `row.try_get::<bool, _>("approved")`.
 A text without a command returns `PgDecisionError::NoCommand`, never
 an empty result. Treat an
-interruption at `PgDecisionStage::Statement` as an unknown outcome. The read is
+interruption at `PgDecisionStage::Statement` as an unknown outcome. Use an
+ordinary nonlocking `SELECT` for a statement-start comparison of table rows.
+Under READ COMMITTED a locking read or conditional write can recheck the
+updated target row against an older view of other rows. Applications that
+must enforce a cross-row invariant through a write need a concurrency
+protocol for that invariant. The read is
 one statement, not a transaction, lock or fence: the application still owns the
 protocol that keeps its effect correct when the state changes after the read.
 

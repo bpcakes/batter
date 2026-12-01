@@ -128,9 +128,14 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   not expose the transaction status the server reports after the command,
 ///   and asking with another statement would await after the result. Passing
 ///   such a command is application misuse.
-/// - **Snapshots inside the command.** A plain statement reads one snapshot,
-///   but in READ COMMITTED each query inside a `VOLATILE` function it calls
-///   takes a fresh one.
+/// - **Row visibility.** Under READ COMMITTED, an ordinary nonlocking `SELECT`
+///   reads table rows from its statement-start snapshot. Each query inside a
+///   `VOLATILE` function can take a fresh snapshot. An `UPDATE`, `DELETE` or
+///   locking read such as `SELECT … FOR UPDATE` can wait for a concurrent
+///   writer, then recheck its predicate on the newer target row while other
+///   rows still come from the original snapshot. A locking read can therefore
+///   return row versions that were never committed together.
+///   Use [`crate::PgReadOnlySnapshot`] for read-only inspection across queries.
 /// - **What the command does.** SQL text is checked by PostgreSQL, not by the
 ///   read, and a write it performs commits with it.
 /// - **SQLx 0.9's protocol and pool.** The one-command rule relies on SQLx
@@ -329,6 +334,8 @@ impl<'pool> PgDecisionRead<'pool> {
     /// mappers as native `Executor::execute` does. A conditional write decided
     /// by its row count commits in its own implicit transaction; after an
     /// interruption at [`PgDecisionStage::Statement`] it may have committed.
+    /// The example predicates on the target row alone. If PostgreSQL waits
+    /// for another writer, it rechecks that row's state before updating it.
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,

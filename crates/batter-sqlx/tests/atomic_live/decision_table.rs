@@ -11,11 +11,92 @@ use super::{
 };
 use batter_core::operation::OperationOwner;
 use batter_sqlx::{PgDecisionError, PgDecisionRead};
-use sqlx::{AssertSqlSafe, Executor, Row, SqlSafeStr, Statement, postgres::PgRow};
+use sqlx::{AssertSqlSafe, Connection, Executor, Row, SqlSafeStr, Statement, postgres::PgRow};
 use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(5);
 const PID: &str = "SELECT pg_backend_pid()";
+
+/// Only this case can touch its table. A waiter on the writer's exact XID
+/// proves the decision found the target before the writer committed.
+async fn wait_for_row_conflict(writer: &mut sqlx::PgConnection) -> Result {
+    const WAITING: &str = "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks WHERE NOT granted \
+         AND locktype = 'transactionid' AND transactionid = pg_catalog.pg_current_xact_id()::xid)";
+    bounded(async {
+        while !sqlx::query_scalar::<_, bool>(WAITING)
+            .fetch_one(&mut *writer)
+            .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// The writer advances both revisions together. A locking SELECT can return a
+/// pair that never existed in committed state, and an UPDATE can skip a target
+/// even though its equality predicate held both before and after the commit.
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn decision_read_rechecks_target_rows_at_read_committed() -> Result {
+    const REVISIONS: &str = "SELECT revision FROM revisions ORDER BY id";
+    const LOCK: &str = "SELECT ARRAY[t.revision, (SELECT revision FROM revisions WHERE id = 2)] \
+                        FROM revisions t WHERE t.id = 1 FOR UPDATE OF t";
+    const UPDATE: &str = "UPDATE revisions t SET revision = -1 WHERE t.id = 1 \
+                          AND t.revision = (SELECT revision FROM revisions WHERE id = 2) \
+                          RETURNING ARRAY[t.revision]";
+    decision_case(profiled_on, async |schema, fixture, database| {
+        let table = schema.object("revisions");
+        schema
+            .run(format!(
+                "CREATE TABLE {table} (id int PRIMARY KEY, revision int NOT NULL); \
+                 INSERT INTO {table} VALUES (1, 0), (2, 0)"
+            ))
+            .await?;
+        let mut writer = bounded(fixture.pool.acquire()).await??.detach();
+        let owner = OperationOwner::new(Duration::from_secs(30))?;
+        let read =
+            || PgDecisionRead::within(database, owner.context(), BUDGET, "decision.visibility");
+        for (old, sql, expected) in [(0, LOCK, Some(vec![1, 0])), (1, UPDATE, None)] {
+            let mut tx = bounded(writer.begin()).await??;
+            let advance = format!("UPDATE {table} SET revision = revision + 1");
+            bounded(sqlx::query(AssertSqlSafe(advance)).execute(&mut *tx)).await??;
+            let before = read()?
+                .fetch_all(sqlx::query_scalar::<_, i32>(REVISIONS))
+                .await?;
+            require!(
+                before == [old, old],
+                "the nonlocking read saw the committed pair"
+            )?;
+
+            let query = sqlx::query_scalar::<_, Vec<i32>>(sql);
+            let mut decision = std::pin::pin!(read()?.fetch_optional(query));
+            tokio::select! {
+                early = &mut decision => {
+                    early?;
+                    return Err("decision completed before waiting for its target row".into());
+                }
+                waiting = wait_for_row_conflict(&mut tx) => waiting?,
+            }
+            bounded(tx.commit()).await??;
+            let result = decision.await?;
+            require!(
+                result == expected,
+                "the target was rechecked with the other row at its old revision"
+            )?;
+            let after = read()?
+                .fetch_all(sqlx::query_scalar::<_, i32>(REVISIONS))
+                .await?;
+            require!(
+                after == [old + 1, old + 1],
+                "the writer committed both revisions together"
+            )?;
+        }
+        Ok(())
+    })
+    .await
+}
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]

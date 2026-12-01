@@ -162,6 +162,13 @@ documentation before adding `PgDecisionRead`:
   `COMMIT` and `ROLLBACK`." [CALL](https://www.postgresql.org/docs/18/sql-call.html):
   "Transaction control statements are only allowed if `CALL` is executed in its
   own transaction."
+- Under READ COMMITTED, an ordinary nonlocking `SELECT` reads table rows from
+  its statement-start snapshot. After waiting for a concurrent updater, a locking
+  read or DML command can re-evaluate its search condition on the updated target.
+  Other rows can still come from the original snapshot. The live case
+  `decision_read_rechecks_target_rows_at_read_committed` exercises both a
+  locking read and a conditional update through the decision API.
+  [PostgreSQL 18, Read Committed Isolation Level](https://www.postgresql.org/docs/18/transaction-iso.html#XACT-READ-COMMITTED).
 - [Function volatility](https://www.postgresql.org/docs/18/xfunc-volatility.html):
   "`STABLE` and `IMMUTABLE` functions use a snapshot established as of the start
   of the calling query, whereas `VOLATILE` functions obtain a fresh snapshot at

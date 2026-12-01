@@ -1907,7 +1907,17 @@ retain all raw rows in memory before mapping them in order.
 refused value, arguments that failed to encode before acquisition, acquisition
 failure, a disabled statement cache, a text without a command, interruption with its `PgDecisionStage`
 (never sent, or may have run and, for a write, committed) and the native
-statement failure apart, with fixed diagnostics. Autocommit is PostgreSQL's
+statement failure apart, with fixed diagnostics.
+
+Command acknowledgement establishes completion. Under PostgreSQL READ
+COMMITTED, an ordinary nonlocking `SELECT` reads table rows from its
+statement-start snapshot. Queries run by `VOLATILE` functions can take fresh
+snapshots. A locking read or conditional write can wait for a
+concurrent update, then recheck the newer target row while reading other rows
+from the older snapshot. A cross-row result can therefore combine versions
+that were never committed together.
+
+Autocommit is PostgreSQL's
 behaviour for an ordinary query or DML statement, whose implicit transaction
 ends at its Sync. `BEGIN`, `START TRANSACTION`, `CALL` and `DO` can leave a
 transaction open or commit inside the command; the read cannot observe that,
