@@ -15,8 +15,11 @@ impl PreparedRequest {
     ///
     /// Cancellation before handoff to the connection returns
     /// [`crate::StartRefusal::Cancelled`] without sending. Cancellation after the
-    /// handoff returns [`crate::UnknownReason::Cancelled`] or
-    /// [`crate::BodyFailure::Cancelled`]. Otherwise this behaves like
+    /// handoff returns [`crate::UnknownReason::Cancelled`] while the response
+    /// head is still awaited, or [`crate::BodyFailure::Cancelled`] while the body
+    /// is still being read; a head or body frame that is ready when the exchange
+    /// resumes is kept, so a complete reply is still `Responded`. Otherwise this
+    /// behaves like
     /// [`PreparedRequest::send`] with `context.deadline()`: the classification
     /// arrives at least [`crate::RESERVE`] before the context expires, apart from
     /// scheduling delay and any poll that blocks, such as macOS certificate
@@ -108,8 +111,11 @@ impl PreparedRequest {
     /// [`DecidedExchange::Undecided`] with [`StartRefusal::DeadlineTooClose`]
     /// when the exchange's timer was seen while the decision was still
     /// pending. Neither hands the request off.
-    /// After handoff, cancellation returns [`crate::UnknownReason::Cancelled`] or
-    /// [`crate::BodyFailure::Cancelled`], as for `send_in`.
+    /// After handoff, cancellation returns [`crate::UnknownReason::Cancelled`]
+    /// while the response head is still awaited, or
+    /// [`crate::BodyFailure::Cancelled`] while the body is still being read, as
+    /// for `send_in`; a head or body frame that is ready when the exchange
+    /// resumes is kept.
     ///
     /// Pass the work phase of a context whose finalization is reserved, and
     /// record the outcome in the finalization phase.

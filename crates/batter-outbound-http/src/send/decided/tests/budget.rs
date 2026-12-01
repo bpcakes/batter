@@ -318,7 +318,8 @@ async fn a_deadline_passing_while_the_stops_are_polled_ends_that_poll() {
     let gate = gate(&cancel);
     let (connection, peer) = idle().await;
     let timer = sleep_until(gate.deadline);
-    // Polled after the decision and before the timer: the deadline passes here.
+    // Polled after the decision and the timer, last of the stop sources: the
+    // deadline passes here, so only a gate read after both polls sees it.
     let cancelled = poll_fn(|_| {
         jump(BUDGET);
         Poll::<()>::Pending

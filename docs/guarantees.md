@@ -515,8 +515,8 @@ read can look. Once cancellation or the deadline is ready no handoff can
 follow, so the decision is asked as usual and a ready verdict is still
 reported. While the decision is pending, cancellation and then the clock are
 read directly through the gate, so a decision that spends the budget cannot
-hide an elapsed deadline. The cancellation future and the timer are polled
-first only so that another poll is arranged, and the gate read after them
+hide an elapsed deadline. The timer and then the cancellation future are
+polled first only so that another poll is arranged, and the gate read after them
 decides, so a stop that arrives while they are polled still ends the exchange
 in the same poll. Tokio's budget, timer and readiness mechanics behind these
 rules are recorded in [the outbound references](references/outbound-http.md).
@@ -695,7 +695,8 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   holds. Every exit, by handoff, refusal, deadline, late allow or drop, ends
   the scope before it destroys the decision future; cleanup that outlasts
   the deadline runs after the handoff. Removing the gate read after the stop sources, the polls of the
-  cancellation future or the timer, the budget deferral, its gate condition,
+  timer or the cancellation future, reading the gate before the last of
+  those polls, the budget deferral, its gate condition,
   its Running condition or its place after the idle read, the setup wait's
   direct reads or their order, binding the scope before the decision, ending
   the scope before `send_request`, losing a reason in the setup conversion or

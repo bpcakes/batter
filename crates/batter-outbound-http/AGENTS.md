@@ -120,7 +120,7 @@ the decision, then the stops: a completed decision is always reported, and a
 pending one is dropped at a stop. Read the stops through `gate.stopped()`
 while the decision is pending, never only through the timer: a decision that
 spends the cooperative budget makes Tokio's `Sleep` report pending after its
-deadline. Poll the cancellation future and the timer before that read so
+deadline. Poll the timer and then the cancellation future before that read so
 that another poll is arranged; the gate read after them decides, so a stop
 arriving while they are polled still ends the poll. The setup wait reads its
 stops directly before every poll too, because `tokio::select!` polls no

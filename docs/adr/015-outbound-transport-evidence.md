@@ -239,7 +239,7 @@ after setup succeeds, poll it inside the exchange future with the idle
 connection, and allow only the existing clock/cancellation gate and a check
 that the connection future has not completed between an allow verdict and
 `send_request`. A completed decision is always reported. While it is pending,
-the cancellation future and the timer are polled for their wakers and then
+the timer and then the cancellation future are polled for their wakers and then
 cancellation and the clock are read through the gate, because Tokio's timer
 checks the task's cooperative budget first and a decision that spends it would
 otherwise outlive the deadline; a stop that arrives while they are polled
