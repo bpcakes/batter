@@ -1483,11 +1483,9 @@ with direct SQL against internal tables designated a low-level escape hatch.
 The runner releases results only after acknowledged disposition, retaining domain
 outputs/errors on uncertainty. A session retired before `COMMIT` was submitted
 returns `PgAtomicError::CommitNotSubmitted`, separate from `PgAtomicError::Uncertain`,
-unless a change to the transaction was observed or not excluded: after body SQL,
-the continuity probe found the transaction ended, replaced or changed, read
-nothing while the connection could still answer, or found a savepoint the runner
-still held gone, or the runner's `RELEASE` of its operation savepoint failed
-without a failed connection; each of those stays `Uncertain`. Match the variants
+unless a change to the transaction was observed or not excluded, which stays
+`Uncertain`; the rustdoc of `batter-sqlx`'s `PgAtomicError`, `PgAtomicUncertainty`
+and `PgCommitNotSubmitted` states when each outcome applies. Match the variants
 instead of classifying causes or SQLSTATEs. All sessions retire;
 acquisition resets inherited state. There is no borrowed view or consuming-owner
 compatibility bridge.

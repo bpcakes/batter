@@ -1796,69 +1796,19 @@ application rejections and terminal scope failures use separate types.
 Recoverable operations use private savepoints and XID continuity.
 
 Outcomes are classified once at completion by the cause's variant and by the
-change evidence recorded beside it, never by error text or SQLSTATE. Only `Ok`
-and `Uncertain(CommitUnconfirmed)` follow a `COMMIT` the runner submitted;
-every other outcome ended without one, including `Rejected`,
-`Uncertain(RollbackUnconfirmed)` and `Uncertain(ScopeLost)`. A session lost
-at completion, while the runner still held its owner, therefore ends as
-`CommitNotSubmitted` when the body returned `Ok` and as `RollbackUnconfirmed`
-when it rejected: the runner was then completing by rollback, and either the
-validation before `ROLLBACK` failed, so `ROLLBACK` was never submitted, or it
-succeeded and the submitted `ROLLBACK` was not acknowledged. The variant does
-not say which. A scope that already lost its owner
-during the body is classified by that loss whatever the body returned, so a
-rejection then arrives inside `CommitNotSubmitted` or `ScopeLost`.
-`PgAtomicError::CommitNotSubmitted` is returned when the runner retired its
-session without submitting `COMMIT` and its continuity checks never observed a
-change to the transaction: an abandoned operation; a native failure with no
-body SQL since a continuity reading last identified the original transaction
-(the validation before `COMMIT`, the setup of a later operation, the whole
-`ROLLBACK` after a fail-fast rejection, or a profile check that failed while
-the transaction was unchanged); or a native failure of the validation or
-savepoint recovery that follows body SQL, when the runner's probe of the same
-session then identified the original transaction, with the savepoint the
-runner still held, or proved that nothing can answer. The probe runs one
-continuity `SELECT`. If it finds the original transaction while the runner
-still holds its savepoint, the probe rolls back to that savepoint to confirm
-that the savepoint still exists, and ends there: success or a failed
-connection allows never-submitted, and any other failure means the savepoint
-is gone, which is a change. If the `SELECT` fails, the probe rolls back to the
-savepoint and reads again, and if that rollback or the second reading fails it
-sends `ROLLBACK` to learn whether the connection still answers. After recovery
-has released the savepoint, a failed reading goes straight to that `ROLLBACK`.
-None of these statements can commit.
-Every continuity reading, the validations included, is parsed afresh through
-the simple-query protocol from text that names only `pg_catalog` types,
-functions and operators. The profile observation inlines declared names as
-escape-string literals and returns the session facts once, in a header row,
-and each declared setting as a scalar column of its own detail row:
-no prepared statement answers for it, and no type or operator the body placed
-in the search path or `pg_temp` runs inside it. The profile observation calls
-only `pg_has_role`, `current_setting`, `has_schema_privilege`, `unnest` and
-`pg_current_xact_id_if_assigned`, as its bound form did, so it needs no further
-function grant. Only a continuity reading
-identifies the original transaction: a successful rollback to the savepoint
-only makes a failed block readable again, or confirms that a savepoint the
-runner still holds exists, because a replacement block after a body `COMMIT`
-can hold a savepoint of the same name. Only a probe statement
-failing with an `sqlx::Error::Io` whose kind shows the connection is gone (end
-of stream, reset, aborted, broken pipe, not connected, timed out) proves that
-nothing can answer; any other failure leaves the block unidentified, because a
-server error can be a stale response to an earlier statement, a statement the
-server executed can still fail on the client when an asynchronous notification
-arrives first, and SQLx 0.9.0 returns any socket write error but `WouldBlock`,
-including transient ones, as `Io`. When the probe reads no transaction, another
-one, or a changed isolation or access mode, or no reading identifies the block
-while the connection can still answer, the outcome is the uncertain
-`ScopeLost`, holding the original native cause. A body that removes the
-runner's savepoint without naming it, by rolling back to an earlier
-application savepoint (a fail-fast workflow's recoverable operation can reach
-one from an earlier fast call), while its transaction stays open, is therefore
-reported uncertain too, whatever it returns and whatever profile drift comes
-with it: after a rejection recovery's rollback to that savepoint fails, and
-after `Ok` either the runner's `RELEASE` of it fails or, when validation failed
-first, the probe's rollback to it does; each is uncertain unless the
-connection failed.
+change evidence recorded beside it, never by error text or SQLSTATE. `Ok` and
+`Uncertain(CommitUnconfirmed)` follow a `COMMIT` the runner submitted; the other
+outcomes end without one. After body SQL, a native failure is classified only
+after a probe of the same session, none of whose statements can commit, and
+every reading is parsed afresh from text that names only `pg_catalog` objects.
+Profiled validation compares the transaction's continuity before the declared
+profile. When each outcome applies, and what `CommitNotSubmitted` proves and
+does not prove, is stated in one place: the rustdoc of `PgAtomicError`,
+`PgAtomicUncertainty` and `PgCommitNotSubmitted`
+(`crates/batter-sqlx/src/atomic_runner/outcome.rs`). This section summarizes
+and does not restate those rules. The behavior PostgreSQL and SQLx 0.9.0 give
+the classification is recorded against
+[primary sources](references/postgresql.md#commit-submission-evidence-2026-11-30).
 
 The guarantee boundary is the runner's own session state. Its savepoint names
 are generated (`batter_` and a random UUID) and never given to the body. A body
@@ -1872,33 +1822,19 @@ generated name makes recovery succeed at the recreated position, and a
 fail-fast body that releases the guard and then completes commits its original
 transaction, which the validation immediately before `COMMIT` identifies.
 Within the boundary, transaction control the body issues and application
-savepoints inside a scope stay detected as described here. `PgScopedSql` is not
-a sandbox against deliberate manipulation of the library's internal
-savepoints.
+savepoints inside a scope, including a rollback to an earlier application
+savepoint that removes the runner's own, are classified as the outcome rustdoc
+describes. `PgScopedSql` is not a sandbox against deliberate manipulation of
+the library's internal savepoints.
 
-The opaque `PgCommitNotSubmitted` evidence has no public constructor and no conversion
-from an uncertain outcome. It proves that no command of the runner can commit
-that transaction and, when the body issued no transaction control, that the
-transaction did not and cannot commit: PostgreSQL rolls back an open
-transaction block when its session ends
-([primary sources](references/postgresql.md#commit-submission-evidence-2026-11-30)).
-It is not rollback acknowledgement; the server can hold locks until it notices
-the retired session. What remains is a body that issued transaction control
-itself and whose connection failed, or whose operation was abandoned, before
-the probe could read that session. Positive
-evidence of a change (`TransactionBoundaryLost`, `TransactionIsolationChanged`,
-`TransactionAccessChanged`) stays uncertain as `ScopeLost` wherever it is
-found, including in the validation before `COMMIT`, and profiled validation
-checks continuity before profile drift: it decodes the transaction's XID,
-isolation and access mode on their own, and treats a profile value the session
-can no longer decode, after a body changed `client_encoding` for example, as
-drift. `CommitUnconfirmed` is constructed only
-after `COMMIT` was handed to the connection; any failure from then on, a server
-error answering it included, leaves the commit unconfirmed. An interrupted or
-dropped runner future returns no outcome at all, never `CommitNotSubmitted`;
-a scope operation dropped inside a body that then continues is
-`OperationAbandoned` and does end as `CommitNotSubmitted`. The low-level
-owner's `commit` returns the same three cases as `PgCommitError`.
+`PgCommitNotSubmitted` is opaque, package-constructed evidence with no public
+constructor and no conversion from an uncertain outcome; its rustdoc states what
+it proves and what it does not. `CommitUnconfirmed` is constructed only after
+`COMMIT` was handed to the connection. An interrupted or dropped runner future is
+never `CommitNotSubmitted`, and a scope operation dropped inside a body that then
+continues is `OperationAbandoned` and ends as `CommitNotSubmitted`;
+`PgAtomicError`'s rustdoc states what a budgeted runner returns on interruption.
+The low-level owner's `commit` returns the same three cases as `PgCommitError`.
 
 `run_atomic_profiled_rerun_in` is the one library-owned rerun. It requires an
 explicit `PgRerunAuthorization::transaction_scoped_body()` assertion that the

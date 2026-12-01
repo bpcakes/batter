@@ -54,6 +54,7 @@ async fn profiled_schema_lookup_remains_index_eligible() -> Result {
         .bind(vec!["public"])
         .bind(Vec::<String>::new())
         .bind(Vec::<String>::new())
+        .bind(true)
         .fetch_all(&mut fixture.observer)
         .await?;
         assert!(

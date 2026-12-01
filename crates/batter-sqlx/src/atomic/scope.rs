@@ -122,14 +122,21 @@ impl ScopeSavepoint {
 ///
 /// Evidence of a changed transaction outranks profile drift observed in the
 /// same statement: a replaced transaction may have committed work, so it must
-/// never be reported as the native failure a profile mismatch produces.
+/// never be reported as the native failure a profile mismatch produces. The
+/// profiled statement does not even evaluate the profile when continuity
+/// differs.
 pub(crate) async fn validate_transaction(
     connection: &mut PgConnection,
     expected_xid: &str,
     profile: Option<&crate::PgSessionProfile>,
 ) -> Result<(), PgTransactionError> {
     let (continuity, profile) = if let Some(profile) = profile {
-        let observed = profile.observe_transaction(connection).await?;
+        let observed = profile
+            .observe(
+                connection,
+                crate::profile::ProfileGate::Continuity(expected_xid),
+            )
+            .await?;
         let continuity = Continuity {
             xid: observed.xid,
             isolation: observed.isolation,

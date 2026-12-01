@@ -453,22 +453,16 @@ owns generic coherent read-only inspections. See the
 
 Match `PgAtomicError` exhaustively instead of classifying causes or SQLSTATEs
 yourself. `CommitNotSubmitted` is the runner's evidence that it retired the
-session without submitting `COMMIT` and saw no change to the transaction: after
-a native failure that follows body SQL, a continuity reading of the same
-session identified the original transaction, with the savepoint the runner
-still held, or the connection itself failed; if the body issued no transaction
-control, nothing of it committed, so a caller whose body has no external
-effects may run the workflow again. `Uncertain` (an unconfirmed commit or
-rollback, or an observed or unexcluded transaction change, including a body
-`COMMIT` the probe found, a block no reading identified while the connection
-could still answer, or a runner savepoint the body removed by rolling back to
-an earlier application savepoint) still requires reconciliation and never
-authorizes replay. These guarantees end at the runner's own session state:
-its savepoint names are generated and never handed to the body, a body that
-obtains one and releases, rolls back to or recreates that savepoint, or that
-forges other runner-owned session state such as its prepared statements, is
-outside them, and the runner detects a removed savepoint only when one of its
-own statements touches it. To have the library own
+session without submitting `COMMIT` and saw no change to the transaction;
+`Uncertain` still requires reconciliation and never authorizes replay. When each
+outcome applies, and what `CommitNotSubmitted` proves, is stated in the rustdoc
+of `PgAtomicError`, `PgAtomicUncertainty` and `PgCommitNotSubmitted`. These
+guarantees end at the runner's own session state: its savepoint names are
+generated and never handed to the body, a body that obtains one and releases,
+rolls back to or recreates that savepoint, or that forges other runner-owned
+session state such as its prepared statements, is outside them, and the runner
+detects a removed savepoint only when one of its own statements touches it. To
+have the library own
 that one rerun, use `run_atomic_profiled_rerun_in` with
 `PgRerunAuthorization::transaction_scoped_body()`: it reruns at most once, on
 a fresh session under the same context, only when the body returned no

@@ -95,12 +95,10 @@ bridge. Outputs leave the runner only after acknowledged commit; rejected bodies
 only after acknowledged rollback. A workflow whose session was retired before
 `COMMIT` was submitted (an abandoned operation, or a native failure in a scope
 or in the validation before `COMMIT`) returns `PgAtomicError::CommitNotSubmitted`
-with package-constructed `PgCommitNotSubmitted` evidence, unless, after body
-SQL, a change was not excluded while the connection could still answer, which
-stays uncertain: no continuity reading identified the original transaction;
-or a reading did, but the runner's rollback to the savepoint it still held,
-which checks that the savepoint still exists, failed; or the runner's
-`RELEASE` of its operation savepoint failed. `PgAtomicUncertainty`
+with package-constructed `PgCommitNotSubmitted` evidence, unless a change was
+observed or not excluded, which stays uncertain; the rustdoc of `PgAtomicError`,
+`PgAtomicUncertainty` and `PgCommitNotSubmitted` in `batter-sqlx` states when
+each outcome applies. `PgAtomicUncertainty`
 retains the domain result/error and cause of an unconfirmed commit or rollback
 and of an observed or unexcluded transaction change. Caught terminal failures retain the first
 database poison cause; abandoned operations are classified separately.

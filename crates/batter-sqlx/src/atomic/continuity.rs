@@ -41,7 +41,7 @@ pub(crate) enum ChangeEvidence {
     /// The transaction ended or was replaced, or its isolation or access mode
     /// changed; or no reading identified the session's transaction block as
     /// the original while the connection could still answer; or the savepoint
-    /// the runner still held was gone. Work may have committed.
+    /// the runner still held could not be confirmed. Work may have committed.
     Observed,
 }
 
@@ -295,7 +295,8 @@ impl Probe {
     fn after_verify(reply: Result<(), Failure>) -> Self {
         match reply {
             Ok(()) | Err(Failure::Disconnected) => Self::Decided(ChangeEvidence::NoneObserved),
-            // The held savepoint is gone while the session answers.
+            // The held savepoint is unconfirmed while the session may still
+            // answer: it may be gone, or the check never reached the session.
             Err(Failure::Unresolved) => Self::Decided(ChangeEvidence::Observed),
         }
     }

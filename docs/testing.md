@@ -468,13 +468,17 @@ values spelled `NULL`, empty or like array or escape syntax, turns
 still reads them exactly and still finds drift; a failed check still drops its
 schema and tears the fixture down. The `profile_batch` case
 `profile_observation_returns_its_session_facts_once` runs the observation with
-three declared settings and requires one header row with the session facts and
-one detail row per setting, in declaration order, that repeats no fact. The
+three declared settings: with the gate closed it requires the continuity row
+alone, and with it open the continuity row, one facts row and one detail row per
+setting, in declaration order, none repeating another's facts. The
 `commit_submission` case `active_access_change_outranks_profile_drift` turns the
 body's transaction read-only and, in the same statement, either drifts a
-declared setting or switches `client_encoding` to `LATIN1` so a declared
-`café` no longer decodes: the reading still finds the original XID, and the
-outcome is `ScopeLost` with `TransactionAccessChanged` retained in both. The
+declared setting or switches `client_encoding` to `LATIN1` with a declared
+`café` (representable) or `日本` (not representable, which would fail the
+statement on the server if sent): the reading still finds the original XID,
+the continuity mismatch closes the profile gate so no declared value is sent,
+and the outcome is `ScopeLost` with `TransactionAccessChanged` retained in all
+three. The
 case `validation_failure_after_released_recovery_never_submits` has another
 session drop a declared schema the body never uses while an operation runs;
 the operation rejects, recovery rolls back to and releases its savepoint, and
@@ -483,9 +487,11 @@ original transaction: the outcome is `CommitNotSubmitted` with the operation's
 `Recovery` error, the shared native cause and no committed row. Offline tests in
 `profile/validation/tests.rs` check that the profiled reading has no parameter,
 no unqualified type or operator, escape-string literals for declared names and
-only the functions its bound form called, and that rendering fills each
+only the functions its bound form called, that rendering fills each
 placeholder once, in template order, without searching a literal it already
-inlined. Offline tests in `atomic/scope/tests.rs` check that a reading of the
+inlined, and that inside a transaction the profile part is gated on the
+expected XID, read committed and read write through the name-to-text equality
+the schema lookup already uses. Offline tests in `atomic/scope/tests.rs` check that a reading of the
 original XID with any other isolation or with read-only access is a change, and
 that another or no transaction outranks the modes. Offline tests in
 `atomic/continuity/tests.rs` read representative `sqlx::Error` variants (one

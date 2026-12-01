@@ -421,8 +421,10 @@ Against the proactive review:
    `pg_temp`. Every runner reading now goes through the simple-query protocol
    with only `pg_catalog`-qualified names, so it is parsed afresh on every call
    and runs no body code (assessment #2 on the owning Bead). The profiled
-   reading inlines declared names as escape-string literals and returns the
-   session facts once, in a header row, and each declared setting as a scalar
+   reading inlines declared names as escape-string literals, returns
+   continuity in a row with no profile fact, evaluates and sends the profile
+   only while continuity matches (contract answer q3), and returns the
+   session facts once and each declared setting as a scalar
    column of its own detail row; an intermediate form that hex-encoded them
    called functions the bound statement never called, which a role without
    PUBLIC `EXECUTE` on them could not run, one column per setting exceeds the

@@ -33,32 +33,15 @@ that share one READ COMMITTED transaction. The callback uses
 `scope.application(async |sql| ...)` and ordinary SQLx queries through
 `sql.executor()`. Outputs are provisional inside the callback; the runner
 returns `Ok(T)` only after acknowledged commit. It returns `Rejected(E)` only
-after acknowledged rollback. A workflow that the runner retired before it
-submitted `COMMIT`, with no observed change to the transaction, returns
-`PgAtomicError::CommitNotSubmitted`: an abandoned operation, a native failure
-that ended a scope, or a native failure of the validation before `COMMIT`.
-After body SQL, a native failure of validation or savepoint recovery is first
-followed by a continuity probe of the same session: a `SELECT`; after an
-original reading while the runner still holds its savepoint, `ROLLBACK TO
-SAVEPOINT` on it to confirm that it still exists, which ends the probe; after a
-failed reading while the savepoint is still held, `ROLLBACK TO SAVEPOINT` to
-make the block readable and a second `SELECT`, then `ROLLBACK` if either
-fails; after recovery has released the savepoint, a failed reading is followed
-directly by `ROLLBACK`. It stays never-submitted only when a
-continuity reading identifies the original transaction, together with a
-successful rollback to the savepoint the runner still held, or a probe
-statement fails with an `sqlx::Error::Io` whose kind shows the connection is
-gone (end of stream, reset, aborted, broken pipe, not connected, timed out),
-proving that nothing can answer. A successful rollback to the runner's
-savepoint identifies nothing by itself, since a replacement block can hold a
-savepoint of that name. Each reading is parsed afresh through the
-simple-query protocol from `pg_catalog`-qualified text, so no prepared
-statement answers for it and no type the body placed in the search path runs
-in it. A changed transaction, a block no reading identifies while the
-connection can still answer, and a runner savepoint the body removed without
-naming it (by rolling back to an earlier application savepoint, which a
-fail-fast workflow's recoverable operation can do) keep the outcome uncertain,
-whatever the body returned and whatever profile drift came with it.
+after acknowledged rollback. A workflow the runner retired without submitting
+`COMMIT` and without seeing a change to the transaction returns
+`PgAtomicError::CommitNotSubmitted`; an observed or unexcluded change is
+uncertain. After body SQL, a native failure is classified only after a probe of
+the same session, none of whose statements can commit, and every reading is
+parsed afresh from `pg_catalog`-qualified text. When each outcome applies, and
+what `CommitNotSubmitted` proves, is stated in the rustdoc of `PgAtomicError`,
+`PgAtomicUncertainty` and `PgCommitNotSubmitted`; `PgAtomicTransaction::operation`
+lists the probe's statements.
 
 Guarantee boundary: the runner's savepoint names are generated and never
 given to the body. A body that obtains one, from monitoring views for example,
@@ -69,13 +52,11 @@ detects a removed savepoint only when one of its own statements touches it,
 and a savepoint recreated under its name is not detected at all;
 `PgScopedSql` is not a sandbox against such manipulation. Its
 opaque `PgCommitNotSubmitted` evidence retains the body result and first loss
-cause, has no public constructor, and means the transaction did not commit
-unless the body issued transaction control itself; it is not rollback
-acknowledgement. Unconfirmed commit (only after `COMMIT` was submitted),
-unconfirmed rollback and an observed or unexcluded transaction change (no
-reading identified the original transaction while the connection could still
-answer) retain the body output or rejection with the original cause, under
-`PgAtomicError::Uncertain` and the narrow `PgAtomicUncertainty` enum. A lost scope retains the callback result and
+cause and has no public constructor; its rustdoc states what it proves and what
+it does not. Unconfirmed commit (only after `COMMIT` was submitted), unconfirmed
+rollback and an observed or unexcluded transaction change retain the body output
+or rejection with the original cause, under `PgAtomicError::Uncertain` and the
+narrow `PgAtomicUncertainty` enum. A lost scope retains the callback result and
 the first terminal database cause even if the callback catches it. Dropping a
 polled operation records `PgScopeLoss::OperationAbandoned` instead of inventing
 a database failure. Later operations return the retained loss without running SQL.

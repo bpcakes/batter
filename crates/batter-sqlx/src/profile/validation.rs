@@ -4,10 +4,9 @@ use sqlx::{PgConnection, Row, postgres::PgRow};
 // All declared profile facts and atomic continuity come from one statement.
 // Arrays preserve declaration order and missing timeout rows remain explicit;
 // an empty custom-setting or schema result cannot make a partial check pass.
-// Only continuity is decoded as the statement's result: the profile facts are
-// decoded inside the profile verdict, so a value the session can no longer
-// decode (after a body changed `client_encoding`, say) is profile drift and
-// never hides a continuity change the same header shows.
+// The continuity row holds no profile fact and is decoded on its own; profile
+// facts are evaluated and sent only while the gate is open, and decoded inside
+// the profile verdict, so a value the session can no longer decode is drift.
 struct ProfileFacts {
     login: String,
     role: String,
@@ -15,16 +14,18 @@ struct ProfileFacts {
     path: String,
     schemas: Vec<bool>,
     timeouts: Vec<Option<i64>>,
-    // One value per detail row, in declaration order.
+    // One value per setting row, in declaration order.
     settings: Vec<String>,
 }
 
 impl ProfileFacts {
-    // The header row carries the session facts and no setting; each detail row
+    // The facts row carries the session facts and no setting; each setting row
     // carries one declared setting, at its declared position, and no facts.
-    fn from_rows(header: &PgRow, details: &[PgRow]) -> Result<Self, sqlx::Error> {
+    fn from_rows(facts: &PgRow, details: &[PgRow]) -> Result<Self, sqlx::Error> {
+        part(facts, 1)?;
         let mut settings = Vec::with_capacity(details.len());
         for (index, row) in details.iter().enumerate() {
+            part(row, 2)?;
             let position: i64 = row.try_get("setting_position")?;
             if usize::try_from(position).ok() != Some(index + 1) {
                 return Err(sqlx::Error::Protocol(
@@ -34,15 +35,38 @@ impl ProfileFacts {
             settings.push(row.try_get("setting")?);
         }
         Ok(Self {
-            login: header.try_get("login")?,
-            role: header.try_get("role")?,
-            can_set_role: header.try_get("can_set_role")?,
-            path: header.try_get("path")?,
-            schemas: header.try_get("schemas")?,
-            timeouts: header.try_get("timeouts")?,
+            login: facts.try_get("login")?,
+            role: facts.try_get("role")?,
+            can_set_role: facts.try_get("can_set_role")?,
+            path: facts.try_get("path")?,
+            schemas: facts.try_get("schemas")?,
+            timeouts: facts.try_get("timeouts")?,
             settings,
         })
     }
+}
+
+// Each row says which part of the observation it carries.
+fn part(row: &PgRow, expected: i64) -> Result<(), sqlx::Error> {
+    if row.try_get::<i64, _>("part")? == expected {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(
+            "profile observation rows out of order".into(),
+        ))
+    }
+}
+
+/// When the observation evaluates and sends the declared profile's facts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ProfileGate<'a> {
+    /// Only while the session is still in the transaction with this XID, in
+    /// read committed and read write: a continuity mismatch returns the
+    /// continuity row alone, without evaluating or sending any profile fact.
+    Continuity(&'a str),
+    /// Always, for a check that compares no continuity (an idle session, or a
+    /// snapshot whose own transaction is read-only).
+    Unconditional,
 }
 
 /// One validation statement's facts: the transaction's continuity, plus the
@@ -57,12 +81,15 @@ pub(crate) struct ProfiledContinuity {
 
 impl PgSessionProfile {
     pub(crate) async fn verify(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        self.observe_transaction(connection).await?.profile
+        self.observe(connection, ProfileGate::Unconditional)
+            .await?
+            .profile
     }
 
-    pub(crate) async fn observe_transaction(
+    pub(crate) async fn observe(
         &self,
         connection: &mut PgConnection,
+        gate: ProfileGate<'_>,
     ) -> Result<ProfiledContinuity, sqlx::Error> {
         let (timeout_names, timeout_values): (Vec<_>, Vec<_>) =
             self.timeouts.as_pairs().into_iter().unzip();
@@ -79,18 +106,23 @@ impl PgSessionProfile {
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         )
         .unzip();
-        let statement = observation(&self.schemas, &timeout_names, &setting_names);
+        let statement = observation(gate, &self.schemas, &timeout_names, &setting_names);
         let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
             .fetch_all(connection)
             .await?;
-        let (header, details) = rows.split_first().ok_or(sqlx::Error::RowNotFound)?;
-        // Continuity first: these three columns are ASCII in every client
-        // encoding, and nothing a profile value does can fail their decoding.
-        let xid = header.try_get("xid")?;
-        let isolation = header.try_get("isolation")?;
-        let read_only = header.try_get("read_only")?;
-        let profile = ProfileFacts::from_rows(header, details)
-            .and_then(|observed| self.check(&observed, &timeout_values, &setting_values));
+        let (continuity, rest) = rows.split_first().ok_or(sqlx::Error::RowNotFound)?;
+        part(continuity, 0)?;
+        let xid = continuity.try_get("xid")?;
+        let isolation = continuity.try_get("isolation")?;
+        let read_only = continuity.try_get("read_only")?;
+        // The gate withholds the profile part exactly when continuity differs,
+        // which callers compare first; reaching a withheld part means the two
+        // disagree, and counts as drift.
+        let profile = match rest.split_first() {
+            Some((facts, details)) => ProfileFacts::from_rows(facts, details)
+                .and_then(|observed| self.check(&observed, &timeout_values, &setting_values)),
+            None => Err(sqlx::Error::RowNotFound),
+        };
         Ok(ProfiledContinuity {
             xid,
             isolation,
@@ -140,7 +172,8 @@ impl PgSessionProfile {
 // function and operator is `pg_catalog`-qualified, so neither `search_path`
 // nor `pg_temp` can redirect it; and declared names are inlined as escape-string
 // literals, which no `standard_conforming_strings` setting can reinterpret.
-// The session facts come back once, in a header row, and each declared setting
+// Continuity comes back in a row of its own, the profile only while the gate
+// is open: the session facts once, in a row after it, and each declared setting
 // as a scalar text column of its own detail row: text-format arrays could not
 // keep a value spelled `NULL` apart from SQL NULL, one column per setting would
 // meet the server's target-list limit, and repeating the facts on every row
@@ -149,7 +182,8 @@ impl PgSessionProfile {
 const OBSERVATION: &str = include_str!("validation.sql");
 
 // The template's bind placeholders, in the order they appear in it.
-const PLACEHOLDERS: [&str; 3] = [
+const PLACEHOLDERS: [&str; 4] = [
+    "$4::pg_catalog.bool",
     "$1::pg_catalog.text[]",
     "$2::pg_catalog.text[]",
     "$3::pg_catalog.text[]",
@@ -158,25 +192,46 @@ const PLACEHOLDERS: [&str; 3] = [
 // One pass over the template: each placeholder is searched for only in the
 // text after the previous one, never inside a literal already inlined, because
 // a declared name may itself spell a later placeholder.
-fn observation(schemas: &[String], timeouts: &[&str], settings: &[&str]) -> String {
-    let arrays = [
+fn observation(
+    gate: ProfileGate<'_>,
+    schemas: &[String],
+    timeouts: &[&str],
+    settings: &[&str],
+) -> String {
+    let values = [
+        gate_condition(gate),
         text_array(schemas.iter().map(String::as_str)),
         text_array(timeouts.iter().copied()),
         text_array(settings.iter().copied()),
     ];
     let mut rendered =
-        String::with_capacity(OBSERVATION.len() + arrays.iter().map(String::len).sum::<usize>());
+        String::with_capacity(OBSERVATION.len() + values.iter().map(String::len).sum::<usize>());
     let mut rest = OBSERVATION;
-    for (placeholder, array) in PLACEHOLDERS.into_iter().zip(&arrays) {
+    for (placeholder, value) in PLACEHOLDERS.into_iter().zip(&values) {
         let (before, after) = rest
             .split_once(placeholder)
             .expect("validation.sql holds each placeholder once, in order");
         rendered.push_str(before);
-        rendered.push_str(array);
+        rendered.push_str(value);
         rest = after;
     }
     rendered.push_str(rest);
     rendered
+}
+
+// The gate compares the continuity columns with the expected transaction as
+// `name` literals, through the name-to-text equality the schema lookup already
+// uses, so it calls no further function. A missing XID makes it NULL: closed.
+fn gate_condition(gate: ProfileGate<'_>) -> String {
+    match gate {
+        ProfileGate::Unconditional => "true".to_owned(),
+        ProfileGate::Continuity(xid) => format!(
+            "({}::pg_catalog.name OPERATOR(pg_catalog.=) continuity.xid \
+             AND E'read committed'::pg_catalog.name OPERATOR(pg_catalog.=) continuity.isolation \
+             AND E'off'::pg_catalog.name OPERATOR(pg_catalog.=) continuity.read_only)",
+            literal(xid)
+        ),
+    }
 }
 
 fn text_array<'a>(values: impl Iterator<Item = &'a str>) -> String {

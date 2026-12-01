@@ -138,6 +138,19 @@ and the workspace-locked SQLx 0.9.0 registry source:
   course, `REVOKE` both default and expressly granted privileges." A reading
   that calls a function its bound form did not call can fail for a role that
   worked before.
+- [Character set conversion](https://www.postgresql.org/docs/18/multibyte.html)
+  (23.3.3): "If the conversion of a particular character is not possible —
+  suppose you chose `EUC_JP` for the server and `LATIN1` for the client, and
+  some Japanese characters are returned that do not have a representation in
+  `LATIN1` — an error is reported." A body can change `client_encoding`, so a
+  declared value sent back can fail the whole statement; the profiled
+  observation therefore sends no profile fact while continuity differs.
+- [SET](https://www.postgresql.org/docs/18/sql-set.html): "The effects of
+  `SET` or `SET LOCAL` are also canceled by rolling back to a savepoint that is
+  earlier than the command", and "The effects of `SET LOCAL` last only till the
+  end of the current transaction, whether committed or not." A rollback to the
+  runner's savepoint undoes a body's setting changes, access mode included,
+  within the original transaction; it cannot undo a commit.
 
 Inference: a runner that never submitted `COMMIT` and retired its session
 leaves an open transaction block that the server rolls back when it ends the
@@ -185,8 +198,9 @@ operator can resolve to body-defined code, which in autocommit after a body
 `COMMIT` commits with the reading itself. Every runner reading therefore goes
 through `raw_sql` with only `pg_catalog`-qualified types, functions and
 operators. The profiled reading inlines its declared names as escape-string
-literals, which `standard_conforming_strings` cannot reinterpret, returns the
-session facts once, in a header row, and each declared setting as a scalar
+literals, which `standard_conforming_strings` cannot reinterpret, returns
+continuity in a row of its own, evaluates the profile only while continuity
+matches, and then returns the session facts once and each declared setting as a scalar
 column of its own detail row, which keeps a value spelled `NULL` apart from SQL
 NULL within the result-set column limit without repeating the facts per
 setting, and calls only the functions its bound form called, which leaves

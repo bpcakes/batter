@@ -374,22 +374,27 @@ async fn observed_transaction_change_outranks_profile_drift() -> Result {
 enum Drift {
     // A declared setting changes.
     Setting,
-    // client_encoding changes, so a declared non-ASCII value no longer decodes
-    // as UTF-8 while the continuity columns still do.
+    // client_encoding changes to LATIN1, which can carry a declared 'café' but
+    // not as UTF-8.
     Undecodable,
+    // client_encoding changes to LATIN1, which cannot carry a declared '日本'
+    // at all: sending it would fail the statement on the server.
+    Unrepresentable,
 }
 
 // A body can make its transaction read-only mid-way. With the profile drifted
 // in the same statement, the reading still finds the original XID, so only the
 // access-mode comparison tells the change apart, and it must outrank the
-// drift, an undecodable profile value included: uncertain, with the access
-// change retained.
+// drift: uncertain, with the access change retained. The continuity mismatch
+// closes the observation's profile gate, so no declared value is evaluated or
+// sent, whatever the session's encoding can carry.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn active_access_change_outranks_profile_drift() -> Result {
     let fixture = fixture().await?;
     let sessions = Sessions::new(&fixture.pool)?;
     let labelled = sessions.profile.clone().with_setting("app.label", "café")?;
+    let foreign = sessions.profile.clone().with_setting("app.label", "日本")?;
     let body = unwound(async {
         for (drift, profile, statement) in [
             (
@@ -400,6 +405,11 @@ async fn active_access_change_outranks_profile_drift() -> Result {
             (
                 Drift::Undecodable,
                 &labelled,
+                "SET LOCAL transaction_read_only = on; SET LOCAL client_encoding = 'LATIN1'",
+            ),
+            (
+                Drift::Unrepresentable,
+                &foreign,
                 "SET LOCAL transaction_read_only = on; SET LOCAL client_encoding = 'LATIN1'",
             ),
         ] {

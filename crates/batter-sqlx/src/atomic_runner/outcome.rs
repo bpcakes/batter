@@ -16,7 +16,20 @@ use std::{error::Error, fmt, sync::Arc};
 /// cannot confirm its completion ([`Self::Uncertain`]). Durable effects of
 /// transaction control the body issued itself are a separate question:
 /// [`PgCommitNotSubmitted`]'s rustdoc states when its evidence excludes them
-/// and when it does not.
+/// and when it does not. This rustdoc, its variants' and
+/// [`PgCommitNotSubmitted`]'s are where the classification rules are stated;
+/// other documents summarize and link here.
+///
+/// Interruption is not one of these outcomes. Dropping a runner's future
+/// yields no outcome. A budgeted runner (`run_atomic_in` and its siblings)
+/// resolves an interruption only after it retained what the runner already
+/// acknowledged: with nothing acknowledged it returns
+/// `OperationError::Interrupted`, and an acknowledged result, such as a
+/// fail-fast rejection whose `ROLLBACK` was acknowledged before cancellation,
+/// is kept. Neither is ever [`Self::CommitNotSubmitted`]. A scope operation
+/// dropped inside a body that then continues is
+/// [`PgScopeLoss::OperationAbandoned`] and ends as
+/// [`Self::CommitNotSubmitted`].
 ///
 /// ```no_run
 /// use batter_sqlx::{PgAtomicError, run_atomic};
@@ -50,9 +63,9 @@ pub enum PgAtomicError<T, E> {
     /// They are now this variant, except a native failure after body SQL that
     /// leaves a change observed or not excluded, which stays `ScopeLost`: the
     /// probe found the transaction ended, replaced or changed, or no reading
-    /// identified it while the session still answered, or the savepoint the
-    /// runner still held was gone, or the runner's `RELEASE` of its operation
-    /// savepoint failed without a failed connection. Exhaustive matches on
+    /// identified it while the session still answered, or it could not confirm
+    /// the savepoint the runner still held, or the runner's `RELEASE` of its
+    /// operation savepoint failed without a failed connection. Exhaustive matches on
     /// `PgAtomicError` must handle this variant.
     CommitNotSubmitted(PgCommitNotSubmitted<T, E>),
     /// Disposition was not acknowledged; retains provisional output/rejection
@@ -122,12 +135,21 @@ pub enum PgAtomicUncertainty<T, E> {
     /// [`PgTransactionError`], or a native failure after body SQL that no
     /// reading resolved: the runner's probe of the same session found the
     /// transaction ended, replaced or changed, or could not read it while the
-    /// connection still answered, or found the savepoint the runner still held
-    /// gone; or the runner's `RELEASE` of its operation savepoint failed without
-    /// a failed connection. Either savepoint case follows a body that rolled
-    /// back past the savepoint, for example to an earlier application
-    /// savepoint. Abandonment and native failures without such evidence are
+    /// connection still answered, or could not confirm the savepoint the runner
+    /// still held (its rollback to it failed while the connection could still
+    /// answer); or the runner's `RELEASE` of its operation savepoint failed
+    /// without a failed connection. Either savepoint case follows, for example,
+    /// a body that rolled back past the savepoint to an earlier application
+    /// savepoint; a transient failure of the check is treated the same way.
+    /// Abandonment and native failures without such evidence are
     /// [`PgAtomicError::CommitNotSubmitted`] instead.
+    ///
+    /// Profiled validation compares continuity before the declared profile: when
+    /// the validation statement returns its observation, the XID, isolation and
+    /// access mode are checked first, and the statement evaluates and sends no
+    /// profile fact at all when they differ from the original transaction. A
+    /// validation statement that fails as a whole is a native failure and is
+    /// probed; [`PgCommitNotSubmitted`] states how that ends.
     ScopeLost {
         /// Provisional result, including any returned operation/cleanup causes.
         result: Result<T, E>,
@@ -158,6 +180,16 @@ pub enum PgAtomicUncertainty<T, E> {
 ///   so that nothing can answer on it;
 /// - the runner's `RELEASE` of its operation savepoint, right after a reading
 ///   identified the original transaction, failed in such a failed connection.
+///
+/// A validation statement that fails as a whole, profiled or not and for any
+/// reason, is such a native failure. The probe's rollback to the runner's
+/// savepoint undoes what the body changed inside the operation, its access
+/// mode and settings included, so a reading after it that identifies the
+/// original transaction ends here. That is accurate: nothing committed, and
+/// PostgreSQL's protocol reports nothing more about a statement that failed as
+/// a whole. A rollback to a savepoint cannot hide a commit, or an ended or
+/// replaced transaction: those are found by the reading and stay
+/// [`PgAtomicUncertainty::ScopeLost`].
 ///
 /// Every other result is [`PgAtomicUncertainty::ScopeLost`] with the same
 /// native cause: a transaction found ended, replaced or changed, and also any

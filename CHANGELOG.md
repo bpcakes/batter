@@ -40,7 +40,8 @@ contracts, capability facts and validation history.
   reading and profiled validation runs through the simple-query protocol from
   text naming only `pg_catalog` types, functions and operators, with declared
   profile names inlined as escape-string literals, the session facts returned
-  once in a header row and each declared setting as a scalar column of its own
+  once in a row after the continuity row, evaluated only while continuity
+  matches, and each declared setting as a scalar column of its own
   detail row, so no prepared statement answers for the transaction and no type
   or operator the body placed in the search path can answer for it or run
   inside the reading. The profile observation calls no function its bound form

@@ -92,9 +92,12 @@ successful calls. A rejection acknowledges whole rollback before returning;
 caught rejections cannot regain SQL or commit authority. Explicit recoverable_sql
 retains operation recovery. Application savepoints may persist between fast calls.
 Observed boundary, isolation or access change remains uncertain wherever it is
-found, and profiled validation checks continuity before profile drift: decode the
-continuity columns on their own and every profile fact inside the profile
-verdict, so a value that no longer decodes is drift, never a hidden change. After body
+found, and profiled validation checks continuity before profile drift: the
+statement returns continuity in a row with no profile fact and evaluates and sends
+profile facts only while continuity matches (the gate), and Rust decodes every
+profile fact inside the profile verdict. A statement that fails as a whole is a
+native failure and is probed (contract answer q3). The exact outcome rules live in
+the outcome types' rustdoc; other documents summarize and link there. After body
 SQL, every native failure is probed on the same session before it is classified:
 keep body SQL and every runner statement up to the identifying continuity
 reading (validation, savepoint release, savepoint recovery and the reading after
@@ -108,7 +111,7 @@ savepoint succeeds. Run every runner reading through `raw_sql` from text that
 names only `pg_catalog` types, functions and operators, with values inlined as
 escape-string (`E''`) literals and any value that may be spelled `NULL` read
 from a scalar column, never a text-format array; return shared facts once, in
-a header row, never repeated on each detail row; call no function the bound
+a row of their own, never repeated on each detail row; call no function the bound
 statement it replaces did not call; never a cached prepared statement, an
 unqualified cast or operator, or a bind parameter, all of which body SQL on the
 same session can redirect. A failed `RELEASE` of the runner's savepoint after

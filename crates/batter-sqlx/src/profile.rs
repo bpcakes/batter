@@ -1,6 +1,8 @@
 //! Declarative session policy, not evidence about an arbitrary borrowed resource.
 mod validation;
 
+pub(crate) use validation::ProfileGate;
+
 use sqlx::{Connection, PgConnection};
 use std::{collections::BTreeMap, fmt, time::Duration};
 

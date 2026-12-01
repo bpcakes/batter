@@ -2,11 +2,11 @@
 //! PostgreSQL 18 is the minimum supported server for all adapter paths.
 //!
 //! [`run_atomic`] releases output only after acknowledged commit, with known
-//! rejection separate from [`PgAtomicUncertainty`]. A workflow the runner
-//! retired before submitting `COMMIT` is reported as
-//! [`PgAtomicError::CommitNotSubmitted`], which means nothing committed when the
-//! body issued no transaction control; [`run_atomic_profiled_rerun_in`] owns its
-//! one authorized rerun. [`PgReadOnlySnapshot`] owns
+//! rejection separate from [`PgAtomicUncertainty`]. [`PgAtomicError`] also says
+//! whether the runner ever submitted `COMMIT`; its rustdoc and
+//! [`PgCommitNotSubmitted`]'s state when each outcome applies.
+//! [`run_atomic_profiled_rerun_in`] owns the one authorized rerun.
+//! [`PgReadOnlySnapshot`] owns
 //! coherent read-only inspection. Both retire their session on every path.
 //! Choose [`run_atomic_with`] to bind one consumer error type through a required
 //! [`PgFailurePolicy`]; its `scope.sql(...)` closures support native SQLx `?`
