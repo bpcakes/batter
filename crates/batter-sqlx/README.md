@@ -13,6 +13,10 @@ also exposed as `batter::sqlx`.
   withholds provisional outputs until `COMMIT` is acknowledged, surfaces
   unconfirmed commit/rollback outcomes explicitly (`PgAtomicUncertainty` or
   `PgFailurePolicy`), and retires sessions on completion.
+- **One-statement decision reads (`PgDecisionRead`, `try_get_unique`)**:
+  executes one prepared decision command on a `PgProfiledPool` checkout and
+  retires the connection in the poll that observes the result, with no await
+  afterward.
 - **Managed database objects (`managed`, `PgLease::migrate_and_apply*`)**:
   applies revision-fenced routines, triggers, and constraint triggers on the
   same locked lease after application migrations ([ADR-013](../../docs/adr/013-managed-database-objects.md)).
