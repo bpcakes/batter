@@ -273,8 +273,8 @@ own idle read returned before the verdict yields
 `AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a refusal
 in the same situation is `Refused`. A stop that is ready when an allow verdict
 arrives outranks the end: the outcome is then `AllowedUnsent` with the stop's
-reason. An allow verdict that arrives with no stop ready and no end returned by
-that read is handed off: the outcome is post-handoff evidence, `Unknown` or
+reason. An allow verdict that arrives with no stop ready while the connection
+is still running is handed off: the outcome is post-handoff evidence, `Unknown` or
 `Responded` when early bytes are read as the response, never an unsent claim.
 Which ends Tokio's read returns is upstream runtime behaviour, recorded in
 [the outbound references](../references/outbound-http.md); the package implies

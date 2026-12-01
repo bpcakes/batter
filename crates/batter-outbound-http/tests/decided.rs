@@ -22,7 +22,7 @@ use peer::{
 };
 use std::{
     future::{pending, poll_fn},
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -174,10 +174,13 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
     peer.wait_closed(1).await;
     assert_client_hello_only(&peer.stream(0));
     assert_no_request_markers(&peer.stream(0), "/v1/effects");
-    // The exchange deadline ends it while the connect timeout is longer.
+    // The exchange deadline ends it while the connect timeout is longer. The
+    // request is prepared first: building an HTTPS client can read the host's
+    // trust store, which must not spend the short deadline.
     let peer = Peer::start([Step::Sniff, Step::Hold]).await;
+    let request = effect(&peer.tls_client(Duration::from_secs(10)));
     let deadline = after(millis(600));
-    let outcome = effect(&peer.tls_client(Duration::from_secs(10)))
+    let outcome = request
         .send_decided(deadline, limit(1024), recorded(&invoked))
         .await;
     assert_within_reserve(deadline, Instant::now());
@@ -199,19 +202,24 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
 async fn a_setup_starved_of_budget_still_ends_at_the_exchange_deadline() {
     let peer = Peer::start([Step::Sniff, Step::Hold]).await;
     let invoked = AtomicBool::new(false);
+    // Prepared first, so building the HTTPS client spends none of the
+    // deadline and the exchange starts its setup.
+    let request = effect(&peer.tls_client(Duration::from_secs(10)));
     let deadline = after(millis(600));
-    let exchange = effect(&peer.tls_client(Duration::from_secs(10))).send_decided(
-        deadline,
-        limit(1024),
-        recorded(&invoked),
-    );
+    let exchange = request.send_decided(deadline, limit(1024), recorded(&invoked));
     let mut exchange = pin!(exchange);
-    let starved = poll_fn(|cx| {
+    let mut starved = poll_fn(|cx| {
         while let Poll::Ready(unit) = coop::poll_proceed(cx) {
             unit.made_progress();
         }
         exchange.as_mut().poll(cx)
     });
+    // The first starved poll is still in setup, not refused at entry.
+    let first = poll_fn(|cx| Poll::Ready(Pin::new(&mut starved).poll(cx))).await;
+    assert!(
+        first.is_pending(),
+        "the exchange ended before its setup wait"
+    );
     let outcome = tokio::time::timeout(Duration::from_secs(5), starved)
         .await
         .expect("a setup starved of budget outlived its deadline");

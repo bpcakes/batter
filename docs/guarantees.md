@@ -537,7 +537,7 @@ connection failure) yields `AllowedUnsent(ConnectionEnded)` with no request
 bytes at the peer; a refusal in the same situation is `Refused`. A stop that is
 ready when an allow verdict arrives outranks the end: the outcome is then
 `AllowedUnsent` with the stop's reason. An allow verdict that arrives with no
-stop ready and no end returned by that read is handed off: `Handed` with
+stop ready while the connection is still running is handed off: `Handed` with
 `Unknown`, or `Responded` when bytes the peer sent early are read as the
 response. Every
 unsent outcome returns before `send_request`, so a missed end never produces
@@ -644,8 +644,13 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   also when it is ready in the same poll as the verdict. With an allow verdict,
   a stop and an ended connection together, the stop is reported. Dropping the
   exchange drops the decision and the connection, and nothing but the exchange
-  polls the decision. Removing each of seven guards in turn failed the
-  matching tests
+  polls the decision. Test builds count the decided path's `send_request`
+  calls, and those tests require none for a refusal, a late allow and an
+  ended connection, and one for a handoff. On an ended connection hyper has
+  closed the request receiver, so only the count would show a call. An end
+  that arrives during the verdict's own poll, after its idle read, is handed
+  off, so no second read precedes the handoff. Removing each of seven guards
+  in turn failed the matching tests
   ([references](references.md#outbound-decision-gate-2026-11-30)).
 - The private `send/decided/tests.rs`, with its `answered`, `budget` and `teardown`
   modules, drives the decided composition over
@@ -747,10 +752,11 @@ standalone no-default-features tests use no batter-core.
 - A decision runs inside the exchange's budget and stops only between its
   polls, so a blocking decision poll delays every outcome. The exchange drops
   a pending decision but cannot stop work it spawned or a remote effect it
-  started. An allow verdict that arrives with no stop ready and no end
-  returned by the exchange's own idle read is handed off, and the outcome
-  can be `Unknown` or `Responded`; which ends that read returns is recorded
-  in [the outbound references](references/outbound-http.md).
+  started. An allow verdict that arrives with no stop ready while the
+  connection is still running is handed off, and the outcome can be
+  `Unknown` or `Responded`; which ends the exchange's own idle read returns,
+  and how else that poll can see the connection fail, is recorded in
+  [the outbound references](references/outbound-http.md).
   While the decision has been invoked, the connection runs and no stop is
   ready, other work in the task that leaves it no cooperative budget defers
   the decision; a task that never yields budget to it gets, at the first

@@ -7,7 +7,10 @@ use super::*;
 use crate::{
     Body, DecidedExchange, Handed, ResponseLimit, StartRefusal, UnknownReason, UnsentReason,
     Verdict,
-    send::{Connected, decided::decide_on},
+    send::{
+        Connected,
+        decided::{HANDOFFS, decide_on},
+    },
 };
 use bytes::Bytes;
 use http_body_util::Full;
@@ -165,6 +168,7 @@ async fn a_refusal_writes_no_request_and_returns_the_refusal() {
             Verdict::Refuse("the decision did not get the exchange deadline")
         }
     };
+    let before = handoffs();
     deciding!(decide => exchange, _cancel, peer);
     let outcome = exchange.await;
     assert!(
@@ -174,7 +178,14 @@ async fn a_refusal_writes_no_request_and_returns_the_refusal() {
     assert_eq!(outcome.label(), "refused");
     assert!(outcome.proves_unsent());
     assert_eq!(asked.load(Ordering::SeqCst), 1, "asked exactly once");
+    assert_eq!(handoffs(), before, "a refusal called send_request");
     assert!(written(peer).await.is_empty(), "a refusal wrote");
+}
+
+/// `send_request` calls the decided path has made on this thread so far. Every
+/// unsent outcome must leave it unchanged, and a handoff adds exactly one.
+fn handoffs() -> usize {
+    HANDOFFS.with(std::cell::Cell::get)
 }
 
 /// Answer one request, then keep reading until the client closes. Returns
@@ -199,9 +210,11 @@ fn serve(mut peer: DuplexStream) -> JoinHandle<Vec<u8>> {
 #[tokio::test(start_paused = true)]
 async fn an_allowed_request_is_handed_off_once_and_its_response_kept() {
     let decide = async |_| Verdict::<&str, &str>::Allow(GRANT);
+    let before = handoffs();
     deciding!(decide => exchange, _cancel, peer);
     let peer = serve(peer);
     let outcome = exchange.await;
+    assert_eq!(handoffs(), before + 1, "not one send_request call");
     assert_eq!(outcome.label(), "handed.responded", "{outcome:?}");
     assert!(!outcome.proves_unsent());
     let Decided::Handed(GRANT, Handed::Responded(response)) = outcome else {
@@ -331,12 +344,14 @@ async fn allowed_after_a_poll_lasting(elapsed: Duration) -> (Decided, Vec<u8>) {
 #[tokio::test(start_paused = true)]
 async fn an_allow_verdict_after_the_deadline_never_hands_off() {
     let late = BUDGET + Duration::from_millis(1);
+    let before = handoffs();
     let (outcome, received) = allowed_after_a_poll_lasting(late).await;
     assert!(
         matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::DeadlineTooClose),
         "{outcome:?}"
     );
     assert_eq!(outcome.label(), "allowed_unsent.deadline");
+    assert_eq!(handoffs(), before, "a late verdict called send_request");
     assert!(received.is_empty(), "a late verdict handed off");
     // The control: the same verdict on time reaches the peer.
     let (on_time, received) = allowed_after_a_poll_lasting(Duration::ZERO).await;
@@ -349,107 +364,6 @@ async fn an_allow_verdict_after_the_deadline_never_hands_off() {
     );
     let handed_off = received.starts_with(b"GET /effect HTTP/1.1\r\n");
     assert!(handed_off, "the control was not handed off");
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Ending {
-    /// The peer closes its sending side.
-    Close,
-    /// The peer sends a response before any request.
-    Unsolicited,
-}
-
-/// When the verdict arrives relative to the end of the connection.
-#[derive(Clone, Copy, Debug)]
-enum Answer {
-    /// The exchange is polled at least once between the end and the verdict.
-    AfterAnotherPoll,
-    /// The end and the verdict are both ready at the same poll.
-    InTheSamePoll,
-}
-
-/// The connection ends while the decision is pending, then it answers.
-async fn connection_ending_while_deciding(
-    ending: Ending,
-    timing: Answer,
-    verdict: Choice,
-) -> (Decided, Vec<u8>) {
-    let (answer, answers) = oneshot::channel();
-    deciding!(answered_by(answers) => exchange, _cancel, mut peer);
-    assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
-    match ending {
-        Ending::Close => peer.shutdown().await.unwrap(),
-        Ending::Unsolicited => {
-            let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
-            peer.write_all(reply).await.unwrap();
-        }
-    }
-    match timing {
-        Answer::AfterAnotherPoll => {
-            let pending = poll_once(exchange.as_mut()).await.is_pending();
-            assert!(pending, "the end alone decided");
-        }
-        Answer::InTheSamePoll => {}
-    }
-    answer.send(verdict).unwrap();
-    let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
-        panic!("{ending:?}: the verdict did not end the exchange");
-    };
-    (outcome, written(peer).await)
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_connection_that_ended_while_deciding_is_unsent_not_unknown() {
-    for ending in [Ending::Close, Ending::Unsolicited] {
-        for timing in [Answer::AfterAnotherPoll, Answer::InTheSamePoll] {
-            let allow = Verdict::Allow(GRANT);
-            let (outcome, received) = connection_ending_while_deciding(ending, timing, allow).await;
-            assert!(
-                matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
-                "{ending:?}, {timing:?}: {outcome:?}"
-            );
-            assert_eq!(outcome.label(), "allowed_unsent.connection_ended");
-            assert!(received.is_empty(), "{ending:?}: wrote");
-            let refuse = Verdict::Refuse(REFUSAL);
-            let (refused, received) =
-                connection_ending_while_deciding(ending, timing, refuse).await;
-            assert!(
-                matches!(refused, Decided::Refused(REFUSAL, _)),
-                "{refused:?}"
-            );
-            assert!(received.is_empty(), "{ending:?}: wrote");
-        }
-    }
-}
-
-/// After an allow verdict the gate is checked before the connection, so when
-/// the exchange has stopped and the connection has ended, the stop is reported.
-#[tokio::test(start_paused = true)]
-async fn a_stop_is_reported_before_an_ended_connection_after_an_allow_verdict() {
-    for stop in [Stop::Deadline, Stop::Cancellation] {
-        let (answer, answers) = oneshot::channel();
-        deciding!(answered_by(answers) => exchange, cancel, mut peer);
-        assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
-        peer.shutdown().await.unwrap();
-        answer.send(Verdict::Allow(GRANT)).unwrap();
-        match stop {
-            Stop::Deadline => advance(BUDGET).await,
-            Stop::Cancellation => cancel.store(true, Ordering::SeqCst),
-        }
-        // The connection's end is observed first in this poll, then the verdict.
-        let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
-            panic!("{stop:?}: the verdict did not end the exchange");
-        };
-        let expected = match stop {
-            Stop::Deadline => UnsentReason::DeadlineTooClose,
-            Stop::Cancellation => UnsentReason::Cancelled,
-        };
-        assert!(
-            matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == expected),
-            "{stop:?}: {outcome:?}"
-        );
-        assert!(written(peer).await.is_empty(), "{stop:?}: wrote");
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -489,3 +403,5 @@ async fn the_decision_is_polled_only_by_the_exchange() {
     let after = polls.load(Ordering::SeqCst);
     assert_eq!(after, before, "something else polled the decision");
 }
+
+mod ended;

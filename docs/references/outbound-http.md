@@ -276,13 +276,26 @@ are source observations.
 
   A stop that is ready when an allow verdict arrives outranks the end: the
   outcome is then `AllowedUnsent` with the stop's reason. An allow verdict
-  that arrives with no stop ready and no end returned by that read is handed
-  off: `Handed` with `Unknown`, or `Responded` when bytes the peer sent early
+  that arrives with no stop ready while the connection is still running is
+  handed off: `Handed` with `Unknown`, or `Responded` when bytes the peer sent early
   are read as the response. Every unsent return precedes `send_request`, so a missed end never
   produces an unsent claim. Over TLS, tokio-rustls returns end of stream for a
   `close_notify` although TCP stays open. A post-handshake record without
   plaintext, such as a session ticket, makes the read return `Pending`, so the
   connection still runs.
+
+  The idle poll can also see the connection fail without its read returning
+  an end. Hyper's `poll_loop` flushes the transport on every iteration
+  (`src/proto/h1/dispatch.rs:173-175`; `io.rs:274` flushes even an empty write
+  buffer). rustls 0.23.46 queues a warning alert in reply to a TLS 1.2
+  renegotiation request (`src/common_state.rs:203-206`), and tokio-rustls
+  0.26.6's `poll_flush` returns a failed write of it
+  (`src/common/mod.rs:351-356`). So a peer that sends such a request and then
+  resets ends the connection future in a poll whose read returned `Pending`.
+  An allow verdict is then `AllowedUnsent(ConnectionEnded)`; nothing was handed
+  off, so the claim is true. "Still running" therefore means the connection
+  future has not finished. That future is the exchange's own record, which
+  `decide_on` checks.
 
   A spent cooperative budget makes `poll_proceed` return `Pending` without
   looking at readiness, and other work in the same task can spend the budget
@@ -290,8 +303,14 @@ are source observations.
   read, while the connection runs, the gate is open and
   `tokio::task::coop::has_budget_remaining()` is false, it returns `Pending`
   through `coop::poll_proceed` instead of asking the decision. That spends no
-  budget and wakes the task once the runtime has polled its drivers, so the
-  next poll's read can look. With the gate stopped no handoff can follow, so
+  budget and arranges another poll, whose fresh budget lets the read look.
+  When the exchange runs as a task on a Tokio worker, `poll_proceed` defers the
+  wake until the scheduler regains control (`src/task/coop/mod.rs:396-398`).
+  The root future of `Runtime::block_on` has a budget too
+  (`src/runtime/park.rs:376`) but no worker context, so `context::defer` wakes
+  it at once (`src/runtime/context.rs:173`). The next poll can then come before
+  any I/O driver has processed new readiness, and nothing here assumes
+  otherwise. With the gate stopped no handoff can follow, so
   the decision is asked as usual even without budget; the stop is then
   reported, and it outranks an end anyway, because the gate is checked before
   the connection-ended check. Once the connection future has finished, no read
@@ -524,6 +543,32 @@ Each of these mutations, run alone and restored (local macOS arm64), failed:
 | Counting later decision-phase polls as ended | both TLS tests |
 | Restoring the spending probe | the one-unit test |
 | A fragment after a failed handshake | the failed-handshake test |
+
+The terminal review of round 9 found no behaviour defect. It found three
+test gaps:
+- moving `send_request` between the gate check and the ended-connection
+  check passed every test, because hyper has closed the receiver on that path;
+- nothing pinned that no read follows the verdict;
+- two setup tests took their deadline before building the HTTPS client.
+
+It also found that the converse was stated on the read rather than on the
+connection's state (an idle flush can fail too), that the cooperative wake
+was overstated, and that the settlement example took any 2xx head as a
+receipt.
+
+Round 10 routes the call through `hand_off`, which test builds count. The
+unsent tests now require no call and a handoff exactly one. It adds a test in
+which an end arrives during the verdict's own poll, prepares those requests
+first, and corrects the wording and the example.
+
+Each of these mutations, run alone and restored (local macOS arm64), failed:
+
+| Mutation | Failing tests |
+| --- | --- |
+| The handoff before the gate check | the stopped-allow, late-allow and ended-connection tests |
+| The handoff between the gate check and the ended check | the ended-connection test, through the count alone |
+| Polling the connection again after a ready verdict | the during-the-verdict test, alone |
+| Removing the ended check | six tests |
 
 ## Capacity and blocking work (2026-11-11)
 

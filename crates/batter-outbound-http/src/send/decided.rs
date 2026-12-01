@@ -14,6 +14,7 @@ use crate::{
 };
 use bytes::Bytes;
 use http_body_util::Full;
+use hyper::{body::Incoming, client::conn::http1};
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
@@ -178,7 +179,7 @@ where
             let unsent = AllowedUnsent::new(UnsentReason::ConnectionEnded);
             return DecidedExchange::AllowedUnsent(grant, unsent);
         }
-        (grant, sender.send_request(request))
+        (grant, hand_off(&mut sender, request))
         // Leaving the block right after the handoff ends the scope, then
         // destroys the decision future, before the response is awaited.
     };
@@ -218,9 +219,9 @@ where
         driver.poll(cx);
         // Only while the gate is open could a verdict lead to a handoff after
         // a read that stopped for lack of budget. Then yield: poll_proceed is
-        // pending with no budget and wakes the task once the runtime has
-        // polled its drivers. A stopped gate stays stopped, so the decision is
-        // then asked as usual and a ready verdict reported.
+        // pending with no budget and arranges another poll, which has a fresh
+        // budget. A stopped gate stays stopped, so the decision is then asked
+        // as usual and a ready verdict reported.
         if let Driver::Running(_) = driver
             && !coop::has_budget_remaining()
             && gate.stopped().is_none()
@@ -243,6 +244,23 @@ where
         }
     })
     .await
+}
+
+/// The decided path's one synchronous `send_request` call. Every unsent
+/// outcome returns before it; tests count the calls made on their thread.
+fn hand_off(
+    sender: &mut http1::SendRequest<Full<Bytes>>,
+    request: http::Request<Full<Bytes>>,
+) -> impl Future<Output = hyper::Result<http::Response<Incoming>>> + use<> {
+    #[cfg(test)]
+    HANDOFFS.with(|calls| calls.set(calls.get() + 1));
+    sender.send_request(request)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `send_request` calls made by decided exchanges on this thread.
+    pub(crate) static HANDOFFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn stopped(reason: StartRefusal) -> UnsentReason {

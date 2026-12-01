@@ -136,10 +136,17 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 /// header values or bodies.
 ///
 /// ```
-/// use batter_outbound_http::{DecidedExchange, Handed, NotAsked};
+/// use batter_outbound_http::{DecidedExchange, Handed, NotAsked, Response};
 ///
 /// /// What the application's dispatch fence becomes after one decided exchange.
 /// enum Fence { Released, Held, Settled }
+///
+/// /// This example's provider protocol: a 2xx answer whose body arrived whole
+/// /// carries the receipt. A head without its body is not one, so the fence
+/// /// stays held until the application reconciles.
+/// fn is_receipt(response: &Response) -> bool {
+///     response.status().is_success() && response.body().complete().is_some()
+/// }
 ///
 /// fn settle<A, R>(outcome: &DecidedExchange<A, R>) -> Fence {
 ///     match outcome {
@@ -152,7 +159,7 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 ///         DecidedExchange::Handed(_, Handed::Unknown(_)) => Fence::Held,
 ///         // What a status and body mean is the application's reading.
 ///         DecidedExchange::Handed(_, Handed::Responded(response)) => {
-///             if response.status().is_success() { Fence::Settled } else { Fence::Held }
+///             if is_receipt(response) { Fence::Settled } else { Fence::Held }
 ///         }
 ///     }
 /// }
@@ -418,8 +425,9 @@ pub enum UnsentReason {
     /// (`operation` feature).
     Cancelled,
     /// The exchange had seen the connection end before the verdict: its own
-    /// read had returned the peer's close, bytes the peer sent before any
-    /// request, or a connection failure.
+    /// idle poll of the connection had returned the peer's close, bytes the
+    /// peer sent before any request, or a connection failure, such as a failed
+    /// read or flush.
     ConnectionEnded,
 }
 

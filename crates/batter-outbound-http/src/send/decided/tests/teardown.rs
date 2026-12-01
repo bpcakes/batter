@@ -234,6 +234,7 @@ async fn an_allow_verdict_after_a_stop_never_queues_the_request() {
             StoppedBy::Deadline => advance(BUDGET).await,
             StoppedBy::Cancellation => cancel.store(true, Ordering::SeqCst),
         }
+        let handoffs = HANDOFFS.with(std::cell::Cell::get);
         let outcome = {
             let timer = sleep_until(gate.deadline);
             let cancelled = cancellation(&cancel);
@@ -268,6 +269,11 @@ async fn an_allow_verdict_after_a_stop_never_queues_the_request() {
         assert_eq!(
             scope, verdict,
             "{stop:?}: the request was queued after the verdict: {marks:?}"
+        );
+        assert_eq!(
+            HANDOFFS.with(std::cell::Cell::get),
+            handoffs,
+            "{stop:?}: called send_request"
         );
         assert!(
             written(peer).await.is_empty(),

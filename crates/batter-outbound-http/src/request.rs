@@ -313,8 +313,8 @@ impl PreparedRequest {
     /// request bytes at the peer; a refusal in the same situation is
     /// `Refused`. A stop that is ready when an allow verdict arrives outranks
     /// the end: the outcome is then `AllowedUnsent` with the stop's reason.
-    /// An allow verdict that arrives with no stop ready and no end returned by
-    /// that read is handed off: `Handed` with `Unknown`, or `Responded` when
+    /// An allow verdict that arrives with no stop ready while the connection is
+    /// still running is handed off: `Handed` with `Unknown`, or `Responded` when
     /// bytes the peer sent early are read as the response. While the connection runs, no stop is
     /// ready and the task has no cooperative budget left, the exchange yields
     /// instead of asking the decision, so the next poll's read can look. Which

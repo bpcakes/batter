@@ -31,7 +31,7 @@ contracts, capability facts and validation history.
   `AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a
   refusal in the same situation is `Refused`. A stop that is ready when an
   allow verdict arrives outranks the end. An allow verdict that arrives with
-  no stop ready and no end returned by that read is handed off, never
+  no stop ready while the connection is still running is handed off, never
   reported unsent. While the connection runs, the gate is open and the task
   has no cooperative budget left, the exchange yields instead of asking the
   decision.

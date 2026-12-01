@@ -1191,7 +1191,7 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
    `AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a
    refusal in the same situation is `Refused`. A stop that is ready when an
    allow verdict arrives outranks the end. An allow verdict that arrives with
-   no stop ready and no end returned by that read leaves a handed-off request,
+   no stop ready while the connection is still running leaves a handed-off request,
    `Unknown` or `Responded` when early bytes are read as the response, never
    an unsent claim. Which ends Tokio's read
    returns is upstream runtime behaviour, recorded in

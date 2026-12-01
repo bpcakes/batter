@@ -50,7 +50,10 @@ ownership and deadline correction belong to `batter-u387`.
 - `src/transport/tests.rs`: deterministic handoff/queued/partial-writer stalls.
 - `src/transport/decision_tests.rs`: the decision phase over the production
   gate, guarded writer and driver: stops, same-poll precedence, late verdicts,
-  a connection ending while deciding, drop and polling ownership.
+  a connection ending while deciding or during the verdict's own poll (in
+  `decision_tests/ended.rs`), drop and polling ownership, with the test-build
+  count of `send_request` calls (`HANDOFFS`): none on an unsent outcome, one on
+  a handoff.
 - `src/send/decided/tests.rs`: the decided composition over unguarded duplex
   I/O and a paused clock: setup stops through `await_setup` and `after_setup`,
   and cancellation waking a parked exchange or arriving after the gate's
@@ -131,8 +134,9 @@ stopped, ask as usual, so a ready verdict is still reported. After an allow verd
 no await, and the exchange keeps the completed decision future and its scope
 until right after the handoff, so no application destructor runs in between;
 every exit ends the scope before destroying the decision future.
-Decided unsent proof rests only on `send_request` never being called;
-never derive it from `try_send_request`'s returned request, `is_closed`,
+Decided unsent proof rests only on `send_request` never being called; keep
+that call inside `hand_off`, which test builds count, and assert the count in
+every unsent test. Never derive it from `try_send_request`'s returned request, `is_closed`,
 `poll_ready` or a hyper error. Every variant for which `proves_unsent()` holds
 carries package-constructed, non-Clone evidence; never add one that holds only
 application values, and do not claim the evidence is tied to its exchange.
