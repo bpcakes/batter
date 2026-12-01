@@ -101,6 +101,7 @@ class ExecutionTests(unittest.TestCase):
             cargo = directory / 'cargo.py'
             cargo.write_text('import json, os, sys\n'
                              'assert os.environ["SQLX_OFFLINE"] == "true"\n'
+                             'assert "SQLX_OFFLINE_DIR" not in os.environ\n'
                              'assert os.environ["DATABASE_URL"] == "postgres://unavailable"\n'
                              'if "build" in sys.argv:\n'
                              ' print(json.dumps(dict(reason="compiler-artifact",\n'
@@ -114,6 +115,7 @@ class ExecutionTests(unittest.TestCase):
                 with self.subTest(offline=offline), mock.patch.dict(os.environ), \
                         mock.patch.object(runner, 'run', side_effect=execute):
                     os.environ['DATABASE_URL'] = 'postgres://unavailable'
+                    os.environ['SQLX_OFFLINE_DIR'] = '/hostile/offline'
                     if offline is None:
                         os.environ.pop('SQLX_OFFLINE', None)
                     else:

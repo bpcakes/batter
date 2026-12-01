@@ -126,8 +126,9 @@ def require_markers(output):
 
 
 def build(cargo, directory, target, name, absent=()):
-    output = run(["env", "SQLX_OFFLINE=true", *cargo, "build", "--locked", "--offline",
-                  "--message-format", "json", "--target-dir", str(target)], directory)
+    output = run(["env", "-u", "SQLX_OFFLINE_DIR", "SQLX_OFFLINE=true", *cargo, "build",
+                  "--locked", "--offline", "--message-format", "json",
+                  "--target-dir", str(target)], directory)
     for crate in absent:
         require_absent(output, crate)
     return executable(output, name)
@@ -138,13 +139,15 @@ def check_format(cargo, directory):
 
 
 def check_completion(cargo, directory, target, name="single-facade-consumer"):
-    run(["env", "SQLX_OFFLINE=true", "RUST_TEST_NOCAPTURE=0", *cargo, "test", "--locked", "--offline",
-         "--target-dir", str(target), "--bin", name], directory, echo=True)
+    run(["env", "-u", "SQLX_OFFLINE_DIR", "SQLX_OFFLINE=true", "RUST_TEST_NOCAPTURE=0",
+         *cargo, "test", "--locked", "--offline", "--target-dir", str(target),
+         "--bin", name], directory, echo=True)
 
 
 def run_harness(cargo, directory, target, binary):
-    return run(["env", "SQLX_OFFLINE=true", *cargo, "run", "--locked", "--offline",
-                "--target-dir", str(target), "--", binary], directory, echo=True)
+    return run(["env", "-u", "SQLX_OFFLINE_DIR", "SQLX_OFFLINE=true", *cargo, "run",
+                "--locked", "--offline", "--target-dir", str(target), "--", binary],
+               directory, echo=True)
 
 
 def main():

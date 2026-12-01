@@ -418,13 +418,18 @@ def refresh_with(root, parts):
         generated = candidate / ".sqlx"
         for destination in (native / ".sqlx", *(native / p / ".sqlx" for p in CACHE_PACKAGES)):
             sync_files(generated, destination, ".json")
-        run(["env", "SQLX_OFFLINE=true", "cargo", "check", "-p", "runledger-postgres",
+        # Remove the workspace-root cache before offline checking so each crate
+        # must resolve from its own synced `.sqlx` directory, matching checkout layout.
+        shutil.rmtree(generated)
+        run(["env", "-u", "DATABASE_URL", "-u", "SQLX_OFFLINE_DIR", "SQLX_OFFLINE=true",
+             "cargo", "check", "-p", "runledger-postgres",
              "-p", "runledger-runtime", "--all-targets", "--all-features", "--locked", "--offline",
              "--config", cargo_build_config(target), "--target-dir", str(target)], candidate)
         # Failed preparation/verification above cannot change the original checkout.
+        verified = native / ".sqlx"
         for destination in (root / "runledger/.sqlx",
                             *(root / "runledger" / p / ".sqlx" for p in CACHE_PACKAGES)):
-            sync_files(generated, destination, ".json")
+            sync_files(verified, destination, ".json")
         for package in MIGRATION_PACKAGES:
             sync_files(native / "migrations", root / "runledger" / package / "migrations", ".sql")
     print("Native SQLx caches and migration copies refreshed; review the working diff")

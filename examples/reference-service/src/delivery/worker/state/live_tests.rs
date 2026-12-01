@@ -43,13 +43,6 @@ impl std::fmt::Debug for Failure {
     }
 }
 
-fn finish<T>(body: Result<T, BoxError>, cleanup: Result<(), BoxError>) -> Result<T, BoxError> {
-    Ok(batter::test_support::finish(
-        body.map_err(Failure),
-        cleanup.map_err(Failure),
-    )?)
-}
-
 #[tokio::test]
 async fn returned_storage_failure_retains_known_provider_delay() -> Result<(), BoxError> {
     let pool =
@@ -150,50 +143,29 @@ async fn provider_state_lock_and_retry_boundaries() -> Result<(), Failure> {
 }
 
 async fn run_boundaries() -> Result<(), BoxError> {
+    use batter::sqlx::test_support::{ConnectionPlan, FixtureEndpoint, FixtureSuite};
+
     let url = std::env::var("POSTGRES_TEST_ADMIN_URL")?;
+    let endpoint = FixtureEndpoint::parse(&url)?;
     let config = postgres_test_harness::HarnessConfig::new("batter_state")?
-        .with_admin_database_url(&url)
         .with_cleanup_on_start(false)
         .with_connection_budget(8)?
         .with_connections_per_database(4)?;
-    let harness = postgres_test_harness::PostgresHarness::start(config).await?;
-    let body = async {
-        let lease = harness.empty_database().await?;
-        // Options come from the harness's own endpoint parse; a refusal still
-        // reaches the awaited lease cleanup below.
-        let pool = match batter::sqlx::test_support::low_level::harness_connect_options(
-            &harness, &lease,
-        ) {
-            Ok(options) => {
-                PgPoolOptions::new()
-                    .max_connections(4)
-                    .connect_with(options)
+    let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(4)], 0)?;
+    let suite = FixtureSuite::provision(config, endpoint).await?;
+    let report = suite
+        .start(move |scope| {
+            Box::pin(async move {
+                let fixture = scope
+                    .empty(&plan)
                     .await
-            }
-            Err(error) => Err(error),
-        };
-        let body = match pool {
-            Ok(pool) => {
-                let probe_pool = pool.clone();
-                let result = tokio::spawn(async move { probes(&probe_pool).await })
-                    .await
-                    .map_err(|error| Box::new(error) as BoxError)
-                    .and_then(|result| result);
-                pool.close().await;
-                result
-            }
-            Err(error) => Err(Box::new(error) as BoxError),
-        };
-        finish(body, lease.cleanup().await.map_err(Into::into))?;
-        Ok::<_, BoxError>(())
-    }
-    .await;
-    let drained = harness.drain_deferred_cleanup().await;
-    let shutdown = harness.shutdown().await;
-    finish(
-        body,
-        batter::test_support::finish(drained, shutdown).map_err(Into::into),
-    )?;
+                    .map_err(|error| Failure(error.into()))?;
+                probes(&fixture.pools()[0]).await.map_err(Failure)
+            })
+        })
+        .into_report()
+        .await?;
+    report.into_result()?;
     Ok(())
 }
 

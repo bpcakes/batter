@@ -24,7 +24,8 @@ use super::endpoint::HarnessEndpoint;
 /// [`super::low_level::ManualFixtureSuite::derive`] when manual preparation is required);
 /// `database()` and `prewarm(..)` have no replacement on the fixture path,
 /// since their leases would sit outside the suite's capacity and cleanup. Use
-/// `suite.from_template` or `scope.from_template`.
+/// `scope.from_template` (or
+/// [`super::low_level::ManualFixtureSuite::from_template`] on the manual path).
 ///
 /// ```no_run
 /// use batter_sqlx::test_support::{ConnectionPlan, FixtureError, FixtureScope, template_spec};

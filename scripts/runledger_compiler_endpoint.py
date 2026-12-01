@@ -118,7 +118,11 @@ def cargo_compiler_endpoint(directory, database, build):
 @contextmanager
 def guard_preparation(compiler, database, packages, build):
     """Check the actual Cargo-provided environment immediately before exec of rustc."""
-    with tempfile.TemporaryDirectory(dir=build, prefix="batter-prepare-compiler-") as scratch:
+    # Keep the active launcher and config outside CARGO_TARGET_DIR so a
+    # `cargo clean` fallback inside `sqlx prepare` cannot delete them mid-run.
+    guard_parent = Path(build).parent
+    guard_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=guard_parent, prefix="batter-prepare-compiler-") as scratch:
         root = Path(scratch)
         salt = os.urandom(32)
         (root / "settings").write_text(json.dumps({
@@ -126,13 +130,14 @@ def guard_preparation(compiler, database, packages, build):
             "digest": hashlib.sha256(salt + database.encode("utf-8")).hexdigest(),
         }), encoding="ascii")
         launcher = root / "rustc"
-        # Both paths may contain spaces. The command contains no credentials.
+        # Both paths may contain spaces or non-ASCII bytes under C locales.
+        # The command contains no credentials.
         command = [sys.executable, "-I", "-S", str(Path(__file__).resolve()), "guard", str(root)]
-        launcher.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
+        launcher.write_bytes(os.fsencode('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n'))
         launcher.chmod(0o700)
         config = root / "compiler.toml"
-        path = json.dumps(str(launcher), ensure_ascii=False)
-        output = json.dumps(str(build), ensure_ascii=False)
+        path = json.dumps(os.fsencode(launcher).decode("utf-8"), ensure_ascii=False)
+        output = json.dumps(os.fsencode(build).decode("utf-8"), ensure_ascii=False)
         config.write_text(
             f'[build]\ntarget-dir = {output}\nbuild-dir = {output}\nrustc = {path}\nrustc-wrapper = ""\nrustc-workspace-wrapper = ""\n'
             f'[env]\nRUSTC = {{ value = {path}, force = true }}\n'

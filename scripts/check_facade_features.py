@@ -58,8 +58,9 @@ BRIDGE_NATIVES = {
 def execute_outcome(command: list[str], cwd: Path, *, timeout: float = 600,
                     output_limit: int = 8 * 1024 * 1024) -> ProcessOutcome:
     # External consumers do not inherit the root Cargo config. Their checked
-    # SQL must use committed metadata even when live-test endpoints are set.
-    offline = ["env", "SQLX_OFFLINE=true", *command]
+    # SQL must use committed metadata even when live-test endpoints or
+    # SQLX_OFFLINE_DIR are set in the caller environment.
+    offline = ["env", "-u", "SQLX_OFFLINE_DIR", "SQLX_OFFLINE=true", *command]
     return run_parallel([offline], timeout=timeout, output_limit=output_limit,
                         cwd=cwd, retain_tail=True)[0]
 

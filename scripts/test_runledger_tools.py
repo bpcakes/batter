@@ -519,7 +519,8 @@ class RefreshTests(unittest.TestCase):
             self.assertEqual((names, matches), ([], True))
             def check():
                 with guard_preparation(compiler, url, packages, target) as (launcher, config):
-                    self.assertEqual(launcher.parent.parent, target)
+                    self.assertEqual(launcher.parent.parent, target.parent)
+                    self.assertFalse(launcher.is_relative_to(target))
                     return subprocess.run(['cargo', 'check', '--config', str(config),
                                            '--workspace', '--offline'], cwd=root,
                                           env=dict(os.environ, RUSTC=str(launcher)), capture_output=True,
@@ -584,6 +585,61 @@ class RefreshTests(unittest.TestCase):
                         refresh(root)
                 after = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
                 self.assertEqual(before, after)
+
+    def test_offline_verification_isolates_environment_and_workspace_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'original'
+            self.fixture(root)
+            seen_check = []
+
+            def command(args, cwd, **_kwargs):
+                if '--version' in args:
+                    return 'sqlx-cli-sqlx 0.9.1'
+                if 'info' in args:
+                    return '001/installed initial'
+                if 'prepare' in args:
+                    cache = Path(cwd) / '.sqlx'
+                    cache.mkdir()
+                    (cache / 'query-new.json').write_text('{"ok":true}')
+                if 'check' in args:
+                    seen_check.append((list(args), (Path(cwd) / '.sqlx').exists()))
+                return ''
+
+            with patch.dict(os.environ, DATABASE_URL='postgresql://fixture/fixture',
+                            SQLX_OFFLINE_DIR='/hostile/offline'), \
+                 patch('refresh_runledger_sqlx.guard_preparation', return_value=nullcontext(('rustc', 'config'))), \
+                 patch('refresh_runledger_sqlx.run', side_effect=command), \
+                 patch('refresh_runledger_sqlx.query', side_effect=['180006', '1:true']):
+                refresh(root)
+            self.assertEqual(len(seen_check), 1)
+            args, root_cache_present = seen_check[0]
+            self.assertFalse(root_cache_present)
+            self.assertEqual(args[:6], ['env', '-u', 'DATABASE_URL', '-u', 'SQLX_OFFLINE_DIR', 'SQLX_OFFLINE=true'])
+            for relative in ('runledger/.sqlx/query-new.json',
+                             'runledger/runledger-postgres/.sqlx/query-new.json',
+                             'runledger/runledger-runtime/.sqlx/query-new.json'):
+                self.assertEqual((root / relative).read_text(), '{"ok":true}')
+
+    def test_guard_preparation_writes_launcher_under_c_locale_non_ascii_path(self):
+        script = (
+            'import os, sys\n'
+            'from pathlib import Path\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'from runledger_compiler_endpoint import guard_preparation\n'
+            'parent = Path(os.fsdecode(os.fsencode(sys.argv[2]) + b"/caf\\xc3\\xa9"))\n'
+            'target = parent / "target"\n'
+            'target.mkdir(parents=True)\n'
+            'with guard_preparation("/bin/rustc", "postgres://u@db.invalid/db", (), target) as (launcher, config):\n'
+            '    assert launcher.is_file() and config.is_file()\n'
+            '    assert not launcher.is_relative_to(target)\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            env = {os.fsencode(k): os.fsencode(v) for k, v in os.environ.items()}
+            env[b'LC_ALL'] = b'C'
+            child = [sys.executable, '-I', '-X', 'utf8=0', '-c', script,
+                     str(Path(__file__).resolve().parent), directory]
+            result = subprocess.run(child, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_unsupported_server_and_pending_migrations_never_prepare(self):
         for version, info in [('170006', '001/installed initial'), ('180006', '001/pending initial')]:

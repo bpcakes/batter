@@ -200,8 +200,12 @@ impl EphemeralDatabase {
 
     pub async fn teardown(mut self) -> Result<(), sqlx::Error> {
         if let DatabaseCleanup::Armed { admin, .. } = &self.cleanup {
-            drop_database_at(admin, &self.name).await?;
+            let result = drop_database_at(admin, &self.name).await;
+            // Disarm once the awaited drop settles so a returned error neither
+            // spawns a duplicate Drop task nor holds the permit behind it;
+            // cancellation before completion still leaves cleanup Armed.
             self.cleanup = DatabaseCleanup::Complete;
+            result?;
         }
         Ok(())
     }

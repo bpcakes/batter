@@ -14,11 +14,35 @@ use batter::sqlx::test_support::{
     low_level::ManualFixtureSuite, template_spec,
 };
 use postgres_test_harness::{HarnessConfig, PostgresHarness, cleanup_stale_databases};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 
 use super::ProbeResult;
 
 type BoxError = Box<dyn Error + Send + Sync>;
+
+#[derive(thiserror::Error)]
+#[error("fixture lease target probe failed")]
+struct ProbeFailure(#[source] BoxError);
+
+impl std::fmt::Debug for ProbeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+fn both<A, B>(
+    first: Result<A, ProbeFailure>,
+    second: Result<B, ProbeFailure>,
+) -> Result<(A, B), ProbeFailure> {
+    let mut second_value = None;
+    let second_unit = second.map(|value| second_value = Some(value));
+    let first = batter::test_support::finish(first, second_unit)
+        .map_err(|error| ProbeFailure(error.into()))?;
+    Ok((first, second_value.expect("second succeeded")))
+}
 
 // Harness project names allow at most 16 ASCII characters.
 const PROJECT: &str = "batter_retarget";
@@ -26,8 +50,9 @@ const PROJECT: &str = "batter_retarget";
 /// A harness whose admin URL also names the admin database in a `dbname`
 /// query parameter. Harness administration honours that parameter, but the
 /// harness keeps the query in every lease URL, where it would override the
-/// lease path. Returns the harness and the unmodified admin URL.
-async fn retargeting_harness() -> Result<(PostgresHarness, String), BoxError> {
+/// lease path. Returns the harness, unmodified admin URL, and its validated
+/// SQLx options.
+async fn retargeting_harness() -> Result<(PostgresHarness, String, PgConnectOptions), BoxError> {
     let (url, options) = super::live_endpoint::from_process()?;
     let admin = url.expose_secret().to_owned();
     let database = options
@@ -50,7 +75,7 @@ async fn retargeting_harness() -> Result<(PostgresHarness, String), BoxError> {
             .with_operation_timeout(Duration::from_secs(20))?,
     )
     .await?;
-    Ok((harness, admin))
+    Ok((harness, admin, options))
 }
 
 /// Eager, so a constructed pool connects on its own without any check.
@@ -87,24 +112,42 @@ fn is_database_parameter(error: &FixtureError) -> bool {
 }
 
 pub async fn database_parameter_refused() -> ProbeResult {
-    let (harness, admin) = retargeting_harness().await?;
-    // Reclaim only tagged, inactive residue of this probe's own project.
-    cleanup_stale_databases(&admin, PROJECT, Duration::ZERO).await?;
-    let observer = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&admin)
-        .await?;
-    let connections = Arc::new(AtomicUsize::new(0));
-    // Both paths return what they saw; assertions wait until every lease,
-    // template, observer and the harness itself have been released.
-    let owned = owned_refusals(harness.clone(), &connections).await;
-    let low_level = low_level_refusals(harness.clone(), &connections).await;
-    let residue = inventory(&observer).await;
-    observer.close().await;
+    let (harness, admin, options) = retargeting_harness().await?;
+    let body: Result<_, ProbeFailure> = async {
+        // Reclaim only tagged, inactive residue of this probe's own project.
+        cleanup_stale_databases(&admin, PROJECT, Duration::ZERO)
+            .await
+            .map_err(|error| ProbeFailure(error.into()))?;
+        let observer = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(options)
+            .await
+            .map_err(|error| ProbeFailure(error.into()))?;
+        let connections = Arc::new(AtomicUsize::new(0));
+        // Both paths return what they saw; assertions wait until every lease,
+        // template, observer and the harness itself have been released.
+        let owned = owned_refusals(harness.clone(), &connections)
+            .await
+            .map_err(ProbeFailure);
+        let low_level = low_level_refusals(harness.clone(), &connections)
+            .await
+            .map_err(ProbeFailure);
+        let residue = inventory(&observer)
+            .await
+            .map_err(|error| ProbeFailure(error.into()));
+        observer.close().await;
+        let ((owned, low_level), residue) = both(both(owned, low_level), residue)?;
+        Ok((
+            owned,
+            low_level,
+            residue,
+            connections.load(Ordering::SeqCst),
+        ))
+    }
+    .await;
     let shutdown = harness.shutdown().await;
-    let owned = owned?;
-    let low_level = low_level?;
-    shutdown?;
+    let (owned, low_level, residue, connections) = batter::test_support::finish(body, shutdown)?;
     assert_eq!(
         owned.refusals,
         [true, true],
@@ -119,8 +162,8 @@ pub async fn database_parameter_refused() -> ProbeResult {
         "low-level acquisition and template"
     );
     // An eager pool connects as soon as it exists, so no path built one.
-    assert_eq!(connections.load(Ordering::SeqCst), 0);
-    assert_eq!(residue?, Vec::<String>::new());
+    assert_eq!(connections, 0);
+    assert_eq!(residue, Vec::<String>::new());
     Ok(())
 }
 

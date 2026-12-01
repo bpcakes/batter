@@ -132,8 +132,7 @@ pub enum HarnessEndpointReason {
     /// The lease belongs to a separately started native harness.
     /// Migration: `LeaseEndpointMismatch` is replaced by issuer validation.
     ForeignLease,
-    /// The lease names this harness's own administrative database, which a
-    /// lease from another harness at the same endpoint could do.
+    /// The lease names this harness's own administrative database.
     LeaseNamesAdminDatabase,
     /// The admin URL's password is not UTF-8.
     NonUtf8Password,

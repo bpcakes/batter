@@ -271,8 +271,9 @@ impl FixtureSuite {
     }
 
     /// Require independently observed session absence before owned-run lease cleanup.
-    /// This applies to `start`, including partial acquisition; manual `empty` and
-    /// `DatabaseFixture::finish` retain their existing caller-driven contract.
+    /// This applies to `start`, including partial acquisition;
+    /// [`low_level::ManualFixtureSuite::empty`] and `DatabaseFixture::finish`
+    /// retain their existing caller-driven contract.
     /// See [`SessionObserver`] for configuration, retry and a complete example.
     pub fn with_session_observer(mut self, observer: SessionObserver) -> Self {
         self.observer = Some(observer);

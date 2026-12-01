@@ -31,6 +31,17 @@ pub(crate) fn dropped_endpoint_parameter(admin_url: &str) -> Option<&'static str
         return Some("RUNLEDGER_TEST_ADMIN_DATABASE_URL must not encode a NUL character (%00)");
     }
     let url = Url::parse(admin_url).ok()?;
+    // Url::parse strips raw controls and edge spaces; appending the transport
+    // pin to the raw string would move a trailing space inside a query value,
+    // and an embedded line break would split %00 before decoding.
+    if admin_url
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Some(
+            "RUNLEDGER_TEST_ADMIN_DATABASE_URL must percent-encode spaces and control characters",
+        );
+    }
     if !matches!(url.scheme(), "postgres" | "postgresql") {
         return Some(
             "RUNLEDGER_TEST_ADMIN_DATABASE_URL must be a postgres:// or postgresql:// URL",
@@ -144,6 +155,9 @@ mod tests {
             "postgres://u@db.example:5432\\postgres",
             "postgres://u@db.example:5432/old/../postgres",
             "postgres://u@db.example:5432/tenant%00blue",
+            "postgres://u:p%0\n0@127.0.0.1:5432/postgres",
+            "postgres://u:p@127.0.0.1:5432/postgres?hostaddr=127.0.0.1 ",
+            "postgres://u:p@127.0.0.1:5432/postgres?sslmode=disable\t",
             "postgres://u@db.example:5432/postgres#note",
             "postgres://u@db-a,db-b:5432/postgres",
             // Transports the native proxies cannot dial.

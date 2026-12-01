@@ -15,23 +15,26 @@ import check_facade_features as facade
 
 class CachedConsumerTests(unittest.TestCase):
     def test_external_commands_force_offline_sqlx_without_changing_parent(self):
-        inherited = {"SQLX_OFFLINE": "false", "DATABASE_URL": "ambient-endpoint-marker"}
+        inherited = {"SQLX_OFFLINE": "false", "SQLX_OFFLINE_DIR": "/hostile/offline",
+                     "DATABASE_URL": "ambient-endpoint-marker"}
         probe = ("import json, os; print(json.dumps([os.environ['SQLX_OFFLINE'], "
-                 "os.environ['DATABASE_URL']]))")
+                 "os.environ.get('SQLX_OFFLINE_DIR'), os.environ['DATABASE_URL']]))")
         with tempfile.TemporaryDirectory(prefix="facade-environment-control-") as directory, \
                 patch.dict(os.environ, inherited):
             observed = facade.execute([sys.executable, "-c", probe], Path(directory))
-            self.assertEqual(json.loads(observed), ["true", inherited["DATABASE_URL"]])
+            self.assertEqual(json.loads(observed), ["true", None, inherited["DATABASE_URL"]])
             self.assertEqual(os.environ["SQLX_OFFLINE"], "false")
+            self.assertEqual(os.environ["SQLX_OFFLINE_DIR"], inherited["SQLX_OFFLINE_DIR"])
             self.assertEqual(os.environ["DATABASE_URL"], inherited["DATABASE_URL"])
 
     def test_negative_launches_force_offline_sqlx_without_changing_parent(self):
-        inherited = {"SQLX_OFFLINE": "false", "DATABASE_URL": "ambient-endpoint-marker"}
+        inherited = {"SQLX_OFFLINE": "false", "SQLX_OFFLINE_DIR": "/hostile/offline",
+                     "DATABASE_URL": "ambient-endpoint-marker"}
         # Replace Cargo's output, not the runner: every launch is a real child.
         probe = """
 import json, os, pathlib, sys
 with pathlib.Path('environments.jsonl').open('a') as output:
-    output.write(json.dumps([os.environ['SQLX_OFFLINE'], os.environ['DATABASE_URL']]) + '\\n')
+    output.write(json.dumps([os.environ['SQLX_OFFLINE'], os.environ.get('SQLX_OFFLINE_DIR'), os.environ['DATABASE_URL']]) + '\\n')
 if sys.argv[1] == 'test':
     print('test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')
     sys.exit(0)
@@ -65,8 +68,9 @@ sys.exit(101)
                 captures = list(parent.glob("*/environments.jsonl"))
                 self.assertEqual(len(captures), 1)
                 observed = [json.loads(line) for line in captures[0].read_text().splitlines()]
-                self.assertEqual(observed, [["true", inherited["DATABASE_URL"]]] * count)
+                self.assertEqual(observed, [["true", None, inherited["DATABASE_URL"]]] * count)
                 self.assertEqual(os.environ["SQLX_OFFLINE"], "false")
+                self.assertEqual(os.environ["SQLX_OFFLINE_DIR"], inherited["SQLX_OFFLINE_DIR"])
                 self.assertEqual(os.environ["DATABASE_URL"], inherited["DATABASE_URL"])
 
     def test_warm_cache_preserves_disabled_imports_and_rejects_false_negatives(self):

@@ -65,11 +65,12 @@ def main():
         # Cargo may prune the seeded temporary lock; it must retain every selected source/version.
         resolved = json.loads(run([*cargo, "metadata", "--format-version", "1", "--offline"], consumer))
         validate_consumer(resolved, source, consumer, external_sources(metadata))
-        run(["env", "SQLX_OFFLINE=true", *cargo, "run", "--locked", "--offline",
-             "--target-dir", str(target)], consumer, echo=True)
+        run(["env", "-u", "SQLX_OFFLINE_DIR", "SQLX_OFFLINE=true", *cargo, "run",
+             "--locked", "--offline", "--target-dir", str(target)], consumer, echo=True)
         # Capture application output so it cannot split libtest's result line.
         # A single selected test also exercises serial libtest formatting on every run.
-        output = run(["env", "RUST_TEST_NOCAPTURE=0", *cargo, "test", "-p", "runledger-runtime", "--example", "worker",
+        output = run(["env", "-u", "SQLX_OFFLINE_DIR", "RUST_TEST_NOCAPTURE=0", *cargo, "test",
+                      "-p", "runledger-runtime", "--example", "worker",
                       "--locked", "--offline", "--target-dir", str(target), "--",
                       "--exact", ROUND_TRIP, "--test-threads=1"], source, echo=True)
         require_round_trip(output)
