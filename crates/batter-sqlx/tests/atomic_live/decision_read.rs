@@ -162,17 +162,26 @@ async fn waiting_backend(observer: &mut PgConnection, key: i64, excluded: &[i32]
 /// A one-connection profiled pool on the fixture's database, closed through its
 /// registered cleanup; all four server timeouts are disabled.
 pub(super) fn profiled(fixture: &Fixture) -> Result<(CleanupStack, PgProfiledPool)> {
-    profiled_with(fixture, PgSessionTimeouts::disabled(), None)
+    profiled_with(fixture, "public", PgSessionTimeouts::disabled(), None)
+}
+
+/// A profiled pool whose search path names only `schema`.
+pub(super) fn profiled_on(
+    fixture: &Fixture,
+    schema: &str,
+) -> Result<(CleanupStack, PgProfiledPool)> {
+    profiled_with(fixture, schema, PgSessionTimeouts::disabled(), None)
 }
 
 fn profiled_with(
     fixture: &Fixture,
+    schema: &str,
     timeouts: PgSessionTimeouts,
     setting: Option<(&str, &str)>,
 ) -> Result<(CleanupStack, PgProfiledPool)> {
     let options = fixture.pool.connect_options();
     let login = options.get_username();
-    let mut profile = PgSessionProfile::new(login, login, vec!["public".into()], timeouts)?;
+    let mut profile = PgSessionProfile::new(login, login, vec![schema.into()], timeouts)?;
     if let Some((name, value)) = setting {
         profile = profile.with_setting(name, value)?;
     }
@@ -301,7 +310,14 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
     let seconds = Duration::from_secs;
     let profiled = PgSessionTimeouts::new(seconds(7), seconds(3), seconds(11), seconds(13))
         .map_err(Into::into)
-        .and_then(|timeouts| profiled_with(&fixture, timeouts, Some(("app.decision", "profiled"))));
+        .and_then(|timeouts| {
+            profiled_with(
+                &fixture,
+                "public",
+                timeouts,
+                Some(("app.decision", "profiled")),
+            )
+        });
     let (cleanup, database) = match profiled {
         Ok(owned) => owned,
         Err(error) => return fixture.finish(Err(error)).await,

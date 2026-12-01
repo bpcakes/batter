@@ -51,27 +51,35 @@ PostgreSQL 18 is the minimum supported server.
   supply the server evidence for the reset. The transcripts bind no type
   declared by name; `tests/atomic_live/decision_types.rs` shows SQLx looking one
   up between Parse and Bind when it is nested in a composite argument.
-- `tests/atomic_live/decision_fixtures.rs`: the ownership ledger's own live
-  contract (replacements, attached dependents, late outcomes, kept errors).
-- `tests/atomic_live/decision_objects.rs`: the live decision cases' ownership
-  ledger. A fresh nonce is each object's identity from creation to removal: an
-  object is owned only when `CREATE <kind> <name>` and a nonce COMMENT commit
-  together (or a nonce carrier exists once the observer's pending responses
-  have arrived), and an attempt whose outcome cannot be established stays
-  `Unresolved` with its nonce. The CREATE's own transaction writes the nonce
-  and the object's drop set (the object and its automatic, internal and
-  partition dependents in `pg_depend`, which RESTRICT does not refuse) into the
-  object's comment, and every later decision reads that evidence by nonce;
-  none adopts a later observation. Removal pins the observer to READ COMMITTED,
-  then, in reverse order and in one transaction per object, finds the object
-  that carries the nonce wherever it now is, renames it to a fresh name,
-  verifies its identity and its recorded drop set and drops it with RESTRICT.
-  A replacement that took a name the case used and a separately created object
-  attached to the carrier are never dropped. A removal's error is always kept,
-  even when the drop took effect late, and a server error that arrives after a
-  local timeout is kept with the attempt or statement that drains it. The guarantee covers objects with their
-  own identity; parts and properties of a case's own objects (columns, enum
-  labels, privileges, comments, options) go with them. Never drop by name.
+- `tests/atomic_live/decision_schema.rs`: the schema each live decision case
+  creates its objects in. Its name is `batter_decision_<UUID v4>`, generated in
+  the test process. Nothing goes in `public`, and no name derives from a PID.
+  - Teardown is one `DROP SCHEMA <name> CASCADE`, with `IF EXISTS` only when the
+    outcome of CREATE SCHEMA is unknown.
+  - Statements run on one control connection within the shared local bound.
+    When the fixture gives up on one, the case fails with the budget error, and
+    the connection is never used again. It stays open, so its PID cannot be
+    reused, until teardown has terminated its backend and seen it gone. The
+    backend is identified by the PID and start time recorded at connect.
+  - Teardown drops the schema on a fresh connection. Every session the fixture
+    opens sets the server timeouts a login may default to zero.
+  - One explicit state, matched exhaustively by teardown: not created, usable,
+    abandoned, or unknown. A panicking body becomes an error, so teardown
+    follows every body outcome.
+  - Boundary: the live suite runs in a disposable database that only the suite
+    uses. A case never drops an object outside its own schema, except the
+    dependents described next, and it attempts teardown on every path. It does
+    not defend against a session that looks a case's schema up in the catalogs
+    and alters it or makes its own objects depend on it; CASCADE drops such
+    dependents wherever they are. When the fixture gives up on a statement,
+    what the server reported afterwards is not collected. If teardown fails,
+    its error is in the result, and the schema may remain.
+  - Never drop by name outside the case's schema, and never reuse a connection
+    the fixture gave up on.
+- `tests/atomic_live/decision_fixtures.rs`: that fixture's own live contract.
+  Teardown follows a failed or panicking body; abandoned statements that create
+  a schema or an object in it leave nothing behind; a teardown failure is kept
+  with the body's result.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.
 

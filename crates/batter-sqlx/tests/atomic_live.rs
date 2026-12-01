@@ -7,10 +7,10 @@ mod cancellation;
 mod commit;
 #[path = "atomic_live/decision_fixtures.rs"]
 mod decision_fixtures;
-#[path = "atomic_live/decision_objects.rs"]
-mod decision_objects;
 #[path = "atomic_live/decision_read.rs"]
 mod decision_read;
+#[path = "atomic_live/decision_schema.rs"]
+mod decision_schema;
 #[path = "atomic_live/decision_table.rs"]
 mod decision_table;
 #[path = "atomic_live/decision_types.rs"]

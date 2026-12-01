@@ -205,8 +205,11 @@ without a command, custom result types on new connections and a statement
 prepared under another search path, are in
 `tests/atomic_live/decision_{read,table}.rs`; a type declared by name nested in
 a composite argument, which SQLx looks up between Parse and Bind, is in
-`tests/atomic_live/decision_types.rs`; the fixtures' own ownership contract is
-tested in `tests/atomic_live/decision_fixtures.rs`.
+`tests/atomic_live/decision_types.rs`. Each of these cases creates its objects
+in a schema of its own, named at random in the test process and dropped with
+`DROP SCHEMA ... CASCADE` (`tests/atomic_live/decision_schema.rs`, which states
+the fixture's boundary). That fixture's own contract is tested in
+`tests/atomic_live/decision_fixtures.rs`.
 
 ### Future size and composition depth
 
@@ -814,8 +817,8 @@ distinct.
 
 Run `cargo test -p batter-sqlx --features test-support --locked` for offline
 contracts. Live cases are ignored in ordinary all-feature checks. Configure
-`DATABASE_URL` for an external disposable database and
-`BATTER_SQLX_AUTH_ACCEPT_URL` for a known-good password-authenticated endpoint,
+`DATABASE_URL` for an external disposable database that only the live suite
+uses, `BATTER_SQLX_AUTH_ACCEPT_URL` for a known-good password-authenticated endpoint,
 and `BATTER_SQLX_ADMIN_URL` for a PostgreSQL superuser connection on a dedicated
 disposable cluster, then run `bash scripts/test_sqlx_live.sh`; missing
 prerequisites fail. Restricted-login fixtures use the admin endpoint for both

@@ -145,6 +145,20 @@ requires `DATABASE_URL`, `BATTER_SQLX_AUTH_ACCEPT_URL` and
 and its selected schema/authority policy. Never point these commands at a
 non-disposable database. Provisioning remains external to Batter.
 
+The live decision cases create their objects in a schema of their own, named at
+random in the test process and dropped with `DROP SCHEMA ... CASCADE`; see the
+[case schema fixture](../crates/batter-sqlx/tests/atomic_live/decision_schema.rs).
+Its boundary has five parts:
+- The suite runs in a disposable database that only the suite uses.
+- A case never drops an object outside its own schema, except objects another
+  session made depend on it, and it attempts teardown on every path.
+- It does not defend against a session that looks a case's schema up in the
+  catalogs and alters it or makes its own objects depend on it.
+- When the fixture gives up on a statement, the case fails with the budget
+  error. What the server reported afterwards is not collected.
+- If teardown fails, its error is in the result, and the schema may remain in
+  the disposable database.
+
 Native Runledger's PostgreSQL 18 Docker tests are different: they run in ordinary
 workspace verification through its own test-support package. Do not infer an
 external Batter live-suite result from those native tests or from a runner-control test.

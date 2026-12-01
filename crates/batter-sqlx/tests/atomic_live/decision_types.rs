@@ -4,15 +4,15 @@
 //! has not cached. The read's named statement survives that lookup; an
 //! unnamed one would not.
 use super::{
-    decision_objects::{Created, Kind, Object},
-    decision_read::{close, profiled},
+    decision_read::{close, profiled_on},
+    decision_schema::{CaseSchema, caught},
     fixture,
     support::{Fixture, Result, bounded, combine, require},
 };
 use batter_core::operation::OperationOwner;
 use batter_sqlx::PgDecisionRead;
 use sqlx::{
-    Encode, PgConnection, Postgres, Type,
+    AssertSqlSafe, Encode, PgConnection, Postgres, Type,
     encode::IsNull,
     error::BoxDynError,
     postgres::{PgArgumentBuffer, PgTypeInfo, types::PgRecordEncoder},
@@ -75,35 +75,34 @@ impl Encode<'_, Postgres> for Holder {
     }
 }
 
-/// A new plain SQLx connection with the profile's search path. Which type
-/// names SQLx caches depends on it: regtype output is qualified only for a
-/// type outside the path, so the controls must not inherit the login's.
-async fn control(fixture: &Fixture) -> Result<PgConnection> {
+/// A new plain SQLx connection with the profile's search path, which names
+/// the case schema. Which type names SQLx caches depends on it: regtype output
+/// is qualified only for a type outside the path, so the controls must not
+/// inherit the login's.
+async fn control(fixture: &Fixture, schema: &str) -> Result<PgConnection> {
     let mut plain = bounded(fixture.pool.acquire()).await??.detach();
-    bounded(sqlx::raw_sql("SET search_path TO public").execute(&mut plain)).await??;
+    let path = format!("SET search_path TO {schema}, pg_temp");
+    bounded(sqlx::raw_sql(AssertSqlSafe(path)).execute(&mut plain)).await??;
     Ok(plain)
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind() -> Result {
-    let mut fixture = fixture().await?;
-    let field = format!("public.batter_decision_state_{}", fixture.key);
-    let composite = format!("public.batter_decision_holder_{}", fixture.key);
-    let (cleanup, database) = match profiled(&fixture) {
+    let fixture = fixture().await?;
+    let mut schema = CaseSchema::new(&fixture);
+    let field = schema.object("decision_state");
+    let composite = schema.object("decision_holder");
+    let (cleanup, database) = match profiled_on(&fixture, schema.name()) {
         Ok(owned) => owned,
         Err(error) => return fixture.finish(Err(error)).await,
     };
-    let mut created = Created::default();
-    let body = async {
-        let object = Object::new(Kind::Type, &field);
-        created
-            .create(&mut fixture.observer, object, "AS ENUM ('ready')")
-            .await?;
-        let object = Object::new(Kind::Type, &composite);
-        let fields = format!("AS (state {field})");
-        created
-            .create(&mut fixture.observer, object, &fields)
+    let body = caught(async {
+        schema.create().await?;
+        schema
+            .run(format!(
+                "CREATE TYPE {field} AS ENUM ('ready'); CREATE TYPE {composite} AS (state {field})"
+            ))
             .await?;
         let holder = Holder {
             composite: composite.clone().leak(),
@@ -112,7 +111,7 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
         let select = "SELECT ($1).state::text";
         // Plain SQLx on a new connection with an unnamed statement: the lookup
         // between Parse and Bind destroys the statement before Bind.
-        let mut plain = control(&fixture).await?;
+        let mut plain = control(&fixture, schema.name()).await?;
         let unnamed = bounded(
             sqlx::query_scalar::<_, String>(select)
                 .bind(holder)
@@ -133,9 +132,9 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
         // cached, so no lookup runs there and the unnamed statement survives.
         let cached = Holder {
             composite: holder.composite,
-            field: format!("batter_decision_state_{}", fixture.key).leak(),
+            field: "decision_state",
         };
-        let mut plain = control(&fixture).await?;
+        let mut plain = control(&fixture, schema.name()).await?;
         let survived = bounded(
             sqlx::query_scalar::<_, String>(select)
                 .bind(cached)
@@ -163,10 +162,10 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
         )?;
         require!(database.pool().size() == 0, "nothing returned to the pool")?;
         Ok(())
-    }
+    })
     .await;
     let closed = close(cleanup).await;
-    let dropped = created.remove(&mut fixture.observer).await;
+    let dropped = schema.remove().await;
     fixture
         .finish(combine(combine(body, closed), dropped))
         .await

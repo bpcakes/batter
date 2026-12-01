@@ -61,10 +61,10 @@ documentation before adding `PgDecisionRead`:
   (`connection/mod.rs:180-188`), reading first every response a call that gave
   up left pending; `recv` returns a pending ErrorResponse as a database error
   (`stream.rs:123-131`) and leaves its ReadyForQuery to the next wait, as
-  `run` does before every statement (`executor.rs:210`). The live decision
-  fixtures rely on this: they read an attempt's nonce, and send each statement,
-  only after such a wait, and treat a database error it returns as the earlier
-  statement's outcome.
+  `run` does before every statement (`executor.rs:210`). The error of a
+  statement given up on can therefore surface in the next call on that
+  connection, so the live decision cases' schema fixture never uses such a
+  connection again.
 - [Message flow](https://www.postgresql.org/docs/18/protocol-flow.html): "The
   query string contained in a Parse message cannot include more than one SQL
   statement; else a syntax error is reported." "An unnamed prepared statement
@@ -153,6 +153,38 @@ documentation before adding `PgDecisionRead`:
   deadline up to the end of its millisecond, so a timer for an instant that is
   not on a millisecond boundary fires after that instant; only a direct clock
   comparison sees the deadline at once.
+- The live decision cases' schema fixture
+  (`crates/batter-sqlx/tests/atomic_live/decision_schema.rs`), checked against
+  the PostgreSQL 18 documentation on 2026-12-01:
+  - [DROP SCHEMA](https://www.postgresql.org/docs/18/sql-dropschema.html):
+    `CASCADE` will "Automatically drop objects (tables, functions, etc.) that
+    are contained in the schema, and in turn all objects that depend on those
+    objects", and "Using the `CASCADE` option might make the command remove
+    objects in other schemas besides the one(s) named". With `IF EXISTS`, a
+    missing schema raises only a notice.
+  - [pg_terminate_backend](https://www.postgresql.org/docs/18/functions-admin.html)
+    may target a backend of a role the caller is a member of. Without a timeout
+    it "returns `true` whether the process actually terminates or not", so the
+    fixture waits until the backend has left
+    [pg_stat_activity](https://www.postgresql.org/docs/18/monitoring-stats.html).
+    There, `backend_start` is the "Time when this process was started". Reading
+    it with the PID keeps a later backend that reuses the PID from being taken
+    for the one recorded. Activity "is collected when any such information is
+    first requested within a transaction", so each check is its own statement.
+  - [Client connection defaults](https://www.postgresql.org/docs/18/runtime-config-client.html):
+    for `statement_timeout`, `lock_timeout`,
+    `idle_in_transaction_session_timeout`, `transaction_timeout` and
+    `idle_session_timeout`, "A value of zero (the default) disables the
+    timeout". A login or database default can set them, so every session the
+    fixture opens sets them to zero. When `pg_temp` is not listed in
+    `search_path`, the temporary schema "is searched first (even before
+    `pg_catalog`)" for relation and type names. The prepared-elsewhere case
+    lists it first.
+  - [Unique index checks](https://www.postgresql.org/docs/18/index-unique-checks.html):
+    "If a conflicting row has been inserted by an as-yet-uncommitted
+    transaction, the would-be inserter must wait to see if that transaction
+    commits. If it rolls back then there is no conflict." The fixture's own
+    cases hold a schema name that way, so that CREATE SCHEMA outlasts the bound.
 
 Executed against PostgreSQL 18.7: a two-command decision statement fails with
 SQLSTATE 42601, and an interrupted decision statement still waits on its server

@@ -1,342 +1,218 @@
-//! The live decision fixtures' own contract: teardown drops only the objects
-//! a case proves it created (see `decision_objects`), keeps every error, and
-//! never takes a replacement or a separately created object attached to an
-//! owned one with it.
+//! The live decision cases' schema fixture (see `decision_schema`) tested on
+//! its own: teardown follows a body that fails or panics, an abandoned
+//! statement leaves nothing behind, and a teardown failure is kept with the
+//! body's result.
 use super::{
-    decision_objects::{Created, Kind, Object, run},
+    decision_schema::{ABANDONED, CaseSchema, PANICKED, UNTIMED, caught},
     fixture,
-    support::{Result, bounded, combine, require, retained},
+    support::{OBSERVE, Result, bounded, combine, require, retained},
 };
 use sqlx::{AssertSqlSafe, PgConnection};
 use std::time::Duration;
+use tokio::time::Instant;
 
-/// Wait within the shared bound until the backend `pid` waits for a lock on
-/// the relation `oid`.
-async fn lock_awaited(session: &mut PgConnection, oid: i64, pid: i32) -> Result {
-    let waiting = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
-                   WHERE locktype = 'relation' AND relation = $1::bigint::oid \
-                   AND pid = $2 AND NOT granted)";
-    bounded(async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(waiting)
-                .bind(oid)
-                .bind(pid)
-                .fetch_one(&mut *session)
-                .await?;
-            if blocked {
-                return Ok::<(), sqlx::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+/// The error of a statement the fixture gave up on.
+const EXPIRED: &str = "local operation exceeded two-second budget";
+
+/// Objects of the kinds the decision cases create, with some that PostgreSQL
+/// creates alongside them: an identity sequence, an array type and an index.
+fn objects(schema: &CaseSchema) -> String {
+    let (mood, items) = (schema.object("mood"), schema.object("items"));
+    let (listed, counter) = (schema.object("listed"), schema.object("counter"));
+    let answer = schema.object("answer");
+    format!(
+        "CREATE TYPE {mood} AS ENUM ('calm'); \
+         CREATE TABLE {items} (id integer GENERATED ALWAYS AS IDENTITY, mood {mood}); \
+         CREATE INDEX ON {items} (mood); \
+         CREATE VIEW {listed} AS SELECT id FROM {items}; \
+         CREATE SEQUENCE {counter}; \
+         CREATE FUNCTION {answer}() RETURNS integer LANGUAGE sql AS 'SELECT 1'"
+    )
+}
+
+/// Wait until `check`, one boolean about `name`, holds.
+async fn observed(session: &mut PgConnection, check: &'static str, name: &str) -> Result {
+    let deadline = Instant::now() + OBSERVE;
+    loop {
+        let holds: bool = bounded(
+            sqlx::query_scalar(check)
+                .bind(name)
+                .fetch_one(&mut *session),
+        )
+        .await??;
+        if holds {
+            return Ok(());
         }
+        require!(
+            Instant::now() < deadline,
+            "the expected state did not appear"
+        )?;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Whether none of `names` names a schema.
+async fn gone(session: &mut PgConnection, names: &[String]) -> Result<bool> {
+    let none = "SELECT bool_and(to_regnamespace(name) IS NULL) FROM unnest($1::text[]) AS name";
+    let none: Option<bool> =
+        bounded(sqlx::query_scalar(none).bind(names).fetch_one(session)).await??;
+    Ok(none == Some(true))
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn decision_fixtures_drop_the_schema_after_a_failed_or_panicking_body() -> Result {
+    let mut fixture = fixture().await?;
+    let mut failing = CaseSchema::new(&fixture);
+    let mut panicking = CaseSchema::new(&fixture);
+    let names = [failing.name().to_owned(), panicking.name().to_owned()];
+    let failed = caught(async {
+        failing.create().await?;
+        failing.run(objects(&failing)).await?;
+        failing.run("SELECT 1 / 0".to_owned()).await
     })
-    .await?
-    .map_err(Into::into)
-}
-
-#[tokio::test]
-#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one live scenario keeps its steps in execution order"
-)]
-async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result {
-    let mut fixture = fixture().await?;
-    let name = |label: &str| format!("public.batter_decision_{label}_{}", fixture.key);
-    let (existing, view) = (name("existing"), name("dependent"));
-    let (failed, aborted) = (name("failed"), name("aborted"));
-    let (late, later) = (name("late"), name("later"));
-    let (moved, renamed) = (name("moved"), name("renamed"));
-    let (guarded, attached) = (name("guarded"), name("attached"));
-    let (recovered, adopted) = (name("recovered"), name("adopted"));
-    let schema = format!("batter_decision_owned_{}", fixture.key);
-    let inner = format!("{schema}.batter_decision_inner");
-    // `direct` owns what this case creates for itself; `created` is under test.
-    let mut direct = Created::default();
-    let mut created = Created::default();
-    let body = async {
-        let object = Object::new(Kind::Table, &existing);
-        direct
-            .create(&mut fixture.observer, object, "(marker text)")
-            .await?;
-        run(
-            &mut fixture.observer,
-            format!("INSERT INTO {existing} VALUES ('kept')"),
+    .await;
+    let panicked = caught(async {
+        panicking.create().await?;
+        panicking.run(objects(&panicking)).await?;
+        panic!("a case body panics on purpose");
+    })
+    .await;
+    let failed = combine(failed, failing.remove().await);
+    let panicked = combine(panicked, panicking.remove().await);
+    let checked = async {
+        let failed = failed.as_ref().err().map(retained).unwrap_or_default();
+        let panicked = panicked.as_ref().err().map(retained).unwrap_or_default();
+        require!(
+            failed == ["22012", "division by zero"],
+            "the failed body's error is kept, and teardown adds none"
+        )?;
+        require!(
+            panicked == [PANICKED],
+            "the panicking body's failure is kept, and teardown adds none"
+        )?;
+        require!(
+            gone(&mut fixture.observer, &names).await?,
+            "teardown dropped both schemas and everything in them"
         )
-        .await?;
-        // The existing table carries another nonce, so a colliding CREATE never owns it.
-        let object = Object::new(Kind::Table, &existing);
-        let collided = created
-            .create(&mut fixture.observer, object, "(marker text)")
-            .await;
-        require!(
-            collided.is_err() && created.is_empty(),
-            "a colliding object is not owned"
-        )?;
-        // Rolled back after the local bound: the proof waits for that error,
-        // which is not its own, and owns nothing.
-        let object = Object::new(Kind::Table, &failed);
-        let failing = "(marker text); SELECT pg_sleep(2.5); SELECT 1 / 0";
-        let rolled_back = created.create(&mut fixture.observer, object, failing).await;
-        let causes = rolled_back.as_ref().err().map(retained).unwrap_or_default();
-        require!(
-            created.is_empty()
-                && causes.iter().any(|cause| cause == "22012")
-                && causes.iter().any(|cause| cause.contains("two-second budget")),
-            "a CREATE rolled back after the bound is not owned, and its timeout and late error are kept"
-        )?;
-        // Still running after the proof's bound too, then rolled back: it stays
-        // recorded, and its late error is not the next statement's.
-        let object = Object::new(Kind::Table, &aborted);
-        let aborting = "(marker text); SELECT pg_sleep(5); SELECT 1 / 0";
-        let unobserved = created
-            .create(&mut fixture.observer, object, aborting)
-            .await;
-        require!(
-            unobserved.is_err() && created.unresolved(&aborted),
-            "an attempt whose outcome was not observed stays recorded"
-        )?;
-        // Acknowledged after the local bound: its nonce proves it ours.
-        let object = Object::new(Kind::Table, &late);
-        let slow = "(marker text); SELECT pg_sleep(2.5)";
-        let acknowledged_late = created.create(&mut fixture.observer, object, slow).await;
-        require!(
-            acknowledged_late.is_err() && created.owns(&late),
-            "a CREATE acknowledged after the bound is owned"
-        )?;
-        // Acknowledged after the proof's bound too: unresolved until teardown.
-        let object = Object::new(Kind::Table, &later);
-        let slower = "(marker text); SELECT pg_sleep(5)";
-        let unproven = created.create(&mut fixture.observer, object, slower).await;
-        require!(
-            unproven.is_err() && created.unresolved(&later),
-            "a CREATE acknowledged after both bounds stays recorded"
-        )?;
-        // Owned, then renamed away with a replacement under its name: teardown
-        // finds the original by its nonce and never touches the replacement.
-        let object = Object::new(Kind::Table, &moved);
-        created
-            .create(&mut fixture.observer, object, "(marker text)")
-            .await?;
-        let away = format!("ALTER TABLE {moved} RENAME TO batter_decision_renamed_{}", fixture.key);
-        run(&mut fixture.observer, away).await?;
-        let object = Object::new(Kind::Table, &moved);
-        direct
-            .create(&mut fixture.observer, object, "(marker text)")
-            .await?;
-        run(
-            &mut fixture.observer,
-            format!("INSERT INTO {moved} VALUES ('replacement')"),
-        )
-        .await?;
-        // A sequence created separately and OWNED BY an owned table would be
-        // dropped with the table even under RESTRICT, so its removal refuses.
-        let object = Object::new(Kind::Table, &guarded);
-        created
-            .create(&mut fixture.observer, object, "(marker integer)")
-            .await?;
-        let object = Object::new(Kind::Sequence, &attached);
-        let owned_by = format!("OWNED BY {guarded}.marker");
-        direct
-            .create(&mut fixture.observer, object, &owned_by)
-            .await?;
-        // Unresolved, then given an OWNED BY sequence before recovery: the drop
-        // set recorded by its CREATE, not the one seen later, decides.
-        let object = Object::new(Kind::Table, &recovered);
-        let slowest = "(marker integer); SELECT pg_sleep(5)";
-        let unobserved = created.create(&mut fixture.observer, object, slowest).await;
-        require!(
-            unobserved.is_err() && created.unresolved(&recovered),
-            "a CREATE acknowledged after both bounds stays recorded"
-        )?;
-        let object = Object::new(Kind::Sequence, &adopted);
-        let owned_by = format!("OWNED BY {recovered}.marker");
-        direct
-            .create(&mut fixture.observer, object, &owned_by)
-            .await?;
-        let object = Object::new(Kind::Schema, &schema);
-        created.create(&mut fixture.observer, object, "").await?;
-        let object = Object::new(Kind::Table, &inner);
-        created
-            .create(&mut fixture.observer, object, "(marker text)")
-            .await?;
-        let object = Object::new(Kind::View, &view);
-        let dependent = format!("AS SELECT marker FROM {inner}");
-        direct
-            .create(&mut fixture.observer, object, &dependent)
-            .await?;
-        // Teardown removes only the objects carrying the attempts' nonces: it
-        // drops the late tables and the renamed original, forgets the
-        // rolled-back attempt, and RESTRICT refuses to drop what an object the
-        // fixture does not own depends on.
-        let refused = created.remove(&mut fixture.observer).await;
-        let settled = [&aborted, &late, &later, &moved]
-            .into_iter()
-            .all(|table| !created.owns(table) && !created.unresolved(table));
-        require!(
-            refused.is_err()
-                && created.owns(&schema)
-                && created.owns(&inner)
-                && created.owns(&guarded)
-                && created.owns(&recovered)
-                && settled,
-            "teardown drops proven objects, forgets the others and keeps what it may not drop"
-        )?;
-        let survivors = format!(
-            "SELECT (SELECT count(*) FROM {existing} WHERE marker = 'kept') \
-             + (SELECT count(*) FROM {moved} WHERE marker = 'replacement') \
-             + (to_regclass($1) IS NOT NULL)::int + (to_regclass($2) IS NOT NULL)::int \
-             + (to_regclass($3) IS NOT NULL)::int"
-        );
-        let kept: i64 = bounded(
-            sqlx::query_scalar(AssertSqlSafe(survivors))
-                .bind(&view)
-                .bind(&attached)
-                .bind(&adopted)
-                .fetch_one(&mut fixture.observer),
-        )
-        .await??;
-        require!(
-            kept == 5,
-            "the existing row, the replacement's row, the dependent view and both attached sequences survive"
-        )?;
-        let absent = "SELECT num_nulls(to_regclass($1), to_regclass($2), to_regclass($3), \
-                      to_regclass($4), to_regclass($5)) = 5";
-        let gone: bool = bounded(
-            sqlx::query_scalar(absent)
-                .bind(&failed)
-                .bind(&aborted)
-                .bind(&late)
-                .bind(&later)
-                .bind(&renamed)
-                .fetch_one(&mut fixture.observer),
-        )
-        .await??;
-        require!(
-            gone,
-            "the late tables and the renamed original were dropped; the rolled-back ones never committed"
-        )?;
-        Ok(())
     }
     .await;
-    // This case's own objects first (the view holds the dependency), then the fixture's.
-    let direct_removed = direct.remove(&mut fixture.observer).await;
-    let removed = created.remove(&mut fixture.observer).await;
-    fixture
-        .finish(combine(combine(body, direct_removed), removed))
-        .await
+    fixture.finish(checked).await
 }
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn decision_fixtures_keep_the_error_of_a_drop_completed_late() -> Result {
+async fn decision_fixtures_leave_nothing_from_an_abandoned_statement() -> Result {
     let mut fixture = fixture().await?;
-    let held = format!("public.batter_decision_held_{}", fixture.key);
-    let mut created = Created::default();
-    let body = async {
-        let object = Object::new(Kind::Table, &held);
-        created
-            .create(&mut fixture.observer, object, "(marker text)")
-            .await?;
-        // Another session holds a lock on the table past the bound, then
-        // releases it: the drop completes late.
-        let mut holder = bounded(fixture.pool.acquire()).await??.detach();
-        let lock = format!("BEGIN; LOCK TABLE {held} IN ACCESS SHARE MODE");
-        bounded(sqlx::raw_sql(AssertSqlSafe(lock)).execute(&mut holder)).await??;
-        let release = async {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            bounded(sqlx::raw_sql("COMMIT").execute(&mut holder)).await
-        };
-        let (late, released) = tokio::join!(created.remove(&mut fixture.observer), release);
-        released??;
-        drop(holder);
-        let gone: bool = bounded(
-            sqlx::query_scalar("SELECT to_regclass($1) IS NULL")
-                .bind(&held)
-                .fetch_one(&mut fixture.observer),
-        )
-        .await??;
-        require!(
-            late.is_err() && created.is_empty() && gone,
-            "a drop completed after the bound is forgotten and its timeout is kept"
-        )?;
-        Ok(())
-    }
-    .await;
-    let removed = created.remove(&mut fixture.observer).await;
-    fixture.finish(combine(body, removed)).await
-}
-
-#[tokio::test]
-#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
-async fn decision_fixtures_refuse_an_attachment_committed_while_teardown_waits() -> Result {
-    let mut fixture = fixture().await?;
-    let table = format!("public.batter_decision_waited_{}", fixture.key);
-    let sequence = format!("public.batter_decision_waiting_{}", fixture.key);
-    // `direct` owns what this case creates for itself; `created` is under test.
-    let mut direct = Created::default();
-    let mut created = Created::default();
-    let body = async {
-        let object = Object::new(Kind::Table, &table);
-        created
-            .create(&mut fixture.observer, object, "(marker integer)")
-            .await?;
-        let object = Object::new(Kind::Sequence, &sequence);
-        direct.create(&mut fixture.observer, object, "").await?;
-        // A login whose transactions default to REPEATABLE READ.
-        let repeatable = "SET default_transaction_isolation TO 'repeatable read'";
-        run(&mut fixture.observer, repeatable.to_owned()).await?;
-        // Another session locks the table, attaches the sequence to it and
-        // commits only while the removal waits for that lock.
-        let pid: i32 =
-            bounded(sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut fixture.observer))
-                .await??;
-        let oid: i64 = bounded(
-            sqlx::query_scalar("SELECT $1::regclass::oid::bigint")
-                .bind(&table)
-                .fetch_one(&mut fixture.observer),
-        )
-        .await??;
-        let mut holder = bounded(fixture.pool.acquire()).await??.detach();
-        let attach = format!(
-            "BEGIN; LOCK TABLE {table} IN ACCESS SHARE MODE; \
-             ALTER SEQUENCE {sequence} OWNED BY {table}.marker"
-        );
-        bounded(sqlx::raw_sql(AssertSqlSafe(attach)).execute(&mut holder)).await??;
-        // Commit only once the removal waits for the table lock, so its
-        // transaction has begun before the attachment is visible.
-        let commit = async {
-            lock_awaited(&mut holder, oid, pid).await?;
-            bounded(sqlx::raw_sql("COMMIT").execute(&mut holder))
-                .await?
-                .map(|_| ())
-                .map_err(Into::into)
-        };
-        let (refused, committed): (Result, Result) =
-            tokio::join!(created.remove(&mut fixture.observer), commit);
-        committed?;
-        drop(holder);
-        let kept: bool = bounded(
-            sqlx::query_scalar(
-                "SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL",
-            )
-            .bind(&table)
-            .bind(&sequence)
-            .fetch_one(&mut fixture.observer),
-        )
-        .await??;
+    let mut committed = CaseSchema::new(&fixture);
+    let mut never = CaseSchema::new(&fixture);
+    let mut abandoned = CaseSchema::new(&fixture);
+    let names = [committed.name(), never.name(), abandoned.name()].map(str::to_owned);
+    let late = abandoned.object("late");
+    // Sessions holding a schema's name in an open transaction. The one that
+    // stays is ended only after teardown.
+    let mut holders = Vec::new();
+    let body = caught(async {
+        // Each CREATE SCHEMA waits past the bound while another transaction
+        // holds its name.
+        for name in [committed.name(), never.name()] {
+            let mut holder = bounded(fixture.pool.acquire()).await??.detach();
+            bounded(sqlx::raw_sql(UNTIMED).execute(&mut holder)).await??;
+            let claim = format!("BEGIN; CREATE SCHEMA {name}");
+            bounded(sqlx::raw_sql(AssertSqlSafe(claim)).execute(&mut holder)).await??;
+            holders.push(holder);
+        }
+        for schema in [&mut committed, &mut never] {
+            let gave_up = schema.create().await;
+            let causes = gave_up.as_ref().err().map(retained).unwrap_or_default();
+            require!(causes == [EXPIRED], "the fixture gave up on CREATE SCHEMA")?;
+        }
+        // One name is released, so its abandoned CREATE SCHEMA commits; the
+        // other's never does, and teardown ends it while it still waits.
+        let mut released = holders.remove(0);
+        bounded(sqlx::raw_sql("ROLLBACK").execute(&mut released)).await??;
+        drop(released);
+        let exists = "SELECT to_regnamespace($1) IS NOT NULL";
+        observed(&mut fixture.observer, exists, committed.name()).await?;
+        // A table created in the schema by a statement still running when the
+        // fixture gives up, which commits afterwards.
+        abandoned.create().await?;
+        let slow = format!("CREATE TABLE {late} (marker text); SELECT pg_sleep(2.5)");
+        let gave_up = abandoned.run(slow).await;
+        let causes = gave_up.as_ref().err().map(retained).unwrap_or_default();
+        require!(causes == [EXPIRED], "the fixture gave up on the statement")?;
+        let refused = abandoned.run("SELECT 1".to_owned()).await;
         let causes = refused.as_ref().err().map(retained).unwrap_or_default();
-        let refusal = "dropping it would also remove objects the case did not create";
         require!(
-            created.owns(&table) && kept && causes.iter().any(|cause| cause == refusal),
-            "an attachment committed while teardown waits makes it refuse"
+            causes == [ABANDONED],
+            "a connection the fixture gave up on is refused"
         )?;
-        Ok(())
+        observed(
+            &mut fixture.observer,
+            "SELECT to_regclass($1) IS NOT NULL",
+            &late,
+        )
+        .await?;
+        // Its backend's last statement is still the abandoned one: the refused
+        // statement never reached it.
+        let last = "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+                    WHERE state = 'idle' AND strpos(query, $1) > 0 AND pid <> pg_backend_pid()";
+        let idle: i64 = bounded(
+            sqlx::query_scalar(last)
+                .bind(&late)
+                .fetch_one(&mut fixture.observer),
+        )
+        .await??;
+        require!(
+            idle == 1,
+            "the abandoned connection ran nothing after the statement given up on"
+        )
+    })
+    .await;
+    let removed = combine(
+        combine(committed.remove().await, never.remove().await),
+        abandoned.remove().await,
+    );
+    drop(holders);
+    let checked = async {
+        require!(
+            gone(&mut fixture.observer, &names).await?,
+            "teardown left no schema and nothing the abandoned statements created"
+        )
     }
     .await;
-    // The sequence first: it depends on the table.
-    let direct_removed = direct.remove(&mut fixture.observer).await;
-    let removed = created.remove(&mut fixture.observer).await;
     fixture
-        .finish(combine(combine(body, direct_removed), removed))
+        .finish(combine(combine(body, removed), checked))
         .await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn decision_fixtures_keep_a_teardown_failure_with_the_body_result() -> Result {
+    let mut fixture = fixture().await?;
+    let mut schema = CaseSchema::new(&fixture);
+    let name = schema.name().to_owned();
+    let body = caught(async {
+        schema.create().await?;
+        // The body drops its schema itself, so teardown finds none to drop: it
+        // adds IF EXISTS only for a schema whose creation is unknown.
+        schema.run(format!("DROP SCHEMA {name} CASCADE")).await?;
+        schema.run("SELECT 1 / 0".to_owned()).await
+    })
+    .await;
+    let outcome = combine(body, schema.remove().await);
+    let causes = outcome.as_ref().err().map(retained).unwrap_or_default();
+    let checked = async {
+        require!(
+            matches!(causes.as_slice(), [body, _, teardown, _]
+                if body == "22012" && teardown == "3F000"),
+            "the teardown failure is kept after the body's error"
+        )?;
+        require!(
+            gone(&mut fixture.observer, &[name]).await?,
+            "nothing of the case remains"
+        )
+    }
+    .await;
+    fixture.finish(checked).await
 }
