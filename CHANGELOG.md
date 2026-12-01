@@ -12,8 +12,9 @@ contracts, capability facts and validation history.
   interruption responder (`batter-nff2.1`;
   [ADR-010 assessment](docs/evidence/api-assessments/http.md#in-process-admission-value-assessment-batter-nff21)).
   This is a runtime break: nothing stops compiling, but two request shapes
-  that were served now get the sanitized 500 carrying `InProcessRefusal` on
-  every call. A map captured behind `low_level::request_admission` alone
+  that were served, and a third that could be built by hand, now get the
+  sanitized 500 carrying `InProcessRefusal` on every call. A map captured
+  behind `low_level::request_admission` alone
   carries no private record, only the public `OperationContext` and
   `RequestInterruptionResponder`, so
   `batter_axum::low_level::RouterClient::request`, which
@@ -53,7 +54,10 @@ contracts, capability facts and validation history.
   // the client whole. It was served; now refused.
   let response = client.request(arrival).await;
 
-  // After: a fresh request from the arrival's own parts.
+  // After: a fresh request from the arrival's own parts, with each
+  // application extension the destination reads copied by type, such as a
+  // served outer router's `ConnectInfo<SocketAddr>` peer. Leave the
+  // arrival's `OperationContext` and `RequestInterruptionResponder` behind.
   let (parts, body) = arrival.into_parts();
   let mut next = Request::builder()
       .method(parts.method)
@@ -61,6 +65,22 @@ contracts, capability facts and validation history.
       .uri(parts.uri)
       .body(body)?;
   *next.headers_mut() = parts.headers;
+  if let Some(label) = parts.extensions.get::<Label>() {
+      next.extensions_mut().insert(label.clone());
+  }
+  let response = client.request(next).await;
+  ```
+
+  ```rust,ignore
+  // Before: the responder of an earlier request copied by type into a fresh
+  // request. It was served; now refused.
+  if let Some(responder) = earlier.get::<RequestInterruptionResponder>() {
+      next.extensions_mut().insert(responder.clone());
+  }
+  let response = client.request(next).await;
+
+  // After: do not copy it. An admitted destination installs its own
+  // responder, which a handler reaches through `AdmittedRequest`.
   let response = client.request(next).await;
   ```
 

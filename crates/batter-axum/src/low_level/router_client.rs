@@ -252,8 +252,10 @@ impl RouterClient {
 /// has no public constructor: one is present only in a request that
 /// admission already processed, or in a map copied from one. Both admission
 /// entry points insert it beside the operation context, so this also catches
-/// every whole map that carries an inherited context. The context alone is
-/// not checked: a caller can build one, so inserting it is a caller's choice.
+/// every map admission wrote that still holds both. The context alone is not
+/// checked, including in a map the caller removed the responder from: a
+/// caller can build one, so a request that carries only that is a caller's
+/// choice.
 fn carries_admission_responder(extensions: &axum::http::Extensions) -> bool {
     extensions.get::<RequestInterruptionResponder>().is_some()
 }

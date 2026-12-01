@@ -1024,10 +1024,12 @@ that responder, before the router or any application code is polled, with the
 same `InProcessRefusal` response and static ERROR event. `InProcessClient` and
 Runlimit's `TestClient` inherit it by delegating. Nothing is stripped and no
 signature changed. Because admission always writes the two values together,
-this refuses every whole map that carries an inherited admission context and
-every live request handed on whole from behind `request_admission`, which now
-matches the four record-writing wrappers and has the same rebuilt-request
-migration.
+this refuses every map admission wrote that still holds both, and every live
+request handed on whole from behind `request_admission`, which now matches the
+four record-writing wrappers and has the same rebuilt-request migration. The
+check reads the values present at dispatch: a responder copied by type into a
+fresh request is refused, and a map the caller removed the responder from
+holds only the context and falls under the residual below.
 
 The check is separate from the `private_records!` list. That list also
 generates the renderer filter, and removing the responder from renderer
@@ -1044,15 +1046,19 @@ copied and cancelled or built and live. Refusing it would name a value callers
 can legitimately construct, and the common misuse, reusing a whole map or
 forwarding a live request, no longer reaches execution without it.
 
-Evidence: `tests/route_groups/reused_admission_values.rs` refuses a
-`request_admission`-only map before an admitted route, a rendered probe, the
-rendered fallback, admission's failure renderer and a bare `RouterClient`
-router, each next to an arriving request that is served; refuses a live
-request forwarded whole from behind `request_admission` and serves the rebuilt
-one; refuses the responder alone; and serves a copied and a built context
-alone, showing what a probe and the fallback receive and that an admitted
-route sees a live context. A hand-run negative control, not part of the suite:
-with the responder check disabled, four of those five tests fail.
+Evidence: the four tests of `tests/route_groups/reused_admission_values.rs`.
+The captured map is first checked to hold exactly the two public values. It is
+refused before an admitted route, a rendered probe, the rendered fallback and
+admission's failure renderer, each next to an arriving request that is served,
+and before a bare `RouterClient` router, next to a request carrying only a
+caller-built context, which that router serves. With the responder removed
+from it, the same map is served. A live request forwarded whole from behind
+`request_admission` is refused and the rebuilt one served. The responder alone
+is refused. A copied and a built context alone are served, showing what a
+probe and the fallback receive and that an admitted route sees a live context.
+An in-crate test shows the renderer filter keeps an admission-built responder.
+A hand-run negative control, not part of the suite: with the responder check
+disabled, all four tests of that file fail.
 
 Unverified: that admission's interruption renderer is covered is read from the
 code, since it builds from the same arriving parts as the failure renderer.

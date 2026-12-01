@@ -26,8 +26,8 @@ use {
 /// [`OriginalUri`], from an inherited one, and refuses both.
 ///
 /// The client accepts only an arrival-shaped request: one whose extensions
-/// carry no Axum routing record and none of Batter's own private request
-/// records. A request built from a whole extension map that a router already
+/// carry no Axum routing record, none of Batter's own private request
+/// records and no interruption responder of request admission. A request built from a whole extension map that a router already
 /// dispatched, and a live request that another Axum router forwards into the
 /// client, are refused before the boundary runs, with a response carrying
 /// [`InProcessRefusal`]; see [`InProcessClient::request`] for the records,
@@ -321,7 +321,8 @@ impl InProcessClient {
 ///
 /// The name states the outcome, not a cause. Today the client refuses a
 /// request that is not arrival-shaped: one whose extensions carry an Axum
-/// routing record or one of Batter's own private request records. That is
+/// routing record, one of Batter's own private request records or request
+/// admission's interruption responder. That is
 /// usually state copied from an earlier dispatch, but the client cannot tell
 /// a hand-inserted routing record from an inherited one, and a live request
 /// another router forwards carries the same records, so both are marked the

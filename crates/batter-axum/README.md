@@ -632,7 +632,8 @@ the client a server: a router that rebuilds requests into the client and is
 itself served still serves the boundary outside protected registration, which
 is the supported serving path.
 
-Public values are not refused. A `CorrelationId` copied by type is accepted,
+Public values a caller can build are not refused; one public value that no
+caller can build is. A `CorrelationId` copied by type is accepted,
 and the boundary generates its own identity. A map captured behind
 `low_level::request_admission` alone carries no private record: outside
 `operational_http` that layer inserts only its public `OperationContext` and

@@ -39,6 +39,9 @@ async fn admitted_alone() -> Extensions {
     // The earlier request's context was cancelled when its response was built.
     assert!(captured.get::<OperationContext>().unwrap().check().is_err());
     assert!(captured.get::<RequestInterruptionResponder>().is_some());
+    // The arriving map was empty, so these two are everything it holds: no
+    // private record is there to refuse it instead.
+    assert_eq!(captured.len(), 2);
     captured
 }
 
@@ -50,6 +53,14 @@ async fn a_map_captured_behind_request_admission_alone_is_refused() {
     // It carries no private record. The responder, which only admission can
     // make, is what refuses it, before the boundary's own admission runs.
     fixture.assert_refused(reusing("/context", captured)).await;
+
+    // With the responder removed, what is left is a context alone, which is
+    // a caller's choice: the same map is served.
+    let mut without = admitted_alone().await;
+    assert!(without.remove::<RequestInterruptionResponder>().is_some());
+    let served = fixture.client.request(reusing("/context", without)).await;
+    assert_eq!(served.status(), StatusCode::OK);
+    assert_eq!(body_text(served).await, "live");
 
     // The same route serves an arriving request under a fresh context.
     let fresh = fixture.client.request(get_request("/context")).await;
@@ -119,6 +130,19 @@ async fn an_inherited_admission_context_is_refused_before_code_outside_admission
         .request(reusing("/context", admitted_alone().await))
         .await;
     assert_refusal(reused).await;
+    // The same router serves a request that carries only a context the
+    // caller built.
+    let mut built = Extensions::new();
+    built.insert(
+        ready_handle()
+            .operation_admission()
+            .admit_root(RootDeadline::at(Instant::now() + SECOND))
+            .unwrap()
+            .into_context(),
+    );
+    let served = composed.request(reusing("/context", built)).await;
+    assert!(served.extensions().get::<InProcessRefusal>().is_none());
+    assert_eq!(body_text(served).await, "live");
 
     // Admission's own failure renderer receives the arriving parts: a
     // boundary that is still starting refuses admission and renders them.
