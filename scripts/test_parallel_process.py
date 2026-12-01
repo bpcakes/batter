@@ -362,7 +362,7 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(self.run_part(part, execute), 0)
         self.assertEqual({part: [len(batch) for batch in recorded] for part, recorded in batches.items()},
                          {"workspace": [2, 2], "no-default-features": [4, 1, 1], "doctests": [1],
-                          "consumers": [4, 4, 1], "runlimit": [2], "scripts": [4, 4]})
+                          "consumers": [4, 4, 1, 1], "runlimit": [2], "scripts": [4, 4]})
         planned = matrix.parts()
         # Each part executes exactly the batches it plans, in the planned order.
         self.assertEqual({part: [commands for _, commands in plan] for part, plan in planned.items()},
@@ -379,9 +379,14 @@ class MatrixTests(unittest.TestCase):
             matrix.RUNLIMIT_GRAPH, matrix.RUNLIMIT_CONTROLS, matrix.RUNLIMIT_DEFAULT,
             matrix.FACADE_FEATURES, matrix.FACADE_CACHE_CONTROLS,
             matrix.FUTURE_SIZE_RELEASE, matrix.SINGLE_FACADE_CONSUMER, matrix.SINGLE_FACADE_CONTROLS,
-            matrix.HTTP_SMOKE_CONTROLS, matrix.OUTBOUND_MEASUREMENTS,
+            matrix.PACKAGED_SQLX, matrix.HTTP_SMOKE_CONTROLS, matrix.OUTBOUND_MEASUREMENTS,
         ])
-        self.assertEqual(len(commands), 30)
+        self.assertEqual(len(commands), sum(len(labels) for plan in planned.values() for labels, _ in plan))
+        packaged = commands["packaged-sqlx"]
+        self.assertEqual(packaged[:2], ["cargo", "package"])
+        self.assertIn("batter-sqlx", [pkg for flag, pkg in zip(packaged, packaged[1:]) if flag == "-p"])
+        self.assertEqual(packaged[packaged.index("--features") + 1], "batter-sqlx/test-support")
+        self.assertNotIn("--no-verify", packaged)
         self.assertIn("--all-targets", commands["workspace-tests"])
         self.assertIn("--workspace", commands["workspace-tests"])
         hostile = commands["configuration-hostile-environment"]
