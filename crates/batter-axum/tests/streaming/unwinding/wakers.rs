@@ -272,18 +272,22 @@ fn releasing_the_previous_waker_counts_against_the_current_frame_deadline() {
         }
     }
     type SourcePoll = Poll<Option<Result<Frame<Bytes>, std::io::Error>>>;
+    enum EndHint {
+        Open,
+        Ended,
+    }
     struct ScriptedAnswer {
         polls: std::array::IntoIter<SourcePoll, 2>,
-        reports_end: bool,
+        hint: EndHint,
     }
     impl ScriptedAnswer {
         fn after_pending(
             answer: Option<Result<Frame<Bytes>, std::io::Error>>,
-            reports_end: bool,
+            hint: EndHint,
         ) -> Body {
             Body::new(Self {
                 polls: [Poll::Pending, Poll::Ready(answer)].into_iter(),
-                reports_end,
+                hint,
             })
         }
     }
@@ -296,17 +300,37 @@ fn releasing_the_previous_waker_counts_against_the_current_frame_deadline() {
         }
 
         fn is_end_stream(&self) -> bool {
-            self.reports_end && self.polls.len() == 0
+            matches!(self.hint, EndHint::Ended) && self.polls.len() == 0
         }
     }
 
     let sources: [fn() -> Body; 6] = [
-        || ScriptedAnswer::after_pending(Some(Ok(Frame::data(Bytes::from_static(b"data")))), false),
-        || ScriptedAnswer::after_pending(Some(Ok(Frame::data(Bytes::from_static(b"data")))), true),
-        || ScriptedAnswer::after_pending(Some(Ok(Frame::trailers(HeaderMap::new()))), true),
-        || ScriptedAnswer::after_pending(Some(Ok(Frame::data(Bytes::new()))), true),
-        || ScriptedAnswer::after_pending(None, true),
-        || ScriptedAnswer::after_pending(Some(Err(std::io::Error::other("source failed"))), true),
+        || {
+            ScriptedAnswer::after_pending(
+                Some(Ok(Frame::data(Bytes::from_static(b"data")))),
+                EndHint::Open,
+            )
+        },
+        || {
+            ScriptedAnswer::after_pending(
+                Some(Ok(Frame::data(Bytes::from_static(b"data")))),
+                EndHint::Ended,
+            )
+        },
+        || {
+            ScriptedAnswer::after_pending(
+                Some(Ok(Frame::trailers(HeaderMap::new()))),
+                EndHint::Ended,
+            )
+        },
+        || ScriptedAnswer::after_pending(Some(Ok(Frame::data(Bytes::new()))), EndHint::Ended),
+        || ScriptedAnswer::after_pending(None, EndHint::Ended),
+        || {
+            ScriptedAnswer::after_pending(
+                Some(Err(std::io::Error::other("source failed"))),
+                EndHint::Ended,
+            )
+        },
     ];
     for (total, outcome) in [(200, "deadline_exceeded"), (60_000, "idle_timeout")] {
         for source in sources {
