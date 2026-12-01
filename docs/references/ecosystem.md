@@ -50,9 +50,17 @@ contracts cite:
   query returning an uncached custom type, such as an enum, therefore fails
   with `26000` inside a transaction, including `run_atomic`; outside one the
   replay above hides it. The same external review reproduced this on PostgreSQL
-  18 with 0.9.1, not 0.9.0. Unverified workarounds: keep the cache enabled or
-  mark such queries
-  `.persistent(false)`. No checked-in package disables the cache.
+  18 with 0.9.1, not 0.9.0. No checked-in package disables the cache.
+
+  On 2026-12-01, a live comparison on PostgreSQL 18.7 used a fresh connection
+  for each case. The first query inside the transaction cast `'ready'` to
+  `fixture_state`, a PostgreSQL enum created on a separate connection.
+  With the cache disabled through either the Rust setter or the URL, the
+  default query returned `ready` and committed on 0.9.0. On 0.9.1 it returned
+  SQLSTATE `26000`, `unnamed prepared statement does not exist`. Marking the
+  query `.persistent(false)` returned `ready` and committed on 0.9.1. That
+  form failed with `26000` on 0.9.0. A cache capacity of 100 allowed the
+  default query to commit on both versions.
 - The TCP connector trims leading and trailing brackets from host strings.
   The reference service checks decoded domain names before using the native
   setter, which preserves genuine IPv6 authority syntax and rejects encoded

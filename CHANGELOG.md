@@ -224,12 +224,33 @@ contracts, capability facts and validation history.
   A public-API surface diff against master finds no removal; the signature
   changes it cannot see are listed in its notes
   ([output](docs/evidence/public-api-diff-2026-10-09/fixture-endpoint-2026-11-21.txt)).
-- Disclosed upstream regressions: outside a server transaction SQLx re-sends a
-  statement whose first response is SQLSTATE `26000` or a stale cached-plan
-  `0A000`, which can repeat a non-transactional effect; with the statement
-  cache disabled, a transaction's first query returning an uncached custom
-  type fails. The `PgLease`, `PgLease::migrate`, `migrate_and_apply` and
-  `PgQueryHandle` rustdoc now say Batter adds no replay but SQLx can re-send.
+- **Breaking:** With `PgConnectOptions::statement_cache_capacity(0)` or the
+  URL setting `statement-cache-capacity=0`, SQLx 0.9.1 can fail inside a
+  transaction when a default-persistent query first returns a custom
+  PostgreSQL type the connection has not seen. The call compiles and
+  succeeded on 0.9.0. PostgreSQL reports SQLSTATE `26000`,
+  `unnamed prepared statement does not exist`. This also affects queries
+  inside `run_atomic`. To keep the cache disabled on 0.9.1, change the
+  affected query as shown for a PostgreSQL enum named `fixture_state`.
+
+  ```rust,ignore
+  // Before (0.9.0), on a fresh connection with the cache disabled
+  let row = sqlx::query("SELECT 'ready'::fixture_state").fetch_one(&mut *tx).await?;
+
+  // After (0.9.1), with the same connection settings
+  let row = sqlx::query("SELECT 'ready'::fixture_state")
+      .persistent(false)
+      .fetch_one(&mut *tx)
+      .await?;
+  ```
+
+  PostgreSQL 18.7 confirmed the replacement on 0.9.1. Setting
+  `statement_cache_capacity(100)` also let the original query succeed on
+  both versions. [Upgrade comparison](docs/references/ecosystem.md#sqlx-091-upgrade-2026-11-18)
+- Outside a server transaction, SQLx 0.9.1 can re-send a statement whose
+  first response is SQLSTATE `26000` or a stale cached-plan `0A000`. This
+  can repeat a non-transactional effect. The `PgLease`, `PgLease::migrate`,
+  `migrate_and_apply` and `PgQueryHandle` rustdoc describe this upstream replay.
 
 - Add `crates/batter/tests/process_environment_ownership.rs`, which refuses a
   library read of the process environment outside the declared seams, share
