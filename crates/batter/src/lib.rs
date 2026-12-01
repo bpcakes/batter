@@ -191,11 +191,11 @@ pub mod outbound_http {
 ///     &'static str,
 ///     tokio::net::TcpListener,
 ///     ::axum::Router,
-/// ) -> Result<(), batter::RegistrationError> = batter::axum::low_level::register_http;
+/// ) -> Result<(), batter::RegistrationError> = batter::axum::low_level::register_http_in;
 /// ```
 ///
 /// ```compile_fail,E0432
-/// use batter::axum::register_http;
+/// use batter::axum::register_http_in;
 /// ```
 #[cfg(feature = "axum")]
 pub mod axum {

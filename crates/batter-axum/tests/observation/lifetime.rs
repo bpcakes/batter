@@ -12,7 +12,7 @@ use axum::{
 };
 use batter_axum::{
     HttpObservationLevel, RequestPolicy, ResponseConstructionBudget,
-    low_level::{observe_http, request_admission, request_scope},
+    low_level::{operational_http, request_admission},
 };
 use batter_core::{
     lifecycle::ShutdownHandle,
@@ -37,12 +37,7 @@ impl Drop for DropTrace {
 
 #[test]
 fn abort_preserves_observer_and_handler_destruction_under_the_first_poll_subscriber() {
-    for mode in [
-        Boundary::Observation,
-        Boundary::Admission,
-        Boundary::Split,
-        Boundary::Combined,
-    ] {
+    for mode in [Boundary::Operational, Boundary::Admission, Boundary::Split] {
         let scoped = Capture::new();
         let ambient = Capture::new();
         ambient.block_on(async {
@@ -103,7 +98,7 @@ fn abort_preserves_observer_and_handler_destruction_under_the_first_poll_subscri
                 error.is_cancelled() && !error.is_panic(),
                 "{mode:?}: {error}"
             );
-            if matches!(mode, Boundary::Observation) {
+            if matches!(mode, Boundary::Operational) {
                 assert!(escaped.lock().unwrap().is_none());
             } else {
                 assert_eq!(
@@ -120,7 +115,7 @@ fn abort_preserves_observer_and_handler_destruction_under_the_first_poll_subscri
         );
         assert_eq!(
             text.matches("operation boundary finished").count(),
-            usize::from(!matches!(mode, Boundary::Observation)),
+            usize::from(!matches!(mode, Boundary::Operational)),
             "{mode:?}: {text}"
         );
         let events = completions(&text);
@@ -144,9 +139,8 @@ async fn discard_unpolled(State(mode): State<Boundary>, request: Request, next: 
         ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
     );
     match mode {
-        Boundary::Observation => drop(observe_http(request, next)),
+        Boundary::Operational => drop(operational_http(request, next)),
         Boundary::Admission => drop(request_admission(State(policy), request, next)),
-        Boundary::Combined => drop(request_scope(State(policy), request, next)),
         Boundary::Split => unreachable!("split is composed from the other entry points"),
     }
     StatusCode::NO_CONTENT.into_response()
@@ -154,11 +148,7 @@ async fn discard_unpolled(State(mode): State<Boundary>, request: Request, next: 
 
 #[tokio::test]
 async fn constructing_and_dropping_each_unpolled_entry_point_does_no_work_or_observation() {
-    for mode in [
-        Boundary::Observation,
-        Boundary::Admission,
-        Boundary::Combined,
-    ] {
+    for mode in [Boundary::Operational, Boundary::Admission] {
         let capture = Capture::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let called = calls.clone();
@@ -183,7 +173,7 @@ async fn constructing_and_dropping_each_unpolled_entry_point_does_no_work_or_obs
 }
 
 #[tokio::test(start_paused = true)]
-async fn standalone_observation_adds_no_context_or_deadline_and_ends_before_body_drop() {
+async fn observation_without_admission_adds_no_context_or_deadline_and_ends_before_body_drop() {
     let capture = Capture::new();
     let router = Router::new()
         .route(
@@ -194,7 +184,7 @@ async fn standalone_observation_adds_no_context_or_deadline_and_ends_before_body
                 "secret-response-body"
             }),
         )
-        .layer(middleware::from_fn(observe_http));
+        .layer(middleware::from_fn(operational_http));
     let response = router
         .oneshot(request("GET", "/slow"))
         .with_subscriber(capture.dispatch.clone())

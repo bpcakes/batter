@@ -10,7 +10,7 @@ use axum::{
 };
 use batter_axum::{
     browser::{PrivateResponsePolicy, apply_private_response_headers, private_response},
-    low_level::observe_http,
+    low_level::operational_http,
 };
 use tower::{Layer, ServiceExt, service_fn};
 
@@ -303,7 +303,7 @@ async fn inner_service_errors_pass_through_without_headers() {
 fn private_headers_compose_inside_one_http_observation_without_value_leaks() {
     for (layering, referrer) in LAYERINGS {
         let capture = Capture::new();
-        let router = private_router(layering).layer(middleware::from_fn(observe_http));
+        let router = private_router(layering).layer(middleware::from_fn(operational_http));
         let response = capture
             .block_on(router.oneshot(request("/mutation")))
             .unwrap();

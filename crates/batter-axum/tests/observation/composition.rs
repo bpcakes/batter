@@ -11,13 +11,14 @@ use axum::{
     routing::{any, get},
 };
 use batter_axum::{
-    RequestPolicy, ResponseConstructionBudget,
-    low_level::{liveness, observe_http, readiness, request_admission},
+    ReadinessPolicy, RequestPolicy, ResponseConstructionBudget,
+    low_level::{dependency_readiness, operational_http, request_admission},
 };
 use batter_core::{
     lifecycle::ShutdownHandle, operation::OperationContext, telemetry::with_current_dispatch,
 };
 use std::{
+    convert::Infallible,
     io,
     sync::{
         Arc,
@@ -101,14 +102,14 @@ fn assemble(handle: ShutdownHandle, calls: Arc<AtomicUsize>) -> Router {
             response
         }));
     Router::new()
-        .route("/live", get(liveness))
-        .route("/ready", get(readiness))
-        .with_state(handle.status())
+        .route("/live", get(|| async { StatusCode::OK }))
+        .route("/ready", get(dependency_readiness::<Infallible>))
+        .with_state(ReadinessPolicy::lifecycle_only(handle.status()))
         .merge(guarded)
         .merge(denied)
         .merge(changed)
         .fallback(|| async { (StatusCode::NOT_FOUND, "missing") })
-        .layer(middleware::from_fn(observe_http))
+        .layer(middleware::from_fn(operational_http))
         .layer(middleware::from_fn(identity))
 }
 

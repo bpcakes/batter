@@ -27,7 +27,7 @@ const SAME_ORIGIN: &str = "same-origin";
 ///
 /// ```
 /// use axum::{Router, middleware, routing::get};
-/// use batter_axum::{browser::PrivateResponsePolicy, low_level::observe_http};
+/// use batter_axum::{browser::PrivateResponsePolicy, low_level::operational_http};
 ///
 /// // These pages submit same-origin HTML forms to an exact-origin mutation check.
 /// let forms = Router::new()
@@ -38,14 +38,14 @@ const SAME_ORIGIN: &str = "same-origin";
 ///     .route("/reports", get(|| async { "report" }))
 ///     .fallback(|| async { "private fallback" })
 ///     .layer(PrivateResponsePolicy::NoReferrer);
-/// let app: Router = forms.merge(reports).layer(middleware::from_fn(observe_http));
+/// let app: Router = forms.merge(reports).layer(middleware::from_fn(operational_http));
 /// # let _ = app;
 /// ```
 ///
 /// Apply the layer after assembling the private routes and fallback. Put
 /// application mutation-rejection middleware inside it so rejections receive
-/// the headers; put [`crate::low_level::observe_http`] outside it if those statuses should
-/// be observed. An outer middleware that short-circuits without calling the
+/// the headers; put [`crate::low_level::operational_http`] outside it if those
+/// statuses should be observed. An outer middleware that short-circuits without calling the
 /// inner service cannot be changed by this layer. Inner service errors pass
 /// through without headers; Axum routers are infallible.
 ///
@@ -256,14 +256,14 @@ pub fn apply_private_response_headers(headers: &mut HeaderMap) {
 ///
 /// ```
 /// use axum::{Router, middleware, routing::get};
-/// use batter_axum::{browser::private_response, low_level::observe_http};
+/// use batter_axum::{browser::private_response, low_level::operational_http};
 ///
 /// // Existing composition that deliberately keeps the same-origin default.
 /// let private = Router::new()
 ///     .route("/session", get(|| async { "private" }))
 ///     .fallback(|| async { "private fallback" })
 ///     .layer(middleware::from_fn(private_response));
-/// let app: Router = private.layer(middleware::from_fn(observe_http));
+/// let app: Router = private.layer(middleware::from_fn(operational_http));
 /// # let _ = app;
 /// ```
 pub async fn private_response(request: Request, next: Next) -> Response {

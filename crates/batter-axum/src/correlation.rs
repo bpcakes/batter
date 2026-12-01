@@ -129,15 +129,13 @@ impl std::fmt::Display for CorrelationId {
 /// Opt into server correlation and one HTTP response-construction observation.
 ///
 /// Apply with `middleware::from_fn(operational_http)` **after** assembling all
-/// routes, probes and fallback; [`crate::HttpBoundary`] does this. A plain
-/// [`crate::low_level::observe_http`] may be inside or outside this wrapper because it
-/// never short-circuits. Admission, deadlines, authentication and other
-/// rejecting middleware must be inside this wrapper if their responses and
-/// dropped futures require generated correlation. In particular,
-/// [`crate::low_level::request_scope`] is supported only inside `operational_http`.
-/// Observation ownership is distinct from operational ownership, so a manually
-/// placed outer plain observer cannot suppress correlation setup. Later-added
-/// routes bypass this wrapper, as with native `Router::layer`.
+/// routes, probes and fallback; [`crate::HttpBoundary`] does this. Admission,
+/// deadlines, authentication and other rejecting middleware must be inside
+/// this wrapper if their responses and dropped futures require generated
+/// correlation. In particular, [`crate::low_level::request_admission`] belongs
+/// inside `operational_http`. A nested `operational_http` adds no second
+/// observation or correlation. Later-added routes bypass this wrapper, as with
+/// native `Router::layer`.
 ///
 /// Replaces all x-request-id header values, Tower's RequestId and any previous
 /// CorrelationId extension. Inner response IDs are also replaced. No other
@@ -163,6 +161,12 @@ impl std::fmt::Display for CorrelationId {
 ///
 /// Migration: `batter_axum::operational_http` moved to
 /// `batter_axum::low_level::operational_http` with the same caller obligations.
+///
+/// Migration: `batter_axum::low_level::observe_http`, the plain observer
+/// without correlation, is removed. This wrapper emits the same single
+/// completion event and also replaces any inbound `x-request-id` with a
+/// generated [`CorrelationId`]; carry an application's own request identity in
+/// another extension or header.
 pub async fn operational_http(request: Request, next: Next) -> Response {
     operational_http_inner(request, next, QuotaRecording::Disabled).await
 }
