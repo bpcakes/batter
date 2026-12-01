@@ -195,11 +195,33 @@ async fn setup_still_pending_at_a_stop_never_asks_the_decision() {
     assert_eq!(invoked.load(Ordering::SeqCst), 0, "asked during setup");
 }
 
+/// Cancellation that arrives inside the very poll in which setup succeeds is
+/// still seen before the decision is invoked: the setup wait reads the gate
+/// again after its result.
+#[tokio::test(start_paused = true)]
+async fn cancellation_inside_a_successful_setup_poll_never_asks_the_decision() {
+    let (connection, peer) = idle().await;
+    let invoked = AtomicUsize::new(0);
+    let cancel = AtomicBool::new(false);
+    // Ready in its first poll, which also cancels.
+    let cancelling_success = async {
+        cancel.store(true, Ordering::SeqCst);
+        Ok(connection)
+    };
+    let outcome = after(cancelling_success, CONNECT, &cancel, &invoked).await;
+    assert_eq!(outcome.label(), "not_asked.cancelled", "{outcome:?}");
+    assert_eq!(
+        invoked.load(Ordering::SeqCst),
+        0,
+        "asked after cancellation"
+    );
+    assert!(written(peer).await.is_empty(), "wrote");
+}
+
 /// A cancellation that arrives while the stop sources are polled still ends
 /// the exchange in that poll, because the gate is read after them. The
-/// cancellation future, polled last, sets the gate's flag as it is polled, as
-/// a token cancelled on another thread at that moment would, so only a gate
-/// read after both polls sees it.
+/// cancellation future here sets the gate's flag as it is polled, as a token
+/// cancelled on another thread at that moment would.
 #[tokio::test(start_paused = true)]
 async fn a_cancellation_arriving_while_the_stops_are_polled_ends_that_poll() {
     let cancel = AtomicBool::new(false);
@@ -387,4 +409,5 @@ async fn starve() {
 
 mod answered;
 mod budget;
+mod order;
 mod teardown;

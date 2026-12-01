@@ -54,3 +54,45 @@ async fn a_decision_already_answered_is_handed_off_with_one_unit_of_budget() {
         String::from_utf8_lossy(&received)
     );
 }
+
+/// A poll that comes with no budget left defers the decision without
+/// stranding the exchange: the task is woken for another poll, although the
+/// idle connection is quiet, the decision is not polled and the timer is far
+/// away. The idle read and the deferral's `poll_proceed` both register that
+/// wake when the budget is spent.
+#[tokio::test(start_paused = true)]
+async fn a_poll_without_budget_defers_and_arranges_the_next_poll() {
+    let cancel = AtomicBool::new(false);
+    let gate = gate(&cancel);
+    let (connection, _peer) = idle().await;
+    let timer = sleep_until(gate.deadline);
+    let cancelled = cancellation(&cancel);
+    tokio::pin!(timer, cancelled);
+    let exchange = decide_on(
+        connection,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        |_| ((), ready(Choice::Allow(GRANT))),
+    );
+    tokio::pin!(exchange);
+    let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let before = super::super::HANDOFFS.with(std::cell::Cell::get);
+    starve().await;
+    let first = exchange.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(first.is_pending(), "asked without budget");
+    assert_eq!(
+        super::super::HANDOFFS.with(std::cell::Cell::get),
+        before,
+        "handed off without budget"
+    );
+    // The scheduler wakes deferred wakers when this task yields.
+    tokio::task::yield_now().await;
+    assert!(
+        wakes.0.load(Ordering::SeqCst) > 0,
+        "the deferring poll arranged no next poll"
+    );
+}

@@ -247,7 +247,7 @@ timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
    decision is asked as usual. A completed decision is always reported, even
    when a stop is ready in the same poll. A decision still pending at
    cancellation or the exchange deadline is dropped; while it is pending,
-   the timer and then the cancellation future are polled so that another poll is
+   the cancellation future and then the timer are polled so that another poll is
    arranged, and then cancellation and the clock are read directly, so a
    decision that spends the budget cannot hide an elapsed timer and a stop
    that arrives while they are polled still ends that poll. With the

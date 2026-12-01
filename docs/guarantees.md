@@ -515,7 +515,7 @@ read can look. Once cancellation or the deadline is ready no handoff can
 follow, so the decision is asked as usual and a ready verdict is still
 reported. While the decision is pending, cancellation and then the clock are
 read directly through the gate, so a decision that spends the budget cannot
-hide an elapsed deadline. The timer and then the cancellation future are
+hide an elapsed deadline. The cancellation future and then the timer are
 polled first only so that another poll is arranged, and the gate read after them
 decides, so a stop that arrives while they are polled still ends the exchange
 in the same poll. Tokio's budget, timer and readiness mechanics behind these
@@ -624,12 +624,15 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   reading after its HTTP answer until the client closes, and checks the whole
   stream as one ClientHello followed by nothing but TLS alerts. It also checks
   that neither the request target nor `HTTP/1.1` appears anywhere in that
-  stream, as do the two stalled-handshake tests beside it. A client that wrote
+  stream, nor in its handshake payload as the peer reassembles it, as do the
+  two stalled-handshake tests beside it. A client that wrote
   `POST ` after the failed handshake passed the earlier first-read check and
   fails this one. Checker tests reject the following:
   - a fragment after the hello or after an alert;
   - a well-framed hello whose body carries the target or `HTTP/1.1`, which
-    framing alone accepts.
+    framing alone accepts;
+  - a target split across two handshake records, which the raw stream
+    interrupts with a record header.
 - `clones_open_independent_connections` and
   `a_closed_previous_connection_is_never_reused` check fresh connections.
 - The private `send/buffer/tests.rs` and `send/body_storage_tests.rs` observe
@@ -678,7 +681,12 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   sources are polled ends that poll. Cancellation and the deadline each wake an
   exchange parked on a decision that registers no waker, and a cancellation
   that arrives while the stop sources are polled ends the exchange in the same
-  poll. With the task's budget spent before the verdict's poll, a delivered
+  poll, also when it arrives during the timer's poll, after the cancellation
+  future's. One poll of a pending decision touches the idle connection, the
+  decision, the cancellation future and the timer in that order. The timer's
+  poll is observed through a waker that the timer drops when the exchange's poll
+  registers its own. Cancellation that arrives inside the setup poll that
+  returns the connection is still `NotAsked` without invoking the decision. With the task's budget spent before the verdict's poll, a delivered
   peer close is still read first and the allowed request is
   `AllowedUnsent(ConnectionEnded)`, as with budget, also when the idle read
   itself spends the budget on records ahead of the close; once the end has
@@ -695,7 +703,7 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   holds. Every exit, by handoff, refusal, deadline, late allow or drop, ends
   the scope before it destroys the decision future; cleanup that outlasts
   the deadline runs after the handoff. Removing the gate read after the stop sources, the polls of the
-  timer or the cancellation future, reading the gate before the last of
+  cancellation future or the timer, reading the gate before the last of
   those polls, the budget deferral, its gate condition,
   its Running condition or its place after the idle read, the setup wait's
   direct reads or their order, binding the scope before the decision, ending

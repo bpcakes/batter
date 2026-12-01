@@ -143,6 +143,36 @@ fn the_marker_check_rejects_a_request_inside_a_well_framed_hello() {
     }
 }
 
+/// A ClientHello message split across two handshake records at `cut` bytes
+/// into the message.
+fn hello_split_at(body: &[u8], cut: usize) -> Vec<u8> {
+    let length = u8::try_from(body.len()).expect("a short body");
+    let message = [&[1, 0, 0, length][..], body].concat();
+    let (head, tail) = message.split_at(cut);
+    let record = |payload: &[u8]| {
+        let length = u8::try_from(payload.len()).expect("a short record");
+        [&[22, 3, 1, 0, length][..], payload].concat()
+    };
+    [record(head), record(tail)].concat()
+}
+
+/// The marker check also searches the handshake payload as the peer
+/// reassembles it: a marker split across two handshake records, which the raw
+/// stream interrupts with a record header, is still rejected.
+#[test]
+fn the_marker_check_rejects_a_marker_split_across_handshake_records() {
+    let marker = b"POST /v1/effects";
+    // The four-byte message header, then "POST /v1" in the first record.
+    let split = hello_split_at(marker, 4 + 8);
+    assert_client_hello_only(&split);
+    assert!(
+        !String::from_utf8_lossy(&split).contains(TARGET),
+        "the raw stream holds the marker whole, so this is no split"
+    );
+    let checked = std::panic::catch_unwind(|| assert_no_request_markers(&split, TARGET));
+    assert!(checked.is_err(), "accepted a marker split across records");
+}
+
 /// The failed-handshake check accepts one ClientHello, whole or split across
 /// records, followed by nothing or by whole alerts, and rejects a request
 /// fragment after the hello or after an alert, another record type, an alert

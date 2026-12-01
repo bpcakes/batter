@@ -197,7 +197,7 @@ where
 /// `poll_proceed`, which spends no budget, so the next poll's read can look.
 /// Once the gate has stopped no handoff can follow, so the decision is asked
 /// as usual. A completed decision wins over a stop that is ready in the same
-/// poll. While it is pending, the timer and then the cancellation future are
+/// poll. While it is pending, the cancellation future and then the timer are
 /// polled so that another poll is arranged, and then the stops are read
 /// through the gate, cancellation first, which decides. Which ends Tokio's
 /// read returns, and how the next poll is arranged, is recorded in
@@ -232,14 +232,13 @@ where
         if let Poll::Ready(verdict) = decision.as_mut().poll(cx) {
             return Poll::Ready(Asked::Decided(verdict));
         }
-        // The decision is pending. Both stop sources are polled only so that
-        // another poll is arranged; the gate read after them is what decides,
-        // cancellation first, because a timer with no budget reports pending
-        // even after its deadline, and a stop can arrive while they are
-        // polled. Their order carries no precedence; the timer goes first so
-        // that a stop arriving in either poll comes before the gate read.
-        let _ = timer.as_mut().poll(cx);
+        // The decision is pending. Both stop sources are polled, cancellation
+        // and then the timer, only so that another poll is arranged; the gate
+        // read after both is what decides, cancellation first, because a
+        // timer with no budget reports pending even after its deadline, and a
+        // stop can arrive while either is polled.
         let _ = cancelled.as_mut().poll(cx);
+        let _ = timer.as_mut().poll(cx);
         match gate.stopped() {
             Some(reason) => Poll::Ready(Asked::Interrupted(reason)),
             None => Poll::Pending,

@@ -5,15 +5,42 @@
 const HANDSHAKE: u8 = 22;
 
 /// Assert that neither `target` nor an HTTP version appears anywhere in a TLS
-/// connection's captured stream. Record framing alone accepts a well-framed
-/// handshake that carries them, so every whole-stream TLS check pairs the two.
+/// connection's captured stream, nor in its handshake payload as the peer
+/// reassembles it, where a marker split across two records is contiguous.
+/// Record framing alone accepts a well-framed handshake that carries them, so
+/// every whole-stream TLS check pairs the two.
 pub fn assert_no_request_markers(bytes: &[u8], target: &str) {
-    let text = String::from_utf8_lossy(bytes);
-    assert!(
-        !text.contains("HTTP/1.1") && !text.contains(target),
-        "request markers in the TLS stream"
-    );
+    for (place, searched) in [
+        ("stream", bytes.to_vec()),
+        ("handshake payload", handshake_payload(bytes)),
+    ] {
+        let text = String::from_utf8_lossy(&searched);
+        assert!(
+            !text.contains("HTTP/1.1") && !text.contains(target),
+            "request markers in the TLS {place}"
+        );
+    }
 }
+
+/// The payloads of the handshake records at the start of `bytes`, joined in
+/// order. Parsing stops at the first incomplete record, whose bytes the raw
+/// search still covers.
+fn handshake_payload(bytes: &[u8]) -> Vec<u8> {
+    let mut rest = bytes;
+    let mut payload = Vec::new();
+    while let [kind, _, _, high, low, body @ ..] = rest {
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        let Some(record) = body.get(..length) else {
+            break;
+        };
+        if *kind == HANDSHAKE {
+            payload.extend_from_slice(record);
+        }
+        rest = &body[length..];
+    }
+    payload
+}
+
 const ALERT: u8 = 21;
 const CLIENT_HELLO: u8 = 1;
 
