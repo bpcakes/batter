@@ -82,6 +82,18 @@ type Transcripts = Arc<Mutex<Vec<Transcript>>>;
 struct Gates {
     release: Arc<Notify>,
     replied: Arc<Notify>,
+    reply: Arc<Mutex<Reply>>,
+}
+
+/// What became of the replies a conversation held until its release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reply {
+    /// Still held, or not yet reported since the last check.
+    Held,
+    /// Every held reply reached the socket.
+    Complete,
+    /// The write failed: the client was gone or the socket broke.
+    Failed,
 }
 
 pub struct Peer {
@@ -99,6 +111,7 @@ impl Peer {
         let gates = Gates {
             release: Arc::new(Notify::new()),
             replied: Arc::new(Notify::new()),
+            reply: Arc::new(Mutex::new(Reply::Held)),
         };
         let (log, shared) = (transcripts.clone(), gates.clone());
         let accept = tokio::spawn(async move {
@@ -164,11 +177,19 @@ impl Peer {
         self.gates.release.notify_one();
     }
 
-    /// Wait until a released conversation has written its held replies.
+    /// Wait until a released conversation has written its held replies, and
+    /// require that every byte reached the socket: a failed write must not
+    /// pass for the response the test then races against.
     pub async fn replied(&self) {
         tokio::time::timeout(OBSERVE, self.gates.replied.notified())
             .await
             .expect("peer flushed the held replies");
+        let reply = std::mem::replace(&mut *self.gates.reply.lock().unwrap(), Reply::Held);
+        assert_eq!(
+            reply,
+            Reply::Complete,
+            "the held replies reached the socket"
+        );
     }
 
     async fn until(&self, done: impl Fn(&[Transcript]) -> bool) {
@@ -244,9 +265,13 @@ impl Connection {
                 Flush::Now => {}
                 Flush::AfterRelease => self.gates.release.notified().await,
             }
-            let _ = socket.write_all(&out).await;
+            let written = socket.write_all(&out).await;
             out.clear();
             if matches!(flush, Flush::AfterRelease) {
+                *self.gates.reply.lock().unwrap() = match written {
+                    Ok(()) => Reply::Complete,
+                    Err(_) => Reply::Failed,
+                };
                 self.gates.replied.notify_one();
             }
         }

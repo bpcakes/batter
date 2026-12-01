@@ -34,27 +34,50 @@
 //! database runs only the live suite, and no case alters another's objects.
 //!
 //! Every statement waits for responses still pending from an earlier one, so a
-//! late error is never mistaken for the next statement's.
+//! late error is never mistaken for the next statement's; such an error is
+//! kept, with the attempt that gave up on it or with the statement that found
+//! it, rather than dropped.
 use super::support::{Result, bounded, combine};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 /// Run `sql` on the observer within the shared bound, once nothing an earlier
-/// statement left pending remains.
+/// statement left pending remains. A late error found while waiting belongs to
+/// that earlier statement; it is kept in this result, and `sql` still runs.
 pub(super) async fn run(observer: &mut PgConnection, sql: String) -> Result {
-    settle(observer).await?;
-    bounded(sqlx::raw_sql(AssertSqlSafe(sql)).execute(observer))
+    let drained = settle(observer).await?;
+    let ran = bounded(sqlx::raw_sql(AssertSqlSafe(sql)).execute(observer))
         .await
-        .and_then(|result| result.map(|_| ()).map_err(Into::into))
+        .and_then(|result| result.map(|_| ()).map_err(Into::into));
+    combine(drained.into_result(), ran)
+}
+
+/// What waiting for the observer's pending responses found.
+enum Drained {
+    /// Nothing was pending, or the pending response ended without error.
+    Clean,
+    /// An earlier statement failed on the server after its caller gave up on
+    /// it; this is that statement's own error.
+    Failed(sqlx::Error),
+}
+
+impl Drained {
+    fn into_result(self) -> Result {
+        match self {
+            Self::Clean => Ok(()),
+            Self::Failed(error) => Err(error.into()),
+        }
+    }
 }
 
 /// Wait within the shared bound until every response still pending on the
 /// observer has arrived, so an earlier statement's transaction has ended.
-/// SQLx's ping sends Sync and drains those responses first; a database error
-/// it returns is that earlier statement's own outcome, already reported by the
-/// call that gave up on it.
-async fn settle(observer: &mut PgConnection) -> Result {
+/// SQLx's ping sends Sync and drains those responses first, returning a
+/// pending ErrorResponse as a database error: that is the earlier statement's
+/// own outcome, which the caller keeps.
+async fn settle(observer: &mut PgConnection) -> Result<Drained> {
     match bounded(observer.ping()).await? {
-        Ok(()) | Err(sqlx::Error::Database(_)) => Ok(()),
+        Ok(()) => Ok(Drained::Clean),
+        Err(error @ sqlx::Error::Database(_)) => Ok(Drained::Failed(error)),
         Err(error) => Err(error.into()),
     }
 }
@@ -293,7 +316,20 @@ impl Created {
             });
             return created;
         }
-        // The CREATE may have committed after the bound gave up on it.
+        // The CREATE may have committed, or failed, after the bound gave up
+        // on it: wait for its response, whose late error is this attempt's.
+        // If even that wait fails, the outcome is unknown.
+        let created = match settle(observer).await {
+            Ok(drained) => combine(created, drained.into_result()),
+            Err(error) => {
+                self.attempts.push(Attempt {
+                    object,
+                    nonce,
+                    state: State::Unresolved,
+                });
+                return combine(created, Err(error));
+            }
+        };
         let (state, checked) = match carrier(observer, kind, &nonce).await {
             Ok(Carrier::Exists) => (State::Owned, Ok(())),
             Ok(Carrier::Absent) => return created,
@@ -324,6 +360,18 @@ impl Created {
                 continue;
             };
             outcome = combine(outcome, Err(error));
+            // A removal that failed on the server after the bound gave up on it
+            // reports that late error too. If even the wait fails, the outcome
+            // is unknown.
+            match settle(observer).await {
+                Ok(drained) => outcome = combine(outcome, drained.into_result()),
+                Err(wait) => {
+                    outcome = combine(outcome, Err(wait));
+                    attempt.state = State::Unresolved;
+                    retained.push(attempt);
+                    continue;
+                }
+            }
             match carrier(observer, attempt.object.kind, &attempt.nonce).await {
                 // Gone: the removal took effect late, or the CREATE never
                 // committed. The error is kept all the same.
@@ -349,7 +397,9 @@ impl Created {
 /// pending on the observer has arrived, so an earlier attempt's transaction
 /// has ended.
 async fn carrier(observer: &mut PgConnection, kind: Kind, nonce: &str) -> Result<Carrier> {
-    settle(observer).await?;
+    // Callers collect the late error first, so nothing should be pending; a
+    // late error found anyway fails the check rather than vanish.
+    settle(observer).await?.into_result()?;
     let check = format!("SELECT {} IS NOT NULL", carrier_of(kind.catalog(), nonce));
     let exists: bool =
         bounded(sqlx::query_scalar(AssertSqlSafe(check)).fetch_one(&mut *observer)).await??;

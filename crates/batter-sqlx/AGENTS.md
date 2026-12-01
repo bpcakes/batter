@@ -68,7 +68,8 @@ PostgreSQL 18 is the minimum supported server.
   verifies its identity and its recorded drop set and drops it with RESTRICT.
   A replacement that took a name the case used and a separately created object
   attached to the carrier are never dropped. A removal's error is always kept,
-  even when the drop took effect late. The guarantee covers objects with their
+  even when the drop took effect late, and a server error that arrives after a
+  local timeout is kept with the attempt or statement that drains it. The guarantee covers objects with their
   own identity; parts and properties of a case's own objects (columns, enum
   labels, privileges, comments, options) go with them. Never drop by name.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed

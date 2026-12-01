@@ -5,10 +5,33 @@
 use super::{
     decision_objects::{Created, Kind, Object, run},
     fixture,
-    support::{Result, bounded, combine, require},
+    support::{Result, bounded, combine, require, retained},
 };
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, PgConnection};
 use std::time::Duration;
+
+/// Wait within the shared bound until the backend `pid` waits for a lock on
+/// the relation `oid`.
+async fn lock_awaited(session: &mut PgConnection, oid: i64, pid: i32) -> Result {
+    let waiting = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                   WHERE locktype = 'relation' AND relation = $1::bigint::oid \
+                   AND pid = $2 AND NOT granted)";
+    bounded(async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(waiting)
+                .bind(oid)
+                .bind(pid)
+                .fetch_one(&mut *session)
+                .await?;
+            if blocked {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+    .map_err(Into::into)
+}
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
@@ -54,9 +77,12 @@ async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result 
         let object = Object::new(Kind::Table, &failed);
         let failing = "(marker text); SELECT pg_sleep(2.5); SELECT 1 / 0";
         let rolled_back = created.create(&mut fixture.observer, object, failing).await;
+        let causes = rolled_back.as_ref().err().map(retained).unwrap_or_default();
         require!(
-            rolled_back.is_err() && created.is_empty(),
-            "a CREATE rolled back after the bound is not owned"
+            created.is_empty()
+                && causes.iter().any(|cause| cause == "22012")
+                && causes.iter().any(|cause| cause.contains("two-second budget")),
+            "a CREATE rolled back after the bound is not owned, and its timeout and late error are kept"
         )?;
         // Still running after the proof's bound too, then rolled back: it stays
         // recorded, and its late error is not the next statement's.
@@ -261,18 +287,33 @@ async fn decision_fixtures_refuse_an_attachment_committed_while_teardown_waits()
         run(&mut fixture.observer, repeatable.to_owned()).await?;
         // Another session locks the table, attaches the sequence to it and
         // commits only while the removal waits for that lock.
+        let pid: i32 =
+            bounded(sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut fixture.observer))
+                .await??;
+        let oid: i64 = bounded(
+            sqlx::query_scalar("SELECT $1::regclass::oid::bigint")
+                .bind(&table)
+                .fetch_one(&mut fixture.observer),
+        )
+        .await??;
         let mut holder = bounded(fixture.pool.acquire()).await??.detach();
         let attach = format!(
             "BEGIN; LOCK TABLE {table} IN ACCESS SHARE MODE; \
              ALTER SEQUENCE {sequence} OWNED BY {table}.marker"
         );
         bounded(sqlx::raw_sql(AssertSqlSafe(attach)).execute(&mut holder)).await??;
+        // Commit only once the removal waits for the table lock, so its
+        // transaction has begun before the attachment is visible.
         let commit = async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            bounded(sqlx::raw_sql("COMMIT").execute(&mut holder)).await
+            lock_awaited(&mut holder, oid, pid).await?;
+            bounded(sqlx::raw_sql("COMMIT").execute(&mut holder))
+                .await?
+                .map(|_| ())
+                .map_err(Into::into)
         };
-        let (refused, committed) = tokio::join!(created.remove(&mut fixture.observer), commit);
-        committed??;
+        let (refused, committed): (Result, Result) =
+            tokio::join!(created.remove(&mut fixture.observer), commit);
+        committed?;
         drop(holder);
         let kept: bool = bounded(
             sqlx::query_scalar(
@@ -283,8 +324,10 @@ async fn decision_fixtures_refuse_an_attachment_committed_while_teardown_waits()
             .fetch_one(&mut fixture.observer),
         )
         .await??;
+        let causes = refused.as_ref().err().map(retained).unwrap_or_default();
+        let refusal = "dropping it would also remove objects the case did not create";
         require!(
-            refused.is_err() && created.owns(&table) && kept,
+            created.owns(&table) && kept && causes.iter().any(|cause| cause == refusal),
             "an attachment committed while teardown waits makes it refuse"
         )?;
         Ok(())

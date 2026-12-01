@@ -8,6 +8,7 @@ macro_rules! require {
     }};
 }
 use batter_core::BoxError;
+use batter_test_support::TestFailure;
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use std::{future::Future, time::Duration};
 use tokio::time::{Instant, timeout};
@@ -159,6 +160,43 @@ impl Fixture {
 pub fn combine(body: Result, cleanup: Result) -> Result {
     batter_test_support::finish(body.map_err(Cause), cleanup.map_err(Cause))
         .map_err(|error| Box::new(error) as BoxError)
+}
+
+/// What a live test error keeps, through both branches of every combination:
+/// each database error's SQLSTATE and message, and each test-owned message.
+#[allow(
+    dead_code,
+    reason = "shared support; only the atomic fixture cases inspect kept causes"
+)]
+pub fn retained(error: &BoxError) -> Vec<String> {
+    let mut causes = Vec::new();
+    collect(error.as_ref(), &mut causes);
+    causes
+}
+
+#[allow(
+    dead_code,
+    reason = "shared support; only the atomic fixture cases inspect kept causes"
+)]
+fn collect(error: &(dyn std::error::Error + 'static), causes: &mut Vec<String>) {
+    if let Some(failure) = error.downcast_ref::<TestFailure<Cause, Cause>>() {
+        match failure {
+            TestFailure::Body(cause) | TestFailure::Cleanup(cause) => collect(&*cause.0, causes),
+            TestFailure::Both { body, cleanup } => {
+                collect(&*body.0, causes);
+                collect(&*cleanup.0, causes);
+            }
+        }
+    } else if let Some(native) = error.downcast_ref::<sqlx::Error>() {
+        if let Some(database) = native.as_database_error() {
+            causes.extend(database.code().map(|code| code.into_owned()));
+            causes.push(database.message().to_owned());
+        }
+    } else if let Some(local) = error.downcast_ref::<std::io::Error>() {
+        causes.push(local.to_string());
+    } else if let Some(source) = error.source() {
+        collect(source, causes);
+    }
 }
 
 struct Cause(BoxError);
