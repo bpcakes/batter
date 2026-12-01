@@ -20,8 +20,10 @@ contracts, capability facts and validation history.
   followed by that probe on the same session: a continuity `SELECT`; after an
   original reading while the runner still holds its savepoint, `ROLLBACK TO
   SAVEPOINT` on it to confirm that it still exists, which ends the probe; after
-  a failed reading, `ROLLBACK TO SAVEPOINT` to make the block readable, a
-  second `SELECT` and, if either fails, a `ROLLBACK`; none of these can commit. It
+  a failed reading while the savepoint is still held, `ROLLBACK TO SAVEPOINT`
+  to make the block readable, a second `SELECT` and, if either fails, a
+  `ROLLBACK`; after recovery has released the savepoint, a failed reading is
+  followed directly by `ROLLBACK`; none of these can commit. It
   leaves the outcome never-submitted only when a continuity reading identifies
   the original transaction by its XID, isolation and access mode, together
   with a successful rollback to the savepoint the runner still held, or when a

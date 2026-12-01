@@ -41,8 +41,10 @@ After body SQL, a native failure of validation or savepoint recovery is first
 followed by a continuity probe of the same session: a `SELECT`; after an
 original reading while the runner still holds its savepoint, `ROLLBACK TO
 SAVEPOINT` on it to confirm that it still exists, which ends the probe; after a
-failed reading, `ROLLBACK TO SAVEPOINT` to make the block readable and a second
-`SELECT`, then `ROLLBACK` if either fails. It stays never-submitted only when a
+failed reading while the savepoint is still held, `ROLLBACK TO SAVEPOINT` to
+make the block readable and a second `SELECT`, then `ROLLBACK` if either
+fails; after recovery has released the savepoint, a failed reading is followed
+directly by `ROLLBACK`. It stays never-submitted only when a
 continuity reading identifies the original transaction, together with a
 successful rollback to the savepoint the runner still held, or a probe
 statement fails with an `sqlx::Error::Io` whose kind shows the connection is

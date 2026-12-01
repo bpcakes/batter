@@ -496,8 +496,12 @@ attempt committed, whose advertised path is followed back to that command)
 cover the downstream outcomes. Session ends are
 real `pg_terminate_backend` calls; no wire-level loss of a `COMMIT`
 acknowledgement is emulated by these cases. Compile-fail doctest error codes
-are not checked by stable rustdoc; they were checked once on the pinned
-compiler with nightly behavior enabled for rustdoc only.
+are not checked by stable rustdoc. `RUSTC_BOOTSTRAP=1 cargo test -p batter-sqlx
+--all-features --locked --doc` on the pinned rustc 1.100.0 enforces them (a
+doctest whose stated code is wrong fails in that mode), and every compile-fail
+doctest of this change passes it, including the never-submitted evidence's
+`E0451`, `E0277` and `E0308` and the low-level `E0603` and `E0277`; each run is
+recorded on the owning Bead. No CI job runs that mode.
 
 ## Enqueue-intent reconciliation
 
