@@ -84,6 +84,7 @@ TARGETS = {
         "lost_session_before_commit_never_submits_through_every_runner",
         "observed_transaction_change_outranks_profile_drift",
         "active_access_change_outranks_profile_drift",
+        "validation_failure_after_released_recovery_never_submits",
         "rerun_runs_once_after_a_lost_session_and_keeps_first_evidence",
         "rerun_outcome_is_final_after_a_second_lost_session",
         "rerun_never_follows_rejection_unconfirmed_commit_or_transaction_change",

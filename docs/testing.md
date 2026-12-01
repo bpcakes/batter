@@ -424,10 +424,14 @@ change, and drive the rerun orchestration with scripted attempts: no rerun
 after success, rejection, begin failure, interruption, uncertainty, a body
 rejection or an ended budget, exactly one rerun otherwise, and no third
 attempt. The ignored `atomic_live` cases `commit_submission` and `rerun` end
-real sessions before `COMMIT` through all twelve runners, check that a
-transaction change outranks profile drift, and exercise each rerun rule against
-PostgreSQL, including a body that commits on its own and then fails, which runs
-once. The `recovery_probe` cases cover the continuity probe after a native
+real sessions before `COMMIT` through all twelve runners and check that a
+transaction change outranks profile drift. The live `rerun` and `rerun_rules`
+cases exercise against PostgreSQL the rules that need a real session: one
+rerun after a lost first session, and no rerun after a rejection, an
+unconfirmed commit, observed transaction control (a body that commits on its
+own and then fails runs once), a second lost session or an ended budget. A
+successful first attempt and a first-attempt `Begin` failure are covered only
+by the offline driver in `atomic_rerun/tests.rs`. The `recovery_probe` cases cover the continuity probe after a native
 failure that follows body SQL: a body `COMMIT` before an error or a swallowed
 failure stays uncertain with its rows visible, a swallowed failure without
 transaction control stays never-submitted, a runner savepoint released with the
@@ -467,9 +471,16 @@ schema and tears the fixture down. The `profile_batch` case
 three declared settings and requires one header row with the session facts and
 one detail row per setting, in declaration order, that repeats no fact. The
 `commit_submission` case `active_access_change_outranks_profile_drift` turns the
-body's transaction read-only and drifts a declared setting in one statement:
-the reading still finds the original XID, and the outcome is `ScopeLost` with
-`TransactionAccessChanged` retained. Offline tests in
+body's transaction read-only and, in the same statement, either drifts a
+declared setting or switches `client_encoding` to `LATIN1` so a declared
+`café` no longer decodes: the reading still finds the original XID, and the
+outcome is `ScopeLost` with `TransactionAccessChanged` retained in both. The
+case `validation_failure_after_released_recovery_never_submits` has another
+session drop a declared schema the body never uses while an operation runs;
+the operation rejects, recovery rolls back to and releases its savepoint, and
+the identifying validation then fails on the missing schema in the still
+original transaction: the outcome is `CommitNotSubmitted` with the operation's
+`Recovery` error, the shared native cause and no committed row. Offline tests in
 `profile/validation/tests.rs` check that the profiled reading has no parameter,
 no unqualified type or operator, escape-string literals for declared names and
 only the functions its bound form called, and that rendering fills each

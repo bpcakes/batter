@@ -110,8 +110,9 @@ impl PgRerunAuthorization {
 /// ```
 #[must_use]
 pub enum PgRerunOutcome<T, E> {
-    /// One attempt ran and its outcome is final: it committed, rejected, began
-    /// no transaction, was interrupted or ended uncertain; or it ended
+    /// One attempt ran and its outcome is final: it committed, rejected,
+    /// failed its setup before the body ran (`BEGIN` may already have run),
+    /// was interrupted or ended uncertain; or it ended
     /// [`PgAtomicError::CommitNotSubmitted`] with the body's rejection
     /// (`Err(PgScopeError::Application(..))`), or with the operation context
     /// cancelled or expired.
@@ -219,18 +220,21 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 /// ```no_run
 /// use batter_sqlx::{PgRerunAuthorization, PgRerunOutcome, run_atomic_profiled_rerun_in};
 /// # async fn example(database: &batter_sqlx::PgProfiledPool,
-/// # context: &batter_core::operation::OperationContext) {
+/// # context: &batter_core::operation::OperationContext, event_id: i64) {
 /// let outcome = run_atomic_profiled_rerun_in(
 ///     database,
 ///     context,
 ///     "audit.append",
-///     // The body only inserts through its scope: no transaction control,
-///     // no external effect, and no use of a first attempt's output.
+///     // The body only inserts through its scope, with a caller-chosen key into
+///     // a table whose `id` is a plain bigint without a sequence default: no
+///     // transaction control, no nontransactional or external effect, and no
+///     // use of a first attempt's output.
 ///     PgRerunAuthorization::transaction_scoped_body(),
 ///     async |scope| {
-///         scope.fetch_one(sqlx::query_scalar::<_, i64>(
-///             "INSERT INTO audit_events DEFAULT VALUES RETURNING id",
-///         )).await
+///         scope.fetch_one(
+///             sqlx::query_scalar::<_, i64>("INSERT INTO audit_events (id) VALUES ($1) RETURNING id")
+///                 .bind(event_id),
+///         ).await
 ///     },
 /// ).await;
 /// if let PgRerunOutcome::Rerun { first, .. } = &outcome {

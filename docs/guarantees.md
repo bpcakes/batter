@@ -1802,9 +1802,10 @@ every other outcome ended without one, including `Rejected`,
 `Uncertain(RollbackUnconfirmed)` and `Uncertain(ScopeLost)`. A session lost
 at completion, while the runner still held its owner, therefore ends as
 `CommitNotSubmitted` when the body returned `Ok` and as `RollbackUnconfirmed`
-when it rejected: the runner was then completing by rollback, and neither the
-validation before `ROLLBACK` nor `ROLLBACK` itself was acknowledged, so
-`ROLLBACK` may never have been submitted. A scope that already lost its owner
+when it rejected: the runner was then completing by rollback, and either the
+validation before `ROLLBACK` failed, so `ROLLBACK` was never submitted, or it
+succeeded and the submitted `ROLLBACK` was not acknowledged. The variant does
+not say which. A scope that already lost its owner
 during the body is classified by that loss whatever the body returned, so a
 rejection then arrives inside `CommitNotSubmitted` or `ScopeLost`.
 `PgAtomicError::CommitNotSubmitted` is returned when the runner retired its
@@ -1888,7 +1889,10 @@ the probe could read that session. Positive
 evidence of a change (`TransactionBoundaryLost`, `TransactionIsolationChanged`,
 `TransactionAccessChanged`) stays uncertain as `ScopeLost` wherever it is
 found, including in the validation before `COMMIT`, and profiled validation
-checks continuity before profile drift. `CommitUnconfirmed` is constructed only
+checks continuity before profile drift: it decodes the transaction's XID,
+isolation and access mode on their own, and treats a profile value the session
+can no longer decode, after a body changed `client_encoding` for example, as
+drift. `CommitUnconfirmed` is constructed only
 after `COMMIT` was handed to the connection; any failure from then on, a server
 error answering it included, leaves the commit unconfirmed. An interrupted or
 dropped runner future returns no outcome at all, never `CommitNotSubmitted`;

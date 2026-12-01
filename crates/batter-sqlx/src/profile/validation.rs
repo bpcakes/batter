@@ -4,7 +4,11 @@ use sqlx::{PgConnection, Row, postgres::PgRow};
 // All declared profile facts and atomic continuity come from one statement.
 // Arrays preserve declaration order and missing timeout rows remain explicit;
 // an empty custom-setting or schema result cannot make a partial check pass.
-struct Observation {
+// Only continuity is decoded as the statement's result: the profile facts are
+// decoded inside the profile verdict, so a value the session can no longer
+// decode (after a body changed `client_encoding`, say) is profile drift and
+// never hides a continuity change the same header shows.
+struct ProfileFacts {
     login: String,
     role: String,
     can_set_role: bool,
@@ -13,16 +17,12 @@ struct Observation {
     timeouts: Vec<Option<i64>>,
     // One value per detail row, in declaration order.
     settings: Vec<String>,
-    xid: Option<String>,
-    isolation: String,
-    read_only: String,
 }
 
-impl Observation {
+impl ProfileFacts {
     // The header row carries the session facts and no setting; each detail row
     // carries one declared setting, at its declared position, and no facts.
-    fn from_rows(rows: &[PgRow]) -> Result<Self, sqlx::Error> {
-        let (header, details) = rows.split_first().ok_or(sqlx::Error::RowNotFound)?;
+    fn from_rows(header: &PgRow, details: &[PgRow]) -> Result<Self, sqlx::Error> {
         let mut settings = Vec::with_capacity(details.len());
         for (index, row) in details.iter().enumerate() {
             let position: i64 = row.try_get("setting_position")?;
@@ -41,9 +41,6 @@ impl Observation {
             schemas: header.try_get("schemas")?,
             timeouts: header.try_get("timeouts")?,
             settings,
-            xid: header.try_get("xid")?,
-            isolation: header.try_get("isolation")?,
-            read_only: header.try_get("read_only")?,
         })
     }
 }
@@ -86,19 +83,25 @@ impl PgSessionProfile {
         let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
             .fetch_all(connection)
             .await?;
-        let observed = Observation::from_rows(&rows)?;
-        let profile = self.check(&observed, &timeout_values, &setting_values);
+        let (header, details) = rows.split_first().ok_or(sqlx::Error::RowNotFound)?;
+        // Continuity first: these three columns are ASCII in every client
+        // encoding, and nothing a profile value does can fail their decoding.
+        let xid = header.try_get("xid")?;
+        let isolation = header.try_get("isolation")?;
+        let read_only = header.try_get("read_only")?;
+        let profile = ProfileFacts::from_rows(header, details)
+            .and_then(|observed| self.check(&observed, &timeout_values, &setting_values));
         Ok(ProfiledContinuity {
-            xid: observed.xid,
-            isolation: observed.isolation,
-            read_only: observed.read_only,
+            xid,
+            isolation,
+            read_only,
             profile,
         })
     }
 
     fn check(
         &self,
-        observed: &Observation,
+        observed: &ProfileFacts,
         timeout_values: &[u32],
         setting_values: &[&str],
     ) -> Result<(), sqlx::Error> {

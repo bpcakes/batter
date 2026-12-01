@@ -169,7 +169,9 @@ contracts, capability facts and validation history.
   Profiled validation
   now reports an observed transaction change before profile drift seen in the
   same statement, so such a case is `ScopeLost` with `TransactionBoundaryLost`
-  instead of a native profile failure. Log text an operator may match:
+  (or the isolation or access variant) instead of a native profile failure,
+  including a declared value the session can no longer decode, for example
+  after the body changed `client_encoding`. Log text an operator may match:
   `PgAtomicError`'s fixed text for these cases changes from "PostgreSQL atomic
   workflow disposition unconfirmed" to "PostgreSQL atomic workflow ended
   before COMMIT was submitted", and a low-level commit whose validation fails

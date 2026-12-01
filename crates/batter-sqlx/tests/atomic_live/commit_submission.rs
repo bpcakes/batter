@@ -368,53 +368,169 @@ async fn observed_transaction_change_outranks_profile_drift() -> Result {
     fixture.finish(support::combine(body, cleanup)).await
 }
 
-// A body can make its transaction read-only mid-way. With a declared setting
-// drifted in the same statement, the reading still finds the original XID, so
-// only the access-mode comparison tells the change apart, and it must outrank
-// the drift: uncertain, with the access change retained.
+// How a body drifts its profile in the statement that turns its transaction
+// read-only.
+#[derive(Clone, Copy, Debug)]
+enum Drift {
+    // A declared setting changes.
+    Setting,
+    // client_encoding changes, so a declared non-ASCII value no longer decodes
+    // as UTF-8 while the continuity columns still do.
+    Undecodable,
+}
+
+// A body can make its transaction read-only mid-way. With the profile drifted
+// in the same statement, the reading still finds the original XID, so only the
+// access-mode comparison tells the change apart, and it must outrank the
+// drift, an undecodable profile value included: uncertain, with the access
+// change retained.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn active_access_change_outranks_profile_drift() -> Result {
     let fixture = fixture().await?;
     let sessions = Sessions::new(&fixture.pool)?;
-    let read_only = "SET LOCAL transaction_read_only = on; SET LOCAL row_security = off";
+    let labelled = sessions.profile.clone().with_setting("app.label", "café")?;
     let body = unwound(async {
-        let mut received = None;
-        let error =
-            batter_sqlx::run_atomic_profiled(&fixture.pool, &sessions.profile, async |scope| {
+        for (drift, profile, statement) in [
+            (
+                Drift::Setting,
+                &sessions.profile,
+                "SET LOCAL transaction_read_only = on; SET LOCAL row_security = off",
+            ),
+            (
+                Drift::Undecodable,
+                &labelled,
+                "SET LOCAL transaction_read_only = on; SET LOCAL client_encoding = 'LATIN1'",
+            ),
+        ] {
+            let mut received = None;
+            let error = batter_sqlx::run_atomic_profiled(&fixture.pool, profile, async |scope| {
                 let failure = scope
                     .application(async |sql| {
-                        sqlx::raw_sql(read_only).execute(sql.executor()).await?;
+                        sqlx::raw_sql(statement).execute(sql.executor()).await?;
                         Ok::<_, sqlx::Error>(())
                     })
                     .await
                     .unwrap_err();
                 let PgScopeError::Terminal(PgScopeFailure::Transaction(cause)) = failure else {
-                    panic!("the access change is terminal");
+                    panic!("the access change is terminal ({drift:?})");
                 };
                 received = Some(cause);
                 Ok::<_, PgScopeError<sqlx::Error>>(6)
             })
             .await
             .unwrap_err();
-        let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
-            result: Ok(6),
-            cause: PgScopeLoss::Transaction(cause),
-        }) = error
-        else {
-            panic!("an access change stays uncertain, never not-submitted");
-        };
-        let received = received.ok_or("the body received the loss")?;
-        require!(
-            std::sync::Arc::ptr_eq(&cause, &received),
-            "the retained cause is the one the body received"
-        )?;
-        require!(
-            matches!(*cause, PgTransactionError::TransactionAccessChanged),
-            "the access change outranks the drift"
-        )
+            let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
+                result: Ok(6),
+                cause: PgScopeLoss::Transaction(cause),
+            }) = error
+            else {
+                panic!("an access change stays uncertain, never not-submitted ({drift:?})");
+            };
+            let received = received.ok_or("the body received the loss")?;
+            require!(
+                std::sync::Arc::ptr_eq(&cause, &received),
+                "the retained cause is the one the body received"
+            )?;
+            require!(
+                matches!(*cause, PgTransactionError::TransactionAccessChanged),
+                format!("the access change outranks the drift ({drift:?})")
+            )?;
+        }
+        Ok(())
     })
     .await;
     sessions.close().await;
     fixture.finish(body).await
+}
+
+// Recovery that rolls back to and releases its savepoint, and whose identifying
+// validation then fails natively, hands the probe a released savepoint: the
+// probe must not look for it again, and an original reading is then enough.
+// Here another session drops a declared schema the body never uses while the
+// operation runs; the operation rejects, recovery succeeds, and validation
+// finds the schema gone in the still-original transaction.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn validation_failure_after_released_recovery_never_submits() -> Result {
+    let mut fixture = fixture().await?;
+    let schema = format!("released_{}", fixture.key);
+    let table = format!("batter_released_{}", fixture.key);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {schema}; CREATE TABLE {table}(id integer)"
+    )))
+    .execute(&mut fixture.observer)
+    .await?;
+    let sessions = Sessions::new(&fixture.pool)?;
+    let login = fixture.pool.connect_options().get_username().to_owned();
+    let profile = PgSessionProfile::new(
+        &login,
+        &login,
+        vec!["public".into(), schema.clone()],
+        PgSessionTimeouts::disabled(),
+    )?;
+    let body = unwound(async {
+        let mut received = None;
+        let error = batter_sqlx::run_atomic_profiled(&fixture.pool, &profile, async |scope| {
+            let failure = scope
+                .application(async |sql| {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "INSERT INTO {table} VALUES (1)"
+                    )))
+                    .execute(sql.executor())
+                    .await?;
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema}")))
+                        .execute(&sessions.observer)
+                        .await?;
+                    Err::<(), _>(sqlx::Error::Protocol("rejected".into()))
+                })
+                .await
+                .unwrap_err();
+            let PgScopeError::Terminal(PgScopeFailure::Recovery {
+                application,
+                recovery,
+            }) = failure
+            else {
+                panic!("the failed identifying validation ends the scope");
+            };
+            assert!(
+                matches!(application, sqlx::Error::Protocol(_)),
+                "the operation's own rejection is retained"
+            );
+            received = Some(recovery);
+            Ok::<_, PgScopeError<sqlx::Error>>(8)
+        })
+        .await
+        .unwrap_err();
+        let PgAtomicError::CommitNotSubmitted(evidence) = error else {
+            panic!("an original reading after released recovery is never-submitted");
+        };
+        let PgScopeLoss::Transaction(cause) = evidence.cause() else {
+            panic!("the native validation failure is the cause");
+        };
+        let received = received.ok_or("the body received the loss")?;
+        require!(
+            std::sync::Arc::ptr_eq(cause, &received),
+            "the retained cause is the one the body received"
+        )?;
+        require!(
+            matches!(**cause, PgTransactionError::Query(_)),
+            "the profile check failed natively"
+        )?;
+        let rows: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&sessions.observer)
+                .await?;
+        require!(rows == 0, "nothing of the attempt committed")
+    })
+    .await;
+    sessions.close().await;
+    let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE {table}; DROP SCHEMA IF EXISTS {schema}"
+    )))
+    .execute(&mut fixture.observer)
+    .await
+    .map(|_| ())
+    .map_err(Into::into);
+    fixture.finish(support::combine(body, cleanup)).await
 }

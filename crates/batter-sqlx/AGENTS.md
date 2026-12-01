@@ -92,7 +92,9 @@ successful calls. A rejection acknowledges whole rollback before returning;
 caught rejections cannot regain SQL or commit authority. Explicit recoverable_sql
 retains operation recovery. Application savepoints may persist between fast calls.
 Observed boundary, isolation or access change remains uncertain wherever it is
-found, and profiled validation checks continuity before profile drift. After body
+found, and profiled validation checks continuity before profile drift: decode the
+continuity columns on their own and every profile fact inside the profile
+verdict, so a value that no longer decodes is drift, never a hidden change. After body
 SQL, every native failure is probed on the same session before it is classified:
 keep body SQL and every runner statement up to the identifying continuity
 reading (validation, savepoint release, savepoint recovery and the reading after
