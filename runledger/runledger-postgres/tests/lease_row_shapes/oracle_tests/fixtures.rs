@@ -97,6 +97,7 @@ pub(super) fn snapshot(queue: serde_json::Value, events: &str, sampled_at: &str)
         queue,
         attempts: vec![],
         events: serde_json::from_str(events).expect("fixture events"),
+        deferral_statement_at: None,
         sampled_at: sampled_at.parse().expect("valid fixture timestamp"),
     }
 }

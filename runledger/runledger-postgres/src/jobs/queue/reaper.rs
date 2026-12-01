@@ -236,16 +236,12 @@ async fn defer_failed_row(
     error: &Error,
 ) -> Result<()> {
     log_sanitized_deferred_row_error(identity, error);
-    // Defer the reaper's own retry schedule on `reap_deferred_until` without touching
-    // `lease_expires_at`. Extending `lease_expires_at` would restore the
-    // expired worker's write authority on live-lease checks (heartbeat,
-    // progress, completion) and extend any execution resource claim. Keeping
-    // `lease_expires_at` unchanged preserves fencing while preventing malformed
-    // or lock-contended rows from starving healthy leases or cleanup.
+    // Each deferral statement starts after lock preparation or row rollback.
+    // Grant the retry interval from that point, preserving worker expiry and
+    // the job schedule. The queue trigger owns updated_at (transaction time).
     sqlx::query!(
         "UPDATE job_queue
-         SET reap_deferred_until = now() + ($3::bigint * interval '1 millisecond'),
-             updated_at = now()
+         SET reap_deferred_until = statement_timestamp() + ($3::bigint * interval '1 millisecond')
          WHERE id = $1
            AND run_number = $2
            AND status = 'LEASED'",

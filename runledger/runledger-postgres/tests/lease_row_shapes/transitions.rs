@@ -11,7 +11,7 @@ use super::invoke::{
     CallOutcome, CapturedEvent, ClaimCall, ClaimRejection, DeferralCause, RELEASE_RETRY_DELAY_MS,
     ReapReceipt, ReapedDisposition,
 };
-use super::observe::{ReadBack, RowDelta, persisted_deadline};
+use super::observe::{Deadline, ReadBack, RowDelta, persisted_deadline};
 use super::oracle::{Clause, Evidence, OddReport, PassClause};
 use super::queue_write::QueueWrite;
 use super::seed::CellRows;
@@ -155,8 +155,7 @@ pub fn reaper(
             if persisted_deadline(
                 evidence.before,
                 evidence.after,
-                "updated_at",
-                "reap_deferred_until",
+                Deadline::ReaperDeferral,
                 TimeDelta::milliseconds(i64::from(delay_ms)),
             )
             .is_none()
@@ -183,8 +182,7 @@ fn retry_deadline(evidence: &Evidence<'_>, delay_ms: i32) -> Option<chrono::Date
     persisted_deadline(
         evidence.before,
         evidence.after,
-        "updated_at",
-        "next_run_at",
+        Deadline::FromTransaction("next_run_at"),
         TimeDelta::milliseconds(i64::from(delay_ms)),
     )
 }

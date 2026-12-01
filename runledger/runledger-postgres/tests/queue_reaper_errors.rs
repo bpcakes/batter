@@ -257,7 +257,8 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
         .await
         .expect("set short reaper lock timeout");
 
-    let result = reap_expired_leases_with_diagnostics(&reaper_pool, 2, 60_000)
+    const RETRY_MS: i32 = 50;
+    let result = reap_expired_leases_with_diagnostics(&reaper_pool, 2, RETRY_MS)
         .await
         .expect("reap expired leases");
 
@@ -295,15 +296,23 @@ async fn expired_lease_reaper_reports_deferred_row_error_and_continues_batch() {
         deferred_job.lease_expiry().expect("deferred lease") < Utc::now(),
         "deferring a failed row must keep its expired lease fenced instead of restoring worker authority"
     );
-    let deferred_reaper_retry_in_future: bool =
-        sqlx::query_scalar("SELECT reap_deferred_until > now() FROM job_queue WHERE id = $1")
-            .bind(failed_job_id)
-            .fetch_one(&pool)
-            .await
-            .expect("load deferred reaper retry timestamp");
+    // The trigger records transaction start in updated_at. The advisory lock
+    // consumed at least 100 ms before the reaper could grant the retry interval.
+    // Compare persisted times so a slow reader cannot miss a short deadline.
+    let delay_after_wait: bool = sqlx::query_scalar(
+        "SELECT reap_deferred_until BETWEEN
+             updated_at + interval '100 milliseconds' + $2 * interval '1 millisecond'
+             AND clock_timestamp() + $2 * interval '1 millisecond'
+         FROM job_queue WHERE id = $1",
+    )
+    .bind(failed_job_id)
+    .bind(f64::from(RETRY_MS))
+    .fetch_one(&pool)
+    .await
+    .expect("read stored retry interval");
     assert!(
-        deferred_reaper_retry_in_future,
-        "failed row should be deferred via reap_deferred_until out of the immediate reaper window"
+        delay_after_wait,
+        "lock preparation consumed the reaper retry delay"
     );
     let heartbeat_err =
         runledger_postgres::jobs::heartbeat_job_for_lease(&pool, failed_claim.identity(), 30)

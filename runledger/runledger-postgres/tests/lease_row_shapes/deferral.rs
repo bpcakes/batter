@@ -65,8 +65,15 @@ async fn observe_retry_interval(observer: &observe::Observer<'_>, delay_ms: i32)
     let retry_at = match waiting.deferred.as_slice() {
         [] => None,
         [row] if row.job_id == odd => {
-            let next_due = retry_deadline(&deferred, &after_waiting, delay_ms);
-            Some(next_due - TimeDelta::milliseconds(i64::from(delay_ms)))
+            // The reaper selected the row at transaction start. A later
+            // deferral statement cannot justify an early selection.
+            Some(
+                after_waiting
+                    .odd
+                    .snapshot
+                    .queue_timestamp("updated_at")
+                    .expect("transaction start"),
+            )
         }
         other => panic!("unexpected waiting-pass deferrals: {other:?}"),
     };
@@ -173,8 +180,7 @@ fn retry_deadline(before: &Pair, after: &Pair, delay_ms: i32) -> DateTime<Utc> {
     observe::persisted_deadline(
         &before.odd.snapshot,
         &after.odd.snapshot,
-        "updated_at",
-        "reap_deferred_until",
+        observe::Deadline::ReaperDeferral,
         TimeDelta::milliseconds(i64::from(delay_ms)),
     )
     .expect("finite reported retry")
@@ -186,8 +192,8 @@ enum WaitingWindow {
     Crossed,
 }
 
-/// A persisted deferral timestamps the decision even when observation finishes
-/// late. Only a pass with no write needs both clock samples for classification.
+/// A reported retry retains its selection time even when read-back is late.
+/// A pass with no write needs both clock samples for classification.
 fn waiting_window(
     before: DateTime<Utc>,
     after: DateTime<Utc>,
@@ -195,7 +201,7 @@ fn waiting_window(
     retry_at: Option<DateTime<Utc>>,
 ) -> Result<WaitingWindow, &'static str> {
     match retry_at {
-        Some(at) if at < due => Err("retry committed before the granted deadline"),
+        Some(at) if at < due => Err("retry selected before the granted deadline"),
         Some(_) => Ok(WaitingWindow::Crossed),
         None if before >= due => {
             Err("a pass started after the deadline without reporting the lease")

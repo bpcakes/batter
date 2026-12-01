@@ -10,6 +10,13 @@ publication.
 
 ## Unreleased
 
+**Breaking:** `claim_jobs`, `claim_jobs_for_types`, `claim_prestart_jobs` and
+`claim_prestart_jobs_for_types` now return `Vec<ClaimedJob>`. For any of these
+calls, replace `let records: Vec<JobQueueRecord> = claims;` with
+`let records: Vec<_> = claims.into_iter().map(ClaimedJob::into_record).collect();`
+when consuming records. Workers should retain each claim and pass
+`claimed.identity()` to lifecycle writes.
+
 **Breaking:** Callers of `release_unstarted_job_claim` can observe two new
 outcomes where a prestart release could previously return `Ok(())`. Match
 `QueryError::kind()` on an acknowledged rollback.

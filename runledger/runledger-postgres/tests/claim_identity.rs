@@ -527,8 +527,8 @@ async fn release_diagnoses_unreadable_expiry_while_the_queue_row_is_locked() {
 
     let (pool, database) = setup_ephemeral_pool("release_expiry_range", 3).await;
     support::register_test_job_definition(&pool, JOB_TYPE).await;
-    let id = support::enqueue_test_job(&pool, JOB_TYPE, None, &json!({})).await;
-    let claimed = claim(&pool).await;
+    let (stale, claimed) = reclaim(&pool, ReleasedBy::Worker).await;
+    let id = claimed.id;
 
     for expiry in ["infinity", "270000-01-01 UTC", "262143-01-01 UTC"] {
         sqlx::query("UPDATE job_queue SET lease_expires_at = $2::text::timestamptz WHERE id = $1")
@@ -544,14 +544,16 @@ async fn release_diagnoses_unreadable_expiry_while_the_queue_row_is_locked() {
             .fetch_one(&mut *holder)
             .await
             .expect("hold malformed lease");
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            release_unstarted_job_claim(&pool, claimed.identity(), "RELEASE", 0),
-        )
-        .await;
+        let (old, exact) = tokio::time::timeout(Duration::from_secs(2), async {
+            let old = release_unstarted_job_claim(&pool, stale.identity(), "STALE", 0).await;
+            let exact = release_unstarted_job_claim(&pool, claimed.identity(), "RELEASE", 0).await;
+            (old, exact)
+        })
+        .await
+        .expect("neither release may wait for the replacement's row lock");
         holder.rollback().await.expect("release queue lock");
-        let Err(Error::QueryError(error)) = result.expect("diagnosis waited for the queue lock")
-        else {
+        assert_refused(old, RELEASE_NOT_APPLICABLE, "previous generation");
+        let Err(Error::QueryError(error)) = exact else {
             panic!("expected a decode error for {expiry}");
         };
         assert_eq!(

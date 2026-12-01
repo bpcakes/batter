@@ -24,6 +24,11 @@ struct ClaimRequest<'a> {
     claim_origin: AttemptClaimOrigin,
 }
 
+/// Claims due jobs for direct execution.
+///
+/// Migration: `claim_jobs` previously returned `Vec<JobQueueRecord>`. Use
+/// [`ClaimedJob::identity`] for lifecycle writes or [`ClaimedJob::into_record`]
+/// when only the owned record is needed.
 pub async fn claim_jobs(
     pool: &DbPool,
     worker_id: &str,
@@ -46,6 +51,11 @@ pub async fn claim_jobs(
     .await
 }
 
+/// Claims due jobs of the allowed types for direct execution.
+///
+/// Migration: `claim_jobs_for_types` previously returned `Vec<JobQueueRecord>`. Use
+/// [`ClaimedJob::identity`] for lifecycle writes or [`ClaimedJob::into_record`]
+/// when only the owned record is needed.
 pub async fn claim_jobs_for_types(
     pool: &DbPool,
     worker_id: &str,
@@ -73,6 +83,11 @@ pub async fn claim_jobs_for_types(
     .await
 }
 
+/// Claims due jobs for a worker that will persist the start of execution.
+///
+/// Migration: `claim_prestart_jobs` previously returned `Vec<JobQueueRecord>`. Use
+/// [`ClaimedJob::identity`] for lifecycle writes or [`ClaimedJob::into_record`]
+/// when only the owned record is needed.
 pub async fn claim_prestart_jobs(
     pool: &DbPool,
     worker_id: &str,
@@ -95,6 +110,11 @@ pub async fn claim_prestart_jobs(
     .await
 }
 
+/// Claims due jobs of the allowed types for a worker that will persist the start of execution.
+///
+/// Migration: `claim_prestart_jobs_for_types` previously returned `Vec<JobQueueRecord>`. Use
+/// [`ClaimedJob::identity`] for lifecycle writes or [`ClaimedJob::into_record`]
+/// when only the owned record is needed.
 pub async fn claim_prestart_jobs_for_types(
     pool: &DbPool,
     worker_id: &str,

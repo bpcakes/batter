@@ -2,7 +2,7 @@
 use chrono::TimeDelta;
 use serde_json::Value;
 
-use super::observe::{ChangedPart, RowDelta, Snapshot, persisted_deadline};
+use super::observe::{ChangedPart, Deadline, RowDelta, Snapshot, persisted_deadline};
 use super::oracle::Evidence;
 
 #[derive(Clone, Copy)]
@@ -95,7 +95,7 @@ impl QueueWrite {
         if (!matches!(self, Self::Heartbeat) && !new["reap_deferred_until"].is_null())
             || (!matches!(self, Self::DeadLetter) && parts.contains(&ChangedPart::DeadLetter))
             || parts.iter().any(|part| matches!(part, ChangedPart::QueueColumn(c) if c != "updated_at" && !columns.contains(&c.as_str())))
-            || persisted_deadline(evidence.before, evidence.after, "updated_at", deadline, delay).is_none()
+            || persisted_deadline(evidence.before, evidence.after, Deadline::FromTransaction(deadline), delay).is_none()
         {
             return false;
         }

@@ -12,7 +12,8 @@ pub use self::validated::{JobAttemptNumber, JobLeaseOwner, JobPriorAttempt};
 pub enum ReapEligibility {
     /// Inspect when the lease expires.
     OnExpiry,
-    /// Wait for both lease expiry and this reported retry deadline.
+    /// Wait for both lease expiry and this reported retry deadline. The retry
+    /// interval starts at the database statement that records the deferral.
     DeferredUntil(DateTime<Utc>),
 }
 

@@ -77,7 +77,6 @@ async fn lock_and_classify_unstarted_claim_tx(
         "SELECT
             jq.status::text AS \"status!\",
             jq.attempt,
-            jq.claim_generation,
             jq.next_run_at AS \"next_run_at: RawPgTimestamp\",
             jq.reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             jq.lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
@@ -104,9 +103,10 @@ async fn lock_and_classify_unstarted_claim_tx(
            ON ja.job_id = jq.id
           AND ja.run_number = jq.run_number
           AND ja.attempt = jq.attempt
-         WHERE jq.id = $1 AND jq.run_number = $2",
+         WHERE jq.id = $1 AND jq.run_number = $2 AND jq.claim_generation = $3",
         identity.job_id,
         identity.run_number,
+        identity.claim_generation,
     )
     .fetch_optional(&mut **tx)
     .await
@@ -139,7 +139,7 @@ async fn lock_and_classify_unstarted_claim_tx(
     if owner.as_str() != identity.worker_id {
         return Err(lease_owner_mismatch_error());
     }
-    if attempt.get() != identity.attempt || row.claim_generation != identity.claim_generation {
+    if attempt.get() != identity.attempt {
         return Err(unstarted_claim_release_not_applicable_error());
     }
 
@@ -353,7 +353,9 @@ async fn rollback_release(tx: DbTx<'_>, operation: Error) -> Error {
 
 /// Releases an exact live worker lease before execution has started.
 ///
-/// An unreadable expiry is diagnosed without locking the job row. An expired
+/// A replaced generation returns the unstarted-release refusal before decoding
+/// the replacement. An unreadable expiry on the caller's generation is diagnosed
+/// without locking the job row. An expired
 /// exact claim can still report a malformed attempt through
 /// [`QueryError::lease_decode_error`](crate::QueryError::lease_decode_error).
 ///

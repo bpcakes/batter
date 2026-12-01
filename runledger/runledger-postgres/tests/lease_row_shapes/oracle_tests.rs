@@ -354,7 +354,7 @@ fn unchanged_row_cannot_be_reported_as_reaped() {
 }
 
 #[test]
-fn deferral_requires_a_finite_deadline_one_delay_after_the_transaction() {
+fn deferral_requires_a_finite_deadline_one_delay_after_the_deferral_statement() {
     let entry = EntryPoint::Reaper(BatchLimit::Sixteen);
     let (odd, healthy) = (Uuid::from_u128(1), Uuid::from_u128(2));
     let call = Invocation::Reaper {
@@ -377,11 +377,20 @@ fn deferral_requires_a_finite_deadline_one_delay_after_the_transaction() {
     };
     let before = snapshot(serde_json::json!({}), "[]", "2026-01-01T00:00:00Z");
     let after = |updated: &str, due: &str| {
-        snapshot(
+        let mut observed = snapshot(
             serde_json::json!({"updated_at":updated,"reap_deferred_until":due}),
             "[]",
             "2026-01-01T00:00:02Z",
-        )
+        );
+        if let Snapshot::Present {
+            deferral_statement_at,
+            ..
+        } = &mut observed
+        {
+            *deferral_statement_at =
+                Some("2026-01-01T00:00:01.5Z".parse().expect("deferral clock"));
+        }
+        observed
     };
     let evidence = Evidence {
         entry,
@@ -391,7 +400,7 @@ fn deferral_requires_a_finite_deadline_one_delay_after_the_transaction() {
         pre: &leased(1),
         post: &leased(1),
         before: &before,
-        after: &after("2026-01-01T00:00:01Z", "2026-01-01T00:01:01Z"),
+        after: &after("2026-01-01T00:00:01Z", "2026-01-01T00:01:01.5Z"),
         delta: &RowDelta::Changed(vec![ChangedPart::QueueColumn("reap_deferred_until".into())]),
     };
     let attempt = serde_json::json!({"job_id":healthy, "run_number":1, "attempt":1});
@@ -446,6 +455,7 @@ fn deferral_requires_a_finite_deadline_one_delay_after_the_transaction() {
         Verdict::Pass(PassClause::ReportedDeferral)
     ));
     for (base, due) in [
+        ("2026-01-01T00:00:01Z", "2026-01-01T00:01:01Z"),
         ("2026-01-01T00:00:01Z", "infinity"),
         ("2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z"),
         ("2000-01-01T00:00:00Z", "2000-01-01T00:01:00Z"),
@@ -538,6 +548,7 @@ fn retry_claim_must_return_the_persisted_lease_and_increment_its_attempt() {
         events: vec![
             serde_json::json!({"job_id":id,"run_number":1,"attempt":attempt,"occurred_at":"2026-01-01T00:00:01Z","stage":"queued","payload":{"worker_id":super::domain::CALLER,"lease_duration_seconds":30},"event_type":"LEASED"}),
         ],
+        deferral_statement_at: None,
         sampled_at: "2026-01-01T00:00:02Z".parse().expect("snapshot sample"),
     };
     let unclaimed = |id: Uuid, attempt| {
@@ -667,6 +678,7 @@ fn worker_release_control_requires_its_requested_retry_delay() {
         queue: serde_json::json!({}),
         attempts: vec![serde_json::json!({"job_id":odd, "run_number":1, "attempt":1})],
         events: vec![],
+        deferral_statement_at: None,
         sampled_at: "2026-01-01T00:00:00Z".parse().expect("fixture timestamp"),
     };
     for (due, expected) in [
