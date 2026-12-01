@@ -458,12 +458,15 @@ rerun entry point runs once, no reading runs the body's check, and fail-fast
 calls that return `Ok` after forging, validated by the plain reading and by the
 profiled observation, stay uncertain. The `validation` case
 `inlined_declarations_read_back_exactly` declares a schema name holding a
-backslash and a quote and setting values spelled `NULL`, empty or like array or
-escape syntax, turns `standard_conforming_strings` off in a scope, and checks
-that every validation still reads them exactly and still finds drift. Offline
-tests in `profile/validation/tests.rs` check that the profiled reading has no
-parameter, no unqualified type or operator, escape-string literals for declared
-names and only the functions its bound form called. Offline tests in
+backslash, a quote and the spelling of a later bind placeholder, and setting
+values spelled `NULL`, empty or like array or escape syntax, turns
+`standard_conforming_strings` off in a scope, and checks that every validation
+still reads them exactly and still finds drift. Offline tests in
+`profile/validation/tests.rs` check that the profiled reading has no parameter,
+no unqualified type or operator, escape-string literals for declared names and
+only the functions its bound form called, and that rendering fills each
+placeholder once, in template order, without searching a literal it already
+inlined. Offline tests in
 `atomic/continuity/tests.rs` read representative `sqlx::Error` variants (one
 wildcard arm treats every variant other than `Io` as unresolved) and the I/O kinds,
 classify a failed `RELEASE` after identification and walk every probe path for

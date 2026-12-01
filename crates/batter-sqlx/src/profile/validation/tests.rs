@@ -28,6 +28,52 @@ fn inlined_observation_has_no_parameter_left() {
     );
 }
 
+// Rendering finds each placeholder after the previous one, so the template
+// must hold each exactly once, in order.
+#[test]
+fn the_template_holds_each_placeholder_once_in_order() {
+    let mut previous = 0;
+    for placeholder in PLACEHOLDERS {
+        assert_eq!(OBSERVATION.matches(placeholder).count(), 1, "{placeholder}");
+        let position = OBSERVATION.find(placeholder).expect("present");
+        assert!(previous <= position, "{placeholder} out of order");
+        previous = position;
+    }
+}
+
+// A declared name may spell a later placeholder: each array still lands in its
+// own position, and no placeholder remains outside the literal that carries it.
+#[test]
+fn names_spelling_a_placeholder_stay_inside_their_literal() {
+    let spelled = "$2::pg_catalog.text[]$3::pg_catalog.text[]";
+    let rendered = observation(
+        &[format!("s{spelled}")],
+        &["statement_timeout"],
+        &["app.mode"],
+    );
+    let arrays = [
+        format!("ARRAY[E's{spelled}']::pg_catalog.text[]"),
+        "ARRAY[E'statement_timeout']::pg_catalog.text[]".to_owned(),
+        "ARRAY[E'app.mode']::pg_catalog.text[]".to_owned(),
+    ];
+    let mut previous = 0;
+    for array in &arrays {
+        assert_eq!(
+            rendered.matches(array.as_str()).count(),
+            1,
+            "{array} in {rendered}"
+        );
+        let position = rendered.find(array.as_str()).expect("present");
+        assert!(previous <= position, "{array} out of order in {rendered}");
+        previous = position;
+    }
+    let outside = rendered.replacen(arrays[0].as_str(), "", 1);
+    assert!(
+        !outside.contains('$'),
+        "a placeholder outside a literal: {outside}"
+    );
+}
+
 #[test]
 fn escape_strings_double_backslashes_and_quotes_only() {
     assert_eq!(literal(""), "E''", "empty");

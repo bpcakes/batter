@@ -138,14 +138,15 @@ async fn atomic_scope_statement_counts_include_recovery_and_completion() -> Resu
 }
 
 // Declared names are inlined as escape strings and each setting returns as a
-// scalar column of its own row: a schema name holding a backslash and a quote,
-// values spelled like SQL or array syntax, and a body that turns
-// standard_conforming_strings off leave what validation reads unchanged.
+// scalar column of its own row: a schema name holding a backslash, a quote and
+// the spelling of a later placeholder, values spelled like SQL or array
+// syntax, and a body that turns standard_conforming_strings off leave what
+// validation reads unchanged.
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn inlined_declarations_read_back_exactly() -> Result {
     let mut fixture = fixture().await?;
-    let schema = format!(r"spelled\'{}", fixture.key);
+    let schema = format!(r"spelled\'$2::pg_catalog.text[]{}", fixture.key);
     let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {quoted}")))
         .execute(&mut fixture.observer)

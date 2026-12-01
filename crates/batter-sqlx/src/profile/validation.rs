@@ -140,23 +140,35 @@ impl PgSessionProfile {
 // needs a new grant.
 const OBSERVATION: &str = include_str!("validation.sql");
 
+// The template's bind placeholders, in the order they appear in it.
+const PLACEHOLDERS: [&str; 3] = [
+    "$1::pg_catalog.text[]",
+    "$2::pg_catalog.text[]",
+    "$3::pg_catalog.text[]",
+];
+
+// One pass over the template: each placeholder is searched for only in the
+// text after the previous one, never inside a literal already inlined, because
+// a declared name may itself spell a later placeholder.
 fn observation(schemas: &[String], timeouts: &[&str], settings: &[&str]) -> String {
-    OBSERVATION
-        .replacen(
-            "$1::pg_catalog.text[]",
-            &text_array(schemas.iter().map(String::as_str)),
-            1,
-        )
-        .replacen(
-            "$2::pg_catalog.text[]",
-            &text_array(timeouts.iter().copied()),
-            1,
-        )
-        .replacen(
-            "$3::pg_catalog.text[]",
-            &text_array(settings.iter().copied()),
-            1,
-        )
+    let arrays = [
+        text_array(schemas.iter().map(String::as_str)),
+        text_array(timeouts.iter().copied()),
+        text_array(settings.iter().copied()),
+    ];
+    let mut rendered =
+        String::with_capacity(OBSERVATION.len() + arrays.iter().map(String::len).sum::<usize>());
+    let mut rest = OBSERVATION;
+    for (placeholder, array) in PLACEHOLDERS.into_iter().zip(&arrays) {
+        let (before, after) = rest
+            .split_once(placeholder)
+            .expect("validation.sql holds each placeholder once, in order");
+        rendered.push_str(before);
+        rendered.push_str(array);
+        rest = after;
+    }
+    rendered.push_str(rest);
+    rendered
 }
 
 fn text_array<'a>(values: impl Iterator<Item = &'a str>) -> String {
