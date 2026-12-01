@@ -140,7 +140,7 @@ bash scripts/test_reference_live.sh
 
 The runners fail closed on missing prerequisites or inventory mismatches. SQLx
 requires `DATABASE_URL`, `BATTER_SQLX_AUTH_ACCEPT_URL` and
-`BATTER_SQLX_ADMIN_URL`. The template cache test additionally requires the
+`BATTER_SQLX_ADMIN_URL`. The fixture target and template cache tests also require the
 native harness’s `POSTGRES_TEST_ADMIN_URL` to select its disposable provisioning
 cluster. Other SQLx targets use SQLx’s interpretation of `BATTER_SQLX_ADMIN_URL`.
 The reference runner checks independent cluster identity
@@ -298,6 +298,9 @@ abort is an explicit limit, not successful cleanup. See
 
 SQLx fixture tests and live-runner controls cover acquisition/finish ownership,
 retained failures, endpoint prerequisites, cache identity and interruption.
+`fixture_targets_live` checks early fragment refusal, delivery of an encoded
+`#` to both a template and its lease, rejection of foreign handles for the same
+native template, and a stale-template sweep while the report still holds a handle.
 Fixture provisioning belongs to the external harness; fixture tests do not prove
 the termination of arbitrary server sessions or detached work.
 

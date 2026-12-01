@@ -84,7 +84,7 @@ fn lease_options(
 ) -> Result<PgConnectOptions, sqlx::Error> {
     let endpoint = HarnessEndpoint::from_admin_url(admin_url, environment)?;
     endpoint.bind(lease_url, name)?;
-    endpoint.options(name)
+    endpoint.fixture_options(name)
 }
 
 /// Native options for the harness's own administrative database.
@@ -125,8 +125,7 @@ pub fn harness_admin_connect_options(
 ///
 /// Every acquisition and template call reports this parse's refusal, if any,
 /// then checks the process environment again, before the harness provisions
-/// anything. The
-/// environment is checked once more after provisioning, before pools are built
+/// anything. The environment is checked once more after provisioning, before pools are built
 /// or a template initializer runs, since provisioning can take a while.
 #[derive(Clone)]
 pub(super) struct SuiteEndpoint(Result<Arc<HarnessEndpoint>, UnsupportedHarnessEndpoint>);
@@ -271,21 +270,34 @@ impl HarnessEndpoint {
 
     /// Parse `admin_url` alone; the caller checks the environment.
     fn parse(admin_url: &str) -> Result<Self, UnsupportedHarnessEndpoint> {
+        let config = tokio_postgres::Config::from_str(admin_url).map_err(|_| {
+            UnsupportedHarnessEndpoint {
+                reason: HarnessEndpointReason::Unparseable,
+            }
+        })?;
+        Self::from_config(admin_url, &config)
+    }
+
+    fn from_config(
+        url: &str,
+        config: &tokio_postgres::Config,
+    ) -> Result<Self, UnsupportedHarnessEndpoint> {
         use HarnessEndpointReason::*;
         let refusal = |reason| UnsupportedHarnessEndpoint { reason };
-        let config =
-            tokio_postgres::Config::from_str(admin_url).map_err(|_| refusal(Unparseable))?;
+        // The native client can read a literal '#' as query data while the harness
+        // strips the fragment when deriving a URL. An encoded %23 is ordinary data.
+        if url.contains('#') {
+            return Err(refusal(UrlFragment));
+        }
         if !config.get_hostaddrs().is_empty() {
             return Err(refusal(HostAddress));
         }
-        // The harness derives every lease and template URL by replacing only
+        // The harness derives every lease and template URL by replacing
         // the path of this URL as `url::Url` reads it, keeping the query, so a
         // `dbname` key there would override every derived database. Reading
         // the query with the harness's own derivation parser, not checking two
         // parsers agree, refuses it before anything is provisioned.
-        if url::Url::parse(admin_url)
-            .is_ok_and(|url| url.query_pairs().any(|(key, _)| key == "dbname"))
-        {
+        if url::Url::parse(url).is_ok_and(|url| url.query_pairs().any(|(key, _)| key == "dbname")) {
             return Err(refusal(DatabaseParameter));
         }
         let (address, port) = match (config.get_hosts(), config.get_ports()) {
@@ -366,33 +378,26 @@ impl HarnessEndpoint {
         })
     }
 
-    /// SQLx options for `database`, every endpoint field set explicitly.
-    pub(super) fn options(&self, database: &str) -> Result<PgConnectOptions, sqlx::Error> {
-        self.options_for_login(database, &self.user, &self.password)
-    }
-
-    /// Check that `url`, a harness-derived lease or template URL, selects
-    /// `name` on this endpoint. The harness builds such a URL from its admin
-    /// URL, replacing only the path and keeping the query (which `parse`
-    /// refuses to contain `dbname`); any other difference reaches another
-    /// endpoint.
-    pub(super) fn bind(&self, url: &str, name: &str) -> Result<(), sqlx::Error> {
-        if !Self::names_database(url, name) {
-            return Err(sqlx::Error::Configuration(Box::new(
-                super::LeaseDatabaseMismatch,
-            )));
-        }
-        let issuer =
-            Self::parse(url).map_err(|_| refusal(HarnessEndpointReason::LeaseEndpointMismatch))?;
+    /// Only the standalone diagnostic helper accepts an independently supplied lease.
+    fn bind(&self, url: &str, name: &str) -> Result<(), sqlx::Error> {
+        let config = tokio_postgres::Config::from_str(url)
+            .ok()
+            .filter(|config| config.get_dbname() == Some(name))
+            .ok_or_else(|| sqlx::Error::Configuration(Box::new(super::LeaseDatabaseMismatch)))?;
+        let issuer = Self::from_config(url, &config)
+            .map_err(|_| refusal(HarnessEndpointReason::LeaseEndpointMismatch))?;
         if !self.same_server_and_login(&issuer) {
             return Err(refusal(HarnessEndpointReason::LeaseEndpointMismatch));
         }
-        // A matching endpoint cannot prove the issuer, so a lease from another
-        // harness on the same server could name this harness's admin database.
+        Ok(())
+    }
+
+    /// The caller obtained this name from its own lease or template initializer.
+    pub(super) fn fixture_options(&self, name: &str) -> Result<PgConnectOptions, sqlx::Error> {
         if name == self.admin_database {
             return Err(refusal(HarnessEndpointReason::LeaseNamesAdminDatabase));
         }
-        Ok(())
+        self.options(name)
     }
 
     /// The only place fixture code runs SQLx's option constructor, which
@@ -403,12 +408,7 @@ impl HarnessEndpoint {
     /// constructor can still be read. Nothing built here is cached. The
     /// constructor's socket-directory probe and user lookup run per call,
     /// as they did when fixture pools parsed lease URLs with SQLx.
-    pub(super) fn options_for_login(
-        &self,
-        database: &str,
-        user: &str,
-        password: &str,
-    ) -> Result<PgConnectOptions, sqlx::Error> {
+    fn options(&self, database: &str) -> Result<PgConnectOptions, sqlx::Error> {
         Environment::process().validate()?;
         let options = PgConnectOptions::new_without_pgpass();
         let options = match &self.address {
@@ -417,8 +417,8 @@ impl HarnessEndpoint {
         };
         let mut options = options
             .port(self.port)
-            .username(user)
-            .password(password)
+            .username(&self.user)
+            .password(&self.password)
             .database(database)
             .ssl_mode(PgSslMode::Disable);
         if let Some(name) = &self.application_name {
@@ -441,28 +441,6 @@ impl HarnessEndpoint {
             && self.options == other.options
             && self.connect_timeout == other.connect_timeout
             && self.channel_binding_disabled == other.channel_binding_disabled
-    }
-
-    /// The database a harness-derived URL was made for: the harness writes the
-    /// database name, from its own restricted alphabet, as the URL path. Any
-    /// other path is not one the harness wrote.
-    pub(super) fn recorded_database(url: &str) -> Option<String> {
-        let parsed = url::Url::parse(url).ok()?;
-        let name = parsed.path().strip_prefix('/')?;
-        (!name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
-        .then(|| name.to_owned())
-    }
-
-    /// Whether `url` (a harness-derived lease or template URL) names `database`
-    /// as tokio-postgres reads it. The harness derives such URLs from its admin
-    /// URL, which `parse` refuses to carry `dbname`, so a mismatch means the
-    /// URL was not derived from this harness's admin URL.
-    pub(super) fn names_database(url: &str, database: &str) -> bool {
-        tokio_postgres::Config::from_str(url)
-            .is_ok_and(|config| config.get_dbname() == Some(database))
     }
 }
 

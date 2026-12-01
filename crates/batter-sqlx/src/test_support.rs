@@ -56,9 +56,7 @@ pub use verification::{
 use std::{fmt, future::Future, sync::Arc, time::Duration};
 
 use batter_test_support::{TestFailure, finish};
-use postgres_test_harness::{
-    DatabaseLease, DatabaseTemplate, FingerprintBuilder, PostgresHarness, TemplateSpec,
-};
+use postgres_test_harness::{DatabaseLease, FingerprintBuilder, PostgresHarness, TemplateSpec};
 use sqlx::{PgConnection, PgPool};
 pub(crate) use verification::{
     pause_after_verification_ledger_lock, pause_before_verification_ledger_history,
@@ -122,7 +120,7 @@ pub enum FixtureError {
     Endpoint(UnsupportedHarnessEndpoint),
     /// A single run requested more leases than can coexist in its harness.
     BatchCapacity,
-    /// The template was not retained by this suite.
+    /// The handle was issued by a different fixture suite.
     UnknownTemplate,
     /// Upstream acquisition, template or cleanup failure.
     Harness(postgres_test_harness::Error),
@@ -132,9 +130,8 @@ pub enum FixtureError {
     AcquisitionStopped,
     /// Pool configuration or its connectivity check failed with resources still
     /// registered for driver cleanup. The same SQLx-typed cause is retained in the
-    /// database report, even if handled. Besides native connection and URL errors
-    /// it can carry the adapter's pre-construction [`LeaseDatabaseMismatch`] inside
-    /// `sqlx::Error::Configuration`. SQLx discards a connection whose
+    /// database report, even if handled. A client `PG*` variable appearing
+    /// during provisioning yields `sqlx::Error::Configuration`. SQLx discards a connection whose
     /// `after_connect` fails and retries until `sqlx::Error::PoolTimedOut`; the
     /// hook's own error is never carried here. The final report, not this error,
     /// establishes their cleanup outcome.
@@ -202,7 +199,7 @@ impl std::error::Error for FixtureError {
 pub struct FixtureSuite {
     harness: PostgresHarness,
     endpoint: endpoint::SuiteEndpoint,
-    templates: Vec<DatabaseTemplate>,
+    templates: template::TemplateRegistry,
     observer: Option<SessionObserver>,
 }
 
@@ -217,7 +214,7 @@ impl FixtureSuite {
         Self {
             endpoint: endpoint::SuiteEndpoint::new(&harness),
             harness,
-            templates: Vec::new(),
+            templates: template::TemplateRegistry::default(),
             observer: None,
         }
     }
@@ -244,10 +241,10 @@ impl FixtureSuite {
     /// an unusable admin URL before looking up a cached template.
     /// On a cache miss, both pass the initializer a [`TemplateTarget`] built
     /// from the harness's own parse of its admin URL and the template's
-    /// recorded name. If the harness URL would select another database or
-    /// endpoint, or a client `PG*` variable appeared since the lookup, the
-    /// initializer is not called and the harness aborts the template; see
-    /// [`UnsupportedHarnessEndpoint`] and [`LeaseDatabaseMismatch`].
+    /// generated database name from the native callback's URL path. If that path
+    /// is unusable, names the admin database, or a client `PG*` variable
+    /// appeared since the lookup, the harness aborts the template before
+    /// invoking the caller's initializer.
     ///
     /// Migration: 0.0.1 took `FnOnce(String)` and returned the harness's
     /// `DatabaseTemplate`; see [`TemplateTarget`] and [`FixtureTemplate`].
@@ -270,7 +267,7 @@ impl FixtureSuite {
             })
             .await
             .map_err(FixtureError::Harness)?;
-        Ok(self.retain(template))
+        Ok(self.templates.retain(template))
     }
 
     /// Retain a child of a template this suite retains: a copy of `parent`
@@ -313,22 +310,14 @@ impl FixtureSuite {
     {
         // The endpoint refusal comes first on every template entry point.
         let endpoint = self.endpoint.checked()?;
-        let parent = self.retained(parent)?.clone();
+        let parent = self.templates.get(parent)?.clone();
         let template = parent
             .derive(spec, move |url| {
                 template::initialize(endpoint, url, initializer)
             })
             .await
             .map_err(FixtureError::Harness)?;
-        Ok(self.retain(template))
-    }
-
-    fn retained(&self, template: &FixtureTemplate) -> Result<&DatabaseTemplate, FixtureError> {
-        template::find_retained(&self.templates, template)
-    }
-
-    fn retain(&mut self, template: DatabaseTemplate) -> FixtureTemplate {
-        template::retain(&mut self.templates, template)
+        Ok(self.templates.retain(template))
     }
 
     /// Low-level acquisition: the caller owns finish and suite drain on every path.
@@ -355,7 +344,7 @@ impl FixtureSuite {
     ) -> Result<DatabaseFixture, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
         let endpoint = self.endpoint.checked()?;
-        let template = self.retained(template)?;
+        let template = self.templates.get(template)?;
         let lease = template.database().await.map_err(FixtureError::Harness)?;
         DatabaseFixture::connect(&endpoint, lease, plan).await
     }
@@ -415,12 +404,7 @@ impl DatabaseFixture {
         endpoint: &endpoint::HarnessEndpoint,
         plan: &ConnectionPlan,
     ) -> Result<(), sqlx::Error> {
-        let resolved = plan.resolve(
-            endpoint,
-            self.lease.database_url(),
-            self.lease.database_name(),
-            endpoint::Environment::process(),
-        )?;
+        let resolved = plan.resolve(endpoint, self.lease.database_name())?;
         // Every pool is owned here before the first await; dispose closes them all.
         let pools = plan::construct(resolved, &mut self.pools);
         plan::check(&pools).await

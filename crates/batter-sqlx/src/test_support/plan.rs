@@ -11,10 +11,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
-use super::{
-    FixtureError,
-    endpoint::{Environment, HarnessEndpoint},
-};
+use super::{FixtureError, endpoint::HarnessEndpoint};
 
 // Plan identities only distinguish declarations; they carry no authority.
 static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
@@ -29,8 +26,7 @@ static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
 ///
 /// Each acquired lease resolves every declared pool's native options from one
 /// tokio-postgres parse of the harness admin URL and the database name the
-/// harness recorded (the lease URL is only checked to name that database),
-/// then constructs and registers every pool in declaration order
+/// harness recorded, then constructs and registers every pool in declaration order
 /// before the first connectivity check. A registered pool is not a connected
 /// one: pools without eager `min_connections` open nothing until used.
 #[derive(Clone)]
@@ -115,36 +111,31 @@ impl ConnectionPlan {
         }
     }
 
-    /// Resolve every declared pool's native options for one lease. Pure: no
+    /// Resolve every declared pool's native options for one lease. No
     /// pool is constructed, no connection is attempted and no caller code runs.
     ///
-    /// The endpoint comes from the harness's own parse of its admin URL and the
-    /// database from the name the harness recorded, so the lease URL text is
-    /// never reparsed by SQLx; the lease is bound to that endpoint exactly as
-    /// [`super::harness_connect_options`] binds it.
+    /// The suite supplies the database name its native lease owns. Construct
+    /// the checked SQLx base once for the batch, including for restricted logins.
     pub(super) fn resolve(
         &self,
         endpoint: &HarnessEndpoint,
-        lease_url: &str,
         lease_name: &str,
-        environment: Environment,
     ) -> Result<Vec<(PgPoolOptions, PgConnectOptions)>, sqlx::Error> {
-        environment.validate()?;
-        endpoint.bind(lease_url, lease_name)?;
-        self.pools
+        let base = endpoint.fixture_options(lease_name)?;
+        Ok(self
+            .pools
             .iter()
             .map(|pool| {
                 let options = match &pool.login {
-                    Login::Lease => endpoint.options(lease_name)?,
-                    Login::Password { username, password } => endpoint.options_for_login(
-                        lease_name,
-                        username,
-                        password.expose_secret(),
-                    )?,
+                    Login::Lease => base.clone(),
+                    Login::Password { username, password } => base
+                        .clone()
+                        .username(username)
+                        .password(password.expose_secret()),
                 };
-                Ok((pool.options.clone(), options))
+                (pool.options.clone(), options)
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -292,18 +283,9 @@ impl PlannedPool {
     }
 }
 
-/// The acquired lease URL selects a database other than the lease's own.
-///
-/// Carried as the source of `sqlx::Error::Configuration` in
-/// `FixtureError::PoolAcquire`, `FixtureError::Connect` and
-/// `DatabaseCleanup::pool_failures`. It is raised before any pool is
-/// constructed. With `PoolAcquire` the lease stays registered for driver
-/// cleanup and the final report records the outcome; with `Connect` lease
-/// cleanup was already awaited and its outcome is in `cleanup`. A lease URL
-/// whose `dbname` query parameter overrides its path causes this; a harness
-/// admin URL carrying one, which the harness would copy into every lease, is
-/// refused earlier with [`super::HarnessEndpointReason::DatabaseParameter`].
-/// Formatting names no database.
+/// A diagnostic lease URL does not select its recorded database, or the native
+/// harness supplied an invalid generated template path. Carried inside
+/// `sqlx::Error::Configuration`. Formatting names no database.
 ///
 /// ```
 /// # fn example(error: &sqlx::Error) -> bool {

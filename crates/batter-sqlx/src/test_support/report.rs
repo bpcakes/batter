@@ -71,9 +71,9 @@ pub struct DatabaseCleanup {
     /// All failed session observations, even if a later explicit retry succeeded.
     pub observation_failures: Vec<Arc<FixtureError>>,
     /// SQLx-typed pool configuration or connectivity errors retained even when
-    /// the body handled them, including a `LeaseDatabaseMismatch` carried in
-    /// `sqlx::Error::Configuration`. At most one per database: opening stops at
-    /// the first failure, and the error does not identify the failing declaration.
+    /// the body handled them. A client `PG*` variable appearing during
+    /// provisioning is retained as a `sqlx::Error::Configuration`. Opening
+    /// stops at the first failure for each database.
     pub pool_failures: Vec<Arc<sqlx::Error>>,
 }
 

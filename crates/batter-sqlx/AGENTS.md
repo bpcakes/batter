@@ -181,12 +181,14 @@ lease-bound pool logins and the resolve/construct/check order live in
 database, and keep every pool registered before the first check.
 `src/test_support/endpoint.rs` reads the harness admin URL once per suite with
 tokio-postgres (the harness's own parser), maps that typed parse into SQLx
-options and binds every lease and template URL to it with one check
-(`HarnessEndpoint::bind`); suites refuse an unusable endpoint before
-provisioning. Never hand harness URL text to SQLx or to caller code:
-template initializers get a typed `TemplateTarget` and suites hand out only
-an identity-only `FixtureTemplate` (`src/test_support/template.rs`); refusal
-types live in `endpoint/refusal.rs`. Session observation and
+options and refuses unrepresentable endpoints before provisioning. Suite
+pools take the database name from their native lease. Only the standalone
+`harness_connect_options` helper checks an independently supplied lease URL.
+The pinned harness gives template initializers a URL. Use only its generated
+database path to build a `TemplateTarget` on the suite endpoint. The registry
+in `src/test_support/template.rs` owns native template locks across `start`
+and issues identity-only handles scoped to its entries. Refusal types live
+in `endpoint/refusal.rs`. Session observation and
 retry ownership live in `src/test_support/sessions.rs`; retained outcomes and
 redacted summaries live in `src/test_support/report.rs`. Reference composition
 and live failure controls belong to `examples/reference-service`, not the generic

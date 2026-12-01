@@ -3092,11 +3092,13 @@ owned `FixtureScope` acquisition waiter, leaves all of them closed before lease
 cleanup. Cancelling low-level `empty`/`from_template` can still drop pools
 unclosed and invoke destructive lease Drop. `PoolKey` lookup refuses keys from
 another plan. `PlannedPool::password_login` replaces only the
-username and password of the options built from the harness admin URL's parse; an admin URL whose
-`dbname` parameter would retarget every lease is refused before provisioning on every path (live probe
-`fixture_database_parameter_refused_before_provisioning`), and a lease URL still selecting another
-database is refused before any pool exists (offline unit tests only, since harness-derived leases
-no longer reach it; its retention shares the code that the live pool-failure probes exercise). Live probes prove distinct
+username and password on a clone of the lease's SQLx options. Suites reject
+admin URLs with a `dbname` query or a literal fragment before provisioning.
+They use the generated name from their lease, or from the harness callback's
+path for a template. The standalone `harness_connect_options` also checks the
+independently supplied lease URL. A `FixtureTemplate` belongs to the issuing
+suite and its subsequent scope. Keeping one in a completed report retains
+its name and fingerprint and allows native stale-template cleanup. Live probes prove distinct
 `session_user` and `system_user` for a lease-login and a restricted-login pool,
 42501 owner-only denials beside a granted read through the reference profile,
 28P01 and session-policy failures retained by identity, both cancellation points

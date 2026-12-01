@@ -88,6 +88,9 @@ pub enum HarnessEndpointReason {
     /// would override each one's database; name the admin database in the
     /// URL path instead.
     DatabaseParameter,
+    /// The admin URL contains a literal fragment delimiter. Encode a literal
+    /// number sign in a setting as `%23`.
+    UrlFragment,
     /// The admin URL selects a setting SQLx options cannot carry faithfully:
     /// `options` other than `-c key=value` pairs, a non-default
     /// `target_session_attrs`, `sslnegotiation` or `load_balance_hosts`,
@@ -130,6 +133,7 @@ impl fmt::Display for UnsupportedHarnessEndpoint {
             HarnessEndpointReason::DatabaseParameter => {
                 "the fixture admin URL sets dbname, which would override every lease database"
             }
+            HarnessEndpointReason::UrlFragment => "the fixture admin URL contains a fragment",
             HarnessEndpointReason::UnsupportedSetting => {
                 "the fixture admin URL selects a setting fixture pools cannot carry"
             }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::endpoint::Environment;
 use crate::test_support::endpoint::require_clean_environment;
 use crate::test_support::endpoint::{HarnessEndpointReason, UnsupportedHarnessEndpoint};
 
@@ -16,6 +17,56 @@ fn reason(error: &sqlx::Error) -> Option<HarnessEndpointReason> {
             .map(UnsupportedHarnessEndpoint::reason),
         _ => None,
     }
+}
+
+#[tokio::test]
+async fn ambient_after_endpoint_validation_refuses_pool_and_initializer_options() {
+    // Exercise the real SQLx construction boundary with an already accepted
+    // endpoint. Only the child inherits PGHOSTADDR; other tests keep their
+    // environment even when libtest runs them concurrently.
+    if std::env::var_os("PGHOSTADDR").is_none() {
+        let thread = std::thread::current();
+        let name = thread.name().expect("libtest names the test thread");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("PGHOSTADDR", "192.0.2.1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}"
+        );
+        return;
+    }
+
+    let endpoint =
+        HarnessEndpoint::from_admin_url("postgres://owner@127.0.0.1/postgres", Environment::CLEAN)
+            .unwrap();
+    let plan = crate::test_support::ConnectionPlan::new(
+        vec![sqlx::postgres::PgPoolOptions::new().max_connections(1)],
+        0,
+    )
+    .unwrap();
+    let Err(error) = plan.resolve(&endpoint, "pgh_lease") else {
+        panic!("pool options accepted the ambient environment");
+    };
+    assert_eq!(
+        reason(&error),
+        Some(HarnessEndpointReason::AmbientEnvironment)
+    );
+
+    let error = initialize(
+        Arc::new(endpoint),
+        "postgres://owner@127.0.0.1/pgh_template".into(),
+        |_| async { panic!("initializer ran after the environment changed") },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        reason(error.downcast_ref::<sqlx::Error>().expect("SQLx error")),
+        Some(HarnessEndpointReason::AmbientEnvironment),
+    );
 }
 
 #[test]
@@ -36,8 +87,7 @@ fn targets_select_the_recorded_database_on_the_harness_endpoint() {
             "postgres://owner@%2Ftmp%2Fpg%20socket:5432/pgh_template_1",
         ),
     ] {
-        let target = TemplateTarget::new(&endpoint(admin), harness_url, Environment::CLEAN)
-            .expect(harness_url);
+        let target = TemplateTarget::new(&endpoint(admin), harness_url).expect(harness_url);
         assert_eq!(target.database_name(), "pgh_template_1");
         let options = target.connect_options();
         assert_eq!(options.get_database(), Some("pgh_template_1"), "{admin}");
@@ -50,50 +100,40 @@ fn targets_select_the_recorded_database_on_the_harness_endpoint() {
     let tcp = TemplateTarget::new(
         &endpoint("postgres://owner:p@db%2Bblue.example/postgres"),
         "postgres://owner:p@db%2Bblue.example/pgh_template_1",
-        Environment::CLEAN,
     )
     .unwrap();
     assert_eq!(tcp.connect_options().get_host(), "db+blue.example");
 }
 
 #[test]
-fn targets_refuse_urls_the_harness_would_not_write_for_this_endpoint() {
-    let admin = endpoint("postgres://u@127.0.0.1:5432/postgres");
-    // A `dbname` kept from the admin URL overrides the path for every client;
-    // so do paths the harness never writes.
+fn only_the_generated_path_selects_the_template_database() {
+    let admin = endpoint("postgres://u@127.0.0.1:5432/postgres?application_name=fixture%23local");
+    let target = TemplateTarget::new(
+        &admin,
+        "postgres://ignored@elsewhere:6543/pgh_template_1?application_name=other",
+    )
+    .unwrap();
+    let options = target.connect_options();
+    assert_eq!(options.get_username(), "u");
+    assert_eq!(options.get_port(), 5432);
+    assert_eq!(options.get_host(), "127.0.0.1");
+    assert_eq!(options.get_application_name(), Some("fixture#local"));
+    assert_eq!(options.get_database(), Some("pgh_template_1"));
+
     for url in [
-        "postgres://u@127.0.0.1:5432/pgh_template_1?dbname=postgres",
-        "postgres://u@127.0.0.1:5432//jobs",
-        "postgres://u@127.0.0.1:5432/one/../jobs",
-        "postgres://u@127.0.0.1:5432/",
-        "postgres://u@127.0.0.1:5432/Jobs%20x",
+        "not a harness URL",
+        "postgres://u@db//jobs",
+        "postgres://u@db/",
+        "postgres://u@db/Jobs%20x",
     ] {
-        let error = TemplateTarget::new(&admin, url, Environment::CLEAN).unwrap_err();
-        assert!(
-            matches!(&error, sqlx::Error::Configuration(source)
-                if source.is::<crate::test_support::LeaseDatabaseMismatch>()),
-            "{url}"
-        );
+        let error = TemplateTarget::new(&admin, url).unwrap_err();
+        assert!(matches!(error, sqlx::Error::Configuration(source)
+            if source.is::<crate::test_support::LeaseDatabaseMismatch>()));
     }
-    let foreign = TemplateTarget::new(
-        &admin,
-        "postgres://u@127.0.0.1:6543/pgh_template_1",
-        Environment::CLEAN,
-    )
-    .unwrap_err();
+    let error = TemplateTarget::new(&admin, "postgres://u@db/postgres").unwrap_err();
     assert_eq!(
-        reason(&foreign),
-        Some(HarnessEndpointReason::LeaseEndpointMismatch)
-    );
-    let ambient = TemplateTarget::new(
-        &admin,
-        "postgres://u@127.0.0.1:5432/pgh_template_1",
-        Environment::AMBIENT,
-    )
-    .unwrap_err();
-    assert_eq!(
-        reason(&ambient),
-        Some(HarnessEndpointReason::AmbientEnvironment)
+        reason(&error),
+        Some(HarnessEndpointReason::LeaseNamesAdminDatabase)
     );
 }
 
@@ -102,7 +142,6 @@ fn debug_output_names_only_the_database() {
     let target = TemplateTarget::new(
         &endpoint("postgres://owner:secret-marker@127.0.0.1:5432/postgres"),
         "postgres://owner:secret-marker@127.0.0.1:5432/pgh_template_1",
-        Environment::CLEAN,
     )
     .unwrap();
     let text = format!("{target:?}");

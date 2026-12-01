@@ -32,7 +32,7 @@ contracts, capability facts and validation history.
   several, the harness from none; put every setting in the admin URL) or when
   the admin URL declares `hostaddr`, no host, several hosts or ports, a
   `dbname` parameter (the harness copies the query into every lease URL, so
-  it would retarget each lease) or a setting SQLx cannot carry.
+  it would retarget each lease), a literal fragment, or a setting SQLx cannot carry.
   `HarnessEndpointReason` is `#[non_exhaustive]`. Every fixture client now
   uses the harness connector's plaintext transport (see the breaking entry
   below).
@@ -52,7 +52,7 @@ contracts, capability facts and validation history.
 - **Breaking:** `batter_sqlx::test_support::FixtureError` gains
   `Endpoint(UnsupportedHarnessEndpoint)` (`batter-c5ci`). `FixtureSuite` now
   parses its harness admin URL once, and every acquisition and template
-  call (`FixtureSuite::{empty, from_template, template}` and the same
+  call (`FixtureSuite::{empty, from_template, template, derive}` and the same
   `FixtureScope` methods) returns `Endpoint` before the harness provisions a
   database or looks up a template. A refused scope call starts no producer
   and the run report records nothing for it. In 0.0.1 these calls had no such
@@ -62,7 +62,7 @@ contracts, capability facts and validation history.
   any parse failure surfaced as a native SQLx error in `PoolAcquire` or
   `Connect`. Calls that succeeded before can now return `Endpoint` (for a
   client `PG*` variable, `hostaddr`, no host, several hosts or ports, a
-  `dbname` parameter, or a setting the endpoint cannot carry; see `HarnessEndpointReason`), and exhaustive matches need a
+  `dbname` parameter, a literal fragment, or a setting the endpoint cannot carry; see `HarnessEndpointReason`), and exhaustive matches need a
   new arm:
 
   ```rust
@@ -103,6 +103,12 @@ contracts, capability facts and validation history.
   // After: name the admin database in the path only.
   "postgres://owner:secret@db.internal/postgres"
 
+  // Before: tokio-postgres reads the literal # as application-name data.
+  // The harness clears the fragment in derived URLs. Now Endpoint(UrlFragment).
+  "postgres://owner@db.internal/postgres?application_name=fixture#local"
+  // After: encode a literal # in a setting, or remove an unintended fragment.
+  "postgres://owner@db.internal/postgres?application_name=fixture%23local"
+
   // Before: `hostaddr`, several hosts (`db-a,db-b`), several ports, no host,
   // or settings SQLx options cannot carry (`target_session_attrs`,
   // `load_balance_hosts`, `keepalives*`, `tcp_user_timeout`, a required TLS
@@ -118,8 +124,32 @@ contracts, capability facts and validation history.
   provisioning`; its source names the reason, for example `a PG* client
   environment variable is set; put every fixture setting in the admin URL` or
   `the fixture admin URL sets dbname, which would override every lease
-  database`. Neither text existed in 0.0.1, so a filter that matched the
-  earlier SQLx connection error must change.
+  database`. A literal fragment reports `the fixture admin URL contains a fragment`.
+  These diagnostics are new since 0.0.1. A filter that matched the earlier
+  SQLx connection error must change.
+- **Breaking:** a fixture template handle now works only with its issuing suite
+  and the scope created by its `start` method (`batter-c5ci.26`). Two suites
+  can retain the same native template name and fingerprint. Using the first
+  suite’s handle on the second now returns `FixtureError::UnknownTemplate`
+  before a lease or child initializer starts. Its diagnostic is
+  `template does not belong to this fixture suite`. The same migration applies
+  when the receiver below is a `FixtureScope`.
+
+  ```rust,ignore
+  // Before: the destination suite already held a template with the same name.
+  let foreign = first.template(spec, initialize).await?;
+  second.derive(&foreign, child_spec, seed).await?;
+  second.from_template(&foreign, &plan).await?;
+  // After: obtain the destination suite’s own handle (a native cache hit).
+  let local = second.template(spec, initialize).await?;
+  second.derive(&local, child_spec, seed).await?;
+  second.from_template(&local, &plan).await?;
+  ```
+
+  A handle returned from a run keeps the name and fingerprint. Another suite
+  retaining the same native template still holds its shared PostgreSQL lock.
+  After the last native owner drops, a report holding the handle permits stale
+  template cleanup.
 - **Breaking:** every fixture client, including `PlannedPool::password_login`
   pools and template targets, now uses the harness connector's plaintext
   transport (`sslmode=disable`) (`batter-c5ci.20`). This is a runtime break;
@@ -1214,13 +1244,13 @@ contracts, capability facts and validation history.
   `ConnectionPlan::declare(reserved)` returns a `PlanDeclaration`; each
   `pool(PlannedPool)` returns an opaque `PoolKey`, and `FixtureDatabase::pool` /
   `DatabaseFixture::pool` select by key, refusing keys from another plan.
-  `PlannedPool::lease_login` keeps the lease URL's login;
+  `PlannedPool::lease_login` keeps the harness admin login;
   `PlannedPool::password_login(options, username, password: SecretString)`
   replaces only the username and password of the acquired lease's native connect
   options, so no declaration can select another server or database or reuse the
-  owner's password. `LeaseDatabaseMismatch` is the redacted cause, inside
-  `sqlx::Error::Configuration`, when a lease URL selects a database other than
-  the lease. Role provisioning, grants and `DROP ROLE` stay caller-owned.
+  owner's password. The standalone `harness_connect_options` helper reports
+  `LeaseDatabaseMismatch` inside `sqlx::Error::Configuration` when its
+  independently supplied lease URL selects a different database. Role provisioning, grants and `DROP ROLE` stay caller-owned.
   `ConnectionPlan::new` keeps its signature and lease-login behaviour.
 
   Changed (not a hard cut, so no `Migration:` rustdoc applies, and no public
@@ -1231,19 +1261,17 @@ contracts, capability facts and validation history.
   are closed before lease cleanup.
   This is observable only for eager pools (`min_connections > 0` with idle
   timeout and maximum lifetime disabled), which may connect as soon as they exist.
-  The lease URL is parsed once per lease. A lease URL whose `dbname` query
-  parameter selects another database, previously misrouted silently, now fails
-  with `PoolAcquire`/`Connect` before any pool exists. `PoolAcquire`, `Connect`
-  and `DatabaseCleanup::pool_failures` docs now say SQLx-typed rather than native,
-  since that one cause is adapter-created. `ConnectionPlan` moved into a private
-  submodule and is re-exported at the same path.
+  Suite pools use the database name from their native lease. A `dbname`
+  query parameter in the admin URL now yields `FixtureError::Endpoint`
+  before provisioning. Match `HarnessEndpointReason::DatabaseParameter`;
+  the source reads `the fixture admin URL sets dbname, which would override
+  every lease database`.
 
   ```text
-  # Before: the pools connected to `other`, not to the lease's database.
-  postgres://owner@db.example/lease_db?dbname=other
-  # After: that lease URL fails with PoolAcquire/Connect before any pool
-  # exists; a lease URL selects only the lease's own database.
-  postgres://owner@db.example/lease_db
+  # Before: the query overrode the database in every derived lease URL.
+  postgres://owner@db.example/postgres?dbname=other
+  # After: name the intended admin database in the path alone.
+  postgres://owner@db.example/other
   ```
 
 - **Breaking:** Remove all 17 public boolean-parameter wrappers introduced as

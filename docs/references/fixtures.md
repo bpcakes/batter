@@ -6,6 +6,20 @@ These source checks support current contracts. Each record names the
 version and date actually inspected; it is not a new dependency audit.
 Re-check the resolved dependency before changing an integration.
 
+## Suite endpoints and template ownership (2026-12-01)
+
+Checked the locked postgres-test-harness revision `3d525e6f` for `batter-c5ci.26`.
+
+- The harness stores the parsed admin URL, connects with tokio-postgres, replaces
+  the path with the generated database name, and clears the fragment when building
+  a resource URL. A literal `#` can therefore truncate an application name in
+  the derived URL. [AdminDatabaseUrl and AdminClient](https://github.com/bpcakes/postgres-test-harness/blob/3d525e6fc5745ce2e2437c7997de5cccdecff4ac/src/admin.rs#L27-L110)
+- A lease exposes its database name directly. A cold template initializer receives
+  only the derived URL. The native template retains a PostgreSQL client holding a
+  shared advisory lock. Batter keeps that owner in the suite registry and gives
+  callers only the generated name, fingerprint and registry-entry identity.
+  [Lease and template implementation](https://github.com/bpcakes/postgres-test-harness/blob/3d525e6fc5745ce2e2437c7997de5cccdecff4ac/src/harness.rs)
+
 ## Fixture login pools (2026-10-31)
 
 Owning Bead: `batter-7r3.8`. Checked the locked SQLx 0.9.0 registry sources,

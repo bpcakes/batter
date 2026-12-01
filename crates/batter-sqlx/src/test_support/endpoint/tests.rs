@@ -26,6 +26,10 @@ fn an_unusable_admin_url_is_reported_before_the_environment() {
     for (url, expected) in [
         ("not a url", HarnessEndpointReason::Unparseable),
         (
+            "postgres://u@127.0.0.1/postgres?application_name=fixture#local",
+            HarnessEndpointReason::UrlFragment,
+        ),
+        (
             "postgres://u@127.0.0.1/postgres?dbname=postgres",
             HarnessEndpointReason::DatabaseParameter,
         ),
@@ -51,7 +55,7 @@ fn an_unusable_admin_url_is_reported_before_the_environment() {
 #[test]
 fn endpoint_fields_come_from_the_harness_parser() {
     let tcp = endpoint(
-        "postgres://owner:p%40ss@127.0.0.1:6543/postgres?sslmode=disable&application_name=fixture",
+        "postgres://owner:p%40ss@127.0.0.1:6543/postgres?sslmode=disable&application_name=fixture%23local",
     );
     let options = tcp.options("pgh_lease_1").unwrap();
     assert_eq!(options.get_host(), "127.0.0.1");
@@ -59,7 +63,7 @@ fn endpoint_fields_come_from_the_harness_parser() {
     assert_eq!(options.get_username(), "owner");
     assert_eq!(options.get_database(), Some("pgh_lease_1"));
     assert!(matches!(options.get_ssl_mode(), PgSslMode::Disable));
-    assert_eq!(options.get_application_name(), Some("fixture"));
+    assert_eq!(options.get_application_name(), Some("fixture#local"));
     assert_eq!(tcp.admin_database, "postgres");
 
     // tokio-postgres defaults the port and decodes the host; both are carried.
@@ -165,38 +169,22 @@ fn unsupported_endpoints_are_refused_with_their_reason() {
 }
 
 #[test]
-fn recorded_names_and_database_overrides_are_read_from_harness_urls() {
-    require_clean_environment();
-    let harness_url = "postgres://u@127.0.0.1:5432/pgh_template_1?sslmode=disable";
-    assert_eq!(
-        HarnessEndpoint::recorded_database(harness_url).as_deref(),
-        Some("pgh_template_1")
-    );
-    assert!(HarnessEndpoint::names_database(
-        harness_url,
-        "pgh_template_1"
-    ));
-    // A `dbname` kept from the admin URL overrides the path for every client.
-    let overridden = "postgres://u@127.0.0.1:5432/pgh_template_1?dbname=postgres";
-    assert!(!HarnessEndpoint::names_database(
-        overridden,
-        "pgh_template_1"
-    ));
-    // Paths the harness never writes select no recorded database: either no
-    // name, or one tokio-postgres reads differently.
-    for url in [
-        "postgres://u@127.0.0.1:5432//jobs",
-        "postgres://u@127.0.0.1:5432/one/../jobs",
-        "postgres://u@127.0.0.1:5432/",
-        "postgres://u@127.0.0.1:5432/Jobs%20x",
+fn diagnostic_lease_refusals_preserve_the_database_error_and_redact_input() {
+    let admin = "postgres://owner:secret@127.0.0.1/postgres";
+    for lease in [
+        "not a lease URL",
+        "postgres://owner:secret@127.0.0.1/jobs?dbname=postgres",
+        "postgres://owner:secret@127.0.0.1/one/../jobs",
     ] {
-        let recorded = HarnessEndpoint::recorded_database(url);
-        assert!(
-            recorded
-                .as_deref()
-                .is_none_or(|name| !HarnessEndpoint::names_database(url, name)),
-            "{url}"
-        );
+        let error = lease_options(admin, lease, "jobs", Environment::CLEAN).unwrap_err();
+        let sqlx::Error::Configuration(source) = error else {
+            panic!("expected configuration error")
+        };
+        assert!(source.is::<super::super::LeaseDatabaseMismatch>());
+        let formatted = format!("{source} {source:?}");
+        for sensitive in ["jobs", "postgres", "owner", "secret", "127.0.0.1"] {
+            assert!(!formatted.contains(sensitive));
+        }
     }
 }
 

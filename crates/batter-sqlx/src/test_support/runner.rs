@@ -11,7 +11,7 @@ use super::acquisition::{Registered, Resources, join_producers, produce};
 use super::endpoint::{HarnessEndpoint, SuiteEndpoint};
 use super::plan::{PoolKey, check, construct, lookup};
 use super::report::{BodyFailure, FixtureReport, FixtureReportRef};
-use super::template::{FixtureTemplate, TemplateTarget, find_retained, initialize, retain};
+use super::template::{FixtureTemplate, TemplateTarget, initialize};
 use super::{ConnectionPlan, DatabaseFixture, FixtureError, FixtureSuite};
 
 /// Run a template initializer in its own task. Native template Drop can retain
@@ -200,7 +200,7 @@ impl FixtureScope {
             .resources
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        find_retained(&registered.templates, template).cloned()
+        registered.templates.get(template).cloned()
     }
 
     /// Run a template lookup as an owned producer and retain its result.
@@ -212,7 +212,7 @@ impl FixtureScope {
         produce(&self.resources, async move {
             let template = lookup.await?;
             let mut registered = resources.lock().unwrap_or_else(|error| error.into_inner());
-            Ok(retain(&mut registered.templates, template))
+            Ok(registered.templates.retain(template))
         })
         .await
     }
@@ -222,9 +222,15 @@ impl FixtureScope {
     /// all its pools registered. SQLx owns background minimum-connection
     /// maintenance; an eager `min_connections` pool may connect as soon as it exists.
     pub async fn empty(&self, plan: &ConnectionPlan) -> Result<FixtureDatabase, FixtureError> {
+        plan.validate(self.harness.connection_limits().connections_per_database())?;
+        let endpoint = self.endpoint.checked()?;
         let harness = self.harness.clone();
-        self.acquire(plan, async move { harness.empty_database().await })
-            .await
+        self.acquire(
+            &endpoint,
+            plan,
+            async move { harness.empty_database().await },
+        )
+        .await
     }
 
     /// Clone only a template retained by this scope's suite, with checked capacity.
@@ -234,24 +240,21 @@ impl FixtureScope {
         plan: &ConnectionPlan,
     ) -> Result<FixtureDatabase, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
-        // Report an endpoint refusal before an unknown template, as `empty`
-        // and the template entry points do; `acquire` checks it again.
-        self.endpoint.checked()?;
+        let endpoint = self.endpoint.checked()?;
         let template = self.retained(template)?;
-        self.acquire(plan, async move { template.database().await })
+        self.acquire(&endpoint, plan, async move { template.database().await })
             .await
     }
 
     async fn acquire<F>(
         &self,
+        endpoint: &HarnessEndpoint,
         plan: &ConnectionPlan,
         work: F,
     ) -> Result<FixtureDatabase, FixtureError>
     where
         F: Future<Output = Result<DatabaseLease, postgres_test_harness::Error>> + Send + 'static,
     {
-        plan.validate(self.harness.connection_limits().connections_per_database())?;
-        let endpoint = self.endpoint.checked()?;
         let capacity = self
             .capacity
             .clone()
@@ -273,7 +276,7 @@ impl FixtureScope {
             Ok(index)
         })
         .await?;
-        self.open(&endpoint, index, plan).await
+        self.open(endpoint, index, plan).await
     }
 
     fn pool_failed(&self, index: usize, error: sqlx::Error) -> FixtureError {
@@ -293,26 +296,18 @@ impl FixtureScope {
         index: usize,
         plan: &ConnectionPlan,
     ) -> Result<FixtureDatabase, FixtureError> {
-        let (name, url) = {
-            let resources = self
-                .resources
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let lease = &resources.fixtures[index].lease;
-            (
-                lease.database_name().to_owned(),
-                lease.database_url().to_owned(),
-            )
-        };
-        // Resolution runs no caller code. A refusal registers its cause with no
-        // pool constructed; the lease is already registered for cleanup.
+        let name = self
+            .resources
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .fixtures[index]
+            .lease
+            .database_name()
+            .to_owned();
+        // A refusal is retained before constructing any pool. The driver
+        // already owns the lease and will clean it after the body exits.
         let resolved = plan
-            .resolve(
-                endpoint,
-                &url,
-                &name,
-                super::endpoint::Environment::process(),
-            )
+            .resolve(endpoint, &name)
             .map_err(|error| self.pool_failed(index, error))?;
         // No await separates delivery from this registration: a waiter cancelled
         // later leaves every declared pool registered. Unlike connect().await,

@@ -5,7 +5,8 @@ use std::{fmt, future::Future, sync::Arc};
 use postgres_test_harness::{BoxError, DatabaseTemplate, TemplateFingerprint};
 use sqlx::postgres::PgConnectOptions;
 
-use super::endpoint::{Environment, HarnessEndpoint};
+use super::FixtureError;
+use super::endpoint::HarnessEndpoint;
 
 /// A template database retained by a fixture suite.
 ///
@@ -14,7 +15,9 @@ use super::endpoint::{Environment, HarnessEndpoint};
 /// `from_template` and `derive` methods. It exposes only identity: databases
 /// are cloned from it through a suite or scope, which checks the endpoint and
 /// owns the lease, and children are derived through them too, so every
-/// initializer receives a [`TemplateTarget`].
+/// initializer receives a [`TemplateTarget`]. Cloning or returning this handle
+/// from a run retains only its identity. The issuing suite or scope owns the
+/// native template and its shared PostgreSQL lock.
 ///
 /// Migration: 0.0.1 returned the harness's `DatabaseTemplate`. Replace its
 /// `derive(spec, |url| ..)` with `suite.derive(&template, spec, |target| ..)`
@@ -37,19 +40,24 @@ use super::endpoint::{Environment, HarnessEndpoint};
 /// ```
 #[derive(Clone)]
 pub struct FixtureTemplate {
-    pub(super) inner: DatabaseTemplate,
+    identity: Arc<TemplateIdentity>,
+}
+
+struct TemplateIdentity {
+    database: String,
+    fingerprint: TemplateFingerprint,
 }
 
 impl FixtureTemplate {
     /// The template database's name, for catalog observations.
     pub fn database_name(&self) -> &str {
-        self.inner.database_name()
+        &self.identity.database
     }
 
-    /// The complete template identity, including every ancestor of a derived
-    /// template.
+    /// The native fingerprint, including every ancestor of a derived template.
+    /// Two suites can issue distinct handles with the same fingerprint.
     pub fn fingerprint(&self) -> TemplateFingerprint {
-        self.inner.fingerprint()
+        self.identity.fingerprint
     }
 }
 
@@ -103,18 +111,22 @@ pub struct TemplateTarget {
 }
 
 impl TemplateTarget {
-    /// Bind `harness_url`, the URL the harness hands its initializer, to the
-    /// suite's endpoint and the database name the harness recorded in it.
-    fn new(
-        endpoint: &HarnessEndpoint,
-        harness_url: &str,
-        environment: Environment,
-    ) -> Result<Self, sqlx::Error> {
-        environment.validate()?;
-        let database = HarnessEndpoint::recorded_database(harness_url)
-            .ok_or_else(|| sqlx::Error::Configuration(Box::new(super::LeaseDatabaseMismatch)))?;
-        endpoint.bind(harness_url, &database)?;
-        let options = endpoint.options(&database)?;
+    /// The pinned harness hands only its initializer a URL built with its
+    /// generated database name as the path. Only that path supplies data.
+    fn new(endpoint: &HarnessEndpoint, harness_url: &str) -> Result<Self, sqlx::Error> {
+        let url = url::Url::parse(harness_url).ok();
+        let database = url
+            .as_ref()
+            .and_then(|url| url.path().strip_prefix('/'))
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+            .ok_or_else(|| sqlx::Error::Configuration(Box::new(super::LeaseDatabaseMismatch)))?
+            .to_owned();
+        let options = endpoint.fixture_options(&database)?;
         Ok(Self { database, options })
     }
 
@@ -141,32 +153,44 @@ impl fmt::Debug for TemplateTarget {
     }
 }
 
-/// The template `retained` holds under `template`'s name: suites and scopes
-/// clone and derive only from templates they retain.
-pub(super) fn find_retained<'a>(
-    retained: &'a [DatabaseTemplate],
-    template: &FixtureTemplate,
-) -> Result<&'a DatabaseTemplate, super::FixtureError> {
-    retained
-        .iter()
-        .find(|candidate| candidate.database_name() == template.database_name())
-        .ok_or(super::FixtureError::UnknownTemplate)
+/// Each registry owns its native templates. The identity allocation is shared
+/// only with handles issued by that entry, including on repeated cache hits.
+#[derive(Default)]
+pub(super) struct TemplateRegistry {
+    entries: Vec<(FixtureTemplate, DatabaseTemplate)>,
 }
 
-/// Retain `template` once under its name and hand out its fixture handle.
-pub(super) fn retain(
-    retained: &mut Vec<DatabaseTemplate>,
-    template: DatabaseTemplate,
-) -> FixtureTemplate {
-    let handle = FixtureTemplate { inner: template };
-    if find_retained(retained, &handle).is_err() {
-        retained.push(handle.inner.clone());
+impl TemplateRegistry {
+    pub(super) fn get(&self, handle: &FixtureTemplate) -> Result<&DatabaseTemplate, FixtureError> {
+        self.entries
+            .iter()
+            .find(|(issued, _)| Arc::ptr_eq(&issued.identity, &handle.identity))
+            .map(|(_, native)| native)
+            .ok_or(FixtureError::UnknownTemplate)
     }
-    handle
+
+    pub(super) fn retain(&mut self, native: DatabaseTemplate) -> FixtureTemplate {
+        let fingerprint = native.fingerprint();
+        if let Some((handle, _)) = self
+            .entries
+            .iter()
+            .find(|(handle, _)| handle.fingerprint() == fingerprint)
+        {
+            return handle.clone();
+        }
+        let handle = FixtureTemplate {
+            identity: Arc::new(TemplateIdentity {
+                database: native.database_name().to_owned(),
+                fingerprint,
+            }),
+        };
+        self.entries.push((handle.clone(), native));
+        handle
+    }
 }
 
-/// Run `initializer` on the target the harness URL selects. A refusal is the
-/// initializer's failure, so the harness aborts the template.
+/// Run `initializer` on the suite endpoint for the native callback's database.
+/// A refusal fails initialization, so the harness aborts the template.
 pub(super) async fn initialize<F, Fut>(
     endpoint: Arc<HarnessEndpoint>,
     harness_url: String,
@@ -176,7 +200,7 @@ where
     F: FnOnce(TemplateTarget) -> Fut,
     Fut: Future<Output = Result<(), BoxError>>,
 {
-    let target = TemplateTarget::new(&endpoint, &harness_url, Environment::process())?;
+    let target = TemplateTarget::new(&endpoint, &harness_url)?;
     initializer(target).await
 }
 

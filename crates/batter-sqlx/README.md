@@ -1079,20 +1079,13 @@ could read is set (every `PG` name except `PGDATA` and `PG_`-prefixed ones
 such as `PG_COLOR`; put every setting in the admin URL instead), when the admin
 URL declares `hostaddr`, no host, or several hosts or ports, or a `dbname`
 parameter (which the harness would copy into every lease URL, overriding its
-database), or when it selects a setting SQLx options cannot carry. The
-`fixture_database_parameter_refused_before_provisioning` live probe proves the
-`dbname` refusal on the owned, low-level and template paths with nothing
-provisioned. A lease URL whose database still differs from the recorded name as
-tokio-postgres reads it is refused with `LeaseDatabaseMismatch`, and one that
-reaches another endpoint with `UnsupportedHarnessEndpoint`. These lease checks,
-and the environment recheck made just before pools are built, travel inside
-`sqlx::Error::Configuration` before any pool exists. Harness-derived leases can
-no longer fail the two lease checks, so offline unit tests, not a live probe,
-cover them and the endpoint mapping; the environment recheck still applies to
-every lease. Any of these refusals is retained by the same code as a failed
-connectivity check, which live pool-failure probes such as
-`fixture_handled_pool_error_retained` exercise; the refusal triggers
-themselves have offline cover only.
+database), contains a literal fragment delimiter (`#`), or selects a setting
+SQLx options cannot carry. For example, use `?application_name=fixture%23local`
+to send `fixture#local`. The harness removes fragments when it derives its URLs.
+After provisioning, the suite takes the database directly from its native
+lease and checks the environment again before building one set of SQLx
+options. Each declared pool receives a clone with its selected login. A
+late refusal follows the same cleanup path as a failed pool connection.
 
 The pinned harness opens connections with `NoTls`. An omitted TLS mode,
 `sslmode=prefer` and `sslmode=disable` all yield plaintext for the harness,
@@ -1108,19 +1101,24 @@ A pool declared with `PlannedPool::password_login` supplies its own credentials.
 Both fixture template entry points check the endpoint before the harness
 looks up the fingerprint, so a cached and an uncached template are refused
 alike; a refused call starts no producer and the owned run records nothing for
-it. On cache misses, initializers receive a `TemplateTarget` whose
-`connect_options()` are built like fixture pool options for the template's
-recorded name; if the harness URL would select another database or endpoint,
-the initializer is not called and the harness aborts the template. The
-returned `FixtureTemplate` exposes only its name and fingerprint: derive a
-child with `FixtureSuite::derive` or `FixtureScope::derive`, which retain it
-for `from_template`. Test code that opens its own pool beside
-a fixture uses `harness_connect_options(&harness, &lease)` or
-`harness_admin_connect_options(&harness)` instead of handing
-`admin_database_url()` or a lease URL to SQLx. The first takes the lease, not
-a database name, so it cannot open the admin database, and refuses a lease
-that reaches another endpoint than the harness. It cannot tell two harnesses
-on the same server and login apart, since a lease carries no issuer identity.
+it. On a cache miss the harness passes its initializer a URL. Batter takes
+only the generated database name from that path and builds the
+`TemplateTarget` on the suite's endpoint after a fresh environment check.
+`FixtureTemplate` exposes its name and fingerprint. Only its issuing suite,
+including the scope created by `start`, accepts it for `derive` or
+`from_template`. Other suites return `UnknownTemplate`, even when they share
+the same harness and have retained the same native template. Keeping a handle
+in a completed report retains its identity. The suite owns the native handle
+and its PostgreSQL lock.
+
+Test code that opens its own pool beside a fixture uses
+`harness_connect_options(&harness, &lease)` or
+`harness_admin_connect_options(&harness)`. The first receives its lease
+independently. It checks the lease URL's database against its recorded name,
+refuses the admin database, and checks server, login and session settings
+against the supplied harness. A database mismatch produces
+`LeaseDatabaseMismatch` inside `sqlx::Error::Configuration`. This helper
+cannot establish which harness issued a lease with identical endpoint settings.
 
 These rules make the fixture's SQLx pools reach the server and database the
 harness provisioned under three preconditions that are not enforced: a host

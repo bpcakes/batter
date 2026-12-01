@@ -1140,17 +1140,14 @@ after the failing one, is closed before lease cleanup. SQLx maintains its
 configured minimum in the background; an eager pool may connect as soon as it
 exists. Only the owned `FixtureScope` path keeps every pool registered when its
 acquisition waiter is cancelled; cancelling low-level `empty`/`from_template`
-still drops the half-built fixture and can invoke destructive lease Drop. A lease URL selecting another database (for example through a `dbname`
-query parameter) is refused with `LeaseDatabaseMismatch` inside
-`sqlx::Error::Configuration` before any pool exists. Fixture pools take their
-endpoint from one tokio-postgres parse of the harness admin URL, the parser
-the harness provisions with, and their database from the harness's recorded
-name; they refuse with `UnsupportedHarnessEndpoint` when that parse cannot be
-carried into SQLx options, including while any client `PG*` environment
-variable is set; suites check before provisioning and return
-`FixtureError::Endpoint`. Use
-`harness_connect_options` or `harness_admin_connect_options` for other pools
-beside a fixture.
+still drops the half-built fixture and can invoke destructive lease Drop.
+The suite checks the admin URL for a `dbname` query parameter and literal
+fragments before provisioning. A refused endpoint returns
+`FixtureError::Endpoint`. After provisioning, the suite builds checked SQLx
+options for its native lease name and clones them for each pool. Use
+`harness_connect_options` or `harness_admin_connect_options` for other
+pools beside a fixture. The former also checks the independently supplied
+lease URL. A different database produces `LeaseDatabaseMismatch`.
 
 `ConnectionPlan::declare` collects `PlannedPool::lease_login` and
 `PlannedPool::password_login` declarations, each returning a `PoolKey` that
