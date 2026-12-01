@@ -136,10 +136,10 @@ documentation before adding `PgDecisionRead`:
 - sqlx-macros-core 0.9.0 `src/query/output.rs:152-163`: for a checked macro
   column of exact type, the generated mapper reads
   `row.try_get_unchecked::<T, _>(i)` at the build-time ordinal. Only a wildcard
-  type override falls back to the checked `row.try_get(i)`. A changed SQL type
-  at the same ordinal is therefore decoded as the build-time type without an
-  error, which is why the decision read's caller guidance asks for compatible
-  types as well as order.
+  type override falls back to the checked `row.try_get(i)`. In sqlx-core
+  0.9.0 `src/row.rs`, `try_get_unchecked` skips the SQL type compatibility
+  check and still calls `Decode::decode`, which can fail. Either ordinal read
+  can return the wrong field if columns of the same type change places.
 - SQLx 0.9.0 transaction status: `Connection::is_in_transaction` counts SQLx's
   own `begin` depth (`sqlx-postgres/src/transaction.rs`); the ReadyForQuery
   status that `PgConnection` records is read only by the `pub(crate)`

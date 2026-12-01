@@ -73,9 +73,9 @@ contracts, capability facts and validation history.
   ```
 
   A crate that implements `sqlx_core::any::AnyConnectionBackend` for a custom
-  `Any` backend must add `describe`, which takes `&mut self` and returns the
-  `Any` description; the built-in PostgreSQL backend in `sqlx-postgres` 0.9.0
-  `src/any.rs` shows the conversion:
+  `Any` backend must add `describe`. This example wraps a `PgConnection` in
+  `self.connection`. With SQLx's `any` and `postgres` features, the PostgreSQL
+  column and type info implement the conversions required by `try_into_any`.
 
   ```rust
   // Before: `impl sqlx_core::any::AnyConnectionBackend for Custom` without `describe`.
@@ -85,7 +85,10 @@ contracts, capability facts and validation history.
       &mut self,
       sql: sqlx::SqlStr,
   ) -> futures_util::future::BoxFuture<'_, Result<sqlx::Describe<sqlx::Any>, sqlx::Error>> {
-      Box::pin(async move { self.describe_as_any(sql).await })
+      Box::pin(async move {
+          let description = sqlx::Executor::describe(&mut self.connection, sql).await?;
+          description.try_into_any()
+      })
   }
   ```
 

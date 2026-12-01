@@ -56,6 +56,7 @@ pub const MARKER: &str = "secret-decision-marker";
 /// Bound for every wait on the peer; exceeding it fails the test.
 pub const OBSERVE: Duration = Duration::from_secs(5);
 const SSL_REQUEST: [u8; 4] = 80_877_103_i32.to_be_bytes();
+const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 /// How a recorded connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,7 +298,21 @@ async fn read_message(socket: &mut TcpStream) -> Option<Wire> {
 
 async fn read_body(socket: &mut TcpStream) -> Option<Vec<u8>> {
     let length = usize::try_from(socket.read_i32().await.ok()?).ok()?;
-    let mut body = vec![0; length.checked_sub(4)?];
+    if !(4..=MAX_FRAME_BYTES).contains(&length) {
+        return None;
+    }
+    let mut body = vec![0; length - 4];
     socket.read_exact(&mut body).await.ok()?;
     Some(body)
+}
+
+#[tokio::test]
+async fn oversized_startup_frame_closes_before_reading_its_body() {
+    let peer = Peer::start(Script::SilentStartup).await;
+    let mut socket = TcpStream::connect(peer.address).await.unwrap();
+    let length = i32::try_from(MAX_FRAME_BYTES + 1).unwrap();
+    socket.write_i32(length).await.unwrap();
+    let transcript = peer.ended(0).await;
+    assert_eq!(transcript.end, End::Closed);
+    assert!(transcript.messages.is_empty());
 }

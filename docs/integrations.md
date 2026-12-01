@@ -510,11 +510,12 @@ array element type names unescaped into the lookups by name it runs as simple
 queries, before Parse for an argument's own type and between Parse and Bind for
 types nested in composite or array arguments. A crafted name can therefore add
 commands on the decision connection. A query macro's mapper (`query!`,
-`query_as!`) reads columns at its build-time ordinals and decodes a column of
-known type unchecked as its build-time type, which the decision connection's
-fresh description does not change. Name the columns rather than `SELECT *`,
-keep their SQL types compatible, and where schemas can differ read with the
-checked `Row::try_get` or cast explicitly in the SQL. A text without a command returns `PgDecisionError::NoCommand`, never
+`query_as!`) reads columns at build-time ordinals even after a fresh
+description. For a known type it skips the runtime SQL type check, so a type
+change can cause a decode error or a wrong value. List columns in the expected
+order with compatible types, using casts where needed. Where the order can
+vary, read by name with `row.try_get::<bool, _>("approved")`.
+A text without a command returns `PgDecisionError::NoCommand`, never
 an empty result. Treat an
 interruption at `PgDecisionStage::Statement` as an unknown outcome. The read is
 one statement, not a transaction, lock or fence: the application still owns the

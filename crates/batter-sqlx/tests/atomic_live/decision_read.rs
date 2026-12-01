@@ -96,9 +96,9 @@ async fn statements<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
     (output, executed)
 }
 
-/// While the retired backend remains visible its last statement is `sql`, so
-/// nothing ran after the decision on that session; then it ends within the
-/// bound. Its state is not checked: SQLx returns a statement error as soon as
+/// While the retired backend remains visible, check the prefix of `sql` its
+/// activity buffer can hold. The SQLx event assertion covers the full text.
+/// Its state is not checked: SQLx returns a statement error as soon as
 /// the server reports it, before the server's ReadyForQuery, so the backend can
 /// still be `active` when first observed. It usually ends before the first
 /// observation; the count is printed.
@@ -107,6 +107,15 @@ pub(super) async fn last_statement_then_gone(
     pid: i32,
     sql: &str,
 ) -> Result {
+    // pg_settings reports this limit in bytes, including the terminating NUL.
+    let bytes: i32 = bounded(
+        sqlx::query_scalar(
+            "SELECT setting::int FROM pg_catalog.pg_settings WHERE name = 'track_activity_query_size'",
+        )
+        .fetch_one(&mut *observer),
+    )
+    .await??;
+    let expected = &sql[..sql.floor_char_boundary(usize::try_from(bytes - 1)?)];
     let deadline = Instant::now() + OBSERVE;
     let mut visible = 0_u32;
     loop {
@@ -121,7 +130,7 @@ pub(super) async fn last_statement_then_gone(
             return Ok(());
         };
         require!(
-            query == sql,
+            query == expected,
             "the retired session ran nothing after its decision"
         )?;
         visible += 1;

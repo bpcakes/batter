@@ -1876,13 +1876,13 @@ nested in composite or array arguments, which SQLx checks between Parse and Bind
 on every execution and looks up only on a cache miss.
 A lookup between Parse and Bind destroys an unnamed statement, so the read
 always prepares a named one, and it never reuses a value's prepared metadata,
-so SQLx describes the statement on the decision connection. That fixes SQLx's
-column metadata, not a positional mapper. A query macro's mapper reads columns
-at its build-time ordinals and decodes a column of known type unchecked as its
-build-time type, so a changed SQL type at the same ordinal is misdecoded without
-an error. Keeping the projection's order and compatible SQL types is the
-caller's obligation; where schemas can differ, a checked `Row::try_get` or an
-explicit SQL cast avoids it. The one-command
+so SQLx describes the statement on the decision connection. Query macros still
+read fields at build-time ordinals. For known types they skip the runtime SQL
+type check and call `Decode`, which can fail or return a wrong value if the
+type changed. Callers must project columns in the expected order with
+compatible SQL types, using explicit casts where necessary. If the order can
+vary, read by name with `row.try_get::<bool, _>("approved")`: two boolean
+columns can trade positions and both pass an ordinal type check. The one-command
 bound covers the decision statement; SQLx's lookups stay SQLx's own statements.
 Its lookups by name are built from the arguments' type metadata, and SQLx 0.9
 interpolates array element type names into them unescaped. A legitimate name

@@ -324,6 +324,39 @@ async fn the_budget_starts_when_the_read_is_constructed() {
     assert_eq!(peer.accepted(), 0, "nothing was acquired or sent");
 }
 
+#[tokio::test]
+async fn waiting_for_the_pool_slot_consumes_the_statement_budget() {
+    let peer = Peer::start(Script::SilentExecution).await;
+    let database = peer.database();
+    let held = database.pool().acquire().await.unwrap();
+    let owner = OperationOwner::new(Duration::from_secs(60)).unwrap();
+    let budget = Duration::from_secs(30);
+    tokio::time::pause();
+    let deadline = tokio::time::Instant::now() + budget;
+    let read = PgDecisionRead::within(&database, owner.context(), budget, "decision.short");
+    let mut pending = pin!(read.unwrap().fetch_all(query()));
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    // Spend two seconds waiting for the only slot, then allow real socket I/O.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    drop(held);
+    drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
+    tokio::time::pause();
+    tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+    // A fresh statement budget would still have at least two seconds left.
+    let result = futures_util::poll!(pending.as_mut());
+    tokio::time::resume();
+    let Poll::Ready(Err(error)) = result else {
+        panic!("statement did not expire at the original deadline: {result:?}");
+    };
+    interrupted(
+        &error,
+        Interruption::DeadlineExceeded,
+        PgDecisionStage::Statement,
+    );
+    retired_after_statement(&peer, &database, 0).await;
+}
+
 /// A value whose encoding always fails, as a failing `bind` records.
 struct Unencodable;
 

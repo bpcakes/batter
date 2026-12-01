@@ -152,14 +152,13 @@ A simple query between Parse and Bind destroys an unnamed statement, so the
 read always prepares a named one, which ends with the retired session. It never
 reuses a value's prepared metadata, so SQLx describes the statement on the
 decision connection and its column metadata (names, types and order) is that
-connection's, even for a statement prepared under another search path. That
-fixes access by column name, not a positional mapper: a query macro's mapper
-(`query!`, `query_as!`) reads each field at the ordinal checked when it was
-built and decodes a column of known type unchecked as its build-time type
-(`try_get_unchecked`). The decision statement's projection must therefore keep
-both that order and compatible SQL types (name the columns rather than
-`SELECT *`). Where the schema on the decision connection can differ, read with
-the checked `Row::try_get` or cast explicitly in the SQL. The one-command bound is about the decision
+connection's, even for a statement prepared under another search path. Query
+macros (`query!`, `query_as!`) still read fields at build-time ordinals. For
+known types, `try_get_unchecked` skips the runtime SQL type check. Decoding
+can fail or yield a wrong value after a type change. List columns in the
+expected order and cast explicitly where necessary to keep types compatible.
+If the order can vary, read by name with `row.try_get::<bool, _>("approved")`.
+The one-command bound is about the decision
 statement; SQLx's lookups stay SQLx's own statements. Its lookups by name are
 built from the arguments' type metadata, and SQLx 0.9 interpolates array
 element type names into them unescaped, in a text that can hold several

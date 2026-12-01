@@ -166,9 +166,10 @@ It takes the value's arguments before acquiring and refuses a value without
 them; the statement reaches SQLx only through its private executor, whose
 `Execute` value never reports absent arguments, always names its statement and
 never forwards a value's prepared metadata. That fixes SQLx's column metadata
-only. A positional mapper, a query macro's build-time ordinals decoded
-unchecked as the build-time types, needs a projection with matching order and
-compatible SQL types, which stays documented as the caller's obligation. The executor
+only. Query macros read by build-time ordinal and skip the runtime SQL type
+check for known types. Decoding can still fail. Require matching projection
+order and compatible types for these mappers, and recommend checked reads by
+column name when order can vary. The executor
 returns a result only
 after a completed command, reading the whole response first. Never pass the
 value straight to a connection or let SQLx choose the simple protocol, an

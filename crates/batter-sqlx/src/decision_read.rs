@@ -92,16 +92,13 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///
 /// What rests on the caller, on PostgreSQL and on SQLx:
 ///
-/// - **Positional mappers.** A fresh description fixes SQLx's column
-///   metadata, not a mapper that reads columns by position. The mapper a query
-///   macro (`query!`, `query_as!`) generates reads each field at the ordinal
-///   checked when it was built and, for a column of a known type, decodes it
-///   unchecked as that build-time type (`try_get_unchecked`). A changed SQL type
-///   at the same ordinal is then decoded as the old type without an error. The
-///   decision statement's projection must therefore keep both that order and
-///   compatible SQL types on the decision connection: name the columns rather
-///   than `SELECT *`. Where the schema there can differ, read the columns with
-///   the checked `Row::try_get`, or cast them explicitly in the SQL.
+/// - **Positional mappers.** A query macro (`query!`, `query_as!`) reads each
+///   field at its build-time ordinal, even after a fresh description. For a
+///   known type, `try_get_unchecked` skips the runtime SQL type check and
+///   still calls `Decode`. Incompatible bytes can yield an error or a wrong
+///   value. List columns in the expected order and use explicit SQL casts
+///   where needed to keep their types compatible. If the order can vary,
+///   use a checked read by name, e.g. `row.try_get::<bool, _>("approved")`.
 /// - **Trusted type metadata.** SQLx 0.9 interpolates an array element type
 ///   name, unescaped, into its lookups by name, which it sends as simple
 ///   queries whose text may hold several commands: before Parse for an
