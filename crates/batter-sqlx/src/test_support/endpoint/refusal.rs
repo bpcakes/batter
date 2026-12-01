@@ -97,7 +97,10 @@ pub enum HarnessEndpointReason {
     /// required channel binding or TLS, or connection tuning
     /// (`tcp_user_timeout`, `keepalives*`).
     UnsupportedSetting,
-    /// The admin URL names no user.
+    /// The admin URL names no user. For peer authentication, change
+    /// `postgres://%2Ftmp/postgres` to `postgres://owner@%2Ftmp/postgres`,
+    /// replacing `owner` with the peer-authenticated OS user. The refusal
+    /// reads `the fixture admin URL names no user`.
     MissingUser,
     /// The admin URL's TCP host name contains a bracket. SQLx trims leading
     /// and trailing brackets before resolving, so it would look up a different

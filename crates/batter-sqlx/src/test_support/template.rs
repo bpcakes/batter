@@ -151,16 +151,18 @@ impl TemplateTarget {
     ) -> Result<(), sqlx::migrate::MigrateError> {
         migrator.run(&self.pool).await
     }
+}
 
-    /// Escape hatch for clients that require native options. Changing these
-    /// options can select another server or database. The caller owns every
-    /// connection it opens and must close it before the initializer returns.
-    ///
-    /// Migration: for custom clients that used `TemplateTarget::connect_options`,
-    /// use `target.low_level_connect_options()` and retain those obligations.
-    pub fn low_level_connect_options(&self) -> PgConnectOptions {
-        (*self.pool.connect_options()).clone()
-    }
+/// Resolve native options for a caller-owned connection to this target.
+/// Changing these options can retarget the connection. Close every connection
+/// you open before returning from the initializer, including on failure.
+///
+/// Migration: replace `TemplateTarget::connect_options` or
+/// `TemplateTarget::low_level_connect_options` with
+/// `low_level::template_connect_options(target)` for a custom client.
+/// Use [`TemplateTarget::executor`] for fixture SQL.
+pub fn template_connect_options(target: &TemplateTarget) -> PgConnectOptions {
+    (*target.pool.connect_options()).clone()
 }
 
 impl fmt::Debug for TemplateTarget {

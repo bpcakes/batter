@@ -10,7 +10,6 @@ readme = "../README.md"
 repository = "https://github.com/bpcakes/batter"
 homepage = "https://github.com/bpcakes/batter"
 documentation = "https://docs.rs/runledger-runtime"
-exclude = ["AGENTS.md"]
 keywords = ["jobs", "workflows", "postgres", "queue"]
 categories = ["asynchronous", "database"]
 

@@ -44,6 +44,12 @@ pub use plan::{ConnectionPlan, LeaseDatabaseMismatch, PlanDeclaration, PlannedPo
 pub use sessions::{CleanupPhase, DatabaseProgress, SessionObserver};
 pub use template::{FixtureTemplate, TemplateTarget};
 
+/// Caller-owned fixture connections. Prefer [`TemplateTarget::executor`]
+/// and [`TemplateTarget::migrate`] for library-owned initialization.
+pub mod low_level {
+    pub use super::template::template_connect_options;
+}
+
 pub use report::{
     AcquisitionFailure, BodyFailure, DatabaseCleanup, FixtureReport, FixtureReportRef,
 };

@@ -51,9 +51,15 @@ async fn acquired_cleanup_survives_refused_environment() {
             .acquire_owned()
             .await
             .expect("cleanup permit");
-        let db = create_database_at(&url, admin.clone(), "retained_cleanup_", permit)
-            .await
-            .expect("create on admitted endpoint");
+        let db = create_database_at(
+            &url,
+            admin.clone(),
+            "retained_cleanup_",
+            permit,
+            DEFAULT_TEMPLATE,
+        )
+        .await
+        .expect("create on admitted endpoint");
         let name = db.name().to_owned();
         assert!(
             name.contains("__"),

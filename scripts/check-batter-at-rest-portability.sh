@@ -617,7 +617,6 @@ fi
 unpacked_crate=${unpacked_dirs[0]}
 
 for required_artifact_path in \
-    AGENTS.md \
     Cargo.lock \
     LICENSE \
     README.md \

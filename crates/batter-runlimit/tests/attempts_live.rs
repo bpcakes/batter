@@ -6,9 +6,11 @@ use batter_core::operation::OperationContext;
 use batter_runlimit::attempts::{
     AttemptError, AttemptPhase, AttemptRunner, AttemptWriteError, Authentication,
 };
-use batter_sqlx::{PgAtomicError, PgProfiledPool, PgScopeError, PgSessionProfile};
+use batter_sqlx::{
+    PgAtomicError, PgProfiledPool, PgScopeError, PgSessionProfile, PgSessionTimeouts,
+};
 use runlimit_core::{KeyHasher, PolicyId, QuotaPeriod, ScopeId, attempts::*};
-use runlimit_postgres::attempts::PostgresAttemptLimiter;
+use runlimit_postgres::{PostgresSchema, attempts::PostgresAttemptLimiter};
 use sqlx::PgPool;
 use std::{
     convert::Infallible,
@@ -40,15 +42,17 @@ impl Fixture {
             login,
             login,
             vec!["public".into()],
-            Duration::ZERO,
-            Duration::ZERO,
+            PgSessionTimeouts::disabled(),
         )
         .unwrap();
         let database = batter_sqlx::low_level::connect_profiled_pool(options, profile, 8)
             .await
             .unwrap();
         let pool = database.pool().clone();
-        let native = PostgresAttemptLimiter::new(pool.clone());
+        let native = PostgresAttemptLimiter::new(
+            pool.clone(),
+            PostgresSchema::new(database.profile().schema()).unwrap(),
+        );
         INITIALIZED.get_or_init(|| async {
             let version: String = sqlx::query_scalar("SHOW server_version_num")
                 .fetch_one(&pool).await.unwrap();

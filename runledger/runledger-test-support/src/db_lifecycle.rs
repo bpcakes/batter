@@ -7,7 +7,9 @@ use sqlx::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::postgres_container::{FIXTURE_TRANSPORT_QUERY, admin_database_url, fixture_options};
+use crate::postgres_container::{
+    FIXTURE_TRANSPORT_QUERY, admin_database_url, fixture_options, migrated_template_cell,
+};
 
 mod name;
 use name::DatabaseName;
@@ -15,6 +17,7 @@ use name::DatabaseName;
 const TEST_DB_CONNECTION_BUDGET_ENV: &str = "RUNLEDGER_TEST_DB_CONNECTION_BUDGET";
 const DEFAULT_TEST_DB_CONNECTION_BUDGET: usize = 64;
 const DEFAULT_CREATE_DATABASE_PERMITS: u32 = 9;
+const DEFAULT_TEMPLATE: &str = "template1";
 
 static EPHEMERAL_DB_CONNECTION_BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
@@ -23,18 +26,58 @@ pub struct TestDbConnectionBudgetPermit {
     _permit: OwnedSemaphorePermit,
 }
 
+/// Opens a separate writable database with the bundled SQLx migration history.
+/// A process-owned container clones its sealed, migrated template. An external
+/// cluster applies the migrations to the new database. Pass both returned
+/// values to [`teardown_ephemeral_pool`] to await removal.
 pub async fn setup_ephemeral_pool(
     prefix: &str,
     max_connections: u32,
 ) -> (PgPool, EphemeralDatabase) {
-    let (pool, database) = setup_unmigrated_ephemeral_pool(prefix, max_connections).await;
+    let mut permit = acquire_ephemeral_db_permit(max_connections.saturating_add(1)).await;
+    if let Some(cell) = migrated_template_cell().await {
+        let template = cell
+            .get_or_init(|| build_migrated_template(&mut permit))
+            .await;
+        return setup_reserved_pool(prefix, max_connections, permit, template).await;
+    }
 
+    let (pool, database) =
+        setup_reserved_pool(prefix, max_connections, permit, DEFAULT_TEMPLATE).await;
+    migrate(&pool).await;
+    (pool, database)
+}
+
+async fn migrate(pool: &PgPool) {
     let migrations_dir = runledger_migrations_dir();
     let migrator = sqlx::migrate::Migrator::new(migrations_dir.as_path())
         .await
         .expect("load migrations");
-    migrator.run(&pool).await.expect("run migrations");
-    (pool, database)
+    migrator.run(pool).await.expect("run migrations");
+}
+
+async fn build_migrated_template(reservation: &mut OwnedSemaphorePermit) -> String {
+    // Admission has already reserved this caller's capacity. Use one of its
+    // permits for the migration and admin connections in sequence.
+    let permit = reservation
+        .split(1)
+        .expect("pool reservation includes an admin connection");
+    let (pool, database) =
+        setup_reserved_pool("runledger_template", 1, permit, DEFAULT_TEMPLATE).await;
+    migrate(&pool).await;
+    pool.close().await;
+    let admin = connect_admin_pool(
+        fixture_options(admin_database_url().await).expect("resolve template admin"),
+    )
+    .await
+    .expect("connect template admin");
+    let seal = format!("ALTER DATABASE {} ALLOW_CONNECTIONS false", database.name());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(seal))
+        .execute(&admin)
+        .await
+        .expect("seal migrated template");
+    admin.close().await;
+    database.retain_in_owned_container(reservation)
 }
 
 pub async fn setup_ephemeral_pool_with_untracked_migrations(
@@ -53,7 +96,16 @@ pub async fn setup_unmigrated_ephemeral_pool(
     max_connections: u32,
 ) -> (PgPool, EphemeralDatabase) {
     let permit = acquire_ephemeral_db_permit(max_connections.saturating_add(1)).await;
-    let database = create_ephemeral_database_with_permit(prefix, permit)
+    setup_reserved_pool(prefix, max_connections, permit, DEFAULT_TEMPLATE).await
+}
+
+async fn setup_reserved_pool(
+    prefix: &str,
+    max_connections: u32,
+    permit: OwnedSemaphorePermit,
+    template: &str,
+) -> (PgPool, EphemeralDatabase) {
+    let database = create_ephemeral_database_with_permit(prefix, permit, template)
         .await
         .expect("create ephemeral database");
     let pool = PgPoolOptions::new()
@@ -124,6 +176,18 @@ impl std::fmt::Debug for EphemeralDatabase {
 }
 
 impl EphemeralDatabase {
+    // The sealed template lasts until its private container is removed. An
+    // interrupted build still owns ordinary database cleanup until this point.
+    fn retain_in_owned_container(mut self, reservation: &mut OwnedSemaphorePermit) -> String {
+        let DatabaseCleanup::Armed { permit, .. } =
+            std::mem::replace(&mut self.cleanup, DatabaseCleanup::Complete)
+        else {
+            unreachable!("only a newly sealed database can transfer its reservation")
+        };
+        reservation.merge(permit);
+        self.name.as_str().to_owned()
+    }
+
     #[must_use]
     pub fn name(&self) -> &str {
         self.name.as_str()
@@ -162,16 +226,17 @@ impl Drop for EphemeralDatabase {
 
 pub async fn create_ephemeral_database(prefix: &str) -> Result<EphemeralDatabase, sqlx::Error> {
     let permit = acquire_ephemeral_db_permit(DEFAULT_CREATE_DATABASE_PERMITS).await;
-    create_ephemeral_database_with_permit(prefix, permit).await
+    create_ephemeral_database_with_permit(prefix, permit, DEFAULT_TEMPLATE).await
 }
 
 async fn create_ephemeral_database_with_permit(
     prefix: &str,
     permit: OwnedSemaphorePermit,
+    template: &str,
 ) -> Result<EphemeralDatabase, sqlx::Error> {
     let admin_url = admin_database_url().await;
     let admin = fixture_options(admin_url)?;
-    create_database_at(admin_url, admin, prefix, permit).await
+    create_database_at(admin_url, admin, prefix, permit, template).await
 }
 
 async fn create_database_at(
@@ -179,12 +244,13 @@ async fn create_database_at(
     admin: PgConnectOptions,
     prefix: &str,
     permit: OwnedSemaphorePermit,
+    template: &str,
 ) -> Result<EphemeralDatabase, sqlx::Error> {
     let name = DatabaseName::generate(prefix);
     let url = with_database_name(admin_url, name.as_str());
     let pool = connect_admin_pool(admin).await?;
-    // The generated name consists of ASCII letters, digits and underscores.
-    let create_sql = format!("CREATE DATABASE {}", name.as_str());
+    // Both identifiers are generated locally or the fixed default template.
+    let create_sql = format!("CREATE DATABASE {} TEMPLATE {template}", name.as_str());
     let result = sqlx::raw_sql(sqlx::AssertSqlSafe(create_sql))
         .execute(&pool)
         .await;
@@ -240,6 +306,8 @@ fn ephemeral_db_connection_budget_size() -> usize {
 /// Drop a database by name on the currently admitted admin endpoint.
 /// Lowercase fixture identifiers are used exactly, including consecutive
 /// underscores. Other free-form input uses the historical prefix normalization.
+/// Migration: `drop_database("fixture__1")` now removes that exact identifier.
+/// Pass `"fixture_1"` to remove the previously normalized name.
 /// Prefer [`EphemeralDatabase::teardown`] for an acquired fixture.
 pub async fn drop_database(database_name: &str) -> Result<(), sqlx::Error> {
     let admin_url = admin_database_url().await;
@@ -367,12 +435,77 @@ mod tests {
             setup_ephemeral_pool_with_untracked_migrations("support_untracked", 1).await;
         assert!(relation_exists(&pool, "job_queue").await);
         assert!(!relation_exists(&pool, "_sqlx_migrations").await);
+        let direct_attributes = database_attributes(&pool).await;
         teardown_ephemeral_pool(pool, database).await;
 
         let (pool, database) = setup_ephemeral_pool("support_tracked", 1).await;
         assert!(relation_exists(&pool, "job_queue").await);
         assert!(relation_exists(&pool, "_sqlx_migrations").await);
+        // PostgreSQL clones relations but gives the new database its own ACL
+        // and role settings. Catch any migration that makes these differ.
+        assert_eq!(database_attributes(&pool).await, direct_attributes);
         teardown_ephemeral_pool(pool, database).await;
+    }
+
+    async fn database_attributes(pool: &PgPool) -> (Option<String>, Vec<String>) {
+        sqlx::query_as(
+            "SELECT datacl::text, ARRAY(SELECT format('%s=%s', setrole, setconfig)
+             FROM pg_db_role_setting WHERE setdatabase = d.oid ORDER BY setrole)
+             FROM pg_database d WHERE datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read database grants and settings")
+    }
+
+    #[tokio::test]
+    async fn tracked_databases_isolate_schema_and_migration_history() {
+        let _guard = LIFECYCLE_TEST_LOCK.lock().await;
+        let available = ephemeral_db_connection_budget().available_permits();
+        let (first, database) = setup_ephemeral_pool("isolated", 1).await;
+        assert_eq!(
+            ephemeral_db_connection_budget().available_permits(),
+            available - 2
+        );
+        let original_name = database.name().to_owned();
+        let history =
+            "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version";
+        let expected = sqlx::query_as::<_, (i64, Vec<u8>)>(history)
+            .fetch_all(&first)
+            .await
+            .expect("read original history");
+        assert!(!expected.is_empty());
+        sqlx::raw_sql("CREATE TABLE fixture_private (id int); DELETE FROM _sqlx_migrations")
+            .execute(&first)
+            .await
+            .expect("change this database");
+        teardown_ephemeral_pool(first, database).await;
+
+        let (second, database) = setup_ephemeral_pool("isolated", 1).await;
+        assert_ne!(database.name(), original_name);
+        assert!(!relation_exists(&second, "fixture_private").await);
+        assert_eq!(
+            sqlx::query_as::<_, (i64, Vec<u8>)>(history)
+                .fetch_all(&second)
+                .await
+                .expect("read independent history"),
+            expected
+        );
+        if let Some(cell) = migrated_template_cell().await {
+            let name = cell.get().expect("owned template published");
+            let sealed: bool =
+                sqlx::query_scalar("SELECT NOT datallowconn FROM pg_database WHERE datname = $1")
+                    .bind(name)
+                    .fetch_one(&second)
+                    .await
+                    .expect("inspect migrated template");
+            assert!(sealed);
+        }
+        teardown_ephemeral_pool(second, database).await;
+        assert_eq!(
+            ephemeral_db_connection_budget().available_permits(),
+            available
+        );
     }
 
     #[tokio::test]

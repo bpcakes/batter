@@ -2,6 +2,12 @@
 //!
 //! Runledger does not support Windows. The container lifecycle implementation
 //! relies on Unix process groups and shell semantics.
+//!
+//! New fixtures refuse PostgreSQL client `PG*` variables. Put the login,
+//! DNS or IPv4 host, port and database in `RUNLEDGER_TEST_ADMIN_DATABASE_URL`.
+//! Native test proxies require plaintext. Derived URLs include `?sslmode=disable`,
+//! so append any further query setting with `&`. Acquired database handles
+//! retain their admin options through teardown.
 
 mod container_lifecycle;
 mod container_start;

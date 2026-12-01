@@ -42,11 +42,16 @@
 //!
 //! ```rust,no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! use runledger_postgres::PgSessionProfile;
+//! use runledger_postgres::{PgSessionProfile, PgSessionTimeouts};
 //! use std::time::Duration;
 //! let options = "postgres://login@localhost/runledger".parse()?;
-//! let profile = PgSessionProfile::new("login", "serving", vec!["application".into()],
-//!     Duration::from_secs(30), Duration::from_secs(5))?;
+//! let timeouts = PgSessionTimeouts::new(
+//!     Duration::from_secs(30),
+//!     Duration::from_secs(5),
+//!     Duration::from_secs(10),
+//!     Duration::from_secs(60),
+//! )?;
+//! let profile = PgSessionProfile::new("login", "serving", vec!["application".into()], timeouts)?;
 //! let database = runledger_postgres::low_level::connect_database(options, profile, 8).await?;
 //! runledger_postgres::migrate_after_idempotency_cutover(&database).await?;
 //! let pool = database.pool(); // ordinary APIs and runtime use the same policy
@@ -68,7 +73,6 @@
 //! - [Enqueue a workflow DAG](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/workflow_dag.rs)
 //! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
 //! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
-//! - [Adopt continuation, coordination, replay, and recovery](https://github.com/bpcakes/batter/blob/master/runledger/docs/downstream-agent-guide.md)
 //!
 //! Import `runledger_runtime::prelude::*` and use
 //! [the worker binary example](https://github.com/bpcakes/batter/blob/master/runledger/runledger-runtime/examples/worker_binary.rs)
@@ -306,9 +310,8 @@
 //!   new lineage-linked run rather than rewriting source history.
 //!
 //! The caller-transaction variants of recovery and replay require PostgreSQL
-//! `READ COMMITTED`. See the
-//! [downstream guide](https://github.com/bpcakes/batter/blob/master/runledger/docs/downstream-agent-guide.md)
-//! for rollout fences, request idempotency, and retention behavior.
+//! `READ COMMITTED`; see each function's rustdoc for request idempotency and
+//! retention rules.
 //!
 //! # Handle Errors Safely
 //!
@@ -462,9 +465,9 @@ pub mod prelude {
         OnlineIndexExecutionError, OnlineIndexPhase, OnlineIndexPreparation, OnlineIndexProblem,
         OnlineIndexRollbackError, PgAtomicError, PgAtomicUncertainty, PgFailurePolicy,
         PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope, PgScopeFailure,
-        PgScopeLoss, PgSessionProfile, QueryError, QueryErrorCategory, QueryErrorKind,
-        RequiredIntentError, RetainedIntent, RunledgerDatabase, SchemaCompatibilityError,
-        WorkflowJobLinkTriggerDiagnostic, WorkflowJobLinkTriggerProblem,
+        PgScopeLoss, PgSessionProfile, PgSessionTimeouts, QueryError, QueryErrorCategory,
+        QueryErrorKind, RequiredIntentError, RetainedIntent, RunledgerDatabase,
+        SchemaCompatibilityError, WorkflowJobLinkTriggerDiagnostic, WorkflowJobLinkTriggerProblem,
         ensure_schema_compatible_after_idempotency_cutover, migrate_after_idempotency_cutover,
         prepare_online_indexes_for_external_migrator, run_atomic, run_atomic_fail_fast_with,
         run_atomic_with,
@@ -473,7 +476,7 @@ pub mod prelude {
 
 pub type DbPool = sqlx::PgPool;
 mod database;
-pub use database::{PgProfileError, PgSessionProfile, RunledgerDatabase};
+pub use database::{PgProfileError, PgSessionProfile, PgSessionTimeouts, RunledgerDatabase};
 pub type DbTx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 pub type Result<T> = std::result::Result<T, Error>;
 

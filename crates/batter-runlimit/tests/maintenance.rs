@@ -27,11 +27,13 @@ use runlimit_core::{
 };
 use runlimit_postgres::{
     CleanupPhase, MaintenanceError, PostgresConfig, PostgresGcraLimiter, PostgresLimiter,
+    PostgresSchema,
 };
 use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
+
 use std::{
     convert::Infallible,
     num::NonZeroU32,
@@ -42,6 +44,11 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpListener, time::Instant};
+
+/// A schema for limiters whose pools never reach a database.
+fn unconnected_schema() -> PostgresSchema {
+    PostgresSchema::new("public").expect("public is a valid schema name")
+}
 
 const ROWS: NonZeroU32 = NonZeroU32::new(64).unwrap();
 
@@ -134,14 +141,14 @@ async fn failed_cleanups_are_retained_and_recur_without_draining() {
     let fixed = register_in(
         &mut supervisor,
         "quota.fixed.maintenance",
-        PostgresLimiter::new(closed_pool().await),
+        PostgresLimiter::new(closed_pool().await, unconnected_schema()),
         maintenance(Duration::from_secs(1), PeriodicStartup::immediate()),
     )
     .unwrap();
     let gcra = register_in(
         &mut supervisor,
         "quota.gcra.maintenance",
-        PostgresGcraLimiter::new(closed_pool().await),
+        PostgresGcraLimiter::new(closed_pool().await, unconnected_schema()),
         maintenance(Duration::from_secs(1), PeriodicStartup::immediate()),
     )
     .unwrap();
@@ -178,7 +185,7 @@ async fn first_success_startup_never_publishes_readiness_for_failing_cleanup() {
     let limiter = register_in(
         &mut supervisor,
         "quota.maintenance",
-        PostgresLimiter::new(closed_pool().await),
+        PostgresLimiter::new(closed_pool().await, unconnected_schema()),
         maintenance(
             Duration::from_secs(1),
             PeriodicStartup::after_first_success(Duration::from_millis(2_500)).unwrap(),
@@ -218,7 +225,7 @@ async fn native_timeouts_classify_a_hung_acquisition_before_the_run_deadline() {
     let limiter = register_in(
         &mut supervisor,
         "quota.maintenance",
-        PostgresLimiter::new(pool).with_config(native_config(millis, millis)),
+        PostgresLimiter::new(pool, unconnected_schema()).with_config(native_config(millis, millis)),
         maintenance(Duration::from_secs(60), PeriodicStartup::immediate()),
     )
     .unwrap();
@@ -258,7 +265,8 @@ async fn drain_destroys_an_active_cleanup_before_finalizers_run() {
     let limiter = register_in(
         &mut supervisor,
         "quota.maintenance",
-        PostgresLimiter::new(pool.clone()).with_config(native_config(long, long)),
+        PostgresLimiter::new(pool.clone(), unconnected_schema())
+            .with_config(native_config(long, long)),
         maintenance(Duration::from_secs(60), PeriodicStartup::immediate()),
     )
     .unwrap();
@@ -304,7 +312,9 @@ async fn drain_destroys_an_active_cleanup_before_finalizers_run() {
 async fn registration_is_inert_and_validates_its_name() {
     let observations = Arc::new(CleanupObservations::default());
     let pool = closed_pool().await;
-    let limiter = || PostgresLimiter::new(pool.clone()).with_observer(observations.clone());
+    let limiter = || {
+        PostgresLimiter::new(pool.clone(), unconnected_schema()).with_observer(observations.clone())
+    };
     let schedule = maintenance(Duration::from_secs(1), PeriodicStartup::immediate());
 
     let mut supervisor = supervisor();
@@ -329,7 +339,7 @@ async fn the_maintained_limiter_checks_through_the_native_limiter() {
     let limiter: MaintainedLimiter<PostgresLimiter> = register_in(
         &mut supervisor,
         "quota.maintenance",
-        PostgresLimiter::new(closed_pool().await),
+        PostgresLimiter::new(closed_pool().await, unconnected_schema()),
         maintenance(Duration::from_secs(1), PeriodicStartup::immediate()),
     )
     .unwrap();

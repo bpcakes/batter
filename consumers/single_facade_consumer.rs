@@ -8,7 +8,8 @@
 //! native worker executes both jobs under Batter's protected lifecycle through
 //! operation phases derived from each native invocation, whose exit cancels
 //! them, the native PostgreSQL limiter admits and then denies a quota check, and
-//! the native transport package encodes that denial's response metadata.
+//! the native transport package encodes the admitted allowance's response
+//! metadata.
 //!
 //! The native Axum admission layer is reached through the same facade feature
 //! set; `crates/batter/tests/native_transport_consumer.rs` drives a request
@@ -36,15 +37,15 @@ use batter::runledger::native::runtime::{
     config::{IntentPromoterConfig, JobsConfig},
 };
 use batter::runledger::{
-    IntentCorrelationState, IntentReconciliation, PgSessionProfile, RunledgerDatabase, run_atomic,
-    verify_schema,
+    IntentCorrelationState, IntentReconciliation, PgSessionProfile, PgSessionTimeouts,
+    RunledgerDatabase, run_atomic, verify_schema,
 };
 use batter::runledger::{
     JobFinalization, JobPhasesRejection, JobWork, PhasedJob, PhasedJobFailure, PhasedJobHandler,
 };
 use batter::runlimit::native::{Check, FixedWindowPolicy, KeyHasher, PolicyId, ScopeId};
-use batter::runlimit::native_transport::http::draft_11;
-use batter::runlimit::postgres::PostgresLimiter;
+use batter::runlimit::native_transport::http::draft_12;
+use batter::runlimit::postgres::{PostgresLimiter, PostgresSchema};
 use batter::runlimit::{Checks, Quota};
 use batter::startup::Startup;
 use serde_json::{Value, json};
@@ -257,6 +258,9 @@ fn context(seconds: u64) -> Outcome<OperationContext> {
     Ok(OperationOwner::new(Duration::from_secs(seconds))?.into_context())
 }
 
+/// The one schema the profile trusts, which also holds the limiter's tables.
+const QUOTA_SCHEMA: &str = "public";
+
 /// Connect through the facade's profiled native database owner.
 fn database(slot: batter::cleanup::CleanupSlot<'_>, url: &str) -> Outcome<RunledgerDatabase> {
     let options: sqlx::postgres::PgConnectOptions = url.parse()?;
@@ -264,9 +268,8 @@ fn database(slot: batter::cleanup::CleanupSlot<'_>, url: &str) -> Outcome<Runled
     let profile = PgSessionProfile::new(
         login,
         login,
-        vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        vec![QUOTA_SCHEMA.into()],
+        PgSessionTimeouts::disabled(),
     )?;
     let pool = batter::sqlx::pool_in(
         slot,
@@ -279,7 +282,7 @@ fn database(slot: batter::cleanup::CleanupSlot<'_>, url: &str) -> Outcome<Runled
 
 /// Apply the Runledger history first, then Runlimit's history: Runlimit's
 /// migrator ignores the versions Runledger already recorded, while a strict host
-/// migrator would reject them. See `docs/reference-compatibility.md`.
+/// migrator would reject them.
 async fn migrate(database: &RunledgerDatabase, limiter: &PostgresLimiter) -> Outcome {
     migrate_after_idempotency_cutover(database).await?;
     // The snapshot is one observed compatible state, not a future promise.
@@ -403,7 +406,10 @@ async fn run_worker(url: String, payload: &Value, subject: &str) -> Outcome {
         async move |scope| {
             let result: Outcome<RunledgerDatabase> = async {
                 let database = database(scope.reserve_cleanup("postgres.pool")?, &url)?;
-                let limiter = PostgresLimiter::new(database.pool().clone());
+                let limiter = PostgresLimiter::new(
+                    database.pool().clone(),
+                    PostgresSchema::new(QUOTA_SCHEMA)?,
+                );
                 migrate(&database, &limiter).await?;
                 let prepared = prepare_worker(&database, executed, ended).await?;
                 batter::runledger::register_in(scope, "worker", context(5)?, prepared)?;
@@ -440,7 +446,11 @@ async fn run_worker(url: String, payload: &Value, subject: &str) -> Outcome {
                 .ok_or("worker stopped before both invocations ended")?;
         }
         println!("facade consumer: adapter work cancellation observed by native exit");
-        run_limiter(PostgresLimiter::new(database.pool().clone()), subject).await
+        run_limiter(
+            PostgresLimiter::new(database.pool().clone(), PostgresSchema::new(QUOTA_SCHEMA)?),
+            subject,
+        )
+        .await
     })
     .await?;
     println!("facade consumer: worker executed both durable jobs");
@@ -466,7 +476,7 @@ async fn run_limiter(limiter: PostgresLimiter, subject: &str) -> Outcome {
             async { Ok::<_, std::convert::Infallible>(()) }
         })
         .await;
-    single_facade_quota::expect_admission(admitted)?;
+    let allowance = single_facade_quota::expect_admission(admitted)?;
     let denied = quota
         .run(&context, Checks::new(&checks)?, |_| {
             invoked += 1;
@@ -480,15 +490,18 @@ async fn run_limiter(limiter: PostgresLimiter, subject: &str) -> Outcome {
     println!("facade consumer: postgres quota admitted then denied");
     // The application, not the native encoder, chooses the disclosed policy name
     // and the response status this metadata accompanies.
-    let (policy_field, _) = draft_11::quota_policy("facade-consumer", &policy)?;
-    let (limit_field, limit_value) = draft_11::service_limit("facade-consumer", exhausted)?;
+    let (policy_field, _) = draft_12::quota_policy("facade-consumer", &policy)?;
+    // The allowance the database left states the exact quota that remains; a
+    // denial does not, so its retry delay goes into Retry-After instead.
+    let (limit_field, limit_value) = draft_12::service_limit("facade-consumer", allowance)?;
     if policy_field.as_str() != "ratelimit-policy"
         || limit_field.as_str() != "ratelimit"
-        || !limit_value.to_str()?.contains(";r=0;")
+        || limit_value.to_str()? != "\"facade-consumer\";a=0"
+        || exhausted.retry_after().seconds() == 0
     {
-        return Err("expected draft-11 fields with no remaining quota".into());
+        return Err("expected draft-12 fields for the admitted allowance and a retry delay".into());
     }
-    println!("facade consumer: native draft-11 response metadata encoded");
+    println!("facade consumer: native draft-12 response metadata encoded");
     Ok(())
 }
 

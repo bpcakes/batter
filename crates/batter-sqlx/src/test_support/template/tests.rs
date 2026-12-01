@@ -89,7 +89,7 @@ async fn targets_select_the_recorded_database_on_the_harness_endpoint() {
     ] {
         let target = TemplateTarget::new(&endpoint(admin), harness_url).expect(harness_url);
         assert_eq!(target.database_name(), "pgh_template_1");
-        let options = target.low_level_connect_options();
+        let options = template_connect_options(&target);
         assert_eq!(options.get_database(), Some("pgh_template_1"), "{admin}");
         assert_eq!(options.get_username(), "owner");
         assert!(matches!(
@@ -102,10 +102,7 @@ async fn targets_select_the_recorded_database_on_the_harness_endpoint() {
         "postgres://owner:p@db%2Bblue.example/pgh_template_1",
     )
     .unwrap();
-    assert_eq!(
-        tcp.low_level_connect_options().get_host(),
-        "db+blue.example"
-    );
+    assert_eq!(template_connect_options(&tcp).get_host(), "db+blue.example");
 }
 
 #[tokio::test]
@@ -116,7 +113,7 @@ async fn only_the_generated_path_selects_the_template_database() {
         "postgres://ignored@elsewhere:6543/pgh_template_1?application_name=other",
     )
     .unwrap();
-    let options = target.low_level_connect_options();
+    let options = template_connect_options(&target);
     assert_eq!(options.get_username(), "u");
     assert_eq!(options.get_port(), 5432);
     assert_eq!(options.get_host(), "127.0.0.1");

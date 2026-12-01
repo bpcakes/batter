@@ -26,8 +26,14 @@ use runlimit_core::{
     Check, FixedWindowPolicy, KeyHasher, PolicyId, QuotaPeriod, ScopeId, attempts::AttemptPolicy,
 };
 use runlimit_memory::{MemoryStore, MemoryStoreConfig};
-use runlimit_postgres::PostgresLimiter;
+use runlimit_postgres::{PostgresLimiter, PostgresSchema};
+
 use std::{convert::Infallible, future::Future, num::NonZeroU32, time::Duration};
+
+/// A schema for limiters whose pools never reach a database.
+fn unconnected_schema() -> PostgresSchema {
+    PostgresSchema::new("public").expect("public is a valid schema name")
+}
 
 /// Unerased, the pooled query and `run_atomic_in` futures alone measured 24-79 KB
 /// and `AttemptRunner::run` 28 KB.
@@ -62,7 +68,7 @@ fn maintained(pool: sqlx::PgPool) -> MaintainedLimiter<PostgresLimiter> {
     register_in(
         &mut supervisor,
         "quota.maintenance",
-        PostgresLimiter::new(pool),
+        PostgresLimiter::new(pool, unconnected_schema()),
         ExpiryMaintenance::new(
             second,
             NonZeroU32::MIN,
@@ -108,7 +114,7 @@ async fn quota_futures_erase_native_checks_and_admitted_work() {
         }),
     );
     let pool = lazy_pool();
-    let postgres = Quota::new(PostgresLimiter::new(pool.clone()));
+    let postgres = Quota::new(PostgresLimiter::new(pool.clone(), unconnected_schema()));
     bounded(
         "Quota<PostgresLimiter>::run",
         postgres.run(&context, Checks::new(&checks).unwrap(), |_| async {
@@ -161,8 +167,7 @@ async fn attempt_runner_future_erases_native_admission_and_completion() {
         "login",
         "login",
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        batter_sqlx::PgSessionTimeouts::disabled(),
     )
     .unwrap();
     let database = batter_sqlx::low_level::connect_profiled_pool_lazy(

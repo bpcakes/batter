@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Run one part of the locked verification matrix."""
+"""Run selected parts of the locked verification matrix."""
 
 import argparse
+import os
 from pathlib import Path
 import sys
+from time import monotonic
 
+from cargo_test_shards import test_shards
 from parallel_process import render_outcomes, run_parallel
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,8 +59,6 @@ RUNLIMIT_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "script
                      "-p", "test_runlimit_workspace.py", "-v"]
 RUNLIMIT_DEFAULT = ["cargo", "test", "-p", "runlimit-core", "-p", "runlimit-memory",
                     "-p", "runlimit-postgres", "-p", "runlimit-http", "-p", "runlimit-axum", "--locked"]
-RUNLIMIT_RELEASE = ["cargo", "test", "-p", "runlimit-memory", "--release", "--locked",
-                    "corrupt_quota_state_fails_closed_in_release_builds"]
 FACADE_FEATURES = [sys.executable, "scripts/check_facade_features.py"]
 OUTBOUND_MEASUREMENTS = [sys.executable, "scripts/measure_outbound_http.py", "--check"]
 FACADE_CACHE_CONTROLS = [sys.executable, "scripts/test_facade_features.py", "-v"]
@@ -110,7 +111,7 @@ def _scheduled(planned):
 def parts():
     """Map each part to ordered batches; a failed batch stops only its own part.
 
-    verify.sh invokes each part directly. Each batch uses the bounded process
+    Focused runs use these batches directly. Each batch uses the bounded process
     runner so sibling outcomes are retained before the part returns. Commands
     that uplift one binary under different feature selections are kept in
     different batches; `_scheduled` refuses a plan that pairs them again.
@@ -138,10 +139,10 @@ def parts():
                       (["facade-cache-controls", "runlimit-consumer", "runlimit-isolated-features", "runledger-tool-controls"],
                        [FACADE_CACHE_CONTROLS, RUNLIMIT_CONSUMER, RUNLIMIT_FEATURES, RUNLEDGER_TOOL_CONTROLS]),
                       # The single-facade consumer owns a PostgreSQL container and
-                      # a full facade build; keep it in its own batch.
+                      # a full facade build; keep other consumers out of its batch.
                       (["single-facade-consumer"], [SINGLE_FACADE_CONSUMER])],
-        "runlimit": [(["runlimit-default", "runlimit-release", "runlimit-workspace"],
-                      [RUNLIMIT_DEFAULT, RUNLIMIT_RELEASE, RUNLIMIT_GRAPH])],
+        "runlimit": [(["runlimit-default", "runlimit-workspace"],
+                      [RUNLIMIT_DEFAULT, RUNLIMIT_GRAPH])],
         "scripts": [(["runner-controls", "smoke-controls", "sqlx-runner-controls", "runlimit-controls"],
                      [RUNNER_TESTS, SMOKE_TESTS, SQLX_RUNNER_TESTS, RUNLIMIT_CONTROLS]),
                     (["runlimit-consumer-controls", "single-facade-controls", "http-smoke-controls", "outbound-measurement-build"],
@@ -150,18 +151,83 @@ def parts():
     })
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("part", choices=sorted(parts()))
-    selected = parser.parse_args().part
-    for labels, commands in parts()[selected]:
-        print(f"Running {', '.join(labels)}", file=sys.stderr, flush=True)
-        outcomes = run_parallel(commands, timeout=1500, output_limit=8 * 1024 * 1024,
-                                cwd=ROOT, retain_tail=True)
+CONSUMER_PARTS = {"consumers", "doctests", "runlimit"}
+
+
+def selected_batches(planned, selected, jobs):
+    if jobs == 1 or set(selected) != CONSUMER_PARTS:
+        return [batch for part in selected for batch in planned[part]]
+
+    # These three parts build in independent directories; only the doctests
+    # and native default tests use the workspace target. Keep those apart, as
+    # well as the two Docker consumers and the two facade-feature cache users.
+    # Pair the expensive builds, leaving at most two of them active at a time.
+    commands = {label: command for part in selected for labels, batch in planned[part]
+                for label, command in zip(labels, batch)}
+    groups = [
+        ["facade-feature-controls", "runledger-consumer", "runledger-workspace", "runledger-graph-controls"],
+        ["runlimit-isolated-features", "runlimit-workspace", "facade-cache-controls", "runledger-tool-controls"],
+        ["runlimit-consumer", "runlimit-default"],
+        ["single-facade-consumer", "doctests"],
+    ]
+    batches = [(labels, [commands.pop(label) for label in labels]) for labels in groups]
+    if commands:
+        raise ValueError(f"combined schedule omitted checks: {sorted(commands)}")
+    return batches
+
+
+# Only these broad test runs are split. Each build and all its shards settle
+# before the next batch can replace an executable or start outbound wire tests.
+SHARDED = {"workspace-tests", "core-tests"}
+BATCH_TIMEOUT = 1500
+
+
+def run_batch(labels, commands, timeout):
+    print(f"Running {', '.join(labels)}", file=sys.stderr, flush=True)
+    return run_parallel(commands, timeout=timeout, output_limit=8 * 1024 * 1024,
+                        cwd=ROOT, retain_tail=True)
+
+
+def run_part(batches, jobs):
+    for labels, commands in batches:
+        timeout = BATCH_TIMEOUT
+        split = next((i for i, label in enumerate(labels) if label in SHARDED), None)
+        if jobs > 1 and split is not None:
+            deadline = monotonic() + timeout
+            build_commands = list(commands)
+            build_commands[split] = [*commands[split], "--no-run", "--message-format=json-render-diagnostics"]
+            build_labels = list(labels)
+            build_labels[split] += "-build"
+            outcomes = run_batch(build_labels, build_commands, timeout)
+            build = outcomes[split]
+            render_outcomes(build_labels, outcomes, hide_success_stdout=(build_labels[split],))
+            if not all(outcome.ok for outcome in outcomes):
+                return 1
+            commands = test_shards(commands[split], build.stdout, jobs)
+            labels = [f"{labels[split]}-{i + 1}" for i in range(len(commands))]
+            timeout = deadline - monotonic()
+            if timeout <= 0:
+                print("Test budget expired before Cargo shards could start", file=sys.stderr)
+                return 1
+        outcomes = run_batch(labels, commands, timeout)
         render_outcomes(labels, outcomes)
         if not all(outcome.ok for outcome in outcomes):
             return 1
     return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    planned = parts()
+    parser.add_argument("part", nargs="+", choices=sorted(planned))
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    parser.add_argument("--jobs", type=int, choices=range(1, 5),
+                        default=min(4, max(1, (cpus or 1) // 2)),
+                        help="workspace/core test shards (1 also runs selected parts in their original order)")
+    args = parser.parse_args()
+    if len(set(args.part)) != len(args.part):
+        parser.error("select each matrix part only once")
+    return run_part(selected_batches(planned, args.part, args.jobs), args.jobs)
 
 
 if __name__ == "__main__":

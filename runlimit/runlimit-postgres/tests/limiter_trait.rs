@@ -59,6 +59,7 @@ async fn one_generic_function_swaps_between_backends() {
         PgPoolOptions::new()
             .connect_lazy("postgresql://runlimit:runlimit@127.0.0.1:1/runlimit")
             .expect("test database URL is valid"),
+        runlimit_postgres::PostgresSchema::new("public").expect("public is a valid schema name"),
     );
     let single_policy = policy("single", 2);
     let single_check = Check::new(key(9).bind(&single_policy));
