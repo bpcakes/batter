@@ -214,6 +214,11 @@ evidence while bounding the parent test. Linux-only orphan/reaping cases do not
 establish macOS behavior. Process kill is not evidence of application finalization
 or general task preemption.
 
+The Axum stall controls start their kill deadline from the child's observed
+stall marker. In the HTTP lifetime observation tests, deliberately missing
+events advance Tokio to the phase deadline after the real HTTP exchange or
+shutdown report. The parent still checks the child's exit and captured evidence.
+
 ## Browser credential transport
 
 The adapter browser and route-group suites cover origin validation, cookie
@@ -406,6 +411,17 @@ The native packages share local SQLx dependencies. Workspace and consumer
 checks reject duplicate/remote foundation sources and reversed ownership;
 native PostgreSQL tests retain their own Docker support. See
 [native package guidance](../runledger/AGENTS.md).
+
+In a process-owned container, `setup_ephemeral_pool` applies the bundled
+migrations once, closes the template to connections, and creates a separate
+PostgreSQL database from it for every test. Each test owns its pool and database
+teardown. An external admin URL runs the migrations directly in each new
+database. The unmigrated and untracked fixtures start from the cluster default.
+
+The busy-writer index repair test holds a real PostgreSQL writer lock and
+observes distinct rollbacks on the repair session. It advances the Tokio retry
+clock between observations and verifies the native lock error, preserved index
+and migration history, and recovery after the writer releases its lock.
 
 ## Runledger standalone sources and cache maintenance
 
