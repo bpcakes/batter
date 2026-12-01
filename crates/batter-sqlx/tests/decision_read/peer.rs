@@ -6,7 +6,7 @@
 //! sent on a socket, not a PostgreSQL server.
 
 use crate::{
-    frontend::{Frontend, Wire},
+    frontend::{Frontend, Wire, startup},
     observation,
     protocol::{Conversation, Flush, LOGIN},
 };
@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Notify,
     task::JoinHandle,
@@ -251,12 +251,12 @@ impl Connection {
             .push(message);
     }
 
-    async fn serve(self, mut socket: TcpStream) {
+    async fn serve(self, mut socket: impl AsyncRead + AsyncWrite + Unpin) {
         let end = self.converse(&mut socket).await;
         self.transcripts.lock().unwrap()[self.index].end = end;
     }
 
-    async fn converse(&self, socket: &mut TcpStream) -> End {
+    async fn converse(&self, socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> End {
         if let Err(end) = read_startup(socket).await {
             return end;
         }
@@ -297,7 +297,7 @@ impl Connection {
     }
 }
 
-async fn first_byte(socket: &mut TcpStream) -> Result<u8, End> {
+async fn first_byte(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<u8, End> {
     socket.read_u8().await.map_err(|error| match error.kind() {
         ErrorKind::UnexpectedEof => End::BoundaryEof,
         ErrorKind::ConnectionReset => End::BoundaryReset,
@@ -313,7 +313,7 @@ fn unfinished_frame(error: std::io::Error) -> End {
 }
 
 // The startup frame begins with the length itself, without a message tag.
-async fn read_startup(socket: &mut TcpStream) -> Result<(), End> {
+async fn read_startup(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<(), End> {
     loop {
         let mut length = [first_byte(socket).await?, 0, 0, 0];
         socket
@@ -322,20 +322,23 @@ async fn read_startup(socket: &mut TcpStream) -> Result<(), End> {
             .map_err(unfinished_frame)?;
         let body = read_body(socket, i32::from_be_bytes(length)).await?;
         if body != SSL_REQUEST {
-            return Ok(());
+            return startup(&body, LOGIN).ok_or(End::RejectedFrame);
         }
         socket.write_all(b"N").await.map_err(|_| End::IoError)?;
     }
 }
 
-async fn read_message(socket: &mut TcpStream) -> Result<Wire, End> {
+async fn read_message(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<Wire, End> {
     let kind = first_byte(socket).await?;
     let length = socket.read_i32().await.map_err(unfinished_frame)?;
     let body = read_body(socket, length).await?;
     Wire::decode(kind, &body).ok_or(End::RejectedFrame)
 }
 
-async fn read_body(socket: &mut TcpStream, length: i32) -> Result<Vec<u8>, End> {
+async fn read_body(
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    length: i32,
+) -> Result<Vec<u8>, End> {
     let length = usize::try_from(length).map_err(|_| End::RejectedFrame)?;
     if !(4..=MAX_FRAME_BYTES).contains(&length) {
         return Err(End::RejectedFrame);
@@ -375,7 +378,7 @@ async fn only_boundary_eof_confirms_that_nothing_followed_sync() {
     .enumerate()
     {
         let mut socket = TcpStream::connect(peer.address).await.unwrap();
-        socket.write_all(b"\0\0\0\x09\0\x03\0\0\0").await.unwrap();
+        socket.write_all(controls::STARTUP).await.unwrap();
         socket.write_all(b"S\0\0\0\x04").await.unwrap();
         socket.write_all(tail).await.unwrap();
         socket.shutdown().await.unwrap();
@@ -384,3 +387,6 @@ async fn only_boundary_eof_confirms_that_nothing_followed_sync() {
         assert_eq!(transcript.end, expected);
     }
 }
+
+#[path = "peer_controls.rs"]
+mod controls;

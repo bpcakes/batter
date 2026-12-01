@@ -4,9 +4,10 @@
 //! has not cached. The read's named statement survives that lookup; an
 //! unnamed one would not.
 use super::{
+    decision_backend::DecisionFixture as Fixture,
     decision_read::profiled_on,
     decision_schema::decision_case,
-    support::{Fixture, Result, bounded, require},
+    support::{Result, bounded, require},
 };
 use batter_core::operation::OperationOwner;
 use batter_sqlx::PgDecisionRead;

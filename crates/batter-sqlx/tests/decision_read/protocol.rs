@@ -41,6 +41,28 @@ impl Kind {
     }
 }
 
+pub const PARAMETERIZED: &str = "SELECT $1::bigint";
+
+/// These fixture statements have known casts even when Parse omits type OIDs.
+/// Other scripted decision texts use the parameter types supplied by the client.
+fn described_parameters(sql: &str, declared: &[u32]) -> Vec<u32> {
+    let inferred: &[u32] = match sql {
+        VALIDATION => &[TEXT_ARRAY; 3],
+        APPLY => &[TEXT_ARRAY; 2],
+        REVALIDATE => &[TEXT_ARRAY],
+        PARAMETERIZED => &[INT8],
+        _ => &[],
+    };
+    let mut parameters = declared.to_vec();
+    parameters.resize(parameters.len().max(inferred.len()), 0);
+    for (oid, inferred) in parameters.iter_mut().zip(inferred) {
+        if *oid == 0 {
+            *oid = *inferred;
+        }
+    }
+    parameters
+}
+
 struct Prepared {
     kind: Kind,
     parameters: Vec<u32>,
@@ -169,9 +191,13 @@ impl Conversation {
                 sql,
                 parameters,
             } => {
+                if !name.is_empty() && self.statements.contains_key(name) {
+                    self.fail(out, "42P05");
+                    return Flush::Later;
+                }
                 let prepared = Prepared {
                     kind: Kind::of(sql),
-                    parameters: parameters.clone(),
+                    parameters: described_parameters(sql, parameters),
                 };
                 self.statements.insert(name.clone(), prepared);
                 message(out, b'1', &[]);
@@ -179,17 +205,31 @@ impl Conversation {
             Wire::Describe(name) => match self.statements.get(name) {
                 Some(prepared) => {
                     parameter_description(out, &prepared.parameters);
-                    if matches!(prepared.kind, Kind::Decision) && self.script == Script::Empty {
+                    let fields = columns(prepared.kind, self.script);
+                    if fields.is_empty() {
                         message(out, b'n', &[]); // NoData: the text holds no command
                     } else {
-                        row_description(out, prepared.kind);
+                        row_description(out, fields);
                     }
                 }
                 None => self.fail(out, "26000"),
             },
-            Wire::Bind(name) => match self.statements.get(name).map(|p| p.kind) {
-                Some(kind) => {
-                    self.portal = Portal::Bound(kind);
+            Wire::Bind {
+                statement,
+                arguments,
+                results,
+            } => match self.statements.get(statement) {
+                Some(p)
+                    if p.parameters.len() != arguments.len()
+                        || !results.valid_count(columns(p.kind, self.script).len()) =>
+                {
+                    self.fail(out, "08P01")
+                }
+                Some(p) if !results.serves_binary(columns(p.kind, self.script).len()) => {
+                    self.fail(out, "0A000");
+                }
+                Some(p) => {
+                    self.portal = Portal::Bound(p.kind);
                     message(out, b'2', &[]);
                 }
                 None => self.fail(out, "26000"),
@@ -201,6 +241,12 @@ impl Conversation {
                 return Flush::Now;
             }
             Wire::Query(sql) => {
+                self.portal = Portal::Unbound;
+                if sql == "DISCARD ALL" {
+                    self.statements.clear();
+                } else {
+                    self.statements.remove("");
+                }
                 let tag = sql
                     .split_whitespace()
                     .next()
@@ -299,8 +345,8 @@ fn ready(out: &mut Vec<u8>, status: Status) {
     message(out, b'Z', status);
 }
 
-fn row_description(out: &mut Vec<u8>, kind: Kind) {
-    let fields: &[(&str, u32, i16)] = match kind {
+fn columns(kind: Kind, script: Script) -> &'static [(&'static str, u32, i16)] {
+    match kind {
         Kind::Profile => &[("set_config", TEXT, -1)],
         Kind::Verification => &[
             ("login", TEXT, -1),
@@ -314,8 +360,12 @@ fn row_description(out: &mut Vec<u8>, kind: Kind) {
             ("isolation", TEXT, -1),
             ("read_only", TEXT, -1),
         ],
+        Kind::Decision if script == Script::Empty => &[],
         Kind::Decision => &[("value", INT8, 8)],
-    };
+    }
+}
+
+fn row_description(out: &mut Vec<u8>, fields: &[(&str, u32, i16)]) {
     let mut body = i16::try_from(fields.len()).unwrap().to_be_bytes().to_vec();
     for (name, oid, size) in fields {
         body.extend_from_slice(name.as_bytes());
@@ -329,3 +379,6 @@ fn row_description(out: &mut Vec<u8>, kind: Kind) {
     }
     message(out, b'T', &body);
 }
+
+#[path = "protocol_controls.rs"]
+mod controls;

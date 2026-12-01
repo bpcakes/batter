@@ -59,15 +59,15 @@ pub async fn observe<T>(
 
 // No provisioning: two native control connections and one one-slot pool in an
 // externally supplied disposable database. Session locks require no schema DDL.
-pub struct Fixture {
+pub struct Fixture<T = i32> {
     pub pool: PgPool,
     pub observer: PgConnection,
     blocker: PgConnection,
     pub key: i64,
-    pub retired: Vec<i32>,
+    pub retired: Vec<T>,
 }
 
-impl Fixture {
+impl<T> Fixture<T> {
     pub async fn new() -> Result<Self> {
         let url = std::env::var("DATABASE_URL")
             .map_err(|_| std::io::Error::other("live checks require DATABASE_URL"))?;
@@ -97,6 +97,43 @@ impl Fixture {
         })
     }
 
+    pub async fn finish_with(
+        mut self,
+        body: Result,
+        wait_for_retired: impl AsyncFnOnce(&mut PgConnection, &mut Vec<T>) -> Result,
+    ) -> Result {
+        // Drive each cleanup even if a preceding one failed; retain both causes.
+        let unlock =
+            bounded(sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut self.blocker))
+                .await
+                .and_then(|result| result.map(|_| ()).map_err(Into::into));
+        let blocker_close = bounded(self.blocker.close())
+            .await
+            .and_then(|result| result.map_err(Into::into));
+        // Closing the blocker also releases its locks if the unlock query failed.
+        // The ordinary-return control still owns pool-accounted sessions; close
+        // those after unlock before waiting for their independent disappearance.
+        let pool_close = bounded(self.pool.close()).await;
+        let count = self.retired.len();
+        let disappeared = wait_for_retired(&mut self.observer, &mut self.retired).await;
+        if disappeared.is_ok() {
+            eprintln!("retired_sessions_disappeared count={count}");
+        }
+        let observer_close = bounded(self.observer.close())
+            .await
+            .and_then(|result| result.map_err(Into::into));
+        let cleanup = combine(
+            combine(
+                combine(combine(unlock, blocker_close), disappeared),
+                pool_close,
+            ),
+            observer_close,
+        );
+        combine(body, cleanup)
+    }
+}
+
+impl Fixture {
     pub async fn blocked(&mut self, pid: i32) -> Result {
         observe("backend did not reach server lock", async || {
             let blocked: bool = sqlx::query_scalar(
@@ -125,45 +162,23 @@ impl Fixture {
         Ok(())
     }
 
-    pub async fn finish(mut self, body: Result) -> Result {
-        // Drive each cleanup even if a preceding one failed; retain both causes.
-        let unlock =
-            bounded(sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut self.blocker))
-                .await
-                .and_then(|result| result.map(|_| ()).map_err(Into::into));
-        let blocker_close = bounded(self.blocker.close())
+    pub async fn finish(self, body: Result) -> Result {
+        self.finish_with(body, async |observer, retired| {
+            observe(
+                "retired server sessions remained after unlock",
+                async || {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1)",
+                    )
+                    .bind(&*retired)
+                    .fetch_one(&mut *observer)
+                    .await?;
+                    Ok((count == 0).then_some(()))
+                },
+            )
             .await
-            .and_then(|result| result.map_err(Into::into));
-        // Closing the blocker also releases its locks if the unlock query failed.
-        // The ordinary-return control still owns pool-accounted sessions; close
-        // those after unlock before waiting for their independent disappearance.
-        let pool_close = bounded(self.pool.close()).await;
-        let disappeared = observe(
-            "retired server sessions remained after unlock",
-            async || {
-                let count: i64 =
-                    sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1)")
-                        .bind(&self.retired)
-                        .fetch_one(&mut self.observer)
-                        .await?;
-                Ok((count == 0).then_some(()))
-            },
-        )
-        .await;
-        if disappeared.is_ok() {
-            eprintln!("retired_sessions_disappeared count={}", self.retired.len());
-        }
-        let observer_close = bounded(self.observer.close())
-            .await
-            .and_then(|result| result.map_err(Into::into));
-        let cleanup = combine(
-            combine(
-                combine(combine(unlock, blocker_close), disappeared),
-                pool_close,
-            ),
-            observer_close,
-        );
-        combine(body, cleanup)
+        })
+        .await
     }
 }
 

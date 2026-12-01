@@ -1,12 +1,24 @@
-use std::future::Future;
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    task::Poll,
+};
 use tokio::time::{Instant, timeout_at};
 
-/// Tokio may poll ready work before its timer. An observation counts only if
-/// the caller can take its value before the absolute deadline.
+/// Check the exact clock on each poll. The Tokio timer supplies the wakeup,
+/// and work that crosses the deadline during its poll cannot supply evidence.
 pub(crate) async fn before<T>(deadline: Instant, work: impl Future<Output = T>) -> Option<T> {
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let value = timeout_at(deadline, work).await.ok()?;
-    (Instant::now() < deadline).then_some(value)
+    let mut timed = pin!(timeout_at(deadline, work));
+    poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            return Poll::Ready(None);
+        }
+        let result = timed.as_mut().poll(cx);
+        if Instant::now() >= deadline {
+            Poll::Ready(None)
+        } else {
+            result.map(Result::ok)
+        }
+    })
+    .await
 }

@@ -58,9 +58,10 @@
 //! - If teardown itself fails, its error is in the result, and the schema may
 //!   remain in the disposable database.
 use super::{
+    decision_backend::{Backend, DecisionFixture as Fixture, IDENTITY, gone, wait_for_retired},
     decision_read::close,
-    fixture,
-    support::{Fixture, Result, Steps, bounded, combine, observe},
+    support::{Result, Steps, bounded, combine},
+    versioned_fixture,
 };
 use batter_core::{BoxError, cleanup::CleanupStack};
 use batter_sqlx::PgProfiledPool;
@@ -83,13 +84,6 @@ const ABANDONED: &str = "the fixture abandoned the case's connection";
 /// The error a panicking case body becomes; its payload is dropped unread.
 const PANICKED: &str = "the case body panicked";
 
-/// A backend's PID and start time in microseconds: a later backend that
-/// reuses the PID has another start time.
-const IDENTITY: &str = "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint \
-     FROM pg_catalog.pg_stat_activity WHERE pid = pg_backend_pid()";
-const PRESENT: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity \
-     WHERE pid = $1 AND (extract(epoch FROM backend_start) * 1000000)::bigint = $2)";
-
 /// Run one live decision case. `profile` builds its profiled pool from the
 /// fixture and the case schema's name. `body` gets the created schema, the
 /// fixture and that pool. Afterwards, whatever the body did, the pool is
@@ -99,9 +93,11 @@ pub(super) async fn decision_case(
     profile: impl FnOnce(&Fixture, &str) -> Result<(CleanupStack, PgProfiledPool)>,
     body: impl AsyncFnOnce(&mut CaseSchema, &mut Fixture, &PgProfiledPool) -> Result,
 ) -> Result {
-    let mut fixture = fixture().await?;
+    let mut fixture = versioned_fixture().await?;
     let steps = steps(&mut fixture, profile, body).await;
-    fixture.finish(steps.combined()).await
+    fixture
+        .finish_with(steps.combined(), wait_for_retired)
+        .await
 }
 
 /// The steps of a decision case, in the only order they run: build the pool,
@@ -135,13 +131,6 @@ async fn steps(
         closed,
         removed,
     }
-}
-
-/// The backend behind a control connection, as recorded at connect.
-#[derive(Clone, Copy)]
-struct Backend {
-    pid: i32,
-    started: i64,
 }
 
 /// What the case has established about its schema.
@@ -218,12 +207,11 @@ impl CaseSchema {
         }
         let mut control = bounded(PgConnection::connect_with(&self.options)).await??;
         bounded(sqlx::raw_sql(UNTIMED).execute(&mut control)).await??;
-        let (pid, started): (i32, i64) =
-            bounded(sqlx::query_as(IDENTITY).fetch_one(&mut control)).await??;
+        let backend = bounded(sqlx::query_as(IDENTITY).fetch_one(&mut control)).await??;
         let create = format!("CREATE SCHEMA {}", self.name);
         self.state = State::Open {
             control,
-            backend: Backend { pid, started },
+            backend,
             phase: Phase::Unknown,
         };
         let (control, phase) = self.open()?;
@@ -361,20 +349,6 @@ async fn teardown(
             .and_then(|closed| closed.map_err(Into::into)),
         Err(error) => Err(error),
     }
-}
-
-/// Wait, within the observation bound, until `backend` is gone. Nothing is
-/// signalled: its connection is already closed.
-async fn gone(session: &mut PgConnection, backend: Backend) -> Result {
-    observe("the case's control backend did not end", async || {
-        let present: bool = sqlx::query_scalar(PRESENT)
-            .bind(backend.pid)
-            .bind(backend.started)
-            .fetch_one(&mut *session)
-            .await?;
-        Ok((!present).then_some(()))
-    })
-    .await
 }
 
 /// Run a case body; a panic becomes [`PANICKED`], so teardown still follows.

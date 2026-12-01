@@ -75,6 +75,11 @@ documentation before adding `PgDecisionRead`:
   statement given up on can therefore surface in the next call on that
   connection, so the live decision cases' schema fixture never uses such a
   connection again.
+- The scripted SQLx peer checks startup fields, Bind argument counts and result
+  format cardinality against the PostgreSQL 18 message definitions. A second
+  Parse of an occupied named statement fails. The unnamed statement permits
+  replacement. [Message formats](https://www.postgresql.org/docs/18/protocol-message-formats.html)
+  and [extended-query message flow](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY).
 - [Message flow](https://www.postgresql.org/docs/18/protocol-flow.html): "The
   query string contained in a Parse message cannot include more than one SQL
   statement; else a syntax error is reported." "An unnamed prepared statement

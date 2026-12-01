@@ -115,7 +115,7 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
         parsed,
         Frontend::Describe,
         Frontend::Sync,
-        Frontend::Bind,
+        Frontend::Bind(Vec::new()),
         Frontend::Execute,
         Frontend::Close,
         Frontend::Sync,

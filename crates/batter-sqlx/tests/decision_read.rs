@@ -65,7 +65,7 @@ fn statement() -> Vec<Frontend> {
         Frontend::NamedParse(SQL.into()),
         Frontend::Describe,
         Frontend::Sync,
-        Frontend::Bind,
+        Frontend::Bind(Vec::new()),
         Frontend::Execute,
         Frontend::Close,
         Frontend::Sync,

@@ -49,7 +49,11 @@ PostgreSQL 18 is the minimum supported server.
   `DISCARD ALL`, `SET ROLE`) by their first word, so it records but does not
   validate them; the live cases in `tests/atomic_live/decision_{read,table}.rs`
   supply the server evidence for the reset. Retirement requires EOF at a frame
-  boundary. A rejected frame or failed write ends the transcript. The deadline
+  boundary. The peer validates the protocol version and login before recording
+  startup, preserves occupied names until Close or the profile’s exact DISCARD ALL,
+  records each argument’s format and bytes, and checks Bind arity and the
+  requested output formats against its prepared description and binary rows.
+  A rejected frame or failed write ends the transcript. The deadline
   races with unread replies can observe a TCP reset and check local retirement.
   The transcripts bind no type
   declared by name; `tests/atomic_live/decision_types.rs` shows SQLx looking one
@@ -62,8 +66,10 @@ PostgreSQL 18 is the minimum supported server.
   infrastructure: its teardown and abandonment behaviour has no live tests of
   its own and is unverified. The decision cases exercise its success path on
   every run. Offline tests in `tests/offline.rs` check that combining the steps
-  keeps every error and that an observation at expiry fails. The points below describe what the
-  code does; the boundary is all it promises.
+  keeps every error and that a pending observation fails on the first poll at
+  the exact deadline. Live decision observations in `decision_backend.rs`
+  match PID and start time for statement, lock and disappearance checks. The
+  remaining points describe the schema fixture's teardown boundary.
   - Every live decision case runs through one runner,
     `decision_case(profile, body)`. The profile is the case's: the case schema
     as search path, or `public`. The runner builds the pool, creates the schema

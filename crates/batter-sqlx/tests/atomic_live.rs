@@ -5,6 +5,8 @@
 mod cancellation;
 #[path = "atomic_live/commit.rs"]
 mod commit;
+#[path = "atomic_live/decision_backend.rs"]
+mod decision_backend;
 #[path = "atomic_live/decision_read.rs"]
 mod decision_read;
 #[path = "atomic_live/decision_schema.rs"]
@@ -69,6 +71,10 @@ use batter_sqlx::{PgScopedSql, low_level::PgAtomicTransaction};
 use support::{Fixture, Result};
 
 async fn fixture() -> Result<Fixture> {
+    versioned_fixture().await
+}
+
+async fn versioned_fixture<T>() -> Result<Fixture<T>> {
     let mut fixture = Fixture::new().await?;
     let version: String = sqlx::query_scalar("SHOW server_version")
         .fetch_one(&mut fixture.observer)

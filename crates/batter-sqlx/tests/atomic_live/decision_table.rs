@@ -5,6 +5,7 @@
 //! schema down after the body, whatever the body did. Every observation inside
 //! a body is fallible.
 use super::{
+    decision_backend::{Backend, IDENTITY},
     decision_read::{code, profiled, profiled_on},
     decision_schema::decision_case,
     support::{Result, bounded, require},
@@ -15,7 +16,6 @@ use sqlx::{AssertSqlSafe, Connection, Executor, Row, SqlSafeStr, Statement, post
 use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(5);
-const PID: &str = "SELECT pg_backend_pid()";
 
 /// Only this case can touch its table. A waiter on the writer's exact XID
 /// proves the decision found the target before the writer committed.
@@ -104,16 +104,18 @@ async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_st
 {
     decision_case(profiled_on, async |schema, fixture, database| {
         let table = schema.object("decided");
-        let columns = "(marker text PRIMARY KEY, backend integer NOT NULL)";
+        let columns =
+            "(marker text PRIMARY KEY, backend integer NOT NULL, started bigint NOT NULL)";
         schema
             .run(format!("CREATE TABLE {table} {columns}"))
             .await?;
         // Through the native escape hatch, leave a raw transaction holding an
         // uncommitted write on the pool's only session, then return it.
         let mut abandoned = bounded(database.pool().acquire()).await??;
-        let write = format!("BEGIN; INSERT INTO {table} VALUES ('stale', pg_backend_pid())");
-        let setup: Result<i32> = async {
-            let stale = bounded(sqlx::query_scalar(PID).fetch_one(&mut *abandoned)).await??;
+        let write =
+            format!("BEGIN; INSERT INTO {table} SELECT 'stale', own.* FROM ({IDENTITY}) AS own");
+        let setup: Result<Backend> = async {
+            let stale = bounded(sqlx::query_as(IDENTITY).fetch_one(&mut *abandoned)).await??;
             bounded(sqlx::raw_sql(AssertSqlSafe(write)).execute(&mut *abandoned)).await??;
             Ok(stale)
         }
@@ -139,7 +141,7 @@ async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_st
         .await?;
         let owner = OperationOwner::new(Duration::from_secs(30))?;
         let decide = format!(
-            "INSERT INTO {table} SELECT 'decided', pg_backend_pid() \
+            "INSERT INTO {table} SELECT 'decided', own.* FROM ({IDENTITY}) AS own \
              WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE marker = 'stale')"
         );
         let decided = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.reset")?
@@ -153,11 +155,11 @@ async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_st
             database.pool().size() == 0,
             "the decision retired its session"
         )?;
-        let read = format!("SELECT marker, backend FROM {table} ORDER BY marker");
-        let rows: Vec<(String, i32)> =
+        let read = format!("SELECT marker, backend, started FROM {table} ORDER BY marker");
+        let rows: Vec<(String, i32, i64)> =
             bounded(sqlx::query_as(AssertSqlSafe(read)).fetch_all(&mut fixture.observer)).await??;
         require!(
-            rows == [("decided".to_owned(), stale)],
+            rows == [("decided".to_owned(), stale.pid, stale.started)],
             "the decision committed on the reset session; the stale write never did"
         )?;
         fixture.retired.push(stale);

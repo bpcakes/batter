@@ -248,7 +248,13 @@ async fn final_observation_cannot_outlive_its_remaining_budget() {
     use std::{pin::pin, time::Duration};
     use tokio::{sync::Notify, time::advance};
 
+    // Put the observation deadline between timer ticks. Even a pending sample
+    // must finish on the first poll at expiry, before the timer wakes it.
+    advance(Duration::from_micros(500)).await;
     for ready_at_expiry in [false, true] {
+        let deadline = tokio::time::Instant::now() + support::OBSERVE;
+        let mut tick = pin!(tokio::time::sleep_until(deadline));
+        assert!(futures_util::poll!(&mut tick).is_pending());
         let release = Notify::new();
         let mut samples = 0;
         let mut observation = pin!(support::observe("observation expired", async || {
@@ -264,6 +270,7 @@ async fn final_observation_cannot_outlive_its_remaining_budget() {
         advance(support::OBSERVE - remaining).await;
         assert!(futures_util::poll!(&mut observation).is_pending());
         advance(remaining).await;
+        assert!(futures_util::poll!(&mut tick).is_pending());
         if ready_at_expiry {
             release.notify_one();
         }
