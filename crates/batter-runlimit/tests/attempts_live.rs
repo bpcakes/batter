@@ -452,6 +452,147 @@ async fn claim_before_expiry_holds_authority_through_slow_transaction() {
 
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
+async fn never_submitted_completion_is_observed_as_uncertain_without_replaying() {
+    // The lease and the operation outlast the termination wait several times
+    // over, so the final checks see the lost completion, not an expiry.
+    let f = Fixture::new("commit-not-submitted", 30_000).await;
+    // Every check returns its failure, so the pool closes before the test fails.
+    let checked = never_submitted_checks(&f).await;
+    f.pool.close().await;
+    if let Err(failure) = checked {
+        panic!("{failure}");
+    }
+}
+
+// The wait for the ended backend inside the decide callback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Termination {
+    NotRequested,
+    // `pg_terminate_backend` returned; the backend may still be listed.
+    Requested,
+    // The backend is no longer listed.
+    Observed,
+    TimedOut,
+}
+
+// One existence check of the backend, with the deadline as it stood then.
+#[derive(Clone, Copy, Debug)]
+enum Check {
+    Gone,
+    ListedBeforeDeadline,
+    ListedAtDeadline,
+}
+
+impl Termination {
+    // One existence check while requested; every other state is final.
+    fn after_check(self, check: Check) -> Self {
+        match (self, check) {
+            (Self::Requested, Check::Gone) => Self::Observed,
+            (Self::Requested, Check::ListedAtDeadline) => Self::TimedOut,
+            (Self::Requested, Check::ListedBeforeDeadline) => Self::Requested,
+            (Self::NotRequested | Self::Observed | Self::TimedOut, _) => self,
+        }
+    }
+}
+
+async fn never_submitted_checks(f: &Fixture) -> Result<(), String> {
+    #[derive(Default)]
+    struct Events(std::sync::Mutex<Vec<AttemptObservation>>);
+    impl AttemptObserver for Events {
+        fn observe(&self, event: AttemptObservation) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+    let events = std::sync::Arc::new(Events::default());
+    let runner = AttemptRunner::new(f.database.clone())
+        .map_err(|_| "attempt runner construction failed".to_owned())?
+        .with_observer(events.clone());
+    let mut termination = Termination::NotRequested;
+    // `decide` is `AsyncFnOnce`: the runner cannot call it twice, so replay is
+    // excluded by its type. What remains observable is the event sequence, the
+    // uncommitted audit row and the lease the lost completion left busy.
+    let result = runner
+        .run(
+            &context(30_000),
+            f.subject(),
+            |_| async { Ok::<_, Infallible>(()) },
+            async |sql, ()| {
+                sqlx::query("INSERT INTO batter_attempt_events VALUES ($1,'never-submitted')")
+                    .bind(&f.subject)
+                    .execute(sql.executor())
+                    .await?;
+                // End this session from outside: the next native statement
+                // fails before the runner could ever submit COMMIT.
+                let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(sql.executor())
+                    .await?;
+                sqlx::query("SELECT pg_terminate_backend($1)")
+                    .bind(backend)
+                    .execute(&f.pool)
+                    .await?;
+                termination = Termination::Requested;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while termination == Termination::Requested {
+                    let listed = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                    )
+                    .bind(backend)
+                    .fetch_one(&f.pool)
+                    .await?;
+                    let check = match (listed, tokio::time::Instant::now() >= deadline) {
+                        (false, _) => Check::Gone,
+                        (true, false) => Check::ListedBeforeDeadline,
+                        (true, true) => Check::ListedAtDeadline,
+                    };
+                    termination = termination.after_check(check);
+                    if termination == Termination::Requested {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                Ok::<Authentication<_, ()>, sqlx::Error>(Authentication::Accepted("provisional"))
+            },
+        )
+        .await;
+    if termination != Termination::Observed {
+        return Err(format!("the backend did not end: {termination:?}"));
+    }
+    if !matches!(
+        result,
+        Err(AttemptError::Atomic(PgAtomicError::CommitNotSubmitted(_)))
+    ) {
+        return Err(format!(
+            "a lost session before COMMIT is never an unconfirmed commit: {result:?}"
+        ));
+    }
+    // The decide callback runs arbitrary SQL, so the adapter keeps the
+    // conservative observation.
+    let observed = events.0.lock().unwrap().clone();
+    if observed
+        != [
+            AttemptObservation::Admitted,
+            AttemptObservation::CommitUncertain,
+        ]
+    {
+        return Err(format!("unexpected observations: {observed:?}"));
+    }
+    let committed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM batter_attempt_events WHERE subject=$1")
+            .bind(&f.subject)
+            .fetch_one(&f.pool)
+            .await
+            .map_err(|_| "audit row count failed".to_owned())?;
+    if committed != 0 {
+        return Err(format!("{committed} audit rows committed"));
+    }
+    match f.native.admit(f.subject()).await {
+        Ok(AttemptAdmission::Denied(AttemptDenial::Busy { .. })) => Ok(()),
+        Ok(_) => Err("the lost completion left no busy lease".to_owned()),
+        Err(_) => Err("native admission failed".to_owned()),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn unconfirmed_commit_retains_provisional_output_without_replaying() {
     let f = Fixture::new("commit-failure", 2000).await;
     let calls = AtomicUsize::new(0);

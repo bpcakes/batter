@@ -117,7 +117,10 @@ There is no trusted-proxy configuration, task-local/spawn propagation, quota
 backend, or durable correlation storage in this stage.
 
 The idempotency key is 1–128 URL-safe ASCII bytes (`A-Z`, `a-z`, `0-9`, `.`,
-`_`, `:`, `-`); the meaningful JSON payload is at most 16 KiB encoded. The
+`_`, `:`, `-`); the meaningful JSON payload is at most 16 KiB encoded. Its
+lookup path is `/delivery-commands/{key}`, except that the dot-only keys `.`
+and `..`, which URL clients remove as dot segments, are written `~.` and
+`~..`; every `reconciliation_path` a response advertises uses that form. The
 application retains the owner, record, expected positive generation, canonical
 JSONB payload, stable delivery UUID, and immutable Runledger enqueue inputs.
 An exact retry returns the same delivery without another enqueue. Changed
@@ -128,6 +131,12 @@ The first submission uses the READ COMMITTED `run_atomic` runner.
 Application preparation, enqueue and application completion use protected
 savepoint scopes. The runner owns commit/rollback and releases output or rejection
 only after acknowledgement; uncertain results retain the domain output/error.
+A transaction the runner retired before it submitted `COMMIT` is reported as
+not committed (HTTP 503 `submission_not_committed`): the submission SQL issues no
+transaction control, so that attempt committed nothing and the same key can be
+submitted again. The response speaks for that attempt only: an earlier attempt
+with the same key may have committed the command, so it also names the key's
+`reconciliation_path`.
 All completion paths retire the session; cancellation still leaves uncertainty.
 The service never retries automatically: reconcile by original owner/key, since
 absence while an old session may still settle is not rollback proof. Completion
@@ -346,7 +355,7 @@ target; its native initialization, ownership, durable execution, callback and
 business-failure cases replace the retired hosted-control protocol cases.
 The earlier 58 runner entries (56 database and two offline signal cases), plus the
 separate maintenance-session probe, passed on both supported toolchains on Linux.
-The current inventory has 73 entries: 68 database probes, four offline signal
+The current inventory has 75 entries: 70 database probes, four offline signal
 controls and the private child entry; the two metrics export probes require the
 `metrics-export` feature, which the runner selects. Its eight protected-startup rows are
 described in [testing](../../docs/testing.md#protected-startup-consumer-process-cases);

@@ -22,12 +22,16 @@
 //! crate's exports, retaining the concrete causes and provisional outcomes:
 //!
 //! ```
-//! use batter_runledger::{PgFailurePolicy, PgScopeFailure, PgScopeLoss, PgTransactionError};
+//! use batter_runledger::{
+//!     PgCommitNotSubmitted, PgFailurePolicy, PgScopeFailure, PgScopeLoss, PgTransactionError,
+//!     SqlxFailure,
+//! };
 //!
 //! enum Failure {
 //!     Begin(PgTransactionError),
 //!     Scope(Box<PgScopeFailure<Failure>>),
-//!     Commit(u64, PgTransactionError),
+//!     NotSubmitted(Box<PgCommitNotSubmitted<u64, Failure>>),
+//!     Commit(u64, SqlxFailure),
 //!     Rollback(Box<Failure>, PgTransactionError),
 //!     Lost(Result<u64, Box<Failure>>, PgScopeLoss),
 //! }
@@ -40,7 +44,10 @@
 //!     fn scope_lost(&self, failure: PgScopeFailure<Failure>) -> Failure {
 //!         Failure::Scope(Box::new(failure))
 //!     }
-//!     fn commit_unconfirmed(&self, output: u64, cause: PgTransactionError) -> Failure {
+//!     fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<u64, Failure>) -> Failure {
+//!         Failure::NotSubmitted(Box::new(evidence))
+//!     }
+//!     fn commit_unconfirmed(&self, output: u64, cause: SqlxFailure) -> Failure {
 //!         Failure::Commit(output, cause)
 //!     }
 //!     fn rollback_unconfirmed(&self, rejection: Failure, cause: PgTransactionError) -> Failure {
@@ -93,10 +100,10 @@ pub use runledger_postgres::grants;
 pub use runledger_postgres::{
     AcceptedIntentOutcome, AcceptedIntentState, CorrelatedDefinition, CorrelatedJob,
     IntentCorrelationState, IntentReconciliation, PgAtomicError, PgAtomicUncertainty,
-    PgFailurePolicy, PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope,
-    PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile, PgSessionTimeouts,
-    PgTransactionError, RequiredIntentError, RetainedIntent, RunledgerDatabase,
-    SchemaCompatibilitySnapshot,
+    PgCommitNotSubmitted, PgFailurePolicy, PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope,
+    PgQueueScope, PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile,
+    PgSessionTimeouts, PgTransactionError, RequiredIntentError, RetainedIntent, RunledgerDatabase,
+    SchemaCompatibilitySnapshot, SqlxFailure,
     ensure_schema_compatible_after_idempotency_cutover as verify_schema, run_atomic,
     run_atomic_fail_fast_with, run_atomic_with,
 };

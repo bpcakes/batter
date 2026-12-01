@@ -1,9 +1,21 @@
 use super::policy::{Failure, Policy};
 use super::*;
 use batter_sqlx::{
-    PgAtomicUncertainty, PgScopeLoss, PgSessionProfile, PgSessionTimeouts,
+    PgScopeLoss, PgSessionProfile, PgSessionTimeouts, PgTransactionError,
     run_atomic_profiled_fail_fast_with,
 };
+
+// Profile drift with an unchanged transaction is a native policy failure: the
+// runner never submitted COMMIT and saw no change to the transaction itself.
+fn not_submitted_by_drift(error: Failure) {
+    let Failure::NotSubmitted(evidence) = error else {
+        panic!("profile drift never submitted COMMIT")
+    };
+    let PgScopeLoss::Transaction(cause) = evidence.cause() else {
+        panic!("native profile cause retained")
+    };
+    assert!(matches!(**cause, PgTransactionError::Query(_)));
+}
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
@@ -48,16 +60,7 @@ async fn fail_fast_profile_checks_before_work_and_restores_rejected_changes() ->
             if rejection {
                 assert!(matches!(error, Failure::Rejected("restore settings")));
             } else {
-                let Failure::Completion(outcome) = error else {
-                    panic!("profile drift is terminal")
-                };
-                assert!(matches!(
-                    *outcome,
-                    PgAtomicUncertainty::ScopeLost {
-                        cause: PgScopeLoss::Transaction(_),
-                        ..
-                    }
-                ));
+                not_submitted_by_drift(error);
             }
         }
         let error = run_atomic_profiled_fail_fast_with(
@@ -82,16 +85,7 @@ async fn fail_fast_profile_checks_before_work_and_restores_rejected_changes() ->
         )
         .await
         .unwrap_err();
-        let Failure::Completion(outcome) = error else {
-            panic!("profile loss")
-        };
-        assert!(matches!(
-            *outcome,
-            PgAtomicUncertainty::ScopeLost {
-                cause: PgScopeLoss::Transaction(_),
-                ..
-            }
-        ));
+        not_submitted_by_drift(error);
         Ok(())
     }
     .await;

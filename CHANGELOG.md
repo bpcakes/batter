@@ -8,6 +8,234 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- **Breaking:** atomic outcomes now say whether the runner ever submitted
+  `COMMIT` (`batter-0naj.2`). An abandoned operation, a native statement
+  failure that ended a scope, and a native failure of the validation
+  immediately before `COMMIT` were `PgAtomicUncertainty::ScopeLost` or
+  `PgAtomicUncertainty::CommitUnconfirmed`. Such a workflow now ends as the new
+  `PgAtomicError::CommitNotSubmitted`, carrying the opaque, package-constructed
+  `PgCommitNotSubmitted` evidence (provisional result and first loss cause, no
+  public constructor and no conversion from uncertainty), or stays `ScopeLost`
+  where the runner observed, or could not exclude, a change to its
+  transaction. The exact rules, and what `CommitNotSubmitted` proves and does
+  not prove, are stated in the rustdoc of `PgAtomicError`,
+  `PgAtomicUncertainty` and `PgCommitNotSubmitted`. After body SQL, a native
+  failure of validation or savepoint recovery can now be followed by a
+  continuity probe on the same session, made of `SELECT`, `ROLLBACK TO
+  SAVEPOINT` and `ROLLBACK` statements, none of which can commit;
+  `PgAtomicTransaction::operation` lists them. Every continuity reading and
+  profiled validation runs through the simple-query protocol from text naming
+  only `pg_catalog` types, functions and operators, with declared profile names
+  inlined as dollar-quoted literals, each with a delimiter of its own. The
+  profile observation calls no function its bound form did not, so no role
+  needs a new grant; a validation now reads a continuity row, a facts row and
+  one row per declared setting. Every atomic runner, the low-level owner and
+  native Runledger's `run_atomic`, `run_atomic_with` and
+  `run_atomic_fail_fast_with` report the same split. Successful operations,
+  successful recovery and completion keep their SQL, locking and statement
+  counts; the probe's statements are added on the failure path, on the session
+  being retired.
+
+  Matching a runner outcome adds one arm:
+
+  ```rust,ignore
+  // Before:
+  match run_atomic(&pool, work).await {
+      Ok(value) => committed(value),
+      Err(PgAtomicError::Begin(cause)) => not_started(cause),
+      Err(PgAtomicError::Rejected(rejection)) => rolled_back(rejection),
+      Err(PgAtomicError::Uncertain(uncertain)) => reconcile(uncertain),
+  }
+  // After: never-submitted COMMIT is its own exhaustive arm.
+  match run_atomic(&pool, work).await {
+      Ok(value) => committed(value),
+      Err(PgAtomicError::Begin(cause)) => not_started(cause),
+      Err(PgAtomicError::Rejected(rejection)) => rolled_back(rejection),
+      Err(PgAtomicError::CommitNotSubmitted(evidence)) => {
+          let (provisional, cause) = evidence.into_parts();
+          not_committed(provisional, cause)
+      }
+      Err(PgAtomicError::Uncertain(uncertain)) => reconcile(uncertain),
+  }
+  ```
+
+  Matching `PgAtomicUncertainty`: the cause of an unconfirmed commit is the
+  native failure itself, and an abandoned or natively failed scope is no
+  longer a member unless a change was observed or not excluded: the probe saw
+  the transaction ended, replaced or changed, read nothing while the session
+  still answered, or found a savepoint the runner still held missing, or the
+  runner's `RELEASE` of its operation savepoint failed without a failed
+  connection.
+
+  ```rust,ignore
+  // Before:
+  PgAtomicUncertainty::CommitUnconfirmed { output, cause: PgTransactionError::Query(native) } => ..
+  PgAtomicUncertainty::ScopeLost { result, cause: PgScopeLoss::OperationAbandoned } => ..
+  // After:
+  PgAtomicUncertainty::CommitUnconfirmed { output, cause: native } => .. // native: SqlxFailure
+  // A change variant, or a native failure after which a change was observed
+  // or not excluded:
+  PgAtomicUncertainty::ScopeLost { result, cause: PgScopeLoss::Transaction(cause) } => ..
+  // An abandoned operation now arrives as PgAtomicError::CommitNotSubmitted,
+  // with evidence.cause() == &PgScopeLoss::OperationAbandoned.
+  ```
+
+  Implementing `PgFailurePolicy` (also through `runledger_postgres` and
+  `batter::runledger`) needs the sixth required method, and
+  `commit_unconfirmed` takes the native cause:
+
+  ```rust,ignore
+  // Before:
+  fn commit_unconfirmed(&self, output: T, cause: PgTransactionError) -> Self::Error;
+  // After:
+  fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<T, Self::Error>) -> Self::Error;
+  fn commit_unconfirmed(&self, output: T, cause: SqlxFailure) -> Self::Error;
+  // scope_lost_after_body keeps its signature; it receives the
+  // PgAtomicUncertainty::ScopeLost outcome, whose rustdoc states when.
+  ```
+
+  The low-level owner's `commit` returns `PgCommitError`:
+
+  ```rust,ignore
+  // Before:
+  let committed: Result<PgCommitConfirmed, CommitUnconfirmed> = tx.commit().await;
+  let cause: PgTransactionError = committed.unwrap_err().into_cause();
+  // After:
+  match tx.commit().await {
+      Ok(_confirmed) => release(outputs),
+      Err(PgCommitError::NotSubmitted(evidence)) => not_committed(evidence.into_cause()),
+      Err(PgCommitError::TransactionChanged(change)) => reconcile_change(change),
+      Err(PgCommitError::Unconfirmed(unconfirmed)) => reconcile(unconfirmed.into_cause()),
+  }
+  ```
+
+  The borrowed accessor on `CommitUnconfirmed` changes type the same way:
+
+  ```rust,ignore
+  // Before: the borrowed cause was the transaction error.
+  if let PgTransactionError::Query(native) = unconfirmed.cause() {
+      inspect(native);
+  }
+  // After: it is the native failure itself.
+  let native: &SqlxFailure = unconfirmed.cause();
+  inspect(native);
+  ```
+
+  This is also a runtime break for wildcard matches, which still compile:
+  outcomes that used to reach an `Uncertain` arm or `scope_lost_after_body`
+  now reach the new variant or method. A replaced transaction still retains
+  uncertainty, now because the probe observes it, and so does a runner
+  savepoint the body removed without naming it, by rolling back to an earlier
+  application savepoint while its transaction stays open, whatever the body
+  returns and whatever profile drift comes with it: recovery's rollback to the
+  savepoint, the runner's `RELEASE` of it or the probe's rollback to it then
+  fails. The guarantee boundary is the runner's own session state: its
+  savepoint names are generated and never given to the body, and a body that
+  obtains one and releases, rolls back to or recreates that savepoint, or that
+  forges other runner-owned session state such as its prepared statements, is
+  outside the guarantees. The runner detects a removed savepoint only when one
+  of its own statements touches it, so a fail-fast body that releases the
+  guard and then completes still commits its original transaction, which the
+  validation before `COMMIT` identifies. No SQLSTATE is classified.
+  Profiled validation
+  now reports an observed transaction change before profile drift seen in the
+  same statement, so such a case is `ScopeLost` with `TransactionBoundaryLost`
+  (or the isolation or access variant) instead of a native profile failure,
+  including a declared value the session can no longer decode, for example
+  after the body changed `client_encoding`. Log text an operator may match:
+  `PgAtomicError`'s fixed text for these cases changes from "PostgreSQL atomic
+  workflow disposition unconfirmed" to "PostgreSQL atomic workflow ended
+  before COMMIT was submitted", and a low-level commit whose validation fails
+  prints "PostgreSQL commit not submitted" or "PostgreSQL transaction changed
+  before commit" instead of "PostgreSQL commit unconfirmed". On the server,
+  the probe's refused statements can add `ERROR` lines for an aborted
+  transaction or a missing savepoint, and a `WARNING` that no transaction is
+  in progress, for the session being retired.
+
+  Error source chains change without a compile error. The `source()` of
+  `PgAtomicUncertainty::CommitUnconfirmed`, and of the low-level
+  `CommitUnconfirmed`, is now the native `SqlxFailure` instead of a
+  `PgTransactionError`, so a downcast that found the transaction error now
+  returns `None`:
+
+  ```rust,ignore
+  // Before:
+  let found = uncertain.source().and_then(|cause| cause.downcast_ref::<PgTransactionError>());
+  // After: the native failure is the source; downcast to it instead.
+  let found = uncertain.source().and_then(|cause| cause.downcast_ref::<SqlxFailure>());
+  ```
+
+  `runledger_postgres` and `batter_runledger` additionally re-export
+  `PgCommitNotSubmitted` and `SqlxFailure`, so a policy can be implemented
+  from their exports alone. `batter_runlimit::attempts::AttemptRunner::run`
+  returns `AttemptError::Atomic(PgAtomicError::CommitNotSubmitted(_))` for a
+  completion that never submitted `COMMIT` and still emits
+  `AttemptObservation::CommitUncertain` for it, because its `decide` callback
+  runs arbitrary SQL.
+
+  The reference service example library's public `SubmitError` gains
+  `NotCommitted`, so an exhaustive match on it stops compiling:
+
+  ```rust,ignore
+  // Before:
+  match error {
+      SubmitError::Invalid(_) | SubmitError::Rejected(_) => client_error(error),
+      SubmitError::Interrupted(_) | SubmitError::Storage(_) => retry_later(error),
+      SubmitError::Uncertain(uncertain) => reconcile(uncertain),
+  }
+  // After: a never-submitted attempt is its own arm; it committed nothing.
+  match error {
+      SubmitError::Invalid(_) | SubmitError::Rejected(_) => client_error(error),
+      SubmitError::Interrupted(_) | SubmitError::Storage(_) => retry_later(error),
+      SubmitError::NotCommitted(evidence) => resubmit_same_key(evidence),
+      SubmitError::Uncertain(uncertain) => reconcile(uncertain),
+  }
+  ```
+
+  `SubmitError`'s `Debug` now names only the variant, for every variant, so
+  log lines that format it with `{:?}` change without a compile error. A
+  storage failure printed the derived structure, its nested native error
+  included, and now prints exactly `SubmitError::Storage`; read the native
+  cause through the variant's field or `source()` instead:
+
+  ```rust,ignore
+  // Before: the derived Debug, native contents included.
+  tracing::warn!(error = ?error, "submission failed"); // Storage(Sqlx(Database(..)))
+  // After: the variant only; inspect the cause explicitly where it is trusted.
+  tracing::warn!(error = ?error, "submission failed"); // SubmitError::Storage
+  let native = std::error::Error::source(&error);
+  ```
+
+  On the wire it answers HTTP 503 with code `submission_not_committed` where
+  it answered `submission_scope_uncertain` (an abandoned operation or a native
+  scope failure) or `commit_acknowledgement_lost` (a native failure of the
+  validation before `COMMIT`); a client that matches those codes must handle
+  the new one. That response speaks for the failed attempt only ("this attempt
+  committed nothing; an earlier attempt with this key may have; ...") and
+  keeps the key's `reconciliation_path`, because an earlier attempt with the
+  same key may already have committed the command. Both reconciliation paths
+  now write the dot-only keys `.` and `..` as `~.` and `~..`, which the lookup
+  route reads back: URL clients drop dot segments, literal or percent-encoded,
+  and `~` never occurs in a valid key.
+  No deprecated shim or compatibility variant is kept: a variant cannot be
+  hidden from an exhaustive match, and folding never-submitted evidence back
+  into `Uncertain` is the conflation this change removes.
+
+- Add `run_atomic_profiled_rerun_in`, the one library-owned rerun of a
+  workflow whose first attempt ended `CommitNotSubmitted` (`batter-0naj.2`).
+  It takes an explicit `PgRerunAuthorization::transaction_scoped_body()`
+  assertion (no `Default`, `Clone` or `Copy`) and an `AsyncFn` body returning
+  `Result<T, PgScopeError<E>>`, and reruns at most once, on a fresh session
+  under the same operation context: only when the body's retained result is
+  `Ok` or a propagated `PgScopeError::Terminal`, and the context is live when
+  the first outcome is decided. Only `PgScopeError::Application` is a
+  rejection. A propagated `PgScopeFailure::Recovery` can carry an operation's
+  own error after its savepoint recovery failed, and is rerun; a body keeps
+  such a rejection final by returning it as `Application`. It never reruns
+  after success, a returned rejection, begin failure, interruption or any
+  uncertain outcome. `PgRerunOutcome` keeps the first
+  attempt's evidence when a rerun ran. No other runner reruns.
+
 - **Breaking:** `batter::runlimit::http::HttpQuota::new` takes the
   `KeyHasher` as its third argument, and the subject selector receives a
   `SubjectDeriver` for the policy it checks instead of `&L::Policy` and

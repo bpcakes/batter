@@ -1,5 +1,6 @@
 use super::PgTransactionError;
-use sqlx::{Connection, Executor, PgConnection, Postgres};
+use crate::profile::{ProfileGate, ProfileReading};
+use sqlx::{Connection, Executor, PgConnection, Postgres, Row};
 
 /// Native SQL execution confined to a library-owned scope.
 ///
@@ -7,9 +8,14 @@ use sqlx::{Connection, Executor, PgConnection, Postgres};
 /// Arbitrary SQL can have irreversible effects (including an explicit COMMIT).
 /// The owner detects broken transaction boundaries before returning usable state;
 /// this capability is not a sandbox against deliberate manipulation of the
-/// library's internal savepoints or database administration.
+/// library's internal savepoints or database administration. The library's
+/// savepoint names are generated and never given to this capability: SQL that
+/// obtains one and releases, rolls back to or recreates that savepoint, or that
+/// forges other library-owned session state, is outside the runners'
+/// guarantees, and the owner detects a removed savepoint only when one of its
+/// own statements touches it.
 ///
-/// ```compile_fail,E0616
+/// ```compile_fail,E0451
 /// fn forge(connection: &mut sqlx::PgConnection) {
 ///     let _ = batter_sqlx::PgScopedSql { connection };
 /// }
@@ -86,8 +92,19 @@ impl ScopeSavepoint {
         &self,
         connection: &mut PgConnection,
     ) -> Result<(), PgTransactionError> {
-        self.execute(connection, "ROLLBACK TO SAVEPOINT").await?;
+        self.rewind(connection).await?;
         self.release(connection).await
+    }
+
+    // Roll back to this savepoint and keep it, which leaves an aborted block
+    // able to answer queries again. PostgreSQL resolves the name within the
+    // current transaction, so success identifies nothing by itself: a
+    // replacement block can hold a savepoint of the same name.
+    pub(crate) async fn rewind(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), PgTransactionError> {
+        self.execute(connection, "ROLLBACK TO SAVEPOINT").await
     }
 
     async fn execute(
@@ -103,30 +120,98 @@ impl ScopeSavepoint {
 }
 
 /// Revalidate the same transaction after arbitrary scoped SQL.
+///
+/// The profiled statement does not even evaluate the profile when continuity
+/// differs; see [`Continuity::check_profiled`] for how its answer is decided.
 pub(crate) async fn validate_transaction(
     connection: &mut PgConnection,
     expected_xid: &str,
     profile: Option<&crate::PgSessionProfile>,
 ) -> Result<(), PgTransactionError> {
-    let (xid, isolation, read_only) = if let Some(profile) = profile {
-        profile.verify_transaction(connection).await?
-    } else {
-        sqlx::query_as::<_, (Option<String>, String, String)>(
-            "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text, \
-             pg_catalog.current_setting('transaction_isolation'), \
-             pg_catalog.current_setting('transaction_read_only')",
-        )
-        .fetch_one(connection)
-        .await?
-    };
-    if xid.as_deref() != Some(expected_xid) {
-        return Err(PgTransactionError::TransactionBoundaryLost);
+    match profile {
+        None => Continuity::read(connection).await?.check(expected_xid),
+        Some(profile) => {
+            let observed = profile
+                .observe(connection, ProfileGate::Continuity(expected_xid))
+                .await?;
+            Continuity {
+                xid: observed.xid,
+                isolation: observed.isolation,
+                read_only: observed.read_only,
+            }
+            .check_profiled(expected_xid, observed.profile)
+        }
     }
-    if isolation != "read committed" {
-        return Err(PgTransactionError::TransactionIsolationChanged);
-    }
-    if read_only != "off" {
-        return Err(PgTransactionError::TransactionAccessChanged);
-    }
-    Ok(())
 }
+
+// The continuity reading; see `Continuity::read` for why it is written so.
+pub(super) const OBSERVE_CONTINUITY: &str = "SELECT pg_catalog.pg_current_xact_id_if_assigned()::pg_catalog.text, \
+     pg_catalog.current_setting('transaction_isolation'), \
+     pg_catalog.current_setting('transaction_read_only')";
+
+/// The transaction a session answers from: what continuity validation compares.
+pub(crate) struct Continuity {
+    xid: Option<String>,
+    isolation: String,
+    read_only: String,
+}
+
+impl Continuity {
+    /// Read the session's current transaction, without any profile check.
+    ///
+    /// Body SQL controls the session this reads, so the reading must not
+    /// depend on session state the body can change. The simple-query protocol
+    /// parses this text afresh on every call: no prepared statement, which the
+    /// body could deallocate and re-create under the same name, answers for
+    /// it. Every function and type is `pg_catalog`-qualified, so neither
+    /// `search_path` nor `pg_temp` can redirect it to body-defined code.
+    pub(crate) async fn read(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
+        let row = sqlx::raw_sql(OBSERVE_CONTINUITY)
+            .fetch_one(connection)
+            .await?;
+        Ok(Self {
+            xid: row.try_get(0)?,
+            isolation: row.try_get(1)?,
+            read_only: row.try_get(2)?,
+        })
+    }
+
+    /// Compare with the transaction an owner began. Every mismatch is one of
+    /// the three change variants, never a native failure.
+    pub(crate) fn check(&self, expected_xid: &str) -> Result<(), PgTransactionError> {
+        if self.xid.as_deref() != Some(expected_xid) {
+            return Err(PgTransactionError::TransactionBoundaryLost);
+        }
+        if self.isolation != "read committed" {
+            return Err(PgTransactionError::TransactionIsolationChanged);
+        }
+        if self.read_only != "off" {
+            return Err(PgTransactionError::TransactionAccessChanged);
+        }
+        Ok(())
+    }
+
+    /// Decide one profiled observation from this reading and its profile
+    /// part. A changed transaction outranks whatever that part holds: a
+    /// replaced transaction may have committed work, so it is never reported
+    /// as the native failure drift produces. In the original transaction the
+    /// gate was open, so the facts must be there, and their verdict, drift
+    /// included, is a native failure.
+    pub(crate) fn check_profiled(
+        &self,
+        expected_xid: &str,
+        profile: ProfileReading,
+    ) -> Result<(), PgTransactionError> {
+        match (self.check(expected_xid), profile) {
+            (Err(change), _) => Err(change),
+            (Ok(()), ProfileReading::Evaluated(verdict)) => Ok(verdict?),
+            (Ok(()), ProfileReading::Withheld) => Err(sqlx::Error::Protocol(
+                "profile observation withheld the facts of the original transaction".into(),
+            )
+            .into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Require and execute every external PostgreSQL adapter contract.
 
-This covers the owned-PostgreSQL adapter targets and the facade's cross-adapter
-exact-role grant composition suite. Every case is named here, so a renamed,
-deleted or silently ignored case fails the run instead of reducing the evidence.
+This covers the owned-PostgreSQL adapter targets, the Runlimit adapter's
+attempt runner over them, and the facade's cross-adapter exact-role grant
+composition suite. Every case is named here, so a renamed, deleted or silently
+ignored case fails the run instead of reducing the evidence.
 """
 
 import os
@@ -28,7 +29,7 @@ TARGETS = {
         "native_query_macros_preserve_scope_modes_and_statement_counts",
         "native_query_helpers_preserve_mapper_errors_and_refuse_closed_work",
         "fail_fast_rollback_acknowledgement_survives_caught_error_then_cancellation",
-        "fail_fast_commit_and_cleanup_failures_remain_uncertain",
+        "fail_fast_commit_failure_is_unconfirmed_and_cleanup_loss_never_submitted",
         "fail_fast_profile_checks_before_work_and_restores_rejected_changes",
         "fail_fast_replaced_transactions_never_become_known_rejections",
         "fail_fast_caught_validation_loss_keeps_first_cause",
@@ -49,10 +50,13 @@ TARGETS = {
         "atomic_scope_statement_counts_include_recovery_and_completion",
         "profiled_scope_checks_external_schema_loss_before_work",
         "profiled_schema_lookup_remains_index_eligible",
+        "inlined_declarations_read_back_exactly",
+        "inlined_names_keep_their_boundaries_under_client_encodings",
         "transaction_profiles_distinguish_startup_defaults_session_settings_and_zero",
         "transaction_profiles_cover_pool_hooks_atomic_and_snapshot_work",
         "batched_profiles_preserve_large_declarations_and_statement_count",
         "profile_timeout_display_units_preserve_exact_milliseconds",
+        "profile_observation_returns_its_session_facts_once",
         "profiled_pool_rejects_idle_set_role_revocation",
         "profiled_pool_rejects_idle_schema_usage_revocation",
         "profiled_pool_rejects_idle_parameter_set_revocation",
@@ -71,13 +75,36 @@ TARGETS = {
         "application_and_library_operations_commit_together",
         "savepoint_errors_recover_without_partial_writes",
         "swallowed_sql_error_and_application_error_are_terminal",
-        "deferred_and_transport_commit_failures_are_unconfirmed",
+        "deferred_commit_failure_is_unconfirmed_and_lost_session_never_submits",
         "unpolled_consuming_scopes_retire_the_owner",
         "cancelled_application_operation_and_snapshot_retire",
         "panicking_scope_retires_the_owner",
         "snapshot_is_coherent_read_only_and_normalized",
         "snapshot_transaction_control_never_returns_evidence",
         "commit_in_flight_cancellation_and_disconnect_are_uncertain",
+        "lost_session_before_commit_never_submits_through_every_runner",
+        "observed_transaction_change_outranks_profile_drift",
+        "active_access_change_outranks_profile_drift",
+        "validation_failure_after_released_recovery_never_submits",
+        "rerun_runs_once_after_a_lost_session_and_keeps_first_evidence",
+        "rerun_outcome_is_final_after_a_second_lost_session",
+        "rerun_never_follows_rejection_unconfirmed_commit_or_transaction_change",
+        "rerun_never_follows_a_body_that_committed_and_then_failed",
+        "rerun_never_follows_a_rejection_after_loss_or_an_ended_budget",
+        "body_commit_then_error_is_uncertain_and_keeps_the_native_cause",
+        "swallowed_failure_after_body_commit_is_uncertain_and_alone_never_submitted",
+        "released_runner_savepoint_with_open_transaction_stays_uncertain",
+        "session_ended_before_recovery_never_submits",
+        "rolled_past_operation_savepoint_stays_uncertain",
+        "named_savepoint_release_is_noticed_only_by_the_runners_own_statement",
+        "recreated_runner_savepoint_name_documents_the_boundary",
+        "forged_prepared_statements_never_identify_a_committed_body",
+        "shadowed_catalog_names_never_run_body_code_in_a_reading",
+        "self_notification_after_body_commit_stays_uncertain",
+        "notifications_from_other_sessions_keep_a_committed_body_uncertain",
+        "rerun_follows_a_propagated_recovery_loss_after_an_operation_rejection",
+        "rerun_never_follows_an_operation_rejection_returned_as_application",
+        "rerun_never_follows_a_budget_ended_during_the_first_attempt",
         "snapshot_error_requires_original_guard",
         "runner_releases_only_acknowledged_outputs",
         "runner_uncertainty_retains_output_and_rejection",
@@ -177,6 +204,26 @@ TARGETS = {
         "work_and_cleanup_failures_are_both_retained",
         "ownership_oracles_reject_missing_and_premature_cleanup",
     },
+    # The Runlimit adapter's atomic attempt runner, including its one ordinary
+    # case, which also needs no server beyond this target's own fixture.
+    "attempts_live": {
+        "rejection_commits_audit_and_failure_then_success_resets_only_retry_state",
+        "native_busy_denial_invokes_neither_factory",
+        "stale_claim_prevents_application_factory_and_session_writes",
+        "application_error_rolls_back_audit_and_does_not_reset_reservation",
+        "final_replay_rejection_after_password_verification_counts_as_failure",
+        "verification_and_transaction_share_one_parent_deadline",
+        "cancelled_verification_keeps_busy_lease_without_open_application_transaction",
+        "acknowledged_commit_survives_observer_cancellation_at_publication",
+        "claim_before_expiry_holds_authority_through_slow_transaction",
+        "never_submitted_completion_is_observed_as_uncertain_without_replaying",
+        "unconfirmed_commit_retains_provisional_output_without_replaying",
+        "admission_and_completion_share_restricted_role_schema_and_rls_settings",
+        "missing_authoritative_attempts_never_falls_back_to_public",
+        "profile_drift_in_decision_prevents_committed_output",
+        "wrong_login_profile_prevents_both_factories",
+        "fallback_schemas_are_rejected_before_execution",
+    },
     "grants_live": {
         "excessive_table_update_grant_options_and_shadow_schemas_are_rejected",
         "one_login_composes_both_adapters_with_its_own_application_objects",
@@ -234,7 +281,13 @@ TARGETS = {
 
 
 # Targets outside the owned-PostgreSQL adapter and the exact features they need.
-PACKAGES = {"grants_live": ("batter", ["--features", "runledger,runlimit-postgres"])}
+PACKAGES = {
+    "grants_live": ("batter", ["--features", "runledger,runlimit-postgres"]),
+    "attempts_live": ("batter-runlimit", ["--features", "postgres"]),
+}
+
+# Targets whose ordinary cases also belong to their exact inventory.
+INCLUDE_ORDINARY = frozenset({"attempts_live"})
 
 
 def command(target):
@@ -243,6 +296,10 @@ def command(target):
     if target == "verification_live":
         command += ["--features", "test-support"]
     return command + ["--test", target, "--locked", "--"]
+
+
+def selection(target):
+    return "--include-ignored" if target in INCLUDE_ORDINARY else "--ignored"
 
 
 def invoke(target, arguments):
@@ -275,11 +332,11 @@ def main():
                "connection to a dedicated disposable cluster"), file=sys.stderr)
         return 1
     for target, cases in TARGETS.items():
-        inventory = invoke(target, ["--ignored", "--list", "--format", "terse"])
+        inventory = invoke(target, [selection(target), "--list", "--format", "terse"])
         if not inventory.ok or not complete_inventory(inventory.stdout, cases):
             print(f"live case inventory mismatch: {target}", file=sys.stderr)
             return 1
-        outcome = invoke(target, ["--ignored", "--test-threads=1", "--nocapture"])
+        outcome = invoke(target, [selection(target), "--test-threads=1", "--nocapture"])
         if not outcome.ok or not complete_execution(outcome.stdout, cases):
             print(f"incomplete or failed live PostgreSQL evidence: {target}", file=sys.stderr)
             return 1

@@ -6,6 +6,283 @@ These source checks support current contracts. Each record names the
 version and date actually inspected; it is not a new dependency audit.
 Re-check the resolved dependency before changing an integration.
 
+## Commit submission evidence, 2026-11-30
+
+For `batter-0naj.2`, checked the PostgreSQL 18.7 documentation installed with
+the server binaries (the same sections as the version-18 pages linked below)
+and the workspace-locked SQLx 0.9.0 registry source:
+
+- [Protocol termination](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-TERMINATION):
+  "For either normal or abnormal termination, any open transaction is rolled
+  back, not committed." A query still running outside any transaction block
+  might commit before the disconnection is recognized; inside a block it cannot.
+- [BEGIN](https://www.postgresql.org/docs/18/sql-begin.html): statements after
+  `BEGIN` run in one transaction until an explicit `COMMIT` or `ROLLBACK`.
+  [PREPARE TRANSACTION](https://www.postgresql.org/docs/18/sql-prepare-transaction.html)
+  dissociates the transaction from the session; any session can commit it later.
+- SQLx 0.9.0 `sqlx-postgres/src/connection/executor.rs::run` (line 199) awaits
+  `wait_until_ready` before it queues the simple query and flushes the stream,
+  so an error can arrive before or after `COMMIT` reaches the server. The
+  adapter therefore counts handing `COMMIT` to the native connection as
+  submission, and any later failure as unconfirmed. The public
+  `Connection::is_in_transaction` reports SQLx's own transaction-manager
+  depth; the server's `ReadyForQuery` status stays private
+  (`PgConnection::in_transaction` is `pub(crate)`), so the probe below reads
+  the session with SQL only.
+- [ReadyForQuery](https://www.postgresql.org/docs/18/protocol-message-formats.html):
+  `E` means "in a failed transaction block (queries will be rejected until
+  block is ended)".
+- [Transaction ID functions](https://www.postgresql.org/docs/18/functions-info.html):
+  `pg_current_xact_id_if_assigned()` "Returns the current transaction's ID, or
+  NULL if no ID is assigned yet."
+- [ROLLBACK TO SAVEPOINT](https://www.postgresql.org/docs/18/sql-rollback-to.html):
+  "The savepoint remains valid and can be rolled back to again later";
+  "`ROLLBACK TO SAVEPOINT` implicitly destroys all savepoints that were
+  established after the named savepoint";
+  "Specifying a savepoint name that has not been established is an error."
+  The [transactions tutorial](https://www.postgresql.org/docs/18/tutorial-transactions.html):
+  "ROLLBACK TO is the only way to regain control of a transaction block that
+  was put in aborted state by the system due to an error, short of rolling it
+  back completely and starting again."
+  [RELEASE SAVEPOINT](https://www.postgresql.org/docs/18/sql-release-savepoint.html)
+  releases the named savepoint "and all active savepoints that were created
+  after the named savepoint".
+  [SAVEPOINT](https://www.postgresql.org/docs/18/sql-savepoint.html) "establishes
+  a new savepoint within the current transaction", and when names repeat "the
+  old savepoint is kept, though only the more recent one will be used when
+  rolling back or releasing": a name resolves only within the transaction that
+  issues the command.
+- [The system catalog schema](https://www.postgresql.org/docs/18/ddl-schemas.html#DDL-SCHEMAS-CATALOG):
+  "If it is not named explicitly in the path then it is implicitly searched
+  before searching the path's schemas"; "you can explicitly place pg_catalog at
+  the end of your search path if you prefer to have user-defined names override
+  built-in names". A type name in a cast resolves through that path, so the
+  runner's readings qualify every type; the `session_tampering` live case shows
+  that a body-defined `text` domain placed first no longer runs inside one.
+- [ROLLBACK](https://www.postgresql.org/docs/18/sql-rollback.html): "Issuing
+  ROLLBACK outside of a transaction block emits a warning and otherwise has no
+  effect."
+- SQLx 0.9.0 `sqlx-postgres/src/connection/stream.rs::recv` (lines 121-140)
+  returns the first `ErrorResponse` as `Error::Database` at once and leaves the
+  rest of that response, its `ReadyForQuery` included, unread. A
+  `NotificationResponse` is consumed only when the connection has a listener
+  buffer, which only `PgListener` installs; otherwise it is returned to the
+  caller.
+- `connection/executor.rs::run` (lines 365-370) ends a statement on any message
+  it does not expect, such as that notification, with
+  `Error::Protocol("execute: unexpected message: …")`, even after the server
+  executed the statement.
+- `connection/mod.rs::wait_until_ready` (lines 94-108) first drains responses
+  still pending from earlier statements, and returns the first stale
+  `ErrorResponse` among them as the new statement's error without sending it.
+- `sqlx-core/src/net/socket/buffered.rs` (lines 286-293) reports end of stream
+  as `io::ErrorKind::UnexpectedEof`; socket read, write and flush failures are
+  `io::Error` as well, and all surface as `Error::Io`. `Error::Tls` is produced
+  only while TLS is set up (`net/tls/tls_rustls.rs`).
+- [search_path](https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SEARCH-PATH):
+  the session's temporary schema, if not listed, "is searched first (even
+  before pg_catalog). However, the temporary schema is only searched for
+  relation (table, view, sequence, etc.) and data type names. It is never
+  searched for function or operator names." A type name in a cast therefore
+  needs a schema even when `search_path` is untouched.
+- [CREATE DOMAIN](https://www.postgresql.org/docs/18/sql-createdomain.html):
+  "CHECK clauses specify integrity constraints or tests which values of the
+  domain must satisfy"; a cast to a domain evaluates them, so a
+  body-defined `text` domain runs body code inside any reading that resolves
+  `text` to it.
+- [pg_prepared_statements](https://www.postgresql.org/docs/18/view-pg-prepared-statements.html)
+  "displays all the prepared statements that are available in the current
+  session", with `from_sql` "false if the statement was prepared via the
+  frontend/backend protocol"; [DEALLOCATE](https://www.postgresql.org/docs/18/sql-deallocate.html)
+  takes "the name of the prepared statement to deallocate". SQL and
+  protocol-level statements share one per-session namespace, so a session can
+  deallocate a protocol statement and prepare another under its name.
+- SQLx 0.9.0 `sqlx-postgres/src/connection/executor.rs` `get_or_prepare`
+  (lines 160-171) returns the connection's cached statement for the same SQL
+  text before it considers persistence, and `run` binds that statement by name
+  (lines 243-250); `prepare` with `persistent = false` uses the unnamed
+  statement but still waits for the parse round trip. Only `raw_sql`, the
+  simple-query protocol, sends the text itself on every call in one round trip.
+- `sqlx-core/src/net/socket/mod.rs` `Write::poll` (lines 99-111) waits for
+  writability only on `io::ErrorKind::WouldBlock` and returns every other
+  write error unchanged, a transient one (an interrupted call, or an errno Rust
+  does not map to a named kind) included. SQLx's own `PgListener`
+  (`listener.rs`, lines 284-293) therefore checks the kind and treats only
+  `ConnectionAborted`, `UnexpectedEof`, `TimedOut` and `BrokenPipe` as a dead
+  connection, citing the ERRORS section of tcp(7).
+- [Escape string constants](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS-ESCAPE):
+  "An escape string constant is specified by writing the letter `E` (upper or
+  lower case) just before the opening single quote"; "Within an escape string,
+  a backslash character (`\`) begins a C-like backslash escape sequence"; and
+  with `standard_conforming_strings` on, "backslash escapes are recognized only
+  in escape string constants", while off they are recognized "in both regular
+  and escape string constants". A doubled backslash and a doubled quote
+  ("write two adjacent single quotes") therefore read the same either way.
+- [Array output](https://www.postgresql.org/docs/18/arrays.html#ARRAYS-IO):
+  "The array output routine will put double quotes around element values if
+  they are empty strings, contain curly braces, delimiter characters, double
+  quotes, backslashes, or white space, or match the word `NULL`." SQLx 0.9.0
+  `sqlx-postgres/src/types/array.rs` decodes a text-format array by dropping
+  the quotes (lines 286-288) and then reading an element equal to `NULL` as a
+  missing value (lines 310-314), so a text-format array cannot carry a setting
+  value spelled `NULL`. A scalar column can: SQL NULL travels as a length, not
+  as text.
+- [Limits](https://www.postgresql.org/docs/18/limits.html): "columns in a
+  result set" are limited to 1,664; the server refused a 1,700-column
+  observation with "target lists can have at most 1664 entries", so one column
+  per declared setting cannot serve large declarations.
+- [Privileges](https://www.postgresql.org/docs/18/ddl-priv.html): `EXECUTE`
+  "Allows calling a function or procedure, including use of any operators that
+  are implemented on top of the function"; PUBLIC holds "`EXECUTE` privilege
+  for functions and procedures" by default, and "The object owner can, of
+  course, `REVOKE` both default and expressly granted privileges." A reading
+  that calls a function its bound form did not call can fail for a role that
+  worked before.
+- [Character set conversion](https://www.postgresql.org/docs/18/multibyte.html)
+  (23.3.3): "If the conversion of a particular character is not possible —
+  suppose you chose `EUC_JP` for the server and `LATIN1` for the client, and
+  some Japanese characters are returned that do not have a representation in
+  `LATIN1` — an error is reported." A body can change `client_encoding`, so a
+  declared value sent back can fail the whole statement; the profiled
+  observation therefore sends no profile fact while continuity differs.
+- [SET](https://www.postgresql.org/docs/18/sql-set.html): "The effects of
+  `SET` or `SET LOCAL` are also canceled by rolling back to a savepoint that is
+  earlier than the command", and "The effects of `SET LOCAL` last only till the
+  end of the current transaction, whether committed or not." A rollback to the
+  runner's savepoint undoes a body's setting changes, access mode included,
+  within the original transaction; it cannot undo a commit.
+
+Inference: a runner that never submitted `COMMIT` and retired its session
+leaves an open transaction block that the server rolls back when it ends the
+session, unless SQL the runner did not issue already ended the block with
+`COMMIT`, prepared it, or ran later statements outside it. The classification
+built on these facts is stated in the rustdoc of `PgAtomicError`,
+`PgAtomicUncertainty` and `PgCommitNotSubmitted`; this record keeps the
+PostgreSQL and SQLx behavior it relies on. A continuity `SELECT` reads NULL
+outside a transaction block and another XID in a replacement block. In a failed
+block every query is rejected, and `ROLLBACK TO` the runner's own savepoint
+makes the block answer again without ending it. Its success does not identify
+the original: savepoint names resolve within the current transaction, so a
+body that commits, begins a replacement and recreates the generated name passes
+it too, and once the runner's savepoint is gone an aborted original and an
+aborted replacement after a body `COMMIT` look alike, the same limit the
+2026-09-22 record below found for checking the original XID's status after a
+bare `ROLLBACK`. From the SQLx source, a failed statement is evidence that
+nothing can answer on its connection only as an `Error::Io` whose kind ends the
+connection: every other variant can come from a connection that still
+answers, as a stale response to an earlier statement or as a notification that
+reached the client before a statement's `ReadyForQuery`, and `Error::Io` can
+carry a transient write error. The kinds that end it are SQLx's listener's four
+(`ConnectionAborted`, `UnexpectedEof`, `TimedOut`, `BrokenPipe`) plus
+`ConnectionReset` and `NotConnected`, neither of which can carry another
+reply. A reading of the original XID does not show that the runner's savepoint
+is still there: `RELEASE` and `ROLLBACK TO` an earlier savepoint remove every
+later one, so a body can remove the runner's savepoint without naming it, by
+rolling back to an application savepoint made before it, and keep the original
+transaction open; "Specifying a savepoint name that has not been established
+is an error." A reading is as trustworthy as its text: a cached prepared
+statement can be replaced by the body under the same name, and an unqualified
+type or operator can resolve to body-defined code, which in autocommit after a
+body `COMMIT` commits with the reading itself. Runner readings therefore go
+through `raw_sql` with `pg_catalog`-qualified types, functions and operators.
+The profiled reading inlines its declared names as dollar-quoted literals, each
+with a delimiter of its own (see the encoding record below), returns continuity
+in a row of its own, evaluates the profile only while continuity matches, and
+then returns the session facts once and each declared setting as a scalar
+column of its own detail row, which keeps a value spelled `NULL` apart from SQL
+NULL within the result-set column limit without repeating the facts per
+setting, and calls only the functions its bound form called, which leaves
+function grants unchanged. Savepoint identity remains outside what a reading
+can establish: names resolve to the most recent savepoint of that name in the
+current transaction, so a body that recreates the runner's generated name
+moves the runner's rollback target without changing the transaction ID. That,
+and any other use of a runner savepoint's generated name or forgery of
+runner-owned session state, is outside the guarantees: the runner detects a
+removed savepoint only when one of its own statements touches it. The
+2026-09-22 fail-fast record below therefore still holds: missing guards and
+replaced transactions retain uncertainty. The live `atomic_live` cases,
+including both notification orders, a savepoint removed by rolling back to an
+earlier one with and without profile drift, a recreated savepoint name kept as
+a documented limit, forged prepared statements, a shadowing domain and inlined
+names under every client-only encoding, and the mutation runs on a local
+PostgreSQL 18.7 cluster, recorded in the owning Bead, are the executed
+evidence.
+
+### Inlined names under a changed client encoding, 2026-12-01
+
+A body can change `client_encoding`; SQLx 0.9.0 ignores the change and keeps
+sending UTF-8 (`connection/stream.rs`, line 147, leaves `client_encoding`
+changes unhandled). The server then reads the statement text in the encoding
+the body chose before it parses it, so text inlined into a reading must keep
+its boundaries under every encoding PostgreSQL accepts.
+
+- [Dollar-quoted string constants](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-DOLLAR-QUOTING):
+  a dollar-quoted string consists of a dollar sign, an optional tag, another
+  dollar sign, the content and the same delimiter, and "no characters inside a
+  dollar-quoted string are ever escaped: the string content is always written
+  literally". The PostgreSQL 18 lexer
+  (`src/backend/parser/scan.l`, lines 276-289 and 757-787) says the quoted
+  string "extends to the first occurrence of an identical string. There is
+  *no* processing of the quoted text", treats a `$tag$` that differs from the
+  opening one as content, and reports "unterminated dollar-quoted string" at
+  the end of input.
+- [backslash_quote](https://www.postgresql.org/docs/18/runtime-config-compatible.html#GUC-BACKSLASH-QUOTE):
+  "in some client character set encodings, there are multibyte characters in
+  which the last byte is numerically equivalent to ASCII `\`". Escape strings
+  depend on that byte; dollar quotes have none.
+- [Character set support](https://www.postgresql.org/docs/18/multibyte.html):
+  BIG5, GB18030, GBK, JOHAB, SJIS, SHIFT_JIS_2004 and UHC are client-only
+  encodings, and the built-in conversions take BIG5 to EUC_TW, MULE_INTERNAL
+  and UTF8, SJIS to EUC_JP, MULE_INTERNAL and UTF8, SHIFT_JIS_2004 to
+  EUC_JIS_2004 and UTF8, and the others to UTF8 only.
+- PostgreSQL 18 `src/common/wchar.c`: `pg_sjis_verifychar` (also used for
+  SHIFT_JIS_2004), `pg_gb18030_verifychar` and `pg_johab_verifychar` check the
+  trail byte's range, none of which includes `$` (0x24) or `'` (0x27);
+  `pg_big5_verifychar`, `pg_gbk_verifychar` and `pg_uhc_verifychar` reject only
+  a NUL trail byte. The conversions to UTF8 look each character up in a map
+  (`src/backend/utils/mb/conv.c`, `LocalToUtf`); BIG5 to EUC_TW and to
+  MULE_INTERNAL (`conversion_procs/euc_tw_and_big5/euc_tw_and_big5.c`) instead
+  compute a CNS code through `BIG5toCNS` (`big5.c`), whose `BinarySearchRange`
+  works by arithmetic on the trail byte.
+- Probes on PostgreSQL 18.7, recorded and not part of the live suite, whose
+  database is UTF8: for every lead byte 0x80-0xFF followed by `$` or by `'`,
+  `convert_from` from each client-only encoding to UTF8 converted none of the
+  128 pairs into a character that swallowed the second byte. Into EUC_TW and
+  into MULE_INTERNAL, 83 of 128 BIG5 pairs became a single character, for
+  example `convert_from('\xa224', 'BIG5')` gave EUC_TW `a2c4`; SJIS into EUC_JP
+  and MULE_INTERNAL and SHIFT_JIS_2004 into EUC_JIS_2004 swallowed none. SQLx
+  cannot connect to a MULE_INTERNAL database ("conversion between UTF8 and
+  MULE_INTERNAL is not supported"). Sending UTF-8 statement text under
+  `PGCLIENTENCODING=BIG5` to an EUC_TW database holding a schema named `丢`,
+  `ARRAY[$tq$丢$tq$, $tq$public$tq$, $tq$after$tq$]` failed with "syntax error
+  at or near "public$tq$"": the swallowed `$` let the second literal's opening
+  delimiter close the first, and the next name was read as SQL. The same
+  statement with a delimiter per literal failed with "unterminated
+  dollar-quoted string". The escape-string literals this branch used before
+  were exposed the same way through a swallowed closing quote; the released
+  statement bound the names as parameters.
+- The same probes for the name `世\name`: under SJIS the escape
+  string `E'世\\name'` read back as `e88db3e69ab40a616d65`, the doubled
+  backslash merged into a character and `\n` read as a newline, while the
+  dollar-quoted name read back as `e88db3e69ab46e616d65` with its tail intact;
+  BIG5, UHC and JOHAB refused the statement. In a SQL_ASCII database, a Unicode
+  escape such as `E'caf\u00E9'` fails with "conversion between UTF8 and
+  SQL_ASCII is not supported" while the raw name finds the schema, so an
+  ASCII-only rendering would have refused profiles that the released statement
+  verified.
+
+Inference: each inlined value is a dollar-quoted literal whose delimiter, `$t`,
+a random part drawn once per statement, `_` and the literal's position, is
+unique to that literal, and a value holding the random part is refused before
+anything is sent. A conversion can only merge a lead byte with the byte after
+it; every opening delimiter follows template ASCII, and if a merge takes the
+first `$` of a closing delimiter, that delimiter occurs nowhere later and the
+statement fails as a whole. With the client encoding unchanged the statement
+carries the bytes the released one bound, so every server encoding behaves as
+before, SQL_ASCII included. `PgSessionProfile` states the limit, and
+`inlined_names_keep_their_boundaries_under_client_encodings` checks it on the
+UTF8 database under all seven client-only encodings.
+
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 
 For `batter-1zoj`, checked PostgreSQL 18 semantics and the resolved SQLx 0.9.0

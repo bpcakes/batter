@@ -1,7 +1,7 @@
 use super::{fixture, profile_timeouts::complete, replacement, support::Result};
 use batter_sqlx::{
-    PgAtomicError, PgAtomicUncertainty, PgReadOnlySnapshot, PgScopeError, PgScopeFailure,
-    PgScopeLoss, PgSnapshotError, PgTransactionError, run_atomic_profiled,
+    PgAtomicError, PgReadOnlySnapshot, PgScopeError, PgScopeFailure, PgScopeLoss, PgSnapshotError,
+    PgTransactionError, run_atomic_profiled,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -48,11 +48,11 @@ async fn transaction_timeout_drift_poison_retains_cause_and_retires() -> Result 
             })
             .await
             .expect_err("caught drift cannot commit");
-            let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
-                result: Ok(42),
-                cause: PgScopeLoss::Transaction(cause),
-            }) = error
-            else {
+            // Timeout drift in the same transaction is native profile drift.
+            let PgAtomicError::CommitNotSubmitted(evidence) = error else {
+                panic!("profile drift never submitted COMMIT");
+            };
+            let (Ok(42), PgScopeLoss::Transaction(cause)) = evidence.into_parts() else {
                 panic!("lost output or terminal cause");
             };
             assert!(Arc::ptr_eq(&cause, original.as_ref().unwrap()));

@@ -31,25 +31,59 @@ SQL capability as `run_atomic`. Dropping the outer future still loses its result
 Use `run_atomic(&pool, async |scope| ...)` for application and library writes
 that share one READ COMMITTED transaction. The callback uses
 `scope.application(async |sql| ...)` and ordinary SQLx queries through
-`sql.executor()`. Outputs are provisional inside the callback; the runner
-returns `Ok(T)` only after acknowledged commit. It returns `Rejected(E)` only
-after acknowledged rollback. Unconfirmed commit/rollback retain the body output
-or rejection with the original cause, under `PgAtomicError::Uncertain` and the
-narrow `PgAtomicUncertainty` enum. A lost scope retains the callback result and
+`sql.executor()`. Outputs are provisional inside the callback. The workflow
+returns `Ok(T)` or one of `PgAtomicError`'s variants: `Begin`, `Rejected(E)`,
+`CommitNotSubmitted` for a `COMMIT` the runner never submitted, and
+`Uncertain`. When each applies, and what `CommitNotSubmitted` proves, is stated
+in the rustdoc of `PgAtomicError`, `PgAtomicUncertainty` and
+`PgCommitNotSubmitted`; `PgAtomicTransaction::operation` lists the statements
+of the probe the runner can run before it classifies a native failure.
+
+Guarantee boundary: the runner's savepoint names are generated and never
+given to the body. A body that obtains one, from monitoring views for example,
+and releases, rolls back to or recreates that savepoint, or that forges other
+runner-owned session state such as the runner's prepared statements, is outside
+the guarantees, as a body that breaks the rerun assertion is. The runner
+detects a removed savepoint only when one of its own statements touches it,
+and a savepoint recreated under its name is not detected at all;
+`PgScopedSql` is not a sandbox against such manipulation. Its
+opaque `PgCommitNotSubmitted` evidence retains the body result and first loss
+cause and has no public constructor; its rustdoc states what it proves and what
+it does not. The uncertain outcomes of the narrow `PgAtomicUncertainty` enum,
+under `PgAtomicError::Uncertain`, retain the body output or rejection with the
+original cause. A lost scope retains the callback result and
 the first terminal database cause even if the callback catches it. Dropping a
 polled operation records `PgScopeLoss::OperationAbandoned` instead of inventing
 a database failure. Later operations return the retained loss without running SQL.
-`PgScopeError::Application` is a recovered operation rejection;
-`PgScopeError::Terminal(PgScopeFailure)` cannot contain a plain business rejection.
+
+`run_atomic_profiled_rerun_in(&database, &context, "operation.name",
+PgRerunAuthorization::transaction_scoped_body(), async |scope| ...)` is the one
+authorized rerun. The explicit assertion states that the body's only effects are
+SQL its transaction controls, without transaction control, external effects or
+use of first-attempt outputs. The body is an `AsyncFn` returning
+`Result<T, PgScopeError<E>>`. It reruns at most once, on a fresh session under
+the same context, only after `CommitNotSubmitted` whose body result is `Ok` or a
+propagated `PgScopeError::Terminal`, and only while the context is live.
+`PgRerunOutcome::Rerun` keeps the first attempt's evidence. Policy and fail-fast
+runners have no rerun form: one consumer error type erases whether the body
+rejected, and a fail-fast SQL error is itself a whole-transaction rejection.
+`PgScopeError::Application` is a recovered operation rejection, and the only
+rejection the rerun treats as final. `PgScopeError::Terminal(PgScopeFailure)`
+is a lost transaction; its `Recovery` variant still carries the operation's own
+error when savepoint recovery failed after it, which can be a business
+rejection. A rerun body that must keep that rejection final returns it as
+`Application`.
 
 For one consumer error type across the entire workflow, use
 `run_atomic_with(&pool, &policy, async |mut scope| ...)` and `scope.sql(...)`.
 `PgFailurePolicy<T>` selects an associated `Error` once, so both closures infer
 that error and native SQLx `?` uses its ordinary `From<sqlx::Error>` conversion.
-The five required policy methods cover begin failure, terminal scope failure,
-commit uncertainty, rollback uncertainty, and scope loss after the body. There
-are no default uncertainty handlers. The last three receive the provisional
-output or rejection with the original cause; a failed scope recovery receives
+The six required policy methods cover begin failure, terminal scope failure,
+a `COMMIT` that was never submitted, commit uncertainty, rollback uncertainty,
+and an observed or unexcluded transaction change after the body. There are no default
+handlers. `commit_not_submitted` receives the opaque `PgCommitNotSubmitted`
+evidence; the last three receive the provisional output or rejection with the
+original cause; a failed scope recovery receives
 both application and recovery errors. The policy owns their application meaning
 and retention. The runner independently keeps its first loss cause: catching a
 mapped error cannot restore work or commit authority. No error cloning, dynamic
@@ -110,7 +144,7 @@ rustdoc for a complete example; native macro cases live in
 
 ### Future size and composition depth
 
-`PgLease::acquire`, the four `PgQueryHandle` helpers and all twelve `run_atomic*`
+`PgLease::acquire`, the four `PgQueryHandle` helpers and all thirteen `run_atomic*`
 runners heap-allocate their complete operation once, on first poll. The returned
 future holds only its arguments and one pointer, so Axum handlers, finite tasks
 and tests compose them at rustc's default recursion limit and test-thread stack
@@ -143,8 +177,13 @@ profiled and budgeted variants). Successful `scope.sql` calls run the body and o
 validation: two statements for a one-query unprofiled call, three when profiled.
 There is one private guard at transaction setup, with no savepoint per successful
 call. An ordinary SQL/application error rolls back all prior transaction writes
-before returning the original error. Failed recovery, changed transaction identity,
-transport loss and abandoned work remain uncertain outcomes handled by the policy.
+before returning the original error. A changed transaction identity and a
+missing guard remain uncertain: the probe after the failed guard recovery
+observes them. A body that releases the guard and then completes still commits
+its original transaction, which the validation before `COMMIT` identifies; the
+guard matters only to a later failure. Transport loss that leaves no session to
+probe and abandoned work end as `CommitNotSubmitted`; both reach the policy's
+required methods.
 The guard permits recovery from PostgreSQL's failed-transaction state before
 checking original transaction identity; a bare ROLLBACK cannot prove that identity.
 
@@ -732,8 +771,9 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 64-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
-verification cases, fourteen pool ownership cases and thirty-six authority-
+the exact atomic inventory listed in `scripts/sqlx_live.py`, alongside the eleven PostgreSQL lease/read-only
+verification cases, fourteen pool ownership cases, the Runlimit adapter's
+sixteen attempt-runner cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.
 Cases can use up to six simultaneous server sessions, including retired sessions

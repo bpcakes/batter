@@ -92,10 +92,18 @@ successful handoffs requiring a later status check. Consume it with `scope.queue
 `PgQueueScope` for enqueue operations; intent recording is then unavailable.
 There is no transaction view, owner extraction, separate completion call or legacy
 bridge. Outputs leave the runner only after acknowledged commit; rejected bodies
-only after acknowledged rollback. `PgAtomicUncertainty` retains the domain
-result/error and cause. Caught terminal failures retain the first database poison
-cause; abandoned operations are classified separately. `PgScopeFailure` cannot
-contain an ordinary application rejection.
+only after acknowledged rollback. A workflow whose session was retired before
+`COMMIT` was submitted (an abandoned operation, or a native failure in a scope
+or in the validation before `COMMIT`) returns `PgAtomicError::CommitNotSubmitted`
+with package-constructed `PgCommitNotSubmitted` evidence, unless a change was
+observed or not excluded, which stays uncertain; the rustdoc of `PgAtomicError`,
+`PgAtomicUncertainty` and `PgCommitNotSubmitted` in `batter-sqlx` states when
+each outcome applies. `PgAtomicUncertainty`
+retains the domain result/error and cause of an unconfirmed commit or rollback
+and of an observed or unexcluded transaction change. Caught terminal failures retain the first
+database poison cause; abandoned operations are classified separately.
+`PgScopeFailure` never represents a recovered application rejection; its
+`Recovery` variant keeps an operation's own error only beside the failed recovery.
 Every completion retires the session, and acquisition resets inherited state.
 The runner has no `_in` variant. Bound the whole call with the caller's
 context, `context.run("records.create", |_| run_atomic(&database, ..))`, so the

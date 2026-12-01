@@ -49,6 +49,10 @@ borrowed evidence. Schema verification owns its read-only transaction and return
 snapshot evidence; never restore borrowed session/transaction views.
 `run_atomic` owns disposition and consumes the intent phase before queue operations.
 It uses Batter's SQLx foundation and only releases outputs after acknowledgement.
+Its outcomes are the foundation's own types: `CommitNotSubmitted` versus
+`Uncertain` is decided by `batter-sqlx`, never re-classified here, and the
+re-exported `PgCommitNotSubmitted` and `SqlxFailure` let a policy be written from
+this crate's exports alone. The intent/queue runner has no rerun form.
 No raw owner extraction or legacy bridge is supported.
 `PhasedJob` owns the entire native handler future: never expose a separately
 cancellable scoped runner as the protected path. Work failure cannot bypass

@@ -31,11 +31,14 @@ use batter::{
     operation::{Interruption, OperationContext, OperationError},
     registration::RegistrationTarget,
 };
+use key_path::{lookup_key, reconciliation_path};
 use runledger_postgres::RunledgerDatabase;
 use serde::Serialize;
 use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
 use uuid::Uuid;
+
+mod key_path;
 
 const REQUEST_BODY_MAX_BYTES: usize = crate::delivery::PAYLOAD_MAX_BYTES + 2 * 1024;
 const RESPONSE_RESERVE_MAX: Duration = Duration::from_millis(25);
@@ -508,6 +511,7 @@ fn submit_failure(error: SubmitError, key: &str, metadata: &TrustedRequestMetada
             "the idempotency key is retained with different command input",
             metadata,
         ),
+        SubmitError::NotCommitted(_) => not_committed_response(key, metadata),
         SubmitError::Uncertain(uncertain) => uncertain_response(&uncertain, key, metadata),
         SubmitError::Interrupted(interruption) => render_infrastructure_failure(
             interruption_failure(interruption),
@@ -520,6 +524,37 @@ fn submit_failure(error: SubmitError, key: &str, metadata: &TrustedRequestMetada
             render_infrastructure_failure(HttpFailure::Internal, Some(metadata.correlation_id()))
         }
     }
+}
+
+#[derive(Serialize)]
+struct NotCommittedResponse<'a> {
+    outcome: &'static str,
+    code: &'static str,
+    idempotency_key: &'a str,
+    reconciliation_path: String,
+    message: &'static str,
+    request_id: &'a str,
+}
+
+// The submission body issues no transaction control, so this attempt's
+// transaction, retired before COMMIT was submitted, committed nothing. The
+// evidence covers this attempt only: an earlier attempt with the same key may
+// have committed the command, so the key lookup answers for it.
+fn not_committed_response(key: &str, metadata: &TrustedRequestMetadata) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(NotCommittedResponse {
+            outcome: "not_committed",
+            code: "submission_not_committed",
+            idempotency_key: key,
+            reconciliation_path: reconciliation_path(key),
+            message: "this attempt committed nothing; an earlier attempt with this key may have; \
+                      submit again with the same idempotency key or query the retained key",
+            request_id: metadata.correlation_id().as_str(),
+        }),
+    )
+        .into_response()
 }
 
 fn uncertain_response(
@@ -546,7 +581,7 @@ fn uncertain_response(
             outcome: "uncertain",
             code,
             idempotency_key: key,
-            reconciliation_path: format!("/delivery-commands/{key}"),
+            reconciliation_path: reconciliation_path(key),
             message: "query the retained key; absence while the transaction settles does not prove rollback",
             request_id: metadata.correlation_id().as_str(),
         }),
@@ -591,7 +626,7 @@ async fn get_delivery_by_key(
             |scope| async move {
                 state
                     .deliveries
-                    .get_by_key(&scope, owner, &idempotency_key)
+                    .get_by_key(&scope, owner, lookup_key(&idempotency_key))
                     .await
             },
         )

@@ -336,3 +336,164 @@ PostgreSQL 18 tests in `batter-sqlx` (`profile_timeouts.rs`, `profile_batch.rs`,
 `validation_drift.rs`) and `runledger-postgres` are updated and compile-checked,
 with live execution remaining separately selected against a PostgreSQL 18
 cluster. Fresh-agent usability evaluation remains proposed and unexecuted.
+
+## Commit submission evidence assessment (`batter-0naj.2`)
+
+`PgAtomicTransaction::commit` used to map a failed validation before `COMMIT`
+and a failed `COMMIT` to the same `CommitUnconfirmed`, and the runner returned
+the uncertain `PgAtomicUncertainty::ScopeLost` for an abandoned or natively
+failed scope without ever calling `commit`. A downstream consumer rebuilt
+"never committed" against "may have committed" by matching `PgAtomicError`,
+`PgAtomicUncertainty`, `PgScopeLoss`, `PgTransactionError::Query` and a
+SQLSTATE, after a hand-written retry replayed an uncertain commit; about 25 of
+its call sites repeat the mapping. Per this ADR's cause table that is a library
+design gap: the consumer reconstructs a classification the runner already owns.
+
+The runner now classifies once, at completion, by the cause's variant and by
+the change evidence a continuity probe of the same session gathers after a
+native failure that follows body SQL:
+`PgAtomicError::CommitNotSubmitted` carries opaque `PgCommitNotSubmitted`
+evidence; `CommitUnconfirmed` (runner variant and low-level struct) exists only
+after `COMMIT` was handed to the connection and carries the native
+`SqlxFailure`; `ScopeLost` keeps only observed or unexcluded transaction
+changes (no reading identified the original transaction while the connection
+could still answer), including one found before `COMMIT`; the low-level owner
+returns the same three cases as
+`PgCommitError`. `PgFailurePolicy` gains the required `commit_not_submitted`.
+`run_atomic_profiled_rerun_in` owns the one authorized rerun.
+
+Against the proactive review:
+
+1. `PgCommitNotSubmitted` and the low-level `CommitNotSubmitted` have no public
+   constructor and no conversion from an uncertain outcome or from a runner's
+   `PgAtomicError`; `PgRerunAuthorization` has no `Default`, `Clone`, `Copy` or
+   field construction. Each property has its own compile-fail doctest. A
+   consumer or a policy cannot launder uncertainty into never-submitted
+   evidence; forging an uncertain value only over-reports uncertainty.
+2. No cause or SQLSTATE matching remains for the split: exhaustive
+   `PgAtomicError` matches and the sixth required policy method force handling.
+   The rerun's preconditions (outcome kind, body rejection, live budget, at most
+   one rerun) are library-owned; only the body's freedom from transaction control,
+   external effects and use of first-attempt outputs is asserted, as an explicit value.
+3. The unconfirmed-commit cause narrowed from `PgTransactionError` to
+   `SqlxFailure`. Classification and rerun decisions are private exhaustive
+   enums, and `PgRerunOutcome` is an exhaustive enum rather than an optional
+   field. Change evidence is a private exhaustive enum carried beside the
+   retained cause in the poisoned scope state, never a boolean or an optional
+   field, and it can only rise above what the cause's variant shows. The
+   window between body SQL and a confirmed continuity check is a private
+   typestate whose only exits probe before a native failure is classified, so
+   no later edit can skip the probe with `?`. Residual debt: `PgScopeLoss`
+   inside the evidence admits a change variant by type, and the cause of
+   `ScopeLost` admits an abandoned operation. The package never constructs
+   those (unit-tested); narrowing them would change the `PgScopeFailure` a body
+   already receives.
+4. The rerun is library-owned on the canonical profiled, context-bounded path.
+   Policy and fail-fast runners have no rerun form: one consumer error type
+   cannot tell a body rejection from a propagated loss, and a fail-fast SQL error
+   is itself a whole-transaction rejection. Even on the rerun path a propagated
+   `PgScopeFailure::Recovery` can carry an operation's own rejection; its type
+   cannot be told from a statement failure of the same lost session without
+   removing the transport-loss case the rerun exists for. The enforced rule is
+   therefore stated exactly (only `Application` is a final rejection) and the
+   documented remedy is to return such a rejection as `Application`; both
+   behaviors are pinned by offline and live tests.
+5. The probe makes a body's own transaction control observable while the
+   connection can still answer: outside a transaction block, in a replacement
+   block, or in a failed block that no longer holds the runner's savepoint. A
+   second review round found the first probe trusted any failed probe statement
+   as absence; SQLx returns errors for statements the server executed and stale
+   errors for statements never sent. A panel round then found two more forms of
+   the same over-trust: every `sqlx::Error::Io` counted as absence, although
+   SQLx returns transient write errors as `Io` too, and a successful rollback
+   to the runner's savepoint counted as identification, although a replacement
+   block can recreate that name; and a failed `RELEASE` of the operation
+   savepoint after an `Ok` body was classified by its variant. Both
+   recurring-defect assessments are recorded on the owning Bead. The classifier
+   now concludes no change after body SQL only from a continuity reading of the
+   original transaction, or from an `Io` kind that ends the connection (end of
+   stream, reset, aborted, broken pipe, not connected, timed out); the rewind
+   only makes a failed block readable, and savepoint recovery ends with its
+   identifying reading inside the same typestate. The terminal panel review
+   then found the reading itself forgeable: it ran as an SQLx-cached named
+   statement a body can deallocate and re-create under the same name, and its
+   unqualified casts and operators resolved through the body's search path or
+   `pg_temp`. Every runner reading now goes through the simple-query protocol
+   with only `pg_catalog`-qualified names, so it is parsed afresh on every call
+   and runs no body code (assessment #2 on the owning Bead). The profiled
+   reading returns continuity in a row with no profile fact, evaluates and
+   sends the profile only while continuity matches (contract answer q3), and
+   returns the session facts once and each declared setting as a scalar
+   column of its own detail row; an intermediate form that hex-encoded them
+   called functions the bound statement never called, which a role without
+   PUBLIC `EXECUTE` on them could not run, one column per setting exceeds the
+   server's result-set column limit, and repeating the facts on every setting
+   row multiplied the result (assessment #4 on the owning Bead, which recorded
+   a fallback to the bound, qualified statement if the inlined form drew
+   another defect). It did: escape-string literals put the declared names'
+   bytes into text the server reads under whatever `client_encoding` the body
+   set, and under a multibyte client encoding a doubled backslash or a closing
+   quote can merge into the character before it. The fallback was not taken
+   (coordinator decision, owner informed, reversible before merge; assessment
+   #7 on the owning Bead): a persistent prepared statement would bring back the
+   forged-statement reading two live cases pin, and a non-persistent one adds a
+   round trip to every validation. An ASCII-only rendering through Unicode
+   escapes was rejected because PostgreSQL refuses non-ASCII Unicode escapes in
+   a SQL_ASCII database, which the released bound statement served. Each
+   inlined value is now a dollar-quoted literal with a delimiter of its own, a
+   value holding the statement's random delimiter part is refused before
+   anything is sent, and the client-encoding limit is stated once, on
+   `PgSessionProfile`. A recorded probe showed why one shared delimiter is not
+   enough: BIG5 read into EUC_TW merges a lead byte with a following `$` or
+   quote, so a shared delimiter let the next literal close the current one;
+   with a delimiter per literal the statement fails as a whole instead.
+   Regression evidence: offline tests that every delimiter occurs exactly
+   twice, that no two literals share one and that a value holding the random
+   part is refused; the live case
+   `inlined_names_keep_their_boundaries_under_client_encodings` under all seven
+   client-only encodings; mutation runs that restore the escape-string
+   renderer, share one delimiter or drop the refusal, each caught; and the
+   probes recorded in the PostgreSQL references. Transaction
+   control is not provable when the connection failed or the operation is
+   abandoned before the probe reads it, which is the documented residual.
+   A further panel round found the probe's model incomplete (assessment #3 on
+   the owning Bead): it equated an original reading with identification,
+   although a body can remove the runner's savepoint without naming it, by
+   rolling back to an earlier application savepoint (a fail-fast workflow's
+   recoverable operation can reach one from an earlier fast call), and keep
+   the original transaction open. With profile drift the validation failed
+   before the runner's `RELEASE`, and the original reading then classified
+   the loss as never-submitted. The probe now carries an explicit savepoint
+   state from every exit (held before release or when recovery's own rollback
+   or release failed, released after recovery): while the savepoint is held,
+   an original reading is followed by a rollback to it, and only its success
+   or a failed connection allows never-submitted. Such a body is therefore
+   reported uncertain whatever it returns and whatever drift comes with it.
+   The guarantee boundary is decided (coordinator decision, owner informed,
+   reversible before merge): the runner's savepoint names are generated
+   (`batter_` and a random UUID) and never given to the body, and a body that
+   obtains one, from monitoring views for example, and releases, rolls back to
+   or recreates that savepoint, or that forges other runner-owned session
+   state such as the runner's prepared statements, is outside the guarantees,
+   as a body that breaks the rerun assertion is. The runner detects a removed
+   savepoint only when one of its own statements touches it: names resolve to
+   the most recent savepoint of that name, so a recreated name moves recovery's
+   target undetected, and a fail-fast body that releases the guard and then
+   completes still commits its original transaction, identified by the
+   validation before `COMMIT`. No machinery is added against such a body;
+   everything a body can do without the runner's names, its own transaction
+   control and application savepoints included, stays inside and detected.
+   The live cases that use a generated name are labelled as documented
+   limits, not guarantees. No SQLSTATE is classified. Server lock release
+   after retirement is PostgreSQL behavior.
+
+Executed evidence: offline classifier, probe state-machine and
+rerun-orchestration unit tests, compile-fail doctests with their error codes
+checked on the pinned compiler, live `atomic_live` (`commit_submission`,
+`recovery_probe`, `probe_notifications`, `savepoint_identity`,
+`session_tampering`, `validation`, `rerun`, `rerun_rules` and the reclassified
+existing cases), probe, savepoint-verification, reading and rerun mutation
+runs, Runledger Docker and Runlimit `attempts_live` cases, and the reference
+service's lost-session probes (fresh and replayed key) on PostgreSQL 18.7,
+recorded in the owning Bead. Fresh-agent usability evaluation remains proposed
+and unexecuted.

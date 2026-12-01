@@ -2,7 +2,11 @@
 //! PostgreSQL 18 is the minimum supported server for all adapter paths.
 //!
 //! [`run_atomic`] releases output only after acknowledged commit, with known
-//! rejection separate from [`PgAtomicUncertainty`]. [`PgReadOnlySnapshot`] owns
+//! rejection separate from [`PgAtomicUncertainty`]. [`PgAtomicError`] also says
+//! whether the runner ever submitted `COMMIT`; its rustdoc and
+//! [`PgCommitNotSubmitted`]'s state when each outcome applies.
+//! [`run_atomic_profiled_rerun_in`] owns the one authorized rerun.
+//! [`PgReadOnlySnapshot`] owns
 //! coherent read-only inspection. Both retire their session on every path.
 //! Choose [`run_atomic_with`] to bind one consumer error type through a required
 //! [`PgFailurePolicy`]; its `scope.sql(...)` closures support native SQLx `?`
@@ -46,6 +50,7 @@ use crate::managed::ConnectionDisposition;
 mod atomic;
 mod atomic_context;
 mod atomic_policy;
+mod atomic_rerun;
 mod atomic_runner;
 mod failure;
 mod native_query;
@@ -59,8 +64,8 @@ pub mod managed;
 pub mod verification;
 
 pub use atomic::{
-    CommitUnconfirmed, PgCommitConfirmed, PgRollbackConfirmed, PgScopeError, PgScopeFailure,
-    PgScopeLoss, PgScopedSql, PgTransactionError,
+    CommitNotSubmitted, CommitUnconfirmed, PgCommitConfirmed, PgCommitError, PgRollbackConfirmed,
+    PgScopeError, PgScopeFailure, PgScopeLoss, PgScopedSql, PgTransactionError,
 };
 pub use atomic_context::{run_atomic_in, run_atomic_profiled_in};
 pub use atomic_policy::{
@@ -69,8 +74,12 @@ pub use atomic_policy::{
     run_atomic_profiled_fail_fast_with_in, run_atomic_profiled_with, run_atomic_profiled_with_in,
     run_atomic_with, run_atomic_with_in,
 };
+pub use atomic_rerun::{
+    PgAttemptResult, PgRerunAuthorization, PgRerunOutcome, run_atomic_profiled_rerun_in,
+};
 pub use atomic_runner::{
-    PgAtomicError, PgAtomicScope, PgAtomicUncertainty, run_atomic, run_atomic_profiled,
+    PgAtomicError, PgAtomicScope, PgAtomicUncertainty, PgCommitNotSubmitted, run_atomic,
+    run_atomic_profiled,
 };
 /// Caller-owned transactions and pools. These entry points require explicit
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].

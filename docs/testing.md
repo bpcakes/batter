@@ -90,7 +90,7 @@ Tests and the matrix own the executable inventory; contracts live in
 | Browser transport and HTTP composition | [Browser](../crates/batter-axum/tests/browser.rs), [route groups](../crates/batter-axum/tests/route_groups.rs), [operational](../crates/batter-axum/tests/operational.rs), and adapter rustdoc. |
 | HTTP/1.1 traffic, streaming and disconnect limits | [HTTP transport tests](../crates/batter-axum/tests/), [ADR-008](adr/008-http-transport-ownership.md) and [ADR-009](adr/009-http-lifetime-observations.md). |
 | Send bounds, future size and composed consumers | Core `send_futures`, [SQLx future sizes](../crates/batter-sqlx/tests/future_size.rs), Runlimit future sizes and facade consumer targets. |
-| Profiled SQLx scopes, query/transaction completion and uncertainty | [SQLx tests](../crates/batter-sqlx/tests/), including ignored `atomic_live`, profile and verification targets. |
+| Profiled SQLx scopes, query/transaction completion, commit submission and uncertainty | [SQLx tests](../crates/batter-sqlx/tests/), including ignored `atomic_live`, profile and verification targets; private completion-classifier and rerun-orchestration unit tests run offline. |
 | Managed routines/triggers, release fences and scoped application SQL | [Managed live tests](../crates/batter-sqlx/tests/managed_objects_live.rs). |
 | Native invocation phases, settlement and handler testing | [Runledger adapter tests](../crates/batter-runledger/tests/), native [runtime tests](../runledger/runledger-runtime/tests/). |
 | Quota, authenticated attempts and maintenance | [Runlimit adapter tests](../crates/batter-runlimit/tests/) and native package tests. |
@@ -414,6 +414,129 @@ storage and transport. The matrix includes default-feature tests, among them
 the corrupt-state test, which evaluates the same way in every build profile;
 graph/consumer checks reject unwanted dependencies. Adapter tests cover quota-before-work, authenticated attempts and
 registered expiry maintenance. See [native guidance](../runlimit/AGENTS.md).
+
+## Commit submission and the authorized rerun
+
+Offline unit tests in `batter-sqlx` (`atomic_runner/outcome/tests.rs`,
+`atomic_rerun/tests.rs`) classify every loss and commit failure by variant and
+recorded change evidence, including a native cause whose probe observed a
+change, and drive the rerun orchestration with scripted attempts: no rerun
+after success, rejection, begin failure, interruption, uncertainty, a body
+rejection or an ended budget, exactly one rerun otherwise, and no third
+attempt. The ignored `atomic_live` cases `commit_submission` and `rerun` end
+real sessions before `COMMIT` through all twelve runners and check that a
+transaction change outranks profile drift. The live `rerun` and `rerun_rules`
+cases exercise against PostgreSQL the rules that need a real session: one
+rerun after a lost first session, and no rerun after a rejection, an
+unconfirmed commit, observed transaction control (a body that commits on its
+own and then fails runs once), a second lost session or an ended budget. A
+successful first attempt and a first-attempt `Begin` failure are covered only
+by the offline driver in `atomic_rerun/tests.rs`. The `recovery_probe` cases cover the continuity probe after a native
+failure that follows body SQL: a body `COMMIT` before an error or a swallowed
+failure stays uncertain with its rows visible, a swallowed failure without
+transaction control stays never-submitted, a runner savepoint released with the
+transaction open stays uncertain and commits nothing, and a session ended before
+recovery is never-submitted. The `probe_notifications` cases make a committed
+body listen for notifications, sent by its own session or concurrently by
+others, so probe statements end in client errors after the server ran them or
+are never sent behind a stale error; the outcome stays uncertain and the rerun
+entry point runs the body once. The `savepoint_identity` case
+`rolled_past_operation_savepoint_stays_uncertain` keeps an application
+savepoint in a fail-fast call and has a recoverable operation roll back to it,
+which removes the operation savepoint without naming it, and return `Ok`,
+through the plain and the profiled runner and with a declared setting changed
+as well: each stays uncertain with no row committed, and a probe that took an
+original reading as identification while the savepoint was gone fails the
+case. The other two cases use the runner's generated savepoint name, which
+puts the body outside the guarantees, and document that boundary rather than
+a guarantee: a release by name is noticed only because the runner's own
+`RELEASE` touches the savepoint, and a name recreated in a replacement block
+the body then aborts is passed by the probe's rollback, so only the reading
+after it shows the replacement. The `session_tampering` cases commit from
+the body and then place a `text` domain whose check records a row first in the
+search path, or re-create every prepared statement that reads the transaction
+ID with only that expression replaced by the original one (forged runner-owned
+state, outside the guarantees, kept to pin that every reading, the profiled
+observation included, is parsed afresh): the outcome stays uncertain, the
+rerun entry point runs once, no reading runs the body's check, and fail-fast
+calls that return `Ok` after forging, validated by the plain reading and by the
+profiled observation, stay uncertain. The `validation` case
+`inlined_declarations_read_back_exactly` declares a schema name holding a
+backslash, a quote and the spelling of a later bind placeholder, and setting
+values spelled `NULL`, empty or like array or escape syntax, turns
+`standard_conforming_strings` off in a scope, and checks that every validation
+still reads them exactly and still finds drift; a failed check still drops its
+schema and tears the fixture down. The `profile_batch` case
+`profile_observation_returns_its_session_facts_once` runs the observation with
+three declared settings: with the gate closed it requires the continuity row
+alone, and with it open the continuity row, one facts row and one detail row per
+setting, in declaration order, none repeating another's facts. The
+`commit_submission` case `active_access_change_outranks_profile_drift` turns the
+body's transaction read-only and, in the same statement, either drifts a
+declared setting or switches `client_encoding` to `LATIN1` with a declared
+`café` (representable) or `日本` (not representable, which would fail the
+statement on the server if sent): the reading still finds the original XID,
+the continuity mismatch closes the profile gate so no declared value is sent,
+and the outcome is `ScopeLost` with `TransactionAccessChanged` retained in all
+three. The
+case `validation_failure_after_released_recovery_never_submits` has another
+session drop a declared schema the body never uses while an operation runs;
+the operation rejects, recovery rolls back to and releases its savepoint, and
+the identifying validation then fails on the missing schema in the still
+original transaction: the outcome is `CommitNotSubmitted` with the operation's
+`Recovery` error, the shared native cause and no committed row. The
+`validation` case `inlined_names_keep_their_boundaries_under_client_encodings`
+declares a schema whose name puts `世` beside a backslash and a quote, renders
+the observation with the production renderer (compiled into the suite from
+`profile/validation/render.rs`) and, under UTF8 and each of the seven
+client-only encodings set with `SET LOCAL client_encoding`, reads one literal
+back as hex beside a following column and runs the observation: under UTF8 both
+read the name exactly, and under every other encoding the statement fails as a
+whole or reads a different name, with the next column, the name's verbatim
+tail and the observation's row structure intact. Offline tests in
+`profile/validation/tests.rs` check that the profiled reading has no parameter
+or stray `$` outside its literals, that every inlined value is a dollar-quoted
+literal whose delimiter occurs exactly twice and belongs to no other literal,
+with the value written raw, that a value holding the statement's random
+delimiter part is refused in every position, that no type or operator is
+unqualified and that it calls only the functions its bound form called, that
+rendering fills each placeholder once, in template order, without searching a
+literal it already inlined, and that inside a transaction the profile part is
+gated on the expected XID, read committed and read write through the
+name-to-text equality the schema lookup already uses. Offline tests in
+`atomic/scope/tests.rs` check that a reading of the original XID with any other
+isolation or with read-only access is a change, that another or no transaction
+outranks the modes, that a changed transaction outranks every profile part,
+and that in the original transaction a withheld profile part or drift is a
+native failure. Offline tests in
+`atomic/continuity/tests.rs` read representative `sqlx::Error` variants (one
+wildcard arm treats every variant other than `Io` as unresolved) and the I/O kinds,
+classify a failed `RELEASE` after identification and walk every probe path for
+a held and a released savepoint, asserting that only a reading of the original
+transaction, with a successful rollback to the savepoint while it is held, or
+an `Io` kind that ends the connection yields no change. The `rerun` and
+`rerun_rules` fixtures script each run's first attempt and its one rerun as
+typed actions numbered within that run, and count invocations separately. The `rerun_rules` cases
+pin that a propagated recovery loss after an operation's own rejection is rerun,
+that the same rejection returned as `Application` is final, and that a budget
+ending during the first attempt stops the rerun after its outcome is retained.
+Native Runledger's `atomic_runner` and `database_profile` Docker tests, the
+Runlimit adapter's `attempts_live` target (part of the live runner's exact
+inventory) and the reference service's lost-session submission probes (HTTP 503
+`submission_not_committed`, for a fresh key and for a dot-only key an earlier
+attempt committed, whose advertised path is followed back to that command)
+cover the downstream outcomes. Session ends are
+real `pg_terminate_backend` calls; no wire-level loss of a `COMMIT`
+acknowledgement is emulated by these cases. Compile-fail doctest error codes
+are not checked by stable rustdoc. `RUSTC_BOOTSTRAP=1 cargo test -p batter-sqlx
+--all-features --locked --doc` on the pinned rustc 1.100.0 enforces them (a
+doctest whose stated code is wrong fails in that mode), and every compile-fail
+doctest of this change passes it, including the never-submitted evidence's
+`E0451`, `E0277` and `E0308` and the low-level `E0603` and `E0277`. The
+control, the per-commit results and every code are recorded in the
+[change's evidence record](evidence/public-api-diff-2026-10-09/commit-submission-2026-11-30.txt)
+and on the owning Bead. No CI job runs that mode, so the check is manual:
+repeat it after a change that touches these items.
 
 ## Enqueue-intent reconciliation
 
