@@ -41,9 +41,11 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   read reports [`PgDecisionError::NoCommand`] rather than an empty result. It
 ///   always prepares a named statement, which ends with the retired session,
 ///   and never reuses a value's prepared metadata: SQLx describes the statement
-///   on the decision connection, so a statement prepared elsewhere cannot map
-///   columns in another connection's order. This bound is about the decision
-///   statement; SQLx's own preparation statements, below, are separate.
+///   on the decision connection, so SQLx's own column metadata (names, types
+///   and order, which access by column name uses) is that connection's, never
+///   another connection's. A mapper that reads columns by position is the
+///   caller's obligation below. This bound is about the decision statement;
+///   SQLx's own preparation statements, below, are separate.
 /// - **A known start state.** It acquires only through the profiled pool,
 ///   whose library-owned SQLx hooks control every way a session reaches it (its
 ///   constructors replace any caller hooks). A new connection runs
@@ -90,6 +92,12 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///
 /// What rests on the caller, on PostgreSQL and on SQLx:
 ///
+/// - **Positional mappers.** A fresh description fixes SQLx's column
+///   metadata, not a mapper that reads columns by position. The mapper a query
+///   macro (`query!`, `query_as!`) generates reads each field at the ordinal
+///   checked when it was built, so the decision statement's projection must
+///   keep that order on the decision connection: name the columns rather than
+///   `SELECT *`, or read them by name.
 /// - **Trusted type metadata.** SQLx 0.9 interpolates an array element type
 ///   name, unescaped, into its lookups by name, which it sends as simple
 ///   queries whose text may hold several commands: before Parse for an

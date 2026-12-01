@@ -35,6 +35,7 @@ TARGETS = {
         "decision_read_describes_a_statement_prepared_elsewhere_on_its_own_connection",
         "decision_fixtures_never_drop_an_object_they_did_not_create",
         "decision_read_resolves_types_nested_in_arguments_between_parse_and_bind",
+        "decision_fixtures_keep_the_error_of_a_drop_completed_late",
         "native_query_macros_preserve_scope_modes_and_statement_counts",
         "native_query_helpers_preserve_mapper_errors_and_refuse_closed_work",
         "fail_fast_rollback_acknowledgement_survives_caught_error_then_cancellation",

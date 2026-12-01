@@ -56,11 +56,16 @@ PostgreSQL 18 is the minimum supported server.
   object is owned only when `CREATE <kind> <name>` and a nonce COMMENT commit
   together (or a nonce carrier exists once the observer's pending responses
   have arrived), and an attempt whose outcome cannot be established stays
-  `Unresolved` with its nonce. Removal, in reverse order, finds the object that
-  carries the nonce wherever it now is, renames it to a fresh name, verifies it
-  and drops it with RESTRICT in one transaction, so a replacement that took a
-  name the case used is never dropped; a failed removal is checked again by
-  the nonce and keeps its error. Never drop by name.
+  `Unresolved` with its nonce. When ownership is first observed the attempt
+  records its drop set (the carrier and its automatic, internal and partition
+  dependents in `pg_depend`), because RESTRICT does not refuse those. Removal,
+  in reverse order, finds the object that carries the nonce wherever it now is,
+  renames it to a fresh name, verifies its identity and its unchanged drop set
+  and drops it with RESTRICT in one transaction, so neither a replacement that
+  took a name the case used nor an object attached to the carrier is ever
+  dropped. A removal's error is always kept, even when the drop took effect
+  late; a nonce check only decides whether the attempt stays recorded. Never
+  drop by name.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.
 
@@ -127,7 +132,10 @@ Acquisition to Statement only immediately before the statement's first poll.
 It takes the value's arguments before acquiring and refuses a value without
 them; the statement reaches SQLx only through its private executor, whose
 `Execute` value never reports absent arguments, always names its statement and
-never forwards a value's prepared metadata. The executor returns a result only
+never forwards a value's prepared metadata. That fixes SQLx's column metadata
+only; a positional mapper (a query macro's build-time ordinals) needs a matching
+projection, which stays documented as the caller's obligation. The executor
+returns a result only
 after a completed command, reading the whole response first. Never pass the
 value straight to a connection or let SQLx choose the simple protocol, an
 unnamed statement or foreign metadata for it. A bind error found before

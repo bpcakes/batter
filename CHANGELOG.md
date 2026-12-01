@@ -48,9 +48,11 @@ contracts, capability facts and validation history.
   either, and selects SQLx's `macros` feature, which turns `offline` on for
   every driver selected through the `sqlx` crate; the two alone broke a
   macro-free build that selected another driver through `sqlx`. With
-  `offline`, `Executor::describe` has no default body, and a driver gets its
-  `describe` only from its own `offline` feature. Two build shapes that
-  compiled without SQLx macros stop compiling; no Batter item changes.
+  `offline`, `Executor::describe` has no default body, a driver gets its
+  `describe` only from its own `offline` feature, and
+  `sqlx_core::any::AnyConnectionBackend` gains a required `describe` method. Three
+  build shapes that compiled without SQLx macros stop compiling; no Batter
+  item changes.
 
   A crate that implements `sqlx::Executor` itself must add `describe`:
 
@@ -65,6 +67,23 @@ contracts, capability facts and validation history.
       'c: 'e,
   {
       self.connection.describe(sql)
+  }
+  ```
+
+  A crate that implements `sqlx_core::any::AnyConnectionBackend` for a custom
+  `Any` backend must add `describe`, which takes `&mut self` and returns the
+  `Any` description; the built-in PostgreSQL backend in `sqlx-postgres` 0.9.0
+  `src/any.rs` shows the conversion:
+
+  ```rust
+  // Before: `impl sqlx_core::any::AnyConnectionBackend for Custom` without `describe`.
+  // After, inside that impl, describing on the backend's own connection and
+  // converting its columns and parameters to the `Any` forms:
+  fn describe(
+      &mut self,
+      sql: sqlx::SqlStr,
+  ) -> futures_util::future::BoxFuture<'_, Result<sqlx::Describe<sqlx::Any>, sqlx::Error>> {
+      Box::pin(async move { self.describe_as_any(sql).await })
   }
   ```
 

@@ -151,8 +151,12 @@ simple queries, for custom types it has not cached:
 A simple query between Parse and Bind destroys an unnamed statement, so the
 read always prepares a named one, which ends with the retired session. It never
 reuses a value's prepared metadata, so SQLx describes the statement on the
-decision connection and a statement prepared under another search path cannot
-map columns in another order. The one-command bound is about the decision
+decision connection and its column metadata (names, types and order) is that
+connection's, even for a statement prepared under another search path. That
+fixes access by column name, not a positional mapper: a query macro's mapper
+(`query!`, `query_as!`) reads each field at the ordinal checked when it was
+built, so the decision statement's projection must keep that order (name the
+columns rather than `SELECT *`). The one-command bound is about the decision
 statement; SQLx's lookups stay SQLx's own statements. Its lookups by name are
 built from the arguments' type metadata, and SQLx 0.9 interpolates array
 element type names into them unescaped, in a text that can hold several
@@ -829,7 +833,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 74-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 75-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.

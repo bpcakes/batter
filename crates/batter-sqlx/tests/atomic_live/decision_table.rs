@@ -336,6 +336,7 @@ async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result 
     let (failed, aborted) = (name("failed"), name("aborted"));
     let (late, later) = (name("late"), name("later"));
     let (moved, renamed) = (name("moved"), name("renamed"));
+    let (guarded, attached) = (name("guarded"), name("attached"));
     let schema = format!("batter_decision_owned_{}", fixture.key);
     let inner = format!("{schema}.batter_decision_inner");
     // `direct` owns what this case creates for itself; `created` is under test.
@@ -413,6 +414,17 @@ async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result 
             format!("INSERT INTO {moved} VALUES ('replacement')"),
         )
         .await?;
+        // A sequence created separately and OWNED BY an owned table would be
+        // dropped with the table even under RESTRICT, so its removal refuses.
+        let object = Object::new(Kind::Table, &guarded);
+        created
+            .create(&mut fixture.observer, object, "(marker integer)")
+            .await?;
+        let object = Object::new(Kind::Sequence, &attached);
+        let owned_by = format!("OWNED BY {guarded}.marker");
+        direct
+            .create(&mut fixture.observer, object, &owned_by)
+            .await?;
         let object = Object::new(Kind::Schema, &schema);
         created.create(&mut fixture.observer, object, "").await?;
         let object = Object::new(Kind::Table, &inner);
@@ -433,23 +445,28 @@ async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result 
             .into_iter()
             .all(|table| !created.owns(table) && !created.unresolved(table));
         require!(
-            refused.is_err() && created.owns(&schema) && created.owns(&inner) && settled,
+            refused.is_err()
+                && created.owns(&schema)
+                && created.owns(&inner)
+                && created.owns(&guarded)
+                && settled,
             "teardown drops proven objects, forgets the others and keeps what it may not drop"
         )?;
         let survivors = format!(
             "SELECT (SELECT count(*) FROM {existing} WHERE marker = 'kept') \
              + (SELECT count(*) FROM {moved} WHERE marker = 'replacement') \
-             + (to_regclass($1) IS NOT NULL)::int"
+             + (to_regclass($1) IS NOT NULL)::int + (to_regclass($2) IS NOT NULL)::int"
         );
         let kept: i64 = bounded(
             sqlx::query_scalar(AssertSqlSafe(survivors))
                 .bind(&view)
+                .bind(&attached)
                 .fetch_one(&mut fixture.observer),
         )
         .await??;
         require!(
-            kept == 3,
-            "the existing row, the replacement's row and the dependent view survive"
+            kept == 4,
+            "the existing row, the replacement's row, the dependent view and the attached sequence survive"
         )?;
         let absent = "SELECT num_nulls(to_regclass($1), to_regclass($2), to_regclass($3), \
                       to_regclass($4), to_regclass($5)) = 5";

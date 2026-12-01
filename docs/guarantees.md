@@ -1876,7 +1876,10 @@ nested in composite or array arguments, which SQLx checks between Parse and Bind
 on every execution and looks up only on a cache miss.
 A lookup between Parse and Bind destroys an unnamed statement, so the read
 always prepares a named one, and it never reuses a value's prepared metadata,
-so SQLx describes the statement on the decision connection. The one-command
+so SQLx describes the statement on the decision connection. That fixes SQLx's
+column metadata, not a positional mapper: a query macro's mapper reads columns
+at its build-time ordinals, so keeping the projection in that order is the
+caller's obligation. The one-command
 bound covers the decision statement; SQLx's lookups stay SQLx's own statements.
 Its lookups by name are built from the arguments' type metadata, and SQLx 0.9
 interpolates array element type names into them unescaped. A legitimate name

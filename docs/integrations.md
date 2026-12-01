@@ -508,8 +508,11 @@ deserialized `PgTypeInfo`, a custom `Encode::produces`). SQLx 0.9 interpolates
 array element type names unescaped into the lookups by name it runs as simple
 queries, before Parse for an argument's own type and between Parse and Bind for
 types nested in composite or array arguments. A crafted name can therefore add
-commands on the decision connection. A text without a command returns
-`PgDecisionError::NoCommand`, never an empty result. Treat an
+commands on the decision connection. A query macro's mapper (`query!`,
+`query_as!`) reads columns at its build-time ordinals, which the decision
+connection's fresh description does not change: name the columns rather than
+`SELECT *`. A text without a command returns `PgDecisionError::NoCommand`, never
+an empty result. Treat an
 interruption at `PgDecisionStage::Statement` as an unknown outcome. The read is
 one statement, not a transaction, lock or fence: the application still owns the
 protocol that keeps its effect correct when the state changes after the read.
