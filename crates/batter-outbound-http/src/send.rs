@@ -66,7 +66,15 @@ where
     };
     let timer = sleep_until(gate.deadline);
     tokio::pin!(timer, cancelled);
-    match establish(&client, &gate, timer.as_mut(), cancelled.as_mut()).await {
+    let connect_deadline = Instant::now() + client.connect_timeout;
+    let established = establish(
+        &client,
+        &gate,
+        connect_deadline,
+        timer.as_mut(),
+        cancelled.as_mut(),
+    );
+    match established.await {
         Ok(connected) => send_on(connected, request, &gate, limit, timer, cancelled).await,
         Err(failure) => failure.into_exchange(),
     }
@@ -90,10 +98,12 @@ fn open<F: Fn() -> bool>(deadline: Instant, is_cancelled: F) -> Result<Gate<F>, 
     Ok(gate)
 }
 
-/// DNS, TCP, TLS and HTTP/1 setup under one connect timeout and the exchange gate.
+/// DNS, TCP, TLS and HTTP/1 setup under one connect timeout, ending at
+/// `connect_deadline`, and the exchange gate.
 async fn establish<'g, C, F>(
     client: &Client,
     gate: &'g Gate<F>,
+    connect_deadline: Instant,
     timer: Pin<&mut Sleep>,
     cancelled: Pin<&mut C>,
 ) -> Result<Connected<Owned<'g>>, SetupFailure>
@@ -101,7 +111,6 @@ where
     C: Future<Output = ()>,
     F: Fn() -> bool + Sync,
 {
-    let connect_deadline = Instant::now() + client.connect_timeout;
     let connect = async {
         let io = transport::connect(client, gate, connect_deadline).await?;
         http1::handshake(TokioIo::new(io))

@@ -8,7 +8,7 @@ use crate::{
     decided::{
         AllowedUnsent, DecidedExchange, NotAsked, Refused, Undecided, UnsentReason, Verdict,
     },
-    exchange::{NotStarted, StartRefusal},
+    exchange::{ConnectFailure, NotStarted, StartRefusal},
     limits::ResponseLimit,
     transport::Gate,
 };
@@ -51,8 +51,43 @@ where
     };
     let timer = sleep_until(gate.deadline);
     tokio::pin!(timer, cancelled);
-    let established = establish(&client, &gate, timer.as_mut(), cancelled.as_mut()).await;
+    let connect_deadline = Instant::now() + client.connect_timeout;
+    let setup = establish(
+        &client,
+        &gate,
+        connect_deadline,
+        timer.as_mut(),
+        cancelled.as_mut(),
+    );
+    let established = setup_or_stop(setup, &gate, connect_deadline).await;
     after_setup(established, request, &gate, limit, timer, cancelled, start).await
+}
+
+/// Wait for setup, reading its stops directly before every poll, in the setup
+/// wait's own order: cancellation, the exchange deadline, the connect
+/// deadline. That wait's `tokio::select!` returns pending on a spent
+/// cooperative budget before it polls any branch, so a task that never leaves
+/// the exchange budget would otherwise keep a stalled setup past every stop.
+/// Setup I/O itself stays cooperative.
+async fn setup_or_stop<T, F>(
+    setup: impl Future<Output = Result<T, SetupFailure>>,
+    gate: &Gate<F>,
+    connect_deadline: Instant,
+) -> Result<T, SetupFailure>
+where
+    F: Fn() -> bool,
+{
+    tokio::pin!(setup);
+    poll_fn(|cx| {
+        if let Some(reason) = gate.stopped() {
+            return Poll::Ready(Err(SetupFailure::Stopped(reason)));
+        }
+        if Instant::now() >= connect_deadline {
+            return Poll::Ready(Err(SetupFailure::Connection(ConnectFailure::TimedOut)));
+        }
+        setup.as_mut().poll(cx)
+    })
+    .await
 }
 
 /// The one branch after setup: ask on the established connection, or report
@@ -162,11 +197,11 @@ where
 /// yields, as Tokio's own resources do. A handoff therefore only follows a read
 /// that stopped for lack of input. Once the gate has stopped no handoff can
 /// follow, so the decision is asked as usual. A completed decision wins over a
-/// stop that is ready in the same poll. While it is pending, the stops are read
-/// through the gate, cancellation first, because a decision that spent the
-/// budget makes even an elapsed timer report pending. The cancellation future
-/// and the timer are polled after that read: a stop that arrived since ends the
-/// exchange in this poll, and otherwise they hold the exchange's current waker.
+/// stop that is ready in the same poll. While it is pending, the cancellation
+/// future and the timer are polled so that they hold the exchange's current
+/// waker, and then the stops are read through the gate, cancellation first: a
+/// decision that spent the budget makes even an elapsed timer report pending,
+/// and a stop that arrives while they are polled still ends this poll.
 async fn ask<A, R, C, F, D, E>(
     mut decision: Pin<&mut D>,
     driver: &mut Driver<'_, E>,
@@ -197,16 +232,16 @@ where
         if let Poll::Ready(verdict) = decision.as_mut().poll(cx) {
             return Poll::Ready(Asked::Decided(verdict));
         }
-        if let Some(reason) = gate.stopped() {
-            return Poll::Ready(Asked::Interrupted(reason));
+        // The decision is pending. Both stop sources are polled only so that
+        // they hold the exchange's current waker; the gate read after them is
+        // what decides, because a timer with no budget reports pending even
+        // after its deadline, and a stop can arrive while they are polled.
+        let _ = cancelled.as_mut().poll(cx);
+        let _ = timer.as_mut().poll(cx);
+        match gate.stopped() {
+            Some(reason) => Poll::Ready(Asked::Interrupted(reason)),
+            None => Poll::Pending,
         }
-        if cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Asked::Interrupted(StartRefusal::Cancelled));
-        }
-        if timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Asked::Interrupted(StartRefusal::DeadlineTooClose));
-        }
-        Poll::Pending
     })
     .await
 }

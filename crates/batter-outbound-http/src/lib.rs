@@ -142,8 +142,10 @@
 //! be followed by connection setup of up to the connect timeout. The exchange
 //! owns the placement:
 //!
-//! 1. Entry checks and connection setup are those of `send`. The decision is
-//!    invoked only after setup succeeds, with the exchange deadline.
+//! 1. Entry checks and connection setup are those of `send`, except that the
+//!    setup wait also reads cancellation and both deadlines directly before
+//!    every poll. The decision is invoked only after setup succeeds, with the
+//!    exchange deadline.
 //! 2. Its future is polled inside the exchange future, never spawned. Each poll
 //!    drives the idle connection first, then the decision. A peer close, bytes
 //!    sent before any request or a connection failure that the runtime has
@@ -242,6 +244,11 @@
 //!   exchange can drop a pending decision but cannot stop work it spawned or a
 //!   remote effect it started. An allow verdict returned after the deadline is
 //!   `AllowedUnsent`; a late refusal is `Refused`.
+//! - Without cooperative budget, `send`, `send_in` and every exchange after its
+//!   handoff observe their stops only in polls that have budget, because their
+//!   waits are `tokio::select!` and Tokio timers; a task that never leaves the
+//!   exchange budget delays those outcomes. The decided path reads its stops
+//!   directly before the handoff, during setup and while it decides.
 //! - The package adds no instrumentation. `Exchange::label()` provides twelve
 //!   fixed labels and `DecidedExchange::label()` eighteen.
 //!   rustls-platform-verifier can log certificate failures and names; rustls can

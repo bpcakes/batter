@@ -89,9 +89,11 @@ impl PreparedRequest {
     /// recompute. The exchange owns the child scope beside the decision future
     /// and cancels it right after the handoff, or as it returns without one or
     /// is dropped, always before it destroys the decision future: a clone of the
-    /// child that the decision kept stays live through the handoff, and the
-    /// decision's own cleanup, and any work waiting on the child, see it
-    /// cancelled.
+    /// child that the decision kept stays live through the handoff, and state
+    /// the decision future still holds when it is destroyed, and any work
+    /// waiting on the child, see it cancelled. Cleanup the decision runs inside
+    /// its own final poll, such as locals an async block drops as it returns
+    /// its verdict, runs while the child is live.
     ///
     /// Cancellation while the decision is pending drops it and returns
     /// [`DecidedExchange::Undecided`] with [`StartRefusal::Cancelled`]. A

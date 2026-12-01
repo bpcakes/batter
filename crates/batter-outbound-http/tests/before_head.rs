@@ -13,7 +13,10 @@ use batter_outbound_http::{
     Client, ConnectFailure, Exchange, MINIMUM_ATTEMPT, PreparedRequest, RESERVE, StartRefusal,
     UnknownReason, http::Method,
 };
-use peer::{Peer, RefusingPort, Step, after, assert_within_reserve, limit, millis, write};
+use peer::{
+    Peer, RefusingPort, Step, after, assert_client_hello_only, assert_within_reserve, limit,
+    millis, write,
+};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -102,11 +105,12 @@ async fn failed_tls_handshake_is_not_dispatched_and_sends_no_http() {
         "{outcome:?}"
     );
     assert!(outcome.proves_unsent());
-    assert_client_hello_only(&peer).await;
+    assert_first_read_is_a_client_hello(&peer).await;
 }
 
-/// The connection carried a TLS handshake record and no HTTP request.
-async fn assert_client_hello_only(peer: &Peer) {
+/// The connection's first read carried a TLS handshake record and no HTTP
+/// request. A failed handshake may legitimately add a TLS alert after it.
+async fn assert_first_read_is_a_client_hello(peer: &Peer) {
     peer.wait_sniffed(1).await;
     assert_eq!(peer.connections(), 1);
     let sniffed = peer.sniffed();
@@ -137,7 +141,7 @@ async fn stalled_tls_handshake_times_out_as_not_dispatched() {
     assert_eq!(outcome.label(), "not_dispatched.connect_timeout");
     assert!(returned - started >= connect);
     assert!(returned < deadline - RESERVE);
-    assert_client_hello_only(&peer).await;
+    assert_only_a_client_hello(&peer).await;
 }
 
 #[tokio::test]
@@ -152,7 +156,15 @@ async fn deadline_expiring_while_connecting_is_not_started() {
         "{outcome:?}"
     );
     assert!(outcome.proves_unsent());
-    assert_client_hello_only(&peer).await;
+    assert_only_a_client_hello(&peer).await;
+}
+
+/// A stalled handshake's connection carried exactly one ClientHello in whole
+/// records and nothing after it, read through to the end of the stream.
+async fn assert_only_a_client_hello(peer: &Peer) {
+    peer.wait_closed(1).await;
+    assert_eq!(peer.connections(), 1);
+    assert_client_hello_only(&peer.stream(0));
 }
 
 #[tokio::test]

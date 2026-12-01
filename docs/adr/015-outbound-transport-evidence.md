@@ -239,16 +239,19 @@ after setup succeeds, poll it inside the exchange future with the idle
 connection, and allow only the existing clock/cancellation gate and a check
 that the connection future has not completed between an allow verdict and
 `send_request`. A completed decision is always reported. While it is pending,
+the cancellation future and the timer are polled for their wakers and then
 cancellation and the clock are read through the gate, because Tokio's timer
 checks the task's cooperative budget first and a decision that spends it would
-otherwise outlive the deadline; a stop that arrives after that read still ends
-the exchange in the same poll. While no stop is ready, a poll whose idle read
+otherwise outlive the deadline; a stop that arrives while they are polled
+still ends that poll. The setup wait likewise reads its stops directly before
+every poll, because `tokio::select!` polls no branch without budget. While no stop is ready, a poll whose idle read
 stopped at a spent budget does not ask the decision but yields; with a stop
 ready no handoff can follow, so the decision is asked as usual. The exchange
 owns the completed decision future and, for the context form, the decision's
 scope until right after the handoff, so no application destructor runs
 between the verdict and the handoff, and it ends the scope before destroying
-the decision future, so that future's cleanup sees the scope ended. `DecidedExchange`
+the decision future, so state that future still holds sees the scope ended;
+cleanup inside the decision's own final poll runs while the scope is live. `DecidedExchange`
 gives each stop point its own variant, so the consumer's attribution comes
 from the library. Its unsent proof is the owned fact that `send_request` was
 never called; no hyper error, `try_send_request` returned request or

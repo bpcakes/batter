@@ -288,18 +288,29 @@ are source observations.
   for the calls above. An earlier version of this record said the package
   did not enable `rt`; that was wrong.
 - Tokio's `Sleep::poll` (`src/time/sleep.rs:402`) calls `coop::poll_proceed`
-  before it reads the timer, so with the task's budget spent an elapsed
-  `Sleep` returns `Pending` and wakes the task again. A pending decision that
+  before it reads or re-registers its timer entry, so with the task's budget
+  spent an elapsed `Sleep` returns `Pending`; the deferred wake comes from the
+  budget check, and the entry keeps whatever waker an earlier poll registered.
+  A pending decision that
   spends the whole budget of every poll, such as a loop over an always-ready
   channel, would keep the exchange alive past its deadline. Tokio's own
   `Timeout` handles that case by polling its delay unconstrained when the
   inner future spent the budget (`src/time/timeout.rs:229-250`). The exchange
-  instead reads cancellation and then the clock through its gate while the
-  decision is pending, which no budget can hide. It then polls the
-  cancellation future and the timer and honours their readiness: a token
-  cancelled on another thread after the gate's read makes tokio-util's waiter
-  ready at once, so that poll still ends the exchange, and otherwise the two
-  futures hold the exchange's current waker. tokio-util's `CancellationToken`
+  instead polls the cancellation future and the timer while the decision is
+  pending, only so that they hold the exchange's current waker, and then reads
+  cancellation and the clock through its gate, which no budget can hide. A
+  stop that arrives while they are polled, a token cancelled on another thread
+  or a deadline passing, is therefore still seen in that poll.
+- Tokio's `select!` begins every poll with `poll_budget_available`
+  (`src/macros/select.rs:667`) and returns `Pending`, polling no branch, once
+  the task's budget is spent. The setup wait is such a `select!`, so a task
+  that never leaves the exchange budget would keep a stalled setup past
+  cancellation and both deadlines. The decided path therefore reads
+  cancellation, the exchange deadline and the connect deadline directly
+  before every poll of its setup wait, keeping the setup I/O cooperative. Plain
+  `send` and `send_in`, and both paths after the handoff, keep `send`'s waits,
+  which observe their stops only in polls that have budget; that limit is
+  documented rather than changed here. tokio-util's `CancellationToken`
   waits on Tokio's `Notified`, and `src/sync/notify.rs` has no budget check,
   so only the timer was affected by the budget in practice.
 
@@ -374,7 +385,21 @@ decision ready in that poll was reported `Undecided`; the deferral now yields
 only while the gate is open. With the round-3 early return restored, the
 spent-budget same-poll test fails for both stops and both verdicts, and
 without the gate condition the deferral never ends at a stop, failing that
-test and the deadline test of a task without budget. The stalled-TLS cancellation tests now keep
+test and the deadline test of a task without budget. The second terminal
+review (Codex) then found the budget gap in two more waits and two unpinned
+deferral details. In round 6 the decided setup wait reads its stops directly,
+and the decision phase polls its stop sources for their wakers before the
+gate read decides. Each of these mutations, run alone and restored, failed its
+test (local macOS arm64, recorded in `batter-0naj.1`): removing the setup
+wait's gate read or connect-deadline read, or reading the connect deadline
+first (the zero-budget setup test); awaiting setup without the direct reads
+(the starved-setup integration test, by its five-second bound); removing the
+gate read after the stop sources (the deadline-passing, budget-spending and
+cancellation-race tests); not polling the timer or the cancellation future
+(the two wakeup tests); checking the budget before the idle read (the test
+whose read spends the budget on records); and dropping the deferral's Running
+condition (the test whose end was read before the budget ran out). The
+stalled-TLS cancellation tests now keep
 every byte the connection carried and require exactly one ClientHello in whole
 handshake records, and a fixture test shows that check rejecting a request
 after the hello, another record type, a second message and a cut record.

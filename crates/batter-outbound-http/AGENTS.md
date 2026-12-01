@@ -102,9 +102,11 @@ the decision, then the stops: a completed decision is always reported, and a
 pending one is dropped at a stop. Read the stops through `gate.stopped()`
 while the decision is pending, never only through the timer: a decision that
 spends the cooperative budget makes Tokio's `Sleep` report pending after its
-deadline. Keep polling the cancellation future and the timer after that read
-and honour their readiness: a stop that arrives after the read ends the poll,
-and otherwise they hold the exchange's current waker. While the connection
+deadline. Poll the cancellation future and the timer before that read so
+that they hold the exchange's current waker; the gate read after them
+decides, so a stop arriving while they are polled still ends the poll. The
+setup wait reads its stops directly before every poll too, because
+`tokio::select!` polls no branch without budget. While the connection
 runs and the gate is open, a poll whose idle read leaves no cooperative
 budget must not ask the decision: yield, so no handoff follows a read that
 stopped for lack of budget. With the gate stopped, ask as usual, so a ready

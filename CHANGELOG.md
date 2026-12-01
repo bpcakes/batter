@@ -17,7 +17,8 @@ contracts, capability facts and validation history.
   verdict and `send_request`. A completed decision is always reported; a
   pending one is dropped at cancellation or the deadline, which are read
   directly so a decision that spends Tokio's cooperative budget cannot hide
-  them. The exchange keeps the decision's scope and the completed decision
+  them; the setup wait likewise reads cancellation and both deadlines
+  directly before every poll. The exchange keeps the decision's scope and the completed decision
   future until right after the handoff, then ends the scope before destroying
   the future. The
   exhaustive, must-use `DecidedExchange<A, R>` has one variant per stop point

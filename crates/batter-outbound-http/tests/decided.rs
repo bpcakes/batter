@@ -21,14 +21,16 @@ use peer::{
     millis, write,
 };
 use std::{
-    future::pending,
+    future::{pending, poll_fn},
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{task::coop, time::Instant};
 
 const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\norigin";
 
@@ -167,6 +169,9 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
         !invoked.load(Ordering::SeqCst),
         "asked before TLS completed"
     );
+    // The connection carried its ClientHello and nothing after it.
+    peer.wait_closed(1).await;
+    assert_client_hello_only(&peer.stream(0));
     // The exchange deadline ends it while the connect timeout is longer.
     let peer = Peer::start([Step::Sniff, Step::Hold]).await;
     let deadline = after(millis(600));
@@ -179,6 +184,36 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
         !invoked.load(Ordering::SeqCst),
         "asked before TLS completed"
     );
+    peer.wait_closed(1).await;
+    assert_client_hello_only(&peer.stream(0));
+}
+
+/// A task that never leaves the exchange cooperative budget still sees the
+/// exchange deadline during a stalled TLS handshake, because the decided setup
+/// wait reads its stops directly. Every poll of the exchange here comes after
+/// the task's budget was spent.
+#[tokio::test]
+async fn a_setup_starved_of_budget_still_ends_at_the_exchange_deadline() {
+    let peer = Peer::start([Step::Sniff, Step::Hold]).await;
+    let invoked = AtomicBool::new(false);
+    let deadline = after(millis(600));
+    let exchange = effect(&peer.tls_client(Duration::from_secs(10))).send_decided(
+        deadline,
+        limit(1024),
+        recorded(&invoked),
+    );
+    let mut exchange = pin!(exchange);
+    let starved = poll_fn(|cx| {
+        while let Poll::Ready(unit) = coop::poll_proceed(cx) {
+            unit.made_progress();
+        }
+        exchange.as_mut().poll(cx)
+    });
+    let outcome = tokio::time::timeout(Duration::from_secs(5), starved)
+        .await
+        .expect("a setup starved of budget outlived its deadline");
+    assert_eq!(outcome.label(), "not_asked.deadline", "{outcome:?}");
+    assert!(!invoked.load(Ordering::SeqCst), "asked during setup");
 }
 
 #[tokio::test]

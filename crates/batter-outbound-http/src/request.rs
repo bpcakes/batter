@@ -298,8 +298,10 @@ impl PreparedRequest {
     /// and immediately before the request is handed to the connection.
     ///
     /// Entry checks and connection setup are those of
-    /// [`PreparedRequest::send`], and `decide` is never invoked when they stop
-    /// the exchange ([`DecidedExchange::NotAsked`]). Once setup has
+    /// [`PreparedRequest::send`], except that the setup wait also reads
+    /// cancellation and both deadlines directly before every poll, so a task
+    /// that leaves it no cooperative budget still sees them. `decide` is never
+    /// invoked when they stop the exchange ([`DecidedExchange::NotAsked`]). Once setup has
     /// succeeded, `decide` is invoked with the exchange deadline, `deadline`
     /// minus [`crate::RESERVE`], and its future is polled inside this
     /// exchange future, never spawned. No request byte can be written while it

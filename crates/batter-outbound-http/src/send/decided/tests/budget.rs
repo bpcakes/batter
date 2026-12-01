@@ -1,10 +1,14 @@
-//! The decision phase under Tokio's cooperative budget: a decision that spends
-//! it, a task that leaves the exchange none, a decision ready at a stop with
+//! The decided path under Tokio's cooperative budget: a stalled setup and a
+//! pending decision that a task without budget still stops, a deadline that
+//! passes while the stop sources are polled, a decision ready at a stop with
 //! the budget spent, and a delivered end read before the decision can allow a
-//! handoff.
+//! handoff, also when the read itself spends the budget.
 
 use super::*;
-use tokio::task::coop::{consume_budget, has_budget_remaining};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    task::coop::{consume_budget, has_budget_remaining, poll_proceed},
+};
 
 /// A decision that never completes and spends the whole budget of every poll,
 /// as a loop over an always-ready channel would.
@@ -216,4 +220,264 @@ async fn a_spent_budget_defers_the_decision_until_a_delivered_end_is_read() {
         );
         assert!(received.is_empty(), "{budget:?}: an unsent exchange wrote");
     }
+}
+
+/// Which stop ends a setup that never completes.
+#[derive(Clone, Copy, Debug)]
+enum SetupStop {
+    Cancellation,
+    ConnectTimeout,
+    Deadline,
+    /// The connect deadline and the exchange deadline have both passed.
+    Both,
+}
+
+/// A setup that never completes, composed as `run` composes it, polled once
+/// with budget and once more with the task's budget spent after `stop`.
+/// Returns that poll and the decision's invocations.
+async fn stalled_setup_without_budget(stop: SetupStop) -> (Poll<Decided>, usize) {
+    // Start from a task poll with its whole budget.
+    tokio::task::yield_now().await;
+    let cancel = AtomicBool::new(false);
+    let invoked = AtomicUsize::new(0);
+    let gate = gate(&cancel);
+    let connect = match stop {
+        SetupStop::Deadline => BUDGET * 2,
+        SetupStop::Cancellation | SetupStop::ConnectTimeout | SetupStop::Both => CONNECT,
+    };
+    let connect_deadline = Instant::now() + connect;
+    let timer = sleep_until(gate.deadline);
+    let cancelled = cancellation(&cancel);
+    tokio::pin!(timer, cancelled);
+    let (gate, invocations) = (&gate, &invoked);
+    let exchange = async move {
+        let setup = await_setup(
+            pending::<io::Result<Idle>>(),
+            gate,
+            connect_deadline,
+            timer.as_mut(),
+            cancelled.as_mut(),
+        );
+        let established = setup_or_stop(setup, gate, connect_deadline).await;
+        let start = |_| {
+            invocations.fetch_add(1, Ordering::SeqCst);
+            ((), ready(Verdict::Refuse(REFUSAL)))
+        };
+        after_setup(
+            established,
+            request(),
+            gate,
+            limit(),
+            timer,
+            cancelled,
+            start,
+        )
+        .await
+    };
+    tokio::pin!(exchange);
+    assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
+    match stop {
+        SetupStop::Cancellation => cancel.store(true, Ordering::SeqCst),
+        SetupStop::ConnectTimeout => advance(CONNECT).await,
+        SetupStop::Deadline | SetupStop::Both => advance(BUDGET).await,
+    }
+    while has_budget_remaining() {
+        consume_budget().await;
+    }
+    let outcome = poll_once(exchange.as_mut()).await;
+    (outcome, invoked.load(Ordering::SeqCst))
+}
+
+/// The setup wait's `tokio::select!` polls no branch without budget, so a
+/// task that leaves the exchange none would keep a stalled setup forever. The
+/// decided setup wait reads its stops directly instead: cancellation, then the
+/// exchange deadline, then the connect deadline.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_setup_polled_without_budget_still_stops() {
+    for (stop, label) in [
+        (SetupStop::Cancellation, "not_asked.cancelled"),
+        (SetupStop::ConnectTimeout, "not_asked.connect_timeout"),
+        (SetupStop::Deadline, "not_asked.deadline"),
+        (SetupStop::Both, "not_asked.deadline"),
+    ] {
+        let (outcome, invoked) = stalled_setup_without_budget(stop).await;
+        let Poll::Ready(outcome) = outcome else {
+            panic!("{stop:?}: the stop was not seen without budget");
+        };
+        assert_eq!(outcome.label(), label, "{stop:?}: {outcome:?}");
+        assert_eq!(invoked, 0, "{stop:?}: asked during setup");
+    }
+}
+
+/// A deadline that passes while the stop sources are polled, after a decision
+/// that spent the budget, ends that poll: the timer cannot report it without
+/// budget, so the gate is read after the timer.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_passing_while_the_stops_are_polled_ends_that_poll() {
+    let cancel = AtomicBool::new(false);
+    let gate = gate(&cancel);
+    let (connection, peer) = idle().await;
+    let timer = sleep_until(gate.deadline);
+    // Polled after the decision and before the timer: the deadline passes here.
+    let cancelled = poll_fn(|_| {
+        jump(BUDGET);
+        Poll::<()>::Pending
+    });
+    tokio::pin!(timer, cancelled);
+    let exchange = decide_on(
+        connection,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        |_| ((), spend_every_budget()),
+    );
+    tokio::pin!(exchange);
+    let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
+        panic!("a deadline passing while the stops were polled was not seen in that poll");
+    };
+    assert_eq!(outcome.label(), "undecided.deadline", "{outcome:?}");
+    assert!(
+        written(peer).await.is_empty(),
+        "an undecided exchange wrote"
+    );
+}
+
+/// How far a modelled TLS session has read on an idle connection.
+#[derive(Clone, Copy, Debug)]
+enum Session {
+    /// Post-handshake records that yield no plaintext are waiting.
+    Records,
+    /// Only the peer's close, delivered behind them, remains.
+    Close,
+}
+
+/// A connection that models tokio-rustls's read loop on an idle connection:
+/// records that yield no plaintext are read for as long as the task's budget
+/// lasts, and the close queued behind them needs one more read. Writes are
+/// counted.
+struct RecordsThenClose {
+    session: Session,
+    written: Arc<AtomicUsize>,
+}
+
+impl AsyncRead for RecordsThenClose {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Session::Records = self.session {
+            while let Poll::Ready(record) = poll_proceed(cx) {
+                record.made_progress();
+            }
+            self.session = Session::Close;
+        }
+        let close = std::task::ready!(poll_proceed(cx));
+        close.made_progress();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for RecordsThenClose {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.written.fetch_add(bytes.len(), Ordering::SeqCst);
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The idle read itself can spend the budget on records before it reaches a
+/// close that was already delivered, so the budget check follows the read: the
+/// exchange yields instead of asking, and the next poll reads the close.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_spends_the_budget_defers_the_decision_until_the_close_is_read() {
+    tokio::task::yield_now().await;
+    let cancel = AtomicBool::new(false);
+    let gate = gate(&cancel);
+    let written = Arc::new(AtomicUsize::new(0));
+    let session = RecordsThenClose {
+        session: Session::Records,
+        written: written.clone(),
+    };
+    let connection = http1::handshake(TokioIo::new(session)).await.unwrap();
+    let timer = sleep_until(gate.deadline);
+    let cancelled = cancellation(&cancel);
+    tokio::pin!(timer, cancelled);
+    let outcome = decide_on(
+        connection,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        |_| ((), ready(Verdict::Allow(GRANT))),
+    )
+    .await;
+    assert!(
+        matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        written.load(Ordering::SeqCst),
+        0,
+        "request bytes were written"
+    );
+}
+
+/// Once the exchange has read the peer's end, a poll without budget needs no
+/// read, so a ready verdict is still taken in that poll: the deferral applies
+/// only while the connection runs.
+#[tokio::test(start_paused = true)]
+async fn after_the_end_is_read_a_poll_without_budget_still_takes_the_verdict() {
+    tokio::task::yield_now().await;
+    let cancel = AtomicBool::new(false);
+    let gate = gate(&cancel);
+    let (connection, mut peer) = idle().await;
+    let timer = sleep_until(gate.deadline);
+    let cancelled = cancellation(&cancel);
+    tokio::pin!(timer, cancelled);
+    // Delivered before the first poll, which reads it while the decision waits.
+    peer.shutdown().await.unwrap();
+    let start = |_| {
+        let decision = async {
+            tokio::task::yield_now().await;
+            Verdict::Allow(GRANT)
+        };
+        ((), decision)
+    };
+    let exchange = decide_on(
+        connection,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        start,
+    );
+    tokio::pin!(exchange);
+    assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
+    while has_budget_remaining() {
+        consume_budget().await;
+    }
+    let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
+        panic!("a poll without budget deferred a verdict that needed no read");
+    };
+    assert!(
+        matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
+        "{outcome:?}"
+    );
+    assert!(written(peer).await.is_empty(), "an unsent exchange wrote");
 }

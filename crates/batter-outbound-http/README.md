@@ -227,13 +227,17 @@ the same check would be followed by connection setup of up to the connect
 timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
 `Verdict::Refuse(r)`; the exchange owns where it runs:
 
-1. Entry checks and connection setup are those of `send`. `decide` is invoked
-   only after setup succeeds. The plain form passes it the exchange deadline,
+1. Entry checks and connection setup are those of `send`, except that the
+   setup wait also reads cancellation and both deadlines directly before every
+   poll, so a task that leaves it no cooperative budget still sees them.
+   `decide` is invoked only after setup succeeds. The plain form passes it the exchange deadline,
    the caller's deadline minus `RESERVE`. The `operation` form passes a child
    context with that deadline under the caller's cancellation. The exchange
    owns that child scope and cancels it right after the handoff, or as it
    returns without one or is dropped, always before it destroys the decision
-   future, so the decision's cleanup sees its scope ended.
+   future: state that future still holds when it is destroyed sees the scope
+   ended, while cleanup the decision runs inside its own final poll, such as
+   locals an async block drops as it returns, runs with the scope live.
 2. The decision future is polled inside the exchange future, never spawned.
    Each poll drives the idle connection first, then the decision. A peer
    close, bytes sent before any request or a connection failure that the
@@ -244,9 +248,10 @@ timeout. `decide` is an `AsyncFnOnce` that returns `Verdict::Allow(a)` or
    no handoff can follow, so the decision is asked as usual. A completed
    decision is always reported, even when a stop is ready in the same poll. A decision still pending at
    cancellation or the exchange deadline is dropped; while it is pending,
-   cancellation and then the clock are read directly, so a decision that
-   spends the budget cannot hide an elapsed timer, and a stop that arrives
-   after that read still ends the exchange in the same poll. With the
+   the cancellation future and the timer are polled so that they hold the
+   exchange's waker, and then cancellation and the clock are read directly, so
+   a decision that spends the budget cannot hide an elapsed timer and a stop
+   that arrives while they are polled still ends that poll. With the
    `operation` form, the child's deadline is the exchange deadline, so a
    decision waiting on its own deadline can end either as its verdict or as
    `Undecided`; neither sends.
@@ -345,6 +350,11 @@ one release-build measurement.
   exchange can drop a pending decision but cannot stop work it spawned or a
   remote effect it started. An allow verdict returned after the deadline is
   `AllowedUnsent`; a late refusal is `Refused`.
+- Without cooperative budget, `send`, `send_in` and every exchange after its
+  handoff observe their stops only in polls that have budget, because their
+  waits are `tokio::select!` and Tokio timers; a task that never leaves the
+  exchange budget delays those outcomes. The decided path reads its stops
+  directly before the handoff, during setup and while it decides.
 - The package adds no instrumentation. `Exchange::label()` provides twelve
   fixed labels and `DecidedExchange::label()` eighteen.
   rustls-platform-verifier can log certificate failures and names; rustls can

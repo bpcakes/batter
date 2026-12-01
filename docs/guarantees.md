@@ -493,13 +493,19 @@ Sending requires a Tokio runtime with its time driver enabled.
 `send_decided(deadline, limit, decide)` and, with `operation`,
 `send_decided_in(context, limit, decide)` ask an application decision inside
 the exchange, after connection setup and immediately before handoff
-(`batter-0naj.1`). Entry checks and setup are `send`'s, and `decide` is invoked
+(`batter-0naj.1`). Entry checks and setup are `send`'s, except that the setup
+wait also reads cancellation, the exchange deadline and the connect deadline
+directly before every poll: `tokio::select!` polls no branch once the task's
+cooperative budget is spent, so a task that leaves the exchange none would
+otherwise keep a stalled setup past every stop. `decide` is invoked
 only after setup succeeds. It receives the exchange deadline, or for the
 context form a child context with that deadline under the caller's
 cancellation. The exchange owns that child scope and cancels it right after the
 handoff, or as it returns without one or is dropped, always before it destroys
-the decision future, so the decision's cleanup and any work waiting on the
-child see the scope ended. The decision future is polled inside the exchange
+the decision future. State the decision future still holds when the exchange
+destroys it, and work waiting on the child, see the scope ended; cleanup the
+decision runs inside its own final poll, such as locals an async block drops
+as it returns its verdict, runs while the scope is live. The decision future is polled inside the exchange
 future, never spawned. Each poll drives the idle connection first, then the
 decision, so a completed decision is always reported, even with a stop ready
 in the same poll, and a decision still pending at a stop is dropped. Tokio's
@@ -510,8 +516,10 @@ no handoff can follow, so the decision is asked as usual and a ready verdict
 is still reported. While the decision is pending, cancellation and
 then the clock are read directly through the gate: Tokio's timer checks the
 budget first, so a decision that spends it would otherwise hide an elapsed
-deadline. The cancellation future and the timer are polled after that read,
-so a stop that arrives in between still ends the exchange in the same poll.
+deadline. The cancellation future and the timer are polled first, only so
+that they hold the exchange's current waker, and the gate read after them
+decides, so a stop that arrives while they are polled still ends the exchange
+in the same poll.
 With the context form the decision's deadline is the exchange's, so a decision
 waiting on it ends as its own verdict or as `Undecided`, whichever the
 exchange sees first. After an allow verdict only synchronous checks precede
@@ -614,21 +622,27 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   the deadline, and an exchange only ever polled without budget stops at the
   deadline too; with the budget spent and either stop ready, a decision that
   becomes ready without using the budget is still reported as `Refused` or
-  `AllowedUnsent`. Cancellation wakes an exchange parked on a decision that
-  registers no waker, before any clock movement, and a cancellation that
-  becomes ready after the gate's read ends the exchange in the same poll. With
-  the task's budget spent before the verdict's poll, a delivered peer close is
-  still read first and the allowed request is
-  `AllowedUnsent(ConnectionEnded)`, as with budget. In
+  `AllowedUnsent`. A stalled setup polled without budget still ends at
+  cancellation, the exchange deadline or the connect deadline, in that order,
+  without asking the decision, and a deadline that passes while the stop
+  sources are polled ends that poll. Cancellation and the deadline each wake an
+  exchange parked on a decision that registers no waker, and a cancellation
+  that arrives while the stop sources are polled ends the exchange in the same
+  poll. With the task's budget spent before the verdict's poll, a delivered
+  peer close is still read first and the allowed request is
+  `AllowedUnsent(ConnectionEnded)`, as with budget, also when the idle read
+  itself spends the budget on records ahead of the close; once the end has
+  been read, a poll without budget takes a ready verdict at once. In
   `send/decided/tests/teardown.rs`, the request is queued before the scope ends, observed through
   the wake that queuing gives the connection's receiver, and every exit, by
   handoff, refusal, deadline, late allow or drop, ends the scope before it
   destroys the decision future; cleanup that outlasts the deadline runs after
-  the handoff. Removing the pending decision's gate read, the budget deferral
-  or its stop read, the cancellation future's poll or its readiness, binding
-  the scope before the decision, ending the scope before `send_request`,
-  losing a reason in the setup conversion or invoking the decision after a
-  setup failure each failed the matching test
+  the handoff. Removing the gate read after the stop sources, the polls of the
+  cancellation future or the timer, the budget deferral, its gate condition,
+  its Running condition or its place after the idle read, the setup wait's
+  direct reads or their order, binding the scope before the decision, ending
+  the scope before `send_request`, losing a reason in the setup conversion or
+  invoking the decision after a setup failure each failed the matching test
   ([references](references.md#outbound-decision-gate-2026-11-30)).
 - `tests/decided.rs`, `tests/decided_operation.rs` and `tests/decided_scope.rs`
   show against the loopback peer that entry refusal, a refused connection and
@@ -638,7 +652,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   cancellation is not handed off, that both forms run on spawned tasks, and
   that a decision panic propagates. Cancellation during a stalled TLS
   handshake never invokes the decision, and the connection carried exactly one
-  ClientHello in whole records; a cancelled context is reported as cancelled
+  ClientHello in whole records, as do the stalled handshakes that end at the
+  connect timeout or the deadline; a setup starved of cooperative budget on
+  every poll still ends at the exchange deadline; a cancelled context is reported as cancelled
   even at the lowest representable deadline; after an allow verdict the
   decision's scope is already cancelled while the peer holds its reply, and a
   decision future's destructor sees its scope cancelled on handoff and when
@@ -698,6 +714,11 @@ standalone no-default-features tests use no batter-core.
   cooperative budget, the exchange does not ask its decision until a stop is
   ready; a task that never yields budget to it gets the decision's verdict if
   it is ready then, and `Undecided` otherwise.
+- Without cooperative budget, `send`, `send_in` and every exchange after its
+  handoff observe their stops only in polls that have budget, because their
+  waits are `tokio::select!` and Tokio timers; a task that never leaves the
+  exchange budget delays those outcomes. The decided path reads its stops
+  directly before the handoff, during setup and while it decides.
 - No formatted value from this package includes URLs, queries, header values,
   bodies or a decision's values. Response accessors retain the actual headers
   and body; header values are sensitive. A query still reaches the provider and

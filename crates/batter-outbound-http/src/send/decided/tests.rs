@@ -1,8 +1,8 @@
 //! The decided composition with controlled I/O and a paused clock: setup that
-//! stops before the decision is asked, and cancellation waking an exchange
-//! parked on a decision or arriving after the gate's read. `budget` covers the
-//! decision phase under Tokio's cooperative budget and `teardown` the
-//! decision's cleanup. The connection here has no writer guard;
+//! stops before the decision is asked, cancellation and the deadline waking an
+//! exchange parked on a decision, and a cancellation arriving while the stop
+//! sources are polled. `budget` covers the decided path under Tokio's
+//! cooperative budget and `teardown` the decision's cleanup. The connection here has no writer guard;
 //! `transport/decision_tests.rs` runs the decision phase over the production
 //! guard.
 
@@ -107,14 +107,14 @@ where
     let timer = sleep_until(gate.deadline);
     let cancelled = cancellation(cancel);
     tokio::pin!(timer, cancelled);
-    let established = await_setup(
+    let setup = await_setup(
         setup,
         &gate,
         connect_deadline,
         timer.as_mut(),
         cancelled.as_mut(),
-    )
-    .await;
+    );
+    let established = setup_or_stop(setup, &gate, connect_deadline).await;
     let start = |_| {
         invoked.fetch_add(1, Ordering::SeqCst);
         ((), ready(Verdict::Refuse(REFUSAL)))
@@ -195,12 +195,12 @@ async fn setup_still_pending_at_a_stop_never_asks_the_decision() {
     assert_eq!(invoked.load(Ordering::SeqCst), 0, "asked during setup");
 }
 
-/// A cancellation that becomes ready after the gate's read still ends the
-/// exchange in that poll. The cancellation future here sets the gate's flag
-/// as it is polled and is ready at once, as a token cancelled on another
-/// thread between the two reads would be.
+/// A cancellation that arrives while the stop sources are polled still ends
+/// the exchange in that poll, because the gate is read after them. The
+/// cancellation future here sets the gate's flag as it is polled, as a token
+/// cancelled on another thread at that moment would.
 #[tokio::test(start_paused = true)]
-async fn a_cancellation_ready_after_the_gate_read_ends_the_exchange_in_that_poll() {
+async fn a_cancellation_arriving_while_the_stops_are_polled_ends_that_poll() {
     let cancel = AtomicBool::new(false);
     let gate = gate(&cancel);
     let (connection, peer) = idle().await;
@@ -221,9 +221,52 @@ async fn a_cancellation_ready_after_the_gate_read_ends_the_exchange_in_that_poll
     );
     tokio::pin!(exchange);
     let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
-        panic!("a cancellation ready after the gate's read was discarded");
+        panic!("a cancellation arriving while the stops were polled was missed");
     };
     assert_eq!(outcome.label(), "undecided.cancelled", "{outcome:?}");
+    assert!(
+        written(peer).await.is_empty(),
+        "an undecided exchange wrote"
+    );
+}
+
+/// The deadline wakes an exchange parked on a decision that registers no
+/// waker: the decision phase polls the timer so that it holds the exchange's
+/// current waker. The exchange is polled with a counting waker here.
+#[tokio::test(start_paused = true)]
+async fn the_deadline_wakes_an_exchange_parked_on_a_silent_decision() {
+    let cancel = AtomicBool::new(false);
+    let gate = gate(&cancel);
+    let (connection, peer) = idle().await;
+    let timer = sleep_until(gate.deadline);
+    let cancelled = cancellation(&cancel);
+    tokio::pin!(timer, cancelled);
+    let exchange = decide_on(
+        connection,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        |_| ((), pending::<Choice>()),
+    );
+    tokio::pin!(exchange);
+    let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(exchange.as_mut().poll(&mut cx).is_pending(), "too soon");
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "woken before the deadline"
+    );
+    advance(BUDGET).await;
+    let woken = wakes.0.load(Ordering::SeqCst);
+    assert!(woken > 0, "the deadline did not wake the parked exchange");
+    let Poll::Ready(outcome) = exchange.as_mut().poll(&mut cx) else {
+        panic!("the deadline did not end the exchange");
+    };
+    assert_eq!(outcome.label(), "undecided.deadline", "{outcome:?}");
     assert!(
         written(peer).await.is_empty(),
         "an undecided exchange wrote"

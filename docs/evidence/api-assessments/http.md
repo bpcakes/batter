@@ -1175,8 +1175,11 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
    after the handoff, or as it returns without one or is dropped, so neither
    the scope's nor the decision future's cleanup runs between the verdict and
    the handoff. Every exit ends the scope before destroying the decision
-   future, so a destructor that waits on the child cannot wait on its own
-   teardown. The private phase (`Asked`) and connection driver (`Driver`)
+   future, so the destructor of that future, or of state it still holds, can
+   wait on the child without waiting on its own teardown. Cleanup the decision
+   runs inside its own final poll, such as locals an async block drops as it
+   returns, runs while the scope is live; the exchange can only order what it
+   destroys. The private phase (`Asked`) and connection driver (`Driver`)
    are explicit enums; the driver replaced an `Option<Pin<&mut D>>`.
 4. The decision is polled only inside the exchange future, and no escape hatch
    exposes the connection between setup and handoff. Plain `send` and `send_in`
@@ -1228,7 +1231,12 @@ scope-first binding, the queue-before-cleanup order or a cancellation that
 becomes ready after the gate's read each failed a test. The next review found
 that the first deferral also skipped a decision ready at a stop; it now yields
 only while the gate is open, and restoring the early return fails the
-spent-budget same-poll test for both stops and both verdicts.
+spent-budget same-poll test for both stops and both verdicts. The second
+terminal review found the same budget gap in the setup wait and between the
+gate read and the timer; the decided path now reads its stops directly before
+every setup poll and after polling its stop sources, and each removal fails a
+test. The same limit in `send`, `send_in` and every wait after the handoff is
+documented, since the contract keeps those `send`'s.
 Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
 addition is not a hard cut: `Exchange`, its twelve labels and plain
 `send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built
