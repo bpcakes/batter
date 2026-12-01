@@ -6,6 +6,21 @@ These source checks support current contracts. Each record names the
 version and date actually inspected; it is not a new dependency audit.
 Re-check the resolved dependency before changing an integration.
 
+## Owned frame hand-over, checked 2026-12-01
+
+Checked the resolved registry sources for `batter-9wig.17` and `batter-9wig.18`:
+
+- In bytes 1.12.1, `Bytes::is_unique` reports whether converting to mutable
+  storage can reuse the allocation. It always reports false for custom owners.
+  [Bytes::is_unique](https://docs.rs/bytes/1.12.1/bytes/struct.Bytes.html#method.is_unique).
+- In http 1.5.0, `HeaderValue::from_bytes` validates the slice and copies it
+  into independent storage. The adapter restores the sensitivity flag on the copy.
+  [HeaderValue source](https://docs.rs/http/1.5.0/src/http/header/value.rs.html).
+- In tracing-core 0.1.36, dispatching an event can borrow the thread-local
+  default dispatcher through the subscriber callback. Installing a dispatcher
+  inside that callback attempts a mutable borrow of the same cell.
+  [Dispatcher source](https://docs.rs/tracing-core/0.1.36/src/tracing_core/dispatcher.rs.html).
+
 ## HTTP/1.1 transport ownership, reviewed 2026-09-10
 
 The follow-up harness review checked the [Cargo environment reference](https://doc.rust-lang.org/cargo/reference/environment-variables.html)

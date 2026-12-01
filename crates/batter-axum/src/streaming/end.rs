@@ -44,7 +44,7 @@ impl BodyEnd {
 }
 
 /// The error a library-ended body yields, so the transport truncates the
-/// message. It names the bound and nothing from the application.
+/// message. It carries only the body's outcome.
 #[derive(Debug)]
 pub(super) struct BodyInterrupted(pub(super) BodyEnd);
 

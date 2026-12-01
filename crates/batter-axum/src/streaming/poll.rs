@@ -87,25 +87,8 @@ impl OwnedBody {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    this.bytes = this.bytes.saturating_add(data.len() as u64);
-                }
-                if frame.is_trailers() {
-                    // Trailers are a body's last frame. Hyper destroys the
-                    // body once it has them, but another holder may poll on,
-                    // so the body ends here and never asks the source again.
-                    let end = this.yielded_end();
-                    return Poll::Ready(this.finish_holding(end, frame).map(Ok));
-                }
-                if let Some(wait) = this.wake.take() {
-                    this.application(|| drop(wait));
-                }
-                Poll::Ready(Some(Ok(frame)))
-            }
-            Poll::Ready(Some(Err(error))) => {
-                Poll::Ready(this.finish_holding(BodyEnd::Failed, error).map(Err))
-            }
+            Poll::Ready(Some(Ok(frame))) => this.yield_frame(frame, asked),
+            Poll::Ready(Some(Err(error))) => this.reject(BodyEnd::Failed, error),
             Poll::Ready(None) => {
                 this.finish(this.yielded_end());
                 Poll::Ready(None)

@@ -8,6 +8,53 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- Breaking: An application body error from `AdmittedRequest::into_streaming_response`
+  now ends the body with `response body ended: failed`. Its completion event
+  records `body_outcome="failed"`. The producer has the last opportunity to
+  classify the concrete error. Both owned and borrowed downcasts at the
+  transport lose access to it.
+
+  ```rust
+  // Before, in the transport, with a source that yielded AppError:
+  let inner = err.into_inner().downcast::<axum::Error>()?;
+  let owned = inner.into_inner().downcast::<AppError>()?;
+  record_kind(owned.kind());
+
+  // After, in the producer, before constructing the response body:
+  use futures_util::TryStreamExt;
+  let body = Body::from_stream(source.inspect_err(|err: &AppError| record_kind(err.kind())));
+  ```
+
+- Breaking: The adapter releases its references to application buffers during
+  the poll. A transport retaining a frame used to extend the source buffer's
+  lifetime. Shared and custom-owned data and all trailer values now incur a
+  copy. To hand off a large data allocation without copying it, transfer a
+  uniquely mutable buffer. Keep any application resource that must outlive
+  the poll under explicit application ownership.
+
+  ```rust
+  // Before, this kept the producer's allocation shared at hand-over.
+  let frame = Frame::data(data.clone());
+  // After, move the sole handle to a Vec-backed Bytes allocation.
+  let frame = Frame::data(data);
+  ```
+
+- Breaking: Ready trailers must fit within the remaining frame wait and total
+  body budget, including the time spent preparing trailer values. A source
+  that returned its map in time could previously yield the trailers even
+  after preparation exhausted the budget. The poll now returns an error and
+  the completion event records `body_outcome="idle_timeout"` or
+  `body_outcome="deadline_exceeded"`. Reduce the number or size of trailers,
+  or allow enough time within both bounds. For example, when the idle budget
+  limits a response and a longer wait is acceptable:
+
+  ```rust
+  // Before: the source had 5 ms to produce the trailers.
+  let budget = BodyBudget::new(Duration::from_secs(2), Duration::from_millis(5))?;
+  // After: allow 50 ms for the source and trailer preparation together.
+  let budget = BodyBudget::new(Duration::from_secs(2), Duration::from_millis(50))?;
+  ```
+
 - Add `AdmittedRequest::into_streaming_response`, with `BodyBudget` and
   `BodyScope`, in `batter-axum`: a library-owned lifetime for a response body
   that outlives its handler. The body gets a context that starts from the
@@ -162,10 +209,10 @@ contracts, capability facts and validation history.
   drops its capture, and skipping drops it too. `SkippedCleanup` now says so.
   No type or behavior changes (`batter-9wig.4`).
 - Document what a skipped `batter_sqlx::pool_in` close leaves on the server:
-  sessions dropped with the last pool handle, or at process exit, end when
-  their sockets close, without a Terminate message, and PostgreSQL rolls back
-  open transactions; a surviving handle's pool still closes idle or expired
-  connections gracefully. Source reading against PostgreSQL 18
+  connections dropped with the last handle or at client exit close locally
+  without a Terminate message. PostgreSQL rolls back any still-open transaction
+  when it detects the disconnect. Client exit sets no deadline for backend exit.
+  A surviving handle’s pool still closes idle or expired connections gracefully. Source reading against PostgreSQL 18
   and SQLx 0.9.0, not a live observation (`batter-9wig.5`).
 - Add `ShutdownSignal::abort_deadline` and `RunningComponent::abort_deadline`:
   the stop time plus the supervisor's drain and cancel allowances, `None`

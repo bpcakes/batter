@@ -10,6 +10,7 @@ mod end;
 mod poll;
 mod scope;
 mod start;
+mod yielded;
 
 pub use budget::BodyBudget;
 pub use scope::BodyScope;
@@ -54,7 +55,8 @@ impl AdmittedRequest {
     ///   answer is destroyed like the body, below. A wait starts with the poll
     ///   that first asks for the next frame, so synchronous work the source
     ///   does inside that poll counts; a poll that never returns cannot be
-    ///   ended. An empty data frame is no progress: it does not restart the
+    ///   ended. Preparing the frame for hand-over counts against the same bounds.
+    ///   An empty data frame is no progress: it does not restart the
     ///   idle wait, and a final one ends the message only if destroying it
     ///   and asking the source for its end stayed inside both bounds. Each
     ///   of these ends the body with an error at a poll: the library wakes
@@ -73,7 +75,10 @@ impl AdmittedRequest {
     ///   peer must detect it.
     /// - The body is polled, asked for its end and size, and destroyed under
     ///   the tracing dispatcher current here and inside the request's span, on
-    ///   whichever task the transport uses. The completion event and the
+    ///   whichever task the transport uses. Uniquely mutable data passes through
+    ///   directly. Other data and all trailer values are copied within the frame
+    ///   budget. Classify source errors in the producer. The transport receives
+    ///   `response body ended: failed`. The completion event and the
     ///   request span itself stay with the request's subscriber even if the
     ///   handler switched subscribers before this call: the subscriber that
     ///   owns the span the request's observer published, which is its

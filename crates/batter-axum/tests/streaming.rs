@@ -40,4 +40,5 @@ mod streaming {
     mod subscribers;
     mod support;
     mod unwinding;
+    mod yielded;
 }

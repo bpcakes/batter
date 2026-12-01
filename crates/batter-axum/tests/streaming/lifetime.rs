@@ -207,7 +207,10 @@ fn a_stream_error_reaches_the_transport_and_is_observed_as_failed() {
     });
     assert_eq!(
         outcome,
-        ("partial".to_owned(), Some("source failed".to_owned()))
+        (
+            "partial".to_owned(),
+            Some("response body ended: failed".to_owned())
+        )
     );
     let event = assert_finished(&capture, "WARN", "failed");
     assert!(event.contains("bytes=7"), "{event}");

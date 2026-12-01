@@ -52,6 +52,11 @@ Windows support and non-Unix fallbacks are out of scope.
   `src/streaming/end.rs` the outcome labels, the wait of a pending body
   (its timer and cancellation wait, which hold the polling task's waker)
   and the unwind-safe ending guard.
+  `src/streaming/yielded.rs` passes uniquely mutable data through and copies
+  other data and trailer values into transport-owned storage. Release the
+  original handles under the hand-over dispatcher. Map a source error to the
+  adapter's fixed failure after protected destruction. Check the original
+  frame wait and body context between trailer values and before acceptance.
   `src/streaming/start.rs` owns the private per-request
   `BodyStart` (the `OperationContinuation` and the request method) and the
   rule for the length a built response declares.

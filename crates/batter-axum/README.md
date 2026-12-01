@@ -361,6 +361,13 @@ destroying an empty frame it yielded, which Hyper never sees, a body whose
 answer to Hyper's or the library's question about its end or size panicked,
 or a handler that panicked after handing the body over) at WARN.
 
+A transport can retain a data slice, clone a trailer or log a body error under
+its own tracing subscriber. Uniquely mutable data keeps its allocation. The
+adapter copies other data and all trailer values within the original frame
+wait and checks the bounds between trailer values. Classify source errors
+inside the producer while their concrete types are available. The transport
+receives `response body ended: failed`.
+
 The outcome follows from three things only: the length the response your
 builder returns declares, read once at the hand-over; the bytes the source has
 yielded, to whoever polled the body; and how the body ended. The declared

@@ -1823,13 +1823,14 @@ start native minimum-connection maintenance during construction; constructor
 panics and runtime death remain native limits. Dependent work must be joined and
 checked-out connections released before successful cleanup can be expected.
 When cleanup is skipped, the registered close is not awaited: the finalizer's
-pool handle is dropped, which closes nothing while another handle exists. A
-session whose connection is dropped with the last handle, or at process exit,
-ends when its socket closes, without a Terminate message, and PostgreSQL rolls
-back an open transaction; a statement already running outside a transaction
-block may still commit. Handles kept by surviving tasks keep their sessions for
-as long as those tasks live, and their pool's maintenance still closes idle or
-expired connections gracefully, with Terminate.
+pool handle is dropped, which closes nothing while another handle exists.
+Dropping a connection with the last handle or exiting the process closes
+the client socket without a Terminate message. PostgreSQL rolls back
+any still-open transaction when it detects the disconnect. Client exit sets no
+deadline for lock release or backend exit. A running statement outside a
+transaction block may still commit. A surviving task can keep its pool handle
+and sessions open. Pool maintenance can still close idle or expired connections
+gracefully with Terminate.
 This follows from the PostgreSQL 18 protocol text and the resolved SQLx source
 ([references](references.md#postgresql-execution-managed-objects-and-verification));
 it is unverified against a live server.
@@ -2755,7 +2756,16 @@ stream through `BodyScope::shutdown`.
 The body is polled, and asked for its end and size, under the tracing
 dispatcher current when the handler handed it over and inside the request's
 span context, whichever task asks. The application's body is also destroyed
-under it. The completion event and the release of that span happen under the
+under it. Uniquely mutable data passes through with its allocation intact.
+The adapter copies other data and all trailer values and releases its original
+handles under the hand-over dispatcher. The transport can retain, clone or
+drop the returned values inside a tracing callback. Frame preparation counts
+against the current idle and total bounds. The adapter checks for interruption
+between trailer values and before acceptance. A single value's scan and copy
+are synchronous. Classify application errors in the producer. A source
+failure reaches the transport as `response body ended: failed`, with the
+application error already released.
+The completion event and the release of the request span happen under the
 request's dispatcher: the one that owns the span the request's observer
 published, which the span itself names, so the two can never belong to
 different subscribers. That span is the observer's `batter.http` span or,

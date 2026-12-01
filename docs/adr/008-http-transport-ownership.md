@@ -266,3 +266,20 @@ The feature was unreleased, so no published contract changed. Executable
 evidence: `tests/streaming/sockets/undeclared.rs`,
 `tests/streaming/endings.rs` and `tests/streaming/subscribers.rs` in
 `batter-axum`.
+
+### Transport ownership of yielded body values (2026-12-01)
+
+A transport may release its last data slice, trailer clone or stream error
+inside a tracing subscriber callback. That callback can already hold a borrow
+of the current dispatcher. Reinstalling the producer's dispatcher from a
+destructor then panics, even when both subscribers and the destructor behave
+normally. Deferring destruction to a worker would make release timing and
+worker shutdown part of the consumer contract.
+
+The adapter settles its references to application values during the poll.
+It passes uniquely mutable data through, copies other data and all trailer
+values, and maps source errors to a fixed body failure. Classifying the
+original error belongs with the producer. Copies consume the existing frame
+and total budgets. Trailer preparation checks between values. The cross-
+subscriber tests in `tests/streaming/yielded.rs` exercise retention, error
+formatting and final release inside a borrowed dispatcher.
