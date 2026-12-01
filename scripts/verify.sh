@@ -40,8 +40,9 @@ cargo clippy -p runlimit-core -p runlimit-memory -p runlimit-postgres -p runlimi
 cargo clippy -p batter-runlimit --all-targets --no-default-features --features memory,postgres --locked -- -D warnings -D clippy::mod_module_files
 # The reference package's default build excludes its opt-in metrics exporter.
 cargo clippy -p batter-example-reference-service --all-targets --locked -- -D warnings -D clippy::mod_module_files
-for part in workspace no-default-features doctests consumers runlimit scripts; do
-  python3 scripts/test_matrix.py "$part"
-done
+python3 scripts/test_matrix.py workspace
+python3 scripts/test_matrix.py no-default-features
+python3 scripts/test_matrix.py doctests consumers runlimit
+python3 scripts/test_matrix.py scripts
 RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --workspace --all-features --no-deps --locked
 python3 scripts/check_http_smokes.py

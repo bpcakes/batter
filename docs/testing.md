@@ -50,6 +50,23 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 Use a focused part while developing; it does not replace a required complete run.
 
+On local runs, the workspace and minimal-core suites first build their full Cargo
+selection, then run the resulting test targets in parallel through Cargo. The
+default is one Cargo process per two available CPUs, up to four. Each process
+runs whole test executables, so native PostgreSQL tests in an executable still
+share their process-owned container. The build, every shard and its sibling
+commands finish before the next batch starts.
+
+Use `python3 scripts/test_matrix.py workspace --jobs 2` to limit concurrency
+on a busy host. With `--jobs 1`, Cargo builds and runs the original selection
+in a single invocation. The same option applies to `no-default-features`.
+
+Full verification also runs `python3 scripts/test_matrix.py doctests consumers runlimit`.
+This pairs the archive build with isolated feature checks, and workspace
+doctests with the external single-dependency consumer. The two Docker consumers
+run in separate batches. Adding `--jobs 1` runs the three focused parts in
+order. Each part can still be run on its own.
+
 | Matrix part | Scope |
 | --- | --- |
 | `workspace` | All-feature workspace tests, reference-runner controls, hostile configuration and optimized adapter future-size tests. |
@@ -196,6 +213,11 @@ Blocking polls run in subprocesses owned by an external watchdog. The private
 evidence while bounding the parent test. Linux-only orphan/reaping cases do not
 establish macOS behavior. Process kill is not evidence of application finalization
 or general task preemption.
+
+The Axum stall controls start their kill deadline from the child's observed
+stall marker. In the HTTP lifetime observation tests, deliberately missing
+events advance Tokio to the phase deadline after the real HTTP exchange or
+shutdown report. The parent still checks the child's exit and captured evidence.
 
 ## Browser credential transport
 
@@ -390,6 +412,17 @@ checks reject duplicate/remote foundation sources and reversed ownership;
 native PostgreSQL tests retain their own Docker support. See
 [native package guidance](../runledger/AGENTS.md).
 
+In a process-owned container, `setup_ephemeral_pool` applies the bundled
+migrations once, closes the template to connections, and creates a separate
+PostgreSQL database from it for every test. Each test owns its pool and database
+teardown. An external admin URL runs the migrations directly in each new
+database. The unmigrated and untracked fixtures start from the cluster default.
+
+The busy-writer index repair test holds a real PostgreSQL writer lock and
+observes distinct rollbacks on the repair session. It advances the Tokio retry
+clock between observations and verifies the native lock error, preserved index
+and migration history, and recovery after the writer releases its lock.
+
 ## Runledger standalone sources and cache maintenance
 
 [check_runledger_consumer.py](../scripts/check_runledger_consumer.py) builds an
@@ -404,7 +437,7 @@ Graph and tool controls run in the ordinary matrix.
 builds the [external sources](../consumers/README.md) from temporary manifests
 declaring only `batter`. It checks feature reachability, native type identity and
 protected composition. The consumer owns a disposable PostgreSQL container and
-runs in its own matrix batch. This is executable adoption evidence, not a
+runs alongside doctests during full verification. This is executable adoption evidence, not a
 population-wide agent-usability result.
 
 ## Native Runlimit workspace verification

@@ -9,6 +9,29 @@ use std::{
 };
 use tokio::sync::Notify;
 
+// Poll the real wait first so it can observe an early result or register its
+// diagnostics. Jump only to the owner's existing deadline. A missing timeout
+// must still hang and fail the external watchdog.
+pub async fn wait_on_test_clock<F: Future>(deadline: tokio::time::Instant, wait: F) -> F::Output {
+    struct Resume;
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            tokio::time::resume();
+        }
+    }
+    let advance = async {
+        tokio::time::pause();
+        let _resume = Resume;
+        tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+    };
+    tokio::pin!(wait);
+    tokio::select! {
+        biased;
+        result = &mut wait => result,
+        () = advance => wait.await,
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Events(Arc<(EventLog, Notify, Mutex<Vec<String>>)>);
 impl Events {
