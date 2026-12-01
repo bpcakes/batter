@@ -37,6 +37,7 @@ have been removed; Git retains their history.
 
 ## Native Runledger and Runlimit integration
 
+- [PostgreSQL 18 fixture databases (2026-12-01)](references/native-runtime.md#postgresql-18-fixture-databases-2026-12-01)
 - [Scheduler hint statement bound (2026-11-10)](references/native-runtime.md#scheduler-hint-statement-bound-2026-11-10)
 - <a id="native-postgresql-docker-dependency-removal-reviewed-2026-11-06"></a>[Native PostgreSQL Docker dependency removal: reviewed 2026-11-06](references/native-runtime.md#native-postgresql-docker-dependency-removal-reviewed-2026-11-06)
 - <a id="runledger-claim-write-batching-2026-10-14"></a>[Runledger claim-write batching (2026-10-14)](references/native-runtime.md#runledger-claim-write-batching-2026-10-14)
@@ -90,6 +91,7 @@ have been removed; Git retains their history.
 
 ## Build, verification and repository tooling
 
+- [Cargo test target selection, 2026-12-01](references/tooling.md#cargo-test-target-selection-2026-12-01)
 - <a id="cargo-test-artifacts-and-profiles-2026-09-24"></a>[Cargo test artifacts and profiles, 2026-09-24](references/tooling.md#cargo-test-artifacts-and-profiles-2026-09-24)
 - <a id="rust-minimum-toolchain-reviewed-2026-11-02"></a>[Rust minimum toolchain: reviewed 2026-11-02](references/tooling.md#rust-minimum-toolchain-reviewed-2026-11-02)
 - <a id="github-actions-ci-scope-selection-reviewed-2026-11-02"></a>[GitHub Actions CI scope selection: reviewed 2026-11-02](references/tooling.md#github-actions-ci-scope-selection-reviewed-2026-11-02)

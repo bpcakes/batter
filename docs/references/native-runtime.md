@@ -6,6 +6,14 @@ These source checks support current contracts. Each record names the
 version and date actually inspected; it is not a new dependency audit.
 Re-check the resolved dependency before changing an integration.
 
+## PostgreSQL 18 fixture databases (2026-12-01)
+
+PostgreSQL copies the source database's contents during `CREATE DATABASE ... TEMPLATE`.
+The native fixture closes its migration pool and disables new connections to
+the source before permitting copies. Database-level grants and settings require
+separate handling if a migration introduces them. [CREATE DATABASE](https://www.postgresql.org/docs/18/sql-createdatabase.html)
+and [template databases](https://www.postgresql.org/docs/18/manage-ag-templatedbs.html).
+
 ## Native PostgreSQL Docker dependency removal: reviewed 2026-11-06
 
 For `batter-z6nw` (external X286), Cargo initially resolved Testcontainers 0.28.0
