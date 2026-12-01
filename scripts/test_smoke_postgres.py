@@ -52,30 +52,34 @@ while True:
 
 
 class ExplicitDatabaseUrl(unittest.TestCase):
-    def test_examples_reject_hostaddr_before_dialing(self):
+    def test_examples_refuse_invalid_targets_before_dialing(self):
         programs = [
-            (["-p", "batter", "--features", "sqlx", "--example", "owned_pool"], "unset PGHOSTADDR"),
-            (["-p", "batter", "--features", "sqlx", "--example", "verification"], "unset PGHOSTADDR"),
-            (["-p", "batter-example-postgres-lifecycle", "--bin", "postgres_lifecycle"], "Error: process failed"),
+            ["-p", "batter", "--features", "sqlx", "--example", "owned_pool"],
+            ["-p", "batter", "--features", "sqlx", "--example", "verification"],
+            ["-p", "batter-example-postgres-lifecycle", "--bin", "postgres_lifecycle"],
         ]
-        for selector, diagnostic in programs:
-            with self.subTest(program=selector[-1]), socket.socket() as decoy:
-                decoy.bind(("127.0.0.1", 0))
-                decoy.listen()
-                decoy.setblocking(False)
-                port = decoy.getsockname()[1]
-                env = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("PG", "BATTER_VERIFY_"))}
-                env.update(DATABASE_URL=f"postgres://probe@127.0.0.2:{port}/probe",
-                           PGHOSTADDR="127.0.0.1", BATTER_VERIFY_REQUIRED_VERSION="1",
-                           BATTER_VERIFY_REQUIRED_CHECKSUM_HEX="00")
-                result = subprocess.run(["cargo", "run", "--quiet", "--locked", *selector],
-                                        cwd=Path(__file__).resolve().parents[1], env=env,
-                                        capture_output=True, timeout=180, check=False)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(diagnostic.encode(), result.stderr)
-                with self.assertRaises(BlockingIOError):
-                    decoy.accept()
+        for selector in programs:
+            for url, overrides, reason in [
+                    ("postgres://probe@127.0.0.2:{port}/probe", {"PGHOSTADDR": "127.0.0.1"}, "unset PGHOSTADDR"),
+                    ("postgres://127.0.0.1:{port}/", {"PGUSER": "other_database"}, "unset PGUSER"),
+                    ("http://probe@127.0.0.1:{port}/probe", {}, "invalid PostgreSQL connection URL")]:
+                with self.subTest(program=selector[-1], reason=reason), socket.socket() as decoy:
+                    decoy.bind(("127.0.0.1", 0))
+                    decoy.listen()
+                    decoy.setblocking(False)
+                    port = decoy.getsockname()[1]
+                    env = {key: value for key, value in os.environ.items()
+                           if not key.startswith(("PG", "BATTER_VERIFY_"))}
+                    env.update(DATABASE_URL=url.format(port=port), BATTER_VERIFY_REQUIRED_VERSION="1",
+                               BATTER_VERIFY_REQUIRED_CHECKSUM_HEX="00", **overrides)
+                    result = subprocess.run(["cargo", "run", "--quiet", "--locked", *selector],
+                                            cwd=Path(__file__).resolve().parents[1], env=env,
+                                            capture_output=True, timeout=180, check=False)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    diagnostic = "Error: process failed" if selector[-1] == "postgres_lifecycle" else reason
+                    self.assertIn(diagnostic.encode(), result.stderr)
+                    with self.assertRaises(BlockingIOError):
+                        decoy.accept()
 
 
 class ExitEvidence(unittest.TestCase):

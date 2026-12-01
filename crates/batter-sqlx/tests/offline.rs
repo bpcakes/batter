@@ -15,6 +15,29 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{error::Error, time::Duration};
 
 #[test]
+fn explicit_urls_admit_both_postgres_schemes_and_preserve_unix_sockets() {
+    use batter_sqlx::low_level::explicit_connect_options;
+    for scheme in ["postgres", "postgresql"] {
+        let options =
+            explicit_connect_options(&format!("{scheme}://owner@%2Ftmp/fixture")).unwrap();
+        assert_eq!(options.get_database(), Some("fixture"));
+        assert_eq!(
+            options.get_socket().unwrap().as_path(),
+            std::path::Path::new("/tmp")
+        );
+    }
+    for input in [
+        "http://owner:secret@localhost/fixture",
+        "postgres:fixture",
+        "postgres:/fixture",
+    ] {
+        let error = explicit_connect_options(input).unwrap_err();
+        assert!(matches!(error, sqlx::Error::Configuration(_)));
+        assert!(!error.to_string().contains("secret"));
+    }
+}
+
+#[test]
 fn diagnostics_hide_contents_and_keep_the_native_cause() {
     let error = SqlxFailure::from(sqlx::Error::Protocol("secret-protocol-marker".into()));
     assert_eq!(error.class(), FailureClass::Transport);

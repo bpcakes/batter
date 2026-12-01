@@ -11,7 +11,7 @@
 
 use std::{path::PathBuf, str::FromStr, sync::Arc};
 
-use postgres_test_harness::{DatabaseLease, PostgresHarness};
+use postgres_test_harness::{AdminDatabaseUrl, DatabaseLease, PostgresHarness};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio_postgres::config::{
     ChannelBinding, Host, LoadBalanceHosts, SslMode, SslNegotiation, TargetSessionAttrs,
@@ -106,7 +106,7 @@ pub(super) struct SuiteEndpoint(Result<Arc<HarnessEndpoint>, UnsupportedHarnessE
 /// plaintext and a single declared login. DNS failover between connections
 /// is outside this contract. Debug output omits the URL and password.
 pub struct FixtureEndpoint {
-    url: url::Url,
+    url: AdminDatabaseUrl,
     endpoint: Arc<HarnessEndpoint>,
 }
 
@@ -114,8 +114,8 @@ impl FixtureEndpoint {
     /// Validate the same normalized URL representation that the native harness
     /// will receive. See [`super::FixtureSuite::provision`] for a full example.
     pub fn parse(input: &str) -> Result<Self, UnsupportedHarnessEndpoint> {
-        let url = url::Url::parse(input).map_err(|_| UnsupportedHarnessEndpoint {
-            reason: HarnessEndpointReason::Unparseable,
+        let url = AdminDatabaseUrl::parse(input).map_err(|_| UnsupportedHarnessEndpoint {
+            reason: HarnessEndpointReason::InvalidAdminUrl,
         })?;
         let endpoint = Arc::new(HarnessEndpoint::parse(url.as_str())?);
         Ok(Self { url, endpoint })
@@ -125,7 +125,10 @@ impl FixtureEndpoint {
         Environment::process()
             .check()
             .map_err(super::FixtureError::Endpoint)?;
-        Ok((self.url.into(), SuiteEndpoint(Ok(self.endpoint))))
+        Ok((
+            self.url.as_str().to_owned(),
+            SuiteEndpoint(Ok(self.endpoint)),
+        ))
     }
 }
 

@@ -7,15 +7,18 @@
 use crate::{PgProfiledPool, PgSessionProfile};
 use batter_core::{RegistrationError, cleanup::CleanupSlot, lifecycle::Supervisor};
 use sqlx::{
-    PgPool,
+    ConnectOptions, Database, PgPool, Postgres,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
 pub use crate::atomic::PgAtomicTransaction;
 
 /// Parse an explicit PostgreSQL URL for a standalone tool or live test.
+/// Accepts hierarchical `postgres://` and `postgresql://` URLs.
 /// Refuses ambient host, host address, port and database overrides, even
-/// when empty. Authentication and other SQLx settings retain native semantics.
+/// when empty. If neither a database nor a username is supplied, PostgreSQL
+/// defaults the database to the login, so an ambient `PGUSER` is refused there
+/// too. Other authentication and SQLx settings retain native semantics.
 /// The caller owns the resulting options and every connection it opens.
 /// Both refusal and parse errors omit the supplied URL.
 ///
@@ -37,8 +40,22 @@ pub fn explicit_connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Err
             .into(),
         ));
     }
-    url.parse()
-        .map_err(|_| sqlx::Error::Configuration("invalid PostgreSQL connection URL".into()))
+    let invalid = || sqlx::Error::Configuration("invalid PostgreSQL connection URL".into());
+    let url = url::Url::parse(url).map_err(|_| invalid())?;
+    if !url.has_authority() || !Postgres::URL_SCHEMES.contains(&url.scheme()) {
+        return Err(invalid());
+    }
+    let options = PgConnectOptions::from_url(&url).map_err(|_| invalid())?;
+    if options.get_database().is_none_or(str::is_empty)
+        && url.username().is_empty()
+        && !url.query_pairs().any(|(key, _)| key == "user")
+        && crate::environment::first_variable(|name| name == b"PGUSER").is_some()
+    {
+        return Err(sqlx::Error::Configuration(
+            "unset PGUSER or name the database or login in the PostgreSQL URL".into(),
+        ));
+    }
+    Ok(options)
 }
 
 /// Connect a caller-owned profiled pool, probing configuration directly.

@@ -5,6 +5,23 @@ use batter_sqlx::test_support::{ConnectionPlan, MigrationBundle, MigrationInput,
 use sqlx::postgres::PgPoolOptions;
 
 #[test]
+fn provisioner_url_shape_is_required_at_fixture_endpoint_construction() {
+    use batter_sqlx::test_support::{FixtureEndpoint, HarnessEndpointReason};
+    for input in [
+        "postgres://owner@localhost",
+        "postgres://owner@localhost/",
+        "postgresql:///postgres?host=localhost&user=owner",
+        "https://owner@localhost/postgres",
+    ] {
+        assert_eq!(
+            FixtureEndpoint::parse(input).unwrap_err().reason(),
+            HarnessEndpointReason::InvalidAdminUrl
+        );
+    }
+    assert!(FixtureEndpoint::parse("postgresql://owner@%2Ftmp/postgres").is_ok());
+}
+
+#[test]
 fn budgets_include_standalone_capacity_and_reject_overflow() {
     let plan = ConnectionPlan::new(
         vec![

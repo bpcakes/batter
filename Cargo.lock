@@ -2457,7 +2457,7 @@ dependencies = [
 [[package]]
 name = "postgres-test-harness"
 version = "0.2.0"
-source = "git+https://github.com/bpcakes/postgres-test-harness.git?rev=1aaf012063f5fed09ee7200b57478cc513bfd608#1aaf012063f5fed09ee7200b57478cc513bfd608"
+source = "git+https://github.com/bpcakes/postgres-test-harness.git?rev=5347b9088b80924181988f9c1c12542ff2132df9#5347b9088b80924181988f9c1c12542ff2132df9"
 dependencies = [
  "sha2",
  "thiserror",
@@ -2969,6 +2969,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]

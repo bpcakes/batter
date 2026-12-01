@@ -6,30 +6,51 @@ pub fn assert_refused(test: &str, url_variable: &str) {
     listener
         .set_nonblocking(true)
         .expect("configure nonblocking listener");
-    let output = Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--ignored", "--exact", test])
-        .env(
-            url_variable,
-            format!("postgresql://fixture@127.0.0.2:{port}/runlimit_test"),
-        )
-        .env("PGHOSTADDR", "127.0.0.1")
-        .output()
-        .expect("launch PGHOSTADDR refusal probe");
-    assert!(
-        !output.status.success(),
-        "live test must fail when PGHOSTADDR is exported"
-    );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        combined.contains("unset PGHOSTADDR"),
-        "expected PGHOSTADDR refusal, got:\n{combined}"
-    );
-    assert!(
-        matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
-        "live fixture must refuse PGHOSTADDR before opening any pool"
-    );
+    for (url, override_setting, reason) in [
+        (
+            format!("postgresql://fixture@127.0.0.2:{port}/probe"),
+            Some(("PGHOSTADDR", "127.0.0.1")),
+            "unset PGHOSTADDR".to_owned(),
+        ),
+        (
+            format!("postgres://127.0.0.1:{port}/"),
+            Some(("PGUSER", "other_database")),
+            "unset PGUSER".to_owned(),
+        ),
+        (
+            format!("http://fixture@127.0.0.1:{port}/probe"),
+            None,
+            format!("invalid {url_variable}"),
+        ),
+    ] {
+        let mut command = Command::new(std::env::current_exe().expect("test binary"));
+        for name in ["PGHOSTADDR", "PGHOST", "PGPORT", "PGDATABASE", "PGUSER"] {
+            command.env_remove(name);
+        }
+        if let Some((name, value)) = override_setting {
+            command.env(name, value);
+        }
+        let output = command
+            .args(["--ignored", "--exact", test])
+            .env(url_variable, url)
+            .output()
+            .expect("launch live fixture refusal probe");
+        assert!(
+            !output.status.success(),
+            "live fixture accepted a refused target"
+        );
+        let diagnostics = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            diagnostics.contains(&reason),
+            "expected {reason}, got {diagnostics}"
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+            "live fixture must refuse the target before opening any pool"
+        );
+    }
 }

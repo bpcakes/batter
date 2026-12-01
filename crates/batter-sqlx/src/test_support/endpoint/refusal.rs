@@ -70,6 +70,9 @@ pub enum HarnessEndpointReason {
     /// tokio-postgres client reads none; put every setting in the harness
     /// admin URL instead.
     AmbientEnvironment,
+    /// Native harness admission requires a PostgreSQL URL with an authority host
+    /// and a non-empty administrative database path, such as `postgres://owner@localhost/postgres`.
+    InvalidAdminUrl,
     /// tokio-postgres could not parse the admin URL.
     Unparseable,
     /// The admin URL names several hosts.
@@ -127,6 +130,7 @@ impl fmt::Display for UnsupportedHarnessEndpoint {
             HarnessEndpointReason::AmbientEnvironment => {
                 "a PG* client environment variable is set; put every fixture setting in the admin URL"
             }
+            HarnessEndpointReason::InvalidAdminUrl => "the harness requires a PostgreSQL URL with a host and database path",
             HarnessEndpointReason::Unparseable => "the fixture admin URL could not be parsed",
             HarnessEndpointReason::MultipleHosts => "the fixture admin URL names several hosts",
             HarnessEndpointReason::MissingHost => "the fixture admin URL names no host",
