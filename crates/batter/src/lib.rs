@@ -18,7 +18,7 @@
 //! drivers retain registered cleanup independently of borrowed waiters. A
 //! command's signal listeners live only while its work can be cancelled; Tokio
 //! never restores the replaced disposition. Direct `CleanupStack::close` driving
-//! remains caller-owned. See `docs/guarantees.md`.
+//! remains caller-owned.
 //!
 //! # Choosing between supported paths
 //!

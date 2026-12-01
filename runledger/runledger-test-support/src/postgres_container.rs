@@ -20,7 +20,12 @@ static SHARED_POSTGRES: tokio::sync::OnceCell<SharedPostgres> = tokio::sync::Onc
 
 struct SharedPostgres {
     admin_url: String,
-    _container: Option<ProcessContainer>,
+    owned: Option<OwnedPostgres>,
+}
+
+struct OwnedPostgres {
+    _container: ProcessContainer,
+    migrated_template: tokio::sync::OnceCell<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -30,14 +35,21 @@ enum PostgresSource {
 }
 
 pub async fn admin_database_url() -> &'static str {
-    shared_admin_database_url().await
+    &shared_postgres().await.admin_url
 }
 
-async fn shared_admin_database_url() -> &'static str {
-    &SHARED_POSTGRES
+pub(super) async fn migrated_template_cell() -> Option<&'static tokio::sync::OnceCell<String>> {
+    shared_postgres()
+        .await
+        .owned
+        .as_ref()
+        .map(|owned| &owned.migrated_template)
+}
+
+async fn shared_postgres() -> &'static SharedPostgres {
+    SHARED_POSTGRES
         .get_or_init(initialize_shared_postgres)
         .await
-        .admin_url
 }
 
 async fn initialize_shared_postgres() -> SharedPostgres {
@@ -74,7 +86,7 @@ async fn initialize_external_postgres(admin_url: String) -> SharedPostgres {
     wait_for_postgres(&admin_url).await;
     SharedPostgres {
         admin_url,
-        _container: None,
+        owned: None,
     }
 }
 
@@ -91,7 +103,10 @@ async fn initialize_owned_postgres(image_ref: &str) -> SharedPostgres {
     wait_for_postgres(&admin_url).await;
     SharedPostgres {
         admin_url,
-        _container: Some(process_container),
+        owned: Some(OwnedPostgres {
+            _container: process_container,
+            migrated_template: tokio::sync::OnceCell::new(),
+        }),
     }
 }
 
@@ -292,10 +307,11 @@ mod tests {
             std::env::var(TEST_PG_IMAGE_ENV).unwrap_or_else(|_| DEFAULT_POSTGRES_IMAGE.to_owned());
         // Initialization proves PostgreSQL 18 and uuidv7 at the selected endpoint.
         let postgres = initialize_owned_postgres(&image_ref).await;
-        let container = postgres
-            ._container
+        let container = &postgres
+            .owned
             .as_ref()
-            .expect("owned PostgreSQL container");
+            .expect("owned PostgreSQL container")
+            ._container;
         let port = resolve_host_port(container.container(), 5432).await;
         let inspection = container
             .container()
@@ -463,6 +479,6 @@ mod tests {
         let cell = OnceCell::<SharedPostgres>::new();
         let initialized = cell.get_or_init(|| initialize_postgres(source)).await;
         assert_eq!(initialized.admin_url, admin_url);
-        assert!(initialized._container.is_none());
+        assert!(initialized.owned.is_none());
     }
 }

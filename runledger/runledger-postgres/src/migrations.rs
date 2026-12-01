@@ -188,6 +188,18 @@ impl fmt::Display for WorkflowJobLinkTriggerDiagnostic {
 /// [`ensure_schema_compatible_after_idempotency_cutover`] for startup checks
 /// during that staged rollout.
 ///
+/// # Claim-generation rollout
+///
+/// Install migration `202611300001` before starting workers that use claim
+/// identities. The status trigger advances the generation even for older
+/// writers. Workers need `SELECT (claim_generation)` on `job_queue`; the
+/// trigger owns updates to that column. For a column-restricted exact-role
+/// deployment, provision the new worker login separately and keep the original
+/// login for older processes and rollback. Drain older workers and reapers
+/// and settle their leases before relying on generation fencing. Rolling code
+/// back with its original role retains the schema and restores the older
+/// worker's lease behavior.
+///
 /// Unlike raw [`MIGRATOR`] execution, this filters shared SQLx history through
 /// Runledger's migration compatibility fence so declared additive migrations
 /// can coexist with older compatible startup code.

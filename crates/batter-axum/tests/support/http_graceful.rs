@@ -10,7 +10,7 @@ pub async fn wait_for_connection(text: impl Fn() -> String) {
     // Axum emits this event immediately before synchronous graceful_shutdown(),
     // with no intervening await. On this runtime, the observing test cannot run
     // until that call returns. The producer/accept-loop events prove less.
-    // Re-check this ordering when changing Axum: see docs/references.md.
+    // Re-check this ordering when upgrading Axum (see ADR-008 and ADR-009).
     assert_eq!(
         tokio::runtime::Handle::current().runtime_flavor(),
         tokio::runtime::RuntimeFlavor::CurrentThread,

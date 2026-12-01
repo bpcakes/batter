@@ -10,7 +10,7 @@
 //! cooperative, not preemption. Supervision owns directly registered tasks,
 //! not tasks secretly spawned by a component. Owned startup, command and service
 //! drivers retain registered cleanup independently of borrowed waiters. Direct
-//! `CleanupStack::close` driving remains caller-owned. See `docs/guarantees.md`.
+//! `CleanupStack::close` driving remains caller-owned.
 //!
 //! ```
 //! use batter_core::operation::OperationContext;

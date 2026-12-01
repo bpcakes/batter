@@ -40,8 +40,7 @@ not bring in SQLx or Axum. Workspace commands select packages explicitly; the
 full matrix still compiles the SQLx executable without claiming PostgreSQL
 execution. Existing lifecycle, HTTP, tracing, and cleanup failure contracts
 must pass after relocation, and the public dispatch seam needs direct tests.
-Publication remains a separate decision. See [Cargo references](../references.md#workspace-packaging-reviewed-2026-09-08)
-for external semantics.
+Publication remains a separate decision.
 
 SQLx amendment, 2026-09-09 (`batter-7r3.2`): add a fourth library, independently
 selected `batter-sqlx`, and retain the native lifecycle executable as its runnable

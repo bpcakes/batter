@@ -99,8 +99,6 @@ could not see the later synchronous handoff to hyper's connection, or prevent
 a spawned connection driver writing after the exchange task stalled. No replay
 or redirect restriction closed that same-request timing gap. This is a library
 design gap under ADR-010, corrected by `batter-u387` at the user's request.
-The corrected ownership model's upstream evidence is recorded in
-[references](../references.md#owned-outbound-http1-connections-2026-11-04).
 
 ## Decision
 
@@ -194,13 +192,9 @@ Reserve finalization time separately from RESERVE for durable recording.
 
 The package remains an experimental ADR-014 track-1 extraction. Earlier local
 macOS evidence (`batter-8e8r`) predates this transport replacement. New platform
-and verification claims require executed evidence in `batter-u387`.
-[Guarantees](../guarantees.md#outbound-provider-exchange) and
-[references](../references.md#owned-outbound-http1-connections-2026-11-04) name
-current tests and inspected upstream versions. Fresh-agent adoption remains
+and verification claims require executed evidence in `batter-u387`. Fresh-agent adoption remains
 proposed and unexecuted; two real application roots are still required for
 stable promotion.
-
 
 ### Dial scheduling and capacity assessment (2026-11-11)
 
@@ -212,6 +206,3 @@ promise to try all addresses: a stalled candidate can consume a shorter family
 budget. The other-family race and maximum of two active TCP candidates remain.
 There is no public signature change or hard cut. The library owns scheduling;
 consumers have no new ordering or cleanup obligation (ADR-010 review).
-
-Capacity and storage decisions are recorded in
-[the measured assessment](../evidence/outbound-capacity-2026-11-11.md).

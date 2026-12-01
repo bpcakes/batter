@@ -46,7 +46,18 @@ pub fn delayed_report_budget() -> batter_core::lifecycle::ShutdownBudget {
 pub fn run(name: &str) -> ChildRun {
     assert!(STARTUP + EXERCISE + TEARDOWN + MARGIN < PARENT);
     assert!(PARENT < launch::EMERGENCY_LIMIT);
-    ChildRun::run_with_policy(name, timing::WaitPolicy::ExitAfter(PARENT))
+    let policy = match name {
+        // These children park forever immediately after emitting the marker.
+        // Allow slow launches their full budget, then observe the actual stall.
+        "http-stall" | "stall" => timing::WaitPolicy::AfterEvent {
+            event: "http-runtime-stalled",
+            startup: PARENT,
+            observation: std::time::Duration::from_millis(200),
+        },
+        _ => timing::WaitPolicy::ExitAfter(PARENT),
+    };
+    assert!(policy.maximum_wait() < launch::EMERGENCY_LIMIT);
+    ChildRun::run_with_policy(name, policy)
 }
 
 pub fn success(run: &ChildRun, name: &str) -> Result<(), String> {
