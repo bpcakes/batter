@@ -192,3 +192,6 @@ impl Continuity {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,7 @@
 use super::{
     fixture,
-    support::{Result, bounded, combine},
+    support::{Result, bounded, combine, require},
+    unwound,
     validation::counted,
 };
 use batter_sqlx::{PgSessionProfile, PgSessionTimeouts};
@@ -100,6 +101,52 @@ async fn batched_profiles_preserve_large_declarations_and_statement_count() -> R
         assert_eq!(actual, values);
         Ok(())
     }
+    .await;
+    fixture.finish(body).await
+}
+
+// Every profiled validation runs the observation, so its result must not grow
+// with the declarations beyond one row per setting: the session facts come
+// once, in a header row, and each detail row carries only its setting.
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn profile_observation_returns_its_session_facts_once() -> Result {
+    let fixture = fixture().await?;
+    let body = unwound(async {
+        let mut connection = fixture.pool.acquire().await?;
+        let settings = vec!["search_path", "row_security", "timezone"];
+        let rows = sqlx::query(include_str!("../../src/profile/validation.sql"))
+            .bind(vec!["public"])
+            .bind(vec!["lock_timeout"])
+            .bind(&settings)
+            .fetch_all(&mut *connection)
+            .await?;
+        let (header, details) = rows.split_first().ok_or("no header row")?;
+        require!(
+            details.len() == settings.len(),
+            "one detail row per declared setting"
+        )?;
+        require!(
+            header.try_get::<Option<String>, _>("path")?.is_some()
+                && header
+                    .try_get::<Option<i64>, _>("setting_position")?
+                    .is_none(),
+            "the header carries the facts and no setting"
+        )?;
+        for (index, row) in details.iter().enumerate() {
+            require!(
+                row.try_get::<Option<String>, _>("path")?.is_none()
+                    && row.try_get::<Option<Vec<bool>>, _>("schemas")?.is_none()
+                    && row.try_get::<Option<Vec<i64>>, _>("timeouts")?.is_none(),
+                "a detail row repeats no session fact"
+            )?;
+            require!(
+                row.try_get::<i64, _>("setting_position")? == i64::try_from(index + 1)?,
+                "detail rows follow the declaration order"
+            )?;
+        }
+        Ok(())
+    })
     .await;
     fixture.finish(body).await
 }

@@ -1,14 +1,17 @@
 //! Rerun rules that depend on what the body returns and on the budget when
 //! the first attempt's outcome is decided.
 use super::commit_submission::end_session;
-use super::rerun::{Case, count, insert, with_case};
+use super::rerun::{Case, attempt, count, insert, with_case};
 use super::*;
 use batter_core::operation::{OperationError, OperationOwner};
 use batter_sqlx::{
     PgAtomicError, PgRerunAuthorization, PgRerunOutcome, PgScopeError, PgScopeFailure,
     run_atomic_profiled_rerun_in,
 };
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 // A business rejection decided inside an operation, apart from SQL failures.
 #[derive(Debug)]
@@ -32,33 +35,50 @@ enum Returned {
     AsApplication,
 }
 
-// The first call writes, ends its own session from outside and rejects, so
-// the runner's savepoint recovery fails on a session that no longer answers.
-// Later calls write and succeed.
+// What one attempt of a charge run does after its write.
+#[derive(Clone, Copy)]
+enum Attempt {
+    // Ends its own session from outside and rejects, so the runner's savepoint
+    // recovery fails on a session that no longer answers.
+    LosesAndRejects,
+    // Returns its write.
+    Completes,
+}
+
+// The first attempt loses its session and rejects; the rerun completes. Each
+// run follows this script by its own attempt numbers.
 async fn charge(case: &Case<'_>, returned: Returned) -> PgRerunOutcome<i32, Charge> {
     let Case {
         sessions,
         table,
         calls,
     } = case;
+    let attempts = AtomicUsize::new(0);
     run_atomic_profiled_rerun_in(
         &sessions.database,
         sessions.owner.context(),
         "rerun.charge",
         PgRerunAuthorization::transaction_scoped_body(),
         async |scope| {
-            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            calls.fetch_add(1, Ordering::SeqCst);
+            let (number, action) = attempt(
+                attempts.fetch_add(1, Ordering::SeqCst),
+                Attempt::LosesAndRejects,
+                Attempt::Completes,
+            );
             let charged = scope
                 .application(async |sql| {
-                    let value = insert(sql, table, call).await?;
-                    if call == 1 {
-                        let backend = pid(sql).await?;
-                        end_session(&sessions.observer, backend)
-                            .await
-                            .expect("session ended");
-                        return Err(Charge::Rejected);
+                    let value = insert(sql, table, number).await?;
+                    match action {
+                        Attempt::LosesAndRejects => {
+                            let backend = pid(sql).await?;
+                            end_session(&sessions.observer, backend)
+                                .await
+                                .expect("session ended");
+                            Err(Charge::Rejected)
+                        }
+                        Attempt::Completes => Ok(value),
                     }
-                    Ok(value)
                 })
                 .await;
             match (returned, charged) {

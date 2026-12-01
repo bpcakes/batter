@@ -35,7 +35,7 @@ pub(super) async fn insert(
     Ok(value)
 }
 
-// How a scripted call ends its session before COMMIT.
+// How a scripted attempt ends its session before COMMIT.
 #[derive(Clone, Copy)]
 enum Loss {
     // The body returns Ok; validation before COMMIT fails natively.
@@ -44,37 +44,77 @@ enum Loss {
     BeforeNextOperation,
 }
 
+// What one attempt does after its write.
+#[derive(Clone, Copy)]
+enum Attempt {
+    // Returns its write.
+    Completes,
+    // Ends its own session from outside, as the loss says.
+    Loses(Loss),
+}
+
+// One run's script: its first attempt and the one rerun the runner may make.
+// Each run follows its own script, whatever earlier runs on the case did.
+#[derive(Clone, Copy)]
+struct Script {
+    first: Attempt,
+    rerun: Attempt,
+}
+
+// The run's attempts, numbered from one; the runner never makes a third.
+pub(super) fn attempt<T: Copy>(index: usize, first: T, rerun: T) -> (usize, T) {
+    match index {
+        0 => (1, first),
+        1 => (2, rerun),
+        more => panic!("the runner made attempt {}", more + 1),
+    }
+}
+
 pub(super) struct Case<'a> {
     pub(super) sessions: &'a Sessions,
     pub(super) table: &'a str,
+    // Every invocation on this case, only to count them.
     pub(super) calls: &'a AtomicUsize,
 }
 
 impl Case<'_> {
-    // Run the rerun runner; `lost` scripts which calls lose their session.
-    async fn run(&self, lost: &[usize], loss: Loss) -> Outcome {
+    // Run the rerun runner once; each attempt writes its own number and then
+    // does what the run's script says.
+    async fn run(&self, script: Script) -> Outcome {
         let Self {
             sessions,
             table,
             calls,
         } = self;
+        let attempts = AtomicUsize::new(0);
         run_atomic_profiled_rerun_in(
             &sessions.database,
             sessions.owner.context(),
             "rerun.case",
             PgRerunAuthorization::transaction_scoped_body(),
             async |scope| {
-                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                calls.fetch_add(1, Ordering::SeqCst);
+                let (number, action) = attempt(
+                    attempts.fetch_add(1, Ordering::SeqCst),
+                    script.first,
+                    script.rerun,
+                );
                 let value = scope
-                    .application(async |sql| insert(sql, table, call).await)
+                    .application(async |sql| insert(sql, table, number).await)
                     .await?;
-                if lost.contains(&call) {
-                    let backend = scope.application(async |sql| pid(sql).await).await?;
-                    end_session(&sessions.observer, backend)
-                        .await
-                        .expect("session ended");
-                    if let Loss::BeforeNextOperation = loss {
-                        scope.application(async |sql| pid(sql).await).await?;
+                match action {
+                    Attempt::Completes => {}
+                    Attempt::Loses(loss) => {
+                        let backend = scope.application(async |sql| pid(sql).await).await?;
+                        end_session(&sessions.observer, backend)
+                            .await
+                            .expect("session ended");
+                        match loss {
+                            Loss::BeforeValidation => {}
+                            Loss::BeforeNextOperation => {
+                                scope.application(async |sql| pid(sql).await).await?;
+                            }
+                        }
                     }
                 }
                 Ok(value)
@@ -122,8 +162,11 @@ async fn rerun_runs_once_after_a_lost_session_and_keeps_first_evidence() -> Resu
             .enumerate()
         {
             let before = case.calls.load(Ordering::SeqCst);
-            let lost = [before + 1];
-            let PgRerunOutcome::Rerun { first, outcome } = case.run(&lost, loss).await else {
+            let script = Script {
+                first: Attempt::Loses(loss),
+                rerun: Attempt::Completes,
+            };
+            let PgRerunOutcome::Rerun { first, outcome } = case.run(script).await else {
                 panic!("a never-submitted first attempt reruns; round {round}");
             };
             assert_eq!(
@@ -131,8 +174,7 @@ async fn rerun_runs_once_after_a_lost_session_and_keeps_first_evidence() -> Resu
                 before + 2,
                 "exactly one rerun"
             );
-            let committed = i32::try_from(before + 2).expect("small call count");
-            assert!(matches!(outcome, Ok(value) if value == committed));
+            assert!(matches!(outcome, Ok(2)), "the rerun's own write");
             match loss {
                 Loss::BeforeValidation => assert!(first.result().is_ok()),
                 Loss::BeforeNextOperation => {
@@ -158,7 +200,13 @@ async fn rerun_runs_once_after_a_lost_session_and_keeps_first_evidence() -> Resu
 async fn rerun_outcome_is_final_after_a_second_lost_session() -> Result {
     let mut fixture = fixture().await?;
     let body = with_case(&mut fixture, "final", async |case| {
-        let outcome = case.run(&[1, 2, 3], Loss::BeforeValidation).await;
+        let lost = Attempt::Loses(Loss::BeforeValidation);
+        let outcome = case
+            .run(Script {
+                first: lost,
+                rerun: lost,
+            })
+            .await;
         assert_eq!(case.calls.load(Ordering::SeqCst), 2, "no third attempt");
         let PgRerunOutcome::Rerun {
             first,

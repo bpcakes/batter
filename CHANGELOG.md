@@ -17,10 +17,11 @@ contracts, capability facts and validation history.
   (provisional result and first loss cause, no public constructor and no
   conversion from uncertainty), unless a continuity probe observed a change.
   After body SQL, a native failure of validation or savepoint recovery is
-  followed by that probe on the same session: a continuity `SELECT`, then as
-  needed `ROLLBACK TO SAVEPOINT` on the runner's own savepoint (to confirm that
-  a savepoint the runner still holds exists, or to make a failed block
-  readable), a second `SELECT` and a `ROLLBACK`, none of which can commit. It
+  followed by that probe on the same session: a continuity `SELECT`; after an
+  original reading while the runner still holds its savepoint, `ROLLBACK TO
+  SAVEPOINT` on it to confirm that it still exists, which ends the probe; after
+  a failed reading, `ROLLBACK TO SAVEPOINT` to make the block readable, a
+  second `SELECT` and, if either fails, a `ROLLBACK`; none of these can commit. It
   leaves the outcome never-submitted only when a continuity reading identifies
   the original transaction by its XID, isolation and access mode, together
   with a successful rollback to the savepoint the runner still held, or when a
@@ -36,12 +37,13 @@ contracts, capability facts and validation history.
   that reached the client first or a transient socket error. Every continuity
   reading and profiled validation runs through the simple-query protocol from
   text naming only `pg_catalog` types, functions and operators, with declared
-  profile names inlined as escape-string literals and each declared setting
-  returned as a scalar column of its own row, so no prepared statement answers
-  for the transaction and no type or operator the body placed in the search
-  path can answer for it or run inside the reading. The profile observation
-  calls no function its bound form did not, so no role needs a new grant, and
-  statement counts are unchanged. Savepoint
+  profile names inlined as escape-string literals, the session facts returned
+  once in a header row and each declared setting as a scalar column of its own
+  detail row, so no prepared statement answers for the transaction and no type
+  or operator the body placed in the search path can answer for it or run
+  inside the reading. The profile observation calls no function its bound form
+  did not, so no role needs a new grant, and statement counts are unchanged; a
+  validation now reads one row per declared setting plus the header. Savepoint
   recovery now ends with that identifying reading inside the same boundary,
   and a failed `RELEASE` of the runner's operation savepoint after a body that
   returned `Ok` is uncertain unless the connection failed. Unless the body
@@ -213,6 +215,20 @@ contracts, capability facts and validation history.
       SubmitError::NotCommitted(evidence) => resubmit_same_key(evidence),
       SubmitError::Uncertain(uncertain) => reconcile(uncertain),
   }
+  ```
+
+  `SubmitError`'s `Debug` now names only the variant, for every variant, so
+  log lines that format it with `{:?}` change without a compile error. A
+  storage failure printed the derived structure, its nested native error
+  included, and now prints exactly `SubmitError::Storage`; read the native
+  cause through the variant's field or `source()` instead:
+
+  ```rust,ignore
+  // Before: the derived Debug, native contents included.
+  tracing::warn!(error = ?error, "submission failed"); // Storage(Sqlx(Database(..)))
+  // After: the variant only; inspect the cause explicitly where it is trusted.
+  tracing::warn!(error = ?error, "submission failed"); // SubmitError::Storage
+  let native = std::error::Error::source(&error);
   ```
 
   On the wire it answers HTTP 503 with code `submission_not_committed` where

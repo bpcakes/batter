@@ -38,10 +38,11 @@ submitted `COMMIT`, with no observed change to the transaction, returns
 `PgAtomicError::CommitNotSubmitted`: an abandoned operation, a native failure
 that ended a scope, or a native failure of the validation before `COMMIT`.
 After body SQL, a native failure of validation or savepoint recovery is first
-followed by a continuity probe of the same session (a `SELECT`; then
-`ROLLBACK TO SAVEPOINT` on the runner's savepoint, to confirm that a savepoint
-the runner still holds exists or to make a failed block readable, a second
-`SELECT` and `ROLLBACK` as needed). It stays never-submitted only when a
+followed by a continuity probe of the same session: a `SELECT`; after an
+original reading while the runner still holds its savepoint, `ROLLBACK TO
+SAVEPOINT` on it to confirm that it still exists, which ends the probe; after a
+failed reading, `ROLLBACK TO SAVEPOINT` to make the block readable and a second
+`SELECT`, then `ROLLBACK` if either fails. It stays never-submitted only when a
 continuity reading identifies the original transaction, together with a
 successful rollback to the savepoint the runner still held, or a probe
 statement fails with an `sqlx::Error::Io` whose kind shows the connection is
@@ -792,7 +793,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 84-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+the exact atomic inventory listed in `scripts/sqlx_live.py`, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases, the Runlimit adapter's
 sixteen attempt-runner cases and thirty-six authority-
 and-protected-verification cases,

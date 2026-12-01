@@ -11,7 +11,7 @@ struct Observation {
     path: String,
     schemas: Vec<bool>,
     timeouts: Vec<Option<i64>>,
-    // One value per returned setting row, in declaration order.
+    // One value per detail row, in declaration order.
     settings: Vec<String>,
     xid: Option<String>,
     isolation: String,
@@ -19,27 +19,31 @@ struct Observation {
 }
 
 impl Observation {
-    // Every row repeats the same session facts and carries one declared
-    // setting; with no declared setting, one row carries none.
+    // The header row carries the session facts and no setting; each detail row
+    // carries one declared setting, at its declared position, and no facts.
     fn from_rows(rows: &[PgRow]) -> Result<Self, sqlx::Error> {
-        let row = rows.first().ok_or(sqlx::Error::RowNotFound)?;
-        let mut settings = Vec::with_capacity(rows.len());
-        for row in rows {
-            if row.try_get::<Option<i64>, _>("setting_position")?.is_some() {
-                settings.push(row.try_get("setting")?);
+        let (header, details) = rows.split_first().ok_or(sqlx::Error::RowNotFound)?;
+        let mut settings = Vec::with_capacity(details.len());
+        for (index, row) in details.iter().enumerate() {
+            let position: i64 = row.try_get("setting_position")?;
+            if usize::try_from(position).ok() != Some(index + 1) {
+                return Err(sqlx::Error::Protocol(
+                    "profile observation rows out of declaration order".into(),
+                ));
             }
+            settings.push(row.try_get("setting")?);
         }
         Ok(Self {
-            login: row.try_get("login")?,
-            role: row.try_get("role")?,
-            can_set_role: row.try_get("can_set_role")?,
-            path: row.try_get("path")?,
-            schemas: row.try_get("schemas")?,
-            timeouts: row.try_get("timeouts")?,
+            login: header.try_get("login")?,
+            role: header.try_get("role")?,
+            can_set_role: header.try_get("can_set_role")?,
+            path: header.try_get("path")?,
+            schemas: header.try_get("schemas")?,
+            timeouts: header.try_get("timeouts")?,
             settings,
-            xid: row.try_get("xid")?,
-            isolation: row.try_get("isolation")?,
-            read_only: row.try_get("read_only")?,
+            xid: header.try_get("xid")?,
+            isolation: header.try_get("isolation")?,
+            read_only: header.try_get("read_only")?,
         })
     }
 }
@@ -133,11 +137,12 @@ impl PgSessionProfile {
 // function and operator is `pg_catalog`-qualified, so neither `search_path`
 // nor `pg_temp` can redirect it; and declared names are inlined as escape-string
 // literals, which no `standard_conforming_strings` setting can reinterpret.
-// Each declared setting comes back as a scalar text column in its own row:
-// text-format arrays could not keep a value spelled `NULL` apart from SQL NULL,
-// and one column per setting would meet the server's target-list limit. It
-// calls only the functions the bound statement it replaces called, so no role
-// needs a new grant.
+// The session facts come back once, in a header row, and each declared setting
+// as a scalar text column of its own detail row: text-format arrays could not
+// keep a value spelled `NULL` apart from SQL NULL, one column per setting would
+// meet the server's target-list limit, and repeating the facts on every row
+// would multiply the result. It calls only the functions the bound statement it
+// replaces called, so no role needs a new grant.
 const OBSERVATION: &str = include_str!("validation.sql");
 
 // The template's bind placeholders, in the order they appear in it.

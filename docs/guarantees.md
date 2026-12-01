@@ -1817,17 +1817,20 @@ the transaction was unchanged); or a native failure of the validation or
 savepoint recovery that follows body SQL, when the runner's probe of the same
 session then identified the original transaction, with the savepoint the
 runner still held, or proved that nothing can answer. The probe runs one
-continuity `SELECT`; if it finds the original transaction while the runner
-still holds its savepoint, it rolls back to that savepoint to confirm that the
-savepoint still exists; if the `SELECT` fails it rolls back to the savepoint
-and reads again; if a rollback or the second reading fails it sends `ROLLBACK`
-to learn whether the connection still answers. After recovery has released the
-savepoint, a failed reading goes straight to that `ROLLBACK`. None of these
-statements can commit.
+continuity `SELECT`. If it finds the original transaction while the runner
+still holds its savepoint, the probe rolls back to that savepoint to confirm
+that the savepoint still exists, and ends there: success or a failed
+connection allows never-submitted, and any other failure means the savepoint
+is gone, which is a change. If the `SELECT` fails, the probe rolls back to the
+savepoint and reads again, and if that rollback or the second reading fails it
+sends `ROLLBACK` to learn whether the connection still answers. After recovery
+has released the savepoint, a failed reading goes straight to that `ROLLBACK`.
+None of these statements can commit.
 Every continuity reading, the validations included, is parsed afresh through
 the simple-query protocol from text that names only `pg_catalog` types,
-functions and operators, with declared profile names inlined as escape-string
-literals and each declared setting returned as a scalar column of its own row:
+functions and operators. The profile observation inlines declared names as
+escape-string literals and returns the session facts once, in a header row,
+and each declared setting as a scalar column of its own detail row:
 no prepared statement answers for it, and no type or operator the body placed
 in the search path or `pg_temp` runs inside it. The profile observation calls
 only `pg_has_role`, `current_setting`, `has_schema_privilege`, `unnest` and

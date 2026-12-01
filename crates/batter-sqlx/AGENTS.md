@@ -105,7 +105,8 @@ holds its savepoint an original reading counts only after a rollback to that
 savepoint succeeds. Run every runner reading through `raw_sql` from text that
 names only `pg_catalog` types, functions and operators, with values inlined as
 escape-string (`E''`) literals and any value that may be spelled `NULL` read
-from a scalar column, never a text-format array; call no function the bound
+from a scalar column, never a text-format array; return shared facts once, in
+a header row, never repeated on each detail row; call no function the bound
 statement it replaces did not call; never a cached prepared statement, an
 unqualified cast or operator, or a bind parameter, all of which body SQL on the
 same session can redirect. A failed `RELEASE` of the runner's savepoint after

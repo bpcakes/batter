@@ -461,18 +461,30 @@ profiled observation, stay uncertain. The `validation` case
 backslash, a quote and the spelling of a later bind placeholder, and setting
 values spelled `NULL`, empty or like array or escape syntax, turns
 `standard_conforming_strings` off in a scope, and checks that every validation
-still reads them exactly and still finds drift. Offline tests in
+still reads them exactly and still finds drift; a failed check still drops its
+schema and tears the fixture down. The `profile_batch` case
+`profile_observation_returns_its_session_facts_once` runs the observation with
+three declared settings and requires one header row with the session facts and
+one detail row per setting, in declaration order, that repeats no fact. The
+`commit_submission` case `active_access_change_outranks_profile_drift` turns the
+body's transaction read-only and drifts a declared setting in one statement:
+the reading still finds the original XID, and the outcome is `ScopeLost` with
+`TransactionAccessChanged` retained. Offline tests in
 `profile/validation/tests.rs` check that the profiled reading has no parameter,
 no unqualified type or operator, escape-string literals for declared names and
 only the functions its bound form called, and that rendering fills each
 placeholder once, in template order, without searching a literal it already
-inlined. Offline tests in
+inlined. Offline tests in `atomic/scope/tests.rs` check that a reading of the
+original XID with any other isolation or with read-only access is a change, and
+that another or no transaction outranks the modes. Offline tests in
 `atomic/continuity/tests.rs` read representative `sqlx::Error` variants (one
 wildcard arm treats every variant other than `Io` as unresolved) and the I/O kinds,
 classify a failed `RELEASE` after identification and walk every probe path for
 a held and a released savepoint, asserting that only a reading of the original
 transaction, with a successful rollback to the savepoint while it is held, or
-an `Io` kind that ends the connection yields no change. The `rerun_rules` cases
+an `Io` kind that ends the connection yields no change. The `rerun` and
+`rerun_rules` fixtures script each run's first attempt and its one rerun as
+typed actions numbered within that run, and count invocations separately. The `rerun_rules` cases
 pin that a propagated recovery loss after an operation's own rejection is rerun,
 that the same rejection returned as `Application` is final, and that a budget
 ending during the first attempt stops the rerun after its outcome is retained.

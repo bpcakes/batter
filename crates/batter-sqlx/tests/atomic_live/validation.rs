@@ -1,4 +1,8 @@
-use super::{fixture, support::Result};
+use super::{
+    fixture,
+    support::{self, Result, require},
+    unwound,
+};
 use batter_sqlx::{PgSessionProfile, PgSessionTimeouts, low_level::PgAtomicTransaction};
 use std::{
     future::Future,
@@ -138,10 +142,10 @@ async fn atomic_scope_statement_counts_include_recovery_and_completion() -> Resu
 }
 
 // Declared names are inlined as escape strings and each setting returns as a
-// scalar column of its own row: a schema name holding a backslash, a quote and
-// the spelling of a later placeholder, values spelled like SQL or array
-// syntax, and a body that turns standard_conforming_strings off leave what
-// validation reads unchanged.
+// scalar column of its own detail row: a schema name holding a backslash, a
+// quote and the spelling of a later placeholder, values spelled like SQL or
+// array syntax, and a body that turns standard_conforming_strings off leave
+// what validation reads unchanged.
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn inlined_declarations_read_back_exactly() -> Result {
@@ -151,7 +155,9 @@ async fn inlined_declarations_read_back_exactly() -> Result {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {quoted}")))
         .execute(&mut fixture.observer)
         .await?;
-    let body = async {
+    // A failed check unwinds into an error, so the schema drop and the fixture
+    // teardown below still run and keep their own failures beside it.
+    let body = unwound(async {
         let login = fixture.pool.connect_options().get_username().to_owned();
         let mut profile = PgSessionProfile::new(
             &login,
@@ -192,19 +198,20 @@ async fn inlined_declarations_read_back_exactly() -> Result {
                 Ok::<_, sqlx::Error>(())
             })
             .await;
-        assert!(matches!(
-            drifted,
-            Err(batter_sqlx::PgScopeError::Terminal(_))
-        ));
-        Ok(())
-    }
+        require!(
+            matches!(drifted, Err(batter_sqlx::PgScopeError::Terminal(_))),
+            "a changed spelling is drift"
+        )
+    })
     .await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+    let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA IF EXISTS {quoted}"
     )))
     .execute(&mut fixture.observer)
-    .await?;
-    fixture.finish(body).await
+    .await
+    .map(|_| ())
+    .map_err(Into::into);
+    fixture.finish(support::combine(body, cleanup)).await
 }
 
 #[tokio::test]

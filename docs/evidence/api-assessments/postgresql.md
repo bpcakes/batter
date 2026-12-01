@@ -421,11 +421,15 @@ Against the proactive review:
    `pg_temp`. Every runner reading now goes through the simple-query protocol
    with only `pg_catalog`-qualified names, so it is parsed afresh on every call
    and runs no body code (assessment #2 on the owning Bead). The profiled
-   reading inlines declared names as escape-string literals and returns each
-   declared setting as a scalar column of its own row; an intermediate form
-   that hex-encoded them called functions the bound statement never called,
-   which a role without PUBLIC `EXECUTE` on them could not run, and one column
-   per setting exceeds the server's result-set column limit. Transaction
+   reading inlines declared names as escape-string literals and returns the
+   session facts once, in a header row, and each declared setting as a scalar
+   column of its own detail row; an intermediate form that hex-encoded them
+   called functions the bound statement never called, which a role without
+   PUBLIC `EXECUTE` on them could not run, one column per setting exceeds the
+   server's result-set column limit, and repeating the facts on every setting
+   row multiplied the result (assessment #4 on the owning Bead, which also
+   records the fallback: if the inlined form draws another defect, return to
+   the bound, qualified statement). Transaction
    control is not provable when the connection failed or the operation is
    abandoned before the probe reads it, which is the documented residual.
    A further panel round found the probe's model incomplete (assessment #3 on

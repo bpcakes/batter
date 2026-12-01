@@ -64,12 +64,14 @@ pub enum PgScopeError<E> {
 /// ends as the uncertain [`crate::PgAtomicUncertainty::ScopeLost`].
 /// [`Self::OperationAbandoned`] ends it as
 /// [`crate::PgAtomicError::CommitNotSubmitted`], and so does a native
-/// [`PgTransactionError::Query`] cause unless it followed body SQL and no
-/// continuity reading identified the original transaction while the
-/// connection could still answer: the runner's probe of the same session found
-/// the transaction ended, replaced or changed, or could not read it, or the
-/// runner's `RELEASE` of its operation savepoint failed. That ends as
-/// `ScopeLost` and still holds the native cause.
+/// [`PgTransactionError::Query`] cause unless it followed body SQL and a
+/// change was not excluded while the connection could still answer: the
+/// runner's probe of the same session found the transaction ended, replaced or
+/// changed, or could not read it; or it read the original transaction while
+/// the runner still held its savepoint, and its rollback to that savepoint, the
+/// check that the savepoint still exists, failed; or the runner's `RELEASE` of
+/// its operation savepoint failed. That ends as `ScopeLost` and still holds the
+/// native cause.
 #[derive(Clone)]
 pub enum PgScopeLoss {
     /// A polled operation was dropped before it returned a usable owner.

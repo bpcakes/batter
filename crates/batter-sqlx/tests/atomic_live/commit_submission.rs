@@ -367,3 +367,54 @@ async fn observed_transaction_change_outranks_profile_drift() -> Result {
         .map_err(Into::into);
     fixture.finish(support::combine(body, cleanup)).await
 }
+
+// A body can make its transaction read-only mid-way. With a declared setting
+// drifted in the same statement, the reading still finds the original XID, so
+// only the access-mode comparison tells the change apart, and it must outrank
+// the drift: uncertain, with the access change retained.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn active_access_change_outranks_profile_drift() -> Result {
+    let fixture = fixture().await?;
+    let sessions = Sessions::new(&fixture.pool)?;
+    let read_only = "SET LOCAL transaction_read_only = on; SET LOCAL row_security = off";
+    let body = unwound(async {
+        let mut received = None;
+        let error =
+            batter_sqlx::run_atomic_profiled(&fixture.pool, &sessions.profile, async |scope| {
+                let failure = scope
+                    .application(async |sql| {
+                        sqlx::raw_sql(read_only).execute(sql.executor()).await?;
+                        Ok::<_, sqlx::Error>(())
+                    })
+                    .await
+                    .unwrap_err();
+                let PgScopeError::Terminal(PgScopeFailure::Transaction(cause)) = failure else {
+                    panic!("the access change is terminal");
+                };
+                received = Some(cause);
+                Ok::<_, PgScopeError<sqlx::Error>>(6)
+            })
+            .await
+            .unwrap_err();
+        let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
+            result: Ok(6),
+            cause: PgScopeLoss::Transaction(cause),
+        }) = error
+        else {
+            panic!("an access change stays uncertain, never not-submitted");
+        };
+        let received = received.ok_or("the body received the loss")?;
+        require!(
+            std::sync::Arc::ptr_eq(&cause, &received),
+            "the retained cause is the one the body received"
+        )?;
+        require!(
+            matches!(*cause, PgTransactionError::TransactionAccessChanged),
+            "the access change outranks the drift"
+        )
+    })
+    .await;
+    sessions.close().await;
+    fixture.finish(body).await
+}

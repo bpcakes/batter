@@ -185,11 +185,12 @@ operator can resolve to body-defined code, which in autocommit after a body
 `COMMIT` commits with the reading itself. Every runner reading therefore goes
 through `raw_sql` with only `pg_catalog`-qualified types, functions and
 operators. The profiled reading inlines its declared names as escape-string
-literals, which `standard_conforming_strings` cannot reinterpret, returns each
-declared setting as a scalar column of its own row, which keeps a value
-spelled `NULL` apart from SQL NULL within the result-set column limit, and
-calls only the functions its bound form called, which leaves function grants
-unchanged. Savepoint identity remains outside what a reading can establish:
+literals, which `standard_conforming_strings` cannot reinterpret, returns the
+session facts once, in a header row, and each declared setting as a scalar
+column of its own detail row, which keeps a value spelled `NULL` apart from SQL
+NULL within the result-set column limit without repeating the facts per
+setting, and calls only the functions its bound form called, which leaves
+function grants unchanged. Savepoint identity remains outside what a reading can establish:
 names resolve to the most recent savepoint of that name in the current
 transaction, so a body that recreates the runner's generated name moves the
 runner's rollback target without changing the transaction ID. That, and any

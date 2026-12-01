@@ -177,12 +177,14 @@ impl PgAtomicTransaction {
     ///
     /// When validation or savepoint recovery fails natively after the work ran,
     /// the owner first probes the same session before it is retired: one
-    /// continuity `SELECT`; if it finds the original transaction while the
-    /// savepoint is still held, `ROLLBACK TO SAVEPOINT` on it to confirm that it
-    /// still exists; if the `SELECT` fails, `ROLLBACK TO SAVEPOINT` and a second
-    /// `SELECT`; if either of those fails, a `ROLLBACK`. None of these can
-    /// commit. The canonical runners use the result to classify the loss; this
-    /// method returns the original failure unchanged.
+    /// continuity `SELECT`. If it finds the original transaction while the
+    /// savepoint is still held, `ROLLBACK TO SAVEPOINT` on it confirms that it
+    /// still exists, and the probe ends there; its failure counts as a change
+    /// unless the connection failed. If the `SELECT` fails, `ROLLBACK TO
+    /// SAVEPOINT` and a second `SELECT` follow, and if either of those fails, a
+    /// final `ROLLBACK` shows whether the connection still answers. None of
+    /// these can commit. The canonical runners use the result to classify the
+    /// loss; this method returns the original failure unchanged.
     ///
     /// ```no_run
     /// # async fn example(tx: batter_sqlx::low_level::PgAtomicTransaction) -> Result<(), Box<dyn std::error::Error>> {
