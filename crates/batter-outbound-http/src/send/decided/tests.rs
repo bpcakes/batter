@@ -341,5 +341,6 @@ async fn cancellation_wakes_an_exchange_parked_on_a_silent_decision() {
     );
 }
 
+mod answered;
 mod budget;
 mod teardown;

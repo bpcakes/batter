@@ -1186,15 +1186,15 @@ returning `Verdict::Allow(a)` or `Verdict::Refuse(r)`.
    remain for exchanges without a decision; they are not a weaker form of this
    composition.
 5. What the decision checks, the side effects of a decision dropped as
-   `Undecided`, fences, replay and reconciliation are application policy. The
-   exchange sees a peer's end that the runtime had recorded when the verdict's
-   poll began; it asks the decision only past Tokio's yield point, so a
-   caller that spent its task's cooperative budget cannot hide such an end
-   (nor, from the pinned source but unexecuted, a poll traced by Tokio's
-   unstable task dump). An end recorded later, or during that poll after its
-   read, leaves a handed-off request, `Unknown` or `Responded` when early
-   bytes are read as the response, never an unsent claim. Work the decision
-   spawned is unsupervised.
+   `Undecided`, fences, replay and reconciliation are application policy. An
+   end that the exchange's own idle read returned before the verdict yields
+   `AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a
+   refusal in the same situation is `Refused`. An end that read did not return
+   leaves a handed-off request, `Unknown` or `Responded` when early bytes are
+   read as the response, never an unsent claim. Which ends Tokio's read
+   returns is upstream runtime behaviour, recorded in
+   [the outbound references](../../references/outbound-http.md). Work the
+   decision spawned is unsupervised.
 
 Residual misuses still compile and are documented rather than prevented:
 application code can still run a check before plain `send`, the replaced
@@ -1238,15 +1238,27 @@ terminal review found the same budget gap in the setup wait and between the
 gate read and the timer; the decided path now reads its stops directly before
 every setup poll and after polling its stop sources, and each removal fails a
 test. The same limit in `send`, `send_in` and every wait after the handoff is
-documented, since the contract keeps those `send`'s. The third terminal
-review found that a poll traced by Tokio's unstable task dump also skips the
-idle read with budget left. The deferral now passes Tokio's yield point,
-`consume_budget`, which yields for a spent budget as before and, by the
-pinned source, for such a trace; no run covers the trace. Every missed end
-found so far, by budget or by trace, leads to a handoff and `Handed`, never
-to an unsent claim. The same review added real-TLS cases while deciding (a
-session ticket keeps the connection, a `close_notify` ends it) and a
-whole-stream check of a failed handshake.
+documented, since the contract keeps those `send`'s.
+
+The third terminal review found that a poll traced by Tokio's unstable task
+dump also skips the idle read with budget left, and round 7 asked the decision
+past Tokio's `consume_budget`. The next terminal review found two problems:
+- that point spent the last budget unit and could starve a decision that
+  already held Allow until the deadline;
+- its task-dump half could have no failing test here.
+
+The recurring cause was a criterion stronger than the runtime lets the
+package guarantee. A coordinator decision (owner informed, reversible) bounded
+the property to the end the exchange's own idle read returned before the
+verdict. Round 8 restored the budget-only deferral, which spends no budget and
+has a starvation regression test, and removed the task-dump half; the
+references record a traced poll's `Handed` outcome once. Every missed end
+found leads to `Handed`, never to an unsent claim.
+
+The real-TLS cases while deciding (a session ticket keeps the connection, a
+`close_notify` ends it) run against a hand-driven server that splits the hello
+and fragments each record. The failed handshake is checked over its whole
+stream, request markers included.
 Execution was local on macOS arm64 and is recorded in `batter-0naj.1`. The
 addition is not a hard cut: `Exchange`, its twelve labels and plain
 `send`/`send_in` are unchanged. A fresh-agent task that replaces a hand-built

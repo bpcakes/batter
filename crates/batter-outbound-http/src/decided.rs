@@ -12,10 +12,9 @@ use std::fmt;
 ///
 /// [`PreparedRequest::send_decided`](crate::PreparedRequest::send_decided) asks
 /// only after connection setup succeeded. `Allow` hands the request off unless,
-/// when the verdict arrives, the exchange has stopped or the connection has
-/// ended as far as the runtime had recorded it when that poll began; its value
-/// comes back with the outcome either way. An end recorded later need not
-/// prevent the handoff (see `send_decided`). `Refuse` hands nothing off and comes back as
+/// when the verdict arrives, the exchange has stopped or its own idle read has
+/// returned the connection's end; its value comes back with the outcome either
+/// way (see `send_decided`). `Refuse` hands nothing off and comes back as
 /// [`DecidedExchange::Refused`]. What the decision checks stays with the
 /// application.
 ///

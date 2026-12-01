@@ -26,13 +26,13 @@ contracts, capability facts and validation history.
   eighteen stable labels. Every variant whose `proves_unsent()` holds carries
   package-constructed, non-Clone evidence, `Refused(r, Refused)` included, so
   a wrapper cannot create one; as with `Exchange`, that evidence is not tied
-  to its exchange. A peer's close (a TLS `close_notify` included) that the
-  runtime had recorded when the verdict's poll began is seen before handoff:
-  the exchange asks the decision only past Tokio's cooperative yield point,
-  so a handoff follows a read that stopped for lack of input, not of budget.
-  An end recorded later is not seen and the request is handed off, never
-  reported unsent; the yield point's behaviour in a poll traced by Tokio's
-  unstable task dump follows from the pinned source and is unexecuted. New
+  to its exchange. An end that the exchange's own idle read returned before
+  the verdict (a peer close, a TLS `close_notify` included) yields
+  `AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a
+  refusal in the same situation is `Refused`. An end that read did not return
+  leaves the request handed off, never reported unsent. While the task has no
+  cooperative budget left, the exchange yields instead of asking the decision.
+  New
   public items `Verdict`,
   `DecidedExchange`, `NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`,
   `UnsentReason` and `Handed` are also reachable through

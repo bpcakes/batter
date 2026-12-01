@@ -508,19 +508,18 @@ decision runs inside its own final poll, such as locals an async block drops
 as it returns its verdict, runs while the scope is live. The decision future is polled inside the exchange
 future, never spawned. Each poll drives the idle connection first, then the
 decision, so a completed decision is always reported, even with a stop ready
-in the same poll, and a decision still pending at a stop is dropped. Tokio's
-read stops at a spent cooperative budget without looking at readiness, so
-while the connection runs and no stop is ready, the decision is asked only
-past Tokio's yield point, `consume_budget`, which then yields. Once
-cancellation or the deadline is ready, or the connection has ended, no
-handoff can follow, so the decision is asked as usual and a ready verdict
-is still reported. While the decision is pending, cancellation and
-then the clock are read directly through the gate: Tokio's timer checks the
-budget first, so a decision that spends it would otherwise hide an elapsed
-deadline. The cancellation future and the timer are polled first, only so
-that they hold the exchange's current waker, and the gate read after them
+in the same poll, and a decision still pending at a stop is dropped. While
+the connection runs, no stop is ready and the task has no cooperative budget
+left, the exchange yields instead of asking the decision, so the next poll's
+read can look. Once cancellation or the deadline is ready no handoff can
+follow, so the decision is asked as usual and a ready verdict is still
+reported. While the decision is pending, cancellation and then the clock are
+read directly through the gate, so a decision that spends the budget cannot
+hide an elapsed deadline. The cancellation future and the timer are polled
+first only so that another poll is arranged, and the gate read after them
 decides, so a stop that arrives while they are polled still ends the exchange
-in the same poll.
+in the same poll. Tokio's budget, timer and readiness mechanics behind these
+rules are recorded in [the outbound references](references/outbound-http.md).
 With the context form the decision's deadline is the exchange's, so a decision
 waiting on it ends as its own verdict or as `Undecided`, whichever the
 exchange sees first. After an allow verdict only synchronous checks precede
@@ -532,27 +531,16 @@ exchange is `send`'s. The gate owns only this placement; what the
 decision checks or changes, dispatch fences and reconciliation stay with the
 application.
 
-The connection's end is seen as far as the runtime had recorded it when the
-poll that produces the verdict began. Tokio reads a socket only after its I/O
-driver reports it ready, and the exchange hands an allowed request off only
-after a read that stopped for lack of input, so a peer close (a TLS
-`close_notify` included), bytes sent before any request or a failure
-recorded by then is read first, even when other work in the task had spent
-its cooperative budget. A post-handshake TLS record without plaintext, such
-as a session ticket, is read without ending the connection. On a
-multi-thread runtime another worker can record readiness while that poll
-runs; such an end is seen only if it is recorded before the poll's read, and
-no other read precedes the handoff. An end recorded later is not seen: the
-allowed request is handed off and what follows is ordinary post-handoff
-evidence, `Unknown`, or `Responded` when bytes the peer sent early are read
-as the response. A missed end therefore errs toward `Handed`, never toward an
-unsent outcome, because every unsent outcome returns before `send_request`.
-Tokio's yield point also yields in a poll traced by Tokio's unstable task
-dump (Linux, `--cfg tokio_unstable` and the `taskdump` feature), where every
-read returns pending without looking at readiness. That follows from the
-pinned Tokio source and is unverified: no build or test here enables
-`tokio_unstable`. The read itself stays cooperative, because tokio-rustls
-relies on that budget to bound its own read loop.
+An end that the exchange's own idle read returned before the verdict (a peer
+close, a TLS `close_notify` included, bytes sent before any request, or a
+connection failure) yields `AllowedUnsent(ConnectionEnded)` with no request
+bytes at the peer; a refusal in the same situation is `Refused`. An end that
+read did not return leaves the request handed off: `Handed` with `Unknown`, or
+`Responded` when bytes the peer sent early are read as the response. Every
+unsent outcome returns before `send_request`, so a missed end never produces
+an unsent claim. A post-handshake TLS record without plaintext, such as a
+session ticket, is read without ending the connection. Which ends Tokio's read
+returns is recorded in [the outbound references](references/outbound-http.md).
 
 | `DecidedExchange` | Evidence |
 | --- | --- |
@@ -600,20 +588,31 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   rejects an untrusted self-signed certificate and exercises a private trusting
   control over TLS 1.2/1.3, including a readable body at expiry.
 - The private `transport/tls_decision_tests.rs` runs a decided exchange over
-  the same trusting control on real loopback TLS. While the decision waits,
-  the peer sends one record and keeps TCP open, and the decision is released
-  only after the exchange was polled again: after a TLS 1.3 session ticket the
-  allowed request is handed off and answered, and after a `close_notify`
-  (TLS 1.2 and 1.3) it is `AllowedUnsent(ConnectionEnded)` with no plaintext
-  at the peer. Counting every later decision-phase poll as an ended
-  connection fails the ticket test alone; removing the ended-connection check
-  before `send_request` fails the `close_notify` test.
+  the same trusting control on real loopback TLS, against a rustls server
+  driven by hand that reads the ClientHello in 64-byte chunks, so the hello
+  always arrives split. While the decision waits, the server sends one record
+  and keeps TCP open, in two fragments, each only after the exchange was
+  polled for the one before, so the whole record has been read when the
+  decision is released.
+  - After a TLS 1.3 session ticket, which a reporting session store shows the
+    client stored before the release, the allowed request is handed off and
+    answered.
+  - After a `close_notify` (TLS 1.2 and 1.3) the outcome is
+    `AllowedUnsent(ConnectionEnded)` with no plaintext at the peer.
+
+  Counting every later decision-phase poll as an ended connection fails the
+  ticket test alone; removing the ended-connection check before
+  `send_request` fails the `close_notify` test.
 - `failed_tls_handshake_is_not_dispatched_and_sends_no_http` keeps the peer
   reading after its HTTP answer until the client closes, and checks the whole
-  stream as one ClientHello followed by nothing but TLS alerts. A client that
-  wrote `POST ` after the failed handshake passed the earlier first-read check
-  and fails this one; a checker test rejects such a fragment after the hello
-  or after an alert.
+  stream as one ClientHello followed by nothing but TLS alerts. It also checks
+  that neither the request target nor `HTTP/1.1` appears anywhere in that
+  stream, as do the two stalled-handshake tests beside it. A client that wrote
+  `POST ` after the failed handshake passed the earlier first-read check and
+  fails this one. Checker tests reject the following:
+  - a fragment after the hello or after an alert;
+  - a well-framed hello whose body carries the target or `HTTP/1.1`, which
+    framing alone accepts.
 - `clones_open_independent_connections` and
   `a_closed_previous_connection_is_never_reused` check fresh connections.
 - The private `send/buffer/tests.rs` and `send/body_storage_tests.rs` observe
@@ -639,7 +638,7 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   polls the decision. Removing each of seven guards in turn failed the
   matching tests
   ([references](references.md#outbound-decision-gate-2026-11-30)).
-- The private `send/decided/tests.rs`, with its `budget` and `teardown`
+- The private `send/decided/tests.rs`, with its `answered`, `budget` and `teardown`
   modules, drives the decided composition over
   unguarded duplex I/O and a paused clock. Setup that ends past its connect
   timeout or the exchange deadline, or is still pending at the connect timeout,
@@ -660,14 +659,16 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   `AllowedUnsent(ConnectionEnded)`, as with budget, also when the idle read
   itself spends the budget on records ahead of the close; once the end has
   been read, a poll without budget takes a ready verdict at once. In
+  `answered`, with one budget unit left on every poll, a decision already
+  holding Allow on a Tokio oneshot is handed off before the clock moves,
+  because the deferral spends no budget. In
   `send/decided/tests/teardown.rs`, the request is queued before the scope ends, observed through
   the wake that queuing gives the connection's receiver, and every exit, by
   handoff, refusal, deadline, late allow or drop, ends the scope before it
   destroys the decision future; cleanup that outlasts the deadline runs after
   the handoff. Removing the gate read after the stop sources, the polls of the
-  cancellation future or the timer, the yield point, its gate condition, its
-  Running condition or its place after the idle read, keeping only its
-  task-dump half, the setup wait's
+  cancellation future or the timer, the budget deferral, its gate condition,
+  its Running condition or its place after the idle read, the setup wait's
   direct reads or their order, binding the scope before the decision, ending
   the scope before `send_request`, losing a reason in the setup conversion or
   invoking the decision after a setup failure each failed the matching test
@@ -689,10 +690,10 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   the exchange is dropped. The peer keeps every byte it reads per connection
   and records a request abandoned part-way, so "no request" means no request
   byte, also while the decision runs. A peer end racing the verdict never
-  yields an unsent outcome with request bytes at the peer; once the runtime
-  has recorded the end before the verdict's poll, the allowed request is
-  `AllowedUnsent(ConnectionEnded)` (shown with a 100 ms real-time pause before
-  the verdict).
+  yields an unsent outcome with request bytes at the peer; once the exchange's
+  own idle read has returned the end before the verdict, the allowed request
+  is `AllowedUnsent(ConnectionEnded)` (shown with a 100 ms real-time pause
+  before the verdict).
 
 The facade feature runner checks type identity and `send_in`, rejects imports
 without `outbound-http`, and checks that both the normal leaf graph and the
@@ -736,9 +737,10 @@ standalone no-default-features tests use no batter-core.
 - A decision runs inside the exchange's budget and stops only between its
   polls, so a blocking decision poll delays every outcome. The exchange drops
   a pending decision but cannot stop work it spawned or a remote effect it
-  started. A peer close or early bytes recorded after the verdict's poll
-  began, or during it after that poll's read, are not seen; the allowed
-  request is handed off, and the outcome can be `Unknown` or `Responded`.
+  started. An end that the exchange's own idle read did not return before
+  the verdict leaves the request handed off, and the outcome can be `Unknown`
+  or `Responded`; which ends that read returns is recorded in
+  [the outbound references](references/outbound-http.md).
   While the decision has been invoked, the connection runs and no stop is
   ready, other work in the task that leaves it no cooperative budget defers
   the decision; a task that never yields budget to it gets, at the first
@@ -768,8 +770,8 @@ standalone no-default-features tests use no batter-core.
   destinations remain unsupported.
 
 Unexecuted cases include DNS failure, a TCP setup timeout, production platform
-verification against a public CA, a decided exchange polled by Tokio's
-unstable task dump and fresh-agent adoption tasks. No hosted macOS run is
+verification against a public CA and fresh-agent adoption tasks. No hosted
+macOS run is
 claimed for the transport. The package's suites, the decision gate's among
 them, ran locally on macOS arm64 for `batter-0naj.1`; that is local evidence
 only. Actual verification outcomes belong to

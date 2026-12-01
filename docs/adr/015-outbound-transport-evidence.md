@@ -268,16 +268,15 @@ anything it changes, provider meaning, replay, idempotency keys, dispatch
 fences and reconciliation stay application-owned, and a decision that was
 dropped while pending may already have acted. Plain `send` and `send_in`,
 `Exchange` and its twelve labels are unchanged; the new API is additive, so
-no hard cut, `Migration:` note or shim applies. The exchange sees a peer's
-close or early bytes that the runtime had recorded as ready when the poll
-that produces the verdict began: Tokio reads a socket only after its I/O
-driver reports it ready, and the exchange asks the decision only past Tokio's
-yield point, so a handoff follows a read that stopped for lack of input
-rather than of cooperative budget. The same point yields in a poll traced by
-Tokio's unstable task dump; that is read from the pinned source and
-unexecuted. On a multi-thread runtime, an end recorded while that poll runs
-is seen only if it precedes the poll's read. An end recorded later is not
-seen: the allowed request is handed off and the outcome is post-handoff
-evidence, `Unknown` or `Responded` when early bytes are read as the response,
-never an unsent claim. The idle read itself stays cooperative, because
-tokio-rustls relies on that budget to bound its read loop.
+no hard cut, `Migration:` note or shim applies. An end that the exchange's
+own idle read returned before the verdict yields
+`AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a refusal
+in the same situation is `Refused`. An end that read did not return leaves the
+request handed off: the outcome is post-handoff evidence, `Unknown` or
+`Responded` when early bytes are read as the response, never an unsent claim.
+Which ends Tokio's read returns is upstream runtime behaviour, recorded in
+[the outbound references](../references/outbound-http.md); the package implies
+no stronger local guarantee. While the task has no cooperative budget left the
+exchange yields instead of asking the decision, so the next poll's read can
+look. This bound is a coordinator decision for `batter-0naj.1`, made with the
+owner informed, and it is reversible.

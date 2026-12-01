@@ -552,16 +552,16 @@ silent resend behavior. See [guarantees](guarantees.md#outbound-provider-exchang
 
 `send_decided` and `send_decided_in` place an application decision between
 setup and that gate, inside the same future (`batter-0naj.1`). The decision is
-invoked only after setup succeeds and is polled with the idle connection, so a
-peer close that the runtime had recorded when the verdict's poll began is
-observed before handoff; one recorded later, or during that poll after its
-read, is not, and the request is then handed off, never reported unsent.
-While the connection runs and no stop is ready, the decision is asked only
-past Tokio's yield point, which yields after a read that stopped at a spent
-cooperative budget (and, from the pinned source but unexecuted, in a poll
-traced by Tokio's unstable task dump); while the decision is
+invoked only after setup succeeds and is polled with the idle connection. An
+end that the exchange's own idle read returned before the verdict yields
+`AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a refusal
+in the same situation is `Refused`. An end that read did not return leaves the
+request handed off (`Unknown` or `Responded`), never reported unsent. While the
+connection runs, no stop is ready and the task has no cooperative budget left,
+the exchange yields instead of asking the decision; while the decision is
 pending the stops are read through the gate, not only through Tokio's
-budget-checked timer. Only synchronous checks follow an allow verdict, and
+budget-checked timer. Tokio's read mechanics are recorded in
+[the outbound references](references/outbound-http.md). Only synchronous checks follow an allow verdict, and
 the exchange keeps the decision's scope and the completed decision future
 until right after the handoff, then ends the scope before destroying the
 future.

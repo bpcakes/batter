@@ -16,8 +16,8 @@ use bytes::Bytes;
 use http_body_util::Full;
 use std::{
     future::{Future, poll_fn},
-    pin::{Pin, pin},
-    task::{Context, Poll},
+    pin::Pin,
+    task::Poll,
 };
 use tokio::{
     task::coop,
@@ -188,23 +188,19 @@ where
 
 /// Poll the decision inside this future while driving the idle connection.
 ///
-/// Each poll drives the connection first, so a peer close, bytes sent before
-/// any request or a failure whose readiness the runtime has recorded is read,
-/// and the connection recorded as ended, before a verdict in the same poll can
-/// reach the handoff; no read follows before it. Tokio's read stops without
-/// looking at readiness when the task's cooperative budget is spent or a task
-/// dump is tracing the poll, so while the connection runs and the gate is
-/// open, the decision is asked only past Tokio's yield point, which is pending
-/// in exactly those polls: the exchange then yields, as Tokio's own resources
-/// do. A handoff therefore only follows a read that stopped for lack of input.
-/// The task-dump half rests on the pinned Tokio source and has not been run.
-/// Once the gate has stopped, or the connection has finished, no handoff can
-/// follow, so the decision is asked as usual. A completed decision wins over a
-/// stop that is ready in the same poll. While it is pending, the cancellation
-/// future and the timer are polled so that they hold the exchange's current
-/// waker, and then the stops are read through the gate, cancellation first: a
-/// decision that spent the budget makes even an elapsed timer report pending,
-/// and a stop that arrives while they are polled still ends this poll.
+/// Each poll drives the connection first, so an end that this idle read
+/// returns is recorded, and the connection marked finished, before a verdict
+/// in the same poll can reach the handoff; no read follows before it. While
+/// the connection runs, the gate is open and the task has no cooperative
+/// budget left, the decision is not asked: the exchange yields through
+/// `poll_proceed`, which spends no budget, so the next poll's read can look.
+/// Once the gate has stopped no handoff can follow, so the decision is asked
+/// as usual. A completed decision wins over a stop that is ready in the same
+/// poll. While it is pending, the cancellation future and the timer are
+/// polled so that another poll is arranged, and then the stops are read
+/// through the gate, cancellation first, which decides. Which ends Tokio's
+/// read returns, and how the next poll is arranged, is recorded in
+/// `docs/references/outbound-http.md`.
 async fn ask<A, R, C, F, D, E>(
     mut decision: Pin<&mut D>,
     driver: &mut Driver<'_, E>,
@@ -220,14 +216,15 @@ where
 {
     poll_fn(|cx| {
         driver.poll(cx);
-        // Only while the connection runs and the gate is open could a verdict
-        // lead to a handoff after a read that never looked at readiness. Then
-        // yield at Tokio's own yield point. A stopped gate stays stopped and a
-        // finished connection needs no read, so the decision is then asked as
-        // usual and a ready verdict reported.
+        // Only while the gate is open could a verdict lead to a handoff after
+        // a read that stopped for lack of budget. Then yield: poll_proceed is
+        // pending with no budget and wakes the task once the runtime has
+        // polled its drivers. A stopped gate stays stopped, so the decision is
+        // then asked as usual and a ready verdict reported.
         if let Driver::Running(_) = driver
+            && !coop::has_budget_remaining()
             && gate.stopped().is_none()
-            && yield_point(cx).is_pending()
+            && coop::poll_proceed(cx).is_pending()
         {
             return Poll::Pending;
         }
@@ -235,9 +232,9 @@ where
             return Poll::Ready(Asked::Decided(verdict));
         }
         // The decision is pending. Both stop sources are polled only so that
-        // they hold the exchange's current waker; the gate read after them is
-        // what decides, because a timer with no budget reports pending even
-        // after its deadline, and a stop can arrive while they are polled.
+        // another poll is arranged; the gate read after them is what decides,
+        // because a timer with no budget reports pending even after its
+        // deadline, and a stop can arrive while they are polled.
         let _ = cancelled.as_mut().poll(cx);
         let _ = timer.as_mut().poll(cx);
         match gate.stopped() {
@@ -246,15 +243,6 @@ where
         }
     })
     .await
-}
-
-/// Tokio's cooperative yield point, `consume_budget`, polled once. Tokio's
-/// resources return pending without looking at readiness when the task's
-/// budget is spent, or when a task dump is tracing the poll, and this point is
-/// pending in exactly those polls, waking the task afterwards. Otherwise it
-/// takes one unit of budget.
-fn yield_point(cx: &mut Context<'_>) -> Poll<()> {
-    pin!(coop::consume_budget()).poll(cx)
 }
 
 fn stopped(reason: StartRefusal) -> UnsentReason {

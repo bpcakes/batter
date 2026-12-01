@@ -147,12 +147,10 @@
 //!    every poll. The decision is invoked only after setup succeeds, with the
 //!    exchange deadline.
 //! 2. Its future is polled inside the exchange future, never spawned. Each poll
-//!    drives the idle connection first, then the decision. A peer close, bytes
-//!    sent before any request or a connection failure that the runtime had
-//!    recorded when the poll began is therefore read, and recorded, before a
-//!    verdict in that poll; while the connection runs and no stop is ready,
-//!    the decision is asked only past Tokio's cooperative yield point, so a
-//!    poll whose read stopped at a spent budget yields instead. A completed
+//!    drives the idle connection first, then the decision, so an end the idle
+//!    read returns is recorded before a verdict in that poll. While the
+//!    connection runs, no stop is ready and the task has no cooperative budget
+//!    left, the exchange yields instead of asking the decision. A completed
 //!    decision is always reported, even when a stop is ready in the same poll;
 //!    a decision still pending at a stop is dropped. While it is pending,
 //!    cancellation and then the clock are read directly, so a decision that
@@ -184,19 +182,14 @@
 //! the application. The decision has no budget of its own, so setup, the
 //! decision and the response share the exchange deadline.
 //!
-//! The exchange sees what the runtime had recorded as ready when the verdict's
-//! poll began: Tokio reads a socket only after its I/O driver reported it
-//! ready, and the exchange hands an allowed request off only after a read that
-//! stopped for lack of input, not for lack of cooperative budget. The yield
-//! point past which the decision is asked also yields in a poll traced by
-//! Tokio's unstable task dump, where reads return pending without looking;
-//! that follows from the pinned Tokio source and has not been run. On a
-//! multi-thread runtime, readiness recorded while the verdict's poll runs is
-//! seen only if it comes before that poll's read. A peer close or early bytes
-//! recorded later are not seen. The allowed request is then handed off, and
-//! what follows is ordinary post-handoff evidence: `Unknown`, or `Responded`
-//! when bytes the peer sent early are read as the response. A missed end never
-//! produces an unsent outcome.
+//! An end that the exchange's own idle read returned before the verdict (a
+//! peer close, a TLS `close_notify` included, bytes sent before any request,
+//! or a connection failure) yields `AllowedUnsent(ConnectionEnded)` with no
+//! request bytes at the peer; a refusal in the same situation is `Refused`. An
+//! end that read did not return leaves the request handed off: `Handed` with
+//! `Unknown`, or `Responded` when bytes the peer sent early are read as the
+//! response. Which ends Tokio's read returns is recorded in the workspace's
+//! `docs/references/outbound-http.md`.
 //!
 //! # Response-body storage
 //!

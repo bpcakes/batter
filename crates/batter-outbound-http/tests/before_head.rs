@@ -93,7 +93,7 @@ async fn refused_connection_is_not_dispatched() {
 
 /// The peer answers the ClientHello with HTTP and then keeps reading until the
 /// client closes, so the whole stream is checked: one ClientHello, then at most
-/// the TLS alerts a failed handshake may send, and no HTTP byte.
+/// the TLS alerts a failed handshake may send, and no request marker anywhere.
 #[tokio::test]
 async fn failed_tls_handshake_is_not_dispatched_and_sends_no_http() {
     let peer = Peer::start([
@@ -111,7 +111,45 @@ async fn failed_tls_handshake_is_not_dispatched_and_sends_no_http() {
     assert!(outcome.proves_unsent());
     peer.wait_closed(1).await;
     assert_eq!(peer.connections(), 1);
-    assert_client_hello_then_alerts(&peer.stream(0));
+    let stream = peer.stream(0);
+    assert_client_hello_then_alerts(&stream);
+    assert_no_request_markers(&stream);
+}
+
+/// Neither the request target nor an HTTP version appears anywhere in a TLS
+/// connection's captured stream, as the first-read check before the
+/// whole-stream checks required. Record framing alone accepts a well-framed
+/// handshake that carries them.
+fn assert_no_request_markers(bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    assert!(
+        !text.contains("HTTP/1.1") && !text.contains("/v1/effects"),
+        "request markers in the TLS stream"
+    );
+}
+
+/// A ClientHello record of `body`, framed correctly.
+fn hello_carrying(body: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(body.len()).expect("a short body");
+    let message = [&[1, 0, 0, length][..], body].concat();
+    let record_length = u8::try_from(message.len()).expect("a short record");
+    [&[22, 3, 1, 0, record_length][..], &message].concat()
+}
+
+/// The marker check rejects a well-framed hello that carries the request
+/// target or an HTTP version, which both framing checks accept, and accepts an
+/// ordinary hello.
+#[test]
+fn the_marker_check_rejects_a_request_inside_a_well_framed_hello() {
+    let ordinary = hello_carrying(&[0xaa, 0xbb]);
+    assert_no_request_markers(&ordinary);
+    for marker in [&b"POST /v1/effects"[..], b"HTTP/1.1"] {
+        let carrying = hello_carrying(marker);
+        assert_client_hello_only(&carrying);
+        assert_client_hello_then_alerts(&carrying);
+        let checked = std::panic::catch_unwind(|| assert_no_request_markers(&carrying));
+        assert!(checked.is_err(), "accepted {carrying:?}");
+    }
 }
 
 /// The failed-handshake check accepts one ClientHello, whole or split across
@@ -180,11 +218,14 @@ async fn deadline_expiring_while_connecting_is_not_started() {
 }
 
 /// A stalled handshake's connection carried exactly one ClientHello in whole
-/// records and nothing after it, read through to the end of the stream.
+/// records and nothing after it, read through to the end of the stream, with
+/// no request marker anywhere in it.
 async fn assert_only_a_client_hello(peer: &Peer) {
     peer.wait_closed(1).await;
     assert_eq!(peer.connections(), 1);
-    assert_client_hello_only(&peer.stream(0));
+    let stream = peer.stream(0);
+    assert_client_hello_only(&stream);
+    assert_no_request_markers(&stream);
 }
 
 #[tokio::test]

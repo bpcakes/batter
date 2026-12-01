@@ -249,73 +249,105 @@ are source observations.
   including after a `close_notify`. The suite's `transport/tls_decision_tests.rs`
   now pins the outcomes: a session ticket read while deciding leaves the
   connection running, and a `close_notify` with TCP open ends it.
-- Tokio 1.54.1 reads a socket only after its I/O driver has reported it ready,
-  and only while the task has cooperative budget and no task dump is tracing
-  the poll: `TcpStream::poll_read` goes through `PollEvented::poll_read`
+- Which ends the exchange's idle read returns is Tokio's behaviour, recorded
+  here once; the other documents state only the property and point here. An
+  end is a peer close (a TLS `close_notify` included), bytes sent before any
+  request, or a connection failure. An end that the exchange's own idle read
+  returned before the verdict yields `AllowedUnsent(ConnectionEnded)` with no
+  request bytes at the peer; a refusal in the same situation is `Refused`.
+  Tokio 1.54.1's `TcpStream::poll_read` goes through `PollEvented::poll_read`
   (`src/io/poll_evented.rs:161-172`) to `Registration::poll_read_ready`
-  (`src/runtime/io/registration.rs:120`), whose `poll_ready` (`:155-170`)
-  calls `trace::trace_leaf` (`:160`) and then `coop::poll_proceed` (`:162`)
-  before it reads readiness. A spent budget returns `Pending` without looking.
-  So does `trace_leaf` inside a dump's trace poll
-  (`src/runtime/task/trace/mod.rs:299-328`; dumps poll each idle task through
-  `Trace::capture`, `:459`), which exists only with `--cfg tokio_unstable`,
-  the `taskdump` feature, `rt`, Linux and four architectures
-  (`src/macros/cfg.rs:530-544`); in every other build `trace_leaf` is a
-  ready no-op (`src/lib.rs:630-640`). `DuplexStream` reads, which the private
-  tests use, check both the same way (`src/io/util/mem.rs:402-403`). A read
-  that returned `Pending` for either reason says nothing about delivered
-  input, and other work in the same task can spend the budget before the
-  exchange is polled. The exchange owns both cases: after the idle read,
-  while the connection is running and the gate is open, it polls Tokio's
-  yield point `tokio::task::coop::consume_budget`
-  (`src/task/coop/consume_budget.rs:25-39`), which calls `trace_leaf` and
-  then `poll_proceed`, and returns `Pending` when either is pending, waking
-  the task afterwards, instead of polling the decision. Otherwise it takes one
-  unit of budget (`made_progress`). Without the dump configuration this is the
-  earlier check exactly: pending only when the budget is spent. A handoff
-  therefore only follows a read that stopped for lack of input, so a peer
-  close or unsolicited bytes whose readiness the runtime had recorded when the
-  verdict's poll began are read first. The task-dump half is inferred from
-  this source and unexecuted: no build or test of this repository enables
-  `tokio_unstable`. With the gate stopped, cancellation being
-  sticky and the clock monotonic, no handoff can follow, so the decision is
-  polled as usual and a ready verdict is reported; the same holds once the
-  connection future has finished. An independent review
-  removed the 100 ms pause from the
-  checked-in peer-end test: 232 of 300 current-thread runs then handed the
-  request off and read the peer's early answer as `handed.responded`, and a
-  peer that sent FIN and kept reading got the request in 96 of 100 runs. With
-  a 20 ms pause before the verdict, all 100 runs were
-  `allowed_unsent.connection_ended`. No outcome claimed unsent with request
-  bytes at the peer. A synchronous socket check after the verdict was assessed
-  and not added: without `unsafe` it needs a second, duplicated file
-  descriptor per exchange; under TLS it could treat only an end with nothing
-  buffered ahead of it as ended, because post-handshake records such as
-  session tickets are legitimate readable bytes; and it would still leave the
-  window after the check, so the documented scope would not change. Reading
-  the idle connection outside the budget was assessed and not adopted either:
-  tokio-rustls 0.26.6's `poll_fill_buf` (`src/common/mod.rs:191-210`) loops
-  `read_io` while the session wants to read and relies on the budget to end
-  that loop, so an unconstrained idle read would let a peer keep the
-  exchange's poll busy. Tokio's `coop` API is available here: hyper-util
-  0.1.20's `tokio` feature, which this package selects, enables `tokio/rt`
-  (its `Cargo.toml`, line 110), and the package now also names `rt` itself
-  for the calls above. An earlier version of this record said the package
-  did not enable `rt`; that was wrong.
+  (`src/runtime/io/registration.rs:120`). Its `poll_ready` (`:155-170`) calls
+  `trace::trace_leaf` (`:160`) and then `coop::poll_proceed` (`:162`), and only
+  then reads the readiness the I/O driver has recorded. `DuplexStream` reads,
+  which the private tests use, make the same two checks
+  (`src/io/util/mem.rs:402-403`). For one exchange poll:
+  - readiness recorded before the poll began is read by its idle read, unless
+    one of the two checks returns `Pending` first;
+  - readiness recorded while the poll runs, which another worker of a
+    multi-thread runtime can do, is read only if it comes before the idle read
+    checks it;
+  - readiness recorded after that read is not read before the handoff,
+    because no other read precedes it.
+
+  An end the read did not return leaves the request handed off: `Handed` with
+  `Unknown`, or `Responded` when bytes the peer sent early are read as the
+  response. Every unsent return precedes `send_request`, so a missed end never
+  produces an unsent claim. Over TLS, tokio-rustls returns end of stream for a
+  `close_notify` although TCP stays open. A post-handshake record without
+  plaintext, such as a session ticket, makes the read return `Pending`, so the
+  connection still runs.
+
+  A spent cooperative budget makes `poll_proceed` return `Pending` without
+  looking at readiness, and other work in the same task can spend the budget
+  before the exchange is polled. The exchange owns that case: after the idle
+  read, while the connection runs, the gate is open and
+  `tokio::task::coop::has_budget_remaining()` is false, it returns `Pending`
+  through `coop::poll_proceed` instead of asking the decision. That spends no
+  budget and wakes the task once the runtime has polled its drivers, so the
+  next poll's read can look. With the gate stopped no handoff can follow, so
+  the decision is asked as usual even without budget; the stop is then
+  reported, and it outranks an end anyway, because the gate is checked before
+  the connection-ended check. Once the connection future has finished, no read
+  is needed.
+
+  The other check is Tokio's unstable task-dump tracing. Inside a dump's trace
+  poll (`src/runtime/task/trace/mod.rs:299-328`; dumps poll each idle task
+  through `Trace::capture`, `:459`), `trace_leaf` returns `Pending` even with
+  budget left. That code exists only with `--cfg tokio_unstable`, the
+  `taskdump` feature, `rt`, Linux and four architectures
+  (`src/macros/cfg.rs:530-544`); everywhere else `trace_leaf` is a ready no-op
+  (`src/lib.rs:630-640`). A poll that Tokio's unstable task-dump tracing makes
+  can skip the idle read; a ready Allow is then handed off, and the outcome is
+  `Handed` (`Unknown` or `Responded`), never an unsent claim. This repository
+  does not build or test with `tokio_unstable`.
+
+  An independent review removed the 100 ms pause from the checked-in peer-end
+  test. 232 of 300 current-thread runs then handed the request off and read
+  the peer's early answer as `handed.responded`, and a peer that sent FIN and
+  kept reading got the request in 96 of 100 runs. With a 20 ms pause before
+  the verdict, all 100 runs were `allowed_unsent.connection_ended`. No outcome
+  claimed unsent with request bytes at the peer.
+
+  A synchronous socket check after the verdict was assessed and not added:
+  - without `unsafe` it needs a second, duplicated file descriptor per
+    exchange;
+  - under TLS it could treat only an end with nothing buffered ahead of it as
+    ended, because post-handshake records such as session tickets are
+    legitimate readable bytes;
+  - it would still leave the window after the check.
+
+  Reading the idle connection outside the budget was assessed and not adopted
+  either. tokio-rustls 0.26.6's `poll_fill_buf` (`src/common/mod.rs:191-210`)
+  loops `read_io` while the session wants to read and relies on the budget to
+  end that loop, so an unconstrained idle read would let a peer keep the
+  exchange's poll busy.
+
+  Tokio's `coop` API is available here: hyper-util 0.1.20's `tokio` feature,
+  which this package selects, enables `tokio/rt` (its `Cargo.toml`, line 110),
+  and the package also names `rt` itself for the calls above. An earlier
+  version of this record said the package did not enable `rt`; that was wrong.
 - Tokio's `Sleep::poll` (`src/time/sleep.rs:402`) calls `coop::poll_proceed`
-  before it reads or re-registers its timer entry, so with the task's budget
-  spent an elapsed `Sleep` returns `Pending`; the deferred wake comes from the
-  budget check, and the entry keeps whatever waker an earlier poll registered.
-  A pending decision that
-  spends the whole budget of every poll, such as a loop over an always-ready
-  channel, would keep the exchange alive past its deadline. Tokio's own
-  `Timeout` handles that case by polling its delay unconstrained when the
-  inner future spent the budget (`src/time/timeout.rs:229-250`). The exchange
-  instead polls the cancellation future and the timer while the decision is
-  pending, only so that they hold the exchange's current waker, and then reads
-  cancellation and the clock through its gate, which no budget can hide. A
-  stop that arrives while they are polled, a token cancelled on another thread
-  or a deadline passing, is therefore still seen in that poll.
+  before it reads or re-registers its timer entry. With the task's budget
+  spent, an elapsed `Sleep` therefore returns `Pending` without registering the
+  current waker. `poll_proceed` instead defers that waker with the scheduler
+  (`src/task/coop/mod.rs:396-398`), and the timer entry keeps whatever waker an
+  earlier poll registered.
+
+  A pending decision that spends the whole budget of every poll, such as a
+  loop over an always-ready channel, would keep the exchange alive past its
+  deadline. Tokio's own `Timeout` handles that case by polling its delay
+  unconstrained when the inner future spent the budget
+  (`src/time/timeout.rs:229-250`). The exchange instead does this while the
+  decision is pending:
+  - it polls the cancellation future and the timer only so that another poll
+    is arranged, through the timer's registration or the scheduler's deferred
+    wake;
+  - it then reads cancellation and the clock through its gate, which no
+    budget can hide and which decides.
+
+  A stop that arrives while they are polled, a token cancelled on another
+  thread or a deadline passing, is therefore still seen in that poll.
 - Tokio's `select!` begins every poll with `poll_budget_available`
   (`src/macros/select.rs:667`) and returns `Pending`, polling no branch, once
   the task's budget is spent. The setup wait is such a `select!`, so a task
@@ -424,22 +456,40 @@ dump skips the idle read with budget left, that the failed-handshake test
 read only its first chunk, that the documentation gave a fixed outcome for an
 end recorded while the verdict's poll runs and overstated the zero-budget
 deferral, and that no decided test covered a TLS control record or a
-`close_notify`. In round 7 the deferral passes `consume_budget`. Each of
-these mutations, run alone and restored, failed its test (local macOS arm64,
-recorded in `batter-0naj.1`): removing the yield point (the spent-budget and
-read-spends-the-budget tests); moving it before the idle read (the
-read-spends-the-budget test); dropping its Running condition (the test whose
-end was read first) or its gate condition (the zero-budget deadline and
-ready-at-a-stop tests); keeping only its task-dump half,
-`coop::unconstrained(consume_budget())` (the two budget tests); removing the
-ended-connection check before `send_request` (the TLS `close_notify` test and
-four earlier tests); counting every later decision-phase poll as an ended
-connection (the TLS session-ticket test alone); and writing `POST ` to the
-raw stream after a failed handshake (the failed-handshake test, which passed
-before the peer kept reading to the close). Adding a second yield point
-before the idle read, with the first kept, only defers more and failed no
-test. Reverting to the earlier budget-only check cannot fail any local test,
-because the trace half is unreachable without `tokio_unstable`.
+`close_notify`. Round 7 made the deferral pass `consume_budget`.
+
+The next terminal review found two problems with that:
+- the call spent the last budget unit, so a decision that already held Allow
+  on a Tokio oneshot, which checks the budget before its value
+  (`src/sync/oneshot.rs:1318-1320`), starved until the deadline; a temporary
+  test reproduced it with 0 request bytes at the peer;
+- its task-dump half could have no failing test without `tokio_unstable`.
+
+It also found request-marker assertions lost in the whole-stream TLS checks,
+TLS fixtures that a split hello or a fragmented record could desynchronise,
+and two wording gaps. Under a coordinator decision recorded in `batter-0naj.1`
+(owner informed, reversible), the peer-end property is now bounded to the end
+the exchange's own idle read returned before the verdict. Round 8 restored the
+budget-only deferral of rounds 3 to 6 and removed the task-dump half. It
+rewrote the TLS decision tests against a hand-driven server and restored the
+marker checks.
+
+Each of these round-8 mutations, run alone and restored, failed its test
+(local macOS arm64, recorded in `batter-0naj.1`):
+
+| Mutation | Failing tests |
+| --- | --- |
+| Removing the deferral | the spent-budget and read-spends-the-budget tests |
+| Moving the deferral before the idle read | the read-spends-the-budget test |
+| Dropping the deferral's Running condition | the test whose end was read first |
+| Dropping the deferral's gate condition | the zero-budget deadline and ready-at-a-stop tests |
+| Restoring the spending `consume_budget` probe | the one-unit starvation test, alone |
+| Removing the ended-connection check before `send_request` | the TLS `close_notify` test and four earlier tests |
+| Counting every later decision-phase poll as an ended connection | the TLS session-ticket test, alone |
+| Writing `POST ` to the raw stream after a failed handshake | the failed-handshake test |
+
+A checker test shows the marker check rejecting a well-framed hello that
+carries the request target or `HTTP/1.1`, which framing alone accepts.
 
 ## Capacity and blocking work (2026-11-11)
 
