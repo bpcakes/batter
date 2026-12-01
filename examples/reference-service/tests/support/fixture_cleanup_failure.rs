@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use batter::sqlx::test_support::{BodyFailure, ConnectionPlan, FixtureError, FixtureSuite};
+use batter::sqlx::test_support::{
+    BodyFailure, ConnectionPlan, FixtureError, low_level::ManualFixtureSuite,
+};
 use postgres_test_harness::{HarnessConfig, PostgresHarness, cleanup_stale_databases};
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::oneshot;
@@ -22,23 +24,25 @@ pub async fn probe() -> ProbeResult {
     let observer = super::admin_pool(&harness, 1).await?;
     let (ready_sender, ready_receiver) = oneshot::channel();
     let (release_sender, release_receiver) = oneshot::channel();
-    let mut run = FixtureSuite::new(harness).start(move |scope| {
-        Box::pin(async move {
-            let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
-            let fixture = scope.empty(&plan).await?;
-            ready_sender
-                .send(fixture.database_name().to_owned())
-                .expect("test observer alive");
-            release_receiver
-                .await
-                .expect("catalog lock acknowledgement");
-            sqlx::query("SELECT 1 / 0")
-                .execute(&fixture.pools()[0])
-                .await
-                .map_err(FixtureError::Observe)?;
-            Ok::<_, FixtureError>(())
-        })
-    });
+    let mut run = ManualFixtureSuite::new(harness)
+        .into_suite()
+        .start(move |scope| {
+            Box::pin(async move {
+                let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
+                let fixture = scope.empty(&plan).await?;
+                ready_sender
+                    .send(fixture.database_name().to_owned())
+                    .expect("test observer alive");
+                release_receiver
+                    .await
+                    .expect("catalog lock acknowledgement");
+                sqlx::query("SELECT 1 / 0")
+                    .execute(&fixture.pools()[0])
+                    .await
+                    .map_err(FixtureError::Observe)?;
+                Ok::<_, FixtureError>(())
+            })
+        });
     let name = ready_receiver.await?;
     let mut lock = observer.begin().await?;
     sqlx::query("LOCK TABLE pg_catalog.pg_shdescription IN ACCESS EXCLUSIVE MODE")
@@ -97,7 +101,7 @@ async fn low_level_both() -> ProbeResult {
         .with_operation_timeout(Duration::from_secs(1))?;
     let harness = PostgresHarness::start(config).await?;
     let observer = super::admin_pool(&harness, 1).await?;
-    let suite = FixtureSuite::new(harness);
+    let suite = ManualFixtureSuite::new(harness);
     let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
     let fixture = suite.empty(&plan).await?;
     let name = fixture.database_name().to_owned();
@@ -144,32 +148,34 @@ pub async fn deferred_and_consuming() -> ProbeResult {
     let (ready_sender, ready_receiver) = oneshot::channel();
     let (release_sender, release_receiver) = oneshot::channel();
     let body_harness = harness.clone();
-    let mut run = FixtureSuite::new(harness.clone()).start(move |scope| {
-        Box::pin(async move {
-            let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
-            let fixture = scope.empty(&plan).await?;
-            ready_sender
-                .send(fixture.database_name().to_owned())
-                .expect("observer alive");
-            release_receiver.await.expect("catalog lock acknowledged");
-            // No client ever connected to the deferred database; its quiescence
-            // precedes explicit handoff to the native queue.
-            deferred
-                .defer_cleanup()
-                .await
-                .map_err(FixtureError::Harness)?;
-            // External shutdown must not consume the deferred failure/barrier.
-            body_harness
-                .shutdown()
-                .await
-                .map_err(FixtureError::Harness)?;
-            sqlx::query("SELECT 1 / 0")
-                .execute(&fixture.pools()[0])
-                .await
-                .map_err(FixtureError::Observe)?;
-            Ok::<_, FixtureError>(())
-        })
-    });
+    let mut run = ManualFixtureSuite::new(harness.clone())
+        .into_suite()
+        .start(move |scope| {
+            Box::pin(async move {
+                let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
+                let fixture = scope.empty(&plan).await?;
+                ready_sender
+                    .send(fixture.database_name().to_owned())
+                    .expect("observer alive");
+                release_receiver.await.expect("catalog lock acknowledged");
+                // No client ever connected to the deferred database; its quiescence
+                // precedes explicit handoff to the native queue.
+                deferred
+                    .defer_cleanup()
+                    .await
+                    .map_err(FixtureError::Harness)?;
+                // External shutdown must not consume the deferred failure/barrier.
+                body_harness
+                    .shutdown()
+                    .await
+                    .map_err(FixtureError::Harness)?;
+                sqlx::query("SELECT 1 / 0")
+                    .execute(&fixture.pools()[0])
+                    .await
+                    .map_err(FixtureError::Observe)?;
+                Ok::<_, FixtureError>(())
+            })
+        });
     let name = tokio::time::timeout(Duration::from_secs(5), ready_receiver).await??;
     let mut lock = observer.begin().await?;
     sqlx::query("LOCK TABLE pg_catalog.pg_shdescription IN ACCESS EXCLUSIVE MODE")

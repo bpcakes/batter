@@ -2,7 +2,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use batter_core::telemetry::with_current_dispatch;
 use postgres_test_harness::{
-    BoxError, DatabaseLease, DatabaseTemplate, PostgresHarness, TemplateSpec,
+    BoxError, DatabaseLease, DatabaseTemplate, PostgresHarness, RootSpec, StepSpec,
 };
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
@@ -22,7 +22,7 @@ use super::{ConnectionPlan, DatabaseFixture, FixtureError, FixtureSuite};
 /// awaited abort instead of unwinding past it.
 async fn in_task<F>(
     endpoint: Arc<HarnessEndpoint>,
-    url: String,
+    target: postgres_test_harness::DatabaseTarget,
     initializer: F,
 ) -> Result<(), BoxError>
 where
@@ -30,7 +30,7 @@ where
 {
     tokio::spawn(with_current_dispatch(initialize(
         endpoint,
-        url,
+        target,
         async move |target: &TemplateTarget| initializer(target).await,
     )))
     .await
@@ -72,7 +72,10 @@ impl FixtureDatabase {
 
 /// Borrowed allocation scope for one owned fixture run.
 ///
-/// Native acquisition producers register with the independent driver before
+/// Inherits [`FixtureSuite`]'s parsed-endpoint contract: the caller must
+/// configure the harness with an endpoint that reaches one PostgreSQL cluster
+/// throughout the run. Native acquisition producers register with the
+/// independent driver before
 /// their delivery waiter can be cancelled. Producers publish leases/templates
 /// before delivery; every declared pool registers, in declaration order and with
 /// no await in between, before the first connectivity check. An eager
@@ -113,7 +116,7 @@ impl FixtureScope {
     /// Preparation is an owned producer, so its initializer must be Send and static.
     /// Cancelling this waiter does not cancel preparation or discard its failure.
     /// The initializer receives the same [`TemplateTarget`] as
-    /// [`super::FixtureSuite::template`] describes, and the same
+    /// [`super::low_level::ManualFixtureSuite::template`] describes, and the same
     /// [`FixtureError::Endpoint`] refusal precedes the lookup; a refused call
     /// starts no producer, so the report records nothing for it.
     ///
@@ -122,7 +125,7 @@ impl FixtureScope {
     /// and retain the [`FixtureTemplate`] that this scope issues.
     pub async fn template<F>(
         &mut self,
-        spec: TemplateSpec,
+        spec: RootSpec,
         initializer: F,
     ) -> Result<FixtureTemplate, FixtureError>
     where
@@ -134,17 +137,21 @@ impl FixtureScope {
         let harness = self.harness.clone();
         self.retain(async move {
             harness
-                .template(spec, move |url| in_task(endpoint, url, initializer))
+                .template_target(spec, move |target| in_task(endpoint, target, initializer))
                 .await
         })
         .await
     }
 
-    /// Retain a child of a template this scope's suite retains, as
-    /// [`super::FixtureSuite::derive`] describes, with the owned preparation
-    /// and panic handling of [`Self::template`]. A `parent` the suite did not
-    /// retain is refused with [`FixtureError::UnknownTemplate`] before any
-    /// producer starts.
+    /// Retain a child of a template this scope's suite retains: a copy of
+    /// `parent` with one more setup step, cached by the parent's identity plus
+    /// `spec`.
+    ///
+    /// Shares the endpoint refusal before lookup, [`TemplateTarget`] contract,
+    /// owned preparation, and panic-to-abort handling of [`Self::template`],
+    /// here for the writable child copy. `spec` fingerprints only the local
+    /// step. A `parent` the suite did not retain is refused with
+    /// [`FixtureError::UnknownTemplate`] before any producer starts.
     ///
     /// ```no_run
     /// use batter_sqlx::test_support::{ConnectionPlan, FixtureError, FixtureSuite, template_spec};
@@ -158,7 +165,7 @@ impl FixtureScope {
     ///         }))
     ///         .await?;
     ///     let seeded = scope
-    ///         .derive(&schema, template_spec(&[], "seed-v1"), |target| Box::pin(async move {
+    ///         .derive(&schema, batter_sqlx::test_support::template_step(&[], "seed-v1"), |target| Box::pin(async move {
     ///             sqlx::query("INSERT INTO items VALUES (1)").execute(target.executor()).await?;
     ///             Ok(())
     ///         }))
@@ -171,12 +178,14 @@ impl FixtureScope {
     /// # Ok(()) }
     /// ```
     ///
-    /// Migration: replace the owned `TemplateTarget` initializer with a boxed
-    /// future borrowing the child target, as above.
+    /// Migration: replace `DatabaseTemplate::derive` or the removed
+    /// `FixtureSuite::derive` with `scope.derive(&parent, spec, ...)` inside
+    /// [`FixtureSuite::start`] (or [`super::low_level::ManualFixtureSuite::derive`] when
+    /// manual, cancellation-sensitive preparation is explicitly required).
     pub async fn derive<F>(
         &mut self,
         parent: &FixtureTemplate,
-        spec: TemplateSpec,
+        spec: StepSpec,
         initializer: F,
     ) -> Result<FixtureTemplate, FixtureError>
     where
@@ -187,7 +196,7 @@ impl FixtureScope {
         let parent = self.retained(parent)?;
         self.retain(async move {
             parent
-                .derive(spec, move |url| in_task(endpoint, url, initializer))
+                .derive_target(spec, move |target| in_task(endpoint, target, initializer))
                 .await
         })
         .await
@@ -297,18 +306,17 @@ impl FixtureScope {
         index: usize,
         plan: &ConnectionPlan,
     ) -> Result<FixtureDatabase, FixtureError> {
-        let name = self
+        let target = self
             .resources
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .fixtures[index]
             .lease
-            .database_name()
-            .to_owned();
+            .target();
         // A refusal is retained before constructing any pool. The driver
         // already owns the lease and will clean it after the body exits.
         let resolved = plan
-            .resolve(endpoint, &name)
+            .resolve(endpoint, &target)
             .map_err(|error| self.pool_failed(index, error))?;
         // No await separates delivery from this registration: a waiter cancelled
         // later leaves every declared pool registered. Unlike connect().await,
@@ -327,7 +335,7 @@ impl FixtureScope {
             .map_err(|error| self.pool_failed(index, error))?;
         Ok(FixtureDatabase {
             pools,
-            name,
+            name: target.database_name().to_owned(),
             plan: plan.id(),
         })
     }

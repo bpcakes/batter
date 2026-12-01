@@ -20,6 +20,8 @@ TARGETS = {
         "encoded_application_name_reaches_template_and_lease",
         "same_native_template_has_distinct_suite_handles",
         "retained_report_does_not_hold_template_lock",
+        "lease_requires_its_issuing_harness_even_at_the_same_endpoint",
+        "failed_and_panicking_derived_steps_are_aborted_before_retry",
     },
     "fixture_template_live": {"template_environment_is_checked_on_cold_and_warm_lookups"},
     # Mutates a built-in function ACL in the dedicated admin database; keep

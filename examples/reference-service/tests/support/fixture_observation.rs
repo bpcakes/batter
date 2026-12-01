@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use batter::sqlx::test_support::{
-    CleanupPhase, ConnectionPlan, FixtureError, FixtureRun, FixtureSuite, SessionObserver,
+    CleanupPhase, ConnectionPlan, FixtureError, FixtureRun, SessionObserver,
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::sync::oneshot;
@@ -23,7 +23,8 @@ pub async fn admin() -> Result<PgPool, Box<dyn std::error::Error + Send + Sync>>
 pub async fn empty(
     observer: SessionObserver,
 ) -> Result<Run, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(FixtureSuite::new(super::harness().await?)
+    Ok(super::suite()
+        .await?
         .with_session_observer(observer)
         .start(|scope| {
             Box::pin(async move {
@@ -111,7 +112,8 @@ pub async fn replacement_before_first_attempt() -> ProbeResult {
     let control = SessionObserver::new(original.clone(), BOUND)?;
     let (ready, entered) = oneshot::channel();
     let (release, gate) = oneshot::channel();
-    let run = FixtureSuite::new(super::harness().await?)
+    let run = super::suite()
+        .await?
         .with_session_observer(control.clone())
         .start(move |scope| {
             Box::pin(async move {
@@ -144,7 +146,8 @@ pub async fn premature_shared_close_recovers() -> ProbeResult {
     let first = empty(control.clone()).await?;
     let (ready, entered) = oneshot::channel();
     let (release, gate) = oneshot::channel();
-    let second = FixtureSuite::new(super::harness().await?)
+    let second = super::suite()
+        .await?
         .with_session_observer(control.clone())
         .start(move |scope| {
             Box::pin(async move {

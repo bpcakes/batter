@@ -8,9 +8,9 @@ use std::{
 };
 
 use batter::sqlx::test_support::{
-    BodyFailure, ConnectionPlan, FixtureDatabase, FixtureError, FixtureScope, FixtureSuite,
-    FixtureTemplate, MigrationBundle, MigrationInput, TemplateTarget, observe_blocked,
-    template_spec,
+    BodyFailure, ConnectionPlan, FixtureDatabase, FixtureError, FixtureScope, FixtureTemplate,
+    MigrationBundle, MigrationInput, TemplateTarget, low_level::ManualFixtureSuite,
+    observe_blocked, template_spec,
 };
 use sqlx::{
     PgPool,
@@ -28,7 +28,7 @@ pub const SQL: &str =
 const CHANGED_SQL: &str =
     "CREATE TABLE fixture_probe (id bigint PRIMARY KEY, value bigint NOT NULL DEFAULT 20)";
 
-fn spec(sql: &str) -> postgres_test_harness::TemplateSpec {
+fn spec(sql: &str) -> postgres_test_harness::RootSpec {
     template_spec(
         &[MigrationBundle {
             identity: "probe",
@@ -135,13 +135,27 @@ async fn derived_template(
 ) -> ProbeResult {
     let parent_name = parent.database_name().to_owned();
     let child = scope
-        .derive(parent, spec(SEED_SQL), move |target| {
-            Box::pin(async move {
-                assert_ne!(target.database_name(), parent_name);
-                sqlx::query(SEED_SQL).execute(target.executor()).await?;
-                Ok(())
-            })
-        })
+        .derive(
+            parent,
+            batter::sqlx::test_support::template_step(
+                &[MigrationBundle {
+                    identity: "seed",
+                    migrations: &[MigrationInput {
+                        identity: "1",
+                        kind: "simple",
+                        sql: SEED_SQL.as_bytes(),
+                    }],
+                }],
+                "probe-seed-v1",
+            ),
+            move |target| {
+                Box::pin(async move {
+                    assert_ne!(target.database_name(), parent_name);
+                    sqlx::query(SEED_SQL).execute(target.executor()).await?;
+                    Ok(())
+                })
+            },
+        )
         .await?;
     assert_ne!(child.database_name(), parent.database_name());
     assert_ne!(child.fingerprint(), parent.fingerprint());
@@ -293,7 +307,8 @@ pub async fn lock_operation() -> ProbeResult {
 pub async fn returned_body_failure() -> ProbeResult {
     let harness = super::harness().await?;
     let observer = super::admin_pool(&harness, 1).await?;
-    let report = FixtureSuite::new(harness)
+    let report = ManualFixtureSuite::new(harness)
+        .into_suite()
         .start(|scope| {
             Box::pin(async move {
                 let excessive =

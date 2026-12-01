@@ -40,7 +40,7 @@ use runlimit_postgres::{
     attempts::{PgAttemptClaimResult, PostgresAttemptLimiter, low_level},
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
-use support::{TEST_DATABASE_URL, admin_pool, key_in_capacity_shard};
+use support::{admin_pool, key_in_capacity_shard, test_connect_options};
 
 /// A name unique to this test run, within PostgreSQL's 63-byte limit.
 fn unique(label: &str) -> String {
@@ -200,7 +200,6 @@ const LIMITER_TABLES: [&str; 5] = [
 /// A one-connection pool whose sessions search `path` and run `setup`, as an
 /// application's sessions might.
 async fn session_pool(path: &str, setup: &str) -> PgPool {
-    let url = std::env::var(TEST_DATABASE_URL).expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL");
     let setup = format!("SET search_path = {path};\n{setup}");
     PgPoolOptions::new()
         .max_connections(1)
@@ -213,7 +212,7 @@ async fn session_pool(path: &str, setup: &str) -> PgPool {
                 Ok(())
             })
         })
-        .connect(&url)
+        .connect_with(test_connect_options())
         .await
         .expect("connect the session pool")
 }

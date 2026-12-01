@@ -20,7 +20,6 @@ use std::{
     fmt::Write as _,
     fs::File,
     io::Read,
-    str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -38,7 +37,7 @@ pub(crate) struct Fixture {
     // preserves its revision for idempotence and drift-repair tests.
     next_revision: std::sync::atomic::AtomicU64,
     admin: PgConnection,
-    url: String,
+    options: PgConnectOptions,
     password: String,
     schema: String,
     migrator: String,
@@ -65,7 +64,8 @@ impl Fixture {
     async fn create() -> Result<Self> {
         let url = std::env::var("BATTER_SQLX_ADMIN_URL")
             .map_err(|_| std::io::Error::other("live checks require BATTER_SQLX_ADMIN_URL"))?;
-        let mut admin = bounded(PgConnection::connect(&url)).await??;
+        let options = batter_sqlx::low_level::explicit_connect_options(&url)?;
+        let mut admin = bounded(PgConnection::connect_with(&options)).await??;
         let superuser: bool = bounded(
             sqlx::query_scalar(
                 "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user",
@@ -85,7 +85,7 @@ impl Fixture {
         let mut fixture = Self {
             next_revision: std::sync::atomic::AtomicU64::new(1),
             admin,
-            url,
+            options,
             password: random_password()?,
             schema: format!("batter_mo_{suffix}"),
             migrator: format!("batter_mo_migrator_{suffix}"),
@@ -178,7 +178,9 @@ impl Fixture {
             Role::Migrator => &self.migrator,
             Role::Reader => &self.reader,
         };
-        let options = PgConnectOptions::from_str(&self.url)?
+        let options = self
+            .options
+            .clone()
             .username(login)
             .password(&self.password)
             .options([("search_path", self.schema.as_str())])

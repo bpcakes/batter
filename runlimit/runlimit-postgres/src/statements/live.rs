@@ -7,7 +7,6 @@
 
 use std::{
     collections::BTreeSet,
-    str::FromStr as _,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -43,15 +42,17 @@ const fn histories_of(statement: Statement) -> &'static [BundledHistory] {
     }
 }
 
+#[path = "../../tests/support/endpoint.rs"]
+mod endpoint;
+
 // The live suites' `tests/support` fixture is an integration-test module,
 // out of a unit test's reach, so this check provisions its own empty schema
 // and connects with the path a limiter pins, verified on connect.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn postgres_resolves_every_statement_in_its_familys_schema() {
-    let url = std::env::var("RUNLIMIT_POSTGRES_TEST_DATABASE_URL")
-        .expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL is required for ignored tests");
-    let admin = PgPool::connect(&url)
+    let options = endpoint::test_connect_options();
+    let admin = PgPool::connect_with(options.clone())
         .await
         .expect("connect to the test database");
     let started = SystemTime::now()
@@ -69,7 +70,8 @@ async fn postgres_resolves_every_statement_in_its_familys_schema() {
         administer(&admin, format!("CREATE SCHEMA {schema}")).await;
         // A setup failure is kept like a preparation failure, so the schema
         // is dropped before anything is reported.
-        if let Err(failure) = check_history(&url, &schema, history, &inventory, &mut findings).await
+        if let Err(failure) =
+            check_history(&options, &schema, history, &inventory, &mut findings).await
         {
             findings
                 .failures
@@ -90,6 +92,17 @@ async fn postgres_resolves_every_statement_in_its_familys_schema() {
     );
 }
 
+#[path = "../../tests/support/routing_probe.rs"]
+mod routing_probe;
+
+#[test]
+fn ambient_pghostaddr_is_rejected_before_opening_statement_check_pool() {
+    routing_probe::assert_refused(
+        "statements::live::postgres_resolves_every_statement_in_its_familys_schema",
+        endpoint::TEST_DATABASE_URL,
+    );
+}
+
 /// What the check found: each statement prepared, and each failure.
 #[derive(Default)]
 struct Findings {
@@ -100,7 +113,7 @@ struct Findings {
 /// Connects inside the empty `schema`, checks `history` there, and closes
 /// the connection whatever the check found.
 async fn check_history(
-    url: &str,
+    admin: &PgConnectOptions,
     schema: &str,
     history: BundledHistory,
     inventory: &[(String, Statement)],
@@ -108,8 +121,8 @@ async fn check_history(
 ) -> Result<(), String> {
     let pinned =
         PostgresSchema::new(schema).map_err(|error| format!("name the schema: {error}"))?;
-    let options = PgConnectOptions::from_str(url)
-        .map_err(|error| format!("parse the test database URL: {error}"))?
+    let options = admin
+        .clone()
         .options([("search_path", pinned.search_path())]);
     let pool = PgPoolOptions::new()
         .max_connections(1)

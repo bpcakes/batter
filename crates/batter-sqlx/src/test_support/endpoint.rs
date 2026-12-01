@@ -19,39 +19,14 @@ use tokio_postgres::config::{
 
 const DEFAULT_PORT: u16 = 5432;
 
-/// Native options for `lease`'s database on the server the harness
-/// provisioned it on.
+/// Native options for this lease's exact provisioner-issued database name.
+/// The supplied harness must be the issuer or a clone of it. SQLx resolves
+/// hostnames when it connects, so the endpoint must serve a single cluster
+/// throughout the run. Callers own the settings they change and pools they open.
 ///
-/// Each call parses the harness admin URL with tokio-postgres, the parser the
-/// harness itself connects with (fixture suites and scopes keep one parse
-/// instead), and builds SQLx options from that parse field by
-/// field: host or Unix socket, port (5432 when the URL names none), user,
-/// password (none when the URL omits it; no passfile is read) and the harness
-/// connector’s plaintext transport, plus the lease's recorded database. The lease, not a
-/// free-form name, selects the database, so these options cannot open the
-/// admin database or a database no lease names; a lease whose URL does not
-/// name its database is refused with [`super::LeaseDatabaseMismatch`], and
-/// one that reaches another server, login or session settings than this
-/// harness's admin URL with [`HarnessEndpointReason::LeaseEndpointMismatch`],
-/// and one naming this harness's admin database with
-/// [`HarnessEndpointReason::LeaseNamesAdminDatabase`].
-/// That is an endpoint match, not proof of ownership: the harness gives a
-/// lease no issuer identity, so a lease from a second harness on the same
-/// server and login is accepted, and the caller remains responsible for
-/// passing a lease it holds. The guarantees describe the options as returned:
-/// `PgConnectOptions` keeps its native setters, and a caller that changes the
-/// database or host afterwards must preserve them itself.
-/// Test code that connects to a leased database directly, such as a
-/// diagnostic pool beside a fixture, uses this
-/// instead of handing `admin_database_url()` or a lease URL to SQLx, whose
-/// parse can differ (for example through an ambient `PG*` variable, a `dbname`
-/// parameter or path normalization).
-///
-/// Refuses with [`UnsupportedHarnessEndpoint`] inside
-/// `sqlx::Error::Configuration` when a client `PG*` environment variable is
-/// set (SQLx would read some, and no setter clears them) or when the admin URL
-/// selects something these
-/// options cannot carry faithfully; see [`HarnessEndpointReason`].
+/// Migration: `LeaseDatabaseMismatch` and URL comparisons are superseded by
+/// [`HarnessEndpointReason::ForeignLease`]. Passing a lease from an independent
+/// harness at the same address now fails before connection construction.
 ///
 /// Migration: `test_support::harness_connect_options` moved to
 /// `test_support::low_level::harness_connect_options`.
@@ -71,33 +46,23 @@ pub fn harness_connect_options(
     harness: &PostgresHarness,
     lease: &DatabaseLease,
 ) -> Result<PgConnectOptions, sqlx::Error> {
-    lease_options(
-        harness.admin_database_url(),
-        lease.database_url(),
-        lease.database_name(),
-        Environment::process(),
-    )
-}
-
-fn lease_options(
-    admin_url: &str,
-    lease_url: &str,
-    name: &str,
-    environment: Environment,
-) -> Result<PgConnectOptions, sqlx::Error> {
-    let endpoint = HarnessEndpoint::from_admin_url(admin_url, environment)?;
-    endpoint.bind(lease_url, name)?;
-    endpoint.fixture_options(name)
+    let issued = lease.target();
+    if !issued.is_issued_by(harness) {
+        return Err(refusal(HarnessEndpointReason::ForeignLease));
+    }
+    let endpoint =
+        HarnessEndpoint::from_admin_url(harness.admin_database_url(), Environment::process())?;
+    endpoint.fixture_options(issued.database_name())
 }
 
 /// Native options for the harness's own administrative database.
 ///
-/// The same per-call parse as [`harness_connect_options`], for the database
-/// the admin URL itself selects, with the same refusals: a client `PG*`
-/// variable, or an admin URL these options cannot carry (including a `dbname`
-/// parameter, which would retarget every lease; see
-/// [`HarnessEndpointReason::DatabaseParameter`]). Use it for observer pools
-/// that inspect the catalog beside a fixture.
+/// The same per-call parse and stable single-cluster endpoint obligation as
+/// [`harness_connect_options`], for the database the admin URL itself selects,
+/// with the same refusals: a client `PG*` variable, or an admin URL these
+/// options cannot carry (including a `dbname` parameter, which would retarget
+/// every lease; see [`HarnessEndpointReason::DatabaseParameter`]). Use it for
+/// observer pools that inspect the catalog beside a fixture.
 ///
 /// Migration: `test_support::harness_admin_connect_options` moved to
 /// `test_support::low_level::harness_admin_connect_options`.
@@ -135,6 +100,40 @@ pub fn harness_admin_connect_options(
 /// or a template initializer runs, since provisioning can take a while.
 #[derive(Clone)]
 pub(super) struct SuiteEndpoint(Result<Arc<HarnessEndpoint>, UnsupportedHarnessEndpoint>);
+
+/// An explicit external endpoint shared by the provisioner and fixture clients.
+/// Supply a URL naming one cluster for the entire run. Both clients use
+/// plaintext and a single declared login. DNS failover between connections
+/// is outside this contract. Debug output omits the URL and password.
+pub struct FixtureEndpoint {
+    url: url::Url,
+    endpoint: Arc<HarnessEndpoint>,
+}
+
+impl FixtureEndpoint {
+    /// Validate the same normalized URL representation that the native harness
+    /// will receive. See [`super::FixtureSuite::provision`] for a full example.
+    pub fn parse(input: &str) -> Result<Self, UnsupportedHarnessEndpoint> {
+        let url = url::Url::parse(input).map_err(|_| UnsupportedHarnessEndpoint {
+            reason: HarnessEndpointReason::Unparseable,
+        })?;
+        let endpoint = Arc::new(HarnessEndpoint::parse(url.as_str())?);
+        Ok(Self { url, endpoint })
+    }
+
+    pub(super) fn admit(self) -> Result<(String, SuiteEndpoint), super::FixtureError> {
+        Environment::process()
+            .check()
+            .map_err(super::FixtureError::Endpoint)?;
+        Ok((self.url.into(), SuiteEndpoint(Ok(self.endpoint))))
+    }
+}
+
+impl std::fmt::Debug for FixtureEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.endpoint.fmt(f)
+    }
+}
 
 impl SuiteEndpoint {
     pub(super) fn new(harness: &PostgresHarness) -> Self {
@@ -174,11 +173,6 @@ pub(super) struct HarnessEndpoint {
     /// tokio-postgres's raw `options` as `-c key=value` pairs, from which
     /// SQLx's setter rebuilds the raw text byte for byte (checked at parse).
     options: Option<Vec<(String, String)>>,
-    /// Compared when binding a lease, whose URL the harness derives from the
-    /// admin URL; SQLx options carry neither this nor the next field.
-    connect_timeout: Option<std::time::Duration>,
-    /// `channel_binding=disable`; SQLx does not implement channel binding.
-    channel_binding_disabled: bool,
     admin_database: String,
 }
 
@@ -251,13 +245,10 @@ impl Environment {
     }
 
     /// The current process environment: variable names only, never values.
-    /// This is a declared environment seam in
-    /// `crates/batter/tests/process_environment_ownership.rs`; keep it the
-    /// crate's only read.
+    /// Use the same process read boundary as standalone URL admission.
     pub(super) fn process() -> Self {
         Self {
-            pg_variables: std::env::vars_os()
-                .any(|(key, _)| is_client_variable(key.as_encoded_bytes())),
+            pg_variables: crate::environment::first_variable(is_client_variable).is_some(),
         }
     }
 }
@@ -378,24 +369,8 @@ impl HarnessEndpoint {
             password,
             application_name: config.get_application_name().map(str::to_owned),
             options,
-            connect_timeout: config.get_connect_timeout().copied(),
-            channel_binding_disabled: config.get_channel_binding() == ChannelBinding::Disable,
             admin_database,
         })
-    }
-
-    /// Only the standalone diagnostic helper accepts an independently supplied lease.
-    fn bind(&self, url: &str, name: &str) -> Result<(), sqlx::Error> {
-        let config = tokio_postgres::Config::from_str(url)
-            .ok()
-            .filter(|config| config.get_dbname() == Some(name))
-            .ok_or_else(|| sqlx::Error::Configuration(Box::new(super::LeaseDatabaseMismatch)))?;
-        let issuer = Self::from_config(url, &config)
-            .map_err(|_| refusal(HarnessEndpointReason::LeaseEndpointMismatch))?;
-        if !self.same_server_and_login(&issuer) {
-            return Err(refusal(HarnessEndpointReason::LeaseEndpointMismatch));
-        }
-        Ok(())
     }
 
     /// The caller obtained this name from its own lease or template initializer.
@@ -434,19 +409,6 @@ impl HarnessEndpoint {
             options = options.options(pairs.iter().cloned());
         }
         Ok(options)
-    }
-
-    /// Whether `other` reaches the same server with the same login and session
-    /// settings, whatever database it names.
-    fn same_server_and_login(&self, other: &Self) -> bool {
-        self.address == other.address
-            && self.port == other.port
-            && self.user == other.user
-            && self.password == other.password
-            && self.application_name == other.application_name
-            && self.options == other.options
-            && self.connect_timeout == other.connect_timeout
-            && self.channel_binding_disabled == other.channel_binding_disabled
     }
 }
 
@@ -502,7 +464,23 @@ fn option_pairs(raw: &str) -> Option<Vec<(String, String)>> {
         .map(|pair| match pair {
             [flag, setting] if flag == "-c" => {
                 let (key, value) = setting.split_once('=')?;
-                (!key.is_empty()).then(|| (key.to_owned(), value.to_owned()))
+                // PostgreSQL maps hyphens in command-line setting names to underscores.
+                // SQLx sends these settings separately in its startup packet.
+                let name = key.to_ascii_lowercase().replace('-', "_");
+                if key.is_empty()
+                    || matches!(
+                        name.as_str(),
+                        "timezone"
+                            | "datestyle"
+                            | "client_encoding"
+                            | "extra_float_digits"
+                            | "application_name"
+                    )
+                    || setting.chars().any(|c| c.is_control())
+                {
+                    return None;
+                }
+                Some((key.to_owned(), value.to_owned()))
             }
             _ => None,
         })

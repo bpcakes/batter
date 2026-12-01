@@ -7,8 +7,8 @@ use std::{
 };
 
 use batter::sqlx::test_support::{
-    AcquisitionFailure, BodyFailure, ConnectionPlan, FixtureError, FixtureScope, FixtureSuite,
-    FixtureTemplate, PlannedPool, template_spec,
+    AcquisitionFailure, BodyFailure, ConnectionPlan, FixtureError, FixtureScope, FixtureTemplate,
+    PlannedPool, low_level::ManualFixtureSuite, template_spec,
 };
 use postgres_test_harness::{HarnessConfig, PostgresHarness, cleanup_stale_databases};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -149,8 +149,8 @@ async fn catalog_lock(
 async fn prepare_suite(
     harness: PostgresHarness,
     mode: Creation,
-) -> Result<(FixtureSuite, Creation<FixtureTemplate>), FixtureError> {
-    let mut suite = FixtureSuite::new(harness);
+) -> Result<(ManualFixtureSuite, Creation<FixtureTemplate>), FixtureError> {
+    let mut suite = ManualFixtureSuite::new(harness);
     let prepared = match mode {
         Creation::Empty => Creation::Empty,
         Creation::Clone(()) => Creation::Clone(
@@ -164,12 +164,12 @@ async fn prepare_suite(
 }
 
 fn start_creation(
-    suite: FixtureSuite,
+    suite: ManualFixtureSuite,
     mode: Creation<FixtureTemplate>,
     cancel_receiver: oneshot::Receiver<()>,
     body_sender: oneshot::Sender<()>,
 ) -> batter::sqlx::test_support::FixtureRun<(), FixtureError> {
-    suite.start(move |scope| {
+    suite.into_suite().start(move |scope| {
         Box::pin(async move {
             let result = tokio::select! {
                 result = create(scope, mode) => result,
@@ -226,7 +226,7 @@ async fn failed_template(panic_choice: FixtureFailure) -> ProbeResult {
     let (release_sender, release_receiver) = oneshot::channel();
     let (cancel_sender, cancel_receiver) = oneshot::channel();
     let (body_sender, body_receiver) = oneshot::channel();
-    let mut run = FixtureSuite::new(harness.clone()).start(move |scope| Box::pin(async move {
+    let mut run = ManualFixtureSuite::new(harness.clone()).into_suite().start(move |scope| Box::pin(async move {
         let result = tokio::select! {
             result = scope.template(template_spec(&[], "failed-template-v1"), move |_| Box::pin(async move {
                 let _ = ready_sender.send(());
@@ -297,31 +297,33 @@ fn assert_template_failure(
 
 pub async fn shared_admission() -> ProbeResult {
     let harness = harness(4).await?;
-    let suite = FixtureSuite::new(harness.clone());
+    let suite = ManualFixtureSuite::new(harness.clone());
     let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
     let held = suite.empty(&plan).await?;
     let observer = super::admin_pool(&harness, 1).await?;
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let (started_sender, started_receiver) = oneshot::channel();
-    let mut run = FixtureSuite::new(harness.clone()).start(move |scope| {
-        Box::pin(async move {
-            let plan = ConnectionPlan::new(
-                vec![
-                    PgPoolOptions::new()
-                        .max_connections(1)
-                        .after_connect(move |_, _| {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            Box::pin(async { Ok(()) })
-                        }),
-                ],
-                0,
-            )?;
-            let _ = started_sender.send(());
-            let db = scope.empty(&plan).await?;
-            Ok::<_, FixtureError>(db.database_name().to_owned())
-        })
-    });
+    let mut run = ManualFixtureSuite::new(harness.clone())
+        .into_suite()
+        .start(move |scope| {
+            Box::pin(async move {
+                let plan = ConnectionPlan::new(
+                    vec![
+                        PgPoolOptions::new()
+                            .max_connections(1)
+                            .after_connect(move |_, _| {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                Box::pin(async { Ok(()) })
+                            }),
+                    ],
+                    0,
+                )?;
+                let _ = started_sender.send(());
+                let db = scope.empty(&plan).await?;
+                Ok::<_, FixtureError>(db.database_name().to_owned())
+            })
+        });
     started_receiver.await?;
     let pending = tokio::time::timeout(Duration::from_millis(100), run.wait())
         .await

@@ -8,27 +8,18 @@
 
 use std::{
     process,
-    str::FromStr as _,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use runlimit_core::{RateLimitPolicy, SubjectKey};
 use runlimit_postgres::PostgresSchema;
-use sqlx::{
-    AssertSqlSafe, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 
-/// Names the disposable database every ignored live test requires.
-pub const TEST_DATABASE_URL: &str = "RUNLIMIT_POSTGRES_TEST_DATABASE_URL";
+pub mod endpoint;
+pub use endpoint::test_connect_options;
 
 static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
-
-fn database_url() -> String {
-    std::env::var(TEST_DATABASE_URL)
-        .expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL is required for ignored integration tests")
-}
 
 /// The schema [`admin_pool`]'s sessions search and create tables in.
 pub fn default_schema() -> PostgresSchema {
@@ -39,9 +30,7 @@ pub fn default_schema() -> PostgresSchema {
 /// fixture's own unqualified queries read the tables a limiter pinned to it
 /// writes, whatever path the test URL's role would otherwise use.
 pub async fn admin_pool(maximum_connections: u32) -> PgPool {
-    let options = PgConnectOptions::from_str(&database_url())
-        .expect("parse the integration-test database URL")
-        .options([("search_path", "public")]);
+    let options = test_connect_options().options([("search_path", "public")]);
     PgPoolOptions::new()
         .max_connections(maximum_connections)
         .connect_with(options)
@@ -112,7 +101,7 @@ impl IsolatedSchema {
                     Ok(())
                 })
             })
-            .connect(&database_url())
+            .connect_with(test_connect_options())
             .await
             .expect("connect isolated-schema pool");
         let search_path = sqlx::query_scalar::<_, Vec<String>>("SELECT current_schemas(false)")

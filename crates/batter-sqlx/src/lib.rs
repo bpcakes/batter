@@ -58,6 +58,7 @@ mod atomic;
 mod atomic_context;
 mod atomic_policy;
 mod atomic_runner;
+mod environment;
 mod failure;
 mod native_query;
 mod pooled_query;

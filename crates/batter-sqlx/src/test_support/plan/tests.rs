@@ -58,8 +58,7 @@ fn lease_login_uses_the_suite_endpoint_and_native_lease_name() {
         PlannedPool::lease_login(one()),
         PlannedPool::lease_login(one()),
     ])
-    .resolve(&harness(LEASE), "pgh_probe_1")
-    .unwrap();
+    .apply_logins(&harness(LEASE).fixture_options("pgh_probe_1").unwrap());
     assert_eq!(resolved.len(), 2);
     for (_, options) in &resolved {
         assert_eq!(identity(options), identity(&expected));
@@ -79,8 +78,7 @@ fn password_login_replaces_only_credentials() {
             secret("loginsecret"),
         ),
     ])
-    .resolve(&harness(LEASE), "pgh_probe_1")
-    .unwrap();
+    .apply_logins(&harness(LEASE).fixture_options("pgh_probe_1").unwrap());
     let (pool, restricted) = &resolved[1];
     assert_eq!(pool.get_max_connections(), 3);
     assert_eq!(identity(restricted), identity(&expected));
@@ -108,27 +106,19 @@ fn socket_hosts_survive_a_password_login() {
         "restricted",
         secret("x1"),
     )])
-    .resolve(&harness(url), "pgh_probe_2")
-    .unwrap();
+    .apply_logins(&harness(url).fixture_options("pgh_probe_2").unwrap());
     assert_eq!(identity(&resolved[0].1), identity(&expected));
     assert_eq!(resolved[0].1.get_username(), "restricted");
     assert_eq!(password(&resolved[0].1).as_deref(), Some("x1"));
 }
 
 #[test]
-fn the_admin_database_is_refused_for_every_declared_login() {
+fn admin_database_is_refused_before_login_selection() {
     use crate::test_support::{HarnessEndpointReason, UnsupportedHarnessEndpoint};
-    for pool in [
-        PlannedPool::lease_login(one()),
-        PlannedPool::password_login(one(), "restricted", secret("loginsecret")),
-    ] {
-        let error = plan(vec![pool])
-            .resolve(&harness(LEASE), "postgres")
-            .unwrap_err();
-        assert!(matches!(error, sqlx::Error::Configuration(source)
-            if source.downcast_ref::<UnsupportedHarnessEndpoint>().map(|error| error.reason())
-                == Some(HarnessEndpointReason::LeaseNamesAdminDatabase)));
-    }
+    let error = harness(LEASE).fixture_options("postgres").unwrap_err();
+    assert!(matches!(error, sqlx::Error::Configuration(source)
+        if source.downcast_ref::<UnsupportedHarnessEndpoint>().map(|error| error.reason())
+            == Some(HarnessEndpointReason::LeaseNamesAdminDatabase)));
 }
 
 #[tokio::test]
@@ -147,8 +137,7 @@ async fn every_pool_registers_before_the_first_connectivity_check() {
         PlannedPool::lease_login(quick()),
         PlannedPool::password_login(quick(), "restricted", secret("loginsecret")),
     ])
-    .resolve(&harness(&url), "pgh_probe_5")
-    .unwrap();
+    .apply_logins(&harness(&url).fixture_options("pgh_probe_5").unwrap());
     let mut registry = Vec::new();
     let pools = construct(resolved, &mut registry);
     assert_eq!(registry.len(), 2);

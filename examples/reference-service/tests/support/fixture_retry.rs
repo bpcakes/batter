@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use batter::sqlx::test_support::{
-    BodyFailure, CleanupPhase, ConnectionPlan, FixtureError, FixtureSuite, SessionObserver,
+    BodyFailure, CleanupPhase, ConnectionPlan, FixtureError, SessionObserver,
+    low_level::ManualFixtureSuite,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -15,7 +16,8 @@ pub async fn pending_completion_recovers() -> ProbeResult {
     let broken = super::admin_pool(&harness, 1).await?;
     broken.close().await;
     let observer = SessionObserver::new(broken.clone(), BOUND)?;
-    let run = FixtureSuite::new(harness)
+    let run = ManualFixtureSuite::new(harness)
+        .into_suite()
         .with_session_observer(observer.clone())
         .start(|scope| Box::pin(failing_body(scope)));
     super::fixture_sessions::phase(&run, CleanupPhase::AwaitingRetry).await;

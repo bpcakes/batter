@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use batter::sqlx::test_support::{FixtureError, FixtureRun, FixtureSuite, SessionObserver};
+use batter::sqlx::test_support::{
+    FixtureError, FixtureRun, SessionObserver, low_level::ManualFixtureSuite,
+};
 
 use super::{ProbeResult, fixture_completion::ObservedRun};
 
@@ -33,8 +35,9 @@ async fn replacement_closes_while_original_is_blocked(
     let replacement = super::fixture_observation::admin().await?;
     let held = original.acquire().await?;
     let control = SessionObserver::new(original.clone(), BOUND)?;
-    let mut run =
-        FixtureSuite::new(harness).start(|_| Box::pin(async { Ok::<_, FixtureError>(()) }));
+    let mut run = ManualFixtureSuite::new(harness)
+        .into_suite()
+        .start(|_| Box::pin(async { Ok::<_, FixtureError>(()) }));
     assert!(tokio::time::timeout(BOUND, run.wait()).await?.is_ok());
     let mut completion = ObservedRun::new(run, control, original.clone(), catalog.clone());
     completion.retry_with(replacement.clone());
@@ -110,8 +113,9 @@ async fn successful_driver_with_blocked_admin_close(
     let session = super::admin_pool(&harness, 1).await?;
     let held = session.acquire().await?;
     let observer = SessionObserver::new(session.clone(), BOUND)?;
-    let mut run =
-        FixtureSuite::new(harness).start(|_| Box::pin(async { Ok::<_, FixtureError>(()) }));
+    let mut run = ManualFixtureSuite::new(harness)
+        .into_suite()
+        .start(|_| Box::pin(async { Ok::<_, FixtureError>(()) }));
     assert!(tokio::time::timeout(BOUND, run.wait()).await?.is_ok());
     let error = ObservedRun::new(run, observer, session.clone(), diagnostic.clone())
         .finish(Duration::from_millis(40))
@@ -158,7 +162,9 @@ async fn cancelled_run(
             .unwrap();
         let run = {
             let _entered = runtime.enter();
-            FixtureSuite::new(harness).start(|_| Box::pin(async { Ok(()) }))
+            ManualFixtureSuite::new(harness)
+                .into_suite()
+                .start(|_| Box::pin(async { Ok(()) }))
         };
         // Real runtime cancellation before first poll, with no acquired lease or
         // test-only driver hook. Admin pools belong to the surviving test runtime.

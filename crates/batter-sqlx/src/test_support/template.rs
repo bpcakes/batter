@@ -13,32 +13,27 @@ use super::endpoint::HarnessEndpoint;
 
 /// A template database retained by a fixture suite.
 ///
-/// Returned by [`super::FixtureSuite::template`], [`super::FixtureSuite::derive`]
-/// and their [`super::FixtureScope`] counterparts, and accepted by their
-/// `from_template` and `derive` methods. It exposes only identity: databases
-/// are cloned from it through a suite or scope, which checks the endpoint and
-/// owns the lease, and children are derived through them too, so every
-/// initializer receives a [`TemplateTarget`]. Cloning or returning this handle
-/// from a run retains only its identity. The issuing suite or scope owns the
-/// native template and its shared PostgreSQL lock.
+/// Obtain a handle from [`super::FixtureScope::template`] or
+/// [`super::FixtureScope::derive`]. The issuing suite retains the native
+/// template and its shared PostgreSQL lock. A cloned or returned handle
+/// carries only the identity checked by [`super::FixtureScope::from_template`].
 ///
 /// Migration: 0.0.1 returned the harness's `DatabaseTemplate`. Replace its
-/// `derive(spec, |url| ..)` with `suite.derive(&template, spec, |target| ..)`
-/// (or `scope.derive`); `database()` and `prewarm(..)` have no replacement on
-/// the fixture path, since their leases would sit outside the suite's
-/// capacity and cleanup. Use `suite.from_template` or `scope.from_template`.
+/// `derive(spec, |url| ..)` with `scope.derive(&template, spec, |target| ..)`
+/// inside [`super::FixtureSuite::start`] (or
+/// [`super::low_level::ManualFixtureSuite::derive`] when manual preparation is required);
+/// `database()` and `prewarm(..)` have no replacement on the fixture path,
+/// since their leases would sit outside the suite's capacity and cleanup. Use
+/// `suite.from_template` or `scope.from_template`.
 ///
 /// ```no_run
-/// use batter_sqlx::test_support::{ConnectionPlan, FixtureSuite, FixtureTemplate, template_spec};
+/// use batter_sqlx::test_support::{ConnectionPlan, FixtureError, FixtureScope, template_spec};
 /// use sqlx::postgres::PgPoolOptions;
-/// # async fn example(mut suite: FixtureSuite) -> Result<(), Box<dyn std::error::Error>> {
-/// let template: FixtureTemplate = suite
-///     .template(template_spec(&[], "empty-v1"), async |_| Ok(()))
-///     .await?;
-/// println!("cloning {}", template.database_name());
+/// # async fn example(scope: &mut FixtureScope) -> Result<(), FixtureError> {
+/// let template = scope.template(template_spec(&[], "empty-v1"), |_| Box::pin(async { Ok(()) })).await?;
 /// let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
-/// let fixture = suite.from_template(&template, &plan).await?;
-/// fixture.finish(Ok::<(), sqlx::Error>(())).await?;
+/// let fixture = scope.from_template(&template, &plan).await?;
+/// assert_ne!(fixture.database_name(), template.database_name());
 /// # Ok(()) }
 /// ```
 #[derive(Clone)]
@@ -72,27 +67,32 @@ impl fmt::Debug for FixtureTemplate {
     }
 }
 
-/// The database a template initializer prepares, on the server the harness
-/// provisioned it on.
+/// The database a template initializer prepares, at the harness's parsed
+/// endpoint.
 ///
 /// The initializer borrows a one-connection pool bound to the provisioned
-/// database. Use [`Self::executor`] for SQL and [`Self::migrate`] for SQLx
-/// migrations. The adapter closes the pool before returning to the harness.
+/// database name and the suite's parsed endpoint. Use [`Self::executor`] for
+/// SQL and [`Self::migrate`] for SQLx migrations. The adapter closes the pool
+/// before returning to the harness.
+///
+/// As with [`super::FixtureSuite`], the pool carries the admin URL's parsed
+/// TCP hostname or Unix socket path rather than verifying server identity, and
+/// SQLx resolves a TCP hostname again on connection. The caller must configure
+/// the harness with an endpoint that reaches one PostgreSQL cluster throughout
+/// the run so provisioning and initialization target the same cluster.
 ///
 /// Migration: replace a harness URL `String` or `TemplateTarget::connect_options`
 /// and caller-owned pool with SQL executed on the borrowed target.
 ///
 /// ```no_run
-/// use batter_sqlx::test_support::FixtureSuite;
-/// use postgres_test_harness::TemplateSpec;
-/// # async fn example(mut suite: FixtureSuite, spec: TemplateSpec) -> Result<(), Box<dyn std::error::Error>> {
-/// let template = suite.template(spec, async |target| {
+/// use batter_sqlx::test_support::{FixtureError, FixtureScope, template_spec};
+/// # async fn example(scope: &mut FixtureScope) -> Result<(), FixtureError> {
+/// scope.template(template_spec(&[], "items-v1"), |target| Box::pin(async move {
 ///     sqlx::query("CREATE TABLE items (id bigint PRIMARY KEY)")
 ///         .execute(target.executor())
 ///         .await?;
 ///     Ok(())
-/// }).await?;
-/// # drop(template);
+/// })).await?;
 /// # Ok(()) }
 /// ```
 ///
@@ -108,26 +108,15 @@ pub struct TemplateTarget {
 }
 
 impl TemplateTarget {
-    /// The pinned harness hands only its initializer a URL built with its
-    /// generated database name as the path. Only that path supplies data.
-    fn new(endpoint: &HarnessEndpoint, harness_url: &str) -> Result<Self, sqlx::Error> {
-        let url = url::Url::parse(harness_url).ok();
-        let database = url
-            .as_ref()
-            .and_then(|url| url.path().strip_prefix('/'))
-            .filter(|name| {
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            })
-            .ok_or_else(|| sqlx::Error::Configuration(Box::new(super::LeaseDatabaseMismatch)))?
-            .to_owned();
-        let options = endpoint.fixture_options(&database)?;
+    fn new(endpoint: &HarnessEndpoint, database: &str) -> Result<Self, sqlx::Error> {
+        let options = endpoint.fixture_options(database)?;
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(options);
-        Ok(Self { database, pool })
+        Ok(Self {
+            database: database.to_owned(),
+            pool,
+        })
     }
 
     /// The template database being initialized.
@@ -213,10 +202,17 @@ impl TemplateRegistry {
 /// A refusal fails initialization, so the harness aborts the template.
 pub(super) async fn initialize(
     endpoint: Arc<HarnessEndpoint>,
-    harness_url: String,
+    issued: postgres_test_harness::DatabaseTarget,
     initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
 ) -> Result<(), BoxError> {
-    let target = TemplateTarget::new(&endpoint, &harness_url)?;
+    let target = TemplateTarget::new(&endpoint, issued.database_name())?;
+    initialize_target(target, initializer).await
+}
+
+async fn initialize_target(
+    target: TemplateTarget,
+    initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
+) -> Result<(), BoxError> {
     let result = AssertUnwindSafe(async { initializer(&target).await })
         .catch_unwind()
         .await;

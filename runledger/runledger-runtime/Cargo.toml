@@ -46,6 +46,7 @@ tracing = { workspace = true }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
+batter-sqlx.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time", "test-util"] }
 serde = { version = "1", features = ["derive"] }
 runledger-postgres = { workspace = true, features = ["test-support"] }

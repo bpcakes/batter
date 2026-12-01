@@ -36,12 +36,11 @@ use inventory::{executable_roots, members, production_sources, workspace_root};
 /// The seams, and how many reads each holds. Both refuse ambient settings an
 /// upstream dependency would otherwise read, by checking that no variable of
 /// that kind is set, and neither reads a value: the OpenTelemetry adapter
-/// refuses `OTEL_*`, which its upstream builders read, and the SQLx fixture
-/// endpoint refuses client `PG*` variables, which SQLx's option constructor
-/// reads and the database harness does not.
+/// refuses `OTEL_*`, which its upstream builders read. SQLx URL admission uses
+/// one seam for standalone routing overrides and fixture client settings.
 const DECLARED_SEAMS: [(&str, usize); 2] = [
     ("crates/batter-otlp/src/lib.rs", 1),
-    ("crates/batter-sqlx/src/test_support/endpoint.rs", 1),
+    ("crates/batter-sqlx/src/environment.rs", 1),
 ];
 
 #[test]

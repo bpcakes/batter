@@ -169,26 +169,6 @@ fn unsupported_endpoints_are_refused_with_their_reason() {
 }
 
 #[test]
-fn diagnostic_lease_refusals_preserve_the_database_error_and_redact_input() {
-    let admin = "postgres://owner:secret@127.0.0.1/postgres";
-    for lease in [
-        "not a lease URL",
-        "postgres://owner:secret@127.0.0.1/jobs?dbname=postgres",
-        "postgres://owner:secret@127.0.0.1/one/../jobs",
-    ] {
-        let error = lease_options(admin, lease, "jobs", Environment::CLEAN).unwrap_err();
-        let sqlx::Error::Configuration(source) = error else {
-            panic!("expected configuration error")
-        };
-        assert!(source.is::<super::super::LeaseDatabaseMismatch>());
-        let formatted = format!("{source} {source:?}");
-        for sensitive in ["jobs", "postgres", "owner", "secret", "127.0.0.1"] {
-            assert!(!formatted.contains(sensitive));
-        }
-    }
-}
-
-#[test]
 fn omitted_and_empty_passwords_are_one_login_in_both_clients() {
     // An omitted password is the same login as an empty one: neither client
     // reads a passfile, and a server asking for a password refuses both.
@@ -203,9 +183,6 @@ fn omitted_and_empty_passwords_are_one_login_in_both_clients() {
             endpoint.options("pgh_lease_1").unwrap().get_username(),
             "owner"
         );
-        // A passwordless lease URL from the same harness binds to it.
-        let lease = admin.replace("/postgres", "/pgh_lease_1");
-        assert!(endpoint.bind(&lease, "pgh_lease_1").is_ok(), "{lease}");
     }
 }
 
@@ -243,53 +220,6 @@ fn connection_tuning_is_refused_but_timeout_and_disabled_binding_are_accepted() 
 }
 
 #[test]
-fn diagnostic_options_are_bound_to_the_lease_and_its_harness() {
-    require_clean_environment();
-    let admin = "postgres://owner:p@127.0.0.1:5432/postgres?sslmode=disable";
-    let lease = "postgres://owner:p@127.0.0.1:5432/pgh_lease_1?sslmode=disable";
-    let options = lease_options(admin, lease, "pgh_lease_1", Environment::CLEAN).unwrap();
-    assert_eq!(options.get_database(), Some("pgh_lease_1"));
-    // A name the lease URL does not select.
-    let error = lease_options(admin, lease, "postgres", Environment::CLEAN).unwrap_err();
-    assert!(matches!(&error, sqlx::Error::Configuration(source)
-        if source.is::<super::super::LeaseDatabaseMismatch>()));
-    // A lease reaching another endpoint: different port, or different login.
-    for foreign in [
-        "postgres://owner:p@127.0.0.1:6543/pgh_lease_1?sslmode=disable",
-        "postgres://other:p@127.0.0.1:5432/pgh_lease_1?sslmode=disable",
-    ] {
-        let error = lease_options(admin, foreign, "pgh_lease_1", Environment::CLEAN).unwrap_err();
-        let sqlx::Error::Configuration(source) = &error else {
-            panic!("configuration error expected");
-        };
-        assert_eq!(
-            source
-                .downcast_ref::<UnsupportedHarnessEndpoint>()
-                .map(UnsupportedHarnessEndpoint::reason),
-            Some(HarnessEndpointReason::LeaseEndpointMismatch),
-            "{foreign}"
-        );
-    }
-    // The check is an endpoint match, not ownership: a second harness's lease
-    // on the same server and login is indistinguishable and accepted.
-    let sibling = "postgres://owner:p@127.0.0.1:5432/pgh_other_harness_1?sslmode=disable";
-    assert!(lease_options(admin, sibling, "pgh_other_harness_1", Environment::CLEAN).is_ok());
-    // Such a lease may still not name this harness's admin database: a second
-    // harness whose admin database another harness leased.
-    let own_admin = "postgres://owner:p@127.0.0.1:5432/postgres?sslmode=disable";
-    let error = lease_options(admin, own_admin, "postgres", Environment::CLEAN).unwrap_err();
-    let sqlx::Error::Configuration(source) = &error else {
-        panic!("configuration error expected");
-    };
-    assert_eq!(
-        source
-            .downcast_ref::<UnsupportedHarnessEndpoint>()
-            .map(UnsupportedHarnessEndpoint::reason),
-        Some(HarnessEndpointReason::LeaseNamesAdminDatabase)
-    );
-}
-
-#[test]
 fn only_client_pg_variables_are_refused() {
     let vector = include_str!("client_variables.txt");
     let mut checked = 0;
@@ -323,4 +253,22 @@ fn startup_options_render_as_the_sqlx_setter_writes_them_without_reading_the_env
         assert_eq!(option_pairs(&raw_options(&pairs).unwrap()), Some(pairs));
     }
     assert_eq!(raw_options(&[]), None);
+}
+
+#[test]
+fn startup_settings_owned_by_sqlx_are_refused() {
+    for name in [
+        "TimeZone",
+        "datESTyle",
+        "CLIENT_ENCODING",
+        "extra-float-digits",
+        "application_name",
+    ] {
+        let url = format!("postgres://owner@localhost/postgres?options=-c%20{name}%3Dvalue");
+        assert_eq!(
+            reason(&url),
+            Some(HarnessEndpointReason::UnsupportedSetting),
+            "{name}"
+        );
+    }
 }

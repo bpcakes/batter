@@ -8,7 +8,7 @@ use std::{
 
 use batter::sqlx::test_support::{
     BodyFailure, ConnectionPlan, FixtureBody, FixtureError, FixtureReport, FixtureScope,
-    FixtureSuite,
+    low_level::ManualFixtureSuite,
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::sync::oneshot;
@@ -31,7 +31,8 @@ where
         session_pool.clone(),
         Duration::from_secs(5),
     )?;
-    let run = FixtureSuite::new(harness)
+    let run = ManualFixtureSuite::new(harness)
+        .into_suite()
         .with_session_observer(session_observer.clone())
         .start(body);
     let report = super::fixture_completion::ObservedRun::new(
@@ -155,30 +156,33 @@ pub async fn close_order_and_resumable_wait() -> ProbeResult {
     let harness = super::harness().await?;
     let observer = super::admin_pool(&harness, 1).await?;
     let (sender, receiver) = oneshot::channel();
-    let mut run = FixtureSuite::new(harness).start(move |scope| {
-        Box::pin(async move {
-            let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1); 2], 0)?;
-            let blocked = scope.empty(&plan).await?;
-            let independent = scope.empty(&plan).await?;
-            assert!(matches!(
-                scope.empty(&plan).await,
-                Err(FixtureError::BatchCapacity)
-            ));
-            let connection = blocked.pools()[0]
-                .acquire()
-                .await
-                .map_err(FixtureError::Observe)?;
-            sender
-                .send((
-                    connection,
-                    blocked.pools().to_vec(),
-                    blocked.database_name().to_owned(),
-                    independent.database_name().to_owned(),
-                ))
-                .unwrap_or_else(|_| panic!("test observer must remain alive"));
-            Ok::<_, FixtureError>(44)
-        })
-    });
+    let mut run = ManualFixtureSuite::new(harness)
+        .into_suite()
+        .start(move |scope| {
+            Box::pin(async move {
+                let plan =
+                    ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1); 2], 0)?;
+                let blocked = scope.empty(&plan).await?;
+                let independent = scope.empty(&plan).await?;
+                assert!(matches!(
+                    scope.empty(&plan).await,
+                    Err(FixtureError::BatchCapacity)
+                ));
+                let connection = blocked.pools()[0]
+                    .acquire()
+                    .await
+                    .map_err(FixtureError::Observe)?;
+                sender
+                    .send((
+                        connection,
+                        blocked.pools().to_vec(),
+                        blocked.database_name().to_owned(),
+                        independent.database_name().to_owned(),
+                    ))
+                    .unwrap_or_else(|_| panic!("test observer must remain alive"));
+                Ok::<_, FixtureError>(44)
+            })
+        });
     let (connection, pools, name, independent) = receiver.await?;
     pools[0].close_event().await;
     pools[1].close_event().await; // Independent pool closes must also start.
@@ -204,11 +208,11 @@ pub async fn close_order_and_resumable_wait() -> ProbeResult {
 
 pub async fn foreign_template_rejected() -> ProbeResult {
     let harness = super::harness().await?;
-    let mut foreign = FixtureSuite::new(harness.clone());
+    let mut foreign = ManualFixtureSuite::new(harness.clone());
     let spec = batter::sqlx::test_support::template_spec(&[], "foreign-template-control-v1");
     let template = foreign.template(spec, async |_| Ok(())).await?;
     // The manual path derives a child of a template its own suite retains.
-    let child_spec = batter::sqlx::test_support::template_spec(&[], "foreign-template-child-v1");
+    let child_spec = batter::sqlx::test_support::template_step(&[], "foreign-template-child-v1");
     let child = foreign
         .derive(&template, child_spec, async move |target| {
             let name: String = sqlx::query_scalar("SELECT current_database()")
@@ -219,7 +223,8 @@ pub async fn foreign_template_rejected() -> ProbeResult {
         })
         .await?;
     assert_ne!(child.database_name(), template.database_name());
-    let report = FixtureSuite::new(harness)
+    let report = ManualFixtureSuite::new(harness)
+        .into_suite()
         .start(move |scope| {
             Box::pin(async move {
                 // Another suite's template is refused as a derive parent too,
@@ -296,7 +301,7 @@ pub async fn observer_failure_preserves_body() -> ProbeResult {
 async fn low_level_partial() -> ProbeResult {
     let harness = super::harness().await?;
     let observer = super::admin_pool(&harness, 1).await?;
-    let suite = FixtureSuite::new(harness.clone());
+    let suite = ManualFixtureSuite::new(harness.clone());
     let names = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed_names = names.clone();
     let first = PgPoolOptions::new()

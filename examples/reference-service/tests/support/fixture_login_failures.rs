@@ -12,7 +12,9 @@ use batter::{
     settings::SecretString,
     sqlx::{
         SqlxFailure,
-        test_support::{BodyFailure, ConnectionPlan, FixtureError, FixtureSuite, PlannedPool},
+        test_support::{
+            BodyFailure, ConnectionPlan, FixtureError, PlannedPool, low_level::ManualFixtureSuite,
+        },
     },
 };
 use runledger_postgres::{PgSessionProfile, PgSessionTimeouts};
@@ -144,7 +146,7 @@ async fn rejection_before_eager_pool(role: &str, password: &str) -> ProbeResult 
 async fn low_level_rejection(role: &str, password: &str) -> ProbeResult {
     let harness = super::harness().await?;
     let observer = super::admin_pool(&harness, 1).await?;
-    let suite = FixtureSuite::new(harness.clone());
+    let suite = ManualFixtureSuite::new(harness.clone());
     let names = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&names);
     // Declared after the rejected login and eager: it exists only if the

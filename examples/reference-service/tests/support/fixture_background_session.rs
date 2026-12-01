@@ -1,8 +1,6 @@
 use std::time::Duration;
 
-use batter::sqlx::test_support::{
-    CleanupPhase, ConnectionPlan, FixtureError, FixtureSuite, SessionObserver,
-};
+use batter::sqlx::test_support::{CleanupPhase, ConnectionPlan, FixtureError, SessionObserver};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use tokio::sync::oneshot;
 
@@ -19,7 +17,8 @@ pub async fn autovacuum_retains_lease() -> ProbeResult {
     let control = SessionObserver::new(observer.clone(), Duration::from_millis(200))?;
     let (send, receive) = oneshot::channel();
     let (release, gate) = oneshot::channel();
-    let run = FixtureSuite::new(super::harness().await?)
+    let run = super::suite()
+        .await?
         .with_session_observer(control.clone())
         .start(move |scope| {
             Box::pin(async move {

@@ -1,6 +1,4 @@
-use batter::sqlx::test_support::{
-    CleanupPhase, ConnectionPlan, FixtureError, FixtureSuite, SessionObserver,
-};
+use batter::sqlx::test_support::{CleanupPhase, ConnectionPlan, FixtureError, SessionObserver};
 use sqlx::{Connection, PgPool, postgres::PgPoolOptions};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -126,7 +124,8 @@ async fn observe_other_role(catalog: &PgPool, pool: &PgPool) -> ProbeResult {
     assert!(!privileged);
     let control = SessionObserver::new(pool.clone(), Duration::from_millis(200))?;
     let (send, receive) = tokio::sync::oneshot::channel();
-    let run = FixtureSuite::new(super::harness().await?)
+    let run = super::suite()
+        .await?
         .with_session_observer(control.clone())
         .start(move |scope| {
             Box::pin(async move {

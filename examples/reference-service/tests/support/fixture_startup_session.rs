@@ -1,8 +1,6 @@
 use std::time::Duration;
 
-use batter::sqlx::test_support::{
-    CleanupPhase, ConnectionPlan, FixtureError, FixtureSuite, SessionObserver,
-};
+use batter::sqlx::test_support::{CleanupPhase, ConnectionPlan, FixtureError, SessionObserver};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -24,7 +22,8 @@ pub async fn startup_is_not_a_connection_fence() -> ProbeResult {
     let control = SessionObserver::new(session_pool.clone(), BOUND)?;
     let (send, receive) = oneshot::channel();
     let (release, gate) = oneshot::channel();
-    let mut run = FixtureSuite::new(super::harness().await?)
+    let mut run = super::suite()
+        .await?
         .with_session_observer(control)
         .start(move |scope| {
             Box::pin(async move {

@@ -13,6 +13,34 @@ use sqlx::{
 
 pub use crate::atomic::PgAtomicTransaction;
 
+/// Parse an explicit PostgreSQL URL for a standalone tool or live test.
+/// Refuses ambient host, host address, port and database overrides, even
+/// when empty. Authentication and other SQLx settings retain native semantics.
+/// The caller owns the resulting options and every connection it opens.
+/// Both refusal and parse errors omit the supplied URL.
+///
+/// ```no_run
+/// # fn example(url: &str) -> Result<(), sqlx::Error> {
+/// let options = batter_sqlx::low_level::explicit_connect_options(url)?;
+/// let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options);
+/// # drop(pool); Ok(()) }
+/// ```
+pub fn explicit_connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+    if let Some(name) = crate::environment::first_variable(|name| {
+        matches!(name, b"PGHOSTADDR" | b"PGHOST" | b"PGPORT" | b"PGDATABASE")
+    }) {
+        return Err(sqlx::Error::Configuration(
+            format!(
+                "unset {} when selecting a PostgreSQL target by URL",
+                name.to_string_lossy()
+            )
+            .into(),
+        ));
+    }
+    url.parse()
+        .map_err(|_| sqlx::Error::Configuration("invalid PostgreSQL connection URL".into()))
+}
+
 /// Connect a caller-owned profiled pool, probing configuration directly.
 /// Migration: `PgProfiledPool::connect` moved here. Prefer [`crate::pool_in`]
 /// inside protected startup; this function installs no finalizer. The caller

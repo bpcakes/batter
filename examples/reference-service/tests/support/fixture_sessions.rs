@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use batter::sqlx::test_support::{
-    CleanupPhase, ConnectionPlan, FixtureError, FixtureSuite, SessionObserver, observe_blocked,
+    CleanupPhase, ConnectionPlan, FixtureError, SessionObserver, low_level::ManualFixtureSuite,
+    observe_blocked,
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::sync::oneshot;
@@ -45,7 +46,8 @@ async fn detached_case(native: SessionKind) -> ProbeResult {
     let session_pool = super::admin_pool(&harness, 1).await?;
     let control = SessionObserver::new(session_pool.clone(), Duration::from_secs(2))?;
     let (send, receive) = oneshot::channel();
-    let run = FixtureSuite::new(harness)
+    let run = ManualFixtureSuite::new(harness)
+        .into_suite()
         .with_session_observer(control.clone())
         .start(move |scope| Box::pin(detached_body(scope, native, send)));
     observe_detached(admin, session_pool, control, run, receive).await
@@ -130,7 +132,8 @@ pub async fn observer_failure() -> ProbeResult {
     let broken = super::admin_pool(&harness, 1).await?;
     broken.close().await;
     let control = SessionObserver::new(broken.clone(), BOUND)?;
-    let mut run = FixtureSuite::new(harness)
+    let mut run = ManualFixtureSuite::new(harness)
+        .into_suite()
         .with_session_observer(control.clone())
         .start(|scope| {
             Box::pin(async move {

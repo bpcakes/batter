@@ -31,7 +31,7 @@ use runlimit_postgres::{
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, PgPool, migrate::Migrate, postgres::PgPoolOptions};
 use support::{
-    IsolatedSchema, TEST_DATABASE_URL, admin_pool, capacity_shard_for, key_in_capacity_shard,
+    IsolatedSchema, admin_pool, capacity_shard_for, key_in_capacity_shard, test_connect_options,
 };
 use tokio::{sync::Barrier, time::sleep};
 
@@ -2241,11 +2241,9 @@ async fn opposite_order_batches_across_pools_do_not_deadlock_or_over_admit() {
     const ROUNDS: u64 = 8;
 
     let first_pool = test_pool(4).await;
-    let database_url =
-        std::env::var(TEST_DATABASE_URL).expect("test URL remains available during test");
     let second_pool = PgPoolOptions::new()
         .max_connections(4)
-        .connect(&database_url)
+        .connect_with(test_connect_options())
         .await
         .expect("connect second replica pool");
     let first_limiter = PostgresLimiter::new(first_pool.clone(), support::default_schema())
@@ -2337,11 +2335,9 @@ async fn opposite_order_batches_across_pools_do_not_deadlock_or_over_admit() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn concurrent_pools_never_over_admit() {
     let first_pool = test_pool(24).await;
-    let database_url =
-        std::env::var(TEST_DATABASE_URL).expect("test URL remains available during test");
     let second_pool = PgPoolOptions::new()
         .max_connections(24)
-        .connect(&database_url)
+        .connect_with(test_connect_options())
         .await
         .expect("connect second replica pool");
     let first_limiter =

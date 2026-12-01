@@ -48,15 +48,31 @@ use sqlx::{
 
 pub type ProbeResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-pub async fn harness() -> Result<PostgresHarness, Box<dyn std::error::Error + Send + Sync>> {
-    let (url, _options) = live_endpoint::from_process()?;
-    let config = HarnessConfig::new("batter_compat")?
-        .with_admin_database_url(url.expose_secret())
+fn harness_config() -> Result<HarnessConfig, postgres_test_harness::BoxError> {
+    Ok(HarnessConfig::new("batter_compat")?
         .with_cleanup_on_start(false)
         .with_connection_budget(16)?
         .with_connections_per_database(8)?
-        .with_operation_timeout(Duration::from_secs(20))?;
-    Ok(PostgresHarness::start(config).await?)
+        .with_operation_timeout(Duration::from_secs(20))?)
+}
+
+pub async fn harness() -> Result<PostgresHarness, postgres_test_harness::BoxError> {
+    let (url, _) = live_endpoint::from_process()?;
+    Ok(
+        PostgresHarness::start(harness_config()?.with_admin_database_url(url.expose_secret()))
+            .await?,
+    )
+}
+
+pub async fn suite()
+-> Result<batter::sqlx::test_support::FixtureSuite, postgres_test_harness::BoxError> {
+    use batter::sqlx::test_support::{FixtureEndpoint, FixtureSuite};
+    let (url, _) = live_endpoint::from_process()?;
+    Ok(FixtureSuite::provision(
+        harness_config()?,
+        FixtureEndpoint::parse(url.expose_secret())?,
+    )
+    .await?)
 }
 
 /// A diagnostic pool from options derived through the harness's own endpoint

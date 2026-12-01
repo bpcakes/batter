@@ -2457,7 +2457,7 @@ dependencies = [
 [[package]]
 name = "postgres-test-harness"
 version = "0.2.0"
-source = "git+https://github.com/bpcakes/postgres-test-harness.git?rev=3d525e6fc5745ce2e2437c7997de5cccdecff4ac#3d525e6fc5745ce2e2437c7997de5cccdecff4ac"
+source = "git+https://github.com/bpcakes/postgres-test-harness.git?rev=1aaf012063f5fed09ee7200b57478cc513bfd608#1aaf012063f5fed09ee7200b57478cc513bfd608"
 dependencies = [
  "sha2",
  "thiserror",
@@ -2870,6 +2870,7 @@ name = "runledger-runtime"
 version = "0.13.0"
 dependencies = [
  "async-trait",
+ "batter-sqlx",
  "chrono",
  "cron",
  "futures-util",

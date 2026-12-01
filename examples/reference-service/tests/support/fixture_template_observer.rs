@@ -1,5 +1,5 @@
 use batter::sqlx::test_support::{
-    CleanupPhase, ConnectionPlan, FixtureError, FixtureSuite, SessionObserver, template_spec,
+    CleanupPhase, ConnectionPlan, FixtureError, SessionObserver, template_spec,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -15,7 +15,8 @@ pub async fn template_recovery() -> ProbeResult {
     let broken = admin().await?;
     broken.close().await;
     let control = SessionObserver::new(broken, BOUND)?;
-    let run = FixtureSuite::new(super::harness().await?)
+    let run = super::suite()
+        .await?
         .with_session_observer(control.clone())
         .start(|scope| {
             Box::pin(async move {

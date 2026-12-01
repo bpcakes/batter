@@ -1,9 +1,6 @@
 //! Declared fixture capacity and the login each managed pool authenticates as.
 
-use std::{
-    fmt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use batter_core::settings::SecretString;
 use sqlx::{
@@ -119,11 +116,13 @@ impl ConnectionPlan {
     pub(super) fn resolve(
         &self,
         endpoint: &HarnessEndpoint,
-        lease_name: &str,
+        target: &postgres_test_harness::DatabaseTarget,
     ) -> Result<Vec<(PgPoolOptions, PgConnectOptions)>, sqlx::Error> {
-        let base = endpoint.fixture_options(lease_name)?;
-        Ok(self
-            .pools
+        Ok(self.apply_logins(&endpoint.fixture_options(target.database_name())?))
+    }
+
+    fn apply_logins(&self, base: &PgConnectOptions) -> Vec<(PgPoolOptions, PgConnectOptions)> {
+        self.pools
             .iter()
             .map(|pool| {
                 let options = match &pool.login {
@@ -135,7 +134,7 @@ impl ConnectionPlan {
                 };
                 (pool.options.clone(), options)
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -215,7 +214,9 @@ pub(super) fn lookup(pools: &[PgPool], plan: u64, key: PoolKey) -> Option<&PgPoo
 /// the suite refuse with `HarnessEndpointReason::AmbientEnvironment` before
 /// provisioning a database. Pool capacity, timeouts and the native session hooks
 /// (`after_connect`, `before_acquire`, `after_release`) come from `options`.
-/// Neither constructor can select another server or database.
+/// Neither constructor can select another parsed endpoint or database; as with
+/// [`super::FixtureSuite`], the caller must configure the harness with an
+/// endpoint that reaches one PostgreSQL cluster throughout the run.
 ///
 /// The lease binding holds when the pool is constructed. Native
 /// `PgPool::set_connect_options` can still retarget later connections and
@@ -282,28 +283,6 @@ impl PlannedPool {
         }
     }
 }
-
-/// A diagnostic lease URL does not select its recorded database, or the native
-/// harness supplied an invalid generated template path. Carried inside
-/// `sqlx::Error::Configuration`. Formatting names no database.
-///
-/// ```
-/// # fn example(error: &sqlx::Error) -> bool {
-/// use batter_sqlx::test_support::LeaseDatabaseMismatch;
-/// matches!(error, sqlx::Error::Configuration(source) if source.is::<LeaseDatabaseMismatch>())
-/// # }
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct LeaseDatabaseMismatch;
-
-impl fmt::Display for LeaseDatabaseMismatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("fixture lease URL does not select the leased database")
-    }
-}
-
-impl std::error::Error for LeaseDatabaseMismatch {}
 
 /// Construct each resolved pool and register it before constructing the next,
 /// so a construction panic never leaves an earlier pool unregistered.

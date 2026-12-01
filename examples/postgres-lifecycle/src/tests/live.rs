@@ -11,7 +11,7 @@ fn connection() -> PgConnectOptions {
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         panic!("live checks require DATABASE_URL for an externally provisioned test database")
     });
-    url.parse()
+    batter::sqlx::low_level::explicit_connect_options(&url)
         .unwrap_or_else(|_| panic!("live checks require a valid DATABASE_URL"))
 }
 

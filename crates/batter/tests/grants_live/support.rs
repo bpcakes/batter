@@ -25,7 +25,6 @@ use std::{
     fmt::Write as _,
     fs::File,
     io::Read,
-    str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -123,7 +122,7 @@ impl Names {
 pub(crate) struct Fixture {
     pub(crate) admin: PgConnection,
     pub(crate) names: Names,
-    url: String,
+    options: PgConnectOptions,
     password: String,
     logins: Vec<String>,
     pools: Vec<PgPool>,
@@ -134,7 +133,8 @@ impl Fixture {
         let url = std::env::var("BATTER_SQLX_ADMIN_URL").map_err(|_| {
             fail("the grant-composition suite requires BATTER_SQLX_ADMIN_URL, a PostgreSQL superuser connection to a dedicated disposable PostgreSQL 18 cluster")
         })?;
-        let mut admin = PgConnection::connect(&url).await?;
+        let options = batter::sqlx::low_level::explicit_connect_options(&url)?;
+        let mut admin = PgConnection::connect_with(&options).await?;
         let superuser: bool = sqlx::query_scalar(
             "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user",
         )
@@ -155,7 +155,7 @@ impl Fixture {
         let mut fixture = Self {
             admin,
             names,
-            url,
+            options,
             password: random_password()?,
             logins: Vec::new(),
             pools: Vec::new(),
@@ -227,7 +227,9 @@ impl Fixture {
             .map(|schema| quote(schema))
             .collect::<Vec<_>>()
             .join(", ");
-        let options = PgConnectOptions::from_str(&self.url)?
+        let options = self
+            .options
+            .clone()
             .username(role)
             .password(&self.password)
             .options([("search_path", search_path.as_str())]);
@@ -243,9 +245,7 @@ impl Fixture {
 
     /// Connection options for `role`, for pools this suite does not own.
     pub(crate) fn options(&self, role: &str) -> Result<PgConnectOptions> {
-        Ok(PgConnectOptions::from_str(&self.url)?
-            .username(role)
-            .password(&self.password))
+        Ok(self.options.clone().username(role).password(&self.password))
     }
 
     pub(crate) fn track(&mut self, pool: PgPool) {

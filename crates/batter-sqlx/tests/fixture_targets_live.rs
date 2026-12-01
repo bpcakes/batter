@@ -2,61 +2,21 @@
 use std::time::Duration;
 
 use batter_sqlx::test_support::{
-    ConnectionPlan, FixtureError, FixtureSuite, HarnessEndpointReason,
-    low_level::harness_admin_connect_options, template_spec,
+    ConnectionPlan, FixtureEndpoint, FixtureError, FixtureSuite, HarnessEndpointReason,
+    UnsupportedHarnessEndpoint,
+    low_level::ManualFixtureSuite,
+    low_level::{harness_admin_connect_options, harness_connect_options},
+    template_spec, template_step,
 };
-use postgres_test_harness::{
-    BoxError, HarnessConfig, POSTGRES_TEST_ADMIN_URL_ENV, PostgresHarness, cleanup_stale_databases,
-};
+use postgres_test_harness::{BoxError, HarnessConfig, PostgresHarness, cleanup_stale_databases};
 use sqlx::postgres::PgPoolOptions;
 use url::Url;
 
-fn admin_url() -> Result<Url, BoxError> {
-    Ok(Url::parse(&std::env::var(POSTGRES_TEST_ADMIN_URL_ENV)?)?)
-}
-
-async fn with_project<F>(url: Url, probe: impl FnOnce(PostgresHarness) -> F) -> Result<(), BoxError>
-where
-    F: Future<Output = Result<(), BoxError>> + Send + 'static,
-{
-    let project = format!("fx_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let harness = PostgresHarness::start(
-        HarnessConfig::new(&project)?
-            .with_admin_database_url(url.as_str())
-            .with_cleanup_on_start(false),
-    )
-    .await?;
-    // Join before sweeping so a failed assertion releases the probe's owners.
-    let body = tokio::spawn(probe(harness))
-        .await
-        .map_err(BoxError::from)
-        .and_then(|result| result);
-    let cleanup = sweep_templates(&url, &project).await.map(|_| ());
-    Ok(batter_test_support::finish(
-        body.map_err(std::io::Error::other),
-        cleanup.map_err(std::io::Error::other),
-    )?)
-}
+mod fixture_project;
+use fixture_project::{admin_url, sweep_templates, with_project};
 
 fn plan() -> Result<ConnectionPlan, FixtureError> {
     ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)
-}
-
-// Native client destruction schedules a background close. Wait for the
-// project's last template lock and count templates dropped across sweeps.
-async fn sweep_templates(url: &Url, project: &str) -> Result<usize, BoxError> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut dropped = 0;
-        loop {
-            let sweep = cleanup_stale_databases(url.as_str(), project, Duration::ZERO).await?;
-            dropped += sweep.dropped_templates;
-            if sweep.skipped_active == 0 {
-                return Ok(dropped);
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await?
 }
 
 #[tokio::test]
@@ -67,7 +27,7 @@ async fn fragment_refusal_precedes_provisioning() -> Result<(), BoxError> {
         .append_pair("application_name", "fixture");
     url.set_fragment(Some("local"));
     with_project(url, |harness| async move {
-        let mut suite = FixtureSuite::new(harness);
+        let mut suite = ManualFixtureSuite::new(harness);
         let plan = plan()?;
         fn assert_fragment<T>(result: Result<T, FixtureError>) {
             assert!(matches!(result, Err(FixtureError::Endpoint(reason))
@@ -77,6 +37,7 @@ async fn fragment_refusal_precedes_provisioning() -> Result<(), BoxError> {
         let spec = template_spec(&[], "fragment");
         assert_fragment(suite.template(spec, async |_| Ok(())).await);
         let report = suite
+            .into_suite()
             .start(move |scope| {
                 Box::pin(async move {
                     assert_fragment(scope.empty(&plan).await);
@@ -99,13 +60,18 @@ async fn encoded_application_name_reaches_template_and_lease() -> Result<(), Box
     let mut url = admin_url()?;
     url.query_pairs_mut()
         .append_pair("application_name", "fixture#local");
+    // tokio-postgres reads %20 as a space and + as a literal plus.
+    url.set_query(Some(&format!(
+        "{}&options=-c%20statement_timeout%3D725ms",
+        url.query().unwrap()
+    )));
     with_project(url, |harness| async move {
         let user = harness_admin_connect_options(&harness)?
             .get_username()
             .to_owned();
-        let mut suite = FixtureSuite::new(harness);
+        let mut suite = ManualFixtureSuite::new(harness);
         let query = "SELECT current_database()::text, session_user::text, \
-                     current_setting('application_name')";
+                     current_setting('application_name'), current_setting('statement_timeout')";
         let spec = template_spec(&[], "encoded");
         let failure = suite
             .template(spec, async |target| {
@@ -128,13 +94,14 @@ async fn encoded_application_name_reaches_template_and_lease() -> Result<(), Box
         let owner = user.clone();
         let template = suite
             .template(spec, async move |target| {
-                let actual = sqlx::query_as::<_, (String, String, String)>(query)
+                let actual = sqlx::query_as::<_, (String, String, String, String)>(query)
                     .fetch_one(target.executor())
                     .await?;
                 let expected = (
                     target.database_name().to_owned(),
                     owner,
                     "fixture#local".into(),
+                    "725ms".into(),
                 );
                 if actual != expected {
                     return Err("unexpected template database, login or application name".into());
@@ -143,10 +110,11 @@ async fn encoded_application_name_reaches_template_and_lease() -> Result<(), Box
             })
             .await?;
         suite
+            .into_suite()
             .start(move |scope| {
                 Box::pin(async move {
                     let fixture = scope.from_template(&template, &plan()?).await?;
-                    let actual: (String, String, String) = sqlx::query_as(query)
+                    let actual: (String, String, String, String) = sqlx::query_as(query)
                         .fetch_one(&fixture.pools()[0])
                         .await
                         .map_err(FixtureError::Observe)?;
@@ -155,7 +123,8 @@ async fn encoded_application_name_reaches_template_and_lease() -> Result<(), Box
                         (
                             fixture.database_name().to_owned(),
                             user,
-                            "fixture#local".into()
+                            "fixture#local".into(),
+                            "725ms".into()
                         )
                     );
                     Ok::<_, FixtureError>(())
@@ -173,8 +142,8 @@ async fn encoded_application_name_reaches_template_and_lease() -> Result<(), Box
 #[ignore = "requires a disposable POSTGRES_TEST_ADMIN_URL"]
 async fn same_native_template_has_distinct_suite_handles() -> Result<(), BoxError> {
     with_project(admin_url()?, |harness| async move {
-        let mut first = FixtureSuite::new(harness.clone());
-        let mut second = FixtureSuite::new(harness);
+        let mut first = ManualFixtureSuite::new(harness.clone());
+        let mut second = ManualFixtureSuite::new(harness);
         let spec = template_spec(&[], "shared");
         let foreign = first.template(spec, async |_| Ok(())).await?;
         let local = second
@@ -182,7 +151,7 @@ async fn same_native_template_has_distinct_suite_handles() -> Result<(), BoxErro
             .await?;
         assert_eq!(foreign.database_name(), local.database_name());
         assert_eq!(foreign.fingerprint(), local.fingerprint());
-        let child = template_spec(&[], "child");
+        let child = batter_sqlx::test_support::template_step(&[], "child");
         let plan = plan()?;
         assert!(matches!(
             second.derive(&foreign, child, async |_| { Ok(()) }).await,
@@ -193,6 +162,7 @@ async fn same_native_template_has_distinct_suite_handles() -> Result<(), BoxErro
             Err(FixtureError::UnknownTemplate)
         ));
         let report = second
+            .into_suite()
             .start(move |scope| {
                 Box::pin(async move {
                     assert!(matches!(
@@ -233,17 +203,18 @@ async fn retained_report_does_not_hold_template_lock() -> Result<(), BoxError> {
     with_project(admin_url()?, |harness| async move {
         let url = Url::parse(harness.admin_database_url())?;
         let project = harness.project().as_str().to_owned();
-        let mut suite = FixtureSuite::new(harness.clone());
+        let mut suite = ManualFixtureSuite::new(harness.clone());
         let spec = template_spec(&[], "lock");
         let template = suite.template(spec, async |_| Ok(())).await?;
         let before = cleanup_stale_databases(url.as_str(), &project, Duration::ZERO).await?;
         assert_eq!((before.skipped_active, before.dropped_templates), (1, 0));
-        let mut other_suite = FixtureSuite::new(harness);
+        let mut other_suite = ManualFixtureSuite::new(harness);
         other_suite
             .template(spec, async |_| Err("unexpected native cache miss".into()))
             .await?;
         let name = template.database_name().to_owned();
         let report = suite
+            .into_suite()
             .start(move |_| Box::pin(async move { Ok::<_, FixtureError>(template) }))
             .into_report()
             .await?;
@@ -253,6 +224,109 @@ async fn retained_report_does_not_hold_template_lock() -> Result<(), BoxError> {
         drop(other_suite);
         assert_eq!(sweep_templates(&url, &project).await?, 1);
         assert_eq!(report.into_result()?.database_name(), name);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable POSTGRES_TEST_ADMIN_URL"]
+async fn lease_requires_its_issuing_harness_even_at_the_same_endpoint() -> Result<(), BoxError> {
+    with_project(admin_url()?, |owner| async move {
+        let config = HarnessConfig::new(owner.project().as_str())?
+            .with_admin_database_url(owner.admin_database_url())
+            .with_cleanup_on_start(false);
+        let other = PostgresHarness::start(config).await?;
+        let lease = owner.empty_database().await?;
+        let local = harness_connect_options(&owner.clone(), &lease);
+        let foreign = harness_connect_options(&other, &lease);
+        let name = lease.database_name().to_owned();
+        lease.cleanup().await?;
+        assert_eq!(local?.get_database(), Some(name.as_str()));
+        assert!(matches!(foreign, Err(sqlx::Error::Configuration(source))
+            if source.downcast_ref::<UnsupportedHarnessEndpoint>().map(|e| e.reason())
+                == Some(HarnessEndpointReason::ForeignLease)));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable POSTGRES_TEST_ADMIN_URL"]
+async fn failed_and_panicking_derived_steps_are_aborted_before_retry() -> Result<(), BoxError> {
+    with_project(admin_url()?, |harness| async move {
+        let suite = FixtureSuite::provision(
+            HarnessConfig::new(harness.project().as_str())?.with_cleanup_on_start(false),
+            FixtureEndpoint::parse(harness.admin_database_url())?,
+        )
+        .await?;
+        let report = suite
+            .start(|scope| {
+                Box::pin(async move {
+                    let root = scope
+                        .template(template_spec(&[], "base"), |_| Box::pin(async { Ok(()) }))
+                        .await?;
+                    let step = template_step(&[], "seed");
+                    for should_panic in [false, true] {
+                        let failed = scope
+                            .derive(&root, step, move |target| {
+                                Box::pin(async move {
+                                    sqlx::query("CREATE TABLE partial_seed (v integer)")
+                                        .execute(target.executor())
+                                        .await?;
+                                    assert!(!should_panic, "injected initializer panic");
+                                    sqlx::query("SELECT 1 / 0")
+                                        .execute(target.executor())
+                                        .await?;
+                                    Ok(())
+                                })
+                            })
+                            .await;
+                        let Err(FixtureError::Acquisition(error)) = failed else {
+                            panic!("expected failed child acquisition");
+                        };
+                        let postgres_test_harness::Error::TemplateInitializer { source } =
+                            error.as_ref()
+                        else {
+                            panic!("expected initializer failure");
+                        };
+                        if should_panic {
+                            assert!(
+                                source
+                                    .downcast_ref::<tokio::task::JoinError>()
+                                    .is_some_and(|e| e.is_panic())
+                            );
+                        } else {
+                            assert!(
+                                source
+                                    .downcast_ref::<sqlx::Error>()
+                                    .and_then(sqlx::Error::as_database_error)
+                                    .is_some_and(|e| e.code().as_deref() == Some("22012"))
+                            );
+                        }
+                    }
+                    scope
+                        .derive(&root, step, |target| {
+                            Box::pin(async move {
+                                // A stale partial child would reject the same CREATE.
+                                sqlx::query("CREATE TABLE partial_seed (v integer)")
+                                    .execute(target.executor())
+                                    .await?;
+                                Ok(())
+                            })
+                        })
+                        .await?;
+                    Ok::<_, FixtureError>(())
+                })
+            })
+            .into_report()
+            .await?;
+        report.body?;
+        report.drain?;
+        assert!(matches!(
+            report.acquisitions.as_slice(),
+            [Ok(()), Err(_), Err(_), Ok(())]
+        ));
         Ok(())
     })
     .await

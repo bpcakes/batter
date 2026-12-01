@@ -263,7 +263,7 @@ const QUOTA_SCHEMA: &str = "public";
 
 /// Connect through the facade's profiled native database owner.
 fn database(slot: batter::cleanup::CleanupSlot<'_>, url: &str) -> Outcome<RunledgerDatabase> {
-    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+    let options: sqlx::postgres::PgConnectOptions = batter::sqlx::low_level::explicit_connect_options(&url)?;
     let login = options.get_username();
     let profile = PgSessionProfile::new(
         login,

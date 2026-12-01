@@ -16,7 +16,6 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 use std::{
-    str::FromStr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -49,14 +48,14 @@ fn options() -> PgPoolOptions {
 }
 
 fn connection() -> PgConnectOptions {
-    PgConnectOptions::from_str(
+    batter_sqlx::low_level::explicit_connect_options(
         &std::env::var("DATABASE_URL").expect("explicit live runner requires DATABASE_URL"),
     )
     .expect("runner supplied a native PostgreSQL URL")
 }
 
 fn authentication_connections() -> (PgConnectOptions, PgConnectOptions) {
-    let accepted = PgConnectOptions::from_str(
+    let accepted = batter_sqlx::low_level::explicit_connect_options(
         &std::env::var("BATTER_SQLX_AUTH_ACCEPT_URL")
             .expect("live runner requires a password-authenticated PostgreSQL URL"),
     )

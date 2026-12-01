@@ -62,8 +62,8 @@ fn connection_plans_can_be_held_across_owned_fixture_awaits() {
     shareable::<batter_sqlx::test_support::PlannedPool>();
     fn key<T: Copy + Send + Sync + Eq + std::hash::Hash + 'static>() {}
     key::<batter_sqlx::test_support::PoolKey>();
-    fn cause<T: std::error::Error + Send + Sync + Copy + 'static>() {}
-    cause::<batter_sqlx::test_support::LeaseDatabaseMismatch>();
+    fn cause<T: std::error::Error + Send + Sync + Clone + 'static>() {}
+    cause::<batter_sqlx::test_support::UnsupportedHarnessEndpoint>();
 }
 
 #[test]

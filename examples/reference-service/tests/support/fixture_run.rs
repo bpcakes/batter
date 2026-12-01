@@ -1,6 +1,8 @@
 use std::error::Error;
 
-use batter::sqlx::test_support::{FixtureBody, FixtureScope, FixtureSuite, SessionObserver};
+use batter::sqlx::test_support::{
+    FixtureBody, FixtureScope, SessionObserver, low_level::ManualFixtureSuite,
+};
 use sqlx::PgPool;
 
 pub use super::fixture_diagnostics::ProbeError;
@@ -65,7 +67,8 @@ where
     let session_pool = super::admin_pool(&harness, 1).await?;
     let session_observer =
         SessionObserver::new(session_pool.clone(), std::time::Duration::from_secs(10))?;
-    let run = FixtureSuite::new(harness)
+    let run = ManualFixtureSuite::new(harness)
+        .into_suite()
         .with_session_observer(session_observer.clone())
         .start(move |scope| {
             Box::pin(async move { body(scope, body_observer).await.map_err(ProbeError::new) })

@@ -46,13 +46,14 @@ impl Fixture {
     pub async fn new() -> Result<Self> {
         let url = std::env::var("DATABASE_URL")
             .map_err(|_| std::io::Error::other("live checks require DATABASE_URL"))?;
-        let mut blocker = bounded(PgConnection::connect(&url)).await??;
-        let observer = bounded(PgConnection::connect(&url)).await??;
+        let options = batter_sqlx::low_level::explicit_connect_options(&url)?;
+        let mut blocker = bounded(PgConnection::connect_with(&options)).await??;
+        let observer = bounded(PgConnection::connect_with(&options)).await??;
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .min_connections(0)
             .acquire_timeout(LOCAL)
-            .connect_lazy(&url)?;
+            .connect_lazy_with(options);
         let pid: i32 =
             bounded(sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut blocker))
                 .await??;

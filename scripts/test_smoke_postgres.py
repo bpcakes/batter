@@ -1,5 +1,8 @@
 import os
 import signal
+import socket
+import subprocess
+from pathlib import Path
 import sys
 import unittest
 from unittest import mock
@@ -46,6 +49,33 @@ while True:
     # Return to the interpreter even when delivery precedes the native wait.
     time.sleep(0.01)
 '''
+
+
+class ExplicitDatabaseUrl(unittest.TestCase):
+    def test_examples_reject_hostaddr_before_dialing(self):
+        programs = [
+            (["-p", "batter", "--features", "sqlx", "--example", "owned_pool"], "unset PGHOSTADDR"),
+            (["-p", "batter", "--features", "sqlx", "--example", "verification"], "unset PGHOSTADDR"),
+            (["-p", "batter-example-postgres-lifecycle", "--bin", "postgres_lifecycle"], "Error: process failed"),
+        ]
+        for selector, diagnostic in programs:
+            with self.subTest(program=selector[-1]), socket.socket() as decoy:
+                decoy.bind(("127.0.0.1", 0))
+                decoy.listen()
+                decoy.setblocking(False)
+                port = decoy.getsockname()[1]
+                env = {key: value for key, value in os.environ.items()
+                       if not key.startswith(("PG", "BATTER_VERIFY_"))}
+                env.update(DATABASE_URL=f"postgres://probe@127.0.0.2:{port}/probe",
+                           PGHOSTADDR="127.0.0.1", BATTER_VERIFY_REQUIRED_VERSION="1",
+                           BATTER_VERIFY_REQUIRED_CHECKSUM_HEX="00")
+                result = subprocess.run(["cargo", "run", "--quiet", "--locked", *selector],
+                                        cwd=Path(__file__).resolve().parents[1], env=env,
+                                        capture_output=True, timeout=180, check=False)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic.encode(), result.stderr)
+                with self.assertRaises(BlockingIOError):
+                    decoy.accept()
 
 
 class ExitEvidence(unittest.TestCase):

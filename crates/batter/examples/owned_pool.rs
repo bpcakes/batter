@@ -10,8 +10,8 @@ use batter::{
     command::{Command, CommandFailure},
     operation::{OperationError, OperationOwner},
 };
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{error::Error, fmt, process::ExitCode, str::FromStr, time::Duration};
+use sqlx::postgres::PgPoolOptions;
+use std::{error::Error, fmt, process::ExitCode, time::Duration};
 
 enum ExampleError {
     Registration(RegistrationError),
@@ -65,9 +65,12 @@ async fn main() -> Result<ExitCode, BoxError> {
         eprintln!("DATABASE_URL must be valid Unicode");
         return Ok(ExitCode::FAILURE);
     };
-    let Ok(connect_options) = PgConnectOptions::from_str(database_url) else {
-        eprintln!("DATABASE_URL is not a valid PostgreSQL connection string");
-        return Ok(ExitCode::FAILURE);
+    let connect_options = match batter::sqlx::low_level::explicit_connect_options(database_url) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("{error}");
+            return Ok(ExitCode::FAILURE);
+        }
     };
 
     let login = connect_options.get_username();

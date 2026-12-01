@@ -167,3 +167,14 @@ async fn migrations_install_in_the_limiter_schema_whatever_the_pool_searches() {
         fixture.teardown().await;
     }
 }
+
+#[path = "support/routing_probe.rs"]
+mod routing_probe;
+
+#[test]
+fn ambient_pghostaddr_is_rejected_before_opening_any_pool() {
+    routing_probe::assert_refused(
+        "migrations_install_in_the_limiter_schema_whatever_the_pool_searches",
+        support::endpoint::TEST_DATABASE_URL,
+    );
+}

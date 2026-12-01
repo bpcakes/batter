@@ -10,7 +10,6 @@ use std::{
     future::Future,
     io::Read,
     pin::Pin,
-    str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -82,7 +81,7 @@ impl Names {
 
 pub(crate) struct AuthorityFixture {
     pub(crate) admin: PgConnection,
-    pub(crate) url: String,
+    pub(crate) options: PgConnectOptions,
     pub(crate) names: Names,
     pub(crate) password: String,
     pools: Vec<PgPool>,
@@ -93,7 +92,8 @@ impl AuthorityFixture {
         let url = std::env::var("BATTER_SQLX_ADMIN_URL").map_err(|_| {
             std::io::Error::other("live verification requires BATTER_SQLX_ADMIN_URL")
         })?;
-        let mut admin = bounded(PgConnection::connect(&url)).await??;
+        let options = batter_sqlx::low_level::explicit_connect_options(&url)?;
+        let mut admin = bounded(PgConnection::connect_with(&options)).await??;
         let superuser: bool = bounded(
             sqlx::query_scalar(
                 "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user",
@@ -119,7 +119,7 @@ impl AuthorityFixture {
         }
         Ok(Self {
             admin,
-            url,
+            options,
             names,
             password,
             pools: Vec::new(),
@@ -141,7 +141,9 @@ impl AuthorityFixture {
         K: std::fmt::Display,
         V: std::fmt::Display,
     {
-        let options = PgConnectOptions::from_str(&self.url)?
+        let options = self
+            .options
+            .clone()
             .username(role)
             .password(&self.password)
             .options(options);

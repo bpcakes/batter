@@ -96,6 +96,8 @@ pub enum HarnessEndpointReason {
     /// `target_session_attrs`, `sslnegotiation` or `load_balance_hosts`,
     /// required channel binding or TLS, or connection tuning
     /// (`tcp_user_timeout`, `keepalives*`).
+    /// Startup options cannot override SQLx startup parameters such as
+    /// `TimeZone`, `DateStyle`, `client_encoding` or `extra_float_digits`.
     UnsupportedSetting,
     /// The admin URL names no user. For peer authentication, change
     /// `postgres://%2Ftmp/postgres` to `postgres://owner@%2Ftmp/postgres`,
@@ -106,12 +108,11 @@ pub enum HarnessEndpointReason {
     /// and trailing brackets before resolving, so it would look up a different
     /// name.
     UnsupportedHostName,
-    /// The lease's URL reaches another server, login or session settings than
-    /// this harness's admin URL. A matching endpoint does not prove the lease
-    /// came from this harness.
-    LeaseEndpointMismatch,
+    /// The lease belongs to a separately started native harness.
+    /// Migration: `LeaseEndpointMismatch` is replaced by issuer validation.
+    ForeignLease,
     /// The lease names this harness's own administrative database, which a
-    /// lease from another harness on the same server could do.
+    /// lease from another harness at the same endpoint could do.
     LeaseNamesAdminDatabase,
     /// The admin URL's password is not UTF-8.
     NonUtf8Password,
@@ -147,8 +148,8 @@ impl fmt::Display for UnsupportedHarnessEndpoint {
             HarnessEndpointReason::LeaseNamesAdminDatabase => {
                 "the lease names this fixture harness's admin database"
             }
-            HarnessEndpointReason::LeaseEndpointMismatch => {
-                "the lease reaches another endpoint than this fixture harness"
+            HarnessEndpointReason::ForeignLease => {
+                "the lease belongs to another fixture harness"
             }
             HarnessEndpointReason::NonUtf8Password => "the fixture admin URL password is not UTF-8",
             HarnessEndpointReason::NonUtf8SocketPath => {

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use batter::sqlx::test_support::{ConnectionPlan, FixtureError, FixtureSuite};
+use batter::sqlx::test_support::{ConnectionPlan, FixtureError, low_level::ManualFixtureSuite};
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::oneshot;
 
@@ -15,23 +15,25 @@ pub async fn waiter_loss() -> ProbeResult {
     let harness = super::harness().await?;
     let admin = super::admin_pool(&harness, 1).await?;
     let (send, receive) = oneshot::channel();
-    let run = FixtureSuite::new(harness.clone()).start(move |scope| {
-        Box::pin(async move {
-            let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
-            let db = scope.empty(&plan).await?;
-            let connection = db.pools()[0]
-                .acquire()
-                .await
-                .map_err(FixtureError::Observe)?;
-            send.send((
-                connection,
-                db.pools()[0].clone(),
-                db.database_name().to_owned(),
-            ))
-            .unwrap_or_else(|_| panic!("observer alive"));
-            Err::<(), _>(FixtureError::ObservationTimeout)
-        })
-    });
+    let run = ManualFixtureSuite::new(harness.clone())
+        .into_suite()
+        .start(move |scope| {
+            Box::pin(async move {
+                let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
+                let db = scope.empty(&plan).await?;
+                let connection = db.pools()[0]
+                    .acquire()
+                    .await
+                    .map_err(FixtureError::Observe)?;
+                send.send((
+                    connection,
+                    db.pools()[0].clone(),
+                    db.database_name().to_owned(),
+                ))
+                .unwrap_or_else(|_| panic!("observer alive"));
+                Err::<(), _>(FixtureError::ObservationTimeout)
+            })
+        });
     let (connection, pool, name) = tokio::time::timeout(BOUND, receive).await??;
     tokio::time::timeout(BOUND, pool.close_event()).await?;
     drop(run); // Only report observation is lost. The cleanup driver is live.
@@ -63,25 +65,27 @@ pub async fn runtime_loss() -> ProbeResult {
             .build()
             .unwrap();
         runtime.block_on(async move {
-            let run = FixtureSuite::new(owned_harness).start(move |scope| {
-                Box::pin(async move {
-                    let plan =
-                        ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
-                    let db = scope.empty(&plan).await?;
-                    let connection = db.pools()[0]
-                        .acquire()
-                        .await
-                        .map_err(FixtureError::Observe)?;
-                    send_resource
-                        .send((
-                            connection,
-                            db.pools()[0].clone(),
-                            db.database_name().to_owned(),
-                        ))
-                        .unwrap_or_else(|_| panic!("observer alive"));
-                    Ok::<_, FixtureError>(())
-                })
-            });
+            let run = ManualFixtureSuite::new(owned_harness)
+                .into_suite()
+                .start(move |scope| {
+                    Box::pin(async move {
+                        let plan =
+                            ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
+                        let db = scope.empty(&plan).await?;
+                        let connection = db.pools()[0]
+                            .acquire()
+                            .await
+                            .map_err(FixtureError::Observe)?;
+                        send_resource
+                            .send((
+                                connection,
+                                db.pools()[0].clone(),
+                                db.database_name().to_owned(),
+                            ))
+                            .unwrap_or_else(|_| panic!("observer alive"));
+                        Ok::<_, FixtureError>(())
+                    })
+                });
             send_run
                 .send(run)
                 .unwrap_or_else(|_| panic!("waiter receiver alive"));

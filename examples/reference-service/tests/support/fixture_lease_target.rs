@@ -10,7 +10,8 @@ use std::{
 };
 
 use batter::sqlx::test_support::{
-    ConnectionPlan, FixtureError, FixtureSuite, HarnessEndpointReason, PlannedPool, template_spec,
+    ConnectionPlan, FixtureError, HarnessEndpointReason, PlannedPool,
+    low_level::ManualFixtureSuite, template_spec,
 };
 use postgres_test_harness::{HarnessConfig, PostgresHarness, cleanup_stale_databases};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -139,28 +140,30 @@ async fn owned_refusals(
     let plan = counted_plan(connections)?;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let body_seen = Arc::clone(&seen);
-    let run = FixtureSuite::new(harness).start(move |scope| {
-        Box::pin(async move {
-            let acquired = scope.empty(&plan).await;
-            let templated = scope
-                .template(template_spec(&[], "retarget-owned-v1"), |_| {
-                    Box::pin(async { Err("initializer ran for a refused endpoint".into()) })
-                })
-                .await;
-            let mut seen = body_seen.lock().expect("refusal slot");
-            seen.push(
-                acquired
-                    .err()
-                    .is_some_and(|error| is_database_parameter(&error)),
-            );
-            seen.push(
-                templated
-                    .err()
-                    .is_some_and(|error| is_database_parameter(&error)),
-            );
-            Ok::<_, FixtureError>(())
-        })
-    });
+    let run = ManualFixtureSuite::new(harness)
+        .into_suite()
+        .start(move |scope| {
+            Box::pin(async move {
+                let acquired = scope.empty(&plan).await;
+                let templated = scope
+                    .template(template_spec(&[], "retarget-owned-v1"), |_| {
+                        Box::pin(async { Err("initializer ran for a refused endpoint".into()) })
+                    })
+                    .await;
+                let mut seen = body_seen.lock().expect("refusal slot");
+                seen.push(
+                    acquired
+                        .err()
+                        .is_some_and(|error| is_database_parameter(&error)),
+                );
+                seen.push(
+                    templated
+                        .err()
+                        .is_some_and(|error| is_database_parameter(&error)),
+                );
+                Ok::<_, FixtureError>(())
+            })
+        });
     let report = tokio::time::timeout(Duration::from_secs(30), run.into_report()).await??;
     let refusals = seen.lock().expect("refusal slot").clone();
     Ok(OwnedOutcome {
@@ -178,7 +181,7 @@ async fn low_level_refusals(
     connections: &Arc<AtomicUsize>,
 ) -> Result<[bool; 2], BoxError> {
     let plan = counted_plan(connections)?;
-    let mut suite = FixtureSuite::new(harness);
+    let mut suite = ManualFixtureSuite::new(harness);
     let acquired = match suite.empty(&plan).await {
         Ok(fixture) => {
             fixture.finish(Ok::<(), FixtureError>(())).await?;

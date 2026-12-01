@@ -3,8 +3,12 @@
 //! Prefer [`FixtureSuite::start`]: it retains registered resources outside the
 //! assertion-bearing body, joins every native acquisition producer, then cleans up. Cancelling a borrowed
 //! [`FixtureRun::wait`] leaves the same driver/result available for another wait.
-//! The caller owns server shutdown; harness clones share native admission.
-//! Low-level suite methods and [`DatabaseFixture::finish`] remain manual:
+//! The caller owns server shutdown and must configure the harness with an
+//! endpoint that reaches one PostgreSQL cluster throughout the run (fixture
+//! pools and template targets preserve the parsed hostname or socket path, not
+//! a verified server identity, and SQLx resolves TCP hostnames again on
+//! connect); harness clones share native admission.
+//! Low-level suite methods, [`low_level::ManualFixtureSuite::derive`], and [`DatabaseFixture::finish`] remain manual:
 //! cancelling those futures or dropping their owners may invoke destructive lease
 //! Drop. Abandoned low-level template preparation can leave initializing templates
 //! outside deferred drain. Use [`SessionObserver`] for explicit independent session-absence observation.
@@ -36,17 +40,16 @@ mod sessions;
 mod template;
 mod verification;
 
-pub use endpoint::{HarnessEndpointReason, UnsupportedHarnessEndpoint};
-pub use plan::{ConnectionPlan, LeaseDatabaseMismatch, PlanDeclaration, PlannedPool, PoolKey};
+pub use endpoint::{FixtureEndpoint, HarnessEndpointReason, UnsupportedHarnessEndpoint};
+pub use plan::{ConnectionPlan, PlanDeclaration, PlannedPool, PoolKey};
 pub use sessions::{CleanupPhase, DatabaseProgress, SessionObserver};
 pub use template::{FixtureTemplate, TemplateTarget};
 
-/// Caller-owned fixture connections. Prefer [`TemplateTarget::executor`]
-/// and [`TemplateTarget::migrate`] for library-owned initialization.
-pub mod low_level {
-    pub use super::endpoint::{harness_admin_connect_options, harness_connect_options};
-    pub use super::template::template_connect_options;
-}
+/// Low-level fixture escape hatches: caller-owned fixture connections and
+/// manual template derivation. Prefer [`FixtureScope::derive`],
+/// [`TemplateTarget::executor`] and [`TemplateTarget::migrate`] on the
+/// protected path.
+pub mod low_level;
 
 pub use report::{
     AcquisitionFailure, BodyFailure, DatabaseCleanup, FixtureReport, FixtureReportRef,
@@ -61,7 +64,7 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use batter_test_support::{TestFailure, finish};
 use postgres_test_harness::{
-    BoxError, DatabaseLease, FingerprintBuilder, PostgresHarness, TemplateSpec,
+    DatabaseLease, FingerprintBuilder, PostgresHarness, RootSpec, StepSpec,
 };
 use sqlx::{PgConnection, PgPool};
 pub(crate) use verification::{
@@ -86,11 +89,22 @@ pub struct MigrationBundle<'a> {
     pub migrations: &'a [MigrationInput<'a>],
 }
 
-/// Frame all ordered inputs using the upstream fingerprint implementation.
-///
-/// `setup_revision` must change when initialization behavior outside the declared
-/// SQL changes. The initializer is trusted to implement these inputs faithfully.
-pub fn template_spec(bundles: &[MigrationBundle<'_>], setup_revision: &str) -> TemplateSpec {
+/// Fingerprint a root template's ordered migration bundles and setup revision.
+/// Migration: `template_spec` now returns the harness's `RootSpec`; use
+/// [`template_step`] for an initializer applied to an existing template.
+pub fn template_spec(bundles: &[MigrationBundle<'_>], setup_revision: &str) -> RootSpec {
+    fingerprint(bundles, setup_revision).finish_root()
+}
+
+/// Fingerprint one child initialization step. The harness combines it with
+/// the retained parent's identity when [`FixtureScope::derive`] runs.
+/// Migration: replace `template_spec(bundles, revision)` in a derivation
+/// with `template_step(bundles, revision)`.
+pub fn template_step(bundles: &[MigrationBundle<'_>], setup_revision: &str) -> StepSpec {
+    fingerprint(bundles, setup_revision).finish_step()
+}
+
+fn fingerprint(bundles: &[MigrationBundle<'_>], setup_revision: &str) -> FingerprintBuilder {
     let mut fingerprint =
         FingerprintBuilder::new("batter-sqlx-fixture-v1").add("setup-revision", setup_revision);
     for bundle in bundles {
@@ -103,7 +117,7 @@ pub fn template_spec(bundles: &[MigrationBundle<'_>], setup_revision: &str) -> T
         }
         fingerprint = fingerprint.add("end-bundle", b"");
     }
-    TemplateSpec::new(fingerprint.finish())
+    fingerprint
 }
 
 /// Native causes remain inspectable; formatting never emits their contents.
@@ -200,8 +214,12 @@ impl std::error::Error for FixtureError {
 }
 
 /// Runtime-local fixture composition and retained upstream template handles.
-/// The caller owns the server lifetime, including shutdown. Harness clones share
-/// native admission; other owners must release leases for waiting runs to progress.
+/// The caller owns the server lifetime, including shutdown, and must configure
+/// the harness with an endpoint that reaches one PostgreSQL cluster throughout
+/// the run: fixture pools and [`TemplateTarget`] preserve the parsed hostname
+/// or Unix socket path, not a verified server identity, and SQLx resolves TCP
+/// hostnames again when connecting. Harness clones share native admission;
+/// other owners must release leases for waiting runs to progress.
 pub struct FixtureSuite {
     harness: PostgresHarness,
     endpoint: endpoint::SuiteEndpoint,
@@ -210,16 +228,43 @@ pub struct FixtureSuite {
 }
 
 impl FixtureSuite {
-    /// Adopt a configured, started harness. Environment parsing stays in consumers.
+    /// Start an external harness after admitting its explicit endpoint. This
+    /// check precedes the harness's optional cleanup-on-start operation.
+    /// The endpoint supplies the admin URL for the given project and budgets.
     ///
-    /// Reads the harness admin URL once, with the harness's own parser. An
-    /// endpoint fixture clients cannot use is not refused here: every
-    /// acquisition and template call returns [`FixtureError::Endpoint`] before
-    /// provisioning anything, after checking the process environment again.
-    pub fn new(harness: PostgresHarness) -> Self {
+    /// Migration: replace `FixtureSuite::new(harness)` with `FixtureSuite::provision`.
+    /// For an existing native harness use [`low_level::ManualFixtureSuite::new`].
+    ///
+    /// ```no_run
+    /// # async fn run(url: &str) -> Result<(), postgres_test_harness::BoxError> {
+    /// use batter_sqlx::test_support::{FixtureEndpoint, FixtureSuite, template_spec};
+    /// let endpoint = FixtureEndpoint::parse(url)?;
+    /// let suite = FixtureSuite::provision(postgres_test_harness::HarnessConfig::new("probe")?, endpoint).await?;
+    /// let report = suite.start(|scope| Box::pin(async move {
+    ///     scope.template(template_spec(&[], "schema-v1"), |target| Box::pin(async move {
+    ///         sqlx::query("CREATE TABLE probe (id integer)").execute(target.executor()).await?;
+    ///         Ok(())
+    ///     })).await?;
+    ///     Ok::<_, batter_sqlx::test_support::FixtureError>(())
+    /// })).into_report().await?;
+    /// report.into_result()?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn provision(
+        config: postgres_test_harness::HarnessConfig,
+        endpoint: FixtureEndpoint,
+    ) -> Result<Self, FixtureError> {
+        let (url, endpoint) = endpoint.admit()?;
+        let harness = PostgresHarness::start(config.with_admin_database_url(url))
+            .await
+            .map_err(FixtureError::Harness)?;
+        Ok(Self::from_parts(harness, endpoint))
+    }
+
+    fn from_parts(harness: PostgresHarness, endpoint: endpoint::SuiteEndpoint) -> Self {
         Self {
-            endpoint: endpoint::SuiteEndpoint::new(&harness),
             harness,
+            endpoint,
             templates: template::TemplateRegistry::default(),
             observer: None,
         }
@@ -233,128 +278,6 @@ impl FixtureSuite {
         self.observer = Some(observer);
         self
     }
-
-    /// Retain a template so unchanged inputs reuse upstream initialization.
-    ///
-    /// The adapter owns the target’s one-slot pool and awaits closure before
-    /// returning an initializer result or propagating its panic.
-    /// This manual path propagates initializer panics. Cancelling preparation
-    /// can leave an initializing template outside upstream deferred drain. Use [`FixtureScope::template`] inside [`Self::start`] for
-    /// owned preparation and panic-to-abort handling. Neither path joins detached
-    /// initializer operations or promises cleanup of initializer-owned live pools.
-    /// Both return [`FixtureError::Endpoint`] for an ambient `PG*` variable or
-    /// an unusable admin URL before looking up a cached template.
-    /// On a cache miss, both pass the initializer a [`TemplateTarget`] built
-    /// from the harness's own parse of its admin URL and the template's
-    /// generated database name from the native callback's URL path. If that path
-    /// is unusable, names the admin database, or a client `PG*` variable
-    /// appeared since the lookup, the harness aborts the template before
-    /// invoking the caller's initializer.
-    ///
-    /// Migration: replace `FnOnce(String)` or an owned `TemplateTarget` callback
-    /// with `async |target| { ... }` borrowing the target. The returned
-    /// [`FixtureTemplate`] replaces the harness’s `DatabaseTemplate`.
-    pub async fn template(
-        &mut self,
-        spec: TemplateSpec,
-        initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
-    ) -> Result<FixtureTemplate, FixtureError> {
-        // Refuse before the lookup: the harness can return a cached template
-        // without polling the initializer.
-        let endpoint = self.endpoint.checked()?;
-        let template = self
-            .harness
-            .template(spec, move |url| {
-                template::initialize(endpoint, url, initializer)
-            })
-            .await
-            .map_err(FixtureError::Harness)?;
-        Ok(self.templates.retain(template))
-    }
-
-    /// Retain a child of a template this suite retains: a copy of `parent`
-    /// with one more setup step, cached by the parent's identity plus `spec`.
-    ///
-    /// The same contract as [`Self::template`], including the endpoint
-    /// refusal before lookup and the [`TemplateTarget`] the initializer
-    /// borrows, here for the writable child copy. `spec` fingerprints only
-    /// the local step. A `parent` this suite did not retain is refused with
-    /// [`FixtureError::UnknownTemplate`].
-    ///
-    /// ```no_run
-    /// use batter_sqlx::test_support::{FixtureSuite, FixtureTemplate};
-    /// use postgres_test_harness::TemplateSpec;
-    /// # async fn example(mut suite: FixtureSuite, parent: FixtureTemplate, spec: TemplateSpec) -> Result<(), Box<dyn std::error::Error>> {
-    /// let child = suite
-    ///     .derive(&parent, spec, async |target| {
-    ///         sqlx::query("INSERT INTO items VALUES (1)").execute(target.executor()).await?;
-    ///         Ok(())
-    ///     })
-    ///     .await?;
-    /// # drop(child);
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// Migration: replace the owned `TemplateTarget` initializer with an
-    /// async closure borrowing the child target, as above.
-    pub async fn derive(
-        &mut self,
-        parent: &FixtureTemplate,
-        spec: TemplateSpec,
-        initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
-    ) -> Result<FixtureTemplate, FixtureError> {
-        // The endpoint refusal comes first on every template entry point.
-        let endpoint = self.endpoint.checked()?;
-        let parent = self.templates.get(parent)?.clone();
-        let template = parent
-            .derive(spec, move |url| {
-                template::initialize(endpoint, url, initializer)
-            })
-            .await
-            .map_err(FixtureError::Harness)?;
-        Ok(self.templates.retain(template))
-    }
-
-    /// Low-level acquisition: the caller owns finish and suite drain on every path.
-    /// Prefer `start` for assertion-bearing bodies and partial acquisitions.
-    /// Constructs every declared pool before checking one connection per pool;
-    /// SQLx maintains minimum connections in the background.
-    pub async fn empty(&self, plan: &ConnectionPlan) -> Result<DatabaseFixture, FixtureError> {
-        plan.validate(self.harness.connection_limits().connections_per_database())?;
-        let endpoint = self.endpoint.checked()?;
-        let lease = self
-            .harness
-            .empty_database()
-            .await
-            .map_err(FixtureError::Harness)?;
-        DatabaseFixture::connect(&endpoint, lease, plan).await
-    }
-
-    /// Low-level clone acquisition, validating capacity and retained template identity.
-    /// Prefer `start` when cleanup must survive a body error or panic.
-    ///
-    /// Migration: replace `&postgres_test_harness::DatabaseTemplate` with a
-    /// [`FixtureTemplate`] obtained from this suite’s `template` or `derive`.
-    pub async fn from_template(
-        &self,
-        template: &FixtureTemplate,
-        plan: &ConnectionPlan,
-    ) -> Result<DatabaseFixture, FixtureError> {
-        plan.validate(self.harness.connection_limits().connections_per_database())?;
-        let endpoint = self.endpoint.checked()?;
-        let template = self.templates.get(template)?;
-        let lease = template.database().await.map_err(FixtureError::Harness)?;
-        DatabaseFixture::connect(&endpoint, lease, plan).await
-    }
-
-    /// Drain submissions accepted before this call. Call after producers finish.
-    /// External harness shutdown is separate and does not replace this barrier.
-    pub async fn drain(&self) -> Result<(), FixtureError> {
-        self.harness
-            .drain_deferred_cleanup()
-            .await
-            .map_err(FixtureError::Harness)
-    }
 }
 
 /// Own all declared native pools and the disposable database lease together.
@@ -365,8 +288,8 @@ impl FixtureSuite {
 /// lease cleanup before asynchronous pool shutdown completes:
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use batter_sqlx::test_support::{ConnectionPlan, FixtureError, FixtureSuite};
-/// # async fn example(suite: &FixtureSuite, plan: &ConnectionPlan) -> Result<(), FixtureError> {
+/// use batter_sqlx::test_support::{ConnectionPlan, FixtureError, low_level::ManualFixtureSuite};
+/// # async fn example(suite: &ManualFixtureSuite, plan: &ConnectionPlan) -> Result<(), FixtureError> {
 /// suite.empty(plan).await?;
 /// # Ok(()) }
 /// ```
@@ -402,7 +325,7 @@ impl DatabaseFixture {
         endpoint: &endpoint::HarnessEndpoint,
         plan: &ConnectionPlan,
     ) -> Result<(), sqlx::Error> {
-        let resolved = plan.resolve(endpoint, self.lease.database_name())?;
+        let resolved = plan.resolve(endpoint, &self.lease.target())?;
         // Every pool is owned here before the first await; dispose closes them all.
         let pools = plan::construct(resolved, &mut self.pools);
         plan::check(&pools).await
