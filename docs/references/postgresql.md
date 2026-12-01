@@ -180,11 +180,6 @@ documentation before adding `PgDecisionRead`:
     `search_path`, the temporary schema "is searched first (even before
     `pg_catalog`)" for relation and type names. The prepared-elsewhere case
     lists it first.
-  - [Unique index checks](https://www.postgresql.org/docs/18/index-unique-checks.html):
-    "If a conflicting row has been inserted by an as-yet-uncommitted
-    transaction, the would-be inserter must wait to see if that transaction
-    commits. If it rolls back then there is no conflict." The fixture's own
-    cases hold a schema name that way, so that CREATE SCHEMA outlasts the bound.
   - [Message severity levels](https://www.postgresql.org/docs/18/runtime-config-logging.html):
     `ERROR` "Reports an error that caused the current command to abort",
     `FATAL` "Reports an error that caused the current session to abort" and

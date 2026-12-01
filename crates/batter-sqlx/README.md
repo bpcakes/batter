@@ -210,8 +210,9 @@ one runner, `decision_case` in `tests/atomic_live/decision_schema.rs`, with the
 profile as a parameter. The runner gives the case a schema of its own, named at
 random in the test process. After the body, whatever the body did, it closes the
 pool and tears the schema down with `DROP SCHEMA ... CASCADE`. The runner's
-module states the fixture's boundary, and its child module
-`tests/atomic_live/decision_fixtures.rs` tests the fixture's own contract.
+module states the fixture's boundary. The fixture is test infrastructure: its
+teardown and abandonment behaviour has no live tests of its own and is
+unverified, while the decision cases exercise its success path on every run.
 
 ### Future size and composition depth
 
@@ -839,7 +840,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 77-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 73-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.

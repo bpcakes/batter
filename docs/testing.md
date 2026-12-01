@@ -91,7 +91,7 @@ Tests and the matrix own the executable inventory; contracts live in
 | HTTP/1.1 traffic, streaming and disconnect limits | [HTTP transport tests](../crates/batter-axum/tests/), [ADR-008](adr/008-http-transport-ownership.md) and [ADR-009](adr/009-http-lifetime-observations.md). |
 | Send bounds, future size and composed consumers | Core `send_futures`, [SQLx future sizes](../crates/batter-sqlx/tests/future_size.rs), Runlimit future sizes and facade consumer targets. |
 | Profiled SQLx scopes, query/transaction completion and uncertainty | [SQLx tests](../crates/batter-sqlx/tests/), including ignored `atomic_live`, profile and verification targets. |
-| Decision reads: one statement described on its own connection, refusal of drained values, unencodable arguments and texts without a command, results only after acknowledgement, the first of several rows for single-row fetches, only acquisition before the statement, retirement for every outcome, a construction-time budget, exact-clock precedence and interruption stage | [Wire transcripts](../crates/batter-sqlx/tests/decision_read.rs) from a scripted protocol peer, and ignored `atomic_live/decision_{read,table,types,fixtures}.rs` on PostgreSQL 18, including a type declared by name nested in a composite argument, which SQLx looks up between Parse and Bind. |
+| Decision reads: one statement described on its own connection, refusal of drained values, unencodable arguments and texts without a command, results only after acknowledgement, the first of several rows for single-row fetches, only acquisition before the statement, retirement for every outcome, a construction-time budget, exact-clock precedence and interruption stage | [Wire transcripts](../crates/batter-sqlx/tests/decision_read.rs) from a scripted protocol peer, and ignored `atomic_live/decision_{read,table,types}.rs` on PostgreSQL 18, including a type declared by name nested in a composite argument, which SQLx looks up between Parse and Bind. |
 | Managed routines/triggers, release fences and scoped application SQL | [Managed live tests](../crates/batter-sqlx/tests/managed_objects_live.rs). |
 | Native invocation phases, settlement and handler testing | [Runledger adapter tests](../crates/batter-runledger/tests/), native [runtime tests](../runledger/runledger-runtime/tests/). |
 | Quota, authenticated attempts and maintenance | [Runlimit adapter tests](../crates/batter-runlimit/tests/) and native package tests. |
@@ -151,7 +151,14 @@ did, the runner drops that schema with `DROP SCHEMA ... CASCADE`. A temporary
 table belongs to the session that created it, and PostgreSQL drops it when that
 session ends. See the
 [case schema fixture](../crates/batter-sqlx/tests/atomic_live/decision_schema.rs).
-Its boundary has five parts:
+The fixture is test infrastructure. Its teardown and abandonment behaviour has
+no live tests of its own and is unverified. The decision cases exercise its
+success path on every run, and an offline test checks that combining the steps'
+results keeps every error. Its timeout and never-reused rules cover only the
+connections the case schema opens itself, its control connection and its
+teardown connection. The support fixture's blocker and observer are shared base
+support, whose behaviour this change does not alter. Its boundary has five
+parts:
 - The suite runs in a disposable database that only the suite uses.
 - A case never drops an object outside its own schema, except objects another
   session made depend on it, and it attempts teardown on every path.

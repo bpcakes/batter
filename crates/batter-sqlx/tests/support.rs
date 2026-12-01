@@ -8,6 +8,7 @@ macro_rules! require {
     }};
 }
 use batter_core::BoxError;
+use batter_test_support::TestFailure;
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use std::{future::Future, time::Duration};
 use tokio::time::{Instant, timeout};
@@ -70,19 +71,6 @@ impl Fixture {
             key,
             retired: Vec::new(),
         })
-    }
-
-    /// Run `policy`, a session statement such as one disabling the server
-    /// timeouts a login may set by default, on the blocker and the observer.
-    #[allow(
-        dead_code,
-        reason = "shared support; only the live decision runner sets a policy"
-    )]
-    pub async fn policy(&mut self, policy: &'static str) -> Result {
-        for session in [&mut self.blocker, &mut self.observer] {
-            bounded(sqlx::raw_sql(policy).execute(session)).await??;
-        }
-        Ok(())
     }
 
     pub async fn blocked(&mut self, pid: i32) -> Result {
@@ -172,6 +160,36 @@ impl Fixture {
 pub fn combine(body: Result, cleanup: Result) -> Result {
     batter_test_support::finish(body.map_err(Cause), cleanup.map_err(Cause))
         .map_err(|error| Box::new(error) as BoxError)
+}
+
+/// Every error a combined result holds, in the order it was combined: each
+/// side of a combination is walked, and anything else is one error.
+#[allow(
+    dead_code,
+    reason = "shared support; only the decision runner's offline test reads a combination"
+)]
+pub fn errors(error: &BoxError) -> Vec<&(dyn std::error::Error + 'static)> {
+    let mut found = Vec::new();
+    gather(error.as_ref(), &mut found);
+    found
+}
+
+#[allow(
+    dead_code,
+    reason = "shared support; only the decision runner's offline test reads a combination"
+)]
+fn gather<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+    found: &mut Vec<&'a (dyn std::error::Error + 'static)>,
+) {
+    match error.downcast_ref::<TestFailure<Cause, Cause>>() {
+        Some(TestFailure::Body(side) | TestFailure::Cleanup(side)) => gather(&*side.0, found),
+        Some(TestFailure::Both { body, cleanup }) => {
+            gather(&*body.0, found);
+            gather(&*cleanup.0, found);
+        }
+        None => found.push(error),
+    }
 }
 
 struct Cause(BoxError);

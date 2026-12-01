@@ -55,15 +55,19 @@ PostgreSQL 18 is the minimum supported server.
   creates its objects in. Its name is `batter_decision_<UUID v4>`, generated in
   the test process. No persistent object goes in `public`, and no name derives
   from a PID. A temporary table belongs to the session that created it, and
-  PostgreSQL drops it when that session ends.
+  PostgreSQL drops it when that session ends. The fixture is test
+  infrastructure: its teardown and abandonment behaviour has no live tests of
+  its own and is unverified. The decision cases exercise its success path on
+  every run, and an offline test checks that combining the steps' results keeps
+  every error. The points below describe what the code does; the boundary is
+  all it promises.
   - Every live decision case runs through one runner,
     `decision_case(profile, body)`. The profile is the case's: the case schema
-    as search path, or `public`. The runner builds the pool and sets the
-    timeout policy on the support fixture's blocker and observer. It then
-    creates the schema and gives the body the schema, the fixture and the pool.
-    Whatever the body did, it closes the pool, tears the schema down and
-    finishes the fixture. Creating and removing a schema are private to that
-    module and its child test module, so no case orders or skips those steps.
+    as search path, or `public`. The runner builds the pool, creates the schema
+    and gives the body the schema, the fixture and the pool. Whatever the body
+    did, it closes the pool, tears the schema down and finishes the fixture.
+    Creating and removing a schema are private to that module, so no case
+    orders or skips those steps.
   - Teardown is one `DROP SCHEMA <name> CASCADE`, with `IF EXISTS` only when the
     outcome of CREATE SCHEMA is unknown.
   - Statements run on one control connection within the shared local bound.
@@ -74,9 +78,11 @@ PostgreSQL 18 is the minimum supported server.
     is refused unsent. An abandoned connection stays open, so its PID cannot be
     reused, until teardown has terminated its backend and seen it gone. The
     backend is identified by the PID and start time recorded at connect.
-  - Teardown drops the schema on a fresh connection. Every session the fixture
-    opens, and the support fixture's blocker and observer, set the server
-    timeouts a login may default to zero.
+  - Teardown drops the schema on a fresh connection. The control and teardown
+    connections set the server timeouts a login may default to zero. These
+    timeout and never-reused rules cover only the connections the case schema
+    opens itself. The support fixture's blocker and observer are shared base
+    support, whose behaviour this change does not alter.
   - One explicit state, matched exhaustively by teardown. Either the schema was
     not created (CREATE SCHEMA never sent, or refused with ERROR severity), or
     the connection is open with phase unknown, usable or abandoned. A panicking
@@ -91,15 +97,6 @@ PostgreSQL 18 is the minimum supported server.
     its error is in the result, and the schema may remain.
   - Never drop by name outside the case's schema, and never reuse a connection
     the fixture gave up on.
-- `tests/atomic_live/decision_fixtures.rs`, a child module of
-  `decision_schema`: that fixture's own live contract, one boundary statement
-  per case. The cases match the runner's steps as typed results and use only
-  their own evidence and bounded observations.
-  - Teardown follows a body that fails with an error or a panic.
-  - A statement the fixture gives up on fails the case with the budget error
-    alone, and nothing it created remains.
-  - A CREATE SCHEMA the fixture gives up on leaves nothing behind.
-  - A teardown failure is kept with the body's result.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.
 

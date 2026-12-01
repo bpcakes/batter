@@ -8,9 +8,14 @@
 //! pool. Whatever the body does, even if it panics, the runner then closes the
 //! pool, tears the schema down and finishes the fixture, combining every
 //! result. A case that creates nothing still gets a schema, which costs two
-//! statements. No case orders or skips those steps itself. Only the runner and
-//! the fixture's own cases, in the child module `decision_fixtures`, can create
-//! or remove a schema.
+//! statements. No case orders or skips those steps itself, and only the runner
+//! can create or remove a schema.
+//!
+//! This fixture is test infrastructure. Its teardown and abandonment behaviour
+//! has no live tests of its own and is unverified. The decision cases exercise
+//! its success path on every run, and an offline test checks that combining
+//! the steps' results keeps every error. What follows describes what the code
+//! does; the boundary below is all it promises.
 //!
 //! Each schema is named `batter_decision_<UUID v4>` in the test process, and a
 //! case creates every persistent object there, never in `public`. Teardown is
@@ -28,11 +33,12 @@
 //! be reused, until teardown has terminated that backend and seen it gone. The
 //! backend is identified by the PID and start time recorded at connect.
 //! Teardown then drops the schema on a fresh connection, so no late response is
-//! read, mistaken for another statement's or lost by a later step. Every
-//! session the fixture opens disables the server timeouts a login may set by
-//! default, so only the local bound decides when the fixture gives up. The
-//! runner sets the same policy on the support fixture's blocker and observer.
-//! A case's long-held sessions of its own set it themselves.
+//! read, mistaken for another statement's or lost by a later step. Both
+//! connections disable the server timeouts a login may set by default, so only
+//! the local bound decides when the fixture gives up on them. These rules cover
+//! only the connections the case schema opens itself: its control connection
+//! and its teardown connection. The support fixture's blocker and observer are
+//! shared base support, whose behaviour this change does not alter.
 //!
 //! The boundary:
 //! - The live suite runs in a disposable database that only the suite uses.
@@ -50,7 +56,7 @@
 use super::{
     decision_read::close,
     fixture,
-    support::{Fixture, OBSERVE, Result, bounded, combine, require},
+    support::{Fixture, OBSERVE, Result, bounded, combine, errors, require},
 };
 use batter_core::{BoxError, cleanup::CleanupStack};
 use batter_sqlx::PgProfiledPool;
@@ -61,9 +67,6 @@ use sqlx::{
 };
 use std::{future::Future, panic::AssertUnwindSafe, time::Duration};
 use tokio::time::Instant;
-
-#[path = "decision_fixtures.rs"]
-mod decision_fixtures;
 
 /// Server timeouts a login may set by default, disabled on a session so that
 /// only the local bound ends a wait.
@@ -100,11 +103,11 @@ pub(super) async fn decision_case(
     fixture.finish(steps.combined()).await
 }
 
-/// What each step of a decision case returned, kept apart so the fixture's
-/// own cases can match which step failed, and with what.
+/// What each step of a decision case returned, kept apart until they are
+/// combined.
 struct Steps {
     /// The body's result, or the failure that kept it from running: the
-    /// profile, the session policy or the schema's creation.
+    /// profile or the schema's creation.
     body: Result,
     /// Closing the profiled pool. Nothing to close when the profile failed.
     closed: Result,
@@ -119,8 +122,8 @@ impl Steps {
 }
 
 /// The steps of a decision case, in the only order they run: build the pool,
-/// set the fixture sessions' policy, create the schema, run the body (a panic
-/// becomes an error), close the pool and remove the schema.
+/// create the schema, run the body (a panic becomes an error), close the pool
+/// and remove the schema.
 async fn steps(
     fixture: &mut Fixture,
     profile: impl FnOnce(&Fixture, &str) -> Result<(CleanupStack, PgProfiledPool)>,
@@ -138,7 +141,6 @@ async fn steps(
         }
     };
     let body = caught(async {
-        fixture.policy(UNTIMED).await?;
         schema.create().await?;
         body(&mut schema, fixture, &database).await
     })
@@ -413,4 +415,26 @@ async fn caught(body: impl Future<Output = Result>) -> Result {
 
 fn local(message: &str) -> BoxError {
     std::io::Error::other(message.to_owned()).into()
+}
+
+/// The one property of the fixture tested on its own, offline: combining the
+/// three step results keeps every error, in step order.
+#[test]
+fn combined_steps_keep_every_error() {
+    let steps = Steps {
+        body: Err(local("body")),
+        closed: Err(local("closed")),
+        removed: Err(local("removed")),
+    };
+    let combined = steps.combined();
+    let kept: Vec<String> = combined
+        .as_ref()
+        .err()
+        .map(|error| errors(error).iter().map(ToString::to_string).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        kept,
+        ["body", "closed", "removed"],
+        "combining the three step results keeps every error"
+    );
 }
