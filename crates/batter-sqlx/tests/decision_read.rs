@@ -9,15 +9,15 @@
 //! closes without Terminate), and that the connection never returns to the pool
 //! (the pool holds nothing at once, and every read uses its own connection).
 //! `statement.rs` adds what reaches the wire as that statement, the refusal of
-//! drained query values before connecting, that only acquisition precedes it,
-//! a text without a command, a row that waits for its command's acknowledgement
-//! or late error, an exact-clock deadline winning over a result already written
-//! to the socket, a construction-time budget shared by acquisition and execution, and an argument
-//! whose encoding fails before it is sent. A pooled-query control on the same peer shows that a
-//! pool-return handshake would appear in the transcript.
+//! drained query values before connecting, the physical cache requirement, empty
+//! commands, deadline precedence, the shared budget and argument encoding errors.
+//! `acknowledgement.rs` withholds the end of the response to check when rows
+//! reach mappers. A pooled-query control shows the pool-return handshake.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
+#[path = "decision_read/acknowledgement.rs"]
+mod acknowledgement;
 #[path = "decision_read/encode.rs"]
 mod encode;
 #[path = "decision_read/peer.rs"]
@@ -57,7 +57,7 @@ fn read<'pool>(
 /// Every frontend message SQLx sends for one first-time prepared statement.
 fn statement() -> Vec<Frontend> {
     vec![
-        Frontend::Parse(SQL.into()),
+        Frontend::NamedParse(SQL.into()),
         Frontend::Describe,
         Frontend::Sync,
         Frontend::Bind,
@@ -84,10 +84,10 @@ async fn retired_after_statement(peer: &Peer, database: &PgProfiledPool, index: 
     let messages = &transcript.messages;
     assert!(sent_statement(messages), "nothing follows: {messages:?}");
     let setup = &messages[..messages.len() - statement().len()];
-    let verification = Frontend::Parse(VALIDATION.into());
+    let verification = Frontend::NamedParse(VALIDATION.into());
     assert!(setup.contains(&verification), "profile verified first");
     assert!(
-        !setup.contains(&Frontend::Parse(SQL.into())),
+        !setup.iter().any(|message| message.carries_sql(SQL)),
         "one statement"
     );
     assert_eq!(
@@ -199,7 +199,7 @@ async fn pooled_query_control_records_its_pool_return_handshake() {
     let after_statement = |messages: &[Frontend]| {
         let start = messages
             .iter()
-            .position(|m| *m == Frontend::Parse(SQL.into()));
+            .position(|m| *m == Frontend::NamedParse(SQL.into()));
         start.is_some_and(|start| messages[start + statement().len()..].starts_with(&handshake))
     };
     peer.recorded(0, after_statement).await;
@@ -349,7 +349,7 @@ async fn interruption_while_acquiring_reports_the_acquisition_stage() {
     let verifying: fn(&[Frontend]) -> bool = |m| {
         let verification = m
             .iter()
-            .position(|m| *m == Frontend::Parse(VALIDATION.into()));
+            .position(|m| *m == Frontend::NamedParse(VALIDATION.into()));
         verification.is_some_and(|start| m[start..].contains(&Frontend::Execute))
     };
     // Silent before the greeting, then silent at the profile verification:
@@ -384,7 +384,12 @@ async fn interruption_while_acquiring_reports_the_acquisition_stage() {
         assert_eq!(database.pool().size(), 0);
         for index in 0..2 {
             let transcript = peer.ended(index).await;
-            assert!(!transcript.messages.contains(&Frontend::Parse(SQL.into())));
+            assert!(
+                !transcript
+                    .messages
+                    .iter()
+                    .any(|message| message.carries_sql(SQL))
+            );
             assert_eq!(transcript.end, End::Closed);
         }
     }

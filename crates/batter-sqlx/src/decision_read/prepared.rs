@@ -13,34 +13,61 @@
 //! error here instead of an empty result.
 
 use futures_util::{
-    StreamExt, TryStreamExt,
-    future::{BoxFuture, ready},
+    TryStreamExt,
+    future::BoxFuture,
     stream::{self, BoxStream},
 };
 use sqlx::{
-    Describe, Either, Execute, Executor, PgConnection, Postgres, SqlStr,
+    Connection, Describe, Either, Execute, Executor, PgConnection, Postgres, SqlStr,
     error::BoxDynError,
     postgres::{PgArguments, PgQueryResult, PgRow, PgStatement, PgTypeInfo},
 };
-use std::{fmt, sync::Mutex};
+use std::fmt;
 
 pub(super) struct Prepared<'c> {
     connection: &'c mut PgConnection,
     arguments: PgArguments,
-    completion: &'c Mutex<Completion>,
+    completion: &'c mut Completion,
 }
 
 impl<'c> Prepared<'c> {
     pub(super) fn new(
         connection: &'c mut PgConnection,
         arguments: PgArguments,
-        completion: &'c Mutex<Completion>,
-    ) -> Self {
-        Self {
+        completion: &'c mut Completion,
+    ) -> Option<Self> {
+        // Mandatory profile verification just executed a persistent query on this
+        // physical connection. An entry proves its cache is enabled, including
+        // when the pool's current connect options differ from this checkout's.
+        (connection.cached_statements_size() > 0).then_some(Self {
             connection,
             arguments,
             completion,
+        })
+    }
+
+    /// The sole consumer of the driver stream. Its accumulator is private until
+    /// CommandComplete and a successful end of stream (ReadyForQuery). Only
+    /// adapter-owned retention runs here, never a caller's mapper or decoder.
+    async fn collect<'q, E, T>(
+        self,
+        query: E,
+        mut output: T,
+        mut retain: impl FnMut(&mut T, Either<PgQueryResult, PgRow>),
+    ) -> Result<T, sqlx::Error>
+    where
+        E: 'q + Execute<'q, Postgres>,
+    {
+        let mut response = self
+            .connection
+            .fetch_many(Bound::new(query, self.arguments));
+        while let Some(step) = response.try_next().await? {
+            if step.is_left() {
+                *self.completion = Completion::CommandComplete;
+            }
+            retain(&mut output, step);
         }
+        self.completion.finish(output)
     }
 }
 
@@ -50,46 +77,24 @@ impl fmt::Debug for Prepared<'_> {
     }
 }
 
-/// What the decision statement's response has shown, as one explicit state.
-///
-/// `Pending` moves once: to `Completed` at PostgreSQL's CommandComplete, to
-/// `Failed` at the first error, or to `Empty` when the response ends without
-/// either. The other states are final.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A CommandComplete can still be followed by a database or transport error.
 pub(super) enum Completion {
-    /// No command has completed and no error has arrived yet.
-    Pending,
-    /// PostgreSQL reported a completed command.
-    Completed,
-    /// The response reported an error, which is the statement's outcome.
-    Failed,
-    /// The response ended without a command: the text held none.
-    Empty,
+    AwaitingCommand,
+    CommandComplete,
+    NoCommand,
 }
 
 impl Completion {
-    fn observe(cell: &Mutex<Self>, item: &Result<Either<PgQueryResult, PgRow>, sqlx::Error>) {
-        let mut state = cell.lock().expect("private decision completion");
-        if *state == Self::Pending {
-            match item {
-                Ok(Either::Left(_)) => *state = Self::Completed,
-                Err(_) => *state = Self::Failed,
-                Ok(Either::Right(_)) => {}
-            }
-        }
-    }
-
-    // At the end of the response: the error that replaces an empty result.
-    fn finish(cell: &Mutex<Self>) -> Option<sqlx::Error> {
-        let mut state = cell.lock().expect("private decision completion");
-        match *state {
-            Self::Pending => {
-                *state = Self::Empty;
-                Some(sqlx::Error::Protocol(
+    // Called only at a successful end of stream.
+    fn finish<T>(&mut self, output: T) -> Result<T, sqlx::Error> {
+        match self {
+            Self::CommandComplete => Ok(output),
+            Self::AwaitingCommand | Self::NoCommand => {
+                *self = Self::NoCommand;
+                Err(sqlx::Error::Protocol(
                     "the decision statement completed no command".into(),
                 ))
             }
-            Self::Completed | Self::Failed | Self::Empty => None,
         }
     }
 }
@@ -105,20 +110,14 @@ impl<'c> Executor<'c> for Prepared<'c> {
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
     {
-        let completion = self.completion;
-        let response = self
-            .connection
-            .fetch_many(Bound::new(query, self.arguments))
-            .inspect(move |item| Completion::observe(completion, item));
-        // Polled only after the response ended, which SQLx reports at ReadyForQuery.
-        let end =
-            stream::once(async move { Completion::finish(completion).map(Err) }).filter_map(ready);
-        Box::pin(response.chain(end))
+        let acknowledged = self.collect(query, Vec::new(), Vec::push);
+        Box::pin(
+            stream::once(acknowledged)
+                .map_ok(|steps| stream::iter(steps.into_iter().map(Ok)))
+                .try_flatten(),
+        )
     }
 
-    // SQLx's own semantics over the checked response: read it to its end, so a
-    // row is returned only after PostgreSQL acknowledged the command, and keep
-    // the first row.
     fn fetch_optional<'e, 'q: 'e, E>(
         self,
         query: E,
@@ -127,16 +126,25 @@ impl<'c> Executor<'c> for Prepared<'c> {
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
     {
-        let mut response = self.fetch_many(query);
-        Box::pin(async move {
-            let mut first = None;
-            while let Some(item) = response.try_next().await? {
-                if let Either::Right(row) = item {
-                    first = first.or(Some(row));
-                }
+        Box::pin(self.collect(query, None, |first, step| {
+            if let Either::Right(row) = step {
+                first.get_or_insert(row);
             }
-            Ok(first)
-        })
+        }))
+    }
+
+    fn execute<'e, 'q: 'e, E>(self, query: E) -> BoxFuture<'e, Result<PgQueryResult, sqlx::Error>>
+    where
+        'c: 'e,
+        E: 'q + Execute<'q, Postgres>,
+    {
+        Box::pin(
+            self.collect(query, PgQueryResult::default(), |total, step| {
+                if let Either::Left(result) = step {
+                    total.extend([result]);
+                }
+            }),
+        )
     }
 
     // The sealed query types never prepare or describe through their executor.

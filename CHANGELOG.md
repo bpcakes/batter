@@ -30,6 +30,7 @@ contracts, capability facts and validation history.
   never with metadata a statement prepared elsewhere carries.
   `PgDecisionError` separates the refused value (`ArgumentsTaken`), arguments
   that failed to encode before acquisition (`Arguments`), acquisition failure,
+  a disabled statement cache (`StatementCacheDisabled`),
   a text without a command (`NoCommand`), interruption with its
   `PgDecisionStage` and the native statement failure, whose cause is a
   diagnostic only. The type metadata a query's arguments carry is a caller
@@ -43,6 +44,31 @@ contracts, capability facts and validation history.
   observe, because SQLx 0.9 exposes no await-free server transaction status
   and asking with another statement would await after the result. Additive:
   no existing item changes.
+- **Breaking:** Decision reads require an enabled prepared statement cache on
+  their acquired connection. SQLx 0.9.1 otherwise uses an unnamed statement
+  even for a persistent query. To migrate a zero-cache decision pool:
+
+  ```rust
+  // Before
+  let options = options.statement_cache_capacity(0);
+  // After (or keep the SQLx default)
+  let options = options.statement_cache_capacity(100);
+  ```
+
+  The read retires an incompatible checkout before dispatch. Its diagnostic is
+  `PostgreSQL decision read requires an enabled statement cache; decision was not sent`.
+  Add the new case to exhaustive error matches, alongside other never-sent outcomes:
+
+  ```rust
+  // Before (match arm)
+  PgDecisionError::Acquisition(_) => never_sent(),
+  // After
+  PgDecisionError::Acquisition(_) | PgDecisionError::StatementCacheDisabled => never_sent(),
+  ```
+
+  `fetch_all` now buffers raw rows through acknowledgement before decoding or
+  calling a mapper. A late server failure discards all rows without invoking
+  the mapper. Bound the result set in SQL when fetching many rows.
 - **Breaking:** `batter-sqlx` turns on SQLx's `offline` feature
   (`batter-0naj.3`), because the decision read implements `sqlx::Executor`,
   whose `describe` method SQLx declares only with that feature. It depends on

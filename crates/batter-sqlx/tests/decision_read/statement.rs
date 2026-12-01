@@ -95,12 +95,15 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
     assert_eq!(database.pool().size(), 0, "the connection never returns");
     let transcript = peer.ended(index).await;
     let messages = &transcript.messages;
-    let parsed = Frontend::Parse(TWO.into());
+    let parsed = Frontend::NamedParse(TWO.into());
     assert!(
         messages.contains(&parsed),
         "extended protocol: {messages:?}"
     );
-    let start = messages.iter().position(|m| *m == parsed).unwrap();
+    let start = messages
+        .iter()
+        .position(|message| message.carries_sql(TWO))
+        .unwrap();
     assert!(
         !messages[start..]
             .iter()
@@ -117,12 +120,51 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
         Frontend::Sync,
     ];
     assert_eq!(messages[start..], prepared, "one statement, then nothing");
-    let verification = Frontend::Parse(VALIDATION.into());
+    let verification = Frontend::NamedParse(VALIDATION.into());
     assert!(
         messages[..start].contains(&verification),
         "profile verified first"
     );
     assert_eq!(transcript.end, End::Closed);
+}
+
+/// Pool options can change after a checkout opens. The acquired connection
+/// decides whether the executor can run a named statement.
+#[tokio::test]
+async fn cache_requirement_follows_the_physical_connection() {
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    let pool = database.pool();
+    let original = (*pool.connect_options()).clone();
+    pool.set_connect_options(original.clone().statement_cache_capacity(0));
+    let zero_cache = pool.acquire().await.unwrap();
+    pool.set_connect_options(original);
+    drop(zero_cache);
+    super::idle(&database).await;
+
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let refused = read(&database, owner.context()).fetch_one(query()).await;
+    assert!(
+        matches!(refused, Err(PgDecisionError::StatementCacheDisabled)),
+        "{refused:?}"
+    );
+    assert_eq!(pool.size(), 0, "the zero-cache checkout was retired");
+    let transcript = peer.ended(0).await;
+    assert_eq!(transcript.end, End::Closed);
+    assert!(
+        !transcript
+            .messages
+            .iter()
+            .any(|message| message.carries_sql(SQL))
+    );
+    assert_eq!(
+        read(&database, owner.context())
+            .fetch_one(query())
+            .await
+            .unwrap(),
+        42
+    );
+    retired_after_statement(&peer, &database, 1).await;
 }
 
 /// The deadline passes by less than a timer tick while the whole result waits
@@ -219,7 +261,7 @@ async fn a_text_without_a_command_is_no_decision() {
         );
         assert!(error.source().is_none());
         let transcript = peer.ended(index).await;
-        let parsed = Frontend::Parse(String::new());
+        let parsed = Frontend::NamedParse(String::new());
         assert!(
             transcript.messages.contains(&parsed),
             "one prepared statement"
@@ -227,73 +269,6 @@ async fn a_text_without_a_command_is_no_decision() {
         assert_eq!(transcript.end, End::Closed);
     }
     assert_eq!(database.pool().size(), 0);
-}
-
-/// The row arrives before PostgreSQL acknowledges its command; the read
-/// returns it only after the acknowledgement.
-#[tokio::test]
-async fn a_row_is_returned_only_after_its_command_is_acknowledged() {
-    let peer = Peer::start(Script::RowThenCommit(42)).await;
-    let database = peer.database();
-    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
-    let mut pending = pin!(read(&database, owner.context()).fetch_one(query()));
-    drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
-    // The row was written; CommandComplete and ReadyForQuery are held.
-    let early = tokio::time::timeout(Duration::from_millis(50), pending.as_mut()).await;
-    assert!(early.is_err(), "returned before acknowledgement: {early:?}");
-    peer.release();
-    assert_eq!(pending.await.unwrap(), 42);
-    retired_after_statement(&peer, &database, 0).await;
-}
-
-/// An error PostgreSQL reports after the row, as a deferred constraint does at
-/// commit, is the outcome; the row is never returned.
-#[tokio::test]
-async fn an_error_after_the_row_is_the_outcome() {
-    let peer = Peer::start(Script::RowThenDeferredError(42)).await;
-    let database = peer.database();
-    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
-    let mut pending = pin!(read(&database, owner.context()).fetch_optional(query()));
-    drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
-    let early = tokio::time::timeout(Duration::from_millis(50), pending.as_mut()).await;
-    assert!(early.is_err(), "returned before acknowledgement: {early:?}");
-    peer.release();
-    let error = pending.await.unwrap_err();
-    let code = match &error {
-        PgDecisionError::Statement(failure) => failure
-            .native()
-            .as_database_error()
-            .and_then(|error| error.code().map(|code| code.into_owned())),
-        _ => None,
-    };
-    assert_eq!(code.as_deref(), Some("23503"), "{error:?}");
-    retired_after_statement(&peer, &database, 0).await;
-}
-
-/// `execute` returns the affected-row result only after the response ends, so
-/// an error that follows CommandComplete, as a deferred constraint's does at
-/// commit, is its outcome; a result taken at CommandComplete would claim a
-/// write that never committed.
-#[tokio::test]
-async fn execute_reports_an_error_after_its_command_completed() {
-    let peer = Peer::start(Script::RowThenDeferredError(42)).await;
-    let database = peer.database();
-    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
-    let mut pending = pin!(read(&database, owner.context()).execute(sqlx::query(SQL)));
-    drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
-    let early = tokio::time::timeout(Duration::from_millis(50), pending.as_mut()).await;
-    assert!(early.is_err(), "returned before acknowledgement: {early:?}");
-    peer.release();
-    let error = pending.await.unwrap_err();
-    let code = match &error {
-        PgDecisionError::Statement(failure) => failure
-            .native()
-            .as_database_error()
-            .and_then(|error| error.code().map(|code| code.into_owned())),
-        _ => None,
-    };
-    assert_eq!(code.as_deref(), Some("23503"), "{error:?}");
-    retired_after_statement(&peer, &database, 0).await;
 }
 
 /// The budget is fixed when the read is constructed: a read whose maximum has

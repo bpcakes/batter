@@ -24,7 +24,8 @@ const REVALIDATE: &str = include_str!("../../src/profile/revalidate_settings.sql
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frontend {
     Startup,
-    Parse(String),
+    NamedParse(String),
+    UnnamedParse(String),
     Describe,
     Bind,
     Execute,
@@ -33,6 +34,12 @@ pub enum Frontend {
     Query(String),
     Terminate,
     Other(u8),
+}
+
+impl Frontend {
+    pub fn carries_sql(&self, sql: &str) -> bool {
+        matches!(self, Self::Query(text) | Self::NamedParse(text) | Self::UnnamedParse(text) if text == sql)
+    }
 }
 
 /// One decoded frontend message with the names its replies depend on;
@@ -89,7 +96,8 @@ impl Wire {
 
     pub fn recorded(&self) -> Frontend {
         match self {
-            Self::Parse { sql, .. } => Frontend::Parse(sql.clone()),
+            Self::Parse { name, sql, .. } if name.is_empty() => Frontend::UnnamedParse(sql.clone()),
+            Self::Parse { sql, .. } => Frontend::NamedParse(sql.clone()),
             Self::Describe(_) => Frontend::Describe,
             Self::Bind(_) => Frontend::Bind,
             Self::Execute => Frontend::Execute,

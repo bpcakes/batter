@@ -16,6 +16,7 @@ use std::{error::Error, fmt};
 ///         error,
 ///         PgDecisionError::ArgumentsTaken
 ///             | PgDecisionError::Arguments(_)
+///             | PgDecisionError::StatementCacheDisabled
 ///             | PgDecisionError::Acquisition(_)
 ///             | PgDecisionError::Interrupted { stage: PgDecisionStage::Acquisition, .. }
 ///     )
@@ -59,6 +60,7 @@ pub enum PgDecisionStage {
 ///     }
 ///     Err(PgDecisionError::ArgumentsTaken)
 ///     | Err(PgDecisionError::Arguments(_))
+///     | Err(PgDecisionError::StatementCacheDisabled)
 ///     | Err(PgDecisionError::Acquisition(_))
 ///     | Err(PgDecisionError::Interrupted { stage: PgDecisionStage::Acquisition, .. }) => {
 ///         // The statement was never sent.
@@ -93,6 +95,11 @@ pub enum PgDecisionError {
     /// acquire timeout, which is also what a profiled pool's repeatedly failing
     /// session setup produces.
     Acquisition(SqlxFailure),
+    /// The verified session has no prepared statement cache. The decision was
+    /// never sent and the connection was retired.
+    /// Migration: exhaustive matches on `PgDecisionError` must handle
+    /// `StatementCacheDisabled` as a never-sent configuration failure.
+    StatementCacheDisabled,
     /// The statement's text held no SQL command (for example it was empty or
     /// only a comment): PostgreSQL answered with EmptyQueryResponse instead of
     /// completing a command, so nothing ran. An empty result is not reported
@@ -111,9 +118,7 @@ pub enum PgDecisionError {
     /// a decode or mapping error; or a transport failure. The native cause is
     /// a diagnostic only: it does not establish whether the statement was sent,
     /// ran or committed, since a `try_map` mapper can return any
-    /// `sqlx::Error`, an encode error included, after a committed write, and a
-    /// `fetch_all` decode or mapping error can arrive before the command
-    /// completed. Treat a write's outcome as unknown.
+    /// `sqlx::Error`, an encode error included, after a committed write. Treat a write's outcome as unknown.
     Statement(SqlxFailure),
 }
 
@@ -133,6 +138,7 @@ impl fmt::Display for PgDecisionError {
                 "PostgreSQL decision read could not encode its arguments; nothing was sent",
             ),
             Self::Acquisition(_) => f.write_str("PostgreSQL decision read acquired no connection"),
+            Self::StatementCacheDisabled => f.write_str("PostgreSQL decision read requires an enabled statement cache; decision was not sent"),
             Self::NoCommand => {
                 f.write_str("PostgreSQL decision statement held no command; nothing ran")
             }
@@ -158,7 +164,10 @@ impl Error for PgDecisionError {
             Self::Arguments(failure) | Self::Acquisition(failure) | Self::Statement(failure) => {
                 Some(failure)
             }
-            Self::ArgumentsTaken | Self::NoCommand | Self::Interrupted { .. } => None,
+            Self::ArgumentsTaken
+            | Self::StatementCacheDisabled
+            | Self::NoCommand
+            | Self::Interrupted { .. } => None,
         }
     }
 }

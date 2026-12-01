@@ -1874,7 +1874,11 @@ by name for the arguments' own types before Parse, by OID for described
 parameter and result types between Parse and Bind, and by name for types
 nested in composite or array arguments, which SQLx checks between Parse and Bind
 on every execution and looks up only on a cache miss.
-A lookup between Parse and Bind destroys an unnamed statement, so the read
+An acquired connection must have cached a prepared statement during profile
+verification. A disabled cache yields `StatementCacheDisabled` and the read
+retires the connection before sending the decision. This check is local
+to the checkout and needs no additional query. A simple query between Parse
+and Bind destroys an unnamed statement, so the read
 always prepares a named one, and it never reuses a value's prepared metadata,
 so SQLx describes the statement on the decision connection. Query macros still
 read fields at build-time ordinals. For known types they skip the runtime SQL
@@ -1895,9 +1899,13 @@ handshake and no await after the result. The read checks the exact clock and
 cancellation before every poll of its work: an interruption present when a
 poll begins wins over an unread result, even within the timer's millisecond
 rounding, and a result observed by a poll that began in time is returned.
+The executor drains the response before exposing rows to any native mapper or
+decoder. A deferred failure discards provisional rows. Single-row fetches
+keep only the first row and execute keeps the command result. Multi-row reads
+retain all raw rows in memory before mapping them in order.
 `PgDecisionError` keeps the
 refused value, arguments that failed to encode before acquisition, acquisition
-failure, a text without a command, interruption with its `PgDecisionStage`
+failure, a disabled statement cache, a text without a command, interruption with its `PgDecisionStage`
 (never sent, or may have run and, for a write, committed) and the native
 statement failure apart, with fixed diagnostics. Autocommit is PostgreSQL's
 behaviour for an ordinary query or DML statement, whose implicit transaction

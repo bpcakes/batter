@@ -149,7 +149,10 @@ simple queries, for custom types it has not cached:
   before included, and looks up only on a cache miss.
 
 A simple query between Parse and Bind destroys an unnamed statement, so the
-read always prepares a named one, which ends with the retired session. It never
+read requires an enabled statement cache and always prepares a named statement.
+It checks the acquired connection after profile verification. A zero-capacity
+checkout is retired with `StatementCacheDisabled` before any decision SQL is
+sent. The default SQLx cache capacity is sufficient. It never
 reuses a value's prepared metadata, so SQLx describes the statement on the
 decision connection and its column metadata (names, types and order) is that
 connection's, even for a statement prepared under another search path. Query
@@ -174,8 +177,10 @@ handshake runs and nothing is awaited after the result. Before every poll of
 its work the read checks the exact clock and cancellation, so a deadline or
 cancellation present when a poll begins wins over a result not yet read, even
 within the timer's millisecond rounding; a result observed by a poll that began
-in time is returned. `PgDecisionError` separates `ArgumentsTaken`,
-`Arguments` and `Acquisition` (never sent), `NoCommand` (sent, nothing ran),
+in time is returned. All fetch shapes drain the successful response before
+running any decoder or mapper. Bound multi-row reads in SQL because `fetch_all`
+buffers raw rows before constructing its output vector. `PgDecisionError` separates `ArgumentsTaken`,
+`Arguments`, `StatementCacheDisabled` and `Acquisition` (decision never sent), `NoCommand` (sent, nothing ran),
 `Interrupted` with its reason and `PgDecisionStage` (`Acquisition`: never sent;
 `Statement`: may have run and, for a write, committed) and the native
 `Statement` failure, whose cause is a diagnostic that does not show whether the

@@ -39,7 +39,9 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   only after PostgreSQL reported a completed command: a text with none, such
 ///   as an empty one or only a comment, gets EmptyQueryResponse instead, and the
 ///   read reports [`PgDecisionError::NoCommand`] rather than an empty result. It
-///   always prepares a named statement, which ends with the retired session,
+///   requires an enabled SQLx statement cache on the acquired connection.
+///   With a disabled cache the read returns [`PgDecisionError::StatementCacheDisabled`]
+///   before sending the decision. It always prepares a named statement
 ///   and never reuses a value's prepared metadata: SQLx describes the statement
 ///   on the decision connection, so SQLx's own column metadata (names, types
 ///   and order, which access by column name uses) is that connection's, never
@@ -295,7 +297,10 @@ impl<'pool> PgDecisionRead<'pool> {
         read.await
     }
 
-    /// Fetch every row the statement returns into SQLx's ordinary in-memory vector.
+    /// Buffer the raw rows through successful completion of the response, then
+    /// decode or map them in order. A database or transport error drops the
+    /// buffer before any mapper runs. Bound the result set in SQL to limit
+    /// memory for the buffered rows and the output vector.
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -372,9 +377,6 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
     // the statement, then Statement. No other transition exists.
     let reached = Mutex::new(PgDecisionStage::Acquisition);
     let progress = &reached;
-    // What the statement's response showed; the executor moves it once.
-    let completion = Mutex::new(Completion::Pending);
-    let response = &completion;
     let boundary = context
         .run_resolved(
             operation,
@@ -397,19 +399,18 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
                     let mut lease = PgLease {
                         connection: Some(connection),
                     };
+                    let mut completion = Completion::AwaitingCommand;
+                    let executor =
+                        Prepared::new(lease.connection_mut(), arguments, &mut completion)
+                            .ok_or(Native::StatementCacheDisabled)?;
                     // Nothing yields between this transition and the statement's first poll.
                     *progress.lock().expect("private decision stage") = PgDecisionStage::Statement;
-                    let executor = Prepared::new(lease.connection_mut(), arguments, response);
                     let outcome = call.call_with(query, executor).await;
-                    // Retire in the poll that observed the outcome: detach and drop the
-                    // connection without awaiting anything, then return the outcome.
                     drop(lease);
-                    outcome.map_err(|error| {
-                        match *response.lock().expect("private decision completion") {
-                            Completion::Empty => Native::NoCommand,
-                            Completion::Pending | Completion::Completed | Completion::Failed => {
-                                Native::Statement(error)
-                            }
+                    outcome.map_err(|error| match completion {
+                        Completion::NoCommand => Native::NoCommand,
+                        Completion::AwaitingCommand | Completion::CommandComplete => {
+                            Native::Statement(error)
                         }
                     })
                 });
@@ -439,6 +440,9 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
         OperationError::Failed(Native::Arguments(error)) => {
             PgDecisionError::Arguments(error.into())
         }
+        OperationError::Failed(Native::StatementCacheDisabled) => {
+            PgDecisionError::StatementCacheDisabled
+        }
         OperationError::Failed(Native::NoCommand) => PgDecisionError::NoCommand,
         OperationError::Failed(Native::Acquisition(error)) => {
             PgDecisionError::Acquisition(error.into())
@@ -460,6 +464,7 @@ enum Native {
     Arguments(sqlx::Error),
     Acquisition(sqlx::Error),
     NoCommand,
+    StatementCacheDisabled,
     Statement(sqlx::Error),
 }
 

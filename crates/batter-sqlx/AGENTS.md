@@ -42,7 +42,7 @@ PostgreSQL 18 is the minimum supported server.
   serving-authority inspection; validated policy construction and canonical
   limits are in the README.
 - `tests/postgres_live.rs`: explicitly selected external-database contracts.
-- `tests/decision_read.rs`, `tests/decision_read/{encode,peer,protocol,statement}.rs`:
+- `tests/decision_read.rs`, `tests/decision_read/{acknowledgement,encode,peer,protocol,statement}.rs`:
   offline wire transcripts of decision reads from a scripted protocol peer that
   answers the profile's prepared settings and verification statements by their
   exact text and acknowledges its simple-query reset commands (`ROLLBACK`,
@@ -171,7 +171,12 @@ check for known types. Decoding can still fail. Require matching projection
 order and compatible types for these mappers, and recommend checked reads by
 column name when order can vary. The executor
 returns a result only
-after a completed command, reading the whole response first. Never pass the
+after a completed command and successful end of response. Gate every mapper
+and decoder behind that same boundary. Multi-row fetches buffer raw rows,
+single-row fetches retain only the first, and execute discards all rows.
+Construct the private executor only if the acquired connection cached a
+statement during profile verification. This guards SQLx 0.9.1's named
+preparation requirement even after changes to the pool's connect options. Never pass the
 value straight to a connection or let SQLx choose the simple protocol, an
 unnamed statement or foreign metadata for it. A bind error found before
 acquisition is `Arguments`, the never-sent outcome; `Statement` stays a

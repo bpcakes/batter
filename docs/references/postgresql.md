@@ -49,6 +49,16 @@ documentation before adding `PgDecisionRead`:
   declared by its qualified name, which the composite's own lookup caches only
   under unqualified names. Plain SQLx with `persistent(false)` fails with
   SQLSTATE 26000, and the decision read's named statement succeeds.
+  SQLx 0.9.1 also checks `cache_statement.is_enabled()` in `prepare`. A zero
+  capacity selects the unnamed statement even when persistence is requested.
+  In both versions `PgConnection::cached_statements_size` returns the number of
+  entries on that connection. The profile's persistent verification query
+  therefore leaves evidence that its cache is enabled. The adapter checks this
+  before dispatch. [0.9.1 executor](https://docs.rs/crate/sqlx-postgres/0.9.1/source/src/connection/executor.rs),
+  [0.9.1 connection](https://docs.rs/crate/sqlx-postgres/0.9.1/source/src/connection/mod.rs).
+  SQLx's `Map::fetch_all` calls the mapper as it consumes the executor stream.
+  The decision executor buffers that stream through successful completion before
+  SQLx can observe any row. [SQLx Map implementation](https://docs.rs/crate/sqlx-core/0.9.0/source/src/query.rs).
   `sqlx-core/src/pool/connection.rs`:
   `PoolConnection::detach` releases pool accounting synchronously, and dropping
   the raw connection closes its socket without Terminate. Pool return runs
