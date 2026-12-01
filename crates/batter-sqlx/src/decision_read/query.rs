@@ -1,0 +1,323 @@
+//! Narrow OID-bound query and checked row decoders for [`super::PgDecisionRead`].
+
+use super::{PgDecisionBind, try_get_unique};
+use sqlx::{
+    Column, Decode, Postgres, Row, SqlSafeStr, SqlStr, Type,
+    error::BoxDynError,
+    postgres::{PgArguments, PgRow},
+};
+use std::fmt;
+
+pub(super) mod private {
+    use sqlx::postgres::PgRow;
+
+    pub trait Sealed<O> {
+        fn decode_row(&mut self, row: PgRow) -> Result<O, sqlx::Error>;
+    }
+}
+
+/// Sealed row decoder attached to a [`PgDecisionQuery`] for `fetch_one`,
+/// `fetch_optional`, and `fetch_all`.
+///
+/// Implemented for `()` (returning the raw [`PgRow`]) and for fallible row
+/// mapper functions `FnMut(PgRow) -> Result<O, sqlx::Error> + Send` constructed
+/// through [`PgDecisionQuery::scalar`], [`PgDecisionQuery::column`],
+/// [`PgDecisionQuery::map`], or [`PgDecisionQuery::try_map`].
+///
+/// ```compile_fail,E0277
+/// struct Forged;
+/// impl batter_sqlx::PgDecisionDecode for Forged {
+///     type Output = ();
+/// }
+/// ```
+pub trait PgDecisionDecode: private::Sealed<Self::Output> + Send {
+    /// Decoded row value returned after the statement's response completes.
+    type Output: Send;
+}
+
+impl private::Sealed<PgRow> for () {
+    fn decode_row(&mut self, row: PgRow) -> Result<PgRow, sqlx::Error> {
+        Ok(row)
+    }
+}
+
+impl PgDecisionDecode for () {
+    type Output = PgRow;
+}
+
+impl<O, F> private::Sealed<O> for F
+where
+    F: FnMut(PgRow) -> Result<O, sqlx::Error> + Send,
+    O: Send,
+{
+    fn decode_row(&mut self, row: PgRow) -> Result<O, sqlx::Error> {
+        (self)(row)
+    }
+}
+
+impl<O, F> PgDecisionDecode for F
+where
+    F: FnMut(PgRow) -> Result<O, sqlx::Error> + Send,
+    O: Send,
+{
+    type Output = O;
+}
+
+pub(super) enum ArgumentsState {
+    Encoded(PgArguments),
+    Failed(BoxDynError),
+}
+
+/// One prepared PostgreSQL statement with OID-bound parameters for
+/// [`super::PgDecisionRead`].
+///
+/// Unlike [`crate::PgNativeQuery`], this type does not implement
+/// [`sqlx::Execute`], so external code cannot strip its bind arguments to
+/// force SQLx's multi-command simple query protocol, attach foreign
+/// connection-specific [`sqlx::postgres::PgStatement`] metadata, or bind
+/// schema-named parameter types that trigger catalog `SELECT` lookups during
+/// statement preparation.
+///
+/// Migration: `PgDecisionRead` no longer accepts `PgNativeQuery` (`sqlx::query`,
+/// `sqlx::query_scalar`, `sqlx::query!`, `sqlx::query_as!`, `sqlx::query_scalar!`).
+/// Replace `sqlx::query(...)` with [`Self::new`], `sqlx::query_scalar(...)` with
+/// [`Self::scalar`] or [`Self::column`], and attach row decoders with
+/// [`Self::try_map`] or [`Self::map`].
+///
+/// Native SQLx queries are rejected on `PgDecisionRead`:
+///
+/// ```compile_fail,E0308
+/// async fn native_rejected(decision: batter_sqlx::PgDecisionRead<'_>) {
+///     let _ = decision.execute(sqlx::query("SELECT 1")).await;
+/// }
+/// ```
+///
+/// Bind arguments cannot be taken through `sqlx::Execute`:
+///
+/// ```compile_fail,E0277
+/// fn cannot_take_arguments(mut query: batter_sqlx::PgDecisionQuery) {
+///     let _ = sqlx::Execute::take_arguments(&mut query);
+/// }
+/// ```
+///
+/// Attaching a row decoder produces a fetch-only query that `execute` rejects
+/// at compile time instead of silently discarding the decoder:
+///
+/// ```compile_fail,E0308
+/// async fn mapped_execute_rejected(decision: batter_sqlx::PgDecisionRead<'_>) {
+///     let query = batter_sqlx::PgDecisionQuery::scalar::<i64>("SELECT 1");
+///     let _ = decision.execute(query).await;
+/// }
+/// ```
+#[must_use = "a decision query does nothing until passed to PgDecisionRead"]
+pub struct PgDecisionQuery<D = ()> {
+    sql: SqlStr,
+    arguments: ArgumentsState,
+    decode: D,
+}
+
+impl PgDecisionQuery<()> {
+    /// Construct an unmapped decision statement from a static SQL literal or
+    /// [`sqlx::AssertSqlSafe`] text.
+    ///
+    /// Pass directly to [`super::PgDecisionRead::execute`] for affected-row
+    /// counts, to `fetch_*` for raw [`PgRow`] values, or refine with
+    /// [`Self::try_map`] / [`Self::map`].
+    pub fn new(sql: impl SqlSafeStr) -> Self {
+        Self {
+            sql: sql.into_sql_str(),
+            arguments: ArgumentsState::Encoded(PgArguments::default()),
+            decode: (),
+        }
+    }
+
+    /// Construct a single-column scalar decision query with runtime PostgreSQL
+    /// type checking, including when the column value is `NULL`.
+    ///
+    /// A row with zero or more than one column, or an incompatible PostgreSQL
+    /// column type, fails closed with [`super::PgDecisionError::Statement`]
+    /// carrying [`sqlx::Error::ColumnDecode`].
+    pub fn scalar<T>(sql: impl SqlSafeStr) -> PgDecisionQuery<fn(PgRow) -> Result<T, sqlx::Error>>
+    where
+        T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
+    {
+        Self::new(sql).try_map(decode_scalar::<T>)
+    }
+
+    /// Construct a query that decodes one uniquely named output column via
+    /// [`try_get_unique`], checking column uniqueness and SQL type compatibility
+    /// even when the value is `NULL`.
+    pub fn column<T>(
+        sql: impl SqlSafeStr,
+        name: &'static str,
+    ) -> PgDecisionQuery<impl FnMut(PgRow) -> Result<T, sqlx::Error> + Send>
+    where
+        T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
+    {
+        Self::new(sql).try_map(move |row| try_get_unique::<T>(&row, name))
+    }
+
+    /// Decode each acknowledged row with a fallible mapper.
+    ///
+    /// Prefer [`try_get_unique`] inside multi-column mappers so column
+    /// reordering or duplicate aliases fail closed.
+    pub fn try_map<O, F>(self, mapper: F) -> PgDecisionQuery<F>
+    where
+        F: FnMut(PgRow) -> Result<O, sqlx::Error> + Send,
+        O: Send,
+    {
+        PgDecisionQuery {
+            sql: self.sql,
+            arguments: self.arguments,
+            decode: mapper,
+        }
+    }
+
+    /// Transform each acknowledged row with an infallible mapper.
+    pub fn map<O, F>(
+        self,
+        mut mapper: F,
+    ) -> PgDecisionQuery<impl FnMut(PgRow) -> Result<O, sqlx::Error> + Send>
+    where
+        F: FnMut(PgRow) -> O + Send,
+        O: Send,
+    {
+        self.try_map(move |row| Ok(mapper(row)))
+    }
+}
+
+impl<D> PgDecisionQuery<D> {
+    /// Encode and append one built-in OID-backed parameter (`$1`, `$2`, …).
+    ///
+    /// Borrowed slices and strings are encoded immediately into the owned
+    /// parameter buffer without tying the query's type to the borrow lifetime.
+    /// If an earlier or current parameter exceeds PostgreSQL's binary wire-size
+    /// limit (`i32::MAX` bytes), the first encode failure is retained and
+    /// reported as [`super::PgDecisionError::Arguments`] before any connection
+    /// is acquired.
+    pub fn bind<'a, T: PgDecisionBind<'a>>(mut self, value: T) -> Self {
+        if let ArgumentsState::Encoded(arguments) = &mut self.arguments
+            && let Err(error) = value.encode_oid_bound(arguments)
+        {
+            self.arguments = ArgumentsState::Failed(error);
+        }
+        self
+    }
+
+    pub(super) fn into_parts(self) -> (SqlStr, Result<PgArguments, sqlx::Error>, D) {
+        let arguments = match self.arguments {
+            ArgumentsState::Encoded(arguments) => Ok(arguments),
+            ArgumentsState::Failed(error) => Err(sqlx::Error::Encode(error)),
+        };
+        (self.sql, arguments, self.decode)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_encode_failure_for_test(sql: &'static str, message: &'static str) -> Self
+    where
+        D: Default,
+    {
+        Self {
+            sql: sql.into_sql_str(),
+            arguments: ArgumentsState::Failed(message.into()),
+            decode: D::default(),
+        }
+    }
+}
+
+impl<D> fmt::Debug for PgDecisionQuery<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PgDecisionQuery")
+    }
+}
+
+fn decode_scalar<T>(row: PgRow) -> Result<T, sqlx::Error>
+where
+    T: for<'r> Decode<'r, Postgres> + Type<Postgres>,
+{
+    let columns = row.columns();
+    if columns.len() != 1 {
+        return Err(sqlx::Error::ColumnDecode {
+            index: "0".into(),
+            source: format!(
+                "expected exactly 1 column for scalar decision query, got {}",
+                columns.len()
+            )
+            .into(),
+        });
+    }
+    let ty = columns[0].type_info();
+    if !T::compatible(ty) {
+        return Err(sqlx::Error::ColumnDecode {
+            index: "0".into(),
+            source: sqlx::error::mismatched_types::<Postgres, T>(ty),
+        });
+    }
+    row.try_get_unchecked(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PgDecisionError, PgDecisionRead, PgSessionProfile, PgSessionTimeouts, low_level};
+    use batter_core::operation::OperationOwner;
+    use std::{error::Error, time::Duration};
+
+    #[test]
+    fn encode_failure_retains_first_error_and_redacts_debug() {
+        let query = PgDecisionQuery::<()>::with_encode_failure_for_test("SELECT $1", "secret-arg")
+            .bind(42_i64);
+        assert_eq!(format!("{query:?}"), "PgDecisionQuery");
+        let (_, result, ()) = query.into_parts();
+        let error = result.expect_err("encode failure must be retained");
+        assert!(
+            matches!(error, sqlx::Error::Encode(_)),
+            "must preserve Encode error variant"
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_encode_failure_reports_arguments_before_acquiring() {
+        let profile = PgSessionProfile::new(
+            "login",
+            "login",
+            vec!["public".into()],
+            PgSessionTimeouts::disabled(),
+        )
+        .expect("profile");
+        let database = low_level::connect_profiled_pool_lazy(
+            "postgres://login@127.0.0.1:1/unused".parse().expect("url"),
+            profile,
+            sqlx::postgres::PgPoolOptions::new().min_connections(0),
+        )
+        .expect("lazy pool");
+        let owner = OperationOwner::new(Duration::from_secs(5)).expect("owner");
+        let query =
+            PgDecisionQuery::<()>::with_encode_failure_for_test("SELECT $1", "secret-arg-marker");
+        let error = PgDecisionRead::within(
+            &database,
+            owner.context(),
+            Duration::from_secs(1),
+            "decision.args",
+        )
+        .expect("within")
+        .execute(query)
+        .await
+        .expect_err("encode failure must fail before acquisition");
+        assert!(
+            matches!(error, PgDecisionError::Arguments(_)),
+            "expected Arguments, got {error:?}"
+        );
+        let formatted = format!("{error} {error:?}");
+        assert!(
+            !formatted.contains("secret-arg-marker"),
+            "diagnostics must redact encode payload: {formatted}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "PostgreSQL decision read could not encode its arguments; nothing was sent"
+        );
+        assert!(error.source().is_some(), "source must retain SqlxFailure");
+        assert_eq!(database.pool().size(), 0, "must never acquire");
+    }
+}

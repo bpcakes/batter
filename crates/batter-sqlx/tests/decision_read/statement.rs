@@ -1,97 +1,102 @@
 //! What reaches the wire as the decision statement, what must answer it before
-//! a result counts, and when the clock wins.
+//! a result counts, single-row cardinality checks, and first-poll budget rules.
 use super::{
-    End, Frontend, Interruption, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionRead,
-    PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, VALIDATION, drive_until,
-    ended_with_unread_reply, interrupted, query, read, retired_after_statement, sent_statement,
-    statement,
+    End, Frontend, Interruption, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionQuery,
+    PgDecisionRead, PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, VALIDATION,
+    drive_until, ended_with_unread_reply, interrupted, query, read, retired_after_statement,
+    sent_statement, statement,
 };
-use sqlx::{
-    Postgres,
-    encode::IsNull,
-    error::BoxDynError,
-    postgres::{PgArgumentBuffer, PgTypeInfo},
+use std::{
+    error::Error,
+    pin::pin,
+    sync::atomic::{AtomicUsize, Ordering},
+    task::Poll,
+    time::Duration,
 };
-use std::{error::Error, pin::pin, task::Poll, time::Duration};
 
 /// Two commands in one text: only SQLx's simple query protocol would run both.
 const TWO: &str = "SELECT 1::bigint; SELECT 2::bigint";
 
+/// Single-row fetches (`fetch_one` and `fetch_optional`) drain the full
+/// response and fail closed with `MultipleRows` without invoking row decoders.
 #[tokio::test]
-async fn values_whose_arguments_were_taken_are_refused_before_anything_is_sent() {
-    let peer = Peer::start(Script::Row(42)).await;
+async fn single_row_fetches_fail_closed_on_multiple_rows_without_running_decoders() {
+    let peer = Peer::start(Script::Rows(1, 2)).await;
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let context = owner.context();
-    let mut plain = sqlx::query(TWO);
-    let mut mapped = sqlx::query(TWO).map(|row: PgRow| row.get::<i64, _>(0));
-    let mut scalar = sqlx::query_scalar::<_, i64>(TWO);
-    // Any caller can drain a sealed value through SQLx's public `Execute` trait.
-    assert!(sqlx::Execute::take_arguments(&mut plain).unwrap().is_some());
-    assert!(
-        sqlx::Execute::take_arguments(&mut mapped)
-            .unwrap()
-            .is_some()
+    let decoded = AtomicUsize::new(0);
+
+    let one = read(&database, context)
+        .fetch_one(query())
+        .await
+        .unwrap_err();
+    assert!(matches!(one, PgDecisionError::MultipleRows), "{one:?}");
+    assert_eq!(
+        one.to_string(),
+        "PostgreSQL decision read returned more than one row for a single-row decision"
     );
+    assert!(one.source().is_none());
+    retired_after_statement(&peer, &database, 0).await;
+
+    let optional = read(&database, context)
+        .fetch_optional(query())
+        .await
+        .unwrap_err();
     assert!(
-        sqlx::Execute::take_arguments(&mut scalar)
-            .unwrap()
-            .is_some()
+        matches!(optional, PgDecisionError::MultipleRows),
+        "{optional:?}"
     );
-    let refusals = [
-        read(&database, context).execute(plain).await.unwrap_err(),
-        read(&database, context)
-            .fetch_optional(mapped)
-            .await
-            .unwrap_err(),
-        read(&database, context)
-            .fetch_one(scalar)
-            .await
-            .unwrap_err(),
-    ];
-    for error in refusals {
-        assert!(
-            matches!(error, PgDecisionError::ArgumentsTaken),
-            "{error:?}"
-        );
-        assert_eq!(
-            error.to_string(),
-            "PostgreSQL decision read refused a query without bind arguments; nothing was sent"
-        );
-    }
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(peer.accepted(), 0, "nothing was acquired or sent");
-    assert_eq!(database.pool().size(), 0);
-    assert!(context.check().is_ok());
+    retired_after_statement(&peer, &database, 1).await;
+
+    let mapped_one = PgDecisionQuery::new(SQL).map(|row: PgRow| {
+        decoded.fetch_add(1, Ordering::SeqCst);
+        row.get::<i64, _>(0)
+    });
+    let err = read(&database, context)
+        .fetch_one(mapped_one)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PgDecisionError::MultipleRows), "{err:?}");
+    retired_after_statement(&peer, &database, 2).await;
+
+    let mapped_opt = PgDecisionQuery::new(SQL).map(|row: PgRow| {
+        decoded.fetch_add(1, Ordering::SeqCst);
+        row.get::<i64, _>(0)
+    });
+    let err = read(&database, context)
+        .fetch_optional(mapped_opt)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PgDecisionError::MultipleRows), "{err:?}");
+    assert_eq!(decoded.load(Ordering::SeqCst), 0, "no row decoder ran");
+    retired_after_statement(&peer, &database, 3).await;
+
+    let all = read(&database, context).fetch_all(query()).await;
+    assert_eq!(all.unwrap(), [1, 2], "fetch_all keeps every row in order");
+    retired_after_statement(&peer, &database, 4).await;
+    assert_eq!(peer.accepted(), 5, "every read used its own connection");
+    database.pool().close().await;
 }
 
 #[tokio::test]
-async fn a_two_command_text_with_arguments_reaches_the_server_only_as_one_prepared_statement() {
+async fn a_two_command_text_reaches_the_server_only_as_one_prepared_statement() {
     let peer = Peer::start(Script::Row(1)).await;
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let decide = || read(&database, owner.context());
     // The peer answers whatever it is sent; PostgreSQL refuses such a Parse
     // with SQLSTATE 42601 before running either command (live-tested).
-    decide().execute(sqlx::query(TWO)).await.unwrap();
+    decide().execute(PgDecisionQuery::new(TWO)).await.unwrap();
     one_prepared_statement(&peer, &database, 0).await;
-    let mapped = sqlx::query(TWO).map(|row: PgRow| row.get::<i64, _>(0));
+    let mapped = PgDecisionQuery::new(TWO).map(|row: PgRow| row.get::<i64, _>(0));
     assert_eq!(decide().fetch_one(mapped).await.unwrap(), 1);
     one_prepared_statement(&peer, &database, 1).await;
-    let scalar = sqlx::query_scalar::<_, i64>(TWO);
+    let scalar = PgDecisionQuery::scalar::<i64>(TWO);
     assert_eq!(decide().fetch_all(scalar).await.unwrap(), [1]);
     one_prepared_statement(&peer, &database, 2).await;
 }
 
-/// Connection `index` verified the profile, then received `TWO` only through
-/// Parse, Bind and Execute, wrote no simple Query after it and closed, and the
-/// pool holds nothing. No simple Query follows Parse because these values bind
-/// no type declared by name. SQLx checks types nested in a composite or array
-/// argument between Parse and Bind on every execution and looks one up with a
-/// simple query only when it has not cached it, which the named statement
-/// survives; the live case
-/// `decision_read_resolves_types_nested_in_arguments_between_parse_and_bind`
-/// covers both the lookup and a cached control.
 async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: usize) {
     assert_eq!(database.pool().size(), 0, "the connection never returns");
     let transcript = peer.ended(index).await;
@@ -109,7 +114,7 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
         !messages[start..]
             .iter()
             .any(|m| matches!(m, Frontend::Query(_))),
-        "a decision read binding no type declared by name writes no simple Query after Parse"
+        "OID-bound decision queries never send simple Query messages after Parse"
     );
     let prepared = [
         parsed,
@@ -130,7 +135,7 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
 }
 
 /// Pool options can change after a checkout opens. The acquired connection
-/// decides whether the executor can run a named statement.
+/// decides whether the read can run a named statement.
 #[tokio::test]
 async fn cache_requirement_follows_the_physical_connection() {
     let peer = Peer::start(Script::Row(42)).await;
@@ -171,9 +176,7 @@ async fn cache_requirement_follows_the_physical_connection() {
 /// The deadline passes by less than a timer tick while the whole result waits
 /// in the socket. Tokio rounds a timer up to its next millisecond tick, so the
 /// boundary's own timer has not fired and only the exact check before the poll
-/// sees the deadline; the read must decide on that one poll, before a later
-/// timer could. A deadline that falls exactly on a tick leaves no such gap (the
-/// timer fires with it), so that attempt is repeated with a new deadline.
+/// sees the deadline; the read must decide on that one poll.
 #[tokio::test]
 async fn a_deadline_passed_within_a_timer_tick_wins_over_a_written_result() {
     for _ in 0..3 {
@@ -185,7 +188,6 @@ async fn a_deadline_passed_within_a_timer_tick_wins_over_a_written_result() {
             PgDecisionRead::within(&database, owner.context(), Duration::from_secs(60), "tick");
         let mut pending = pin!(within.unwrap().fetch_one(query()));
         drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
-        // The whole result is in the client's socket; the read has not polled since.
         peer.release();
         peer.replied().await;
         tokio::time::pause();
@@ -216,7 +218,6 @@ async fn a_deadline_passed_within_a_timer_tick_wins_over_a_written_result() {
 async fn only_acquisition_precedes_the_decision_statement() {
     let peer = Peer::start(Script::Row(42)).await;
     let database = peer.database();
-    // Control: a new connection, acquired and detached so no release hook runs.
     drop(database.pool().acquire().await.unwrap().detach());
     let acquisition = peer.ended(0).await.messages;
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
@@ -231,25 +232,22 @@ async fn only_acquisition_precedes_the_decision_statement() {
     );
 }
 
-/// A text with no command completes none: PostgreSQL answers
-/// EmptyQueryResponse, which SQLx ignores. The read reports that instead of an
-/// empty result, which would look like a genuine negative decision.
 #[tokio::test]
 async fn a_text_without_a_command_is_no_decision() {
     let peer = Peer::start(Script::Empty).await;
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let decide = || read(&database, owner.context());
-    let mapped = sqlx::query("").map(|row: PgRow| row.get::<i64, _>(0));
+    let mapped = PgDecisionQuery::new("").map(|row: PgRow| row.get::<i64, _>(0));
     let outcomes = [
-        decide().execute(sqlx::query("")).await.map(|_| ()),
+        decide().execute(PgDecisionQuery::new("")).await.map(|_| ()),
         decide()
-            .fetch_optional(sqlx::query_scalar::<_, i64>(""))
+            .fetch_optional(PgDecisionQuery::scalar::<i64>(""))
             .await
             .map(|_| ()),
         decide().fetch_all(mapped).await.map(|_| ()),
         decide()
-            .fetch_one(sqlx::query_scalar::<_, i64>(""))
+            .fetch_one(PgDecisionQuery::scalar::<i64>(""))
             .await
             .map(|_| ()),
     ];
@@ -272,32 +270,54 @@ async fn a_text_without_a_command_is_no_decision() {
     assert_eq!(database.pool().size(), 0);
 }
 
-/// The budget is fixed when the read is constructed: a read whose maximum has
-/// elapsed before its first poll never connects, although its parent is live.
+/// The child allowance starts on first poll (so waiting unpolled while the
+/// parent remains live does not burn it), fixes its deadline at that first
+/// poll, and still clamps to an already expired parent.
 #[tokio::test]
-async fn the_budget_starts_when_the_read_is_constructed() {
+async fn the_budget_starts_on_first_poll_and_clamps_to_the_parent() {
     let peer = Peer::start(Script::Row(42)).await;
     let database = peer.database();
     tokio::time::pause();
     let owner = OperationOwner::new(Duration::from_secs(60)).unwrap();
-    let within =
-        PgDecisionRead::within(&database, owner.context(), Duration::from_secs(1), "start");
-    let mut pending = pin!(within.unwrap().fetch_one(query()));
+    let delayed =
+        PgDecisionRead::within(&database, owner.context(), Duration::from_secs(2), "start")
+            .unwrap()
+            .fetch_one(query());
+    // Five seconds elapse before first poll; the 2s decision allowance has not started yet.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    assert_eq!(delayed.await.unwrap(), 42);
+    retired_after_statement(&peer, &database, 0).await;
+    database.pool().close().await;
+
+    // If the parent itself expires while the read sits unpolled, first poll refuses immediately.
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    tokio::time::pause();
+    let short_parent = OperationOwner::new(Duration::from_secs(1)).unwrap();
+    let mut clamped = pin!(
+        PgDecisionRead::within(
+            &database,
+            short_parent.context(),
+            Duration::from_secs(30),
+            "clamped",
+        )
+        .unwrap()
+        .fetch_one(query())
+    );
     tokio::time::advance(Duration::from_secs(2)).await;
-    // The first poll decides, before any acquisition could start or a later
-    // timer could fire.
-    let first = futures_util::poll!(pending.as_mut());
+    let first = futures_util::poll!(clamped.as_mut());
     tokio::time::resume();
     let Poll::Ready(Err(error)) = first else {
-        panic!("the first poll after the budget elapsed did not decide: {first:?}");
+        panic!("expired parent did not fail on first poll: {first:?}");
     };
     interrupted(
         &error,
         Interruption::DeadlineExceeded,
         PgDecisionStage::Acquisition,
     );
-    assert!(owner.context().check().is_ok(), "the parent is still live");
-    assert_eq!(peer.accepted(), 0, "nothing was acquired or sent");
+    assert_eq!(peer.accepted(), 0, "expired parent never connects");
+    database.pool().close().await;
 }
 
 #[tokio::test]
@@ -308,9 +328,11 @@ async fn waiting_for_the_pool_slot_consumes_the_statement_budget() {
     let owner = OperationOwner::new(Duration::from_secs(60)).unwrap();
     let budget = Duration::from_secs(30);
     tokio::time::pause();
-    let deadline = tokio::time::Instant::now() + budget;
     let read = PgDecisionRead::within(&database, owner.context(), budget, "decision.short");
     let mut pending = pin!(read.unwrap().fetch_all(query()));
+    // Advance before first poll: deadline must anchor at first poll, not construction.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let deadline = tokio::time::Instant::now() + budget;
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
     // Spend two seconds waiting for the only slot, then allow real socket I/O.
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -323,7 +345,7 @@ async fn waiting_for_the_pool_slot_consumes_the_statement_budget() {
     let result = futures_util::poll!(pending.as_mut());
     tokio::time::resume();
     let Poll::Ready(Err(error)) = result else {
-        panic!("statement did not expire at the original deadline: {result:?}");
+        panic!("statement did not expire at the first-poll deadline: {result:?}");
     };
     interrupted(
         &error,
@@ -333,43 +355,45 @@ async fn waiting_for_the_pool_slot_consumes_the_statement_budget() {
     retired_after_statement(&peer, &database, 0).await;
 }
 
-/// A value whose encoding always fails, as a failing `bind` records.
-struct Unencodable;
-
-impl sqlx::Type<Postgres> for Unencodable {
-    fn type_info() -> PgTypeInfo {
-        <i64 as sqlx::Type<Postgres>>::type_info()
-    }
-}
-
-impl sqlx::Encode<'_, Postgres> for Unencodable {
-    fn encode_by_ref(&self, _: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        Err("this value cannot be encoded".into())
-    }
-}
-
-/// A bind that failed to encode is found before acquisition, as its own
-/// never-sent outcome; the same encode error from a mapper after the statement
-/// ran is a `Statement` diagnostic, which says nothing about dispatch.
 #[tokio::test]
-async fn an_unencodable_argument_is_never_sent_unlike_a_mapper_error() {
+async fn scalar_and_column_decoders_check_types_and_mapper_errors_report_statement() {
     let peer = Peer::start(Script::Row(42)).await;
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
-    let unencodable = sqlx::query_scalar::<_, i64>("SELECT $1::bigint").bind(Unencodable);
-    let error = read(&database, owner.context())
-        .fetch_one(unencodable)
+
+    // Peer describes one INT8 column named "value"; decoding as String must fail closed.
+    let wrong_scalar = read(&database, owner.context())
+        .fetch_one(PgDecisionQuery::scalar::<String>(SQL))
         .await
         .unwrap_err();
-    assert!(matches!(error, PgDecisionError::Arguments(_)), "{error:?}");
-    assert_eq!(
-        error.to_string(),
-        "PostgreSQL decision read could not encode its arguments; nothing was sent"
+    assert!(
+        matches!(&wrong_scalar, PgDecisionError::Statement(failure)
+            if matches!(failure.native(), sqlx::Error::ColumnDecode { .. })),
+        "{wrong_scalar:?}"
     );
-    assert!(error.source().is_some());
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(peer.accepted(), 0, "nothing was acquired or sent");
-    let mapped = sqlx::query("SELECT 42::bigint AS decision")
+    retired_after_statement(&peer, &database, 0).await;
+
+    let missing_col = read(&database, owner.context())
+        .fetch_one(PgDecisionQuery::column::<i64>(SQL, "absent"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&missing_col, PgDecisionError::Statement(failure)
+            if matches!(failure.native(), sqlx::Error::ColumnNotFound(name) if name == "absent")),
+        "{missing_col:?}"
+    );
+    retired_after_statement(&peer, &database, 1).await;
+
+    assert_eq!(
+        read(&database, owner.context())
+            .fetch_one(PgDecisionQuery::column::<i64>(SQL, "value"))
+            .await
+            .unwrap(),
+        42
+    );
+    retired_after_statement(&peer, &database, 2).await;
+
+    let mapped = PgDecisionQuery::new(SQL)
         .try_map(|_: PgRow| Err::<i64, _>(sqlx::Error::Encode("after the statement ran".into())));
     let error = read(&database, owner.context())
         .fetch_one(mapped)
@@ -380,7 +404,8 @@ async fn an_unencodable_argument_is_never_sent_unlike_a_mapper_error() {
             if matches!(failure.native(), sqlx::Error::Encode(_))),
         "{error:?}"
     );
-    assert_eq!(peer.accepted(), 1, "the mapped read sent its statement");
+    retired_after_statement(&peer, &database, 3).await;
+    assert_eq!(peer.accepted(), 4);
 }
 
 #[tokio::test]
@@ -391,8 +416,8 @@ async fn the_poll_that_reads_the_result_returns_it_with_the_connection_retired()
     let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let marking = {
         let observed = observed.clone();
-        sqlx::query(SQL).map(move |row: PgRow| {
-            // SQLx has read the whole result: mark the poll that maps it.
+        PgDecisionQuery::new(SQL).map(move |row: PgRow| {
+            // The connection is already detached before the synchronous mapper runs.
             observed.store(true, std::sync::atomic::Ordering::SeqCst);
             row.get::<i64, _>(0)
         })
@@ -406,7 +431,6 @@ async fn the_poll_that_reads_the_result_returns_it_with_the_connection_retired()
             "the result never arrived"
         );
         if observed.load(std::sync::atomic::Ordering::SeqCst) {
-            // Nothing yields between the decision and its caller.
             let Poll::Ready(value) = polled else {
                 panic!("the poll that read the result returned Pending");
             };

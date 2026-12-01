@@ -14,8 +14,7 @@ use std::{error::Error, fmt};
 /// fn never_sent(error: &PgDecisionError) -> bool {
 ///     matches!(
 ///         error,
-///         PgDecisionError::ArgumentsTaken
-///             | PgDecisionError::Arguments(_)
+///         PgDecisionError::Arguments(_)
 ///             | PgDecisionError::StatementCacheDisabled
 ///             | PgDecisionError::Acquisition(_)
 ///             | PgDecisionError::Interrupted { stage: PgDecisionStage::Acquisition, .. }
@@ -50,16 +49,21 @@ pub enum PgDecisionStage {
 /// payloads and [`Error::source`] keep the native cause for explicit, trusted
 /// inspection. No variant authorizes a retry.
 ///
+/// Migration: `PgDecisionError::ArgumentsTaken` was removed because
+/// [`super::PgDecisionQuery`] cannot have its bind arguments taken externally.
+/// Exhaustive matches must replace `ArgumentsTaken` and handle
+/// [`Self::MultipleRows`] when a single-row decision (`fetch_one` or
+/// `fetch_optional`) completes with more than one row.
+///
 /// ```no_run
-/// use batter_sqlx::{PgDecisionError, PgDecisionRead, PgDecisionStage};
+/// use batter_sqlx::{PgDecisionError, PgDecisionQuery, PgDecisionRead, PgDecisionStage};
 /// # async fn example(decision: PgDecisionRead<'_>) {
-/// match decision.fetch_optional(sqlx::query_scalar::<_, i64>("SELECT 1")).await {
+/// match decision.fetch_optional(PgDecisionQuery::scalar::<i64>("SELECT 1")).await {
 ///     Ok(row) => {
 ///         // Act on the observed result.
 ///         let _ = row;
 ///     }
-///     Err(PgDecisionError::ArgumentsTaken)
-///     | Err(PgDecisionError::Arguments(_))
+///     Err(PgDecisionError::Arguments(_))
 ///     | Err(PgDecisionError::StatementCacheDisabled)
 ///     | Err(PgDecisionError::Acquisition(_))
 ///     | Err(PgDecisionError::Interrupted { stage: PgDecisionStage::Acquisition, .. }) => {
@@ -71,6 +75,10 @@ pub enum PgDecisionStage {
 ///     Err(PgDecisionError::NoCommand) => {
 ///         // The text held no SQL command; nothing ran and there is no decision.
 ///     }
+///     Err(PgDecisionError::MultipleRows) => {
+///         // The command completed on the server with >1 row; no decoder ran and
+///         // any autocommitted write in the statement committed.
+///     }
 ///     Err(PgDecisionError::Statement(failure)) => {
 ///         // Whether it ran or committed is unknown; failure.native() is a diagnostic
 ///         // for trusted code, and class() never authorizes replay.
@@ -80,15 +88,10 @@ pub enum PgDecisionStage {
 /// # }
 /// ```
 pub enum PgDecisionError {
-    /// The query value carried no bind arguments, because they had already
-    /// been taken through `sqlx::Execute::take_arguments`. SQLx would send such
-    /// a value through the simple query protocol, which runs every command in
-    /// its text, so the read refused it before acquiring a connection: nothing
-    /// was sent.
-    ArgumentsTaken,
-    /// Encoding the query's bind arguments failed, as an earlier `bind` had
-    /// recorded, and the read found it before acquiring a connection: nothing
-    /// was sent. The payload is SQLx's encode error.
+    /// Encoding the query's bind arguments failed (for example exceeding
+    /// PostgreSQL's binary parameter size limit), and the read found it before
+    /// acquiring a connection: nothing was sent. The payload is SQLx's encode
+    /// error.
     Arguments(SqlxFailure),
     /// The pool supplied no connection, so the statement was never sent: SQLx's
     /// acquisition error, such as a closed pool, a refused login, or its own
@@ -105,6 +108,13 @@ pub enum PgDecisionError {
     /// completing a command, so nothing ran. An empty result is not reported
     /// for it, since that would look like a genuine negative decision.
     NoCommand,
+    /// A single-row decision (`fetch_one` or `fetch_optional`) completed on
+    /// PostgreSQL with more than one row. The connection was retired in the
+    /// same poll without invoking any row decoder. Because the statement
+    /// completed on the server, any write it performed committed.
+    /// Migration: `fetch_one` and `fetch_optional` now fail closed with
+    /// `MultipleRows` instead of returning the first row and discarding the rest.
+    MultipleRows,
     /// Cancellation or the deadline stopped the read before it observed a result.
     Interrupted {
         /// Which of the two stopped it.
@@ -113,12 +123,13 @@ pub enum PgDecisionError {
         stage: PgDecisionStage,
     },
     /// SQLx reported an error after the read acquired its connection, while
-    /// preparing, sending or reading the statement: a database error, such as
-    /// SQLSTATE 42601 for more than one command; `RowNotFound` from `fetch_one`;
-    /// a decode or mapping error; or a transport failure. The native cause is
-    /// a diagnostic only: it does not establish whether the statement was sent,
-    /// ran or committed, since a `try_map` mapper can return any
-    /// `sqlx::Error`, an encode error included, after a committed write. Treat a write's outcome as unknown.
+    /// preparing, sending, reading or decoding the statement: a database error,
+    /// such as SQLSTATE 42601 for more than one command; `RowNotFound` from
+    /// `fetch_one`; a decode or mapping error; or a transport failure. The
+    /// native cause is a diagnostic only: it does not establish whether the
+    /// statement was sent, ran or committed, since a `try_map` mapper can
+    /// return any `sqlx::Error`, an encode error included, after a committed
+    /// write. Treat a write's outcome as unknown.
     Statement(SqlxFailure),
 }
 
@@ -131,17 +142,19 @@ impl fmt::Debug for PgDecisionError {
 impl fmt::Display for PgDecisionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ArgumentsTaken => f.write_str(
-                "PostgreSQL decision read refused a query without bind arguments; nothing was sent",
-            ),
             Self::Arguments(_) => f.write_str(
                 "PostgreSQL decision read could not encode its arguments; nothing was sent",
             ),
             Self::Acquisition(_) => f.write_str("PostgreSQL decision read acquired no connection"),
-            Self::StatementCacheDisabled => f.write_str("PostgreSQL decision read requires an enabled statement cache; decision was not sent"),
+            Self::StatementCacheDisabled => f.write_str(
+                "PostgreSQL decision read requires an enabled statement cache; decision was not sent",
+            ),
             Self::NoCommand => {
                 f.write_str("PostgreSQL decision statement held no command; nothing ran")
             }
+            Self::MultipleRows => f.write_str(
+                "PostgreSQL decision read returned more than one row for a single-row decision",
+            ),
             Self::Interrupted { reason, stage } => {
                 let reason = match reason {
                     Interruption::Cancelled => "cancelled",
@@ -164,9 +177,9 @@ impl Error for PgDecisionError {
             Self::Arguments(failure) | Self::Acquisition(failure) | Self::Statement(failure) => {
                 Some(failure)
             }
-            Self::ArgumentsTaken
-            | Self::StatementCacheDisabled
+            Self::StatementCacheDisabled
             | Self::NoCommand
+            | Self::MultipleRows
             | Self::Interrupted { .. } => None,
         }
     }

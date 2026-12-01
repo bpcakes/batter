@@ -2,8 +2,7 @@
 use super::QueryFuture;
 use sqlx::{
     Executor, IntoArguments, Postgres,
-    error::BoxDynError,
-    postgres::{PgArguments, PgQueryResult, PgRow},
+    postgres::{PgQueryResult, PgRow},
     query::{Map, Query, QueryScalar},
 };
 
@@ -23,7 +22,6 @@ where
 }
 
 pub trait Dispatch<Q, O> {
-    fn take_arguments(query: &mut Q) -> Result<Option<PgArguments>, BoxDynError>;
     fn fetch_one<'e, X>(query: Q, executor: X) -> QueryFuture<'e, O>
     where
         Q: 'e,
@@ -49,9 +47,6 @@ pub trait Dispatch<Q, O> {
 // keep its row mapping, so `Map` keeps its mapper and `QueryScalar` its decoding.
 macro_rules! native_helpers {
     ($query:ty, $output:ty) => {
-        fn take_arguments(query: &mut $query) -> Result<Option<PgArguments>, BoxDynError> {
-            sqlx::Execute::take_arguments(query)
-        }
         fn fetch_one<'e, X>(query: $query, executor: X) -> QueryFuture<'e, $output>
         where
             $query: 'e,

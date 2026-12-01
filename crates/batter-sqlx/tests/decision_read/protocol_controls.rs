@@ -92,13 +92,13 @@ fn named_parse_preserves_an_occupied_statement_and_unnamed_parse_replaces_it() {
 
 #[tokio::test]
 async fn decision_read_resupplies_the_parameter_required_by_its_sql() {
-    use crate::{OperationOwner, Peer, PgDecisionError, read};
+    use crate::{OperationOwner, Peer, PgDecisionError, PgDecisionQuery, read};
     use std::time::Duration;
     let peer = Peer::start(Script::Row(42)).await;
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let decide = || read(&database, owner.context());
-    let query = || sqlx::query_scalar::<_, i64>(PARAMETERIZED);
+    let query = || PgDecisionQuery::scalar::<i64>(PARAMETERIZED);
     assert_eq!(decide().fetch_one(query().bind(42_i64)).await.unwrap(), 42);
     let transcript = peer.ended(0).await;
     assert_eq!(transcript.end, crate::End::BoundaryEof);

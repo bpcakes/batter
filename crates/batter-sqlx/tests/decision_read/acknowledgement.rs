@@ -1,7 +1,7 @@
 //! Provisional rows cannot escape to a decision mapper before the response ends.
 use super::{
-    OperationOwner, Peer, PgDecisionError, PgRow, Row, SQL, Script, drive_until, query, read,
-    retired_after_statement, sent_statement,
+    OperationOwner, Peer, PgDecisionError, PgDecisionQuery, PgRow, Row, SQL, Script, drive_until,
+    query, read, retired_after_statement, sent_statement, unmapped,
 };
 use std::{pin::pin, time::Duration};
 
@@ -54,7 +54,7 @@ async fn fetch_all_only_maps_rows_from_an_acknowledged_response() {
         let database = peer.database();
         let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
         let calls = AtomicUsize::new(0);
-        let mapped = sqlx::query(SQL).map(|row: PgRow| {
+        let mapped = PgDecisionQuery::new(SQL).map(|row: PgRow| {
             calls.fetch_add(1, Ordering::SeqCst);
             row.get::<i64, _>(0)
         });
@@ -101,7 +101,7 @@ async fn execute_reports_an_error_after_its_command_completed() {
     let peer = Peer::start(Script::RowThenDeferredError(42)).await;
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
-    let mut pending = pin!(read(&database, owner.context()).execute(sqlx::query(SQL)));
+    let mut pending = pin!(read(&database, owner.context()).execute(unmapped()));
     drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
     let early = tokio::time::timeout(Duration::from_millis(50), pending.as_mut()).await;
     assert!(early.is_err(), "returned before acknowledgement: {early:?}");
