@@ -33,7 +33,8 @@ async fn earlier_native_stop_wakes_each_active_process_phase() {
         let task = tokio::spawn(async move {
             entered.send(()).unwrap();
             waiting
-                .phase_elapsed(std::time::Duration::from_secs(seconds))
+                .start_driver()
+                .elapsed(&waiting, std::time::Duration::from_secs(seconds))
                 .await;
         });
         entry.await.unwrap();
@@ -45,8 +46,8 @@ async fn earlier_native_stop_wakes_each_active_process_phase() {
     }
 }
 
-#[test]
-fn all_startup_orders_require_the_driver_approval_and_acknowledgement() {
+#[tokio::test]
+async fn all_startup_orders_require_the_driver_approval_and_acknowledgement() {
     for order in [
         [0, 1, 2],
         [0, 2, 1],
@@ -59,7 +60,7 @@ fn all_startup_orders_require_the_driver_approval_and_acknowledgement() {
         let mut startup = Some(state.register_component());
         for (index, event) in order.into_iter().enumerate() {
             match event {
-                0 => state.start_driver(),
+                0 => drop(state.start_driver()),
                 1 => assert!(state.mark_ready()),
                 2 => startup.take().unwrap().acknowledge(),
                 _ => unreachable!(),
@@ -78,8 +79,8 @@ fn all_startup_orders_require_the_driver_approval_and_acknowledgement() {
     }
 }
 
-#[test]
-fn transition_table_keeps_drain_and_stop_irreversible() {
+#[tokio::test]
+async fn transition_table_keeps_drain_and_stop_irreversible() {
     use Readiness::{Draining, Ready, Starting, Stopped};
     // Columns: driver start, application approval, drain, force, completion.
     let table = [
@@ -104,7 +105,7 @@ fn transition_table_keeps_drain_and_stop_irreversible() {
                 }
             }
             match event {
-                0 => state.start_driver(),
+                0 => drop(state.start_driver()),
                 1 => {
                     state.mark_ready();
                 }
@@ -118,8 +119,8 @@ fn transition_table_keeps_drain_and_stop_irreversible() {
     }
 }
 
-#[test]
-fn late_component_acknowledgement_cannot_revive_shutdown() {
+#[tokio::test]
+async fn late_component_acknowledgement_cannot_revive_shutdown() {
     for stopped in [false, true] {
         let state = Arc::new(Shared::new(Supervision::Driven));
         let startup = state.register_component();
@@ -135,8 +136,8 @@ fn late_component_acknowledgement_cannot_revive_shutdown() {
     }
 }
 
-#[test]
-fn concurrent_request_and_completion_keep_stopped() {
+#[tokio::test]
+async fn concurrent_request_and_completion_keep_stopped() {
     let state = Arc::new(ready());
     state.request();
     let start = Arc::new(Barrier::new(3));
@@ -158,8 +159,8 @@ fn concurrent_request_and_completion_keep_stopped() {
     assert_eq!(state.readiness(), Readiness::Stopped);
 }
 
-#[test]
-fn readiness_reads_remain_available_while_admission_is_held() {
+#[tokio::test]
+async fn readiness_reads_remain_available_while_admission_is_held() {
     let state = Arc::new(ready());
     let admission = state.admission();
     let reading = state.clone();
@@ -172,13 +173,13 @@ fn readiness_reads_remain_available_while_admission_is_held() {
     assert_eq!(observed.unwrap(), Readiness::Ready);
 }
 
-#[test]
-fn admission_table_preserves_closure_and_the_active_descendant_exception() {
+#[tokio::test]
+async fn admission_table_preserves_closure_and_the_active_descendant_exception() {
     use ProcessAdmissionError::{Closed, NotReady, NotRunning};
     // State transitions, then expected root and active-descendant rejections.
     let cases: [(fn(&Shared), _, _); 7] = [
         (|_| {}, Some(NotRunning), Some(NotRunning)),
-        (Shared::start_driver, Some(NotReady), None),
+        (|state| drop(state.start_driver()), Some(NotReady), None),
         (
             |state| {
                 state.start_driver();
@@ -248,8 +249,8 @@ impl Wake for LockProbe {
     }
 }
 
-#[test]
-fn cancellation_and_readiness_wakers_run_outside_the_transition_lock() {
+#[tokio::test]
+async fn cancellation_and_readiness_wakers_run_outside_the_transition_lock() {
     let state = Arc::new(Shared::new(Supervision::Driven));
     let probes: [Arc<LockProbe>; 3] = std::array::from_fn(|_| {
         Arc::new(LockProbe {
@@ -370,9 +371,274 @@ async fn stop_clock_transitions_and_detects_tightened_overlap() {
     tokio::time::advance(std::time::Duration::from_millis(10)).await;
     let t3 = Instant::now();
 
-    assert!(!clock.tighten(t3));
+    assert!(!clock.tighten(ClockSample::Current(t3)));
     assert_eq!(clock.started(), Some(t3));
     assert!(!clock.record_prior_interruption(t2));
-    assert!(clock.tighten(t1));
+    assert!(clock.tighten(ClockSample::Current(t1)));
     assert_eq!(clock.started(), Some(t1));
+}
+
+fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn ordinary_requests_from_another_runtime_use_the_drivers_locked_stop_transition() {
+    let caller = paused_runtime();
+    let owner = paused_runtime();
+    let (state, earlier, at_request) = owner.block_on(async {
+        let state = ready();
+        let earlier = Instant::now();
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        (state, earlier, Instant::now())
+    });
+    let _entered = caller.enter();
+    assert!(Instant::now() < at_request);
+    state.request();
+    state.request();
+    assert_eq!(state.stop_started(), Some(at_request));
+    state.request_since(earlier);
+    assert_eq!(state.stop_started(), Some(earlier));
+}
+
+#[test]
+fn owned_start_binds_the_timer_before_the_coordinators_first_poll() {
+    use crate::{
+        cleanup::CleanupBudget,
+        lifecycle::{ShutdownBudget, Supervisor},
+    };
+    let caller = paused_runtime();
+    let owner = paused_runtime();
+    for deferred in [false, true] {
+        let second = std::time::Duration::from_secs(1);
+        let budget = ShutdownBudget::new(
+            second,
+            second,
+            second,
+            CleanupBudget::new(second, second, second).unwrap(),
+        )
+        .unwrap();
+        let process = caller.block_on(async { Supervisor::new(budget) });
+        let shared = process.coordinator.shared.clone();
+        let (running, started) = owner.block_on(async {
+            tokio::time::advance(std::time::Duration::from_secs(60)).await;
+            let running = if deferred {
+                process.start_unapproved().approve_readiness()
+            } else {
+                process.start()
+            };
+            assert_eq!(shared.readiness(), Readiness::Starting);
+            (running, Instant::now())
+        });
+        {
+            let _entered = caller.enter();
+            assert!(Instant::now() < started);
+            running.handle().request();
+        }
+        assert_eq!(shared.stop_started(), Some(started));
+        let _report = owner.block_on(running.wait_report());
+    }
+}
+
+#[test]
+fn shutdown_and_readiness_use_the_same_owner_clock_from_either_side_of_the_deadline() {
+    for expired in [false, true] {
+        let caller = paused_runtime();
+        let owner = paused_runtime();
+        let (shared, stopped_at) = owner.block_on(async {
+            let shared = Shared::new(Supervision::Driven);
+            shared.bind_driver_timer();
+            shared.set_readiness_deadline(Instant::now() + std::time::Duration::from_secs(5));
+            if expired {
+                tokio::time::advance(std::time::Duration::from_secs(6)).await;
+            }
+            (shared, Instant::now())
+        });
+        caller.block_on(async {
+            if !expired {
+                tokio::time::advance(std::time::Duration::from_secs(60)).await;
+            }
+            shared.request();
+        });
+        assert_eq!(shared.stop_started(), Some(stopped_at));
+        assert_eq!(
+            shared.startup_progress(),
+            if expired {
+                ReadinessProgress::DeadlineExceeded
+            } else {
+                ReadinessProgress::Stopped
+            }
+        );
+    }
+}
+
+#[test]
+fn a_prelaunch_stop_transfers_elapsed_time_between_independent_clocks() {
+    let preparing = paused_runtime();
+    let owner = paused_runtime();
+    let state = preparing.block_on(async {
+        tokio::time::advance(std::time::Duration::from_secs(90)).await;
+        let state = Shared::new(Supervision::Driven);
+        state.request();
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        state
+    });
+    owner.block_on(async {
+        let expected = Instant::now() - std::time::Duration::from_secs(2);
+        state.bind_driver_timer();
+        assert_eq!(state.stop_started(), Some(expected));
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        state.start_driver();
+        assert_eq!(state.stop_started(), Some(expected));
+    });
+}
+
+#[test]
+fn the_first_prelaunch_request_owns_its_clock_until_launch() {
+    let construction = paused_runtime();
+    let requester = paused_runtime();
+    let state = construction.block_on(async { Shared::new(Supervision::Driven) });
+    requester.block_on(async {
+        let delay = std::time::Duration::from_secs(5);
+        tokio::time::advance(delay).await;
+        let started = Instant::now();
+        state.request();
+        tokio::time::advance(delay * 2).await;
+        let mut timer = state.start_driver();
+        assert_eq!(state.stop_started(), Some(started));
+        let mut phase = std::pin::pin!(timer.elapsed(&state, delay));
+        assert!(
+            phase
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+    });
+}
+
+#[test]
+fn phase_wait_follows_its_owner_after_the_driver_moves() {
+    let owner = paused_runtime();
+    let caller = paused_runtime();
+    let (state, mut timer) = owner.block_on(async {
+        let state = Shared::new(Supervision::Driven);
+        let timer = state.start_driver();
+        state.request();
+        (state, timer)
+    });
+    let delay = std::time::Duration::from_secs(5);
+    let mut wait = std::pin::pin!(timer.elapsed(&state, delay));
+    let mut context = Context::from_waker(Waker::noop());
+    caller.block_on(async {
+        tokio::time::advance(delay * 10).await;
+        assert!(wait.as_mut().poll(&mut context).is_pending());
+    });
+    owner.block_on(async { tokio::time::sleep(delay).await });
+    caller.block_on(async { assert!(wait.as_mut().poll(&mut context).is_ready()) });
+}
+
+#[test]
+fn startup_and_service_bind_the_timer_before_initialization() {
+    use crate::{
+        cleanup::CleanupBudget,
+        lifecycle::{ShutdownBudget, Supervisor},
+        operation::OperationOwner,
+        service,
+        startup::Startup,
+    };
+    use std::{convert::Infallible, time::Duration};
+
+    let caller = paused_runtime();
+    let owner = paused_runtime();
+    let second = Duration::from_secs(1);
+    let cleanup = CleanupBudget::new(second, second, second).unwrap();
+    let budget = ShutdownBudget::new(second, second, second, cleanup).unwrap();
+    owner.block_on(async { tokio::time::advance(second * 60).await });
+    for path in ["startup", "scoped", "service"] {
+        let process = caller.block_on(async { Supervisor::new(budget) });
+        let shared = process.coordinator.shared.clone();
+        let (owner_handle, started) = owner.block_on(async {
+            let context = OperationOwner::new(second * 60).unwrap().into_context();
+            let handle: Box<dyn std::any::Any> = match path {
+                "startup" => Box::new(
+                    Startup::new(process, context, cleanup, |_| {
+                        Box::pin(async { Ok::<(), Infallible>(()) })
+                    })
+                    .start(),
+                ),
+                "scoped" => Box::new(
+                    Startup::scoped(process, context, cleanup, |_| {
+                        Box::pin(async { Ok::<(), Infallible>(()) })
+                    })
+                    .start(),
+                ),
+                "service" => Box::new(service::start(
+                    Startup::scoped(process, context, cleanup, |_| {
+                        Box::pin(async { Ok::<(), Infallible>(()) })
+                    }),
+                    service::NoDiagnostics,
+                )),
+                _ => unreachable!(),
+            };
+            (handle, Instant::now())
+        });
+        let _foreign = caller.enter();
+        drop(owner_handle);
+        assert_eq!(shared.stop_started(), Some(started), "{path}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_uncertain_stop_cannot_measure_shutdown_duration() {
+    let state = ready();
+    let captured = Instant::now();
+    state
+        .lock()
+        .request_drain_at(ClockSample::LowerBound(captured), None);
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    state.request_since(captured);
+    assert_eq!(state.stop_started(), Some(captured));
+    assert_eq!(state.shutdown_duration(), None);
+}
+
+#[test]
+fn first_poll_requires_a_timer_before_opening_admission() {
+    use crate::{
+        cleanup::CleanupBudget,
+        lifecycle::{ProcessCapacity, ShutdownBudget, Supervisor},
+    };
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        time::Duration,
+    };
+    let second = Duration::from_secs(1);
+    let budget = ShutdownBudget::new(
+        second,
+        second,
+        second,
+        CleanupBudget::new(second, second, second).unwrap(),
+    )
+    .unwrap();
+    let without_time = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for inside_runtime in [false, true] {
+        let _entered = inside_runtime.then(|| without_time.enter());
+        let process = Supervisor::with_process_capacity(budget, ProcessCapacity::new(1).unwrap());
+        let status = process.status();
+        let mut driver = std::pin::pin!(process.run_until(std::future::pending()));
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                driver
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+            }))
+            .is_err()
+        );
+        assert_ne!(status.readiness(), Readiness::Ready);
+    }
 }

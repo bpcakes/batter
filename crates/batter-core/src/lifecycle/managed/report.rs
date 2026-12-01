@@ -6,6 +6,11 @@ use tokio::{sync::watch, task::JoinError, time::Instant};
 
 /// Exhaustive native termination and dependency-cleanup classification.
 ///
+/// Every interruption timestamp must be comparable to the stop instant supplied
+/// to [`super::ManagedComponent`] by the process driver. Independent, adjustable
+/// Tokio clocks may disagree. Return [`Self::Unsettled`] if the adapter cannot
+/// establish when an interruption occurred on the process clock.
+///
 /// Migration: `ManagedSettlement::is_success` and
 /// `ManagedSettlement::allows_dependency_cleanup` were replaced by
 /// [`ManagedSettlement::disposition`] returning this enum, so a native report
@@ -134,6 +139,9 @@ impl SettlementEvidence {
 
     /// Exhaustive termination and cleanup classification for this native report,
     /// reconciled against any earlier process stop clock observed by the coordinator.
+    ///
+    /// Migration: replace `SettlementEvidence::is_success` and
+    /// `SettlementEvidence::allows_dependency_cleanup` with a match on `evidence.disposition()`.
     #[must_use]
     pub fn disposition(&self) -> ManagedDisposition {
         self.disposition
@@ -141,18 +149,6 @@ impl SettlementEvidence {
 
     pub(super) fn reconcile_stop_clock(&mut self, stop_started: Instant) {
         self.disposition = self.disposition.reconcile_stop_clock(stop_started);
-    }
-
-    /// Whether complete native shutdown succeeded with no earlier interruptions.
-    #[must_use]
-    pub fn is_success(&self) -> bool {
-        self.disposition.is_success()
-    }
-
-    /// Whether native settlement permits dependent teardown.
-    #[must_use]
-    pub fn allows_dependency_cleanup(&self) -> bool {
-        self.disposition.allows_dependency_cleanup()
     }
 
     /// Borrow the original adapter report for explicit trusted inspection.
@@ -171,10 +167,10 @@ impl fmt::Debug for SettlementEvidence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SettlementEvidence")
             .field("disposition", &self.disposition)
-            .field("success", &self.is_success())
+            .field("success", &self.disposition.is_success())
             .field(
                 "allows_dependency_cleanup",
-                &self.allows_dependency_cleanup(),
+                &self.disposition.allows_dependency_cleanup(),
             )
             .finish_non_exhaustive()
     }
@@ -326,7 +322,7 @@ impl ManagedOutcome {
             ) || self
                 .settlement
                 .as_ref()
-                .is_some_and(SettlementEvidence::allows_dependency_cleanup))
+                .is_some_and(|evidence| evidence.disposition().allows_dependency_cleanup()))
     }
 }
 

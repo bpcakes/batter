@@ -1,4 +1,4 @@
-use super::{Readiness, Shared};
+use super::{ClockSample, Readiness, Shared};
 use tokio::time::Instant;
 
 /// First-readiness evidence, retained independently of later drain/stop.
@@ -11,13 +11,13 @@ pub(crate) enum ReadinessProgress {
 }
 
 impl ReadinessProgress {
-    pub(super) fn may_become_ready(self) -> bool {
-        matches!(self, Self::Pending(deadline) if deadline.is_none_or(|end| Instant::now() < end))
+    pub(super) fn may_become_ready(self, now: impl FnOnce() -> ClockSample) -> bool {
+        matches!(self, Self::Pending(deadline) if deadline.is_none_or(|end| now().before(end)))
     }
 
-    pub(super) fn stop(&mut self) {
+    pub(super) fn stop(&mut self, now: impl FnOnce() -> ClockSample) {
         if let Self::Pending(deadline) = *self {
-            *self = if deadline.is_some_and(|end| Instant::now() >= end) {
+            *self = if deadline.is_some_and(|end| now().lower_bound() >= end) {
                 Self::DeadlineExceeded
             } else {
                 Self::Stopped
@@ -30,6 +30,7 @@ impl Shared {
     pub(crate) fn set_readiness_deadline(&self, deadline: Instant) {
         {
             let mut state = self.lock();
+            state.bind_driver_timer();
             if matches!(state.progress, ReadinessProgress::Pending(_)) {
                 state.progress = ReadinessProgress::Pending(Some(deadline));
             }
@@ -40,12 +41,15 @@ impl Shared {
     pub(crate) fn expire_readiness(&self) {
         {
             let mut state = self.lock();
-            if !matches!(state.progress, ReadinessProgress::Pending(Some(end)) if Instant::now() >= end)
-            {
+            let ReadinessProgress::Pending(Some(end)) = state.progress else {
+                return;
+            };
+            let now = state.driver.sample();
+            if now.lower_bound() < end {
                 return;
             }
             state.progress = ReadinessProgress::DeadlineExceeded;
-            state.request_drain(Instant::now());
+            state.request_drain_at(now, None);
             self.publish_readiness(&state);
         }
         self.drain.cancel();
@@ -79,6 +83,31 @@ mod tests {
     use super::*;
     use crate::lifecycle::state::Supervision;
     use std::time::Duration;
+
+    #[test]
+    fn only_a_current_sample_can_grant_deadline_gated_readiness() {
+        let at = Instant::now();
+        let future = ReadinessProgress::Pending(Some(at + Duration::from_secs(1)));
+        assert!(future.may_become_ready(|| ClockSample::Current(at)));
+        assert!(!future.may_become_ready(|| ClockSample::LowerBound(at)));
+        assert!(ReadinessProgress::Pending(None).may_become_ready(|| ClockSample::LowerBound(at)));
+        let mut expired = ReadinessProgress::Pending(Some(at));
+        expired.stop(|| ClockSample::LowerBound(at));
+        assert_eq!(expired, ReadinessProgress::DeadlineExceeded);
+    }
+
+    #[test]
+    fn only_a_pending_deadline_requests_a_clock_read() {
+        for mut progress in [
+            ReadinessProgress::Ready,
+            ReadinessProgress::Stopped,
+            ReadinessProgress::DeadlineExceeded,
+            ReadinessProgress::Pending(None),
+        ] {
+            let _eligible = progress.may_become_ready(|| panic!("read clock without a deadline"));
+            progress.stop(|| panic!("sampled a decided stop"));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn transition_refuses_late_readiness_before_timer_poll() {

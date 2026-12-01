@@ -4,9 +4,12 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::sleep;
 
+mod clock;
+pub(crate) use clock::CapturedClock;
+
 #[derive(Clone)]
 pub(crate) struct ShutdownSignal {
-    runtime: tokio::runtime::Handle,
+    clock: CapturedClock,
     shutdown_tx: watch::Sender<bool>,
     startup: Option<crate::startup::Initialization>,
     state: Arc<Mutex<ShutdownState>>,
@@ -91,14 +94,14 @@ pub(crate) struct ShutdownHandle {
 impl ShutdownSignal {
     #[cfg(test)]
     pub(crate) fn channel() -> (Self, watch::Receiver<bool>) {
-        Self::channel_on(tokio::runtime::Handle::current())
+        Self::channel_on(CapturedClock::current().expect("test runtime"))
     }
 
-    pub(crate) fn channel_on(runtime: tokio::runtime::Handle) -> (Self, watch::Receiver<bool>) {
+    pub(crate) fn channel_on(clock: CapturedClock) -> (Self, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         (
             Self {
-                runtime,
+                clock,
                 shutdown_tx,
                 startup: None,
                 state: Arc::new(Mutex::new(ShutdownState::default())),
@@ -107,11 +110,10 @@ impl ShutdownSignal {
         )
     }
 
-    // Terminal activation, join harvest and handle requests can run on a caller
-    // with a different Tokio clock. Keep each sample in the native timer domain.
-    fn now(&self) -> tokio::time::Instant {
-        let _entered = self.runtime.enter();
-        tokio::time::Instant::now()
+    // If even a fresh sampling thread is unavailable during TLS teardown, start
+    // allowances conservatively in the owner's time domain. Never extend them.
+    fn now_or_lower_bound(&self) -> tokio::time::Instant {
+        self.clock.sample().unwrap_or(self.clock.captured_at)
     }
 
     pub(crate) fn track_startup(&mut self, startup: crate::startup::Initialization) {
@@ -160,7 +162,7 @@ impl ShutdownSignal {
         };
         if state.request.is_none() {
             task_state.mark_initiating();
-            state.record_request(self.now(), cause, EnclosingClock::Absent);
+            state.record_request(self.now_or_lower_bound(), cause, EnclosingClock::Absent);
         }
         drop(state);
         self.publish_request();
@@ -200,7 +202,9 @@ impl ShutdownSignal {
     pub(crate) fn request_with(&self, cause: crate::RuntimeShutdownCause) {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.record_request(self.now(), cause, EnclosingClock::Absent);
+            if state.request.is_none() {
+                state.record_request(self.now_or_lower_bound(), cause, EnclosingClock::Absent);
+            }
         }
         self.publish_request();
     }
@@ -213,7 +217,7 @@ impl ShutdownSignal {
     ) {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let clamped = started.min(self.now());
+            let clamped = started.min(self.now_or_lower_bound());
             state.record_request(clamped, cause, EnclosingClock::Absent);
         }
         self.publish_request();
@@ -230,11 +234,14 @@ impl ShutdownSignal {
         self.requested_at().is_some()
     }
 
-    /// Sample a monotonic timestamp and whether shutdown has been requested at
-    /// one synchronization point under the shutdown state mutex.
-    pub(crate) fn sample_stopping_at(&self) -> (tokio::time::Instant, bool) {
+    /// A timestamp certifies that this interruption was recorded before the
+    /// native request. Missing clock evidence cannot certify prior history.
+    pub(crate) fn historical_timestamp(&self) -> Option<tokio::time::Instant> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        (self.now(), state.request.is_some())
+        if state.request.is_some() {
+            return None;
+        }
+        self.clock.sample()
     }
 
     pub(crate) fn requested_at(&self) -> Option<tokio::time::Instant> {
@@ -256,7 +263,7 @@ impl ShutdownSignal {
     ) -> tokio::time::Instant {
         let earliest = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let clamped = started.min(self.now());
+            let clamped = started.min(self.now_or_lower_bound());
             state.record_request(
                 clamped,
                 crate::RuntimeShutdownCause::Requested,
@@ -287,7 +294,9 @@ impl ShutdownSignal {
             let started = self
                 .requested_at()
                 .expect("phase wait follows a stop request");
-            let deadline = started.checked_add(allowance).unwrap_or_else(|| self.now());
+            let deadline = started
+                .checked_add(allowance)
+                .unwrap_or_else(|| self.now_or_lower_bound());
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => return,

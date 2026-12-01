@@ -36,6 +36,7 @@ pub(super) fn start(
 ) {
     let (signal, pending_start) = startup.into_parts();
     let updates = publication.clone();
+    let shared = coordinator.shared.clone();
     let coordinator = tokio::spawn(scoped_dispatch::scope(
         drive(
             registration,
@@ -59,6 +60,7 @@ pub(super) fn start(
                         .push(ManagedFailure::Coordinator(Arc::new(error)));
                 }
                 outcome.finished = true;
+                shared.record_managed_exit(outcome);
             });
         }
         .in_current_span(),
@@ -139,15 +141,6 @@ async fn drive(
         .await;
     }
     settlement.destroy(&mut outcome);
-    if let Some(latest_at) = outcome
-        .settlement
-        .as_ref()
-        .and_then(|report| report.disposition().latest_prior_interruption_at())
-    {
-        coordinator
-            .shared
-            .record_managed_prior_interruption(latest_at);
-    }
     drop(publication.send_replace(outcome));
 }
 

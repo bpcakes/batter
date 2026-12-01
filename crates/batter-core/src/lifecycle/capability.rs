@@ -99,6 +99,9 @@ impl ShutdownHandle {
 
     /// Atomically withdraw readiness and signal drain. Does not immediately
     /// cancel admitted operation contexts.
+    /// A prelaunch request takes its timestamp from the requesting thread.
+    /// Launch carries elapsed time into the driver’s clock. Later ordinary
+    /// requests preserve the recorded start.
     pub fn request(&self) {
         self.shared.request();
     }

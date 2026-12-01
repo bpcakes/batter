@@ -94,7 +94,7 @@ async fn native_local_initialization_requires_no_database_or_durable_witness() {
         .downcast_ref::<NativeReport>()
         .unwrap();
     assert_eq!(native.native().loops().len(), 2);
-    assert!(native.allows_dependency_cleanup());
+    assert!(native.disposition().allows_dependency_cleanup());
 }
 
 #[tokio::test(start_paused = true)]
@@ -139,7 +139,7 @@ async fn protected_startup_owns_native_local_initialization_and_settlement() {
         .downcast_ref::<NativeReport>()
         .unwrap();
     assert_eq!(native.native().loops().len(), 2);
-    assert!(native.allows_dependency_cleanup());
+    assert!(native.disposition().allows_dependency_cleanup());
 }
 
 #[tokio::test(start_paused = true)]
@@ -315,4 +315,52 @@ async fn assumed_owned_callbacks_registration_stays_inert_validated_and_clean_wi
         <NativeReport as ManagedSettlement>::disposition(native),
         ManagedDisposition::Clean
     );
+}
+
+#[test]
+fn managed_registration_rejects_independent_stop_clocks_before_starting_native_work() {
+    fn paused() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+    let native = paused();
+    let parent = paused();
+    let pool = native.block_on(async {
+        PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .unwrap()
+    });
+    for assume_owned in [true, false] {
+        let prepared = native.block_on(async {
+            runledger_runtime::Supervisor::builder(&pool, config())
+                .unwrap()
+                .with_registry(JobRegistry::new())
+                .prepare()
+                .unwrap()
+        });
+        parent.block_on(async {
+            tokio::time::advance(Duration::from_secs(100)).await;
+            let mut supervisor = process();
+            if assume_owned {
+                register_assuming_owned_callbacks(&mut supervisor, "native", context(), prepared)
+                    .unwrap();
+            } else {
+                register(&mut supervisor, "native", context(), prepared).unwrap();
+            }
+            let report = supervisor.run_until(std::future::pending()).await;
+            let batter_core::lifecycle::ManagedInitialization::Rejected(error) =
+                &report.managed[0].outcome.initialization
+            else {
+                panic!("native startup must reject incomparable clocks")
+            };
+            assert!(matches!(
+                error.downcast_ref::<runledger_runtime::RuntimeError>(),
+                Some(runledger_runtime::RuntimeError::IncompatibleShutdownClocks)
+            ));
+            assert!(report.managed[0].outcome.settlement.is_none());
+        });
+    }
 }

@@ -28,6 +28,9 @@ use runledger_runtime::PreparedSupervisor;
 /// thread) using shared dependencies (such as a PostgreSQL pool) after the
 /// callback future returns, panics, or is dropped on timeout or lease loss.
 ///
+/// Managed launch validates that the native and process runtimes share their clock
+/// domain before starting native work.
+///
 /// With this obligation accepted, historical callback interruptions observed
 /// strictly before the enclosing stop began remain retained on
 /// [`crate::NativeReport`] and classify a clean cooperative stop as

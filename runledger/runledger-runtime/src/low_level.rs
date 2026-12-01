@@ -21,6 +21,10 @@ use crate::{RuntimeSettlement, RuntimeShutdownReport};
 /// This call checks the captured interruptions against the latest enclosing
 /// clock supplied through [`crate::SupervisorShutdown::request_shutdown_since`],
 /// including clocks forwarded after the terminal driver queued its report.
+/// A direct enclosing owner must finish forwarding its earliest stop instant
+/// before classification. If a peer can still tighten it, retain the report and
+/// defer classification until that clock is final. A permit already extracted
+/// from the settlement cannot observe a later clock update.
 ///
 /// Earlier callback interruptions remain recorded on the report and still
 /// prevent [`RuntimeSettlement::Clean`], producing

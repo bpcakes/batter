@@ -145,6 +145,8 @@ pub mod supervisor;
 mod task_group;
 #[cfg(test)]
 mod test_logs;
+#[cfg(test)]
+mod test_subprocess;
 pub mod worker;
 
 pub use error::{Error, ReaperError, Result, RuntimeError, SchedulerError, WorkerError};

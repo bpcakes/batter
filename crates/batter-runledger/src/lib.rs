@@ -221,6 +221,9 @@ impl NativeReport {
 
     /// Exhaustive managed termination and cleanup disposition derived solely
     /// from [`Self::settlement`] without rescanning the report's task lists.
+    ///
+    /// Migration: replace `NativeReport::is_success` and
+    /// `NativeReport::allows_dependency_cleanup` with a match on `report.disposition()`.
     #[must_use]
     pub fn disposition(&self) -> ManagedDisposition {
         let report = self.settlement.report();
@@ -266,21 +269,6 @@ impl NativeReport {
                 }
             }
         }
-    }
-
-    /// Whether complete native shutdown succeeded with no earlier interruptions.
-    #[must_use]
-    pub fn is_success(&self) -> bool {
-        matches!(self.settlement, RuntimeSettlement::Clean(_))
-    }
-
-    /// Whether [`Self::settlement`] permits dependency cleanup.
-    #[must_use]
-    pub fn allows_dependency_cleanup(&self) -> bool {
-        matches!(
-            self.settlement,
-            RuntimeSettlement::Clean(_) | RuntimeSettlement::StoppedWithFailures(_)
-        )
     }
 }
 
@@ -339,6 +327,9 @@ pub fn register(
 /// process-start or cleanup-extraction operations. Native initialization, stop,
 /// and complete settlement remain identical to [`register`].
 ///
+/// At managed launch the prepared and process runtimes must share their Tokio
+/// clock domain (the same runtime or two multithread runtimes).
+///
 /// ```no_run
 /// use batter_core::{BoxError, operation::OperationContext,
 ///     startup::ProtectedStartupScope};
@@ -392,7 +383,7 @@ pub(crate) fn register_impl(
 ) -> Result<(), RegistrationError> {
     registration.register_managed(name, startup, move |budget| {
         let budget = RuntimeShutdownBudget::new(budget.graceful(), budget.abort())?;
-        let native = prepared.start();
+        let native = prepared.start_with_enclosing_clock()?;
         let initialization = native.startup_observer();
         let stop = native.shutdown_handle();
         let stopping = stop.clone();

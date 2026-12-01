@@ -9,7 +9,7 @@ use crate::catalog::JobCatalog;
 use crate::config::{IntentPromoterConfig, JobsConfig};
 use crate::observer::JobLifecycleObserver;
 use crate::registry::JobRegistry;
-use crate::shutdown::{ShutdownHandle, ShutdownSignal};
+use crate::shutdown::{CapturedClock, ShutdownHandle, ShutdownSignal};
 use crate::task_group::TaskGroup;
 
 #[path = "supervisor/preparation.rs"]
@@ -72,7 +72,7 @@ pub struct Supervisor {
 #[must_use]
 pub struct SupervisorBuilder<'a> {
     pool: &'a runledger_postgres::DbPool,
-    runtime: Handle,
+    clock: CapturedClock,
     registry_selection: Option<RegistrySelection>,
     config: JobsConfig,
     observers: Vec<Arc<dyn JobLifecycleObserver>>,
@@ -137,12 +137,12 @@ impl Supervisor {
         pool: &runledger_postgres::DbPool,
         config: JobsConfig,
     ) -> std::result::Result<SupervisorBuilder<'_>, RuntimeError> {
-        let runtime =
-            Handle::try_current().map_err(|source| RuntimeError::MissingTokioRuntime { source })?;
+        let clock = CapturedClock::current()
+            .map_err(|source| RuntimeError::MissingTokioRuntime { source })?;
 
         Ok(SupervisorBuilder {
             pool,
-            runtime,
+            clock,
             registry_selection: None,
             config,
             observers: Vec::new(),
@@ -488,7 +488,7 @@ impl<'a> SupervisorBuilder<'a> {
         };
         Ok(PreparedSupervisor {
             pool: self.pool.clone(),
-            runtime: self.runtime,
+            clock: self.clock,
             config: self.config,
             registry,
             observers: self.observers,
@@ -513,8 +513,8 @@ impl SupervisorShutdown {
     /// The first native cause remains authoritative. Earlier enclosing timestamps
     /// tighten active phase deadlines in [`Supervisor::run_until_shutdown_report`];
     /// repeated later requests cannot restart that allowance.
-    /// The captured runtime supplies the current time for clamping future timestamps,
-    /// including when another runtime forwards the parent’s clock.
+    /// Supply an instant in the captured runtime’s clock domain, even from another thread.
+    /// [`PreparedSupervisor::start_with_enclosing_clock`] validates that domain for enclosing integrations.
     ///
     /// ```no_run
     /// # async fn stop(handle: runledger_runtime::SupervisorShutdown) {

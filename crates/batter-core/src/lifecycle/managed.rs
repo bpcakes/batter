@@ -25,11 +25,12 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub(super) async fn freeze(
     observers: Vec<(&'static str, ManagedObserver)>,
     coordinator: &super::LifecycleCoordinator,
+    timer: &mut super::state::PhaseTimer,
     allowance: Duration,
 ) -> Vec<ManagedRecord> {
     for (_, observer) in &observers {
         observer
-            .until(coordinator.shared.phase_elapsed(allowance))
+            .until(timer.elapsed(&coordinator.shared, allowance))
             .await;
     }
     freeze_records(observers, coordinator)
@@ -75,7 +76,8 @@ fn freeze_records(
 /// [`ManagedDisposition::Unsettled`], and return [`ManagedDisposition::Clean`]
 /// only when both `is_success` and `allows_dependency_cleanup` held.
 pub trait ManagedSettlement: Send + Sync + 'static {
-    /// Exhaustive termination and dependency-cleanup classification for this native report.
+    /// Classify termination and cleanup using the process clock for every
+    /// interruption timestamp, as required by [`ManagedDisposition`].
     fn disposition(&self) -> ManagedDisposition;
 }
 
@@ -126,6 +128,11 @@ impl<R: ManagedSettlement> ManagedComponent<R> {
     /// Transfer an initialized-observer, stop observer/control and complete
     /// native driver together, before returning from a registration factory.
     /// Do not spawn native work before that validated factory runs.
+    ///
+    /// The stop callback may tighten the supplied instant only with a timestamp
+    /// from a comparable clock. If the native clock cannot be compared, return
+    /// the supplied instant and report [`ManagedDisposition::Unsettled`] whenever
+    /// the missing timing evidence could change the settlement decision.
     ///
     /// This adapter-level example owns one actual native child. A multi-task
     /// runtime must supply its complete descendant report in the same place.

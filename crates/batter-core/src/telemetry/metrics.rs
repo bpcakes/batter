@@ -185,6 +185,8 @@ pub const CLEANUP_HOOKS: &str = "batter_cleanup_hooks_total";
 pub const SHUTDOWNS: &str = "batter_shutdowns_total";
 /// Time from the lifecycle stop instant to the final shutdown report in
 /// seconds; abandoned drivers have no report and record no sample.
+/// Samples the final stop timestamp and report completion in the process clock
+/// domain. A lower bound at either endpoint omits the histogram sample.
 pub const SHUTDOWN_DURATION: &str = "batter_shutdown_duration_seconds";
 /// Names replaced by [`INVALID_NAME`] or [`OVERFLOW_NAME`].
 pub const LABELS_COALESCED: &str = "batter_metric_labels_coalesced_total";

@@ -2,7 +2,6 @@ use super::*;
 use crate::RuntimeShutdownSignalPanic;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, panic_any},
-    process::{Child, Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -350,77 +349,34 @@ fn unsubmitted_signal_case() {
     assert!(!log.text().contains("private"));
 }
 
-struct ChildGuard(Option<Child>);
+const CHILD_FIXTURE: &str = "supervisor::driver::tests::panics::signal_panic_child_fixture";
 
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+#[test]
+fn signal_panic_child_fixture() {
+    let Some(case) = crate::test_subprocess::child_scenario(CHILD_FIXTURE) else {
+        return;
+    };
+    std::panic::set_hook(Box::new(|_| {}));
+    match case.as_str() {
+        "combined" => submitted_signal_case(false, false),
+        "opaque" => submitted_signal_case(true, false),
+        "owner_loss" => submitted_signal_case(false, true),
+        "unsubmitted" => unsubmitted_signal_case(),
+        "waiter_tls" => super::stop_clock::drop_waiter_after_tokio_thread_local_teardown(),
+        _ => panic!("unknown child case"),
     }
+    crate::test_subprocess::completed();
 }
 
 #[test]
 fn signal_panic_containment_subprocess() {
-    const CHILD: &str = "RUNLEDGER_SIGNAL_PANIC_CHILD";
-    if let Ok(case) = std::env::var(CHILD) {
-        // Expected caught panics should not fill the child's output pipes.
-        std::panic::set_hook(Box::new(|_| {}));
-        match case.as_str() {
-            "combined" => submitted_signal_case(false, false),
-            "opaque" => submitted_signal_case(true, false),
-            "owner_loss" => submitted_signal_case(false, true),
-            "unsubmitted" => unsubmitted_signal_case(),
-            _ => panic!("unknown child case"),
-        }
-        println!("SIGNAL_PANIC_CHILD_OK");
-        return;
-    }
-    for case in ["combined", "opaque", "owner_loss", "unsubmitted"] {
-        let child = Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "supervisor::driver::tests::panics::signal_panic_containment_subprocess",
-                "--nocapture",
-            ])
-            .env(CHILD, case)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn signal panic child");
-        let mut child = ChildGuard(Some(child));
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while child
-            .0
-            .as_mut()
-            .expect("child exists")
-            .try_wait()
-            .expect("child status")
-            .is_none()
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{case} child timed out"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let output = child
-            .0
-            .take()
-            .expect("child exists")
-            .wait_with_output()
-            .expect("child output");
-        assert!(
-            output.status.success(),
-            "{case}: {:?}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("SIGNAL_PANIC_CHILD_OK"),
-            "{case}: child must execute its assertions"
-        );
+    for case in [
+        "combined",
+        "opaque",
+        "owner_loss",
+        "unsubmitted",
+        "waiter_tls",
+    ] {
+        crate::test_subprocess::run_case(CHILD_FIXTURE, case);
     }
 }

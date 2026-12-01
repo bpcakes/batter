@@ -31,7 +31,11 @@ impl ChildRun {
     }
 
     pub fn run_with_policy(scenario: &str, policy: WaitPolicy) -> Self {
-        let mut child = FixtureChild::spawn(scenario).unwrap();
+        Self::run_test_case(launch::CHILD_FIXTURE, scenario, policy)
+    }
+
+    pub fn run_test_case(test: &str, scenario: &str, policy: WaitPolicy) -> Self {
+        let mut child = FixtureChild::spawn_with_args(scenario, &launch::child_args(test)).unwrap();
         let limit = child.resolve_deadline(policy);
         child.wait(limit).unwrap()
     }
@@ -80,10 +84,10 @@ struct FixtureChild {
 }
 
 impl FixtureChild {
-    fn spawn(scenario: &str) -> io::Result<Self> {
+    fn spawn_with_args(scenario: &str, args: &[&str]) -> io::Result<Self> {
         let (input, parent_pipe) = io::pipe()?;
         let mut command = Command::new(std::env::current_exe()?);
-        command.args(launch::CHILD_ARGS).stdin(input);
+        command.args(args).stdin(input);
         let mut child = Self::spawn_command(scenario, command, Some(parent_pipe))?;
         writeln!(
             child.parent_pipe.as_mut().unwrap(),

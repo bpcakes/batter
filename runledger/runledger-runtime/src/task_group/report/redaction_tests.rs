@@ -2,12 +2,27 @@ use super::record_result;
 use crate::shutdown::ShutdownSignal;
 use crate::test_logs::{LogBuffer, SentinelPayload, panicked_join_error};
 
+const CHILD_FIXTURE: &str = "task_group::report::redaction_tests::join_log_child_fixture";
+
+#[test]
+fn supervised_loop_join_logs_identity_without_payloads() {
+    // Isolate the callsite's first registration under this test's subscriber.
+    crate::test_subprocess::run_case(CHILD_FIXTURE, "join");
+}
+
 #[tokio::test]
-async fn supervised_loop_join_logs_identity_without_payloads() {
+async fn join_log_child_fixture() {
+    let Some(case) = crate::test_subprocess::child_scenario(CHILD_FIXTURE) else {
+        return;
+    };
+    assert_eq!(case, "join");
     let mut errors = Vec::new();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
     for payload in SentinelPayload::ALL {
         errors.push(panicked_join_error(payload).await);
     }
+    std::panic::set_hook(hook);
     let cancelled = tokio::spawn(std::future::pending::<()>());
     cancelled.abort();
     errors.push(cancelled.await.expect_err("task was aborted"));
@@ -46,4 +61,5 @@ async fn supervised_loop_join_logs_identity_without_payloads() {
         }
         assert!(records[0].result.is_err(), "join evidence remains retained");
     }
+    crate::test_subprocess::completed();
 }

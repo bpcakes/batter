@@ -303,6 +303,12 @@ impl Supervisor {
         self.coordinator.shutdown_handle()
     }
 
+    /// Bind the owner clock at synchronous launch, before exposing shutdown control.
+    pub(crate) fn owned_shutdown_handle(&self) -> ShutdownHandle {
+        self.coordinator.shared.bind_driver_timer();
+        self.handle()
+    }
+
     /// Clone read-only readiness and lifecycle status.
     pub fn status(&self) -> LifecycleStatus {
         self.handle().status()
@@ -508,6 +514,12 @@ impl Supervisor {
     /// or unjoined direct task causes conservative skipping of resource finalizers
     /// (not false success).
     ///
+    /// Keep the first-poll Tokio runtime with time enabled alive and driving its timer through
+    /// drain, cancellation, reap and managed observation, including when polling
+    /// the driver elsewhere. A current-thread runtime needs an active `block_on`.
+    /// Then drive all finalizers in one time domain for their total [`CleanupBudget`].
+    /// [`Self::start`] keeps the whole protocol on its launch runtime.
+    ///
     /// Construction takes ownership immediately, while factories and readiness
     /// remain inert until polling. Dropping even a never-polled driver signals
     /// drain and cancellation. Once polled, JoinSet also requests abortion, but
@@ -551,6 +563,8 @@ impl Supervisor {
     /// Drive the caller-owned shutdown protocol without approving application
     /// readiness.
     ///
+    /// As for [`Self::run_until`], keep the first-poll Tokio runtime with time enabled
+    /// alive and driven through reap and managed observation, then run cleanup in one time domain.
     /// This exceptional path keeps admission Starting while the returned
     /// [`UnapprovedDriver`] is polled. Prefer [`Self::run_until`] unless a separate
     /// policy stage deliberately withholds approval. The outer typestate remains
@@ -611,16 +625,9 @@ impl Supervisor {
         // work and cleanup are destroyed (and recorded) first.
         let mut terminal = crate::telemetry::record::ShutdownTerminal::new();
         let (report, coordinator) = self.drive(shutdown, &mut terminal).await;
-        // The drive future and its owned shutdown future are now destroyed.
-        // Record before returning the report, after Stopped was published.
-        // Native settlement may have tightened the clock after drain began;
-        // the disabled shim leaves this supplier unevaluated.
-        terminal.finish(&report, || {
-            coordinator
-                .shared
-                .stop_started()
-                .expect("completed shutdown follows drain")
-        });
+        // Sample the final stop clock after Stopped and drive destruction.
+        // The disabled metrics shim leaves the supplier unevaluated.
+        terminal.finish(&report, || coordinator.shared.shutdown_duration());
         report
     }
 
@@ -632,7 +639,7 @@ impl Supervisor {
     where
         F: Future<Output = ()>,
     {
-        let decided = self.start_driver();
+        let (decided, mut timer) = self.start_driver();
         let mut tasks = TaskSet::default();
         let mut managed = Vec::new();
         for registration in self.managed.drain(..) {
@@ -655,14 +662,23 @@ impl Supervisor {
         tracing::info!(target: "batter", "shutdown drain started");
         terminal.draining(cause);
         tasks
-            .drain_phase(&mut self.queued, &self.coordinator, drain, &managed)
+            .drain_phase(
+                &mut self.queued,
+                &self.coordinator,
+                timer.elapsed(&self.coordinator.shared, drain),
+                &managed,
+            )
             .await;
         let forced_cancellation = tasks.unfinished(&self.coordinator);
         // Forced cancellation also closes support admission, so a boundary that
         // was never reached cannot keep support work running past this point.
         self.coordinator.shared.force_cancel();
         tasks
-            .collect_until(&mut self.queued, &self.coordinator, cancel)
+            .collect_until(
+                &mut self.queued,
+                &self.coordinator,
+                timer.elapsed(&self.coordinator.shared, cancel),
+            )
             .await;
         // No new descendants can arrive after forced cancellation. Transfer all
         // already admitted queue entries into the owned JoinSet before abort.
@@ -675,11 +691,15 @@ impl Supervisor {
         let abort_requested = tasks.abort_unfinished();
         if !tasks.is_empty() {
             tasks
-                .collect_until(&mut self.queued, &self.coordinator, reap)
+                .collect_until(
+                    &mut self.queued,
+                    &self.coordinator,
+                    timer.elapsed(&self.coordinator.shared, reap),
+                )
                 .await;
         }
         let summary = tasks.finish();
-        let managed_records = managed::freeze(managed, &self.coordinator, reap).await;
+        let managed_records = managed::freeze(managed, &self.coordinator, &mut timer, reap).await;
         // Every runner has now been joined, destroyed or explicitly left
         // unjoined. Reading the retained history here needs no second join, and
         // the observed unjoined names mark a snapshot incomplete even when its
@@ -725,13 +745,13 @@ impl Supervisor {
     /// configuration failure: its admission closes before the driver counts as
     /// started, so it can never publish `Ready`, and its shutdown cause is
     /// [`ShutdownCause::EmptySupervisor`].
-    fn start_driver(&self) -> Option<ShutdownCause> {
+    fn start_driver(&self) -> (Option<ShutdownCause>, state::PhaseTimer) {
         let empty = self.managed.is_empty() && self.components.is_empty() && self.process.is_none();
         if empty {
             self.coordinator.shared.request();
         }
-        self.coordinator.shared.start_driver();
-        empty.then_some(ShutdownCause::EmptySupervisor)
+        let timer = self.coordinator.shared.start_driver();
+        (empty.then_some(ShutdownCause::EmptySupervisor), timer)
     }
 
     /// Select the shutdown cause, unless [`Self::start_driver`] already decided

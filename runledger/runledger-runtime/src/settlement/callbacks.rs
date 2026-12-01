@@ -430,14 +430,13 @@ struct PriorHistory {
 impl CallbackHistory {
     pub(super) fn record_callback(
         &mut self,
-        stopping: bool,
-        now: Instant,
+        prior_at: Option<Instant>,
         failure: RuntimeCallbackFailure,
     ) {
-        if stopping {
-            self.during_stop.push(failure);
+        if let Some(at) = prior_at {
+            self.prior.callbacks.push(at, PriorCallback::new(failure));
         } else {
-            self.prior.callbacks.push(now, PriorCallback::new(failure));
+            self.during_stop.push(failure);
         }
     }
 

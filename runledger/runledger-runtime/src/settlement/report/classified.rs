@@ -155,9 +155,10 @@ impl RuntimeUnsettled {
 /// outcome. This type is neither `Clone` nor `Copy`. An application cleanup
 /// adapter must require and consume the permit. When issued through
 /// [`crate::low_level::classify_assuming_owned_callbacks`], its validity relies
-/// on that caller-verified callback-ownership obligation rather than
-/// conservative runtime proof alone; the permit never identifies a pool, proves
-/// other runtimes stopped, or prevents direct calls to external resources.
+/// on callback ownership and the cutoff observed at classification. An
+/// enclosing owner must supply its final cutoff before classifying, or retain
+/// the interruption evidence and reconcile it again before releasing shared
+/// dependencies. The permit itself cannot observe later peer stops.
 ///
 /// ```compile_fail
 /// use runledger_runtime::RuntimeShutdownCleanupPermit;

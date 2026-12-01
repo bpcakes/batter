@@ -541,8 +541,9 @@ impl Supervisor {
     /// A bounded pair of tasks drives and observes the coordinator. The monitor
     /// intentionally survives handle drop so it can retain coordinator panic and
     /// successful cleanup reports. Runtime/process termination cannot be shielded.
+    /// The coordinator requires the launch runtime’s time driver before opening admission.
     pub fn start(self) -> RunningSupervisor {
-        let handle = self.handle();
+        let handle = self.owned_shutdown_handle();
         let (approval, driver) = self.into_unapproved_driver(pending());
         // Ordinary start approves before the coordinator can poll. Otherwise a
         // fast component can acknowledge initialization and still observe the
@@ -557,8 +558,9 @@ impl Supervisor {
     /// Consume [`UnapprovedSupervisor::approve_readiness`] after the additional
     /// checks pass. Dropping the owner requests shutdown; a late approval cannot
     /// reverse drain.
+    /// The coordinator requires the launch runtime’s time driver before opening admission.
     pub fn start_unapproved(self) -> UnapprovedSupervisor {
-        let handle = self.handle();
+        let handle = self.owned_shutdown_handle();
         let (approval, driver) = self.into_unapproved_driver(pending());
         UnapprovedSupervisor {
             running: spawn_owned_driver(handle, driver),

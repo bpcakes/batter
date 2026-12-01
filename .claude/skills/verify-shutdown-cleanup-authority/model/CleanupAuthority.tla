@@ -57,7 +57,7 @@ VARIABLES
   dPc, dStarted, dRet, dAck, unexpected, disp,
 
   \* core/managed.rs wrapper task (the direct task the supervisor joins)
-  wPc, wOut,
+  wPc, wOut, supportTask,
 
   \* core/lifecycle.rs coordinator
   cPc, checking, toSnap, forcedCancellation, abortRequested, rec, frozenAt, cleanup, outcome,
@@ -65,22 +65,24 @@ VARIABLES
   \* ground truth the code cannot see; used only by the rules
   trueStop,      \* earliest instant at which any stop began anywhere in the process
   allIntr,       \* every instant at which a callback of the component was interrupted
+  postRequest,   \* callbacks interrupted while their native request already existed
   supportEarly,  \* support admission was closed during drain, not by forced cancellation
   reportsHonest  \* no runtime report so far ignored an interruption it had to count
 
 vars == <<now, policy, clock, latestPrior, failed, supportClosed,
           nStarted, nEnclosing, nCause, prior, stopFail, nPc, nDisp, nQuality,
-          dPc, dStarted, dRet, dAck, unexpected, disp, wPc, wOut,
+          dPc, dStarted, dRet, dAck, unexpected, disp, wPc, wOut, supportTask,
           cPc, checking, toSnap, forcedCancellation, abortRequested, rec, frozenAt, cleanup, outcome,
-          trueStop, allIntr, supportEarly, reportsHonest>>
+          trueStop, allIntr, postRequest, supportEarly, reportsHonest>>
 
 coreVars == <<clock, latestPrior, failed, supportClosed>>
 nativeVars == <<policy, nStarted, nEnclosing, nCause, prior, stopFail, nPc,
                 nDisp, nQuality>>
 driveVars == <<dPc, dStarted, dRet, dAck, unexpected, disp>>
-wrapperVars == <<wPc, wOut>>
+wrapperVars == <<wPc, wOut, supportTask>>
 coordVars == <<cPc, checking, toSnap, forcedCancellation, abortRequested, rec, frozenAt, cleanup, outcome>>
-ghostVars == <<trueStop, allIntr, supportEarly, reportsHonest>>
+interruptionFacts == <<allIntr, postRequest>>
+ghostVars == <<trueStop, interruptionFacts, supportEarly, reportsHonest>>
 
 -----------------------------------------------------------------------------
 (* core/managed/report.rs ManagedDisposition *)
@@ -103,6 +105,10 @@ AllowsCleanup(d) == d.kind \in {"Clean", "Permitted", "FailedPermitted"}
 \* ManagedDisposition::stopped_cooperatively
 StoppedCooperatively(d) == d.kind \in {"Clean", "Permitted", "Skipped"}
 
+\* ManagedOutcome::clean_stop_disposition after initialization and settlement.
+CleanManagedStop(unexpectedExit, disposition) ==
+  (~unexpectedExit \/ Mutation = "unexpected_exit_as_success") /\ StoppedCooperatively(disposition)
+
 \* native/settlement/report.rs permits_cleanup_under and failure(), then
 \* adapter NativeReport::disposition.  "Permitted" and "Skipped" are the two
 \* ...AfterEarlierInterruptions variants; "FailedPermitted" is FailedWithCleanupPermitted.
@@ -114,7 +120,8 @@ NativeDisposition(chosenPolicy, priorSet, stopTime, quality, cause) ==
                       \/ Mutation = "conservative_permits_prior"
       permits == quality # "unsettled" /\ ~stopTime /\ policyAllows
       \* no failure other than EarlierCallbackInterruptions
-      onlyEarlier == quality = "clean" /\ cause = "Requested" /\ ~stopTime
+      onlyEarlier == (quality = "clean" \/ Mutation = "joined_failure_as_clean")
+                     /\ cause = "Requested" /\ ~stopTime
   IN IF permits
      THEN IF onlyEarlier
           THEN (IF hasPrior THEN [kind |-> "Permitted", latest |-> latest] ELSE CleanDisp)
@@ -145,6 +152,7 @@ Init ==
   /\ disp = [m \in Components |-> UnsettledDisp]
   /\ wPc = [m \in Components |-> "waiting"]
   /\ wOut = [m \in Components |-> "none"]
+  /\ supportTask = "unsampled"
   /\ cPc = "running" /\ checking = FALSE /\ toSnap = {}
   /\ forcedCancellation = FALSE /\ abortRequested = FALSE
   /\ rec = [m \in Components |-> [fin |-> FALSE, disp |-> UnsettledDisp, unexpected |-> FALSE]]
@@ -152,6 +160,7 @@ Init ==
   /\ cleanup = "pending" /\ outcome = "pending"
   /\ trueStop = Never
   /\ allIntr = [m \in Components |-> {}]
+  /\ postRequest = {}
   /\ supportEarly = FALSE /\ reportsHonest = TRUE
 
 -----------------------------------------------------------------------------
@@ -176,12 +185,13 @@ Tick ==
 (* native: runledger-runtime *)
 
 \* native/settlement.rs TaskRegistry::record_callback and the best-effort abort
-\* branch of collect: ShutdownSignal::sample_stopping_at reads the instant and
+\* branch of collect: ShutdownSignal::historical_timestamp samples the instant and
 \* the stopping phase at one point under the shutdown mutex.
 CallbackInterrupted(m) ==
   /\ cPc # "stopped" /\ nPc[m] = "running"
   /\ allIntr' = [allIntr EXCEPT ![m] = @ \cup {now}]
-  /\ IF nStarted[m] # Never
+  /\ postRequest' = IF nStarted[m] # Never THEN postRequest \cup {m} ELSE postRequest
+  /\ IF nStarted[m] # Never /\ Mutation # "native_stop_as_prior"
      THEN stopFail' = [stopFail EXCEPT ![m] = TRUE] /\ UNCHANGED prior
      ELSE prior' = [prior EXCEPT ![m] = @ \cup {now}] /\ UNCHANGED stopFail
   /\ UNCHANGED <<now, coreVars, policy, nStarted, nEnclosing, nCause, nPc,
@@ -197,7 +207,7 @@ NativeStopsOnItsOwn(m, cause) ==
   /\ nCause' = [nCause EXCEPT ![m] = cause]
   /\ trueStop' = Min(trueStop, now)
   /\ UNCHANGED <<now, coreVars, policy, nEnclosing, prior, stopFail, nPc,
-                 nDisp, nQuality, driveVars, wrapperVars, coordVars, allIntr,
+                 nDisp, nQuality, driveVars, wrapperVars, coordVars, interruptionFacts,
                  supportEarly, reportsHonest>>
 
 Historical(instants, cutoff) ==
@@ -232,7 +242,7 @@ NativeClassifies(m, quality, chosenPolicy) ==
      IN /\ nDisp' = [nDisp EXCEPT ![m] = reported]
         /\ reportsHonest' =
              (reportsHonest /\ (reported.kind # "Unsettled" =>
-                              (~stopFail[m] /\ \A t \in allIntr[m] : t < nEnclosing[m])))
+                              (m \notin postRequest /\ \A t \in allIntr[m] : t < nEnclosing[m])))
   /\ policy' = [policy EXCEPT ![m] = chosenPolicy]
   /\ nQuality' = [nQuality EXCEPT ![m] = quality]
   /\ nPc' = [nPc EXCEPT ![m] = "reported"]
@@ -241,7 +251,7 @@ NativeClassifies(m, quality, chosenPolicy) ==
   /\ nEnclosing' = [nEnclosing EXCEPT ![m] = Never]
   /\ nCause' = [nCause EXCEPT ![m] = "None"]
   /\ UNCHANGED <<now, coreVars, nStarted, driveVars, wrapperVars, coordVars,
-                 trueStop, allIntr, supportEarly>>
+                 trueStop, interruptionFacts, supportEarly>>
 
 -----------------------------------------------------------------------------
 (* core/managed/drive.rs drive() *)
@@ -265,7 +275,7 @@ DriveRequestsDrain(m) ==
   /\ dStarted' = [dStarted EXCEPT ![m] = clock']
   /\ dPc' = [dPc EXCEPT ![m] = "stop"]
   /\ UNCHANGED <<now, latestPrior, supportClosed, nativeVars, dRet, dAck, unexpected,
-                 disp, wrapperVars, coordVars, allIntr, supportEarly, reportsHonest>>
+                 disp, wrapperVars, coordVars, interruptionFacts, supportEarly, reportsHonest>>
 
 \* propagate_stop calls the adapter's stop closure:
 \* SupervisorShutdown::request_shutdown_since -> ShutdownSignal::request_enclosing_since
@@ -292,7 +302,7 @@ DrivePublishesNativeClock(m) ==
   /\ dRet' = [dRet EXCEPT ![m] = Never]
   /\ dPc' = [dPc EXCEPT ![m] = "settle"]
   /\ UNCHANGED <<now, latestPrior, supportClosed, nativeVars, unexpected, disp,
-                 wrapperVars, coordVars, allIntr, supportEarly, reportsHonest>>
+                 wrapperVars, coordVars, interruptionFacts, supportEarly, reportsHonest>>
 
 \* settle_with_clock, second branch: Shared::stop_before saw an earlier clock
 \* while native settlement was still pending
@@ -304,9 +314,9 @@ DriveSeesEarlierClock(m) ==
   /\ UNCHANGED <<now, coreVars, nativeVars, dRet, dAck, unexpected, disp,
                  wrapperVars, coordVars, ghostVars>>
 
-\* record_settlement, Shared::record_managed_prior_interruption (with
+\* record_settlement, Shared::record_managed_exit (with
 \* StopClock::record_prior_interruption), `publication.send_replace(outcome)`
-\* and the monitor task's `finished = true`.  The clock is always started
+\* and the monitor task's publication of the finished exit and admission decision.  The clock is always started
 \* here: this drive already called `shared.request()`.
 \* Merged: the native report cannot change once it exists; a clock tightening
 \* that falls between these steps sets `failed` exactly as one that falls before
@@ -314,14 +324,15 @@ DriveSeesEarlierClock(m) ==
 DriveFinishes(m) ==
   /\ cPc # "stopped" /\ dPc[m] = "settle" /\ nPc[m] = "reported"
   /\ disp' = [disp EXCEPT ![m] = nDisp[m]]
-  /\ IF nDisp[m].latest = NoInstant
-     THEN UNCHANGED <<latestPrior, failed>>
-     ELSE /\ latestPrior' = Max(latestPrior, nDisp[m].latest)
-          /\ failed' = (failed \/ latestPrior' >= clock)
+  /\ LET remember == nDisp[m].latest # NoInstant /\ Mutation # "no_record_prior"
+         uncooperative == ~CleanManagedStop(unexpected[m], nDisp[m])
+     IN /\ latestPrior' = IF remember THEN Max(latestPrior, nDisp[m].latest) ELSE latestPrior
+        /\ failed' = (failed \/ (remember /\ latestPrior' >= clock)
+                             \/ (uncooperative /\ Mutation # "wait_for_wrapper_join"))
   /\ dAck' = [dAck EXCEPT ![m] = Never]
   /\ dPc' = [dPc EXCEPT ![m] = "finished"]
   /\ UNCHANGED <<now, clock, supportClosed, nativeVars, dStarted, dRet, unexpected,
-                 wrapperVars, coordVars, trueStop, allIntr, supportEarly, reportsHonest>>
+                 wrapperVars, coordVars, trueStop, interruptionFacts, supportEarly, reportsHonest>>
 
 -----------------------------------------------------------------------------
 (* core/managed.rs wrapper task, core/managed/report.rs ManagedObserver *)
@@ -331,18 +342,33 @@ DriveFinishes(m) ==
 SnapshotAllowsCleanup(m) ==
   dPc[m] = "finished" /\ AllowsCleanup(Reconcile(disp[m], clock))
 
-\* `waiter.wait().await`, then ManagedOutcome::clean_stop_disposition decides
-\* the wrapper's TaskOutcome; the coordinator joins it in TaskSet::record_exit,
-\* where a failed wrapper calls Shared::fail_task.
-\* Merged: nothing is enabled by a wrapper that returned but is not yet joined.
+\* The wrapper computes its outcome when the task returns. A finished task
+\* can still have an uncollected JoinSet result, including at the reap boundary.
 WrapperReturns(m) ==
-  /\ cPc # "stopped" /\ wPc[m] = "waiting" /\ dPc[m] = "finished"
-  /\ LET stopped == ~unexpected[m] /\ StoppedCooperatively(Reconcile(disp[m], clock))
-     IN /\ wOut' = [wOut EXCEPT ![m] = IF stopped THEN "stopped" ELSE "failed"]
-        /\ failed' = (failed \/ ~stopped)
-  /\ wPc' = [wPc EXCEPT ![m] = "returned"]
+  /\ cPc \in {"running", "draining", "cancel", "reap"}
+  /\ wPc[m] = "waiting" /\ dPc[m] = "finished"
+  /\ LET disposition == Reconcile(disp[m], clock)
+         stopped == CleanManagedStop(unexpected[m], disposition)
+                    /\ ~(Mutation = "wrapper_rejects_prior" /\ disposition.kind \in {"Permitted", "Skipped"})
+     IN wOut' = [wOut EXCEPT ![m] = IF stopped THEN "stopped" ELSE "failed"]
+  /\ wPc' = [wPc EXCEPT ![m] = "finished"]
+  /\ UNCHANGED <<now, coreVars, nativeVars, driveVars, supportTask, coordVars, ghostVars>>
+
+\* When an abort wins the race against normal completion, Tokio finishes the
+\* task with a cancelled join. The coordinator still has to collect that join.
+WrapperCancelled(m) ==
+  /\ cPc = "reap" /\ wPc[m] = "waiting"
+  /\ wPc' = [wPc EXCEPT ![m] = "finished"]
+  /\ wOut' = [wOut EXCEPT ![m] = "aborted"]
+  /\ UNCHANGED <<now, coreVars, nativeVars, driveVars, supportTask, coordVars, ghostVars>>
+
+WrapperJoinObserved(m) ==
+  /\ cPc \in {"running", "draining", "cancel", "reap"} /\ ~checking
+  /\ wPc[m] = "finished"
+  /\ wPc' = [wPc EXCEPT ![m] = "joined"]
+  /\ failed' = (failed \/ wOut[m] # "stopped")
   /\ UNCHANGED <<now, clock, latestPrior, supportClosed, nativeVars, driveVars,
-                 coordVars, ghostVars>>
+                 wOut, supportTask, coordVars, ghostVars>>
 
 -----------------------------------------------------------------------------
 (* core/lifecycle.rs coordinator, core/lifecycle/tasks.rs *)
@@ -352,7 +378,7 @@ ShutdownRequested ==
   /\ cPc = "running" /\ clock = Never
   /\ CoreRequestSince(now)
   /\ UNCHANGED <<now, latestPrior, supportClosed, nativeVars, driveVars, wrapperVars,
-                 coordVars, allIntr, supportEarly, reportsHonest>>
+                 coordVars, interruptionFacts, supportEarly, reportsHonest>>
 
 \* wait_for_shutdown sees the drain token, then `self.coordinator.shared.request()`
 CoordinatorStartsDrain ==
@@ -361,7 +387,7 @@ CoordinatorStartsDrain ==
   /\ cPc' = "draining"
   /\ UNCHANGED <<now, latestPrior, supportClosed, nativeVars, driveVars, wrapperVars,
                  checking, toSnap, forcedCancellation, abortRequested, rec, frozenAt, cleanup,
-                 outcome, allIntr, supportEarly, reportsHonest>>
+                 outcome, interruptionFacts, supportEarly, reportsHonest>>
 
 \* drain_phase hook: `tasks.ordinary_work_settled(coordinator)` holds (every
 \* managed wrapper has been joined), so the hook starts reading every managed
@@ -369,7 +395,7 @@ CoordinatorStartsDrain ==
 SupportCheckBegins ==
   /\ cPc = "draining" /\ ~checking /\ ~supportClosed
   /\ \/ Mutation = "support_without_settled_work"
-     \/ \A m \in Components : wPc[m] = "returned"
+     \/ \A m \in Components : wPc[m] = "joined" \/ (wPc[m] = "finished" /\ Mutation = "support_uses_finished")
   /\ checking' = TRUE
   /\ toSnap' = Components
   /\ UNCHANGED <<now, coreVars, nativeVars, driveVars, wrapperVars, cPc,
@@ -388,32 +414,59 @@ SupportCheckReads(m) ==
           /\ UNCHANGED <<supportClosed, supportEarly>>
   /\ UNCHANGED <<now, clock, latestPrior, failed, nativeVars, driveVars, wrapperVars,
                  cPc, forcedCancellation, abortRequested, rec, frozenAt, cleanup, outcome,
-                 trueStop, allIntr, reportsHonest>>
+                 trueStop, interruptionFacts, reportsHonest>>
 
-\* end of drain_phase (nothing pending, or the drain allowance elapsed):
-\* `tasks.unfinished`, then Shared::force_cancel.  A support component that is
-\* registered and still open counts as unfinished.
-DrainPhaseEnds(supportRegistered) ==
+\* A cooperative support task waits for close_support (or forced cancellation).
+\* Registration, completion and collection have no effect on earlier modeled
+\* decisions: ordinary_work_settled excludes support. Choose their observation
+\* at the first read that depends on them, TaskSet::unfinished at drain expiry.
+DrainPhaseEnds(observedSupport) ==
   /\ cPc = "draining" /\ ~checking
+  /\ observedSupport \in (IF supportClosed THEN {"absent", "running", "finished", "joined"}
+                         ELSE {"absent", "running"})
+  /\ supportTask' = observedSupport
   /\ forcedCancellation' = ((\E m \in Components : wPc[m] = "waiting")
-                            \/ (supportRegistered /\ ~supportClosed))
+                            \/ (observedSupport = "running"
+                                /\ (Mutation # "closed_support_is_finished" \/ ~supportClosed)))
   /\ supportClosed' = TRUE
   /\ cPc' = "cancel"
-  /\ UNCHANGED <<now, clock, latestPrior, failed, nativeVars, driveVars, wrapperVars,
+  /\ UNCHANGED <<now, clock, latestPrior, failed, nativeVars, driveVars, wPc, wOut,
                  checking, toSnap, abortRequested, rec, frozenAt, cleanup, outcome, ghostVars>>
 
-\* end of the cancel allowance: collect_ready, TaskSet::abort_unfinished, the
-\* abort-reap wait, TaskSet::finish, and the waits at the head of
-\* managed::freeze (each returns when its observer finished or the reap
-\* allowance elapsed)
+SupportReturns ==
+  /\ cPc \in {"cancel", "reap"} /\ supportTask = "running"
+  /\ supportTask' = "finished"
+  /\ UNCHANGED <<now, coreVars, nativeVars, driveVars, wPc, wOut, coordVars, ghostVars>>
+
+SupportCancelled ==
+  /\ cPc = "reap" /\ supportTask = "running"
+  /\ supportTask' = "cancelled"
+  /\ UNCHANGED <<now, coreVars, nativeVars, driveVars, wPc, wOut, coordVars, ghostVars>>
+
+SupportJoinObserved ==
+  /\ cPc \in {"cancel", "reap"} /\ supportTask \in {"finished", "cancelled"}
+  /\ supportTask' = IF supportTask = "finished" THEN "joined" ELSE "joined_aborted"
+  /\ UNCHANGED <<now, coreVars, nativeVars, driveVars, wPc, wOut, coordVars, ghostVars>>
+
+\* abort_unfinished checks is_finished, not membership in the JoinSet.
+\* A request can still lose to a normal exit during reap.
 UnfinishedWrappersAborted ==
   /\ cPc = "cancel"
-  /\ abortRequested' = (\E m \in Components : wPc[m] = "waiting")
-  /\ wPc' = [m \in Components |-> IF wPc[m] = "waiting" THEN "aborted" ELSE wPc[m]]
+  /\ abortRequested' = ((\E m \in Components : wPc[m] = "waiting") \/ supportTask = "running")
+  /\ cPc' = "reap"
+  /\ UNCHANGED <<now, coreVars, nativeVars, driveVars, wrapperVars, checking, toSnap,
+                 forcedCancellation, rec, frozenAt, cleanup, outcome, ghostVars>>
+
+DirectTasksFrozen ==
+  /\ cPc = "reap"
   /\ toSnap' = Components
   /\ cPc' = "freeze"
-  /\ UNCHANGED <<now, coreVars, nativeVars, driveVars, wOut, checking,
-                 forcedCancellation, rec, frozenAt, cleanup, outcome, ghostVars>>
+  /\ UNCHANGED <<now, coreVars, nativeVars, driveVars, wrapperVars, checking,
+                 forcedCancellation, abortRequested, rec, frozenAt, cleanup, outcome, ghostVars>>
+
+AllDirectJoinsObserved ==
+  /\ \A m \in Components : wPc[m] = "joined"
+  /\ supportTask \in {"absent", "joined", "joined_aborted"}
 
 \* freeze_records captures one raw completion from its watch channel.
 FreezeCaptures(m) ==
@@ -444,10 +497,10 @@ FreezeReconciles ==
 \* Requested here: wait_for_shutdown prefers the drain token, and a wrapper
 \* cannot exit before its drive requested drain.
 Classify(cleanupResult) ==
-  IF abortRequested \/ \E m \in Components : wOut[m] # "stopped"
+  IF abortRequested \/ ~AllDirectJoinsObserved \/ \E m \in Components : wOut[m] # "stopped"
   THEN "Failed"
   ELSE IF \E m \in Components :
-            ~(rec[m].fin /\ ~rec[m].unexpected /\ StoppedCooperatively(rec[m].disp))
+            ~(rec[m].fin /\ CleanManagedStop(rec[m].unexpected, rec[m].disp))
   THEN "Failed"
   ELSE LET earlier == {m \in Components : rec[m].disp.kind \in {"Permitted", "Skipped"}}
            anySkipped == \E m \in Components : rec[m].disp.kind = "Skipped"
@@ -464,6 +517,9 @@ FinalizersDecided(finalizersSucceed) ==
   /\ cPc = "frozen"
   /\ LET unsafeExit ==
            \/ abortRequested /\ Mutation # "cleanup_ignores_abort"
+           \/ ~AllDirectJoinsObserved /\ Mutation # "cleanup_ignores_unjoined"
+           \/ supportTask = "joined_aborted"
+           \/ \E m \in Components : wPc[m] = "joined" /\ wOut[m] = "aborted"
            \/ \E m \in Components : ~(rec[m].fin /\ AllowsCleanup(rec[m].disp))
          result == IF unsafeExit THEN "skipped"
                    ELSE IF finalizersSucceed THEN "succeeded" ELSE "failed"
@@ -482,7 +538,11 @@ Next ==
   \/ ShutdownRequested
   \/ CoordinatorStartsDrain
   \/ SupportCheckBegins
-  \/ \E supportRegistered \in BOOLEAN : DrainPhaseEnds(supportRegistered)
+  \/ \E support \in {"absent", "running", "finished", "joined"} : DrainPhaseEnds(support)
+  \/ SupportReturns
+  \/ SupportCancelled
+  \/ SupportJoinObserved
+  \/ DirectTasksFrozen
   \/ UnfinishedWrappersAborted
   \/ FreezeReconciles
   \/ \E ok \in BOOLEAN : FinalizersDecided(ok)
@@ -499,6 +559,8 @@ Next ==
        \/ DriveSeesEarlierClock(m)
        \/ DriveFinishes(m)
        \/ WrapperReturns(m)
+       \/ WrapperCancelled(m)
+       \/ WrapperJoinObserved(m)
        \/ SupportCheckReads(m)
        \/ FreezeCaptures(m)
   \/ Done
@@ -535,27 +597,32 @@ FinalizersRunOnlyWhenProvenStopped ==
 \* A late native settlement cannot discharge the coordinator's independent
 \* obligation to observe every direct wrapper without requesting its abort.
 FinalizersRequireObservedWrappers ==
-  FinalizersRan => \A m \in Components : wPc[m] = "returned"
+  FinalizersRan => (~abortRequested /\ AllDirectJoinsObserved)
+
+SupportNeedsCancellation ==
+  (cPc = "cancel" /\ supportTask = "running") => forcedCancellation
 
 \* Support-through-drain work is stopped during drain only when every managed
 \* runtime is proven stopped.
 SupportStopsEarlyOnlyWhenProvenStopped ==
-  supportEarly => \A m \in Components : ProvenStopped(m)
+  supportEarly => \A m \in Components : wPc[m] = "joined" /\ ProvenStopped(m)
 
-\* The outcome an application matches on says what really happened.
+\* Derive the application outcome from observed direct joins, the native exit
+\* and interruption events, and the finalizer result, independently of rec/nDisp.
+ExpectedOutcome ==
+  IF abortRequested \/ ~AllDirectJoinsObserved \/ supportTask = "joined_aborted"
+     \/ \E m \in Components : unexpected[m]
+            \/ nPc[m] # "reported" \/ nQuality[m] # "clean" \/ OverlapsStop(m)
+  THEN "Failed"
+  ELSE IF \A m \in Components : allIntr[m] = {}
+  THEN IF cleanup = "succeeded" THEN "Clean" ELSE "Failed"
+  ELSE IF forcedCancellation THEN "Failed"
+  ELSE IF \E m \in Components : policy[m] = "Conservative" /\ allIntr[m] # {}
+  THEN IF cleanup = "skipped" THEN "Skipped" ELSE "Failed"
+  ELSE IF cleanup = "succeeded" THEN "CleanedUp" ELSE "Failed"
+
 OutcomeMatchesWhatHappened ==
-  /\ outcome = "Clean" =>
-       /\ cleanup = "succeeded"
-       /\ \A m \in Components : allIntr[m] = {} /\ ProvenStopped(m)
-  /\ outcome = "CleanedUp" =>
-       /\ cleanup = "succeeded" /\ ~forcedCancellation
-       /\ \A m \in Components : ProvenStopped(m)
-       /\ \E m \in Components : allIntr[m] # {}
-  /\ outcome = "Skipped" =>
-       /\ cleanup = "skipped" /\ ~forcedCancellation
-       /\ \A m \in Components :
-            nPc[m] = "reported" /\ nQuality[m] = "clean" /\ ~OverlapsStop(m)
-       /\ \E m \in Components : policy[m] = "Conservative" /\ allIntr[m] # {}
+  outcome = "pending" \/ outcome = ExpectedOutcome
 
 \* A runtime's own report permits cleanup, or blames only earlier interruptions,
 \* only when none of its callbacks was interrupted after it began stopping or at
@@ -564,8 +631,15 @@ RuntimeReportHonorsEnclosingClock == reportsHonest
 
 \* Once a settled runtime's interruption is known to overlap the stop, no new
 \* process-scope or ordinary periodic work is admitted.
+\* Admission::check for an active ProcessScope with an open queue and capacity.
+\* Forced cancellation closes all admission independently of the failure gate.
+ActiveDescendantAdmitted ==
+  cPc \in {"running", "draining"} /\ (~failed \/ Mutation = "admission_ignores_failure")
+
 OverlapClosesAdmission ==
-  (clock # Never /\ latestPrior # NoInstant /\ latestPrior >= clock) => failed
+  (\E m \in Components :
+     dPc[m] = "finished" /\ (m \in postRequest \/ \E t \in allIntr[m] : t >= clock))
+    => (failed /\ ~ActiveDescendantAdmitted)
 
 FrozenRecordsHonorClock ==
   \A m \in Components : rec[m].disp.latest < frozenAt
@@ -574,7 +648,7 @@ TypeOK ==
   /\ now \in 0..MaxTime
   /\ clock \in 0..Never /\ trueStop \in 0..Never
   /\ latestPrior \in NoInstant..MaxTime
-  /\ cPc \in {"running", "draining", "cancel", "freeze", "frozen", "stopped"}
+  /\ cPc \in {"running", "draining", "cancel", "reap", "freeze", "frozen", "stopped"}
   /\ cleanup \in {"pending", "succeeded", "failed", "skipped"}
   /\ outcome \in {"pending", "Clean", "CleanedUp", "Skipped", "Failed"}
   /\ trueStop <= clock

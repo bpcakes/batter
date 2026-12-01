@@ -287,8 +287,8 @@ impl TaskRegistry {
         let Some(shutdown) = &state.shutdown else {
             return;
         };
-        let (now, stopping) = shutdown.sample_stopping_at();
-        state.callbacks.record_callback(stopping, now, failure);
+        let prior_at = shutdown.historical_timestamp();
+        state.callbacks.record_callback(prior_at, failure);
     }
 
     #[cfg(test)]
@@ -553,33 +553,24 @@ impl TaskRegistry {
                     id,
                 });
             }
-            let (now, stopping) = shutdown.sample_stopping_at();
-            let record_error = match classification.disposition {
-                RuntimeTaskDisposition::OwnerCancelled => None,
-                RuntimeTaskDisposition::Observed => result.err(),
+            let record = RuntimeTaskRecord {
+                task: entry.task,
+                id,
+                abort_requested: entry.aborted,
+                error: match classification.disposition {
+                    RuntimeTaskDisposition::OwnerCancelled => None,
+                    RuntimeTaskDisposition::Observed => result.err(),
+                },
+                disposition: classification.disposition,
             };
-            if !stopping && entry.aborted && record_error.is_some() {
-                // Routine best-effort aborts must neither stop processing nor
-                // accumulate an unbounded history. They still forbid claiming
-                // that application descendants settled cooperatively.
-                state.callbacks.record_prior_abort(
-                    now,
-                    RuntimeTaskRecord {
-                        task: entry.task,
-                        id,
-                        abort_requested: entry.aborted,
-                        error: record_error,
-                        disposition: classification.disposition,
-                    },
-                );
-            } else if stopping || record_error.is_some() {
-                state.records.push(RuntimeTaskRecord {
-                    task: entry.task,
-                    id,
-                    abort_requested: entry.aborted,
-                    error: record_error,
-                    disposition: classification.disposition,
-                });
+            // Only interrupted best-effort joins need a historical timestamp.
+            if entry.aborted
+                && record.error.is_some()
+                && let Some(at) = shutdown.historical_timestamp()
+            {
+                state.callbacks.record_prior_abort(at, record);
+            } else if record.error.is_some() || shutdown.is_requested() {
+                state.records.push(record);
             }
         }
         if changed {

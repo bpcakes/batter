@@ -176,6 +176,9 @@ pub enum RuntimeError {
         #[source]
         source: tokio::runtime::TryCurrentError,
     },
+    /// The enclosing supervisor and native runtime have independently adjustable clocks.
+    #[error("enclosing and native supervisors require comparable shutdown clocks")]
+    IncompatibleShutdownClocks,
     /// The requested shutdown allowance is too large to represent as a deadline.
     /// Use a smaller [`RuntimeShutdownBudget`]. Per-task and per-loop outcomes
     /// are reported by [`RuntimeShutdownFailure`], not by this type.

@@ -1,6 +1,12 @@
 use super::*;
 use std::process::Stdio;
 
+impl FixtureChild {
+    fn spawn(scenario: &str) -> io::Result<Self> {
+        Self::spawn_with_args(scenario, launch::CHILD_ARGS)
+    }
+}
+
 fn unlaunched_child() -> FixtureChild {
     let (input, parent_pipe) = io::pipe().unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());

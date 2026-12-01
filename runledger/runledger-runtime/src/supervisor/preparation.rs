@@ -1,4 +1,5 @@
 use super::{INTENT_PROMOTER_TASK, REAPER_TASK, SCHEDULER_TASK, Supervisor, WORKER_TASK};
+use crate::shutdown::CapturedClock;
 use crate::{
     config::{IntentPromoterConfig, JobsConfig},
     observer::{JobLifecycleObserver, JobLifecycleObservers},
@@ -8,7 +9,6 @@ use crate::{
     task_group::TaskGroup,
 };
 use std::sync::Arc;
-use tokio::runtime::Handle;
 
 /// Owned, validated native configuration with no started tasks or database work.
 /// Construct with [`super::SupervisorBuilder::prepare`] and transfer it to the
@@ -32,7 +32,7 @@ use tokio::runtime::Handle;
 #[must_use = "preparation starts no work; transfer it to its owner or explicitly start it"]
 pub struct PreparedSupervisor {
     pub(super) pool: runledger_postgres::DbPool,
-    pub(super) runtime: Handle,
+    pub(super) clock: CapturedClock,
     pub(super) registry: JobRegistry,
     pub(super) config: JobsConfig,
     pub(super) observers: Vec<Arc<dyn JobLifecycleObserver>>,
@@ -59,6 +59,27 @@ impl PreparedSupervisor {
         )
     }
 
+    /// Start inside an enclosing supervisor that forwards its Tokio stop timestamps.
+    /// Both owners must share a runtime or use multithread runtimes with the system
+    /// monotonic clock. Validation precedes every native task spawn.
+    ///
+    /// ```no_run
+    /// # async fn launch(prepared: runledger_runtime::PreparedSupervisor, budget: runledger_runtime::RuntimeShutdownBudget)
+    /// # -> Result<runledger_runtime::RuntimeSettlement, runledger_runtime::RuntimeError> {
+    /// let supervisor = prepared.start_with_enclosing_clock()?;
+    /// let report = supervisor.shutdown_report(budget).await;
+    /// Ok(report.classify())
+    /// # }
+    /// ```
+    pub fn start_with_enclosing_clock(self) -> Result<Supervisor, crate::RuntimeError> {
+        let parent = tokio::runtime::Handle::try_current()
+            .map_err(|source| crate::RuntimeError::MissingTokioRuntime { source })?;
+        if !self.clock.shares_domain(&parent) {
+            return Err(crate::RuntimeError::IncompatibleShutdownClocks);
+        }
+        Ok(self.start())
+    }
+
     /// Start the selected native loops on the runtime captured during preparation.
     /// A lifecycle adapter should call this only after accepting ownership.
     /// This starts tasks immediately; the returned supervisor must be driven to
@@ -68,7 +89,7 @@ impl PreparedSupervisor {
         let initialization = self.initialization();
         let Self {
             pool,
-            runtime,
+            clock,
             config,
             observers,
             worker_enabled,
@@ -78,7 +99,8 @@ impl PreparedSupervisor {
             registry,
             intent_promoter_config,
         } = self;
-        let (mut shutdown, shutdown_rx) = ShutdownSignal::channel_on(runtime.clone());
+        let runtime = clock.runtime.clone();
+        let (mut shutdown, shutdown_rx) = ShutdownSignal::channel_on(clock);
         shutdown.track_startup(initialization.clone());
         let descendants = crate::settlement::TaskRegistry::supervised(shutdown.clone());
         let mut tasks = TaskGroup::new();

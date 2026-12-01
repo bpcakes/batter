@@ -191,3 +191,74 @@ fn cross_runtime_request_preserves_a_strictly_historical_interruption() {
         Some(historical_at)
     );
 }
+
+// Run through the bounded child-process harness: a panic during TLS Drop aborts
+// the process before the test harness can report it as an ordinary failure.
+pub(super) fn drop_waiter_after_tokio_thread_local_teardown() {
+    use crate::RuntimeShutdownDriver;
+    use std::cell::RefCell;
+    thread_local! {
+        static WAITER: RefCell<Option<RuntimeShutdownDriver>> = const { RefCell::new(None) };
+    }
+    let owner = paused_runtime();
+    let (driver, signal, expected, destruction) = owner.block_on(async {
+        let supervisor = disabled_supervisor();
+        let signal = supervisor.shutdown.clone();
+        advance(Duration::from_secs(60)).await;
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (dropped, destruction) = tokio::sync::oneshot::channel();
+        let driver = supervisor.run_until_shutdown_report(
+            crate::RuntimeShutdownSignal::infallible(super::PendingDropSignal {
+                entered: Some(entered),
+                dropped: Some(dropped),
+            }),
+            test_budget(),
+        );
+        entry
+            .await
+            .expect("signal owner is active before the waiter moves");
+        (driver, signal, Instant::now(), destruction)
+    });
+    std::thread::spawn(move || {
+        WAITER.with(|waiter| *waiter.borrow_mut() = Some(driver));
+        // Force registration after WAITER, so Tokio's TLS is destroyed first.
+        assert!(
+            tokio::runtime::Handle::try_current()
+                .expect_err("new thread has no active runtime")
+                .is_missing_context()
+        );
+    })
+    .join()
+    .expect("waiter destruction returns");
+    assert_eq!(signal.requested_at(), Some(expected));
+    owner
+        .block_on(destruction)
+        .expect("native settlement destroys the pending signal");
+}
+
+#[test]
+fn a_closed_callers_spawn_drops_the_waiter_and_requests_native_stop() {
+    let caller = paused_runtime();
+    let closed = caller.handle().clone();
+    drop(caller);
+    let owner = paused_runtime();
+    let (driver, signal, expected) = owner.block_on(async {
+        let supervisor = disabled_supervisor();
+        let signal = supervisor.shutdown.clone();
+        advance(Duration::from_secs(30)).await;
+        let driver = supervisor
+            .run_until_shutdown_report(crate::RuntimeShutdownSignal::pending(), test_budget());
+        (driver, signal, Instant::now())
+    });
+    let rejected = {
+        let _entered = closed.enter();
+        tokio::spawn(driver)
+    };
+    assert!(
+        owner
+            .block_on(rejected)
+            .expect_err("runtime rejected the waiter")
+            .is_cancelled()
+    );
+    assert_eq!(signal.requested_at(), Some(expected));
+}

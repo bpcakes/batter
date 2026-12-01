@@ -345,3 +345,27 @@ fn terminal_settlement_is_not_owned_by_an_unrelated_caller_runtime() {
     let report = receive_report_outside_runtime(driver);
     assert!(report.is_success());
 }
+
+#[test]
+fn separate_multithread_supervisors_share_the_system_stop_clock() {
+    let owner = owner_runtime();
+    let parent = owner_runtime();
+    let prepared = prepared_disabled_supervisor(&owner);
+    parent.block_on(async {
+        let supervisor = prepared
+            .start_with_enclosing_clock()
+            .expect("common monotonic clock");
+        let cutoff = tokio::time::Instant::now();
+        assert_eq!(
+            supervisor.shutdown_handle().request_shutdown_since(cutoff),
+            cutoff
+        );
+        let report = supervisor
+            .shutdown_report(super::tests::test_budget())
+            .await;
+        assert!(matches!(
+            report.classify(),
+            crate::RuntimeSettlement::Clean(_)
+        ));
+    });
+}

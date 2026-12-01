@@ -11,9 +11,9 @@ use batter_core::{
     BoxError,
     cleanup::{CleanupBudget, CleanupOutcome, SkipReason},
     lifecycle::{
-        Fatal, ManagedComponent, ManagedDisposition, ManagedSettlement, ProcessAdmissionError,
-        ProcessCapacity, ShutdownBudget, ShutdownFailure, ShutdownOutcome, Supervisor,
-        classify_shutdown,
+        Fatal, ManagedComponent, ManagedDisposition, ManagedInitialization, ManagedSettlement,
+        ProcessAdmissionError, ProcessCapacity, ShutdownBudget, ShutdownFailure, ShutdownOutcome,
+        Supervisor, classify_shutdown,
     },
     operation::OperationOwner,
     periodic::{PeriodicPolicy, PeriodicShutdown, PeriodicStartup, register_periodic_in},
@@ -192,13 +192,6 @@ async fn conservative_earlier_interruptions_skip_cleanup_and_classify_across_eve
         );
     }
 
-    // Drain before readiness leaves initialization Draining -> Failed; after readiness,
-    // even a hookless supervisor reports CleanupSkippedAfterEarlierInterruptions.
-    let mut pre_ready = Supervisor::new(shutdown_budget());
-    register_managed_disposition(&mut pre_ready, "worker", disposition);
-    let pre_ready_report = pre_ready.run_until(std::future::ready(())).await;
-    assert!(!pre_ready_report.is_success());
-
     let mut hookless_ready = Supervisor::new(shutdown_budget());
     register_managed_disposition(&mut hookless_ready, "worker", disposition);
     let unapproved = hookless_ready.start_unapproved();
@@ -211,6 +204,55 @@ async fn conservative_earlier_interruptions_skip_cleanup_and_classify_across_eve
     };
     assert_eq!(skipped.count(), count);
     assert!(skipped.into_report().cleanup.skipped.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_during_managed_initialization_fails_despite_historical_interruptions() {
+    let disposition = ManagedDisposition::CleanupSkippedAfterEarlierInterruptions {
+        count: NonZeroU64::MIN,
+        latest_at: Instant::now(),
+    };
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let mut supervisor = Supervisor::new(shutdown_budget());
+    let (initializing, started) = oneshot::channel();
+    supervisor
+        .register_managed("worker", context(), move |_| {
+            let (stop, stopped) = oneshot::channel();
+            let mut stop = Some(stop);
+            Ok(ManagedComponent::new(
+                async move {
+                    initializing.send(()).unwrap();
+                    pending().await
+                },
+                pending(),
+                move |since| {
+                    if let Some(stop) = stop.take() {
+                        stop.send(()).unwrap();
+                    }
+                    since
+                },
+                async move {
+                    stopped.await.unwrap();
+                    Dispositions(disposition)
+                },
+            ))
+        })
+        .unwrap();
+    let running = supervisor.start();
+    started.await.unwrap();
+    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
+    else {
+        panic!("drain during managed initialization must produce Failed");
+    };
+    let managed = &report.managed[0].outcome;
+    assert!(matches!(
+        managed.initialization,
+        ManagedInitialization::Draining
+    ));
+    assert_eq!(
+        managed.settlement.as_ref().unwrap().disposition(),
+        disposition
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -360,7 +402,7 @@ async fn conservative_earlier_interruptions_keep_periodic_support_running_until_
 }
 
 fn peer_clock_budget() -> ShutdownBudget {
-    let generous = Duration::from_secs(5);
+    let generous = Duration::from_secs(30);
     ShutdownBudget::new(generous, generous, generous, cleanup_budget()).unwrap()
 }
 
@@ -368,7 +410,7 @@ fn register_peer_clock_workers(
     supervisor: &mut Supervisor,
     disposition_at_t2: ManagedDisposition,
     t1_peer_stop: Instant,
-    a_wrapper_observed_rx: std::sync::mpsc::Receiver<()>,
+    allow_clock_update: std::sync::mpsc::Receiver<()>,
     b_tightened_tx: oneshot::Sender<()>,
     parent_checked_rx: oneshot::Receiver<()>,
 ) {
@@ -394,7 +436,7 @@ fn register_peer_clock_workers(
         })
         .unwrap();
 
-    let mut a_wrapper_observed_rx = Some(a_wrapper_observed_rx);
+    let mut allow_clock_update = Some(allow_clock_update);
     let (b_stopped_tx, b_stopped_rx) = oneshot::channel();
     let mut b_stopped_tx = Some(b_stopped_tx);
     supervisor
@@ -403,9 +445,9 @@ fn register_peer_clock_workers(
                 async { Ok(()) },
                 pending(),
                 move |_started| {
-                    if let Some(rx) = a_wrapper_observed_rx.take() {
-                        tokio::task::block_in_place(|| rx.recv_timeout(Duration::from_secs(5)))
-                            .expect("coordinator must harvest worker_a wrapper before worker_b tightens clock");
+                    if let Some(rx) = allow_clock_update.take() {
+                        tokio::task::block_in_place(|| rx.recv_timeout(Duration::from_secs(30)))
+                            .expect("parent must probe admission after worker_a is harvested and before worker_b tightens the clock");
                     }
                     if let Some(tx) = b_stopped_tx.take() {
                         let _ = tx.send(());
@@ -435,7 +477,8 @@ async fn assert_peer_stop_clock_reclassifies(
         ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { .. }
             | ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { .. }
     );
-    let (a_wrapper_observed_tx, a_wrapper_observed_rx) = std::sync::mpsc::sync_channel(1);
+    let (a_wrapper_observed_tx, a_wrapper_observed_rx) = oneshot::channel();
+    let (release_clock_update, allow_clock_update) = std::sync::mpsc::sync_channel(1);
     let worker_a_events = Arc::new(Mutex::new(Vec::new()));
     let dispatch = test_dispatch::new(tracing_subscriber::registry().with(TaskObservationLayer {
         watched_task: "worker_a",
@@ -453,7 +496,7 @@ async fn assert_peer_stop_clock_reclassifies(
         &mut supervisor,
         disposition_at_t2,
         t1_peer_stop,
-        a_wrapper_observed_rx,
+        allow_clock_update,
         b_tightened_tx,
         parent_checked_rx,
     );
@@ -475,11 +518,32 @@ async fn assert_peer_stop_clock_reclassifies(
     let receipt = process
         .try_spawn("parent.step", move |scope| async move {
             entered.send(()).unwrap();
+            a_wrapper_observed_rx.await.unwrap();
+            let before = scope.try_spawn("before.clock", |_| async {
+                Ok::<_, Fatal<std::io::Error>>(())
+            });
+            if expected_cooperative_wrapper {
+                before
+                    .expect("cooperative wrapper leaves descendant admission open")
+                    .wait()
+                    .await
+                    .unwrap();
+            } else {
+                assert!(
+                    matches!(before, Err(ProcessAdmissionError::Closed)),
+                    "failed settlement closes admission at publication"
+                );
+            }
+            release_clock_update.send(()).unwrap();
             b_tightened_rx.await.unwrap();
             let attempt = scope.try_spawn("child.step", |_| async {
                 Ok::<_, Fatal<std::io::Error>>(1_u64)
             });
             let closed_after_tightening = matches!(attempt, Err(ProcessAdmissionError::Closed));
+            assert!(
+                !scope.signal().is_cancelled(),
+                "forced cancellation preceded the admission probe"
+            );
             let _ = parent_checked_tx.send(());
             Ok::<_, Fatal<std::io::Error>>(closed_after_tightening)
         })
@@ -501,6 +565,10 @@ async fn assert_peer_stop_clock_reclassifies(
         );
     }
     assert!(!closed.load(Ordering::SeqCst));
+    assert!(
+        !report.forced_cancellation,
+        "the admitted parent completed during drain"
+    );
     assert_unsettled_peer_report(&report);
 }
 
@@ -531,25 +599,19 @@ fn assert_unsettled_peer_report(report: &batter_core::lifecycle::ShutdownReport)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn earlier_peer_stop_clock_reclassifies_settled_component_and_closes_admission() {
     let count = NonZeroU64::new(1).unwrap();
-    let t1_peer_stop = Instant::now();
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let t2_interrupted = Instant::now();
-    tokio::time::sleep(Duration::from_millis(5)).await;
-
-    for disposition_at_t2 in [
-        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions {
-            count,
-            latest_at: t2_interrupted,
-        },
-        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions {
-            count,
-            latest_at: t2_interrupted,
-        },
-        ManagedDisposition::FailedWithCleanupPermitted {
-            latest_prior_interruption_at: Some(t2_interrupted),
-        },
-    ] {
-        assert_peer_stop_clock_reclassifies(disposition_at_t2, t1_peer_stop).await;
+    for case in 0..3 {
+        let t1_peer_stop = Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let latest_at = Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let disposition = match case {
+            0 => ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count, latest_at },
+            1 => ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count, latest_at },
+            _ => ManagedDisposition::FailedWithCleanupPermitted {
+                latest_prior_interruption_at: Some(latest_at),
+            },
+        };
+        assert_peer_stop_clock_reclassifies(disposition, t1_peer_stop).await;
     }
 }
 

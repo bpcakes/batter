@@ -31,8 +31,8 @@ const runtime = (v, m) => {
     parts.push("running");
   }
   if (v.dPc[m] === "finished") parts.push("settlement published");
-  if (v.wPc[m] === "returned") parts.push(`task ${v.wOut[m]}`);
-  if (v.wPc[m] === "aborted") parts.push("task aborted");
+  if (v.wPc[m] === "finished") parts.push(`task ${v.wOut[m]}, join pending`);
+  if (v.wPc[m] === "joined") parts.push(`task ${v.wOut[m]}, join observed`);
   return `${m}: ${parts.join(", ")}`;
 };
 
@@ -42,6 +42,7 @@ const phase = (v) => {
     return v.checking ? "Draining, checking whether support can stop" : "Draining";
   }
   if (v.cPc === "cancel") return "Cancelling";
+  if (v.cPc === "reap") return "Collecting direct joins after abort requests";
   if (v.cPc === "freeze") return "Capturing managed outcomes";
   if (v.cPc === "frozen") return "Managed outcomes reconciled";
   const finalizers = { succeeded: "ran", failed: "ran and failed", skipped: "skipped" };
@@ -52,9 +53,10 @@ export const title = "Shutdown cleanup authority after callback interruptions";
 
 export const state = (v) => {
   const clock = started(v, v.clock) ? `stop clock ${v.clock}` : "no stop clock";
-  const support = v.supportEarly ? ", support stopped during drain" : "";
+  const support = v.supportEarly ? ", support admission closed during drain" : "";
   return [
     `${phase(v)} (time ${v.now}, ${clock}${support})`,
+    ...(v.supportTask === "unsampled" ? [] : [`support task ${v.supportTask}`]),
     ...names(v).map((m) => runtime(v, m)),
   ].join(" | ");
 };
@@ -76,6 +78,8 @@ const perRuntime = {
   DriveSeesEarlierClock: (m) => `the driver of ${m} sees an earlier stop clock`,
   DriveFinishes: (m) => `the settlement of ${m} is published`,
   WrapperReturns: (m) => `the task of ${m} exits`,
+  WrapperJoinObserved: (m) => `the supervisor collects the join of ${m}`,
+  WrapperCancelled: (m) => `the task of ${m} finishes by cancellation`,
   SupportCheckReads: (m) => `the supervisor reads the settlement of ${m}`,
   FreezeCaptures: (m) => `the supervisor captures the outcome of ${m}`,
 };
@@ -92,6 +96,8 @@ const fieldsOf = {
   DriveSeesEarlierClock: ["dPc"],
   DriveFinishes: ["dPc"],
   WrapperReturns: ["wPc"],
+  WrapperJoinObserved: ["wPc"],
+  WrapperCancelled: ["wPc"],
 };
 
 const global = {
@@ -100,7 +106,11 @@ const global = {
   CoordinatorStartsDrain: "the supervisor starts draining",
   SupportCheckBegins: "the supervisor starts checking whether support can stop",
   DrainPhaseEnds: "the drain allowance ends",
-  UnfinishedWrappersAborted: "the cancel allowance ends and unfinished tasks are aborted",
+  SupportReturns: "the support task returns",
+  SupportCancelled: "the support task finishes by cancellation",
+  SupportJoinObserved: "the supervisor collects the support task join",
+  DirectTasksFrozen: "the supervisor closes direct join collection",
+  UnfinishedWrappersAborted: "the cancel allowance ends and the supervisor requests abort for unfinished tasks",
   FreezeReconciles: "the supervisor reconciles every captured outcome with one stop clock",
   FinalizersDecided: "the supervisor decides whether to run finalizers",
 };
