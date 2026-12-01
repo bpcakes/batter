@@ -654,9 +654,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   a stop and an ended connection together, the stop is reported. Dropping the
   exchange drops the decision and the connection, and nothing but the exchange
   polls the decision. Test builds count the decided path's `send_request`
-  calls, and those tests require none for a refusal, a decision interrupted at
-  the deadline or by cancellation, a late allow and an ended connection, and
-  one for a handoff. On an ended connection hyper has
+  calls, and those tests require none for a refusal (also on an ended
+  connection), a decision interrupted at the deadline or by cancellation, a
+  late allow and an ended connection, and one for a handoff. On an ended connection hyper has
   closed the request receiver, so only the count would show a call. An end
   that arrives during the verdict's own poll, after its idle read, is handed
   off, so no second read precedes the handoff. Removing each of these guards
@@ -708,9 +708,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   cancellation and scope, that an allow verdict returned after observed
   cancellation is not handed off, also when the cancellation first happens
   inside the decision's own final poll (the gate reads it afresh after the
-  verdict), that an allowed request keeps the caller's response limit (a
-  larger body is `handed.responded.body_too_large`), that both forms run on
-  spawned tasks, and
+  verdict), that an allowed request keeps the caller's response limit in
+  both forms (a larger body is `handed.responded.body_too_large`), that both
+  forms run on spawned tasks, and
   that a decision panic propagates. Cancellation during a stalled TLS
   handshake never invokes the decision, and the connection carried exactly one
   ClientHello in whole records with no request marker, as do the stalled
@@ -719,7 +719,10 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   even at the lowest representable deadline; after an allow verdict the
   decision's scope is already cancelled while the peer holds its reply, and a
   decision future's destructor sees its scope cancelled on handoff and when
-  the exchange is dropped. The peer keeps every byte it reads per connection
+  the exchange is dropped. A descendant context's waiter whose waker checks
+  the decision's context as the scope ends does not block the exchange. That
+  test runs the exchange on its own thread, bounded from outside; with
+  tokio-util 0.7.19 it blocks and fails. The peer keeps every byte it reads per connection
   and records a request abandoned part-way, so "no request" means no request
   byte, also while the decision runs. A peer end racing the verdict never
   yields an unsent outcome with request bytes at the peer. The case in which

@@ -79,6 +79,12 @@ async fn a_connection_that_ended_while_deciding_is_unsent_not_unknown() {
                 matches!(refused, Decided::Refused(REFUSAL, _)),
                 "{refused:?}"
             );
+            // The same closed receiver hides a refused request too.
+            assert_eq!(
+                handoffs(),
+                before,
+                "{ending:?}, {timing:?}: a refusal called send_request"
+            );
             assert!(received.is_empty(), "{ending:?}: wrote");
         }
     }

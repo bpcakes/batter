@@ -16,7 +16,8 @@ use batter_core::operation::{
 };
 use batter_outbound_http::{
     DecidedExchange, Handed, NotAsked, PreparedRequest, RESERVE, StartRefusal, UnknownReason,
-    UnsentReason, Verdict, http::Method,
+    UnsentReason, Verdict,
+    http::{Method, StatusCode},
 };
 use peer::{
     Peer, Step, assert_client_hello_only, assert_no_request_markers, assert_within_reserve, limit,
@@ -101,6 +102,31 @@ async fn the_context_form_runs_on_a_spawned_task() {
         outcome.label()
     });
     assert_eq!(exchange.await.unwrap(), "handed.responded");
+    peer.single_request().await;
+}
+
+/// The context form forwards the caller's response limit too: a body larger
+/// than the limit is reported as too large, with the grant and the status.
+#[tokio::test]
+async fn the_context_form_keeps_the_callers_response_limit() {
+    let peer = Peer::start([Step::Read, write(OK)]).await;
+    let request = effect(&peer);
+    let operation = owner(Duration::from_secs(5));
+    // The peer's body is two bytes.
+    let outcome = request
+        .send_decided_in(operation.context(), limit(1), async |_| {
+            Verdict::<_, ()>::Allow("grant")
+        })
+        .await;
+    assert_eq!(
+        outcome.label(),
+        "handed.responded.body_too_large",
+        "{outcome:?}"
+    );
+    let DecidedExchange::Handed("grant", Handed::Responded(response)) = &outcome else {
+        unreachable!("checked by the label");
+    };
+    assert_eq!(response.status(), StatusCode::OK);
     peer.single_request().await;
 }
 

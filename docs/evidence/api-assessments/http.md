@@ -1282,6 +1282,16 @@ The guard mutation record moved to [testing](../../testing.md#outbound-decision-
 as one sweep on the current tree. The private decision tests name the handoff
 count as the primary evidence that no request was sent.
 
+A later terminal review found that ending the decision scope, a synchronous
+cancel in a destructor on the exchange's poll path, could block its own
+thread under tokio-util 0.7.19. That happens when a descendant's waker checks
+the decision's context during the notification, because 0.7.19 notifies
+descendants under the cancelled token's lock. The cause is upstream and fixed
+in 0.7.20, so a coordinator decision (owner informed, reversible) raised the
+workspace requirement to 0.7.20. That moves every workspace package's
+resolved tokio-util and no other package. A regression test runs the case on
+its own thread, bounded from outside, and fails on 0.7.19.
+
 The real-TLS cases while deciding (a session ticket keeps the connection, a
 `close_notify` ends it) run against a hand-driven server that splits the hello
 and fragments each record. The failed handshake is checked over its whole

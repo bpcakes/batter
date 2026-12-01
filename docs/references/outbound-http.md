@@ -199,8 +199,8 @@ limits are recorded in `batter-53nf`.
 
 `batter-0naj.1` asks an application decision between connection setup and
 `send_request`. Cargo resolves hyper 1.11.1, hyper-util 0.1.20, want 0.3.1,
-Tokio 1.54.1, tokio-rustls 0.26.6 and rustls 0.23.46, and the exact downloaded
-registry sources were inspected. This entry keeps only upstream behaviour that
+Tokio 1.54.1, tokio-util 0.7.20, tokio-rustls 0.26.6 and rustls 0.23.46, and
+the exact downloaded registry sources were inspected. This entry keeps only upstream behaviour that
 a decision-gate guarantee or guard relies on. Each item names its source and
 what relies on it. The guards' mutation runs are recorded in
 [testing](../testing.md#outbound-decision-gate-guard-mutations).
@@ -261,8 +261,22 @@ what relies on it. The guards' mutation runs are recorded in
   - the documented limit of `send`'s waits.
 - The `coop` calls need Tokio's `rt` feature. The package names it, and
   hyper-util 0.1.20's `tokio` feature already enables it (its `Cargo.toml`,
-  line 110), so `Cargo.lock` is unchanged. Relied on by the dependency
-  boundary.
+  line 110), so naming it adds no package to `Cargo.lock`. Relied on by the
+  dependency boundary.
+- tokio-util 0.7.19's `CancellationToken` cancellation
+  (`src/sync/cancellation_token/tree_node.rs:297-366`) notifies each child's
+  waiters (`:356`) while it still holds the cancelled node's mutex, which it
+  releases only at `:365`. `is_cancelled` locks that same mutex (`:82-83`).
+  A waker that checks the cancelled context while its descendant is notified
+  therefore blocks on a lock its own thread holds. tokio-util 0.7.20 releases
+  the lock first and then notifies the children (`:363-369`); its `CHANGELOG.md`
+  lists this under Fixed as "notify `CancellationToken` descendants after
+  releasing locks (#8556)". Relied on by the decision scope's cancellation in
+  a destructor on the exchange's poll path: `DecisionScope::drop`
+  (`src/operation.rs`) cancels the token that the decision's context shares,
+  and `OperationContext::check` calls `is_cancelled`. The workspace therefore
+  requires tokio-util 0.7.20, which moves every workspace package's resolved
+  tokio-util.
 
 Assessed and not adopted, one line each:
 

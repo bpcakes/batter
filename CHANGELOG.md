@@ -8,6 +8,14 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- The workspace's tokio-util minimum is now 0.7.20, up from 0.7.19, and
+  `Cargo.lock` resolves 0.7.20 for every workspace package. tokio-util 0.7.19
+  notifies a cancelled `CancellationToken`'s descendants while it still holds
+  the token's lock. A waker that checks the cancelled context from inside that
+  notification then blocks its own thread. This affects every
+  `OperationOwner::cancel` on a context with descendants, and the decided
+  exchange's scope cancellation runs in a destructor on its poll path.
+  tokio-util 0.7.20 notifies after releasing the lock (#8556). No API changes.
 - Ask the application's send decision inside the outbound exchange
   (`batter-0naj.1`). `PreparedRequest::send_decided(deadline, limit, decide)`
   and, with `operation`, `send_decided_in(context, limit, decide)` invoke an

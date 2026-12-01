@@ -109,36 +109,39 @@ struct Server {
 }
 
 impl Server {
-    async fn accept(listener: &TcpListener, config: Arc<rustls::ServerConfig>) -> Self {
+    /// Accept one client and complete the handshake on both sides, reading at
+    /// most `chunk` bytes at a time. This is the only way to get a `Server`,
+    /// so nothing can answer or drain before the handshake. Records queued
+    /// once it is complete, such as TLS 1.3 session tickets, stay unsent.
+    async fn accept(
+        listener: &TcpListener,
+        config: Arc<rustls::ServerConfig>,
+        chunk: usize,
+    ) -> Self {
         let (tcp, _) = listener.accept().await.unwrap();
         let tls = ServerConnection::new(config).unwrap();
-        Self { tcp, tls, sent: 0 }
-    }
-
-    async fn send(&mut self, bytes: &[u8]) {
-        self.tcp.write_all(bytes).await.unwrap();
-        self.sent += bytes.len();
-    }
-
-    /// Complete the handshake on both sides, reading at most `chunk` bytes at
-    /// a time. Records queued once it is complete, such as TLS 1.3 session
-    /// tickets, stay unsent.
-    async fn handshake(&mut self, chunk: usize) {
-        while self.tls.is_handshaking() {
-            if self.tls.wants_write() {
-                let flight = self.take_records();
-                self.send(&flight).await;
+        let mut server = Self { tcp, tls, sent: 0 };
+        while server.tls.is_handshaking() {
+            if server.tls.wants_write() {
+                let flight = server.take_records();
+                server.send(&flight).await;
             } else {
-                assert!(self.receive(chunk).await > 0, "the client closed");
+                assert!(server.receive(chunk).await > 0, "the client closed");
             }
         }
         // TLS 1.2 completes the server's side as it queues its own Finished,
         // which the client needs before it can decide; TLS 1.3 queues only
         // session tickets there.
-        if self.tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) {
-            let finished = self.take_records();
-            self.send(&finished).await;
+        if server.tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) {
+            let finished = server.take_records();
+            server.send(&finished).await;
         }
+        server
+    }
+
+    async fn send(&mut self, bytes: &[u8]) {
+        self.tcp.write_all(bytes).await.unwrap();
+        self.sent += bytes.len();
     }
 
     /// Read once, at most `limit` bytes, and process them. Zero once the client
@@ -306,8 +309,7 @@ async fn allowed_after(
         .await
     };
     let server = async {
-        let mut server = Server::accept(&listener, server_config).await;
-        server.handshake(HANDSHAKE_CHUNK).await;
+        let mut server = Server::accept(&listener, server_config, HANDSHAKE_CHUNK).await;
         asked
             .wait_for(|asked| *asked == Asked::Asked)
             .await
@@ -439,8 +441,7 @@ async fn the_drain_counts_plaintext_decrypted_before_it_starts() {
             tcp.shutdown().await.unwrap();
         };
         let server = async {
-            let mut server = Server::accept(&listener, server_config).await;
-            server.handshake(4096).await;
+            let mut server = Server::accept(&listener, server_config, 4096).await;
             // The precondition: the record is decrypted and buffered before
             // the drain starts.
             while server.buffered() < 3 {
