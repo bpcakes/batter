@@ -11,21 +11,20 @@ publication.
 ## Unreleased
 
 **Breaking:** `claim_jobs`, `claim_jobs_for_types`, `claim_prestart_jobs` and
-`claim_prestart_jobs_for_types` now return `Vec<ClaimedJob>`. For any of these
-calls, replace `let records: Vec<JobQueueRecord> = claims;` with
-`let records: Vec<_> = claims.into_iter().map(ClaimedJob::into_record).collect();`
-when consuming records. Workers should retain each claim and pass
-`claimed.identity()` to lifecycle writes.
+`claim_prestart_jobs_for_types` changed their result from `Vec<JobQueueRecord>`
+to `Vec<ClaimedJob>`. On a generation-trigger mismatch, a previously successful
+claim now returns `job.claim_generation_not_advanced` and rolls back the batch.
+[Claim migration](runledger-postgres/src/jobs/types/claimed.rs)
 
-**Breaking:** Callers of `release_unstarted_job_claim` can observe two new
-outcomes where a prestart release could previously return `Ok(())`. Match
-`QueryError::kind()` on an acknowledged rollback.
+**Breaking:** Previously successful worker operations can return the following
+query error kinds. Recovery guidance lives on the corresponding APIs.
 
-| Previously successful release | New outcome and handling |
-|---|---|
-| The exact unstarted claim expired before release. | `Some(QueryErrorKind::JobUnstartedClaimReleaseNotApplicable)`. End this worker's release attempt. The reaper can recover an expired lease. |
-| The live claim waited for a resource lock held longer than five seconds. | `Some(QueryErrorKind::PostgresLockNotAvailable)` (SQLSTATE `55P03`). Treat this as contention. Any later authorized release must recheck the same identity. |
+| Operation | Previous result | New result |
+|---|---|---|
+| Release after expiry | `Ok(())` | `JobUnstartedClaimReleaseNotApplicable` |
+| Release after waiting for a resource or workflow lock | `Ok(())` | `PostgresLockNotAvailable` (`55P03`) |
+| Retry or dead-letter after expiry during failure completion | `Ok(())` | `JobLeaseOwnerMismatch` |
 
-Worker log matchers for running-progress failure and shutdown refusal should
-match `Unstarted claim release did not apply.` The warning no longer predicts
-that another worker will continue the job.
+See [prestart release](runledger-postgres/src/jobs/queue/release.rs),
+[failure completion](runledger-postgres/src/jobs/queue/lifecycle/failure.rs),
+and [worker release-refusal log text](runledger-runtime/src/worker.rs).

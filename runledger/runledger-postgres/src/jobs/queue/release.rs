@@ -14,7 +14,7 @@ use super::events::{
     RequeuedEventPayload, RequeuedJobEvent,
     insert_requeued_event_tx as insert_job_requeued_event_tx,
 };
-use super::lifecycle_timeouts::{cap_job_row_lock_timeout_tx, restore_job_row_lock_timeout_tx};
+use super::lifecycle_timeouts::cap_job_row_lock_timeout_tx;
 
 #[derive(Clone, Copy)]
 pub(super) struct UnstartedClaimIdentity<'a> {
@@ -313,11 +313,7 @@ async fn release_unstarted_job_claim_tx(
     retry_delay_ms: i32,
 ) -> Result<()> {
     let identity = UnstartedClaimIdentity::from_live_lease(identity);
-    let previous_lock_timeout = cap_job_row_lock_timeout_tx(
-        tx,
-        "cap unstarted job claim release row-lock acquisition timeout",
-    )
-    .await?;
+    cap_job_row_lock_timeout_tx(tx, "cap unstarted job claim release lock timeout").await?;
     lock_and_classify_unstarted_claim_tx(tx, identity).await?;
     // The queue UPDATE also locks the execution-resource claim in its trigger.
     let updated = release_unstarted_job_queue_row_tx(
@@ -327,13 +323,6 @@ async fn release_unstarted_job_claim_tx(
         ReleaseAuthority::LiveWorker,
     )
     .await?;
-    restore_job_row_lock_timeout_tx(
-        tx,
-        &previous_lock_timeout,
-        "restore unstarted job claim release row-lock timeout",
-    )
-    .await?;
-
     if updated == 0 {
         return Err(unstarted_claim_release_not_applicable_error());
     }
@@ -359,8 +348,8 @@ async fn rollback_release(tx: DbTx<'_>, operation: Error) -> Error {
 /// exact claim can still report a malformed attempt through
 /// [`QueryError::lease_decode_error`](crate::QueryError::lease_decode_error).
 ///
-/// Acquisition of the job lock and the queue update (including the resource
-/// release trigger) use a lock timeout of at most five seconds. On lock
+/// Each lock wait through commit, including resource and workflow updates,
+/// is capped at five seconds or the caller’s shorter lock timeout. On lock
 /// contention and acknowledged rollback, the query error retains
 /// [`PostgresLockNotAvailable`](crate::QueryErrorKind::PostgresLockNotAvailable)
 /// and SQLSTATE `55P03`. A later call with the same identity checks the live

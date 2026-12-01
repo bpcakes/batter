@@ -12,6 +12,7 @@ use sqlx::types::Uuid;
 
 use crate::{DbTx, Error, Result};
 
+use super::super::errors::lease_owner_mismatch_error;
 use super::super::types::JobLeaseIdentity;
 use super::super::workflows::{on_retry_scheduled, on_terminal};
 
@@ -251,7 +252,7 @@ async fn mark_handler_dead_lettered_queue(
     identity: JobLeaseIdentity<'_>,
     failure: FailureDetails<'_>,
 ) -> Result<()> {
-    sqlx::query!(
+    let updated = sqlx::query!(
         "UPDATE job_queue
          SET status = 'DEAD_LETTERED',
              lease_expires_at = NULL,
@@ -268,7 +269,8 @@ async fn mark_handler_dead_lettered_queue(
            AND attempt = $3
            AND worker_id = $4
            AND claim_generation = $8
-           AND status = 'LEASED'",
+           AND status = 'LEASED'
+           AND lease_expires_at > clock_timestamp()",
         identity.job_id(),
         identity.run_number(),
         identity.attempt(),
@@ -281,7 +283,9 @@ async fn mark_handler_dead_lettered_queue(
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("mark dead letter", error))?;
-
+    if updated.rows_affected() == 0 {
+        return Err(lease_owner_mismatch_error());
+    }
     Ok(())
 }
 
@@ -519,8 +523,8 @@ async fn mark_handler_retryable_queue(
     identity: JobLeaseIdentity<'_>,
     failure: FailureDetails<'_>,
     next_run_at: DateTime<Utc>,
-) -> Result<DateTime<Utc>> {
-    sqlx::query_scalar!(
+) -> Result<()> {
+    let updated = sqlx::query!(
         "UPDATE job_queue
          SET status = 'PENDING',
              lease_expires_at = NULL,
@@ -538,7 +542,7 @@ async fn mark_handler_retryable_queue(
            AND worker_id = $4
            AND claim_generation = $9
            AND status = 'LEASED'
-         RETURNING next_run_at",
+           AND lease_expires_at > clock_timestamp()",
         identity.job_id(),
         identity.run_number(),
         identity.attempt(),
@@ -549,9 +553,13 @@ async fn mark_handler_retryable_queue(
         failure.message,
         identity.claim_generation(),
     )
-    .fetch_one(&mut **tx)
+    .execute(&mut **tx)
     .await
-    .map_err(|error| Error::from_query_sqlx_with_context("mark retryable failure", error))
+    .map_err(|error| Error::from_query_sqlx_with_context("mark retryable failure", error))?;
+    if updated.rows_affected() == 0 {
+        return Err(lease_owner_mismatch_error());
+    }
+    Ok(())
 }
 
 async fn mark_expired_retryable_queue(

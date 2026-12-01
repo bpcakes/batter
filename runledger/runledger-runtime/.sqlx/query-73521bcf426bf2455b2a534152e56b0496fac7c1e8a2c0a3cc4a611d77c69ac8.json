@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE job_queue\n         SET status = 'LEASED',\n             attempt = attempt + 1,\n             worker_id = $1,\n             next_run_at = LEAST(next_run_at, now()),\n             lease_expires_at = now() + make_interval(secs => $2::int4),\n             last_heartbeat_at = now(),\n             started_at = COALESCE(started_at, now()),\n             updated_at = now()\n         WHERE id = ANY($3::uuid[])\n         RETURNING\n            id,\n            job_type,\n            organization_id,\n            payload,\n            status::text AS \"status!\",\n            priority,\n            run_number,\n            attempt,\n            max_attempts,\n            timeout_seconds,\n            next_run_at AS \"next_run_at: RawPgTimestamp\",\n            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",\n            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",\n            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",\n            worker_id,\n            started_at AS \"started_at: RawPgTimestamp\",\n            finished_at AS \"finished_at: RawPgTimestamp\",\n            stage,\n            progress_done,\n            progress_total,\n            progress_pct::float8 AS progress_pct,\n            checkpoint,\n            output,\n            idempotency_key,\n            status_reason,\n            last_error_code,\n            last_error_message,\n            created_at,\n            updated_at,\n            claim_generation",
+  "query": "UPDATE job_queue\n         SET status = 'LEASED',\n             attempt = attempt + 1,\n             worker_id = $1,\n             next_run_at = LEAST(next_run_at, now()),\n             lease_expires_at = now() + make_interval(secs => $2::int4),\n             last_heartbeat_at = now(),\n             started_at = COALESCE(started_at, now()),\n             updated_at = now()\n         WHERE id = ANY($3::uuid[])\n         RETURNING\n            id,\n            job_type,\n            organization_id,\n            payload,\n            status::text AS \"status!\",\n            priority,\n            run_number,\n            attempt,\n            max_attempts,\n            timeout_seconds,\n            next_run_at AS \"next_run_at: RawPgTimestamp\",\n            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",\n            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",\n            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",\n            worker_id,\n            started_at AS \"started_at: RawPgTimestamp\",\n            finished_at AS \"finished_at: RawPgTimestamp\",\n            stage,\n            progress_done,\n            progress_total,\n            progress_pct::float8 AS progress_pct,\n            checkpoint,\n            output,\n            idempotency_key,\n            status_reason,\n            last_error_code,\n            last_error_message,\n            created_at,\n            updated_at,\n            old.claim_generation AS \"prior_generation!\",\n            new.claim_generation AS \"claim_generation!\"",
   "describe": {
     "columns": [
       {
@@ -314,7 +314,18 @@
       },
       {
         "ordinal": 29,
-        "name": "claim_generation",
+        "name": "prior_generation!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "claim_generation"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "claim_generation!",
         "type_info": "Int8",
         "origin": {
           "Table": {
@@ -361,8 +372,9 @@
       true,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "e99a20ad2154478b07cba937da4fe22848cb2531435b681bc6ec721641f45c6c"
+  "hash": "73521bcf426bf2455b2a534152e56b0496fac7c1e8a2c0a3cc4a611d77c69ac8"
 }

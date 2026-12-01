@@ -272,9 +272,8 @@ FailureSettle(h, status, fence) ==
     /\ status = "PENDING" => row[h.job].attempt < MaxAttempts
     /\ LET r == row[h.job]
            update == Matches(h, r) /\ (fence = "none" \/ Live(r, now))
-           \* The terminal helper uses execute and discards the row count.
-           \* Its caller still commits the dead letter, attempt and audit writes
-           \* unless a zero-row UPDATE aborts the transaction. Retry uses fetch_one.
+           \* Both handler writes require a changed queue row before recording
+           \* side effects. The predicate-only mutant accepts a zero-row UPDATE.
            commitEffects == update \/ fence = "predicate"
            settled == [r EXCEPT !.status = status, !.owner = NoOwner, !.expires = NoTime,
                                 !.deferredUntil = NoTime, !.claim = 0, !.nextRun = IF status = "PENDING"

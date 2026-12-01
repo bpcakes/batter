@@ -385,7 +385,7 @@ async fn completion_restores_caller_timeouts_after_job_row_acquisition() {
 }
 
 #[tokio::test]
-async fn release_timeout_bounds_the_resource_claim_delete_inside_the_queue_update() {
+async fn release_timeout_bounds_resource_and_workflow_locks_through_rollback() {
     let (pool, database) = setup_ephemeral_pool("release_resource_wait", 3).await;
     register_test_job_definition(&pool, JOB_TYPE).await;
     let id = enqueue_test_job(&pool, JOB_TYPE, None, &json!({})).await;
@@ -394,16 +394,21 @@ async fn release_timeout_bounds_the_resource_claim_delete_inside_the_queue_updat
         .execute(&pool)
         .await
         .expect("set job resource");
+    sqlx::query(
+        "WITH run AS (INSERT INTO workflow_runs (workflow_type) VALUES ('flow') RETURNING id)
+         INSERT INTO workflow_steps (workflow_run_id, step_key, status, job_type, job_id,
+                                     priority, max_attempts, timeout_seconds, stage)
+         SELECT id, 'step', 'ENQUEUED', $2, $1, 100, 3, 300, 'queued' FROM run",
+    )
+    .bind(id)
+    .bind(JOB_TYPE)
+    .execute(&pool)
+    .await
+    .expect("link job to an enqueued workflow step");
     let claim = claim_prestart_jobs(&pool, "worker", 60, 1)
         .await
         .expect("claim job")
         .remove(0);
-    let mut holder = pool.begin().await.expect("begin resource blocker");
-    sqlx::query("SELECT job_id FROM job_execution_resource_claims WHERE job_id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_one(&mut *holder)
-        .await
-        .expect("lock the resource claim");
     let release_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(database.url())
@@ -413,17 +418,36 @@ async fn release_timeout_bounds_the_resource_claim_delete_inside_the_queue_updat
         .execute(&release_pool)
         .await
         .expect("disable caller cap");
-    let result = timeout(
-        Duration::from_secs(10),
-        release_unstarted_job_claim(&release_pool, claim.identity(), "RESOURCE_WAIT", 0),
-    )
-    .await;
-    holder.rollback().await.expect("release blocker");
-    assert_lock_timeout_error(
-        result
-            .expect("release must cap the trigger wait")
-            .expect_err("resource blocker"),
-    );
+    for blocker in [
+        "SELECT job_id FROM job_execution_resource_claims WHERE job_id = $1 FOR UPDATE",
+        "SELECT job_id FROM workflow_steps WHERE job_id = $1 AND status = 'RUNNING' FOR UPDATE",
+    ] {
+        let mut holder = pool.begin().await.expect("begin blocker");
+        sqlx::query(blocker)
+            .bind(id)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("hold release dependency");
+        let result = timeout(
+            Duration::from_secs(10),
+            release_unstarted_job_claim(&release_pool, claim.identity(), "LOCK_WAIT", 0),
+        )
+        .await;
+        holder.rollback().await.expect("release blocker");
+        assert_lock_timeout_error(
+            result
+                .expect("release must cap each lock wait")
+                .expect_err("held lock"),
+        );
+        let restored: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM job_execution_resource_claims WHERE job_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("read resource reservation after rollback");
+        assert!(restored, "rollback preserves the resource reservation");
+    }
     release_unstarted_job_claim(&release_pool, claim.identity(), "RESOURCE_FREE", 0)
         .await
         .expect("rollback preserved the claim for release");

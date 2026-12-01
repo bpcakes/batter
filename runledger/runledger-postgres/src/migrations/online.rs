@@ -733,19 +733,16 @@ async fn prepare_adoptable_indexes(
 /// ```rust,no_run
 /// # async fn demo(database: &runledger_postgres::RunledgerDatabase) -> Result<(), Box<dyn std::error::Error>> {
 /// let report = runledger_postgres::prepare_online_indexes_for_external_migrator(database).await?;
-/// if !report.deferred().is_empty() {
-///     // Stop here on a populated database. Apply the required schema migrations,
-///     // then prepare again before applying the index's own migration.
-///     return Err("indexes deferred: inspect the missing prerequisites".into());
+/// // This rollout is preparing migration 202612010003 on a populated database.
+/// // Surface every pending build before deciding which migration may run.
+/// eprintln!("Deferred indexes: {:?}", report.deferred());
+/// eprintln!("Indexes requiring blocking builds: {:?}", report.external_build_blocks());
+/// let target = "idx_job_queue_reap_due";
+/// if !report.built().contains(&target) && !report.already_valid().contains(&target) {
+///     return Err("prepare the reaper index before applying 202612010003".into());
 /// }
-/// if !report.external_build_blocks().is_empty() {
-///     // Use the protected runner only if every pending migration is approved,
-///     // or obtain application approval for blocking builds in a rollout window.
-///     return Err("external tooling would still perform blocking index builds".into());
-/// }
-/// // Both lists empty means no index-preparation blockers were reported.
-/// // Select external migrations only after their separate rollout gates are met,
-/// // including draining old writers before a staged contract migration.
+/// // Apply only that pending migration. An earlier blocking build or workflow
+/// // contract needs its own rollout approval before its migration runs.
 /// # Ok(())
 /// # }
 /// ```

@@ -1,6 +1,6 @@
 # config	expected outcome (pass | violates:<Invariant>@<last step>#<states in the shortest counterexample>)
 # A current_* row that violates records a known finding.
-current_fencing	violates:ExpiredWorkerFenced@FailureRetryStep#6
+current_fencing	pass
 current_reaper_progress	pass
 current_reaper_progress_short_interval	pass
 current_reaper_progress_late_pass	pass

@@ -8,6 +8,10 @@ use super::{JobAttemptNumber, JobLeaseIdentity, JobLeaseOwner, JobLeaseState, Jo
 
 /// A job returned by a claim, together with the identity of that claim.
 ///
+/// Before returning a batch, the claim transaction verifies that the status
+/// trigger advanced each returned row’s generation by one. A mismatch rolls
+/// back the batch and reports `job.claim_generation_not_advanced`.
+///
 /// It dereferences to the claimed [`JobQueueRecord`]. Pass [`Self::identity`] to
 /// the `_for_lease` lifecycle functions and to
 /// [`release_unstarted_job_claim`](crate::jobs::release_unstarted_job_claim).

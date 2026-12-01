@@ -1,7 +1,7 @@
 use runledger_core::jobs::{JobStatus, JobType};
 use sqlx::types::Uuid;
 
-use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, Result};
+use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, QueryErrorCategory, Result};
 
 use super::super::errors::{validate_positive_lease_duration, validate_worker_id};
 use super::super::rows::{JobLeaseStateRow, JobQueueRow, RawPgTimestamp};
@@ -244,7 +244,8 @@ async fn lease_claimed_rows_tx(
             last_error_message,
             created_at,
             updated_at,
-            claim_generation",
+            old.claim_generation AS \"prior_generation!\",
+            new.claim_generation AS \"claim_generation!\"",
         request.worker_id,
         request.lease_duration_seconds,
         &claim_ids,
@@ -255,6 +256,14 @@ async fn lease_claimed_rows_tx(
 
     rows.into_iter()
         .map(|row| {
+            if row.prior_generation.checked_add(1) != Some(row.claim_generation) {
+                return Err(Error::QueryError(QueryError::from_classified(
+                    QueryErrorCategory::Internal,
+                    "job.claim_generation_not_advanced",
+                    "The database did not advance the job claim generation.",
+                    "check the job_queue status transition trigger",
+                )));
+            }
             let record = JobQueueRow {
                 id: row.id,
                 job_type: row.job_type,

@@ -242,7 +242,8 @@ fn resolve_retry_timing(
     })
 }
 
-/// Completes an exact live job lease with failure.
+/// Completes an exact live job lease with failure. See
+/// [`complete_job_failure_with_outcome_for_lease`] for expiry during settlement.
 ///
 /// Migration: `complete_job_failure` was removed. It took the job, run, attempt and worker
 /// separately, which cannot tell a claim from a later reclaim with the same
@@ -259,6 +260,10 @@ pub async fn complete_job_failure_for_lease(
 }
 
 /// Completes an exact live job lease with failure and returns its durable outcome.
+///
+/// If the lease expires after lookup and before the retry or dead-letter write,
+/// settlement returns [`JobLeaseOwnerMismatch`](crate::QueryErrorKind::JobLeaseOwnerMismatch).
+/// The attempt remains available to the reaper.
 ///
 /// Migration: `complete_job_failure_with_outcome` was removed. It took the job, run, attempt and worker
 /// separately, which cannot tell a claim from a later reclaim with the same

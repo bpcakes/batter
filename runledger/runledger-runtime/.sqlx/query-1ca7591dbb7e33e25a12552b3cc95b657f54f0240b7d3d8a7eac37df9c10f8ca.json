@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE job_queue\n         SET status = 'DEAD_LETTERED',\n             lease_expires_at = NULL,\n             last_heartbeat_at = NULL,\n             worker_id = NULL,\n             finished_at = now(),\n             output = NULL,\n             status_reason = $5,\n             last_error_code = $6,\n             last_error_message = $7,\n             updated_at = now()\n         WHERE id = $1\n           AND run_number = $2\n           AND attempt = $3\n           AND worker_id = $4\n           AND claim_generation = $8\n           AND status = 'LEASED'\n           AND lease_expires_at > clock_timestamp()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1ca7591dbb7e33e25a12552b3cc95b657f54f0240b7d3d8a7eac37df9c10f8ca"
+}
