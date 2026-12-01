@@ -37,6 +37,7 @@ mod readiness;
 mod rendering;
 mod serving;
 mod streaming;
+mod unwind;
 
 pub mod low_level;
 
@@ -63,7 +64,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use batter_core::{ConfigurationError, lifecycle::OperationAdmission, operation::Interruption};
-use rendering::PolicyResponse;
+use rendering::{PolicyResponse, RendererParts};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -173,7 +174,7 @@ enum FailureRendering {
     Default,
     Custom {
         renderer: Arc<FailureRenderer>,
-        original_parts: Arc<Parts>,
+        original_parts: Arc<RendererParts>,
     },
 }
 
@@ -182,7 +183,9 @@ impl FailureRendering {
         match &policy.failure_renderer {
             Some(renderer) => Self::Custom {
                 renderer: renderer.clone(),
-                original_parts: Arc::new(correlation::renderer_parts(original_parts.clone())),
+                original_parts: Arc::new(RendererParts(correlation::renderer_parts(
+                    original_parts.clone(),
+                ))),
             },
             None => Self::Default,
         }
@@ -194,7 +197,7 @@ impl FailureRendering {
             Self::Custom {
                 renderer,
                 original_parts,
-            } => renderer(failure, original_parts.as_ref()).into_response(),
+            } => renderer(failure, &original_parts.0).into_response(),
         }
     }
 }

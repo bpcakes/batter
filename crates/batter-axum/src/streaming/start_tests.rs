@@ -124,7 +124,15 @@ fn hand_over_queries_once_when_the_declaration_or_transport_needs_the_hint() {
     );
     assert_eq!(
         probe(Method::GET, StatusCode::OK, &[("content-length", "+10")]),
-        (1, Some(5), Some(5))
+        (1, Some(5), None)
+    );
+    assert_eq!(
+        probe(
+            Method::GET,
+            StatusCode::OK,
+            &[("content-length", "7"), ("content-length", "9")]
+        ),
+        (1, Some(5), None)
     );
     assert_eq!(probe(Method::HEAD, StatusCode::OK, &[]), (1, None, Some(5)));
     assert_eq!(

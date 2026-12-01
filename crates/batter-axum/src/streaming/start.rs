@@ -64,26 +64,30 @@ fn hand_over_size(method: &Method, parts: &Parts, size: impl FnOnce() -> SizeHin
         let length = content_length(&parts.headers);
         (length, length.is_none())
     };
-    let transport_hint = if needs_exact_length || transport_needs_size_hint(method, parts) {
+    // A present but invalid length still needs a source size for accounting.
+    // Forwarding that size would bypass the HTTP/1 encoder's header validation.
+    let forward_hint = !parts.headers.contains_key(CONTENT_LENGTH)
+        && (needs_exact_length || transport_needs_size_hint(method, parts));
+    let hint = if needs_exact_length || forward_hint {
         size()
     } else {
         SizeHint::default()
     };
-    let declared = if needs_exact_length {
-        transport_hint.exact()
-    } else {
-        header_length
-    };
     HandOverSize {
-        declared,
-        transport_hint,
+        declared: if needs_exact_length {
+            hint.exact()
+        } else {
+            header_length
+        },
+        transport_hint: if forward_hint {
+            hint
+        } else {
+            SizeHint::default()
+        },
     }
 }
 
 fn transport_needs_size_hint(method: &Method, parts: &Parts) -> bool {
-    if parts.headers.contains_key(CONTENT_LENGTH) {
-        return false;
-    }
     if method == Method::CONNECT && parts.status.is_success() {
         return !parts.headers.contains_key(TRANSFER_ENCODING);
     }

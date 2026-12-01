@@ -10,6 +10,7 @@ use futures_util::{FutureExt, StreamExt};
 enum Late {
     Frame,
     Error,
+    Pending,
     /// An error holding a span opened during that poll, inside the request
     /// span, which records its destruction.
     Spanned,
@@ -62,6 +63,7 @@ impl HttpBody for SlowToAnswer {
             (2, false) | (3, true) => {
                 std::thread::sleep(self.blocks);
                 Poll::Ready(Some(match self.late {
+                    Late::Pending => return Poll::Pending,
                     Late::Frame => Ok(Frame::data(Bytes::from_static(b"late;"))),
                     Late::Error => Err(std::io::Error::other("the step was interrupted")),
                     Late::Spanned => Err(std::io::Error::other(SpannedError(tracing::info_span!(
@@ -86,7 +88,13 @@ fn a_frame_returned_by_a_poll_that_outlasted_a_bound_is_not_accepted() {
     let cases = [(60_000, "idle_timeout"), (200, "deadline_exceeded")];
     for (((total, outcome), late), waits) in cases
         .into_iter()
-        .flat_map(|case| [(case, Late::Frame), (case, Late::Error)])
+        .flat_map(|case| {
+            [
+                (case, Late::Frame),
+                (case, Late::Error),
+                (case, Late::Pending),
+            ]
+        })
         .flat_map(|case| [(case, true), (case, false)])
     {
         let capture = Capture::new();

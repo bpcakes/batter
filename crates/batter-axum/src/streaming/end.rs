@@ -1,6 +1,7 @@
 //! How an owned body ends: its outcome, the error that tells the transport,
 //! and the wakeups a pending body waits on.
 
+use crate::unwind::{Unwound, destroy, discard_superseded};
 use batter_core::operation::Interruption;
 use std::{
     fmt,
@@ -59,6 +60,7 @@ impl std::error::Error for BodyInterrupted {}
 /// The wakeups a pending body needs, allocated on its first pending poll.
 /// Both hold the waker of the task that polled last.
 pub(super) struct Wake {
+    pub(super) idle_deadline: Instant,
     pub(super) timer: Pin<Box<Sleep>>,
     pub(super) cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// The bound the timer expires at.
@@ -72,6 +74,7 @@ impl Wake {
         cancelled: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         Self {
+            idle_deadline: idle,
             timer: Box::pin(tokio::time::sleep_until(idle.min(total))),
             cancelled: Box::pin(cancelled),
             timeout: if idle < total {
@@ -80,12 +83,6 @@ impl Wake {
                 BodyEnd::DeadlineExceeded
             },
         }
-    }
-
-    /// The armed bound's outcome once its instant has passed, so a source
-    /// that becomes ready only after its wait expired does not extend it.
-    pub(super) fn due(&self) -> Option<BodyEnd> {
-        (self.timer.deadline() <= Instant::now()).then_some(self.timeout)
     }
 }
 
@@ -122,31 +119,8 @@ pub(super) fn destroy_values<S, R: IntoIterator, K>(
     })
 }
 
-pub(super) type Unwound = Box<dyn std::any::Any + Send>;
-
 pub(super) fn propagate<K>(payload: Unwound) -> K {
     resume_unwind(payload)
-}
-
-/// Keep the latest unwind. Dispose of the earlier payload with its panic
-/// caught too. If that disposal creates another opaque payload, releasing it
-/// could recurse indefinitely or unwind into still-owned values. As in core
-/// startup cleanup, retain that allocation without invoking its destructor.
-fn destroy<T>(value: T, unwound: &mut Option<Unwound>) {
-    if let Err(later) = catch_unwind(AssertUnwindSafe(|| drop(value)))
-        && let Some(earlier) = unwound.replace(later)
-    {
-        discard_superseded(earlier);
-    }
-}
-
-pub(super) fn discard_superseded(earlier: Unwound) {
-    if let Err(disposal) = catch_unwind(AssertUnwindSafe(|| drop(earlier)))
-        && !disposal.is::<String>()
-        && !disposal.is::<&'static str>()
-    {
-        std::mem::forget(disposal);
-    }
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ pub use budget::BodyBudget;
 pub use scope::BodyScope;
 pub(crate) use start::BodyStart;
 
-use crate::{AdmittedRequest, CorrelationId, observation::ObservationState};
+use crate::{AdmittedRequest, CorrelationId, observation::ObservationState, unwind};
 use axum::{
     body::{Body, Bytes, HttpBody},
     response::{IntoResponse, Response},
@@ -54,7 +54,9 @@ impl AdmittedRequest {
     ///   answer is destroyed like the body, below. A wait starts with the poll
     ///   that first asks for the next frame, so synchronous work the source
     ///   does inside that poll counts; a poll that never returns cannot be
-    ///   ended. Preparing the frame for hand-over counts against the same bounds.
+    ///   ended. Preparing data or trailers and releasing the preceding pending
+    ///   wait both count against the frame's bounds. Once a terminal frame
+    ///   is accepted, the completion event and source teardown follow.
     ///   An empty data frame is no progress: it does not restart the
     ///   idle wait, and a final one ends the message only if destroying it
     ///   and asking the source for its end stayed inside both bounds. Each
@@ -170,7 +172,9 @@ impl AdmittedRequest {
     ///   uses the lower bound to strip a nonempty body. These transport queries
     ///   leave the body's declared length unset. Later holder queries use the
     ///   captured hint reduced by accepted bytes, or an unknown live size if
-    ///   hand-over skipped the source query.
+    ///   hand-over skipped the source query. With a malformed or conflicting
+    ///   explicit length, body accounting uses the exact source size if known,
+    ///   and the transport receives an unknown hint so it can validate the header.
     ///
     /// This consumes the admitted request: the handler's authority ends where
     /// the body's begins. The authority to start a body belongs to the
@@ -197,6 +201,13 @@ impl AdmittedRequest {
     /// cannot unwind through the remaining values. When the holder is already
     /// unwinding, teardown discards any secondary destruction panic under the
     /// captured dispatcher, preserving the holder's original panic.
+    ///
+    /// If the builder, response conversion or hand-over size query unwinds,
+    /// the scope is cancelled before releasing the admission or any
+    /// response metadata the builder returned. Cleanup preserves the query panic when
+    /// a header value or the extension collection unwinds. HTTP exposes
+    /// extensions as one collection, so independent recovery from multiple
+    /// panicking destructors inside that collection is outside this guarantee.
     ///
     /// Call this method outside callbacks that borrow the tracing dispatcher,
     /// including scoped `tracing::dispatcher::get_default`. A nested lookup
@@ -325,30 +336,50 @@ impl AdmittedRequest {
                 initial_size: SizeHint::default(),
             }),
         };
-        let (parts, body) = build(scope).into_response().into_parts();
+        let live = owned.live_mut();
+        let (parts, body) = match catch_unwind(AssertUnwindSafe(|| build(scope).into_response())) {
+            Ok(response) => response.into_parts(),
+            Err(primary) => {
+                live.cancel_and_discard(admission);
+                resume_unwind(primary)
+            }
+        };
         // Owned before it is asked anything, so a query that unwinds still
         // ends the body under protection before the application's body is
         // destroyed.
-        let live = owned.live_mut();
         live.source = if refused {
             Source::Refused(body)
         } else {
             Source::Streaming(body)
         };
-        // A refused source is never queried, even for transport metadata.
-        if !refused {
-            let sized = admission
-                .start
-                .hand_over_size(&parts, || live.query_source(HttpBody::size_hint));
-            live.declared = sized.declared;
-            live.initial_size = sized.transport_hint;
+        let sized = catch_unwind(AssertUnwindSafe(|| {
+            if !refused {
+                let sized = admission
+                    .start
+                    .hand_over_size(&parts, || live.query_source(HttpBody::size_hint));
+                live.declared = sized.declared;
+                live.initial_size = sized.transport_hint;
+            }
+        }));
+        // Admission can own request extension captures with application
+        // destructors. Release it before transferring the built response.
+        let prepared = match sized {
+            Ok(()) => catch_unwind(AssertUnwindSafe(|| drop(admission))),
+            Err(primary) => {
+                live.cancel_and_discard(admission);
+                Err(primary)
+            }
+        };
+        if let Err(primary) = prepared {
+            live.owner.cancel();
+            live.in_span(|| {
+                for (_, header) in parts.headers {
+                    unwind::discard_after_panic(header);
+                }
+                unwind::discard_after_panic(parts.extensions);
+            });
+            resume_unwind(primary);
         }
-        // The admission record goes before the response is assembled. It can
-        // hold the last copy of request extensions the application supplied,
-        // whose destructors are foreign code: if one unwinds here, the body
-        // is still an owned local and ends under protection, where a
-        // response already on its way out would be leaked with it.
-        drop(admission);
         Response::from_parts(parts, Body::new(owned))
     }
 }
@@ -438,7 +469,7 @@ impl OwnedBody {
         end: BodyEnd,
         rejected: T,
         kept: K,
-        on_unwind: impl FnOnce(end::Unwound) -> K,
+        on_unwind: impl FnOnce(unwind::Unwound) -> K,
     ) -> K {
         let BodyPhase::Live(live) = std::mem::replace(&mut self.phase, BodyPhase::Exhausted) else {
             unreachable!("body already released");
@@ -530,44 +561,48 @@ impl LiveBody {
         let Source::Streaming(source) = &self.source else {
             unreachable!("only a streaming source can be queried");
         };
-        match catch_unwind(AssertUnwindSafe(|| self.in_span(|| query(source)))) {
-            Ok(answer) => answer,
-            Err(panic) => {
-                // Cancel before propagating so response-part extension
-                // destructors unwinding ahead of `OwnedBody::drop` observe
-                // cancellation immediately.
-                self.owner.cancel();
-                resume_unwind(panic)
-            }
-        }
+        self.in_span(|| query(source))
     }
 
     fn discard<T>(&self, answer: T) {
         self.in_span(|| drop(answer));
     }
 
-    /// The bound that has already ended the body, if any: cancellation, the
-    /// total deadline, or the idle bound, measured by an armed wait or, when
-    /// none is armed, from `asked`, the start of the poll that began the wait.
-    fn overdue(&self, asked: Option<Instant>) -> Option<BodyEnd> {
+    fn cancel_and_discard<T>(&self, value: T) {
+        self.owner.cancel();
+        self.in_span(|| unwind::discard_after_panic(value));
+    }
+
+    /// One absolute idle deadline covers polling, releasing the previous
+    /// wait and preparing the frame. Only a new frame gets a fresh deadline.
+    fn idle_deadline(&self) -> Instant {
+        self.wake.as_ref().map_or_else(
+            || {
+                Instant::now()
+                    .checked_add(self.idle)
+                    .unwrap_or(self.owner.context().deadline())
+            },
+            |wake| wake.idle_deadline,
+        )
+    }
+
+    fn overdue(&self, idle_deadline: Instant) -> Option<BodyEnd> {
+        // Check the higher-priority bounds last. An idle expiry observed
+        // here can only win if the total deadline is still in the future.
+        let idle_due = Instant::now() >= idle_deadline;
         match self.owner.context().check() {
             Err(reason) => Some(BodyEnd::interrupted(reason)),
-            Ok(()) => self.wake.as_ref().and_then(Wake::due).or_else(|| {
-                let idle = asked?.checked_add(self.idle)?;
-                (idle <= Instant::now()).then_some(BodyEnd::IdleTimeout)
-            }),
+            Ok(()) => idle_due.then_some(BodyEnd::IdleTimeout),
         }
     }
 
-    /// Register this task for forced cancellation and the nearer of the idle
-    /// and total bounds, ending the body if either is already due. A wait not
-    /// yet armed began at `asked`, or now.
-    fn wait(&mut self, cx: &mut Context<'_>, asked: Option<Instant>) -> Option<BodyEnd> {
+    /// Register the poller under the hand-over dispatcher, then check the
+    /// bounds again since replacing a waker can run its destructor.
+    fn wait(&mut self, cx: &mut Context<'_>, idle_deadline: Instant) -> Option<BodyEnd> {
         let Self {
             dispatch,
             owner,
             wake,
-            idle,
             ..
         } = self;
         let context = owner.context();
@@ -575,9 +610,9 @@ impl LiveBody {
             let wake = wake.get_or_insert_with(|| {
                 let cancellation = context.clone();
                 let total = context.deadline();
-                let since = asked.unwrap_or_else(Instant::now);
-                let idle = since.checked_add(*idle).unwrap_or(total);
-                Wake::new(idle, total, async move { cancellation.cancelled().await })
+                Wake::new(idle_deadline, total, async move {
+                    cancellation.cancelled().await
+                })
             });
             if wake.cancelled.as_mut().poll(cx).is_ready() {
                 return Some(BodyEnd::Cancelled);
@@ -593,7 +628,8 @@ impl LiveBody {
         // subscribers, may poll and destroy this body, so the wait is
         // created, armed, polled and destroyed under one dispatcher only:
         // the one the body was handed over under.
-        tracing::dispatcher::with_default(dispatch, arm)
+        let ready = tracing::dispatcher::with_default(dispatch, arm);
+        self.overdue(idle_deadline).or(ready)
     }
 }
 
@@ -629,7 +665,7 @@ impl HttpBody for OwnedBody {
                         BodyEnd::Panicked,
                         std::iter::empty::<()>(),
                         (),
-                        end::discard_superseded,
+                        unwind::discard_superseded,
                     );
                 }
                 this.phase = BodyPhase::PanicErrorOwed;
@@ -668,7 +704,7 @@ impl Drop for OwnedBody {
                 BodyEnd::Panicked,
                 std::iter::empty::<()>(),
                 (),
-                end::discard_superseded,
+                unwind::discard_superseded,
             );
             return;
         }

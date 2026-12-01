@@ -47,6 +47,13 @@ fn poll_with(
 
 /// A response whose body is `source`, with the context its scope handed out.
 async fn served(source: fn() -> Body) -> (axum::response::Response, Escaped) {
+    served_with_budget(source, budget(60, 5)).await
+}
+
+async fn served_with_budget(
+    source: fn() -> Body,
+    limits: batter_axum::BodyBudget,
+) -> (axum::response::Response, Escaped) {
     let handle = ready();
     let escaped = Escaped::default();
     let kept = escaped.clone();
@@ -55,7 +62,7 @@ async fn served(source: fn() -> Body) -> (axum::response::Response, Escaped) {
         GuardedRouter::new().route(
             "/",
             route(move |admitted: AdmittedRequest| async move {
-                admitted.into_streaming_response(budget(60, 5), move |scope| {
+                admitted.into_streaming_response(limits, move |scope| {
                     kept.keep(scope.context());
                     source()
                 })
@@ -246,4 +253,97 @@ fn a_pending_bodys_wait_is_released_under_the_hand_over_subscriber() {
         assert!(!text.contains(WAKER_RELEASED), "{text}");
     }
     assert_finished(&requests, "INFO", "dropped");
+}
+
+#[test]
+fn releasing_the_previous_waker_counts_against_the_current_frame_deadline() {
+    use std::time::Duration;
+    struct SlowRelease;
+    #[allow(
+        clippy::manual_noop_waker,
+        reason = "its destructor models task teardown"
+    )]
+    impl std::task::Wake for SlowRelease {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for SlowRelease {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    struct PendingOnce {
+        first_poll: bool,
+        body: Body,
+    }
+    impl PendingOnce {
+        fn before(body: Body) -> Body {
+            Body::new(Self {
+                first_poll: true,
+                body,
+            })
+        }
+    }
+    impl HttpBody for PendingOnce {
+        type Data = Bytes;
+        type Error = axum::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            if std::mem::take(&mut self.first_poll) {
+                Poll::Pending
+            } else {
+                Pin::new(&mut self.body).poll_frame(cx)
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.body.is_end_stream()
+        }
+    }
+
+    let sources: [fn() -> Body; 3] = [
+        || {
+            PendingOnce::before(Body::from_stream(futures_util::stream::iter([Ok::<
+                _,
+                Infallible,
+            >(
+                "data"
+            )])))
+        },
+        || PendingOnce::before(Body::from("data")),
+        || {
+            Body::new(PendingThenTrailers {
+                polled: false,
+                _destroyed: Marker,
+                _panics: None,
+            })
+        },
+    ];
+    for (total, outcome) in [(200, "deadline_exceeded"), (60_000, "idle_timeout")] {
+        for source in sources {
+            let capture = Capture::new();
+            capture.block_on(async {
+                let limits = batter_axum::BodyBudget::new(
+                    Duration::from_millis(total),
+                    Duration::from_millis(150),
+                )
+                .unwrap();
+                let (mut response, _) = served_with_budget(source, limits).await;
+                let body = response.body_mut();
+                assert!(poll_with(body, &Arc::new(SlowRelease).into()).is_pending());
+                let Poll::Ready(Some(Err(error))) = poll_with(body, std::task::Waker::noop())
+                else {
+                    panic!("expected {outcome}");
+                };
+                assert_eq!(error.to_string(), format!("response body ended: {outcome}"));
+                assert!(matches!(
+                    poll_with(body, std::task::Waker::noop()),
+                    Poll::Ready(None)
+                ));
+            });
+            assert!(assert_finished(&capture, "WARN", outcome).contains("bytes=0"));
+        }
+    }
 }

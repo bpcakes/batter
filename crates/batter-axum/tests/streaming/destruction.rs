@@ -10,9 +10,12 @@ use crate::capture::{Capture, test_dispatch};
 use axum::{
     body::{Body, Bytes, HttpBody},
     http::{Method, Request, StatusCode, header},
+    response::IntoResponse,
     routing::get as route,
 };
-use batter_axum::{AdmittedRequest, GuardedRouter};
+use batter_axum::{
+    AdmittedRequest, GuardedRouter, HttpBoundary, RequestPolicy, ResponseConstructionBudget,
+};
 use batter_core::operation::{Interruption, OperationContext};
 use futures_util::{
     FutureExt,
@@ -27,15 +30,84 @@ use std::{
 };
 use tracing_subscriber::prelude::*;
 
-/// Run one request whose handler panics, and return whether the panic reached
-/// the caller.
-fn panicking_request(capture: &Capture, guarded: GuardedRouter) -> bool {
+/// Return the panic that escaped the handler.
+fn panicking_request(capture: &Capture, guarded: GuardedRouter) -> Box<dyn std::any::Any + Send> {
     paused(capture, async move {
         let handle = ready();
         let app = client(&handle, guarded).await;
         let request = tokio::spawn(async move { get(&app, "/").await });
-        request.await.unwrap_err().is_panic()
+        request.await.unwrap_err().into_panic()
     })
+}
+
+#[test]
+fn a_late_builder_panic_releases_the_last_request_capture_outside_the_unwind() {
+    struct RequestHeader;
+    impl AsRef<[u8]> for RequestHeader {
+        fn as_ref(&self) -> &[u8] {
+            b"request metadata"
+        }
+    }
+    impl Drop for RequestHeader {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                panic!("request header released");
+            }
+        }
+    }
+
+    struct LastCapture(Arc<Mutex<Option<bool>>>);
+    impl Drop for LastCapture {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap() = Some(std::thread::panicking());
+        }
+    }
+
+    let capture = Capture::new();
+    let released = Arc::new(Mutex::new(None));
+    paused(&capture, async {
+        let kept = Arc::new(Mutex::new(None));
+        let handle = ready();
+        let policy = RequestPolicy::new(
+            handle.operation_admission(),
+            ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
+        )
+        .with_failure_renderer(|_, _| StatusCode::SERVICE_UNAVAILABLE.into_response());
+        let guarded = GuardedRouter::new().route(
+            "/",
+            route({
+                let kept = kept.clone();
+                move |admitted: AdmittedRequest| async move {
+                    *kept.lock().unwrap() = Some(admitted);
+                }
+            }),
+        );
+        let app = HttpBoundary::new(policy)
+            .assemble(guarded)
+            .await
+            .unwrap()
+            .in_process();
+        let request = Request::builder()
+            .uri("/")
+            .header(
+                "x-metadata",
+                header::HeaderValue::from_maybe_shared(Bytes::from_owner(RequestHeader)).unwrap(),
+            )
+            .extension(Arc::new(LastCapture(released.clone())))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.request(request).await.status(), StatusCode::OK);
+        let admitted = kept.lock().unwrap().take().unwrap();
+        assert_eq!(*released.lock().unwrap(), None);
+        let primary = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            admitted
+                .into_streaming_response(budget(60, 5), |_| -> Body { panic!("builder failed") })
+        }))
+        .unwrap_err();
+        assert_eq!(primary.downcast_ref::<&str>(), Some(&"builder failed"));
+    });
+    assert_eq!(*released.lock().unwrap(), Some(false));
+    assert_finished(&capture, "WARN", "panicked");
 }
 
 #[test]
@@ -55,7 +127,7 @@ fn a_panicking_builder_still_cancels_the_scope_it_received_and_is_observed() {
             }),
         ),
     );
-    assert!(panicked);
+    assert_eq!(panicked.downcast_ref::<&str>(), Some(&"builder failed"));
     assert_eq!(escaped.context().check(), Err(Interruption::Cancelled));
     // An application failure, not a peer that went away.
     let event = assert_finished(&capture, "WARN", "panicked");
@@ -84,7 +156,10 @@ fn a_handler_that_panics_after_the_hand_over_is_observed_as_panicked() {
             }),
         ),
     );
-    assert!(panicked);
+    assert_eq!(
+        panicked.downcast_ref::<&str>(),
+        Some(&"handler failed after the hand-over")
+    );
     assert_eq!(escaped.context().check(), Err(Interruption::Cancelled));
     let event = assert_finished(&capture, "WARN", "panicked");
     assert!(!event.contains("handler failed"), "{event}");
@@ -252,7 +327,7 @@ fn a_size_query_that_panics_at_the_hand_over_ends_the_body_before_destroying_it(
             }),
         )
     });
-    assert!(panicked);
+    assert_eq!(panicked.downcast_ref::<&str>(), Some(&"size query failed"));
     assert_eq!(*seen.lock().unwrap(), Some((true, 1)), "{}", capture.text());
     let event = assert_finished(&capture, "WARN", "panicked");
     assert!(!event.contains("size query failed"), "{event}");
@@ -639,16 +714,25 @@ fn a_size_query_panic_cancels_the_scope_before_response_extensions_drop() {
     #[derive(Clone)]
     struct ExtensionDrop {
         scope: OperationContext,
-        observed: Arc<Mutex<Option<Result<(), Interruption>>>>,
+        observed: Arc<Mutex<Option<(bool, bool)>>>,
     }
     impl Drop for ExtensionDrop {
         fn drop(&mut self) {
-            *self.observed.lock().unwrap() = Some(self.scope.check());
+            let unwinding = std::thread::panicking();
+            *self.observed.lock().unwrap() = Some((
+                self.scope.check() == Err(Interruption::Cancelled),
+                unwinding,
+            ));
+            // Exercise a secondary panic, while keeping regressions observable
+            // as test failures even on a runner shared with other tests.
+            if !unwinding {
+                panic!("extension cleanup failed");
+            }
         }
     }
     let capture = Arc::new(Capture::new());
     let body_seen: Arc<Mutex<Option<(bool, usize)>>> = Arc::default();
-    let extension_seen: Arc<Mutex<Option<Result<(), Interruption>>>> = Arc::default();
+    let extension_seen: Arc<Mutex<Option<(bool, bool)>>> = Arc::default();
     let panicked = panicking_request(&capture, {
         let (observed_capture, body_seen, extension_seen) =
             (capture.clone(), body_seen.clone(), extension_seen.clone());
@@ -671,11 +755,8 @@ fn a_size_query_panic_cancels_the_scope_before_response_extensions_drop() {
             }),
         )
     });
-    assert!(panicked);
-    assert_eq!(
-        *extension_seen.lock().unwrap(),
-        Some(Err(Interruption::Cancelled))
-    );
+    assert_eq!(panicked.downcast_ref::<&str>(), Some(&"size query failed"));
+    assert_eq!(*extension_seen.lock().unwrap(), Some((true, false)));
     assert_eq!(
         *body_seen.lock().unwrap(),
         Some((true, 1)),

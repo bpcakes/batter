@@ -1,5 +1,5 @@
 //! Move only transport-owned storage across the application's tracing boundary.
-use super::{BodyEnd, OwnedBody};
+use super::{BodyEnd, LiveBody, OwnedBody};
 use axum::{
     body::{Bytes, HttpBody},
     http::{HeaderMap, HeaderValue},
@@ -12,15 +12,18 @@ impl OwnedBody {
     pub(super) fn yield_frame(
         &mut self,
         frame: Frame<Bytes>,
-        asked: Option<Instant>,
+        idle_deadline: Instant,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let live = self.live_mut();
         let mut frame = match frame.into_trailers() {
             Ok(mut trailers) => {
                 let mut originals = Vec::new();
-                if let Err(end) =
-                    detach_trailers(&mut trailers, &mut originals, || live.overdue(asked))
-                {
+                if let Err(end) = detach_trailers(&mut trailers, &mut originals, || {
+                    live.overdue(idle_deadline)
+                }) {
+                    return self.reject_trailers(end, trailers, originals);
+                }
+                if let Some(end) = live.finish_frame_wait(idle_deadline) {
                     return self.reject_trailers(end, trailers, originals);
                 }
                 let detached = Frame::trailers(trailers);
@@ -35,16 +38,16 @@ impl OwnedBody {
             // mutable storage can pass through without retaining a destructor.
             if !data.is_unique() {
                 let detached = Bytes::copy_from_slice(data);
-                if let Some(end) = live.overdue(asked) {
+                if let Some(end) = live.overdue(idle_deadline) {
                     return self.reject(end, [frame]);
                 }
                 live.discard(std::mem::replace(data, detached));
             }
-            if let Some(end) = live.overdue(asked) {
+            if let Some(end) = live.overdue(idle_deadline) {
                 return self.reject(end, [frame]);
             }
             let ended = live.query_source(HttpBody::is_end_stream);
-            if let Some(end) = live.overdue(asked) {
+            if let Some(end) = live.finish_frame_wait(idle_deadline) {
                 return self.reject(end, [frame]);
             }
             live.bytes = live.bytes.saturating_add(data.len() as u64);
@@ -53,9 +56,6 @@ impl OwnedBody {
                 let answer = self.finish_holding(end, frame);
                 return Poll::Ready(Some(Ok(answer)));
             }
-        }
-        if let Some(wait) = live.wake.take() {
-            live.application(|| drop(wait));
         }
         Poll::Ready(Some(Ok(frame)))
     }
@@ -84,6 +84,20 @@ impl OwnedBody {
     }
 }
 
+impl LiveBody {
+    /// Keep the previous poller registered through frame preparation so
+    /// cancellation can wake it if a source query unwinds. Releasing it can
+    /// run a task destructor, which counts against this frame's deadline.
+    fn finish_frame_wait(&mut self, idle_deadline: Instant) -> Option<BodyEnd> {
+        if let Some(end) = self.overdue(idle_deadline) {
+            return Some(end);
+        }
+        let wait = self.wake.take()?;
+        self.in_span(|| drop(wait));
+        self.overdue(idle_deadline)
+    }
+}
+
 fn original_values(
     trailers: HeaderMap,
     originals: Vec<HeaderValue>,
@@ -109,7 +123,7 @@ fn detach_trailers(
         copy.set_sensitive(value.is_sensitive());
         originals.push(std::mem::replace(value, copy));
     }
-    overdue().map_or(Ok(()), Err)
+    Ok(())
 }
 
 #[cfg(test)]
