@@ -279,7 +279,8 @@ one `private_records!` list in `src/correlation.rs`; add a new private request
 record there, with its fixture in `src/correlation/tests.rs`, name it in the
 one documented list in `InProcessClient::request`'s rustdoc (other documents
 refer to that list rather than repeating it), and never add a public type to
-it: a public value a caller can build is a caller's choice. The one public
+it: a public value of the adapter that a caller can build is a caller's
+choice. The one public
 value the entry check refuses is `RequestInterruptionResponder`, through its
 own `carries_admission_responder` check in `low_level/router_client.rs`, not
 the list: it has no public constructor, so only request admission can have

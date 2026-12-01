@@ -2514,9 +2514,10 @@ path-parameter and nested matched-path records private and `http` 1.5.0
 `Extensions` has no iteration or retain, so individual records cannot be reset
 while keeping unknown application extensions.
 
-Public values a caller can build are not refused. A `CorrelationId` copied by
-type is accepted, and the boundary generates its own identity. One public
-value is refused: the `RequestInterruptionResponder` that request admission
+Of the adapter's own public values, those a caller can build are not refused;
+Axum's routing records are refused however they got there, as above. A
+`CorrelationId` copied by type is accepted, and the boundary generates its own
+identity. One public value of the adapter is refused: the `RequestInterruptionResponder` that request admission
 installs. It has no public constructor, so one is present only in a request
 admission already processed, or in a map copied from one, and both admission
 entry points insert it beside the `OperationContext`. A map captured behind

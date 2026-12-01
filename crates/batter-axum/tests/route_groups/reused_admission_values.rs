@@ -4,12 +4,12 @@
 
 use super::{
     reused_request_state::{captured_behind, rebuild, through},
-    reused_routing::{Fixture, assert_refusal, get_request, reusing},
-    support::{SECOND, body_text, ready_handle, request_policy},
+    reused_routing::{Fixture, Label, assert_refusal, get_request, reusing},
+    support::{SECOND, body_text, count, ready_handle, request_policy},
 };
 use axum::{
     Extension, Router,
-    extract::Request,
+    extract::{ConnectInfo, Request},
     http::{Extensions, StatusCode, request::Parts},
     middleware::from_fn_with_state,
     response::{IntoResponse, Response},
@@ -23,7 +23,7 @@ use batter_core::{
     lifecycle::ShutdownHandle,
     operation::{OperationContext, RootDeadline},
 };
-use std::convert::Infallible;
+use std::{convert::Infallible, net::SocketAddr};
 use tokio::time::Instant;
 use tower::Layer;
 
@@ -52,11 +52,13 @@ async fn a_map_captured_behind_request_admission_alone_is_refused() {
 
     // It carries no private record. The responder, which only admission can
     // make, is what refuses it, before the boundary's own admission runs.
-    fixture.assert_refused(reusing("/context", captured)).await;
+    fixture
+        .assert_refused(reusing("/context", captured.clone()))
+        .await;
 
     // With the responder removed, what is left is a context alone, which is
     // a caller's choice: the same map is served.
-    let mut without = admitted_alone().await;
+    let mut without = captured;
     assert!(without.remove::<RequestInterruptionResponder>().is_some());
     let served = fixture.client.request(reusing("/context", without)).await;
     assert_eq!(served.status(), StatusCode::OK);
@@ -171,7 +173,17 @@ async fn a_live_request_forwarded_from_behind_request_admission_is_refused_and_a
         let forward = tower::service_fn(move |request: Request| {
             let client = client.clone();
             async move {
-                let request = if rebuilt { rebuild(request) } else { request };
+                let request = if rebuilt {
+                    // The documented rebuild copies the application's label;
+                    // the peer the destination reads is copied the same way.
+                    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
+                    let peer = peer.cloned().unwrap();
+                    let mut rebuilt = rebuild(request);
+                    rebuilt.extensions_mut().insert(peer);
+                    rebuilt
+                } else {
+                    request
+                };
                 Ok::<_, Infallible>(client.request(request).await)
             }
         });
@@ -181,18 +193,33 @@ async fn a_live_request_forwarded_from_behind_request_admission_is_refused_and_a
         )
         .layer(forward)
     };
+    // An arrival with a peer and an application extension, so the live
+    // request holds them beside admission's responder and context.
+    let peer: SocketAddr = "192.0.2.10:4100".parse().unwrap();
+    let arrival = || {
+        let mut request = get_request("/view/9");
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request.extensions_mut().insert(Label("carried"));
+        request
+    };
 
-    // The live request carries admission's responder and context, and that
-    // wrapper is not a client, so the forwarded marker is visible.
+    // The wrapper is not a client, so the forwarded marker is visible, and
+    // no application layer or handler of the destination ran.
     let entered = fixture.entered();
-    let refused = through(admitted(false), get_request("/context")).await;
+    let refused = through(admitted(false), arrival()).await;
     assert_refusal(refused).await;
     assert_eq!(fixture.entered(), entered, "an application layer ran");
+    assert_eq!(count(&fixture.views), 0);
 
-    // A rebuilt request carries neither, and the boundary admits it itself.
-    let served = through(admitted(true), get_request("/context")).await;
+    // The rebuilt request carries neither admission value. The boundary
+    // admits it itself, and the destination sees the arrival's peer and label.
+    let served = through(admitted(true), arrival()).await;
     assert_eq!(served.status(), StatusCode::OK);
-    assert_eq!(body_text(served).await, "live");
+    assert_eq!(
+        body_text(served).await,
+        format!("id=9;route=/view/{{id}};label=Some(\"carried\");peer=Some({peer})")
+    );
+    assert_eq!(count(&fixture.views), 1);
 }
 
 /// Each admission value on its own. The responder cannot be built outside

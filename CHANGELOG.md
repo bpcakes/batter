@@ -55,9 +55,8 @@ contracts, capability facts and validation history.
   let response = client.request(arrival).await;
 
   // After: a fresh request from the arrival's own parts, with each
-  // application extension the destination reads copied by type, such as a
-  // served outer router's `ConnectInfo<SocketAddr>` peer. Leave the
-  // arrival's `OperationContext` and `RequestInterruptionResponder` behind.
+  // application extension the destination reads copied by type. Leave the
+  // arrival's `RequestInterruptionResponder` behind.
   let (parts, body) = arrival.into_parts();
   let mut next = Request::builder()
       .method(parts.method)
@@ -68,6 +67,18 @@ contracts, capability facts and validation history.
   if let Some(label) = parts.extensions.get::<Label>() {
       next.extensions_mut().insert(label.clone());
   }
+  // A destination that reads a served outer router's peer needs it copied.
+  if let Some(peer) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+      next.extensions_mut().insert(peer.clone());
+  }
+  // A destination with its own admission, such as an `HttpBoundary`,
+  // installs its own `OperationContext`. A router without admission whose
+  // handlers extract `Extension<OperationContext>` gets none from a rebuilt
+  // request: compose admission into it, or pass the arrival's live context
+  // on by type as a deliberate choice, which is accepted.
+  // if let Some(context) = parts.extensions.get::<OperationContext>() {
+  //     next.extensions_mut().insert(context.clone());
+  // }
   let response = client.request(next).await;
   ```
 
@@ -79,8 +90,12 @@ contracts, capability facts and validation history.
   }
   let response = client.request(next).await;
 
-  // After: do not copy it. An admitted destination installs its own
-  // responder, which a handler reaches through `AdmittedRequest`.
+  // After: do not copy it. A handler reads its own destination's responder:
+  // `AdmittedRequest::interruption_responder()` under `HttpBoundary`, or
+  // under `request_admission` inside `operational_http`;
+  // `Extension<RequestInterruptionResponder>` behind `request_admission`
+  // alone, where no admission record exists for `AdmittedRequest`. A
+  // destination with no admission has none.
   let response = client.request(next).await;
   ```
 

@@ -602,8 +602,8 @@ exception: the client cannot tell a hand-inserted `OriginalUri` from an
 inherited one and refuses both.
 
 The client accepts only an arrival-shaped request, whose extensions carry no
-record that Axum routing writes and none of the adapter's own private request
-records. Nothing is stripped or repaired.
+record that Axum routing writes, none of the adapter's own private request
+records and no interruption responder of request admission. Nothing is stripped or repaired.
 
 Before the router, any layer or any handler is polled, it checks four public
 Axum records: the path-parameter record that `RawPathParams` reads (any result
@@ -632,8 +632,8 @@ the client a server: a router that rebuilds requests into the client and is
 itself served still serves the boundary outside protected registration, which
 is the supported serving path.
 
-Public values a caller can build are not refused; one public value that no
-caller can build is. A `CorrelationId` copied by type is accepted,
+Of the adapter's own public values, those a caller can build are not refused,
+and the one no caller can build is. A `CorrelationId` copied by type is accepted,
 and the boundary generates its own identity. A map captured behind
 `low_level::request_admission` alone carries no private record: outside
 `operational_http` that layer inserts only its public `OperationContext` and

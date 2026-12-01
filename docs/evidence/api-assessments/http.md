@@ -1028,8 +1028,11 @@ this refuses every map admission wrote that still holds both, and every live
 request handed on whole from behind `request_admission`, which now matches the
 four record-writing wrappers and has the same rebuilt-request migration. The
 check reads the values present at dispatch: a responder copied by type into a
-fresh request is refused, and a map the caller removed the responder from
-holds only the context and falls under the residual below.
+fresh request is refused, and a map the caller removed the responder from is
+accepted if no other refusal condition remains on it. The tested capture,
+taken from an arrival with no extensions, then holds only the context and
+falls under the residual below; a capture behind `request_scope`, for example,
+still carries observation state and stays refused.
 
 The check is separate from the `private_records!` list. That list also
 generates the renderer filter, and removing the responder from renderer
@@ -1052,8 +1055,10 @@ refused before an admitted route, a rendered probe, the rendered fallback and
 admission's failure renderer, each next to an arriving request that is served,
 and before a bare `RouterClient` router, next to a request carrying only a
 caller-built context, which that router serves. With the responder removed
-from it, the same map is served. A live request forwarded whole from behind
-`request_admission` is refused and the rebuilt one served. The responder alone
+from a clone of it, the same map is served. A live request forwarded whole
+from behind `request_admission`, carrying a peer and an application extension
+beside the admission values, is refused before the destination runs, and the
+rebuilt one delivers that peer and extension. The responder alone
 is refused. A copied and a built context alone are served, showing what a
 probe and the fallback receive and that an admitted route sees a live context.
 An in-crate test shows the renderer filter keeps an admission-built responder.

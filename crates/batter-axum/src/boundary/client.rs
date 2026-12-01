@@ -192,7 +192,8 @@ impl InProcessClient {
     /// behind it, before a rendered probe, the fallback renderer or one of
     /// admission's own renderers can receive the earlier request's context.
     ///
-    /// Public values a caller can build are not among them. A copied
+    /// The adapter's public values that a caller can build are not among
+    /// them. A copied
     /// [`CorrelationId`](crate::CorrelationId) is not refused, and the
     /// boundary generates its own identity. Nor is an `OperationContext`
     /// inserted on its own: an admitted route gets a fresh context in its
@@ -295,6 +296,13 @@ impl InProcessClient {
     /// dropped unless it is copied too. An outer `DefaultBodyLimit` cannot be
     /// copied, since Axum keeps its record private: set the limit with a
     /// `DefaultBodyLimit` layer on the boundary's own routes instead.
+    ///
+    /// Never copy an arrival's `RequestInterruptionResponder`: a request
+    /// carrying one is refused. Its `OperationContext` is not needed by a
+    /// destination with its own admission, such as this boundary, which
+    /// installs a fresh one. A router without admission whose handlers read
+    /// the context gets none from a rebuilt request, unless the caller
+    /// composes admission into it or passes a context on by type.
     ///
     /// The detection is a run-time check because the records cannot be reset
     /// individually: Axum keeps its path-parameter record and its nested
