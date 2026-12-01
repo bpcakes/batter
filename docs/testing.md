@@ -438,9 +438,12 @@ others, so probe statements end in client errors after the server ran them or
 are never sent behind a stale error; the outcome stays uncertain and the rerun
 entry point runs the body once. The `savepoint_identity` cases release or roll
 past the operation savepoint from a body that returns `Ok`, in both runners,
-and recreate the runner's savepoint name in a replacement block whose
-continuity reading fails, through validation and savepoint recovery in both
-runners; every one stays uncertain. The `session_tampering` cases commit from
+and recreate the runner's savepoint name in a replacement block the body then
+aborts: after `Ok` the validation fails natively and the probe's rollback to
+the recreated name succeeds, so only the reading after it shows the
+replacement; after a rejection, recovery's own reading does. Both runners stay
+uncertain with those causes, and a probe that took a successful rollback as
+identification fails the case. The `session_tampering` cases commit from
 the body and then re-create every prepared statement that reads the
 transaction ID so it answers with the original one, or place a `text` domain
 whose check records a row first in the search path: the outcome stays
@@ -449,7 +452,8 @@ check, in the plain and the profiled runner. Offline tests in
 `profile/validation/tests.rs` check that the profiled reading has no
 parameter, no unqualified type or operator and only hex digits for declared
 names. Offline tests in
-`atomic/continuity/tests.rs` read every `sqlx::Error` variant and the I/O kinds,
+`atomic/continuity/tests.rs` read representative `sqlx::Error` variants (one
+wildcard arm treats every variant other than `Io` as unresolved) and the I/O kinds,
 classify a failed `RELEASE` after identification and walk every probe path,
 asserting that only a reading of the original transaction or an `Io` kind that
 ends the connection yields no change. The `rerun_rules` cases

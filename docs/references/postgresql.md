@@ -54,8 +54,9 @@ and the workspace-locked SQLx 0.9.0 registry source:
   "If it is not named explicitly in the path then it is implicitly searched
   before searching the path's schemas"; "you can explicitly place pg_catalog at
   the end of your search path if you prefer to have user-defined names override
-  built-in names". A type name in a cast resolves through that path, which the
-  live case uses to make a continuity reading fail in a replacement block.
+  built-in names". A type name in a cast resolves through that path, so the
+  runner's readings qualify every type; the `session_tampering` live case shows
+  that a body-defined `text` domain placed first no longer runs inside one.
 - [ROLLBACK](https://www.postgresql.org/docs/18/sql-rollback.html): "Issuing
   ROLLBACK outside of a transaction block emits a warning and otherwise has no
   effect."

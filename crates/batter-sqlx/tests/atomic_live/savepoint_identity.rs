@@ -23,7 +23,6 @@ struct Case<'a> {
     application: &'a str,
     sessions: &'a Sessions,
     table: &'a str,
-    shadow: &'a str,
 }
 
 impl Case<'_> {
@@ -40,7 +39,6 @@ impl Case<'_> {
         sqlx::AssertSqlSafe(
             template
                 .replace("{table}", self.table)
-                .replace("{shadow}", self.shadow)
                 .replace("{savepoint}", savepoint),
         )
     }
@@ -59,12 +57,8 @@ async fn with_case(
     check: impl AsyncFnOnce(&Case<'_>) -> Result,
 ) -> Result {
     let table = format!("batter_identity_{name}_{}", fixture.key);
-    let shadow = format!("batter_shadow_{name}_{}", fixture.key);
-    // A type named `text` that a body's search_path can place first, so the
-    // continuity reading's `::text` cast fails in that block.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE TABLE {table}(id integer); CREATE SCHEMA {shadow}; \
-         CREATE TYPE {shadow}.text AS (value integer)"
+        "CREATE TABLE {table}(id integer)"
     )))
     .execute(&mut fixture.observer)
     .await?;
@@ -76,18 +70,15 @@ async fn with_case(
         application: &table,
         sessions: &sessions,
         table: &table,
-        shadow: &shadow,
     }))
     .await;
     named.close().await;
     sessions.close().await;
-    let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP TABLE {table}; DROP SCHEMA {shadow} CASCADE"
-    )))
-    .execute(&mut fixture.observer)
-    .await
-    .map(|_| ())
-    .map_err(Into::into);
+    let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
+        .execute(&mut fixture.observer)
+        .await
+        .map(|_| ())
+        .map_err(Into::into);
     support::combine(body, cleanup)
 }
 
@@ -176,13 +167,18 @@ async fn released_operation_savepoint_after_success_stays_uncertain() -> Result 
     fixture.finish(body).await
 }
 
-// The body commits, then holds a replacement block with a savepoint of the
-// runner's name and a search_path under which no continuity reading succeeds.
+// The body commits, opens a replacement block, recreates a savepoint of the
+// runner's name in it and then fails there, leaving the replacement aborted;
+// the body swallows that error.
 const RECREATE: &str = "INSERT INTO {table} VALUES (1); COMMIT; BEGIN; \
-     SET LOCAL search_path = {shadow}, pg_catalog; SAVEPOINT {savepoint}";
+     SAVEPOINT {savepoint}; SELECT 1/0";
 
 // Every runner exit that rolls back to the savepoint by name: the ordinary
-// operation's validation and recovery, and the fail-fast guard's.
+// operation's validation and recovery, and the fail-fast guard's. After Ok the
+// validation fails in the aborted block and the probe decides: its rollback to
+// the recreated name succeeds, and only the reading after it shows the
+// replacement. After a rejection, recovery rolls back to the recreated name
+// and its own reading shows the replacement.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn recreated_runner_savepoint_identifies_nothing() -> Result {
@@ -193,9 +189,9 @@ async fn recreated_runner_savepoint_identifies_nothing() -> Result {
                 let failure = scope
                     .application(async |sql| {
                         let savepoint = case.savepoint().await;
-                        sqlx::raw_sql(case.statement(RECREATE, &savepoint))
+                        let _ = sqlx::raw_sql(case.statement(RECREATE, &savepoint))
                             .execute(sql.executor())
-                            .await?;
+                            .await;
                         returned.result(sqlx::Error::Protocol("rejected".into()))
                     })
                     .await
@@ -205,20 +201,24 @@ async fn recreated_runner_savepoint_identifies_nothing() -> Result {
             })
             .await
             .unwrap_err();
-            let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost { result, .. }) = error
+            let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
+                result,
+                cause: PgScopeLoss::Transaction(cause),
+            }) = error
             else {
                 panic!("a recreated savepoint name is no identification ({returned:?})");
             };
             assert_eq!(result.unwrap(), output);
+            assert!(returned.caused(&cause), "{returned:?}: unexpected cause");
         }
         for (output, returned) in [(3, Returned::Ok), (4, Returned::Rejection)] {
             let error = run_atomic_fail_fast_with(case.named, &Policy, async |mut scope| {
                 let failure = scope
                     .sql(async |sql| {
                         let savepoint = case.savepoint().await;
-                        sqlx::raw_sql(case.statement(RECREATE, &savepoint))
+                        let _ = sqlx::raw_sql(case.statement(RECREATE, &savepoint))
                             .execute(sql.executor())
-                            .await?;
+                            .await;
                         returned.result(Failure::Rejected("rejected"))
                     })
                     .await
@@ -231,10 +231,15 @@ async fn recreated_runner_savepoint_identifies_nothing() -> Result {
             let Failure::Completion(outcome) = error else {
                 panic!("a recreated guard name is no identification ({returned:?})");
             };
-            let PgAtomicUncertainty::ScopeLost { result, .. } = *outcome else {
-                panic!("the probe could not read the replacement block");
+            let PgAtomicUncertainty::ScopeLost {
+                result,
+                cause: PgScopeLoss::Transaction(cause),
+            } = *outcome
+            else {
+                panic!("the replacement block stays unidentified ({returned:?})");
             };
             assert_eq!(result.unwrap(), output);
+            assert!(returned.caused(&cause), "{returned:?}: unexpected cause");
         }
         require!(
             case.rows().await? == 4,
@@ -248,7 +253,7 @@ async fn recreated_runner_savepoint_identifies_nothing() -> Result {
 // What the operation returns after its SQL.
 #[derive(Clone, Copy, Debug)]
 enum Returned {
-    // Validation then runs in the replacement block.
+    // Validation then runs in the aborted replacement block.
     Ok,
     // Savepoint recovery then rolls back to the recreated name.
     Rejection,
@@ -259,6 +264,16 @@ impl Returned {
         match self {
             Self::Ok => Ok(()),
             Self::Rejection => Err(rejection),
+        }
+    }
+
+    // The retained cause. After Ok it is the validation's native failure in the
+    // aborted block, so the probe decided; after a rejection it is the change
+    // that recovery's own reading found.
+    fn caused(self, cause: &PgTransactionError) -> bool {
+        match self {
+            Self::Ok => matches!(cause, PgTransactionError::Query(_)),
+            Self::Rejection => matches!(cause, PgTransactionError::TransactionBoundaryLost),
         }
     }
 }

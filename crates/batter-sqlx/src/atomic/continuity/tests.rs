@@ -1,5 +1,6 @@
-//! The continuity probe without a server: how each `sqlx::Error` variant is
-//! read, and every path through the probe's states.
+//! The continuity probe without a server: how representative `sqlx::Error`
+//! variants and I/O kinds are read (one wildcard arm takes every variant other
+//! than `Io`), and every path through the probe's states.
 use super::*;
 use std::{borrow::Cow, error::Error as StdError, fmt, io};
 
