@@ -113,3 +113,27 @@ observations: they are crate-private.
 ## batter-runlimit: 233 -> 233 entries; 0 removed, 0 added
 
 ## batter: 21 -> 21 entries; 0 removed, 0 added
+
+## Compile-fail error codes on the pinned toolchain
+
+Stable rustdoc does not compare the error code a compile_fail doctest states;
+RUSTC_BOOTSTRAP=1 makes the pinned rustdoc enforce it. Control, in a scratch
+crate outside the repository: a doctest marked compile_fail,E0277 that fails
+with E0308 passes under `cargo +1.100.0 test --doc` and fails under
+RUSTC_BOOTSTRAP=1 with "Some expected error codes were not found".
+Command, from the worktree root on a clean checkout, rustc 1.100.0 (0ef1bc386):
+`RUSTC_BOOTSTRAP=1 cargo test -p batter-sqlx --all-features --locked --doc`.
+Each run exited 0 with 67 + 49 passed and every compile-fail doctest ok:
+612ea4ac, ece6096e and d66774cc (recorded on batter-0naj.2). The change's
+compile-fail doctests and their codes:
+- PgCommitNotSubmitted (atomic_runner/outcome.rs): E0451 struct literal,
+  E0277 conversion from PgAtomicUncertainty, E0308 conversion from
+  PgAtomicError through the reflexive From;
+- CommitNotSubmitted (atomic/error.rs): E0603 private constructor, E0277
+  conversion from CommitUnconfirmed and from PgAtomicError;
+- PgRerunAuthorization (atomic_rerun.rs): E0599 no Default, E0451 field
+  construction, E0599 no Clone, E0382 moved value (no Copy);
+- run_atomic_profiled_rerun_in (atomic_rerun.rs): E0507 a body that moves
+  captured state.
+No CI job runs this mode; repeat the command after a change that touches these
+items.

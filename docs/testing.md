@@ -500,8 +500,11 @@ are not checked by stable rustdoc. `RUSTC_BOOTSTRAP=1 cargo test -p batter-sqlx
 --all-features --locked --doc` on the pinned rustc 1.100.0 enforces them (a
 doctest whose stated code is wrong fails in that mode), and every compile-fail
 doctest of this change passes it, including the never-submitted evidence's
-`E0451`, `E0277` and `E0308` and the low-level `E0603` and `E0277`; each run is
-recorded on the owning Bead. No CI job runs that mode.
+`E0451`, `E0277` and `E0308` and the low-level `E0603` and `E0277`. The
+control, the per-commit results and every code are recorded in the
+[change's evidence record](evidence/public-api-diff-2026-10-09/commit-submission-2026-11-30.txt)
+and on the owning Bead. No CI job runs that mode, so the check is manual:
+repeat it after a change that touches these items.
 
 ## Enqueue-intent reconciliation
 
