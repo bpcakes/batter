@@ -2457,7 +2457,7 @@ dependencies = [
 [[package]]
 name = "postgres-test-harness"
 version = "0.2.0"
-source = "git+https://github.com/bpcakes/postgres-test-harness.git?rev=5347b9088b80924181988f9c1c12542ff2132df9#5347b9088b80924181988f9c1c12542ff2132df9"
+source = "git+https://github.com/bpcakes/postgres-test-harness.git?rev=b479175bd43871c84f4475c081f6aff6e4a2eb13#b479175bd43871c84f4475c081f6aff6e4a2eb13"
 dependencies = [
  "sha2",
  "thiserror",

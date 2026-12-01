@@ -12,6 +12,8 @@ fn provisioner_url_shape_is_required_at_fixture_endpoint_construction() {
         "postgres://owner@localhost/",
         "postgresql:///postgres?host=localhost&user=owner",
         "https://owner@localhost/postgres",
+        "postgres://primary.invalid/db@other.invalid/postgres?user=owner",
+        "postgres://primary.invalid/postgres?application_name=tag@other.invalid/db",
     ] {
         assert_eq!(
             FixtureEndpoint::parse(input).unwrap_err().reason(),
@@ -19,6 +21,23 @@ fn provisioner_url_shape_is_required_at_fixture_endpoint_construction() {
         );
     }
     assert!(FixtureEndpoint::parse("postgresql://owner@%2Ftmp/postgres").is_ok());
+    assert!(FixtureEndpoint::parse("postgres://localhost/db%40name?user=owner").is_ok());
+}
+
+#[test]
+fn fixture_endpoint_requires_a_nonempty_effective_login() {
+    use batter_sqlx::test_support::{FixtureEndpoint, HarnessEndpointReason};
+    for input in [
+        "postgres://localhost/postgres?user=",
+        "postgres://:password@localhost/postgres",
+        "postgres://owner@localhost/postgres?user=",
+    ] {
+        assert_eq!(
+            FixtureEndpoint::parse(input).unwrap_err().reason(),
+            HarnessEndpointReason::MissingUser
+        );
+    }
+    assert!(FixtureEndpoint::parse("postgres://localhost/postgres?user=owner").is_ok());
 }
 
 #[test]

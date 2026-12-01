@@ -72,6 +72,8 @@ pub enum HarnessEndpointReason {
     AmbientEnvironment,
     /// Native harness admission requires a PostgreSQL URL with an authority host
     /// and a non-empty administrative database path, such as `postgres://owner@localhost/postgres`.
+    /// Without credentials in the authority, encode a literal `@` in the path
+    /// or query as `%40`, as in `postgres://localhost/db%40name?user=owner`.
     InvalidAdminUrl,
     /// tokio-postgres could not parse the admin URL.
     Unparseable,
@@ -105,7 +107,9 @@ pub enum HarnessEndpointReason {
     /// The admin URL names no user. For peer authentication, change
     /// `postgres://%2Ftmp/postgres` to `postgres://owner@%2Ftmp/postgres`,
     /// replacing `owner` with the peer-authenticated OS user. The refusal
-    /// reads `the fixture admin URL names no user`.
+    /// reads `the fixture admin URL names no user`. An empty `?user=` overrides
+    /// the authority login. Remove it or supply a nonempty `?user=owner`.
+    /// In a password-only authority, change `://:password@` to `://owner:password@`.
     MissingUser,
     /// The admin URL's TCP host name contains a bracket. SQLx trims leading
     /// and trailing brackets before resolving, so it would look up a different
@@ -130,7 +134,7 @@ impl fmt::Display for UnsupportedHarnessEndpoint {
             HarnessEndpointReason::AmbientEnvironment => {
                 "a PG* client environment variable is set; put every fixture setting in the admin URL"
             }
-            HarnessEndpointReason::InvalidAdminUrl => "the harness requires a PostgreSQL URL with a host and database path",
+            HarnessEndpointReason::InvalidAdminUrl => "the harness requires a PostgreSQL URL with a host and database path and unambiguous credentials",
             HarnessEndpointReason::Unparseable => "the fixture admin URL could not be parsed",
             HarnessEndpointReason::MultipleHosts => "the fixture admin URL names several hosts",
             HarnessEndpointReason::MissingHost => "the fixture admin URL names no host",

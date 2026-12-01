@@ -356,6 +356,7 @@ impl HarnessEndpoint {
         }
         let user = config
             .get_user()
+            .filter(|user| !user.is_empty())
             .ok_or_else(|| refusal(MissingUser))?
             .to_owned();
         let password = match config.get_password() {
