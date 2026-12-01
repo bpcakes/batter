@@ -12,14 +12,16 @@ pub fn test_connect_options() -> PgConnectOptions {
         );
     }
     let input = std::env::var(TEST_DATABASE_URL)
-        .expect("live tests require RUNLIMIT_POSTGRES_TEST_DATABASE_URL");
+        .unwrap_or_else(|_| panic!("live tests require a Unicode {TEST_DATABASE_URL}"));
     let url = Url::parse(&input).unwrap_or_else(|_| panic!("invalid {TEST_DATABASE_URL}"));
     assert!(
         url.has_authority() && Postgres::URL_SCHEMES.contains(&url.scheme()),
         "invalid {TEST_DATABASE_URL}"
     );
-    let options =
-        PgConnectOptions::from_url(&url).unwrap_or_else(|_| panic!("invalid {TEST_DATABASE_URL}"));
+    let options = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+        PgConnectOptions::from_url(&url)
+    })
+    .unwrap_or_else(|_| panic!("invalid {TEST_DATABASE_URL}"));
     // PostgreSQL uses the login as the database when the URL names none.
     if options.get_database().is_none_or(str::is_empty)
         && url.username().is_empty()

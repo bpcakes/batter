@@ -1,7 +1,12 @@
+import errno
+import json
 import os
 import signal
 import socket
 import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 import unittest
@@ -52,34 +57,140 @@ while True:
 
 
 class ExplicitDatabaseUrl(unittest.TestCase):
-    def test_examples_refuse_invalid_targets_before_dialing(self):
-        programs = [
-            ["-p", "batter", "--features", "sqlx", "--example", "owned_pool"],
-            ["-p", "batter", "--features", "sqlx", "--example", "verification"],
-            ["-p", "batter-example-postgres-lifecycle", "--bin", "postgres_lifecycle"],
+    arguments = {"producer": ["fixture", "request-key"]}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.programs = {}
+        root = Path(__file__).resolve().parents[1]
+        groups = [
+            ("batter", ["--features", "sqlx"], "--example", ["owned_pool", "verification"]),
+            ("batter-example-postgres-lifecycle", [], "--bin", ["postgres_lifecycle"]),
+            ("runledger-tui", [], "--bin", ["runledger-tui"]),
+            ("runledger-postgres", [], "--example", ["append_workflow_steps", "enqueue_job",
+                                                    "external_gate", "schedule_job", "workflow_dag"]),
+            ("runledger-runtime", [], "--example", ["producer", "worker", "worker_binary"]),
         ]
-        for selector in programs:
+        for package, features, kind, names in groups:
+            args = [arg for name in names for arg in (kind, name)]
+            build = subprocess.run(["cargo", "build", "--locked", "--message-format=json",
+                                    "-p", package, *features, *args], cwd=root,
+                                   stdout=subprocess.PIPE, text=True, check=True, timeout=600)
+            for artifact in map(json.loads, build.stdout.splitlines()):
+                if artifact.get("executable") and artifact["target"]["name"] in names:
+                    cls.programs[artifact["target"]["name"]] = artifact["executable"]
+            if any(name not in cls.programs for name in names):
+                raise AssertionError(f"missing executable for {package}")
+
+    @staticmethod
+    def environment(url, **settings):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "BATTER_VERIFY_"))}
+        env.update(DATABASE_URL=url, BATTER_VERIFY_REQUIRED_VERSION="1",
+                   BATTER_VERIFY_REQUIRED_CHECKSUM_HEX="00", **settings)
+        return env
+
+    def test_tools_refuse_invalid_targets_before_dialing(self):
+        for name, program in self.programs.items():
             for url, overrides, reason in [
                     ("postgres://probe@127.0.0.2:{port}/probe", {"PGHOSTADDR": "127.0.0.1"}, "unset PGHOSTADDR"),
                     ("postgres://127.0.0.1:{port}/", {"PGUSER": "other_database"}, "unset PGUSER"),
                     ("http://probe@127.0.0.1:{port}/probe", {}, "invalid PostgreSQL connection URL")]:
-                with self.subTest(program=selector[-1], reason=reason), socket.socket() as decoy:
+                with self.subTest(program=name, reason=reason), socket.socket() as decoy:
                     decoy.bind(("127.0.0.1", 0))
                     decoy.listen()
                     decoy.setblocking(False)
-                    port = decoy.getsockname()[1]
-                    env = {key: value for key, value in os.environ.items()
-                           if not key.startswith(("PG", "BATTER_VERIFY_"))}
-                    env.update(DATABASE_URL=url.format(port=port), BATTER_VERIFY_REQUIRED_VERSION="1",
-                               BATTER_VERIFY_REQUIRED_CHECKSUM_HEX="00", **overrides)
-                    result = subprocess.run(["cargo", "run", "--quiet", "--locked", *selector],
-                                            cwd=Path(__file__).resolve().parents[1], env=env,
-                                            capture_output=True, timeout=180, check=False)
+                    target = url.format(port=decoy.getsockname()[1])
+                    args = ["--database-url", target] if name == "runledger-tui" else self.arguments.get(name, [])
+                    result = subprocess.run([program, *args], env=self.environment(target, **overrides),
+                                            capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 1, result.stderr)
-                    diagnostic = "Error: process failed" if selector[-1] == "postgres_lifecycle" else reason
+                    diagnostic = "Error: process failed" if name == "postgres_lifecycle" else reason
                     self.assertIn(diagnostic.encode(), result.stderr)
                     with self.assertRaises(BlockingIOError):
                         decoy.accept()
+
+    def test_operator_help_and_invalid_environment_keep_credentials_private(self):
+        marker = "fixture_password_marker"
+        url = f"postgres://probe:{marker}@localhost/probe"
+        help_text = subprocess.run([self.programs["runledger-tui"], "--help"],
+                                   env=self.environment(url), capture_output=True, check=True)
+        self.assertIn(b"DATABASE_URL", help_text.stdout)
+        self.assertNotIn(marker.encode(), help_text.stdout + help_text.stderr)
+        for name, program in self.programs.items():
+            with self.subTest(name=name):
+                result = subprocess.run([program, *self.arguments.get(name, [])],
+                                        env=self.environment(os.fsdecode(os.fsencode(url) + b"\xff")),
+                                        capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(marker.encode(), result.stdout + result.stderr)
+
+    def test_native_option_diagnostics_are_redacted_on_success_and_failure(self):
+        program = self.programs["postgres_lifecycle"]
+        markers = ("fixture_unknown_key", "fixture_query_value", "fixture_malformed_passfile")
+        with tempfile.TemporaryDirectory() as directory:
+            password_file = Path(directory) / "passwords"
+            password_file.write_text(markers[2] + "\n*:*:*:*:test\n")
+            password_file.chmod(0o600)
+            for accepted in (False, True):
+                with self.subTest(accepted=accepted), socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen()
+                    listener.setblocking(False)
+                    url = (f"postgres://probe@127.0.0.1:{listener.getsockname()[1]}/probe?"
+                           f"{markers[0]}={markers[1]}")
+                    if not accepted:
+                        url += "&sslmode=invalid"
+                    result = subprocess.run([program], env=self.environment(url, PGPASSFILE=str(password_file)),
+                                            capture_output=True, timeout=12)
+                    self.assertNotEqual(result.returncode, 0)
+                    for marker in markers:
+                        self.assertNotIn(marker.encode(), result.stdout + result.stderr)
+                    if accepted:
+                        connection, _ = listener.accept()
+                        connection.close()
+                    else:
+                        with self.assertRaises(BlockingIOError):
+                            listener.accept()
+
+    def test_slow_password_lookup_exhausts_the_original_budget_before_dial(self):
+        # Waiting for the reader to open the FIFO establishes that lookup actually
+        # started. The silent TCP listener witnesses any subsequent pool acquisition.
+        def probe(name, budget):
+            with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+                fifo = Path(directory) / "passwords"
+                os.mkfifo(fifo, 0o600)
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.setblocking(False)
+                url = f"postgres://probe@127.0.0.1:{listener.getsockname()[1]}/probe"
+                with subprocess.Popen([self.programs[name]], env=self.environment(url, PGPASSFILE=str(fifo)),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    try:
+                        end = time.monotonic() + 10
+                        while True:
+                            try:
+                                writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                                break
+                            except OSError as error:
+                                if error.errno != errno.ENXIO or child.poll() is not None or time.monotonic() >= end:
+                                    raise
+                                time.sleep(0.02)
+                        with os.fdopen(writer, "wb") as password:
+                            time.sleep(budget + 0.3)
+                            password.write(b"*:*:*:*:test\n")
+                        child.communicate(timeout=10)
+                        self.assertNotEqual(child.returncode, 0, name)
+                        with self.assertRaises(BlockingIOError, msg=name):
+                            listener.accept()
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.communicate()
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            probes = [executor.submit(probe, name, seconds) for name, seconds in
+                      [("owned_pool", 5), ("postgres_lifecycle", 15), ("verification", 30)]]
+            for result in probes:
+                result.result()
 
 
 class ExitEvidence(unittest.TestCase):

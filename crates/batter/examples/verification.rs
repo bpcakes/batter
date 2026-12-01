@@ -36,13 +36,6 @@ async fn main() -> ExitCode {
         eprintln!("DATABASE_URL must be valid Unicode");
         return ExitCode::FAILURE;
     };
-    let options = match batter::sqlx::low_level::explicit_connect_options(url) {
-        Ok(options) => options,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
-    };
     let schema =
         std::env::var("BATTER_VERIFY_MIGRATION_SCHEMA").unwrap_or_else(|_| "public".to_owned());
     let table = std::env::var("BATTER_VERIFY_MIGRATION_TABLE")
@@ -134,6 +127,17 @@ async fn main() -> ExitCode {
     let context = batter::operation::OperationOwner::new(Duration::from_secs(30))
         .map(|owner| owner.into_context())
         .expect("constant verification budget is valid");
+    let options = match batter::sqlx::low_level::explicit_connect_options_in(&context, url) {
+        Ok(options) => options,
+        Err(OperationError::Failed(reason)) => {
+            eprintln!("{reason}");
+            return ExitCode::FAILURE;
+        }
+        Err(OperationError::Interrupted(reason)) => {
+            eprintln!("{reason}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Lazy pool construction performs no connection work outside the operation.
     let pool = PgPoolOptions::new()
         .max_connections(1)

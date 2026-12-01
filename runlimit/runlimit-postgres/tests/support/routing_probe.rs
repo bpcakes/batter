@@ -1,4 +1,6 @@
-use std::{io::ErrorKind, net::TcpListener, process::Command};
+use std::{
+    ffi::OsString, io::ErrorKind, net::TcpListener, os::unix::ffi::OsStringExt, process::Command,
+};
 
 pub fn assert_refused(test: &str, url_variable: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind decoy listener");
@@ -8,19 +10,26 @@ pub fn assert_refused(test: &str, url_variable: &str) {
         .expect("configure nonblocking listener");
     for (url, override_setting, reason) in [
         (
-            format!("postgresql://fixture@127.0.0.2:{port}/probe"),
+            OsString::from(format!("postgresql://fixture@127.0.0.2:{port}/probe")),
             Some(("PGHOSTADDR", "127.0.0.1")),
             "unset PGHOSTADDR".to_owned(),
         ),
         (
-            format!("postgres://127.0.0.1:{port}/"),
+            OsString::from(format!("postgres://127.0.0.1:{port}/")),
             Some(("PGUSER", "other_database")),
             "unset PGUSER".to_owned(),
         ),
         (
-            format!("http://fixture@127.0.0.1:{port}/probe"),
+            OsString::from(format!("http://fixture@127.0.0.1:{port}/probe")),
             None,
             format!("invalid {url_variable}"),
+        ),
+        (
+            OsString::from_vec(
+                b"postgres://probe:fixture_password_marker\xff@localhost/probe".to_vec(),
+            ),
+            None,
+            format!("live tests require a Unicode {url_variable}"),
         ),
     ] {
         let mut command = Command::new(std::env::current_exe().expect("test binary"));
@@ -43,6 +52,10 @@ pub fn assert_refused(test: &str, url_variable: &str) {
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !diagnostics.contains("fixture_password_marker"),
+            "URL leaked to output"
         );
         assert!(
             diagnostics.contains(&reason),

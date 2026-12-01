@@ -36,6 +36,7 @@ name = "runledger-tui"
 path = "src/main.rs"
 
 [dependencies]
+batter-sqlx.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"

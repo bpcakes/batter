@@ -10,12 +10,11 @@ const REFRESH_JOB: &str = "profiles.refresh";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let database_url = std::env::var("DATABASE_URL")?;
     let schedule_name = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "profile-refresh-hourly".to_owned());
 
-    let database = database::connect(&database_url).await?;
+    let database = database::connect().await?;
     let pool = database.pool().clone();
     ensure_schema_compatible_after_idempotency_cutover(&database).await?;
     ensure_job_definition(&pool).await?;

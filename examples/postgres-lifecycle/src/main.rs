@@ -58,7 +58,6 @@ fn report_exit(result: Result<(), BoxError>, diagnostics: &mut impl Write) -> Ex
 async fn run() -> Result<(), BoxError> {
     tracing_subscriber::fmt().with_target(false).try_init()?;
     let database_url = std::env::var("DATABASE_URL")?;
-    let connection = batter::sqlx::low_level::explicit_connect_options(&database_url)?;
     let supervisor = Supervisor::new(support::shutdown_budget());
     // The root owns the complete startup allowance; the probe derives a child.
     let context = batter::operation::OperationOwner::new(Duration::from_secs(15))?.into_context();
@@ -71,6 +70,10 @@ async fn run() -> Result<(), BoxError> {
             Box::pin(async move {
                 let result: Result<(), BoxError> = async {
                     scope.stage("postgres.acquire")?;
+                    let connection = batter::sqlx::low_level::explicit_connect_options_in(
+                        &probe_parent,
+                        &database_url,
+                    )?;
                     let pool = database_pool(scope, connection)?;
                     scope.stage("postgres.probe")?;
                     // The pool is lazy: this bounded probe establishes connectivity.

@@ -2,14 +2,15 @@ use clap::Parser;
 use runledger_postgres::jobs::JOB_LIST_PAGE_LIMIT_MAX;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Parser)]
+#[derive(Clone, Parser)]
 #[command(
     name = "runledger-tui",
     about = "Read-only terminal UI for Runledger queue and workflow monitoring"
 )]
 pub struct Config {
-    /// PostgreSQL connection URL (or set DATABASE_URL).
-    #[arg(long, env = "DATABASE_URL")]
+    /// PostgreSQL connection URL (or set DATABASE_URL). Unset PGHOSTADDR,
+    /// PGHOST, PGPORT and PGDATABASE when selecting a target by URL.
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub database_url: String,
 
     /// Scope all queries to this organization UUID. Omit for global (all orgs).

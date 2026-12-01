@@ -12,7 +12,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .ok_or("usage: producer <name> <request-key>")?;
     let key = std::env::args().nth(2).ok_or("missing request-key")?;
-    let database = database::connect(&std::env::var("DATABASE_URL")?).await?;
+    let database = database::connect().await?;
     let pool = database.pool().clone();
     runledger_postgres::ensure_schema_compatible_after_idempotency_cutover(&database).await?;
 

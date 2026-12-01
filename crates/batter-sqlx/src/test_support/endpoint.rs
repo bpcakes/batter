@@ -24,9 +24,8 @@ const DEFAULT_PORT: u16 = 5432;
 /// hostnames when it connects, so the endpoint must serve a single cluster
 /// throughout the run. Callers own the settings they change and pools they open.
 ///
-/// Migration: `LeaseDatabaseMismatch` and URL comparisons are superseded by
-/// [`HarnessEndpointReason::ForeignLease`]. Passing a lease from an independent
-/// harness at the same address now fails before connection construction.
+/// A lease from an independent harness at the same address is refused with
+/// [`HarnessEndpointReason::ForeignLease`] before connection construction.
 ///
 /// Migration: `test_support::harness_connect_options` moved to
 /// `test_support::low_level::harness_connect_options`.

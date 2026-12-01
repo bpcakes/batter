@@ -10,12 +10,11 @@ const PERSIST_JOB: &str = "profiles.persist";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let database_url = std::env::var("DATABASE_URL")?;
     let profile_id = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "p_123".to_owned());
 
-    let database = database::connect(&database_url).await?;
+    let database = database::connect().await?;
     let pool = database.pool().clone();
     ensure_schema_compatible_after_idempotency_cutover(&database).await?;
     ensure_job_definitions(&pool).await?;

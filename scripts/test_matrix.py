@@ -50,6 +50,10 @@ RUNLEDGER_TOOL_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "
                           "-p", "test_runledger_tools.py", "-v"]
 RUNLIMIT_CONSUMER = [sys.executable, "scripts/check_runlimit_consumer.py"]
 SINGLE_FACADE_CONSUMER = [sys.executable, "scripts/check_single_facade_consumer.py"]
+# Cargo stages the first-party siblings and builds the normalized SQLx archive
+# with the fixture feature. Its external harness must resolve from the registry.
+PACKAGED_SQLX = ["cargo", "package", "--locked", "--allow-dirty", "-p", "batter-test-support",
+                "-p", "batter-core", "-p", "batter-sqlx", "--features", "batter-sqlx/test-support"]
 SINGLE_FACADE_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
                           "-p", "test_single_facade_consumer.py", "-v"]
 RUNLIMIT_CONSUMER_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s", "scripts",
@@ -140,7 +144,8 @@ def parts():
                        [FACADE_CACHE_CONTROLS, RUNLIMIT_CONSUMER, RUNLIMIT_FEATURES, RUNLEDGER_TOOL_CONTROLS]),
                       # The single-facade consumer owns a PostgreSQL container and
                       # a full facade build; keep other consumers out of its batch.
-                      (["single-facade-consumer"], [SINGLE_FACADE_CONSUMER])],
+                      (["single-facade-consumer"], [SINGLE_FACADE_CONSUMER]),
+                      (["packaged-sqlx"], [PACKAGED_SQLX])],
         "runlimit": [(["runlimit-default", "runlimit-workspace"],
                       [RUNLIMIT_DEFAULT, RUNLIMIT_GRAPH])],
         "scripts": [(["runner-controls", "smoke-controls", "sqlx-runner-controls", "runlimit-controls"],
@@ -169,6 +174,7 @@ def selected_batches(planned, selected, jobs):
         ["runlimit-isolated-features", "runlimit-workspace", "facade-cache-controls", "runledger-tool-controls"],
         ["runlimit-consumer", "runlimit-default"],
         ["single-facade-consumer", "doctests"],
+        ["packaged-sqlx"],
     ]
     batches = [(labels, [commands.pop(label) for label in labels]) for labels in groups]
     if commands:

@@ -5,6 +5,7 @@
 //! Manual transaction outputs remain provisional until caller-paired completion.
 //! Pool closure waits for checkouts; it does not prove detached server-session termination.
 use crate::{PgProfiledPool, PgSessionProfile};
+use batter_core::operation::{OperationContext, OperationError};
 use batter_core::{RegistrationError, cleanup::CleanupSlot, lifecycle::Supervisor};
 use sqlx::{
     ConnectOptions, Database, PgPool, Postgres,
@@ -20,7 +21,11 @@ pub use crate::atomic::PgAtomicTransaction;
 /// defaults the database to the login, so an ambient `PGUSER` is refused there
 /// too. Other authentication and SQLx settings retain native semantics.
 /// The caller owns the resulting options and every connection it opens.
-/// Both refusal and parse errors omit the supplied URL.
+/// Both refusal and parse errors omit the supplied URL. SQLx can synchronously
+/// look up credentials in a password file. Its parser also emits tracing
+/// events containing unknown URL parameters and malformed password-file lines,
+/// so this call runs that parser with tracing disabled on the current thread.
+/// For a caller with an operation budget, use [`explicit_connect_options_in`].
 ///
 /// ```no_run
 /// # fn example(url: &str) -> Result<(), sqlx::Error> {
@@ -45,7 +50,10 @@ pub fn explicit_connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Err
     if !url.has_authority() || !Postgres::URL_SCHEMES.contains(&url.scheme()) {
         return Err(invalid());
     }
-    let options = PgConnectOptions::from_url(&url).map_err(|_| invalid())?;
+    let options = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+        PgConnectOptions::from_url(&url)
+    })
+    .map_err(|_| invalid())?;
     if options.get_database().is_none_or(str::is_empty)
         && url.username().is_empty()
         && !url.query_pairs().any(|(key, _)| key == "user")
@@ -56,6 +64,29 @@ pub fn explicit_connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Err
         ));
     }
     Ok(options)
+}
+
+/// Resolve explicit connection options within the caller's existing budget.
+/// Checks cancellation and the absolute deadline before and after the synchronous
+/// SQLx credential lookup. A blocked filesystem call can take longer to return.
+/// If the budget expired during lookup, the caller receives an interruption
+/// before it can create a pool from the result.
+///
+/// ```no_run
+/// # fn example(context: &batter_core::operation::OperationContext, url: &str)
+/// # -> Result<(), batter_core::operation::OperationError<sqlx::Error>> {
+/// let options = batter_sqlx::low_level::explicit_connect_options_in(context, url)?;
+/// let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options);
+/// # drop(pool); Ok(()) }
+/// ```
+pub fn explicit_connect_options_in(
+    context: &OperationContext,
+    url: &str,
+) -> Result<PgConnectOptions, OperationError<sqlx::Error>> {
+    context.check()?;
+    let result = explicit_connect_options(url);
+    context.check()?;
+    result.map_err(OperationError::Failed)
 }
 
 /// Connect a caller-owned profiled pool, probing configuration directly.

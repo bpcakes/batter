@@ -34,8 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Copied worker binaries need tracing-subscriber or another subscriber setup.
     tracing_subscriber::fmt::init();
 
-    let database_url = std::env::var("DATABASE_URL")?;
-    let database = database::connect(&database_url).await?;
+    let database = database::connect().await?;
     let pool = database.pool().clone();
 
     ensure_schema_compatible_after_idempotency_cutover(&database).await?;

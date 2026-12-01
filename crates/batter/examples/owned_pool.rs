@@ -3,11 +3,13 @@
 //! The executable root owns SIGINT and SIGTERM: either cancels the query, and
 //! the registered pool close still runs under its own cleanup budget.
 
-use batter::sqlx::{PgSessionProfile, PgSessionTimeouts, SqlxFailure, pool_in, probe};
+use batter::sqlx::{
+    PgProfileError, PgSessionProfile, PgSessionTimeouts, SqlxFailure, pool_in, probe,
+};
 use batter::{
     BoxError, RegistrationError,
     cleanup::{CleanupBudget, CleanupReport},
-    command::{Command, CommandFailure},
+    command::{Command, CommandCause, CommandFailure},
     operation::{OperationError, OperationOwner},
 };
 use sqlx::postgres::PgPoolOptions;
@@ -15,6 +17,8 @@ use std::{error::Error, fmt, process::ExitCode, time::Duration};
 
 enum ExampleError {
     Registration(RegistrationError),
+    Options(OperationError<sqlx::Error>),
+    Profile(PgProfileError),
     Query(OperationError<SqlxFailure>),
     Pool(SqlxFailure),
 }
@@ -48,6 +52,8 @@ impl Error for ExampleError {
         match self {
             Self::Registration(error) => Some(error),
             Self::Query(error) => Some(error),
+            Self::Options(error) => Some(error),
+            Self::Profile(error) => Some(error),
             Self::Pool(error) => Some(error),
         }
     }
@@ -61,31 +67,30 @@ async fn main() -> Result<ExitCode, BoxError> {
         eprintln!("DATABASE_URL is required");
         return Ok(ExitCode::FAILURE);
     };
-    let Some(database_url) = database_url.to_str() else {
+    let Ok(database_url) = database_url.into_string() else {
         eprintln!("DATABASE_URL must be valid Unicode");
         return Ok(ExitCode::FAILURE);
     };
-    let connect_options = match batter::sqlx::low_level::explicit_connect_options(database_url) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("{error}");
-            return Ok(ExitCode::FAILURE);
-        }
-    };
-
-    let login = connect_options.get_username();
-    let profile = PgSessionProfile::new(
-        login,
-        login,
-        vec!["public".into()],
-        PgSessionTimeouts::disabled(),
-    )?;
     let second = Duration::from_secs(1);
     let context = OperationOwner::new(Duration::from_secs(5))?.into_context();
     let cleanup = CleanupBudget::new(second, second, second)?;
     let owner = Command::new(context, cleanup, move |scope| {
         Box::pin(async move {
             scope.stage("postgres.pool")?;
+            let connect_options = batter::sqlx::low_level::explicit_connect_options_in(
+                scope.context(),
+                &database_url,
+            )
+            .map_err(ExampleError::Options)?;
+            let login = connect_options.get_username();
+            let profile = PgSessionProfile::new(
+                login,
+                login,
+                vec!["public".into()],
+                PgSessionTimeouts::disabled(),
+            )
+            .map_err(ExampleError::Profile)?;
+
             let pool = pool_in(
                 scope.reserve_cleanup("postgres.pool")?,
                 PgPoolOptions::new()
@@ -112,6 +117,12 @@ async fn main() -> Result<ExitCode, BoxError> {
             ExitCode::SUCCESS
         }
         Err(CommandFailure::Report(report)) => {
+            if let Err(CommandCause::Failed(ExampleError::Options(OperationError::Failed(
+                reason,
+            )))) = &report.work
+            {
+                eprintln!("{reason}");
+            }
             println!(
                 "query succeeded: {}; cleanup succeeded: {}; command succeeded: {}",
                 report.work.is_ok(),

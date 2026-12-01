@@ -9,12 +9,11 @@ const SEND_EMAIL_JOB: &str = "jobs.email.send";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let database_url = std::env::var("DATABASE_URL")?;
     let email_id = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "email_123".to_owned());
 
-    let database = database::connect(&database_url).await?;
+    let database = database::connect().await?;
     let pool = database.pool().clone();
     ensure_schema_compatible_after_idempotency_cutover(&database).await?;
     ensure_job_definition(&pool).await?;

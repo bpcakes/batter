@@ -92,6 +92,20 @@ pub enum HarnessEndpointReason {
     /// query in every lease and template URL it derives, so the parameter
     /// would override each one's database; name the admin database in the
     /// URL path instead.
+    ///
+    /// Migration: replace a `LeaseDatabaseMismatch` downcast for an overriding
+    /// `?dbname=other` with a `DatabaseParameter` reason check. Remove the
+    /// parameter and keep the administrative database in the URL path.
+    /// [`crate::test_support::FixtureEndpoint::parse`] returns the refusal
+    /// directly. An adopted suite reports `FixtureError::Endpoint`, and the
+    /// low-level native option helpers wrap the refusal in `sqlx::Error::Configuration`.
+    ///
+    /// ```
+    /// use batter_sqlx::test_support::{FixtureEndpoint, HarnessEndpointReason};
+    /// let refused = FixtureEndpoint::parse("postgres://owner@localhost/admin?dbname=other");
+    /// assert_eq!(refused.unwrap_err().reason(), HarnessEndpointReason::DatabaseParameter);
+    /// assert!(FixtureEndpoint::parse("postgres://owner@localhost/admin").is_ok());
+    /// ```
     DatabaseParameter,
     /// The admin URL contains a literal fragment delimiter. Encode a literal
     /// number sign in a setting as `%23`.

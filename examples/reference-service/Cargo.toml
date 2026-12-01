@@ -47,7 +47,7 @@ tokio-postgres = "=0.7.18"
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 batter = { workspace = true, features = ["sqlx-test-support", "runledger-test-support"] }
-postgres-test-harness = { git = "https://github.com/bpcakes/postgres-test-harness.git", rev = "b479175bd43871c84f4475c081f6aff6e4a2eb13", default-features = false }
+postgres-test-harness = { version = "0.3.0", git = "https://github.com/bpcakes/postgres-test-harness.git", rev = "b5f28240a716fa251ecd6a3bdd249f9acb0c2ab5", default-features = false }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "test-util", "net", "io-util"] }
 
 [[example]]

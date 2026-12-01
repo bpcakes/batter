@@ -2456,8 +2456,8 @@ dependencies = [
 
 [[package]]
 name = "postgres-test-harness"
-version = "0.2.0"
-source = "git+https://github.com/bpcakes/postgres-test-harness.git?rev=b479175bd43871c84f4475c081f6aff6e4a2eb13#b479175bd43871c84f4475c081f6aff6e4a2eb13"
+version = "0.3.0"
+source = "git+https://github.com/bpcakes/postgres-test-harness.git?rev=b5f28240a716fa251ecd6a3bdd249f9acb0c2ab5#b5f28240a716fa251ecd6a3bdd249f9acb0c2ab5"
 dependencies = [
  "sha2",
  "thiserror",
@@ -2903,6 +2903,7 @@ dependencies = [
 name = "runledger-tui"
 version = "0.13.0"
 dependencies = [
+ "batter-sqlx",
  "chrono",
  "clap",
  "crossterm",
@@ -2969,6 +2970,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
 ]
 
