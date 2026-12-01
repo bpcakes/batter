@@ -55,7 +55,8 @@ for commit `56814038f2a9cf6a34688ee39cd9f0e433487a1e`. The documentation,
 package-description, and rustdoc refresh in this checkout postdates that run.
 `batter-outbound-http` also postdates it. Its earlier local macOS evidence in
 `batter-8e8r` predates the owned-connection transport (`batter-u387`), whose
-verification is recorded separately; no new macOS or hosted run is claimed.
+verification is recorded separately. The package's suites have since run
+locally on macOS arm64 for `batter-0naj.1`; no hosted macOS run is claimed.
 The full workspace verification now requires Docker for native Runledger
 PostgreSQL 18 tests. Batter adapter/reference live PostgreSQL evidence remains
 scoped to the separately recorded runs. See
