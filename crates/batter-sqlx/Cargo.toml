@@ -24,7 +24,7 @@ test-support = ["dep:postgres-test-harness", "dep:batter-test-support", "dep:tok
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.11.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
-postgres-test-harness = { version = "0.3.0", git = "https://github.com/bpcakes/postgres-test-harness.git", rev = "b5f28240a716fa251ecd6a3bdd249f9acb0c2ab5", default-features = false, optional = true }
+postgres-test-harness = { workspace = true, optional = true }
 batter-test-support = { workspace = true, optional = true }
 # The harness's own URL parser, so fixture pools read its endpoint the same way.
 tokio-postgres = { version = "0.7.18", default-features = false, optional = true }
