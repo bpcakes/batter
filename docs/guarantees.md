@@ -542,7 +542,7 @@ stop ready while the connection is still running is handed off: `Handed` with
 response. Every
 unsent outcome returns before `send_request`, so a missed end never produces
 an unsent claim. A post-handshake TLS record without plaintext, such as a
-session ticket, is read without ending the connection. Which ends Tokio's read
+session ticket, does not by itself end the connection. Which ends Tokio's read
 returns is recorded in [the outbound references](references/outbound-http.md).
 
 | `DecidedExchange` | Evidence |
@@ -611,7 +611,12 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
 
   Counting every later decision-phase poll as an ended connection fails the
   ticket test alone; removing the ended-connection check before
-  `send_request` fails the `close_notify` test.
+  `send_request` fails the `close_notify` test. The server's drain starts
+  from plaintext its handshake reads already decrypted. A control drives a
+  rustls client by hand to send its Finished and a short application record
+  in one write and then close, and the drain must report the fragment; without
+  the buffered start it reports nothing. The fixture's decision fails on a
+  dropped release rather than treating it as an allow.
 - `failed_tls_handshake_is_not_dispatched_and_sends_no_http` keeps the peer
   reading after its HTTP answer until the client closes, and checks the whole
   stream as one ClientHello followed by nothing but TLS alerts. It also checks
@@ -645,8 +650,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   a stop and an ended connection together, the stop is reported. Dropping the
   exchange drops the decision and the connection, and nothing but the exchange
   polls the decision. Test builds count the decided path's `send_request`
-  calls, and those tests require none for a refusal, a late allow and an
-  ended connection, and one for a handoff. On an ended connection hyper has
+  calls, and those tests require none for a refusal, a decision interrupted at
+  the deadline or by cancellation, a late allow and an ended connection, and
+  one for a handoff. On an ended connection hyper has
   closed the request receiver, so only the count would show a call. An end
   that arrives during the verdict's own poll, after its idle read, is handed
   off, so no second read precedes the handoff. Removing each of seven guards
@@ -694,7 +700,9 @@ production handoff and driver with controlled I/O and a paused Tokio clock:
   a stalled TLS handshake never invoke the decision, that an allowed request
   is sent once with its response kept, the decision context's deadline,
   cancellation and scope, that an allow verdict returned after observed
-  cancellation is not handed off, that both forms run on spawned tasks, and
+  cancellation is not handed off, also when the cancellation first happens
+  inside the decision's own final poll (the gate reads it afresh after the
+  verdict), that both forms run on spawned tasks, and
   that a decision panic propagates. Cancellation during a stalled TLS
   handshake never invokes the decision, and the connection carried exactly one
   ClientHello in whole records with no request marker, as do the stalled
@@ -764,11 +772,12 @@ standalone no-default-features tests use no batter-core.
   A setup still pending at a stop is `NotAsked` without invoking the
   decision, and once the connection has been seen to end, a ready allow
   verdict is `AllowedUnsent(ConnectionEnded)` before any stop.
-- Without cooperative budget, `send`, `send_in` and every exchange after its
-  handoff observe their stops only in polls that have budget, because their
-  waits are `tokio::select!` and Tokio timers; a task that never leaves the
-  exchange budget delays those outcomes. The decided path reads its stops
-  directly before the handoff, during setup and while it decides.
+- Without cooperative budget, the pending setup wait of `send` and `send_in`
+  and every exchange's waits after its handoff observe their stops only in
+  polls that have budget, because those waits are `tokio::select!` and Tokio
+  timers; a task that never leaves the exchange budget delays those outcomes.
+  Entry refusals return before any such wait. The decided path reads its
+  stops directly before the handoff, during setup and while it decides.
 - No formatted value from this package includes URLs, queries, header values,
   bodies or a decision's values. Response accessors retain the actual headers
   and body; header values are sensitive. A query still reaches the provider and

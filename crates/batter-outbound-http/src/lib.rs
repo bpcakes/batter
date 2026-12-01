@@ -246,11 +246,12 @@
 //!   exchange can drop a pending decision but cannot stop work it spawned or a
 //!   remote effect it started. An allow verdict returned after the deadline is
 //!   `AllowedUnsent`; a late refusal is `Refused`.
-//! - Without cooperative budget, `send`, `send_in` and every exchange after its
-//!   handoff observe their stops only in polls that have budget, because their
-//!   waits are `tokio::select!` and Tokio timers; a task that never leaves the
-//!   exchange budget delays those outcomes. The decided path reads its stops
-//!   directly before the handoff, during setup and while it decides.
+//! - Without cooperative budget, the pending setup wait of `send` and `send_in`
+//!   and every exchange's waits after its handoff observe their stops only in
+//!   polls that have budget, because those waits are `tokio::select!` and Tokio
+//!   timers; a task that never leaves the exchange budget delays those outcomes.
+//!   Entry refusals return before any such wait. The decided path reads its
+//!   stops directly before the handoff, during setup and while it decides.
 //! - The package adds no instrumentation. `Exchange::label()` provides twelve
 //!   fixed labels and `DecidedExchange::label()` eighteen.
 //!   rustls-platform-verifier can log certificate failures and names; rustls can

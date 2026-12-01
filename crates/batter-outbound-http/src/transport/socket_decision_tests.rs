@@ -132,9 +132,13 @@ impl Future for Released {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.asked.send_replace(Asked::Asked);
-        Pin::new(&mut self.release)
-            .poll(cx)
-            .map(|_| Verdict::Allow(GRANT))
+        // Only a sent release, after the observation that authorises it,
+        // allows; a dropped sender is a broken fixture, never a verdict.
+        match Pin::new(&mut self.release).poll(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Verdict::Allow(GRANT)),
+            Poll::Ready(Err(_)) => panic!("the release was dropped without being sent"),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

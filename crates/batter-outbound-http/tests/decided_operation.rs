@@ -189,6 +189,36 @@ async fn an_allow_verdict_after_observed_cancellation_is_not_handed_off() {
     assert_no_request(&peer).await;
 }
 
+/// A cancellation that first happens inside the decision's own final poll is
+/// still seen after the verdict, because the gate reads cancellation afresh
+/// then: the allow verdict returned in that same poll is not handed off. A
+/// check cached at the start of that poll would hand it off.
+#[tokio::test]
+async fn cancellation_during_the_verdicts_own_poll_is_seen_after_the_verdict() {
+    let peer = Peer::start([Step::Read, Step::Hold]).await;
+    let request = effect(&peer);
+    let operation = owner(Duration::from_secs(5));
+    let caller = &operation;
+    let outcome = request
+        .send_decided_in(operation.context(), limit(1024), async move |decision| {
+            // No await: the cancellation, its observation through the
+            // decision's context and the verdict share one poll.
+            caller.cancel();
+            assert!(
+                matches!(decision.check(), Err(Interruption::Cancelled)),
+                "the decision did not see the cancellation"
+            );
+            Verdict::<_, ()>::Allow("grant")
+        })
+        .await;
+    assert!(
+        matches!(&outcome, DecidedExchange::AllowedUnsent("grant", unsent) if unsent.reason() == UnsentReason::Cancelled),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.label(), "allowed_unsent.cancelled");
+    assert_no_request(&peer).await;
+}
+
 /// The decision's context observes the caller's cancellation. Its own scope
 /// ending is shown under stops that leave the caller's context alone.
 #[tokio::test]

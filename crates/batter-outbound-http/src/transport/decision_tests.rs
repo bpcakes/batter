@@ -231,6 +231,7 @@ async fn an_allowed_request_is_handed_off_once_and_its_response_kept() {
 async fn a_decision_pending_at_the_deadline_is_dropped_and_undecided() {
     let (dropped, decide) = stalled();
     let started = Instant::now();
+    let before = handoffs();
     deciding!(decide => exchange, _cancel, peer);
     let outcome = exchange.await;
     let elapsed = Instant::now() - started;
@@ -241,6 +242,11 @@ async fn a_decision_pending_at_the_deadline_is_dropped_and_undecided() {
     );
     assert_eq!(outcome.label(), "undecided.deadline");
     assert!(outcome.proves_unsent());
+    assert_eq!(
+        handoffs(),
+        before,
+        "an undecided exchange called send_request"
+    );
     assert!(dropped.load(Ordering::SeqCst), "the decision survived");
     assert!(
         written(peer).await.is_empty(),
@@ -251,6 +257,7 @@ async fn a_decision_pending_at_the_deadline_is_dropped_and_undecided() {
 #[tokio::test(start_paused = true)]
 async fn cancellation_while_deciding_drops_the_decision_and_is_undecided() {
     let (dropped, decide) = stalled();
+    let before = handoffs();
     deciding!(decide => exchange, cancel, peer);
     assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
     assert!(!dropped.load(Ordering::SeqCst), "dropped while pending");
@@ -259,6 +266,11 @@ async fn cancellation_while_deciding_drops_the_decision_and_is_undecided() {
         panic!("cancellation did not stop the exchange");
     };
     assert_eq!(outcome.label(), "undecided.cancelled", "{outcome:?}");
+    assert_eq!(
+        handoffs(),
+        before,
+        "an undecided exchange called send_request"
+    );
     assert!(dropped.load(Ordering::SeqCst), "the decision survived");
     assert!(
         written(peer).await.is_empty(),

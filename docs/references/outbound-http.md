@@ -281,8 +281,12 @@ are source observations.
   are read as the response. Every unsent return precedes `send_request`, so a missed end never
   produces an unsent claim. Over TLS, tokio-rustls returns end of stream for a
   `close_notify` although TCP stays open. A post-handshake record without
-  plaintext, such as a session ticket, makes the read return `Pending`, so the
-  connection still runs.
+  plaintext, such as a session ticket, does not by itself end the session.
+  tokio-rustls keeps reading while the session wants input
+  (`src/common/mod.rs:197-210`) and then returns what is buffered (`:212`). A
+  ticket alone therefore leaves the read `Pending` and the connection running,
+  while a ticket followed by a `close_notify` in the same read is stored and
+  then returns end of stream.
 
   The idle poll can also see the connection fail without its read returning
   an end. Hyper's `poll_loop` flushes the transport on every iteration
@@ -304,13 +308,24 @@ are source observations.
   `tokio::task::coop::has_budget_remaining()` is false, it returns `Pending`
   through `coop::poll_proceed` instead of asking the decision. That spends no
   budget and arranges another poll, whose fresh budget lets the read look.
-  When the exchange runs as a task on a Tokio worker, `poll_proceed` defers the
-  wake until the scheduler regains control (`src/task/coop/mod.rs:396-398`).
-  The root future of `Runtime::block_on` has a budget too
-  (`src/runtime/park.rs:376`) but no worker context, so `context::defer` wakes
-  it at once (`src/runtime/context.rs:173`). The next poll can then come before
-  any I/O driver has processed new readiness, and nothing here assumes
-  otherwise. With the gate stopped no handoff can follow, so
+  Where that wake lands depends on the scheduler context.
+  `poll_proceed` registers it through `context::defer`
+  (`src/task/coop/mod.rs:396-398`), which defers the wake when a scheduler
+  context is set and wakes at once when none is (`src/runtime/context.rs:173-183`).
+
+  - A spawned task has that context on either scheduler.
+  - A current-thread `block_on` root that owns the scheduler core is polled
+    under `set_scheduler` (`src/runtime/scheduler/current_thread/mod.rs:906`)
+    with a budget (`:830`). Its `park` wakes the deferred list after driving
+    I/O (`:465-473`).
+  - The root future of a multi-thread `Runtime::block_on`, or of a
+    current-thread one while another thread holds the core (`:211-222`), is
+    polled on the calling thread with a budget (`src/runtime/park.rs:376`) but
+    no scheduler context, so it is woken at once. Its next poll can come before
+    any I/O driver has processed new readiness.
+
+  The exchange needs only another poll, and nothing here assumes the order.
+  With the gate stopped no handoff can follow, so
   the decision is asked as usual even without budget; the stop is then
   reported, and it outranks an end anyway, because the gate is checked before
   the connection-ended check. Once the connection future has finished, no read
@@ -569,6 +584,29 @@ Each of these mutations, run alone and restored (local macOS arm64), failed:
 | The handoff between the gate check and the ended check | the ended-connection test, through the count alone |
 | Polling the connection again after a ready verdict | the during-the-verdict test, alone |
 | Removing the ended check | six tests |
+
+The terminal review of round 10 again found no behaviour defect. It found:
+- the two interrupted-decision tests did not count handoff calls;
+- nothing distinguished a fresh cancellation read after the verdict from one
+  cached at the start of the verdict's poll;
+- the TLS drain could miss plaintext that a handshake read had already
+  decrypted;
+- the fixture's decision treated a dropped release as an allow;
+- wording gaps: the `Verdict` rustdoc's converse, the `block_on` wake, a
+  ticket's read result, and the budget limit for plain sends.
+
+Round 11 counts handoffs in the interrupted tests. It adds a context-form test
+whose decision cancels the owner inside its own final poll, a hand-driven
+rustls client control for the drain, and an explicit release failure, and it
+corrects the wording.
+
+Each of these mutations, run alone and restored (local macOS arm64), failed:
+
+| Mutation | Failing tests |
+| --- | --- |
+| A handoff in the interruption branch | both interrupted-decision tests, through the count |
+| A cancellation read cached at the start of each decision-phase poll, the clock still read afresh | the final-poll cancellation test, alone |
+| The drain without its buffered start | the drain control, alone (3 of 3 runs) |
 
 ## Capacity and blocking work (2026-11-11)
 

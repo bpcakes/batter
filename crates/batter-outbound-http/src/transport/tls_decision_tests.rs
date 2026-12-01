@@ -119,16 +119,16 @@ impl Server {
         self.sent += bytes.len();
     }
 
-    /// Complete the handshake on both sides, reading in small chunks. Records
-    /// queued once it is complete, such as TLS 1.3 session tickets, stay
-    /// unsent.
-    async fn handshake(&mut self) {
+    /// Complete the handshake on both sides, reading at most `chunk` bytes at
+    /// a time. Records queued once it is complete, such as TLS 1.3 session
+    /// tickets, stay unsent.
+    async fn handshake(&mut self, chunk: usize) {
         while self.tls.is_handshaking() {
             if self.tls.wants_write() {
                 let flight = self.take_records();
                 self.send(&flight).await;
             } else {
-                assert!(self.receive(HANDSHAKE_CHUNK).await > 0, "the client closed");
+                assert!(self.receive(chunk).await > 0, "the client closed");
             }
         }
         // TLS 1.2 completes the server's side as it queues its own Finished,
@@ -182,9 +182,10 @@ impl Server {
         }
     }
 
-    /// Read a request head and answer it, then return the plaintext received.
+    /// Read a request head and answer it, then return the plaintext received,
+    /// starting from any the handshake reads already decrypted.
     async fn answer(&mut self) -> Vec<u8> {
-        let mut received = Vec::new();
+        let mut received = self.plaintext();
         while !received.ends_with(b"\r\n\r\n") {
             let read = self.receive(4096).await;
             received.extend(self.plaintext());
@@ -201,9 +202,11 @@ impl Server {
         received
     }
 
-    /// Every plaintext byte the client sends until it closes the connection.
+    /// Every plaintext byte the client sends until it closes the connection,
+    /// starting from any that earlier reads, the handshake's included, already
+    /// decrypted.
     async fn drain(&mut self) -> Vec<u8> {
-        let mut received = Vec::new();
+        let mut received = self.plaintext();
         while self.receive(4096).await > 0 {
             received.extend(self.plaintext());
         }
@@ -294,7 +297,7 @@ async fn allowed_after(
     };
     let server = async {
         let mut server = Server::accept(&listener, server_config).await;
-        server.handshake().await;
+        server.handshake(HANDSHAKE_CHUNK).await;
         asked
             .wait_for(|asked| *asked == Asked::Asked)
             .await
@@ -370,4 +373,60 @@ async fn a_close_notify_while_deciding_ends_the_connection_and_the_request_is_un
     })
     .await
     .expect("bounded TLS decision");
+}
+
+/// The fixture control behind "no plaintext reached the server": the drain
+/// counts plaintext that a handshake read already decrypted. A client driven
+/// by hand sends its Finished and a short application record in one write and
+/// closes; the server's last handshake read takes both, and the drain must
+/// still report the fragment.
+#[tokio::test(flavor = "current_thread")]
+async fn the_drain_counts_plaintext_decrypted_by_a_handshake_read() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (server_config, client_config, _stored) = trusted_pair(&rustls::version::TLS13, 0);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let client = async move {
+            let name = ServerName::try_from("localhost").unwrap();
+            let mut tls = rustls::ClientConnection::new(client_config, name).unwrap();
+            while tls.is_handshaking() {
+                if tls.wants_write() {
+                    let mut flight = Vec::new();
+                    while tls.wants_write() {
+                        tls.write_tls(&mut flight).unwrap();
+                    }
+                    tcp.write_all(&flight).await.unwrap();
+                } else {
+                    let mut chunk = vec![0; 4096];
+                    let read = tcp.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "the server closed during the handshake");
+                    let mut rest = &chunk[..read];
+                    while !rest.is_empty() {
+                        tls.read_tls(&mut rest).unwrap();
+                        tls.process_new_packets().unwrap();
+                    }
+                }
+            }
+            // The client's Finished is queued; the fragment follows it in the
+            // same write.
+            std::io::Write::write_all(&mut tls.writer(), b"GET").unwrap();
+            let mut last = Vec::new();
+            while tls.wants_write() {
+                tls.write_tls(&mut last).unwrap();
+            }
+            tcp.write_all(&last).await.unwrap();
+            tcp.shutdown().await.unwrap();
+        };
+        let server = async {
+            let mut server = Server::accept(&listener, server_config).await;
+            server.handshake(4096).await;
+            server.drain().await
+        };
+        let ((), plaintext) = tokio::join!(client, server);
+        assert_eq!(plaintext, b"GET", "the drain lost decrypted plaintext");
+    })
+    .await
+    .expect("bounded TLS fixture control");
 }
