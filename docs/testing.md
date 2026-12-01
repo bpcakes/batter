@@ -145,9 +145,10 @@ requires `DATABASE_URL`, `BATTER_SQLX_AUTH_ACCEPT_URL` and
 and its selected schema/authority policy. Never point these commands at a
 non-disposable database. Provisioning remains external to Batter.
 
-The live decision cases create their objects in a schema of their own. One
-runner names it at random in the test process and drops it with `DROP SCHEMA
-... CASCADE` after the body, whatever the body did; see the
+Each live decision case that creates objects does so in a schema of its own.
+One runner names that schema at random in the test process and drops it with
+`DROP SCHEMA ... CASCADE` after the body, whatever the body did. Cases that
+create nothing keep their own profiled-pool sequence. See the
 [case schema fixture](../crates/batter-sqlx/tests/atomic_live/decision_schema.rs).
 Its boundary has five parts:
 - The suite runs in a disposable database that only the suite uses.

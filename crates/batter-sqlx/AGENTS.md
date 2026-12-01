@@ -51,15 +51,18 @@ PostgreSQL 18 is the minimum supported server.
   supply the server evidence for the reset. The transcripts bind no type
   declared by name; `tests/atomic_live/decision_types.rs` shows SQLx looking one
   up between Parse and Bind when it is nested in a composite argument.
-- `tests/atomic_live/decision_schema.rs`: the schema each live decision case
-  creates its objects in. Its name is `batter_decision_<UUID v4>`, generated in
-  the test process. Nothing goes in `public`, and no name derives from a PID.
-  - Every schema case runs through one runner, `decision_case`. The runner
-    creates the schema and gives the body the schema, the fixture and a profiled
-    pool on that schema. Then, whatever the body did, it closes the pool, tears
-    the schema down and finishes the fixture. Creating and removing a schema are
-    private to that module and its child test module, so no case orders or skips
-    those steps.
+- `tests/atomic_live/decision_schema.rs`: the schema that a live decision
+  case creates its objects in, when it creates any. Its name is
+  `batter_decision_<UUID v4>`, generated in the test process. Nothing goes in
+  `public`, and no name derives from a PID. Cases that create nothing (the
+  text-without-a-command case and those in `decision_read.rs`) keep their own
+  profiled-pool sequence.
+  - Every case that creates objects runs through one runner, `decision_case`.
+    The runner creates the schema and gives the body the schema, the fixture and
+    a profiled pool on that schema. Then, whatever the body did, it closes the
+    pool, tears the schema down and finishes the fixture. Creating and removing
+    a schema are private to that module and its child test module, so no case
+    orders or skips those steps.
   - Teardown is one `DROP SCHEMA <name> CASCADE`, with `IF EXISTS` only when the
     outcome of CREATE SCHEMA is unknown.
   - Statements run on one control connection within the shared local bound.

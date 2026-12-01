@@ -1,8 +1,10 @@
 //! Decision reads that create server objects: what committed, what never ran,
 //! statements whose result types a new connection does not know yet, and a
-//! statement prepared elsewhere. Each case runs through `decision_case`, which
-//! gives it a schema of its own and tears that schema down after the body,
-//! whatever the body did; every observation inside a body is fallible.
+//! statement prepared elsewhere. Each case that creates objects runs through
+//! `decision_case`, which gives it a schema of its own and tears that schema
+//! down after the body, whatever the body did. The text-without-a-command case
+//! creates nothing and keeps its own profiled-pool sequence. Every observation
+//! inside a body is fallible.
 use super::{
     decision_read::{close, code, profiled},
     decision_schema::decision_case,
