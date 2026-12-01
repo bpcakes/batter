@@ -270,6 +270,7 @@ mod tests {
             max_attempts: 3,
             timeout_seconds: 30,
             next_run_at: RawPgTimestamp::from(t),
+            reap_deferred_until: None,
             lease_expires_at: None,
             last_heartbeat_at: None,
             worker_id: None,

@@ -450,3 +450,127 @@ async fn only_a_claim_advances_the_generation_and_nothing_resets_it() {
 
     teardown_ephemeral_pool(pool, database).await;
 }
+
+#[tokio::test]
+async fn stale_release_does_not_wait_on_the_reclaimed_row() {
+    let (pool, database) = setup_ephemeral_pool("stale_release_lock", 3).await;
+    support::register_test_job_definition(&pool, JOB_TYPE).await;
+    let (stale, current) = reclaim(&pool, ReleasedBy::Worker).await;
+    let before = durable_state(&pool, current.id).await;
+    let mut holder = pool.begin().await.expect("begin holder");
+    sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE")
+        .bind(current.id)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("hold current claim");
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        release_unstarted_job_claim(&pool, stale.identity(), "STALE", 0),
+    )
+    .await;
+    holder.rollback().await.expect("release current claim lock");
+    assert_refused(
+        result.expect("stale release waited for the current claim"),
+        RELEASE_NOT_APPLICABLE,
+        "locked reclaim",
+    );
+    assert_eq!(durable_state(&pool, current.id).await, before);
+    release_unstarted_job_claim(&pool, current.identity(), "CURRENT", 0)
+        .await
+        .expect("current release");
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn expired_release_diagnoses_only_its_own_attempt_without_locking() {
+    let (pool, database) = setup_ephemeral_pool("expired_release_diagnostic", 3).await;
+    support::register_test_job_definition(&pool, JOB_TYPE).await;
+    let (stale, current) = reclaim(&pool, ReleasedBy::Worker).await;
+    expire_lease(&pool, current.id).await;
+    sqlx::query("DELETE FROM job_attempts WHERE job_id = $1 AND run_number = $2 AND attempt = $3")
+        .bind(current.id)
+        .bind(current.run_number)
+        .bind(current.attempt())
+        .execute(&pool)
+        .await
+        .expect("remove the current attempt");
+    let before = durable_state(&pool, current.id).await;
+    let mut holder = pool.begin().await.expect("begin holder");
+    sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE")
+        .bind(current.id)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("hold expired claim");
+    let (old, exact) = tokio::time::timeout(Duration::from_secs(2), async {
+        let old = release_unstarted_job_claim(&pool, stale.identity(), "STALE", 0).await;
+        let exact = release_unstarted_job_claim(&pool, current.identity(), "EXPIRED", 0).await;
+        (old, exact)
+    })
+    .await
+    .expect("neither diagnostic may wait for the queue lock");
+    holder.rollback().await.expect("release queue lock");
+    assert_refused(old, RELEASE_NOT_APPLICABLE, "previous generation");
+    let Err(Error::QueryError(error)) = exact else {
+        panic!("expired exact identity must diagnose its missing attempt: {exact:?}");
+    };
+    assert_eq!(
+        error.lease_decode_error(),
+        Some(runledger_postgres::JobLeaseDecodeError::MissingAttemptRow)
+    );
+    assert_eq!(durable_state(&pool, current.id).await, before);
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn release_diagnoses_unreadable_expiry_while_the_queue_row_is_locked() {
+    use runledger_postgres::{JobLeaseDecodeError, JobLeaseTimestampField};
+
+    let (pool, database) = setup_ephemeral_pool("release_expiry_range", 3).await;
+    support::register_test_job_definition(&pool, JOB_TYPE).await;
+    let id = support::enqueue_test_job(&pool, JOB_TYPE, None, &json!({})).await;
+    let claimed = claim(&pool).await;
+
+    for expiry in ["infinity", "270000-01-01 UTC", "262143-01-01 UTC"] {
+        sqlx::query("UPDATE job_queue SET lease_expires_at = $2::text::timestamptz WHERE id = $1")
+            .bind(id)
+            .bind(expiry)
+            .execute(&pool)
+            .await
+            .expect("seed unreadable expiry");
+        let before = durable_state(&pool, id).await;
+        let mut holder = pool.begin().await.expect("begin holder");
+        sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("hold malformed lease");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            release_unstarted_job_claim(&pool, claimed.identity(), "RELEASE", 0),
+        )
+        .await;
+        holder.rollback().await.expect("release queue lock");
+        let Err(Error::QueryError(error)) = result.expect("diagnosis waited for the queue lock")
+        else {
+            panic!("expected a decode error for {expiry}");
+        };
+        assert_eq!(
+            error.lease_decode_error(),
+            Some(JobLeaseDecodeError::TimestampOutOfRange {
+                field: JobLeaseTimestampField::LeaseExpiresAt,
+            }),
+            "{expiry}"
+        );
+        assert_eq!(durable_state(&pool, id).await, before);
+    }
+
+    sqlx::query("UPDATE job_queue SET lease_expires_at = TIMESTAMPTZ '262142-12-31 23:59:59.999999+00' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("seed last decodable microsecond");
+    release_unstarted_job_claim(&pool, claimed.identity(), "RELEASE", 0)
+        .await
+        .expect("the last decodable expiry grants a live release");
+    teardown_ephemeral_pool(pool, database).await;
+}

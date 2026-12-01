@@ -105,9 +105,10 @@ pub use types::{
     JobRuntimeConfigUpsert, JobScheduleCatalogSyncEntry, JobScheduleCatalogSyncReport,
     JobScheduleJobTypeReference, JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord,
     JobSuccessCompletionOutcome, JobSummary, JobSummaryCursor, JobSummaryFilter,
-    NonRequeueableJobStatusError, ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation,
-    ReapExpiredLeaseDeferredError, ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult,
-    ReapedLeaseDisposition, ReapedLeaseRecord, ReapedTerminalLeaseRecord, RequeueableJobStatus,
+    NonRequeueableJobStatusError, ReapEligibility, ReapExpiredLeaseCleanupError,
+    ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
+    ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult, ReapedLeaseDisposition,
+    ReapedLeaseRecord, ReapedTerminalLeaseRecord, RequeueableJobStatus,
     SuccessfulReplayEnqueuedEventPayload,
 };
 pub use workflow_types::{
@@ -165,6 +166,23 @@ pub mod test_support {
         claim_generation: i64,
     ) -> JobLeaseIdentity<'_> {
         JobLeaseIdentity::from_claim(job_id, run_number, attempt, worker_id, claim_generation)
+    }
+
+    /// Pairs a leased fixture record with a generation for testing claim consumers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a lease decode error if the record is outside the leased state.
+    ///
+    /// ```
+    /// # use runledger_postgres::jobs::{JobQueueRecord, test_support::claimed_job};
+    /// # fn example(record: JobQueueRecord) -> runledger_postgres::Result<()> {
+    /// let claim = claimed_job(record, 8)?;
+    /// assert_eq!(claim.identity().job_id(), claim.id);
+    /// # Ok(()) }
+    /// ```
+    pub fn claimed_job(record: JobQueueRecord, generation: i64) -> crate::Result<ClaimedJob> {
+        ClaimedJob::from_claim(record, generation)
     }
 
     /// Changes a claimed job's in-memory record, for tests where it must differ

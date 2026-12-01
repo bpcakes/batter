@@ -121,6 +121,7 @@ pub fn test_lease_for_status(status: JobStatus) -> JobLeaseState {
             prior_attempt: None,
         },
         JobStatus::Leased => JobLeaseState::Leased {
+            reap_eligibility: runledger_postgres::jobs::ReapEligibility::OnExpiry,
             owner: JobLeaseOwner::new("worker-test").expect("non-blank owner"),
             expiry: now,
             heartbeat: now,

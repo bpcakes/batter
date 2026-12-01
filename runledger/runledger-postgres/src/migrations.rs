@@ -188,24 +188,43 @@ impl fmt::Display for WorkflowJobLinkTriggerDiagnostic {
 /// [`ensure_schema_compatible_after_idempotency_cutover`] for startup checks
 /// during that staged rollout.
 ///
-/// # Claim-generation rollout
+/// # Rolling out claim generations and reaper deferrals
 ///
-/// Install migration `202611300001` before starting workers that use claim
-/// identities. The status trigger advances the generation even for older
-/// writers. Workers need `SELECT (claim_generation)` on `job_queue`; the
-/// trigger owns updates to that column. For a column-restricted exact-role
-/// deployment, provision the new worker login separately and keep the original
-/// login for older processes and rollback. Drain older workers and reapers
-/// and settle their leases before relying on generation fencing. Rolling code
-/// back with its original role retains the schema and restores the older
-/// worker's lease behavior.
+/// Use the protected migrator once all pending migrations are approved. While
+/// pre-0.11 workflow writers or leases remain, keep the expand triggers from
+/// `202608240001` and use an external migrator that records individual canonical
+/// versions. Leave `202608240002` pending. Apply the remaining additive versions
+/// in order, skipping those already recorded: `202609050001` (schedule its two
+/// blocking summary-index builds), `202611300001`, `202612010001`, then
+/// `202612010002`. Before recording `202612010003`, call
+/// [`prepare_online_indexes_for_external_migrator`] and confirm
+/// `idx_job_queue_reap_due` is built or already valid. Apply the canonical
+/// migration to adopt the index. Use read-only startup verification throughout
+/// this window. Applying the workflow contract closes rollback to pre-0.11 writers.
+///
+/// Before creating the status trigger function, exact-role deployments should
+/// run `ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`
+/// as the dedicated migration owner. This changes that owner's global defaults
+/// for new functions in the database. Migration `202612010001` also revokes PUBLIC execution on
+/// the installed function. Direct workers need `SELECT (claim_generation,
+/// reap_deferred_until)` and `UPDATE (reap_deferred_until)` on `job_queue`.
+/// The trigger owns generation updates. Provision the new binary's full
+/// exact-role manifest on a separate login and retain the original login for
+/// older processes and code rollback.
+///
+/// Drain older workers and reapers and settle their leases before relying on
+/// generation fencing or lease-local deferral. Older workers can still write
+/// through stale handles and older reapers can extend expiry. A new reaper
+/// can immediately inspect an expired row whose old retry was recorded in
+/// `next_run_at`. For code rollback, keep the additive schema and use the older
+/// worker's role with a binary compatible with the installed workflow schema.
 ///
 /// Unlike raw [`MIGRATOR`] execution, this filters shared SQLx history through
 /// Runledger's migration compatibility fence so declared additive migrations
 /// can coexist with older compatible startup code.
 ///
 /// Bundled index builds that would block queue writes on a populated table
-/// (`202605220001`, `202607280004` and `202609050001`) run online: each such
+/// (`202605220001`, `202607280004`, `202609050001` and `202612010003`) run online: each such
 /// migration is recorded under its canonical checksum, its remaining
 /// statements commit first, and its declared indexes are then built with
 /// `CREATE INDEX CONCURRENTLY` outside a transaction. Every later call leaves
@@ -229,7 +248,7 @@ impl fmt::Display for WorkflowJobLinkTriggerDiagnostic {
 /// not run one beside a starting Runledger process. Column additions and
 /// validating `CHECK` constraints in bundled migrations still take their
 /// ordinary locks. External tooling that applies the canonical SQL itself can
-/// prebuild the adoptable pair with
+/// prebuild the adoptable indexes with
 /// [`prepare_online_indexes_for_external_migrator`].
 ///
 /// A local migration-lock wait expiry returns [`SchemaCompatibilityError::MigrationLockTimeout`].
@@ -429,34 +448,27 @@ async fn inspect_schema(
         }
     }
 
-    let applied = applied_runledger_migrations(&history, &expected_migrations);
-    let applied_by_version: HashMap<_, _> = applied
-        .iter()
-        .map(|applied_migration| (applied_migration.version, applied_migration))
+    let applied_versions: HashSet<_> = applied_runledger_migrations(&history, &expected_migrations)
+        .into_iter()
+        .map(|migration| migration.version)
         .collect();
-    let latest_applied_version = applied.iter().map(|migration| migration.version).max();
-
-    for migration in MIGRATOR
+    // The protected runner records a migration before building its online indexes.
+    // Report that build even when the runner has yet to apply a later migration.
+    online::verify_applied_indexes(conn, database, &applied_versions).await?;
+    if let Some(version) = MIGRATOR
         .iter()
         .filter(|migration| migration.migration_type.is_up_migration())
+        .map(|migration| migration.version)
+        .find(|version| {
+            *version != WORKFLOW_STEP_JOB_LINK_CONTRACT_MIGRATION_VERSION
+                && !applied_versions.contains(version)
+        })
     {
-        match applied_by_version.get(&migration.version) {
-            Some(applied_migration) => {
-                validate_checksum(migration.version, applied_migration, migration)
-                    .map_err(SchemaCompatibilityError::from)?
-            }
-            None => {
-                if migration.version == WORKFLOW_STEP_JOB_LINK_CONTRACT_MIGRATION_VERSION {
-                    continue;
-                }
-                return Err(SchemaCompatibilityError::Incompatible(
-                    MigrateError::VersionTooNew(
-                        migration.version,
-                        latest_applied_version.unwrap_or_default(),
-                    ),
-                ));
-            }
-        }
+        return Err(MigrateError::VersionTooNew(
+            version,
+            applied_versions.iter().copied().max().unwrap_or_default(),
+        )
+        .into());
     }
 
     if let Some(error) = missing_relation {
@@ -464,8 +476,6 @@ async fn inspect_schema(
     }
     validate_workflow_job_link_expand_schema(conn, database).await?;
     status_trigger::validate(conn, database).await?;
-    let applied_versions: HashSet<i64> = applied_by_version.keys().copied().collect();
-    online::verify_applied_indexes(conn, database, &applied_versions).await?;
     reject_legacy_idempotency_rows(conn, database).await
 }
 

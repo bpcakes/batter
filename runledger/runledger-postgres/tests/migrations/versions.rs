@@ -15,6 +15,7 @@ pub const WORKFLOW_STEP_JOB_LINK_EXPAND_MIGRATION_VERSION: i64 = 202608240001;
 pub const WORKFLOW_STEP_JOB_LINK_CONTRACT_MIGRATION_VERSION: i64 = 202608240002;
 pub const JOB_SUMMARY_PAGINATION_MIGRATION_VERSION: i64 = 202609050001;
 pub const JOB_CLAIM_GENERATION_MIGRATION_VERSION: i64 = 202611300001;
+pub const REAPER_MIGRATIONS: [i64; 3] = [202612010001, 202612010002, 202612010003];
 pub const COMPATIBILITY_FENCE_EXEMPT_MIGRATION_VERSIONS: &[i64] = &[
     // Adds replay lineage and a read-only metrics view without changing legacy writes.
     REPLAY_METRICS_MIGRATION_VERSION,
@@ -45,4 +46,7 @@ pub const COMPATIBILITY_FENCE_EXEMPT_MIGRATION_VERSIONS: &[i64] = &[
     // Adds a defaulted column and a trigger that advances it for every writer.
     // Binaries that predate it start, claim and settle jobs on this schema.
     JOB_CLAIM_GENERATION_MIGRATION_VERSION,
+    REAPER_MIGRATIONS[0],
+    REAPER_MIGRATIONS[1],
+    REAPER_MIGRATIONS[2],
 ];

@@ -396,22 +396,25 @@ async fn assert_reaper_isolates_corrupt_and_recovers_healthy(
     assert_eq!(deferred.lease_decode_error, Some(expected));
     assert!(!deferred.error_message.contains(SECRET_MARKER));
 
-    let (status, lease_expires_at, next_run_at): (String, Option<DateTime<Utc>>, DateTime<Utc>) =
-        sqlx::query_as(
-            "SELECT status::text, lease_expires_at, next_run_at FROM job_queue WHERE id = $1",
-        )
-        .bind(corrupt_job_id)
-        .fetch_one(pool)
-        .await
-        .expect("load deferred corrupt row");
+    let (status, lease_expires_at, reap_deferred_until): (
+        String,
+        Option<DateTime<Utc>>,
+        DateTime<Utc>,
+    ) = sqlx::query_as(
+        "SELECT status::text, lease_expires_at, reap_deferred_until FROM job_queue WHERE id = $1",
+    )
+    .bind(corrupt_job_id)
+    .fetch_one(pool)
+    .await
+    .expect("load deferred corrupt row");
     assert_eq!(status, "LEASED");
     assert!(
         lease_expires_at.expect("deferred lease_expires_at") < Utc::now(),
         "deferring a corrupt row must keep its expired lease fenced"
     );
     assert!(
-        next_run_at > Utc::now(),
-        "deferred corrupt row must postpone only its reaper retry schedule on next_run_at"
+        reap_deferred_until > Utc::now(),
+        "deferred corrupt row must postpone only its reaper retry schedule on reap_deferred_until"
     );
 }
 

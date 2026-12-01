@@ -4,7 +4,9 @@ pub use super::diagnostic::{ObservedError, error_detail};
 use chrono::{DateTime, TimeDelta, Utc};
 use runledger_core::jobs::{JobStage, JobStatus};
 use runledger_postgres::DbPool;
-use runledger_postgres::jobs::{JobQueueRecord, get_job_by_id};
+use runledger_postgres::jobs::{
+    ClaimedJob, JobQueueRecord, get_job_by_id, test_support::job_lease_identity,
+};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
@@ -104,6 +106,28 @@ impl<'a> Observer<'a> {
 }
 
 impl Snapshot {
+    pub fn matches_claim(&self, claim: &ClaimedJob) -> bool {
+        let Self::Present { queue, .. } = self else {
+            return false;
+        };
+        let (Some(generation), Some(worker)) = (
+            queue["claim_generation"].as_i64(),
+            queue["worker_id"].as_str(),
+        ) else {
+            return false;
+        };
+        // matches_record checks the job, run and attempt against the raw row.
+        self.matches_record(claim.record())
+            && claim.identity()
+                == job_lease_identity(
+                    claim.id,
+                    claim.run_number,
+                    claim.attempt(),
+                    worker,
+                    generation,
+                )
+    }
+
     /// Compare the public lease value against PostgreSQL's independent text representation.
     pub fn matches_record(&self, record: &JobQueueRecord) -> bool {
         let Self::Present { queue, .. } = self else {
@@ -117,6 +141,13 @@ impl Snapshot {
                     .and_then(|raw| raw.parse::<DateTime<Utc>>().ok())
                     == Some(time)
             }
+        };
+        let retry = match &record.lease {
+            runledger_postgres::jobs::JobLeaseState::Leased {
+                reap_eligibility: runledger_postgres::jobs::ReapEligibility::DeferredUntil(deadline),
+                ..
+            } => Some(*deadline),
+            _ => None,
         };
         let fields = serde_json::json!({
             "job_type": record.job_type.as_str(), "organization_id": record.organization_id,
@@ -133,6 +164,7 @@ impl Snapshot {
             && queue.get("output") == record.output.as_ref()
             && queue.get("checkpoint") == record.checkpoint.as_ref()
             && queue["progress_pct"].as_f64() == record.progress_pct
+            && timestamp("reap_deferred_until", retry)
             && timestamp("created_at", Some(record.created_at))
             && timestamp("updated_at", Some(record.updated_at))
             && queue["id"] == record.id.to_string()
@@ -217,7 +249,7 @@ impl RowDelta {
         match self {
             Self::Changed(parts) => parts.iter().all(|part| {
                 matches!(part, ChangedPart::QueueColumn(column)
-                    if column == "next_run_at" || column == "updated_at")
+                    if column == "reap_deferred_until" || column == "updated_at")
             }),
             Self::Unchanged | Self::Vanished | Self::Appeared => false,
         }

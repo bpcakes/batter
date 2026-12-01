@@ -274,7 +274,7 @@ pub enum CallOutcome<T> {
 
 #[derive(Clone, Debug)]
 pub struct ClaimCall {
-    pub outcome: CallOutcome<Vec<runledger_postgres::jobs::JobQueueRecord>>,
+    pub outcome: CallOutcome<Vec<ClaimedJob>>,
     pub warnings: Vec<CapturedEvent>,
 }
 
@@ -431,9 +431,7 @@ pub async fn claim_once(pool: &DbPool, origin: ClaimEntry, limit: BatchLimit) ->
     };
     let joined = tokio::spawn(task.with_subscriber(logs.clone())).await;
     ClaimCall {
-        outcome: outcome_of(joined, |claimed| {
-            claimed.into_iter().map(ClaimedJob::into_record).collect()
-        }),
+        outcome: outcome_of(joined, std::convert::identity),
         warnings: logs.take(),
     }
 }

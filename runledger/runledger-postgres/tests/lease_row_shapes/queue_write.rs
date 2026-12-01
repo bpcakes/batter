@@ -30,6 +30,7 @@ impl QueueWrite {
             Self::Claim => (
                 "lease_expires_at",
                 &[
+                    "reap_deferred_until",
                     "status",
                     "attempt",
                     "worker_id",
@@ -46,6 +47,7 @@ impl QueueWrite {
             Self::Release => (
                 "next_run_at",
                 &[
+                    "reap_deferred_until",
                     "status",
                     "attempt",
                     "started_at",
@@ -62,6 +64,7 @@ impl QueueWrite {
             Self::Retry => (
                 "next_run_at",
                 &[
+                    "reap_deferred_until",
                     "status",
                     "lease_expires_at",
                     "last_heartbeat_at",
@@ -76,6 +79,7 @@ impl QueueWrite {
             Self::DeadLetter => (
                 "finished_at",
                 &[
+                    "reap_deferred_until",
                     "status",
                     "lease_expires_at",
                     "last_heartbeat_at",
@@ -88,7 +92,8 @@ impl QueueWrite {
                 ],
             ),
         };
-        if (!matches!(self, Self::DeadLetter) && parts.contains(&ChangedPart::DeadLetter))
+        if (!matches!(self, Self::Heartbeat) && !new["reap_deferred_until"].is_null())
+            || (!matches!(self, Self::DeadLetter) && parts.contains(&ChangedPart::DeadLetter))
             || parts.iter().any(|part| matches!(part, ChangedPart::QueueColumn(c) if c != "updated_at" && !columns.contains(&c.as_str())))
             || persisted_deadline(evidence.before, evidence.after, "updated_at", deadline, delay).is_none()
         {

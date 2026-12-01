@@ -174,7 +174,7 @@ fn retry_deadline(before: &Pair, after: &Pair, delay_ms: i32) -> DateTime<Utc> {
         &before.odd.snapshot,
         &after.odd.snapshot,
         "updated_at",
-        "next_run_at",
+        "reap_deferred_until",
         TimeDelta::milliseconds(i64::from(delay_ms)),
     )
     .expect("finite reported retry")

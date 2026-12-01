@@ -15,8 +15,7 @@ use online_support::{
     DECLARED_INDEXES, Harness, LAST_VERSION_BEFORE_CUTOVER, LAST_VERSION_BEFORE_SNAPSHOT_COLUMNS,
     LAST_VERSION_BEFORE_SUMMARY_PAGINATION, SUMMARY_PAGINATION_VERSION,
     assert_declared_indexes_valid, build_waits_for_writers, hold_writer_lock, index_catalog,
-    migrate_with_short_timeouts, raw_apply_all_but_summary_pagination, raw_apply_through,
-    sqlx_history, wait_for, writer_can_lock,
+    migrate_with_short_timeouts, raw_apply_through, sqlx_history, wait_for, writer_can_lock,
 };
 use sqlx::Connection;
 use sqlx::migrate::Migrate;
@@ -80,12 +79,16 @@ async fn external_preparation_prebuilds_only_adoptable_indexes_and_runner_adopts
     assert!(report.built().is_empty());
     assert_eq!(
         report.deferred(),
-        &DECLARED_INDEXES[..2],
-        "the adoptable pair waits for the earlier pending migration"
+        [
+            DECLARED_INDEXES[0],
+            DECLARED_INDEXES[1],
+            DECLARED_INDEXES[5]
+        ],
+        "the adoptable indexes waits for the earlier pending migration"
     );
     assert_eq!(
         report.external_build_blocks(),
-        &DECLARED_INDEXES[2..],
+        &DECLARED_INDEXES[2..5],
         "indexes on an existing table still block under external tooling"
     );
     database.pool().close().await;
@@ -97,10 +100,10 @@ async fn external_preparation_prebuilds_only_adoptable_indexes_and_runner_adopts
         .expect("preparation before the cutover migration");
     assert_eq!(report.built(), &DECLARED_INDEXES[..2]);
     assert!(report.already_valid().is_empty());
-    assert!(report.deferred().is_empty());
+    assert_eq!(report.deferred(), &DECLARED_INDEXES[5..]);
     assert_eq!(
         report.external_build_blocks(),
-        &DECLARED_INDEXES[2..],
+        &DECLARED_INDEXES[2..5],
         "indexes without IF NOT EXISTS stay blocking under external tooling"
     );
     let report = prepare_online_indexes_for_external_migrator(&database)
@@ -513,7 +516,7 @@ async fn online_build_outlasts_the_profile_timeouts_while_it_waits_for_writers()
 #[tokio::test]
 async fn verification_reports_a_build_in_progress_instead_of_an_interrupted_one() {
     let harness = Harness::fresh("online_idx_in_progress").await;
-    raw_apply_all_but_summary_pagination(&harness.pool).await;
+    raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
     let holder = hold_writer_lock(&harness.pool).await;
     let runner_pool = harness.pool.clone();
     let runner = tokio::spawn(async move { migrate_profiled(&runner_pool).await });

@@ -42,7 +42,7 @@ const WHITESPACE_OWNER_ROLLOUT_GATE_SQL: &str = "SELECT COUNT(*)
 const WHITESPACE_OWNER_REMEDIATION_SQL: &str = "WITH repaired AS (
         UPDATE job_queue
         SET worker_id = 'legacy-blank-owner-remediation',
-            next_run_at = LEAST(next_run_at, now()),
+            reap_deferred_until = NULL,
             updated_at = now()
         WHERE status = 'LEASED'
           AND lease_expires_at IS NOT NULL
@@ -178,11 +178,11 @@ async fn claim_one(pool: &DbPool, worker_id: &str) -> runledger_postgres::jobs::
 }
 
 async fn assert_deferred_row_stays_fenced(pool: &DbPool, identity: JobLeaseIdentity<'_>) {
-    let (status, lease_expired, next_run_future): (String, bool, bool) = sqlx::query_as(
+    let (status, lease_expired, reaper_retry_future): (String, bool, bool) = sqlx::query_as(
         "SELECT
             status::text,
             lease_expires_at < now(),
-            next_run_at > now()
+            reap_deferred_until > now()
          FROM job_queue
          WHERE id = $1",
     )
@@ -196,8 +196,8 @@ async fn assert_deferred_row_stays_fenced(pool: &DbPool, identity: JobLeaseIdent
         "deferring a malformed row must keep lease_expires_at expired"
     );
     assert!(
-        next_run_future,
-        "deferring a malformed row must postpone only next_run_at"
+        reaper_retry_future,
+        "deferring a malformed row must postpone only reap_deferred_until"
     );
 
     assert_lease_owner_mismatch(
@@ -314,6 +314,59 @@ async fn reaper_deferral_keeps_expired_worker_fenced_and_isolates_out_of_range_t
     assert_eq!(immediate_follow_up.summary.processed, 0);
     assert_eq!(immediate_follow_up.deferred_row_error_count, 0);
 
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
+async fn deferred_resource_owner_leaves_cleanup_capacity_for_quiesced_jobs() {
+    let (pool, database) = setup_ephemeral_pool("postgres_deferred_resource_cleanup", 4).await;
+    support::register_test_job_definition(&pool, JOB_TYPE).await;
+    let payload = json!({});
+    let deferred = enqueue_with_priority(&pool, 100, Some("deferred"), &payload).await;
+    let owner = claim_one(&pool, "resource-owner").await;
+    assert_eq!(owner.id, deferred);
+    run_update(
+        &pool,
+        "UPDATE job_queue SET lease_expires_at = now() - interval '1 day',
+                              last_heartbeat_at = NULL WHERE id = $1",
+        deferred,
+    )
+    .await;
+
+    let canceled = enqueue_with_priority(&pool, 100, Some("quiesced"), &payload).await;
+    assert_eq!(claim_one(&pool, "canceling-owner").await.id, canceled);
+    cancel_job(&pool, None, canceled, Some("cancel before expiry"))
+        .await
+        .expect("cancel resource job");
+    run_update(
+        &pool,
+        "UPDATE job_execution_resource_claims SET release_after = now() - interval '1 second'
+         WHERE job_id = $1 AND release_after IS NOT NULL",
+        canceled,
+    )
+    .await;
+
+    enqueue_with_priority(&pool, 200, Some("deferred"), &payload).await;
+    let successor = enqueue_with_priority(&pool, 100, Some("quiesced"), &payload).await;
+    let pass = reap_expired_leases_with_diagnostics(&pool, 1, 60_000)
+        .await
+        .expect("reap with one slot");
+    assert!(pass.cleanup_errors.is_empty());
+    assert_eq!(pass.deferred_row_errors.len(), 1);
+    assert_eq!(pass.deferred_row_errors[0].job_id, deferred);
+    assert_eq!(
+        pass.deferred_row_errors[0].lease_decode_error,
+        Some(JobLeaseDecodeError::LeasedMissingHeartbeat)
+    );
+    assert_eq!(pass.execution_resource_claims_released, 1);
+    assert_deferred_row_stays_fenced(&pool, owner.identity()).await;
+    assert_eq!(claim_one(&pool, "new-owner").await.id, successor);
+    assert!(
+        claim_jobs(&pool, "another-owner", 30, 1)
+            .await
+            .expect("poll for deferred resource")
+            .is_empty()
+    );
     teardown_ephemeral_pool(pool, database).await;
 }
 

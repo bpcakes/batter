@@ -20,6 +20,7 @@ pub(in crate::jobs) struct JobLeaseStateRow {
     pub(in crate::jobs) status: String,
     pub(in crate::jobs) attempt: i32,
     pub(in crate::jobs) next_run_at: RawPgTimestamp,
+    pub(in crate::jobs) reap_deferred_until: Option<RawPgTimestamp>,
     pub(in crate::jobs) lease_expires_at: Option<RawPgTimestamp>,
     pub(in crate::jobs) last_heartbeat_at: Option<RawPgTimestamp>,
     pub(in crate::jobs) worker_id: Option<String>,
@@ -51,6 +52,7 @@ fn decode_error(error: JobLeaseDecodeError) -> Error {
 struct LeaseColumns {
     attempt: i32,
     next_run_at: RawPgTimestamp,
+    reap_deferred_until: Option<RawPgTimestamp>,
     lease_expires_at: Option<RawPgTimestamp>,
     last_heartbeat_at: Option<RawPgTimestamp>,
     worker_id: Option<String>,
@@ -64,6 +66,7 @@ impl JobLeaseStateRow {
             status,
             attempt,
             next_run_at,
+            reap_deferred_until,
             lease_expires_at,
             last_heartbeat_at,
             worker_id,
@@ -71,9 +74,16 @@ impl JobLeaseStateRow {
             finished_at,
         } = self;
         let status = parse_job_status(status)?;
+        if status != JobStatus::Leased && reap_deferred_until.is_some() {
+            return Err(decode_error(JobLeaseDecodeError::UnexpectedStatus {
+                expected: JobStatus::Leased,
+                actual: status,
+            }));
+        }
         let columns = LeaseColumns {
             attempt,
             next_run_at,
+            reap_deferred_until,
             lease_expires_at,
             last_heartbeat_at,
             worker_id,
@@ -96,6 +106,7 @@ impl JobLeaseStateRow {
                 heartbeat,
                 started_at,
                 attempt,
+                ..
             } => Ok(LeasedJobState {
                 owner,
                 expiry,
@@ -189,7 +200,14 @@ fn decode_leased(row: LeaseColumns) -> Result<JobLeaseState> {
     let _ = row
         .next_run_at
         .into_finite(JobLeaseTimestampField::NextRunAt)?;
+    let reap_eligibility = match row.reap_deferred_until {
+        None => super::super::types::ReapEligibility::OnExpiry,
+        Some(deadline) => super::super::types::ReapEligibility::DeferredUntil(
+            deadline.into_finite(JobLeaseTimestampField::ReapDeferredUntil)?,
+        ),
+    };
     Ok(JobLeaseState::Leased {
+        reap_eligibility,
         owner,
         expiry,
         heartbeat,
@@ -348,6 +366,7 @@ mod tests {
             status: "PENDING".into(),
             attempt: 0,
             next_run_at: RawPgTimestamp::from(base_time()),
+            reap_deferred_until: None,
             lease_expires_at: None,
             last_heartbeat_at: None,
             worker_id: None,
@@ -362,6 +381,7 @@ mod tests {
             status: "LEASED".into(),
             attempt: 1,
             next_run_at: RawPgTimestamp::from(t),
+            reap_deferred_until: None,
             lease_expires_at: Some(RawPgTimestamp::from(t + Duration::seconds(30))),
             last_heartbeat_at: Some(RawPgTimestamp::from(t)),
             worker_id: Some("worker-1".into()),
@@ -376,6 +396,7 @@ mod tests {
             status: status.into(),
             attempt: 1,
             next_run_at: RawPgTimestamp::from(t),
+            reap_deferred_until: None,
             lease_expires_at: None,
             last_heartbeat_at: None,
             worker_id: None,

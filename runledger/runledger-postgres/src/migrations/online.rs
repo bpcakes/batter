@@ -34,10 +34,20 @@ pub(super) use lock::MigrationLock;
 pub use report::{OnlineIndexPreparation, OnlineIndexProblem};
 use session::ProfileTimeouts;
 
+/// How an external migrator can apply the canonical index statement.
+#[derive(Clone, Copy)]
+enum ExternalBuild {
+    /// Canonical SQL adopts a concurrent build after these schema migrations.
+    PrepareAfter(&'static [i64]),
+    /// Canonical SQL requires the name to be vacant and builds the index itself.
+    Blocking,
+}
+
 /// One bundled index whose ordinary build blocks writes on a populated table.
 #[derive(Clone, Copy)]
 struct OnlineIndex {
     migration_version: i64,
+    external_build: ExternalBuild,
     table: &'static str,
     name: &'static str,
     /// The statement exactly as the canonical migration spells it, including
@@ -51,13 +61,6 @@ struct OnlineIndex {
 }
 
 impl OnlineIndex {
-    /// Whether the canonical statement keeps an existing index, so an external
-    /// migrator applying the canonical SQL adopts a prebuilt one.
-    fn adoptable_by_canonical_sql(&self) -> bool {
-        self.canonical_statement
-            .starts_with("CREATE INDEX IF NOT EXISTS ")
-    }
-
     /// The canonical statement as a concurrent build. It never uses
     /// `IF NOT EXISTS`, which would keep an `INVALID` leftover.
     fn concurrent_statement(&self) -> String {
@@ -70,9 +73,10 @@ impl OnlineIndex {
     }
 }
 
-const ONLINE_INDEXES: [OnlineIndex; 5] = [
+const ONLINE_INDEXES: [OnlineIndex; 6] = [
     OnlineIndex {
         migration_version: 202605220001,
+        external_build: ExternalBuild::PrepareAfter(&[202605180001]),
         table: "job_queue",
         name: "idx_job_queue_missing_enqueue_request_snapshot",
         canonical_statement:
@@ -85,6 +89,7 @@ const ONLINE_INDEXES: [OnlineIndex; 5] = [
     },
     OnlineIndex {
         migration_version: 202605220001,
+        external_build: ExternalBuild::PrepareAfter(&[202605180001]),
         table: "workflow_runs",
         name: "idx_workflow_runs_missing_enqueue_request_snapshot",
         canonical_statement:
@@ -97,6 +102,7 @@ const ONLINE_INDEXES: [OnlineIndex; 5] = [
     },
     OnlineIndex {
         migration_version: 202607280004,
+        external_build: ExternalBuild::Blocking,
         table: "job_queue",
         name: "idx_job_queue_execution_resource_claim_order",
         canonical_statement: "CREATE INDEX idx_job_queue_execution_resource_claim_order
@@ -114,6 +120,7 @@ const ONLINE_INDEXES: [OnlineIndex; 5] = [
     },
     OnlineIndex {
         migration_version: 202609050001,
+        external_build: ExternalBuild::Blocking,
         table: "job_queue",
         name: "idx_job_queue_scope_created_id",
         canonical_statement: "CREATE INDEX idx_job_queue_scope_created_id
@@ -123,12 +130,35 @@ const ONLINE_INDEXES: [OnlineIndex; 5] = [
     },
     OnlineIndex {
         migration_version: 202609050001,
+        external_build: ExternalBuild::Blocking,
         table: "job_queue",
         name: "idx_job_queue_created_id",
         canonical_statement: "CREATE INDEX idx_job_queue_created_id
     ON job_queue (created_at DESC, id DESC);",
         expected_definition: "btree (created_at DESC, id DESC)",
         expected_quoted_definition: r#""btree" ("created_at" DESC, "id" DESC)"#,
+    },
+    OnlineIndex {
+        migration_version: 202612010003,
+        external_build: ExternalBuild::PrepareAfter(&[202612010001, 202612010002]),
+        table: "job_queue",
+        name: "idx_job_queue_reap_due",
+        canonical_statement: "CREATE INDEX IF NOT EXISTS idx_job_queue_reap_due
+    ON job_queue ((GREATEST(
+        CASE WHEN lease_expires_at < (make_date(262143, 1, 1)::timestamp AT TIME ZONE 'UTC')
+             THEN lease_expires_at END,
+        reap_deferred_until, '-infinity'::timestamptz)), id)
+    WHERE status = 'LEASED';",
+        expected_definition: r#"btree (GREATEST(
+CASE
+    WHEN (lease_expires_at < ((make_date(262143, 1, 1))::timestamp without time zone AT TIME ZONE 'UTC'::text)) THEN lease_expires_at
+    ELSE NULL::timestamp with time zone
+END, reap_deferred_until, '-infinity'::timestamp with time zone), id) WHERE (status = 'LEASED'::job_status)"#,
+        expected_quoted_definition: r#""btree" (GREATEST(
+CASE
+    WHEN ("lease_expires_at" < (("make_date"(262143, 1, 1))::timestamp without time zone AT TIME ZONE 'UTC'::"text")) THEN "lease_expires_at"
+    ELSE NULL::timestamp with time zone
+END, "reap_deferred_until", '-infinity'::timestamp with time zone), "id") WHERE ("status" = 'LEASED'::"job_status")"#,
     },
 ];
 
@@ -567,41 +597,35 @@ async fn prepare_adoptable_indexes(
         if applied.contains(&index.migration_version) {
             continue;
         }
-        let table_exists = table_exists(conn, database, index.table).await?;
-        if !index.adoptable_by_canonical_sql() {
-            if table_exists {
-                match index_state(conn, database, index).await? {
-                    IndexState::Missing => report.external_build_blocks.push(index.name),
-                    IndexState::Foreign => {
-                        return Err(problem(index, OnlineIndexProblem::DefinitionMismatch));
-                    }
-                    IndexState::Building => {
-                        return Err(problem(index, OnlineIndexProblem::BuildInProgress));
-                    }
-                    IndexState::Valid(definition) => {
-                        check_valid(index, &definition, database.schema())?;
-                        return Err(problem(index, OnlineIndexProblem::ExternalCannotAdopt));
-                    }
-                    IndexState::Invalid(_) => {
-                        return Err(problem(index, OnlineIndexProblem::ExternalCannotAdopt));
-                    }
-                }
-            } else {
-                report.deferred.push(index.name);
-            }
-            continue;
-        }
-        // The index can only be built on the schema its migration expects:
-        // every earlier bundled migration must already be applied, which also
-        // covers a table the baseline has not created yet.
-        let earlier_pending = expected
-            .keys()
-            .any(|version| *version < index.migration_version && !applied.contains(version));
-        if earlier_pending || !table_exists {
+        if !table_exists(conn, database, index.table).await? {
             report.deferred.push(index.name);
             continue;
         }
-        eligible.push(index);
+        match index.external_build {
+            ExternalBuild::PrepareAfter(required) => {
+                if required.iter().all(|version| applied.contains(version)) {
+                    eligible.push(index);
+                } else {
+                    report.deferred.push(index.name);
+                }
+            }
+            ExternalBuild::Blocking => match index_state(conn, database, index).await? {
+                IndexState::Missing => report.external_build_blocks.push(index.name),
+                IndexState::Foreign => {
+                    return Err(problem(index, OnlineIndexProblem::DefinitionMismatch));
+                }
+                IndexState::Building => {
+                    return Err(problem(index, OnlineIndexProblem::BuildInProgress));
+                }
+                IndexState::Valid(definition) => {
+                    check_valid(index, &definition, database.schema())?;
+                    return Err(problem(index, OnlineIndexProblem::ExternalCannotAdopt));
+                }
+                IndexState::Invalid(_) => {
+                    return Err(problem(index, OnlineIndexProblem::ExternalCannotAdopt));
+                }
+            },
+        }
     }
     // Refuse occupied non-adoptable names before doing any preparation work.
     for index in eligible {
@@ -620,10 +644,10 @@ async fn prepare_adoptable_indexes(
 /// populated database. Each adoptable index is built with
 /// `CREATE INDEX CONCURRENTLY` while the application keeps writing; the
 /// canonical `CREATE INDEX IF NOT EXISTS` statement then finds it and skips the
-/// blocking build. An adoptable index is deferred while any earlier bundled
-/// migration is unapplied, including when its table does not exist yet; on a
-/// populated database apply the migrations through the preceding version and
-/// call this again before the index's own migration. A
+/// blocking build. Preparation waits for the table and the index's declared
+/// prerequisites. The snapshot indexes require the snapshot-column migration.
+/// The reaper index requires the deferral-column and validation migrations and
+/// can be prepared while the workflow-link contract is pending. A
 /// pending index whose canonical statement cannot adopt a prebuilt one is only
 /// reported in [`OnlineIndexPreparation::external_build_blocks`] when its name
 /// is absent. A matching existing name returns [`OnlineIndexProblem::ExternalCannotAdopt`],
@@ -710,9 +734,9 @@ async fn prepare_adoptable_indexes(
 /// # async fn demo(database: &runledger_postgres::RunledgerDatabase) -> Result<(), Box<dyn std::error::Error>> {
 /// let report = runledger_postgres::prepare_online_indexes_for_external_migrator(database).await?;
 /// if !report.deferred().is_empty() {
-///     // Stop here on a populated database. Apply only the prerequisite prefix,
+///     // Stop here on a populated database. Apply the required schema migrations,
 ///     // then prepare again before applying the index's own migration.
-///     return Err("indexes deferred: prerequisite migration prefix required".into());
+///     return Err("indexes deferred: inspect the missing prerequisites".into());
 /// }
 /// if !report.external_build_blocks().is_empty() {
 ///     // Use the protected runner only if every pending migration is approved,

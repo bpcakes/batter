@@ -27,7 +27,7 @@ pub use self::events::{
 };
 pub use self::lease::{
     CanceledJobLease, JobAttemptNumber, JobLeaseOwner, JobLeaseState, JobPriorAttempt,
-    JobQueueRecord,
+    JobQueueRecord, ReapEligibility,
 };
 #[allow(
     deprecated,

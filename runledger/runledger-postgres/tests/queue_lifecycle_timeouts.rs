@@ -383,3 +383,50 @@ async fn completion_restores_caller_timeouts_after_job_row_acquisition() {
     completion_pool.close().await;
     teardown_ephemeral_pool(pool, database).await;
 }
+
+#[tokio::test]
+async fn release_timeout_bounds_the_resource_claim_delete_inside_the_queue_update() {
+    let (pool, database) = setup_ephemeral_pool("release_resource_wait", 3).await;
+    register_test_job_definition(&pool, JOB_TYPE).await;
+    let id = enqueue_test_job(&pool, JOB_TYPE, None, &json!({})).await;
+    sqlx::query("UPDATE job_queue SET execution_resource_key = 'shared' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("set job resource");
+    let claim = claim_prestart_jobs(&pool, "worker", 60, 1)
+        .await
+        .expect("claim job")
+        .remove(0);
+    let mut holder = pool.begin().await.expect("begin resource blocker");
+    sqlx::query("SELECT job_id FROM job_execution_resource_claims WHERE job_id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("lock the resource claim");
+    let release_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(database.url())
+        .await
+        .expect("release pool");
+    sqlx::query("SET lock_timeout = 0")
+        .execute(&release_pool)
+        .await
+        .expect("disable caller cap");
+    let result = timeout(
+        Duration::from_secs(10),
+        release_unstarted_job_claim(&release_pool, claim.identity(), "RESOURCE_WAIT", 0),
+    )
+    .await;
+    holder.rollback().await.expect("release blocker");
+    assert_lock_timeout_error(
+        result
+            .expect("release must cap the trigger wait")
+            .expect_err("resource blocker"),
+    );
+    release_unstarted_job_claim(&release_pool, claim.identity(), "RESOURCE_FREE", 0)
+        .await
+        .expect("rollback preserved the claim for release");
+    release_pool.close().await;
+    teardown_ephemeral_pool(pool, database).await;
+}

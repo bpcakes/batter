@@ -7,8 +7,7 @@
 //! base row (or one labelled pair). Batch cells also carry one healthy
 //! companion that must make progress. Every violation is collected and
 //! compared with the checked-in `lease_row_shapes/known_violations.txt`
-//! baseline (known findings at commit d5a44143): the test passes only when the
-//! two sets are equal, so a pass means "no new findings", not "no findings".
+//! baseline. The test passes only when the two sets are equal.
 //!
 //! Run with
 //! `cargo test -p runledger-postgres --test lease_row_shapes -- --ignored --nocapture`.

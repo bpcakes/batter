@@ -400,7 +400,7 @@ pub mod prelude {
         JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,
         JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord,
         JobSuccessCompletionOutcome, JobSummary, JobSummaryCursor, JobSummaryFilter,
-        NonRequeueableJobStatusError, ReapExpiredLeaseCleanupError,
+        NonRequeueableJobStatusError, ReapEligibility, ReapExpiredLeaseCleanupError,
         ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
         ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult, ReapedLeaseDisposition,
         ReapedLeaseRecord, ReapedTerminalLeaseRecord, RequeueableJobStatus,

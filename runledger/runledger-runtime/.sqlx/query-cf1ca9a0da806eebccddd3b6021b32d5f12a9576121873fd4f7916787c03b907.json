@@ -1,0 +1,175 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n            jq.status::text AS \"status!\",\n            jq.attempt,\n            jq.claim_generation,\n            jq.next_run_at AS \"next_run_at: RawPgTimestamp\",\n            jq.reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",\n            jq.lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",\n            jq.last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",\n            jq.worker_id,\n            jq.started_at AS \"started_at: RawPgTimestamp\",\n            jq.finished_at AS \"finished_at: RawPgTimestamp\",\n            jq.stage,\n            ja.claim_origin AS \"attempt_claim_origin?\",\n            ja.execution_started_persisted_at AS \"execution_started_persisted_at?: RawPgTimestamp\",\n            (\n                SELECT je.occurred_at\n                FROM job_events je\n                WHERE je.job_id = jq.id\n                  AND je.run_number = jq.run_number\n                  AND je.attempt = jq.attempt\n                  AND je.event_type = 'STAGE_CHANGED'\n                  AND je.stage = 'running'\n                ORDER BY je.id ASC\n                LIMIT 1\n            ) AS \"legacy_execution_started_persisted_at?: RawPgTimestamp\"\n         FROM job_queue jq\n         LEFT JOIN job_attempts ja\n           ON ja.job_id = jq.id\n          AND ja.run_number = jq.run_number\n          AND ja.attempt = jq.attempt\n         WHERE jq.id = $1 AND jq.run_number = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "claim_generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "claim_generation"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "next_run_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "next_run_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "reap_deferred_until: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "reap_deferred_until"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "lease_expires_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "lease_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "last_heartbeat_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "last_heartbeat_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "worker_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "worker_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "started_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "finished_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "stage",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "stage"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "attempt_claim_origin?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_attempts",
+            "name": "claim_origin"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "execution_started_persisted_at?: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_attempts",
+            "name": "execution_started_persisted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "legacy_execution_started_persisted_at?: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "cf1ca9a0da806eebccddd3b6021b32d5f12a9576121873fd4f7916787c03b907"
+}

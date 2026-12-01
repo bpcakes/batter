@@ -109,6 +109,9 @@ fn compiled_manifest_has_the_independently_pinned_up_and_down_history() {
         202608240002,
         202609050001,
         202611300001,
+        202612010001,
+        202612010002,
+        202612010003,
     ];
     let actual: Vec<_> = migration_bundle()
         .migrations()
@@ -129,7 +132,7 @@ fn compiled_manifest_has_the_independently_pinned_up_and_down_history() {
     // history requires reviewing this content snapshot as well as the versions.
     assert_eq!(
         hex(migration_bundle().bundle_fingerprint()),
-        "909ea314436ce9c7551977976083029cdc0c9e1b064e8902b85ba31d77a16b8a"
+        "f0602a6adf4aec95eb5f7f1bdfffea3c204442caa2c7185fe6e4d939cd4912a6"
     );
     assert_eq!(
         migration_bundle().pipeline_fingerprint(),

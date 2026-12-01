@@ -165,6 +165,7 @@ mod tests {
         let now = Utc::now();
         let claimed = ClaimedJob::from_claim(
             record(JobLeaseState::Leased {
+                reap_eligibility: crate::jobs::ReapEligibility::OnExpiry,
                 owner: JobLeaseOwner::new("worker-1").expect("valid owner"),
                 expiry: now,
                 heartbeat: now,

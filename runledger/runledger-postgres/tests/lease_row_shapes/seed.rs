@@ -4,7 +4,7 @@ use runledger_postgres::DbPool;
 use sqlx::types::Uuid;
 use sqlx::{Postgres, Transaction};
 
-use super::cells::{EntryPoint, Factor, RowSpec, base_spec};
+use super::cells::{EntryPoint, Factor, RowSpec, base_spec, companion_spec};
 use super::domain::{
     AttemptRowClass, AttemptRowKey, CALLER, HEALTHY_EXPIRY, HEALTHY_FIRST_EXPIRY, HEALTHY_OWNER,
     HEALTHY_STARTED, LegacyEventClass, PAST,
@@ -260,7 +260,7 @@ async fn insert_healthy(
 ) -> Result<(), sqlx::Error> {
     match entry {
         EntryPoint::Claim(..) => {
-            let spec = base_spec(entry);
+            let spec = companion_spec(entry);
             insert_job(tx, healthy, 100, &spec).await
         }
         EntryPoint::Reaper(_) => {

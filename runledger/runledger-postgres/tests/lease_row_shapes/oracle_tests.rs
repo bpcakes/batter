@@ -241,7 +241,7 @@ fn claim_cannot_repair_a_malformed_candidate_or_consume_its_slot() {
         ),
     )));
     let claim = |ids: Vec<Uuid>| ClaimCall {
-        outcome: CallOutcome::Returned(ids.into_iter().map(|id| receipt(id, 1)).collect()),
+        outcome: CallOutcome::Returned(ids.into_iter().map(|id| receipt(id, 1, 8)).collect()),
         warnings: vec![],
     };
     let evidence = Evidence {
@@ -378,7 +378,7 @@ fn deferral_requires_a_finite_deadline_one_delay_after_the_transaction() {
     let before = snapshot(serde_json::json!({}), "[]", "2026-01-01T00:00:00Z");
     let after = |updated: &str, due: &str| {
         snapshot(
-            serde_json::json!({"updated_at":updated,"next_run_at":due}),
+            serde_json::json!({"updated_at":updated,"reap_deferred_until":due}),
             "[]",
             "2026-01-01T00:00:02Z",
         )
@@ -392,7 +392,7 @@ fn deferral_requires_a_finite_deadline_one_delay_after_the_transaction() {
         post: &leased(1),
         before: &before,
         after: &after("2026-01-01T00:00:01Z", "2026-01-01T00:01:01Z"),
-        delta: &RowDelta::Changed(vec![ChangedPart::QueueColumn("next_run_at".into())]),
+        delta: &RowDelta::Changed(vec![ChangedPart::QueueColumn("reap_deferred_until".into())]),
     };
     let attempt = serde_json::json!({"job_id":healthy, "run_number":1, "attempt":1});
     let mut companion_before = before.clone();
@@ -431,7 +431,7 @@ fn deferral_requires_a_finite_deadline_one_delay_after_the_transaction() {
     let companion = Evidence {
         pre: &healthy_lease,
         before: &companion_before,
-        spec: &base_spec(entry),
+        spec: &super::cells::companion_spec(entry),
         rows: CellRows::Batch {
             odd: healthy,
             healthy: odd,
@@ -518,28 +518,25 @@ fn retry_claim_must_return_the_persisted_lease_and_increment_its_attempt() {
     let entry = EntryPoint::Claim(ClaimEntry::Direct, BatchLimit::Sixteen);
     let (odd, healthy) = (Uuid::from_u128(1), Uuid::from_u128(2));
     let spec = Factor::RetryShapedAttempt(AttemptValue::One).apply(base_spec(entry));
-    let claimed = |ids: Vec<Uuid>, attempt| {
+    let claimed = |rows| {
         Invocation::Claim(vec![ClaimCall {
-            outcome: CallOutcome::Returned(
-                ids.into_iter()
-                    .map(|id| receipt(id, if id == odd { attempt } else { 1 }))
-                    .collect(),
-            ),
+            outcome: CallOutcome::Returned(rows),
             warnings: vec![],
         }])
     };
+    let companion_claim = receipt(healthy, 1, 1);
 
-    let claimed_snapshot = |odd: Uuid, attempt| Snapshot::Present {
+    let claimed_snapshot = |id: Uuid, attempt| Snapshot::Present {
         dead_letter: None,
         queue: fixtures::claim_queue(
-            serde_json::json!({"id":odd, "updated_at":"2026-01-01T00:00:01Z", "started_at":if attempt == 1 {"2026-01-01T00:00:01Z"} else {"2001-02-03T04:05:06Z"}, "finished_at":null, "stage":"queued", "status":"LEASED", "max_attempts":3, "worker_id": super::domain::CALLER, "run_number":1, "attempt":attempt, "claim_generation":8,
+            serde_json::json!({"id":id, "updated_at":"2026-01-01T00:00:01Z", "started_at":if attempt == 1 {"2026-01-01T00:00:01Z"} else {"2001-02-03T04:05:06Z"}, "finished_at":null, "stage":"queued", "status":"LEASED", "max_attempts":3, "worker_id": super::domain::CALLER, "run_number":1, "attempt":attempt, "claim_generation":if id == odd {8} else {1},
             "last_heartbeat_at":"2026-01-01T00:00:01Z","lease_expires_at":"2026-01-01T00:00:31Z"}),
         ),
         attempts: vec![
-            serde_json::json!({"job_id":odd, "run_number":1, "attempt":attempt,"worker_id":super::domain::CALLER,"claim_origin":"DIRECT","created_at":"2026-01-01T00:00:01Z","leased_at":"2026-01-01T00:00:01Z","started_at":"2026-01-01T00:00:01Z","execution_started_persisted_at":null}),
+            serde_json::json!({"job_id":id, "run_number":1, "attempt":attempt,"worker_id":super::domain::CALLER,"claim_origin":"DIRECT","created_at":"2026-01-01T00:00:01Z","leased_at":"2026-01-01T00:00:01Z","started_at":"2026-01-01T00:00:01Z","execution_started_persisted_at":null}),
         ],
         events: vec![
-            serde_json::json!({"job_id":odd,"run_number":1,"attempt":attempt,"occurred_at":"2026-01-01T00:00:01Z","stage":"queued","payload":{"worker_id":super::domain::CALLER,"lease_duration_seconds":30},"event_type":"LEASED"}),
+            serde_json::json!({"job_id":id,"run_number":1,"attempt":attempt,"occurred_at":"2026-01-01T00:00:01Z","stage":"queued","payload":{"worker_id":super::domain::CALLER,"lease_duration_seconds":30},"event_type":"LEASED"}),
         ],
         sampled_at: "2026-01-01T00:00:02Z".parse().expect("snapshot sample"),
     };
@@ -547,7 +544,7 @@ fn retry_claim_must_return_the_persisted_lease_and_increment_its_attempt() {
         snapshot(
             fixtures::claim_queue(
                 serde_json::json!({"id":id, "run_number":1, "stage":"queued", "finished_at":null,
-            "status":"PENDING","worker_id":null,"attempt":attempt, "max_attempts":3, "claim_generation":7,
+            "status":"PENDING","worker_id":null,"attempt":attempt, "max_attempts":3, "claim_generation":if id == odd {7} else {0},
             "started_at":if attempt == 0 { None } else { Some("2001-02-03T04:05:06Z") }}),
             ),
             "[]",
@@ -561,19 +558,19 @@ fn retry_claim_must_return_the_persisted_lease_and_increment_its_attempt() {
         entry,
         spec: &spec,
         rows: CellRows::Batch { odd, healthy },
-        invocation: &claimed(vec![odd, healthy], 2),
+        invocation: &claimed(vec![receipt(odd, 2, 8), companion_claim.clone()]),
         before: &before,
         after: &after,
         pre: &pending(1),
         post: &leased(2),
         delta: &delta(&before, &after),
     };
-    let mut unexpected_output = receipt(odd, 2);
+    let mut unexpected_output = receipt(odd, 2, 8).into_record();
     unexpected_output.output = Some(serde_json::Value::Null);
     assert!(!after.matches_record(&unexpected_output));
     let healthy_after = claimed_snapshot(healthy, 1);
     let companion = Evidence {
-        spec: &base_spec(entry),
+        spec: &super::cells::companion_spec(entry),
         rows: CellRows::Batch {
             odd: healthy,
             healthy: odd,
@@ -603,30 +600,33 @@ fn retry_claim_must_return_the_persisted_lease_and_increment_its_attempt() {
         };
         assert_rejected(&wrong, Clause::WrongClaimTransition);
     }
-    let mut incorrect = claimed(vec![odd, healthy], 2);
-    let Invocation::Claim(calls) = &mut incorrect else {
-        unreachable!()
+    let swapped = claimed(vec![receipt(odd, 2, 1), receipt(healthy, 1, 8)]);
+    let swapped_evidence = Evidence {
+        invocation: &swapped,
+        ..evidence
     };
-    let CallOutcome::Returned(records) = &mut calls[0].outcome else {
-        unreachable!()
-    };
-    let JobLeaseState::Leased {
-        expiry, heartbeat, ..
-    } = &mut records[0].lease
-    else {
-        unreachable!()
-    };
-    *expiry = *heartbeat;
+    assert!(matches!(evaluate(&swapped_evidence, Some(&companion)).0,
+        Verdict::Violation(clauses) if clauses.contains(&Clause::WrongClaimTransition) && clauses.contains(&Clause::CompanionTransitionMissing)));
+    let wrong_expiry =
+        runledger_postgres::jobs::test_support::edit_claimed_job(receipt(odd, 2, 8), |record| {
+            let JobLeaseState::Leased {
+                expiry, heartbeat, ..
+            } = &mut record.lease
+            else {
+                unreachable!()
+            };
+            *expiry = *heartbeat;
+        });
     assert_rejected(
         &Evidence {
-            invocation: &incorrect,
+            invocation: &claimed(vec![wrong_expiry, companion_claim.clone()]),
             ..evidence
         },
         Clause::WrongClaimTransition,
     );
     for bad in [
         Evidence {
-            invocation: &claimed(vec![healthy], 2),
+            invocation: &claimed(vec![companion_claim.clone()]),
             ..evidence
         },
         Evidence {
@@ -646,7 +646,7 @@ fn retry_claim_must_return_the_persisted_lease_and_increment_its_attempt() {
     let over_budget = Evidence {
         spec: &exhausted,
         after: &claimed_snapshot(odd, 4),
-        invocation: &claimed(vec![odd, healthy], 4),
+        invocation: &claimed(vec![receipt(odd, 4, 8), companion_claim]),
         pre: &pending(3),
         post: &leased(4),
         ..evidence

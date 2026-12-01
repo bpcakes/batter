@@ -68,6 +68,7 @@ GRANT SELECT ("priority") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("progress_done"), UPDATE ("progress_done") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("progress_pct") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("progress_total"), UPDATE ("progress_total") ON TABLE "jobs"."job_queue" TO "jobs_service";
+GRANT SELECT ("reap_deferred_until"), UPDATE ("reap_deferred_until") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("run_number"), UPDATE ("run_number") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("stage"), UPDATE ("stage") ON TABLE "jobs"."job_queue" TO "jobs_service";
 GRANT SELECT ("started_at"), UPDATE ("started_at") ON TABLE "jobs"."job_queue" TO "jobs_service";

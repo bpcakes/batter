@@ -68,6 +68,10 @@ async fn reap_expired_lease_batch(
         .await
         .map_err(|error| Error::ConnectionError(error.to_string()))?;
 
+    // Keep this due-time expression aligned with idx_job_queue_reap_due.
+    // 262143 starts the first year above chrono's UTC range. An unreadable
+    // expiry is due for diagnosis immediately or at its reported retry, while
+    // a decodable future expiry still protects the live worker.
     let rows = sqlx::query!(
         "SELECT
             jq.id,
@@ -77,6 +81,7 @@ async fn reap_expired_lease_batch(
             jq.claim_generation,
             jq.max_attempts,
             jq.next_run_at AS \"next_run_at: RawPgTimestamp\",
+            jq.reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             jq.lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             jq.last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             jq.started_at AS \"started_at: RawPgTimestamp\",
@@ -105,11 +110,12 @@ async fn reap_expired_lease_batch(
            ON ja.job_id = jq.id
           AND ja.run_number = jq.run_number
           AND ja.attempt = jq.attempt
-         WHERE jq.status = 'LEASED'
-           AND jq.lease_expires_at IS NOT NULL
-           AND jq.lease_expires_at < now()
-           AND jq.next_run_at <= now()
-         ORDER BY jq.lease_expires_at ASC
+         CROSS JOIN LATERAL (VALUES (GREATEST(
+        CASE WHEN jq.lease_expires_at < (make_date(262143, 1, 1)::timestamp AT TIME ZONE 'UTC')
+             THEN jq.lease_expires_at END,
+        jq.reap_deferred_until, '-infinity'::timestamptz))) AS reaper(due_at)
+         WHERE jq.status = 'LEASED' AND reaper.due_at <= now()
+         ORDER BY reaper.due_at, jq.id
          FOR UPDATE OF jq SKIP LOCKED
          LIMIT $1",
         limit,
@@ -131,6 +137,7 @@ async fn reap_expired_lease_batch(
                     status: db_row.status,
                     attempt: db_row.attempt,
                     next_run_at: db_row.next_run_at,
+                    reap_deferred_until: db_row.reap_deferred_until,
                     lease_expires_at: db_row.lease_expires_at,
                     last_heartbeat_at: db_row.last_heartbeat_at,
                     worker_id: db_row.worker_id,
@@ -229,7 +236,7 @@ async fn defer_failed_row(
     error: &Error,
 ) -> Result<()> {
     log_sanitized_deferred_row_error(identity, error);
-    // Defer the reaper's own retry schedule on `next_run_at` without touching
+    // Defer the reaper's own retry schedule on `reap_deferred_until` without touching
     // `lease_expires_at`. Extending `lease_expires_at` would restore the
     // expired worker's write authority on live-lease checks (heartbeat,
     // progress, completion) and extend any execution resource claim. Keeping
@@ -237,7 +244,7 @@ async fn defer_failed_row(
     // or lock-contended rows from starving healthy leases or cleanup.
     sqlx::query!(
         "UPDATE job_queue
-         SET next_run_at = now() + ($3::bigint * interval '1 millisecond'),
+         SET reap_deferred_until = now() + ($3::bigint * interval '1 millisecond'),
              updated_at = now()
          WHERE id = $1
            AND run_number = $2

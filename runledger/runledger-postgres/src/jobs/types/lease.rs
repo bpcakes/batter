@@ -7,6 +7,15 @@ mod validated;
 
 pub use self::validated::{JobAttemptNumber, JobLeaseOwner, JobPriorAttempt};
 
+/// When a reaper may next inspect a leased job. A retry never extends worker authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReapEligibility {
+    /// Inspect when the lease expires.
+    OnExpiry,
+    /// Wait for both lease expiry and this reported retry deadline.
+    DeferredUntil(DateTime<Utc>),
+}
+
 /// Pre-cancellation lease and attempt provenance recorded on a
 /// [`JobLeaseState::Canceled`] row.
 ///
@@ -91,6 +100,7 @@ impl CanceledJobLease {
 ///
 /// let now = Utc::now();
 /// let state = JobLeaseState::Leased {
+///     reap_eligibility: runledger_postgres::jobs::ReapEligibility::OnExpiry,
 ///     owner: JobLeaseOwner::new("worker-1").expect("non-blank owner"),
 ///     expiry: now,
 ///     heartbeat: now,
@@ -114,6 +124,8 @@ pub enum JobLeaseState {
     },
     /// Actively leased by a worker for the current attempt.
     Leased {
+        /// Migration: `JobLeaseState::Leased` constructors must supply the reaper state.
+        reap_eligibility: ReapEligibility,
         /// Validated non-blank worker identifier holding the lease.
         owner: JobLeaseOwner,
         /// Lease expiry deadline.

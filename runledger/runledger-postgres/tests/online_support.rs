@@ -20,13 +20,13 @@ pub const LAST_VERSION_BEFORE_SNAPSHOT_COLUMNS: i64 = 202604100001;
 pub const LAST_VERSION_BEFORE_CUTOVER: i64 = 202605180001;
 pub const LAST_VERSION_BEFORE_SUMMARY_PAGINATION: i64 = 202608240002;
 pub const SUMMARY_PAGINATION_VERSION: i64 = 202609050001;
-pub const CLAIM_GENERATION_VERSION: i64 = 202611300001;
-pub const DECLARED_INDEXES: [&str; 5] = [
+pub const DECLARED_INDEXES: [&str; 6] = [
     "idx_job_queue_missing_enqueue_request_snapshot",
     "idx_workflow_runs_missing_enqueue_request_snapshot",
     "idx_job_queue_execution_resource_claim_order",
     "idx_job_queue_scope_created_id",
     "idx_job_queue_created_id",
+    "idx_job_queue_reap_due",
 ];
 
 pub struct Harness {
@@ -66,24 +66,6 @@ pub async fn raw_apply_through(pool: &PgPool, latest_version: i64) {
             .await
             .unwrap_or_else(|error| panic!("raw apply {}: {error}", migration.version));
     }
-}
-
-/// Leaves the summary-pagination migration as the only one pending, so a check
-/// during its online build reports that build and not a later migration.
-pub async fn raw_apply_all_but_summary_pagination(pool: &PgPool) {
-    raw_apply_through(pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
-    let migration = MIGRATOR
-        .iter()
-        .find(|migration| {
-            migration.migration_type.is_up_migration()
-                && migration.version == CLAIM_GENERATION_VERSION
-        })
-        .expect("bundled claim-generation migration");
-    let mut conn = pool.acquire().await.expect("raw migration connection");
-    (*conn)
-        .apply("_sqlx_migrations", migration)
-        .await
-        .expect("apply claim-generation migration");
 }
 
 pub async fn index_catalog(pool: &PgPool) -> BTreeMap<String, (String, bool)> {

@@ -14,10 +14,7 @@ mod execution_services;
 mod invocation;
 mod observers;
 
-use self::execution::{
-    ClaimedJobExecution, is_lease_owner_mismatch_error,
-    is_unstarted_claim_release_not_applicable_error,
-};
+use self::execution::{ClaimedJobExecution, is_unstarted_claim_release_refusal};
 use self::observers::TerminalObserverTasks;
 use crate::RuntimeLoopExit;
 use crate::WorkerError;
@@ -28,6 +25,12 @@ use crate::shutdown;
 
 const STOPPED_BEFORE_START_REASON: &str = "WORKER_STOPPED_BEFORE_START";
 
+/// Runs the worker until shutdown.
+///
+/// Migration: log matchers for a refused prestart release should match
+/// `Unstarted claim release did not apply.` after a running-progress failure
+/// or a stop that overtakes the claim. The warning identifies the job and
+/// attempt. An expired prestart claim may still need the reaper.
 pub async fn run_worker_loop(
     pool: runledger_postgres::DbPool,
     registry: JobRegistry,
@@ -228,8 +231,7 @@ impl WorkerLoop {
     }
 
     // Each release restores the attempt, deletes the unstarted attempt row and
-    // frees any execution-resource claim. A failed release leaves the lease to
-    // reaper recovery, as for any other unreleased claim.
+    // frees any execution-resource claim. Count only acknowledged releases.
     async fn release_claims_overtaken_by_stop(&self, claimed: Vec<jobs::ClaimedJob>) {
         let mut released = 0_usize;
         for job in &claimed {
@@ -332,7 +334,7 @@ fn log_overtaken_claim_release_failure(
     job: &jobs::JobQueueRecord,
     source: runledger_postgres::Error,
 ) {
-    let no_longer_applies = overtaken_claim_release_no_longer_applies(&source);
+    let no_longer_applies = is_unstarted_claim_release_refusal(&source);
     let error = WorkerError::ReleaseUnstartedClaim {
         job_id: job.id,
         attempt: job.attempt(),
@@ -343,7 +345,7 @@ fn log_overtaken_claim_release_failure(
             %error,
             job_id = %job.id,
             attempt = job.attempt(),
-            "stop request overtook a claim; the claimed attempt no longer holds its lease, so unstarted release does not apply"
+            "A stop request overtook the claim. Unstarted claim release did not apply."
         );
         return;
     }
@@ -353,12 +355,6 @@ fn log_overtaken_claim_release_failure(
         attempt = job.attempt(),
         "stop request overtook a claim; leaving the unstarted claim for reaper recovery"
     );
-}
-
-// A miss means the attempt was recovered, reassigned or settled before the
-// release ran, so this worker holds no claim for the reaper to recover.
-fn overtaken_claim_release_no_longer_applies(error: &runledger_postgres::Error) -> bool {
-    is_lease_owner_mismatch_error(error) || is_unstarted_claim_release_not_applicable_error(error)
 }
 
 fn log_worker_shutdown_drain() {

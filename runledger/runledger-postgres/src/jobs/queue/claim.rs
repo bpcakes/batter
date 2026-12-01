@@ -206,6 +206,7 @@ async fn lease_claimed_rows_tx(
             max_attempts,
             timeout_seconds,
             next_run_at AS \"next_run_at: RawPgTimestamp\",
+            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
@@ -246,6 +247,7 @@ async fn lease_claimed_rows_tx(
                 max_attempts: row.max_attempts,
                 timeout_seconds: row.timeout_seconds,
                 next_run_at: row.next_run_at,
+                reap_deferred_until: row.reap_deferred_until,
                 lease_expires_at: row.lease_expires_at,
                 last_heartbeat_at: row.last_heartbeat_at,
                 worker_id: row.worker_id,
@@ -280,6 +282,7 @@ async fn validate_locked_pending_candidates_tx(
             status::text AS \"status!\",
             attempt,
             next_run_at AS \"next_run_at: RawPgTimestamp\",
+            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
@@ -339,6 +342,7 @@ async fn inspect_malformed_pending_head_tx(
                 jq.status::text AS status,
                 jq.attempt,
                 jq.next_run_at,
+                jq.reap_deferred_until,
                 jq.lease_expires_at,
                 jq.last_heartbeat_at,
                 jq.worker_id,
@@ -361,6 +365,7 @@ async fn inspect_malformed_pending_head_tx(
             status AS \"status!\",
             attempt AS \"attempt!\",
             next_run_at AS \"next_run_at!: RawPgTimestamp\",
+            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
@@ -403,6 +408,7 @@ async fn inspect_malformed_pending_head_tx(
             status: row.status,
             attempt,
             next_run_at: row.next_run_at,
+            reap_deferred_until: row.reap_deferred_until,
             lease_expires_at: row.lease_expires_at,
             last_heartbeat_at: row.last_heartbeat_at,
             worker_id: row.worker_id,
@@ -554,36 +560,30 @@ pub(super) async fn release_expired_execution_resource_claims_tx(
     limit: i64,
 ) -> Result<u64> {
     let released = sqlx::query(
-        "WITH expired AS MATERIALIZED (
-            SELECT resource_key
-            FROM job_execution_resource_claims
-            WHERE (
-                release_after IS NOT NULL
-                AND release_after <= clock_timestamp()
-            )
-            OR (
-                release_after IS NULL
-                AND lease_expires_at <= clock_timestamp()
-            )
-            ORDER BY COALESCE(release_after, lease_expires_at) ASC, resource_key ASC
-            FOR UPDATE SKIP LOCKED
+        "WITH releasable AS MATERIALIZED (
+            SELECT claim.resource_key
+            FROM job_execution_resource_claims claim
+            WHERE claim.release_after <= clock_timestamp()
+               OR (
+                   claim.release_after IS NULL
+                   AND claim.lease_expires_at <= clock_timestamp()
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM job_queue jq
+                       WHERE jq.id = claim.job_id
+                         AND jq.run_number = claim.run_number
+                         AND jq.attempt = claim.attempt
+                         AND jq.worker_id = claim.worker_id
+                         AND jq.status = 'LEASED'
+                   )
+               )
+            ORDER BY COALESCE(claim.release_after, claim.lease_expires_at), claim.resource_key
+            FOR UPDATE OF claim SKIP LOCKED
             LIMIT $1
          )
          DELETE FROM job_execution_resource_claims claim
-         USING expired
-         WHERE claim.resource_key = expired.resource_key
-           AND (
-               claim.release_after IS NOT NULL
-               OR NOT EXISTS (
-                   SELECT 1
-                   FROM job_queue jq
-                   WHERE jq.id = claim.job_id
-                     AND jq.run_number = claim.run_number
-                     AND jq.attempt = claim.attempt
-                     AND jq.worker_id = claim.worker_id
-                     AND jq.status = 'LEASED'
-               )
-           )",
+         USING releasable
+         WHERE claim.resource_key = releasable.resource_key",
     )
     .bind(limit)
     .execute(&mut **tx)

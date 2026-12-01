@@ -141,6 +141,72 @@ async fn process_claimed_job_aborts_when_running_progress_cannot_be_persisted() 
 }
 
 #[tokio::test]
+async fn expired_prestart_release_warns_only_that_release_did_not_apply() {
+    use crate::test_logs::{LogBuffer, capture_logs};
+
+    let (pool, database) = setup_ephemeral_pool("worker_expired_release_warning", 4).await;
+    // Fail the real running write once the database clock reaches this claim's
+    // expiry. Rollback leaves the prestart attempt intact for recovery.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_running_at_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_sleep_until(OLD.lease_expires_at);
+             RAISE EXCEPTION 'injected running write failure';
+         END $$;
+         CREATE TRIGGER fail_running BEFORE UPDATE OF stage ON job_queue
+         FOR EACH ROW WHEN (NEW.stage = 'running') EXECUTE FUNCTION fail_running_at_expiry()",
+    )
+    .execute(&pool)
+    .await
+    .expect("install running-write failure");
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let handler = CountingHandler { runs: runs.clone() };
+    let (id, claim) =
+        enqueue_and_claim_job_with_lease_ttl(&pool, handler.job_type(), 3, json!({}), "worker", 3)
+            .await;
+    let mut registry = JobRegistry::new();
+    registry.register(handler);
+    let log = LogBuffer::default();
+    {
+        let _capture = capture_logs(&log);
+        process_claimed_job(pool.clone(), Arc::new(registry), claim, 3).await;
+    }
+    let text = log.text();
+    let warning = text
+        .lines()
+        .find(|line| line.contains("release_error="))
+        .unwrap_or_else(|| panic!("missing release refusal in {text}"));
+    assert!(warning.trim_start().starts_with("WARN "), "{warning}");
+    assert!(
+        warning.contains(
+            "Running progress could not be persisted. Unstarted claim release did not apply. error="
+        ),
+        "{warning}"
+    );
+    assert!(
+        warning.contains(&format!("job_id={id} attempt=1")),
+        "{warning}"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        reap_expired_leases(&pool, 1, 1000)
+            .await
+            .expect("reap expired claim"),
+        1
+    );
+    let recovered = get_job_by_id(&pool, None, id)
+        .await
+        .expect("read job")
+        .expect("present");
+    assert_eq!(
+        (recovered.status(), recovered.attempt()),
+        (JobStatus::Pending, 0)
+    );
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
 async fn release_unstarted_claim_reports_not_applicable_after_running_persists() {
     let (pool, database) = setup_ephemeral_pool("jobs_worker_release_not_applicable", 8).await;
     record_postgres_server_version(&pool, "unstarted-claim release after running persists").await;
