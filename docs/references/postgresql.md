@@ -76,6 +76,30 @@ and the workspace-locked SQLx 0.9.0 registry source:
   as `io::ErrorKind::UnexpectedEof`; socket read, write and flush failures are
   `io::Error` as well, and all surface as `Error::Io`. `Error::Tls` is produced
   only while TLS is set up (`net/tls/tls_rustls.rs`).
+- [search_path](https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SEARCH-PATH):
+  the session's temporary schema, if not listed, "is searched first (even
+  before pg_catalog). However, the temporary schema is only searched for
+  relation (table, view, sequence, etc.) and data type names. It is never
+  searched for function or operator names." A type name in a cast therefore
+  needs a schema even when `search_path` is untouched.
+- [CREATE DOMAIN](https://www.postgresql.org/docs/18/sql-createdomain.html):
+  "CHECK clauses specify integrity constraints or tests which values of the
+  domain must satisfy"; a cast to a domain evaluates them, so a
+  body-defined `text` domain runs body code inside any reading that resolves
+  `text` to it.
+- [pg_prepared_statements](https://www.postgresql.org/docs/18/view-pg-prepared-statements.html)
+  "displays all the prepared statements that are available in the current
+  session", with `from_sql` "false if the statement was prepared via the
+  frontend/backend protocol"; [DEALLOCATE](https://www.postgresql.org/docs/18/sql-deallocate.html)
+  takes "the name of the prepared statement to deallocate". SQL and
+  protocol-level statements share one per-session namespace, so a session can
+  deallocate a protocol statement and prepare another under its name.
+- SQLx 0.9.0 `sqlx-postgres/src/connection/executor.rs` `get_or_prepare`
+  (lines 160-171) returns the connection's cached statement for the same SQL
+  text before it considers persistence, and `run` binds that statement by name
+  (lines 243-250); `prepare` with `persistent = false` uses the unnamed
+  statement but still waits for the parse round trip. Only `raw_sql`, the
+  simple-query protocol, sends the text itself on every call in one round trip.
 - `sqlx-core/src/net/socket/mod.rs` `Write::poll` (lines 99-111) waits for
   writability only on `io::ErrorKind::WouldBlock` and returns every other
   write error unchanged, a transient one (an interrupted call, or an errno Rust
@@ -116,11 +140,23 @@ connection, or an operation abandoned before the probe could read it, leaves
 `CommitNotSubmitted` resting on the body issuing no transaction control. A
 failed `RELEASE` of the runner's operation savepoint after a successful reading
 follows the same rule, because the body may have released or rolled past it.
+A reading is only as trustworthy as its text: a cached prepared statement can
+be replaced by the body under the same name, and an unqualified type or
+operator can resolve to body-defined code, which in autocommit after a body
+`COMMIT` commits with the reading itself. Every runner reading therefore goes
+through `raw_sql` with only `pg_catalog`-qualified types, functions and
+operators, and the profiled reading inlines its declared names as hex digits
+decoded by `pg_catalog.decode`, so neither `standard_conforming_strings` nor the
+search path can reinterpret them. Savepoint identity remains outside what a
+reading can establish: names resolve to the most recent savepoint of that name
+in the current transaction, so a body that recreates the runner's generated
+name moves the runner's rollback target without changing the transaction ID.
 The 2026-09-22 fail-fast record below therefore still holds: missing guards and
 replaced transactions retain uncertainty. The live `atomic_live` cases,
-including both notification orders and a recreated savepoint name, and the
-mutation runs on a local PostgreSQL 18.7 cluster, recorded in the owning Bead,
-are the executed evidence.
+including both notification orders, a recreated savepoint name, forged
+prepared statements and a shadowing domain, and the mutation runs on a local
+PostgreSQL 18.7 cluster, recorded in the owning Bead, are the executed
+evidence.
 
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 

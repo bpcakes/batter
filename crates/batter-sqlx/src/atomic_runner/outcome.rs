@@ -8,13 +8,15 @@ use std::{error::Error, fmt, sync::Arc};
 /// Exhaustive disposition of a whole atomic workflow. Formatting is redacted;
 /// domain outputs and original causes are retained for explicit reconciliation.
 ///
-/// The variants state what the runner did with the transaction it began: it
-/// acknowledged `COMMIT` (`Ok`) or `ROLLBACK` ([`Self::Rejected`]), never
-/// began one ([`Self::Begin`]), retired it without submitting `COMMIT`
-/// ([`Self::CommitNotSubmitted`]), or cannot confirm its completion
-/// ([`Self::Uncertain`]). Durable effects of transaction control the body
-/// issued itself are a separate question: [`PgCommitNotSubmitted`]'s rustdoc
-/// states when its evidence excludes them and when it does not.
+/// The variants state what the runner did with its transaction: it
+/// acknowledged `COMMIT` (`Ok`) or `ROLLBACK` ([`Self::Rejected`]), failed to
+/// set it up before the body ran ([`Self::Begin`]; setup can fail after
+/// `BEGIN`, and the session is then retired with nothing of the body in it),
+/// retired it without submitting `COMMIT` ([`Self::CommitNotSubmitted`]), or
+/// cannot confirm its completion ([`Self::Uncertain`]). Durable effects of
+/// transaction control the body issued itself are a separate question:
+/// [`PgCommitNotSubmitted`]'s rustdoc states when its evidence excludes them
+/// and when it does not.
 ///
 /// ```no_run
 /// use batter_sqlx::{PgAtomicError, run_atomic};
@@ -159,6 +161,12 @@ pub enum PgAtomicUncertainty<T, E> {
 /// and a transient socket error leaves the connection usable. A successful
 /// rollback to the runner's savepoint identifies nothing by itself: a
 /// replacement block can hold a savepoint of the same name.
+///
+/// Every reading is parsed afresh through the simple-query protocol from text
+/// that names only `pg_catalog` objects, so a prepared statement the body
+/// re-created under the runner's statement name, or a type or operator it
+/// placed in the search path, can neither answer for the original transaction
+/// nor run inside the reading.
 ///
 /// What it proves: no command from this runner can commit the transaction. It
 /// never submitted `COMMIT`, and the session holding the transaction is retired

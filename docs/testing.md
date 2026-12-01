@@ -440,7 +440,15 @@ entry point runs the body once. The `savepoint_identity` cases release or roll
 past the operation savepoint from a body that returns `Ok`, in both runners,
 and recreate the runner's savepoint name in a replacement block whose
 continuity reading fails, through validation and savepoint recovery in both
-runners; every one stays uncertain. Offline tests in
+runners; every one stays uncertain. The `session_tampering` cases commit from
+the body and then re-create every prepared statement that reads the
+transaction ID so it answers with the original one, or place a `text` domain
+whose check records a row first in the search path: the outcome stays
+uncertain, the rerun entry point runs once, and no reading runs the body's
+check, in the plain and the profiled runner. Offline tests in
+`profile/validation/tests.rs` check that the profiled reading has no
+parameter, no unqualified type or operator and only hex digits for declared
+names. Offline tests in
 `atomic/continuity/tests.rs` read every `sqlx::Error` variant and the I/O kinds,
 classify a failed `RELEASE` after identification and walk every probe path,
 asserting that only a reading of the original transaction or an `Io` kind that
@@ -451,8 +459,9 @@ ending during the first attempt stops the rerun after its outcome is retained.
 Native Runledger's `atomic_runner` and `database_profile` Docker tests, the
 Runlimit adapter's `attempts_live` target (part of the live runner's exact
 inventory) and the reference service's lost-session submission probes (HTTP 503
-`submission_not_committed`, for a fresh key and for a key an earlier attempt
-committed) cover the downstream outcomes. Session ends are
+`submission_not_committed`, for a fresh key and for a dot-only key an earlier
+attempt committed, whose advertised path is followed back to that command)
+cover the downstream outcomes. Session ends are
 real `pg_terminate_backend` calls; no wire-level loss of a `COMMIT`
 acknowledgement is emulated by these cases. Compile-fail doctest error codes
 are not checked by stable rustdoc; they were checked once on the pinned

@@ -414,26 +414,39 @@ Against the proactive review:
    original transaction, or from an `Io` kind that ends the connection (end of
    stream, reset, aborted, broken pipe, not connected, timed out); the rewind
    only makes a failed block readable, and savepoint recovery ends with its
-   identifying reading inside the same typestate. Transaction control is not
-   provable when the connection failed or the operation is abandoned before the
-   probe reads it, which is the documented residual.
+   identifying reading inside the same typestate. The terminal panel review
+   then found the reading itself forgeable: it ran as an SQLx-cached named
+   statement a body can deallocate and re-create under the same name, and its
+   unqualified casts and operators resolved through the body's search path or
+   `pg_temp`. Every runner reading now goes through the simple-query protocol
+   with only `pg_catalog`-qualified names and hex-decoded inlined profile
+   values, so it is parsed afresh on every call and runs no body code
+   (assessment #2 on the owning Bead). Transaction control is not provable
+   when the connection failed or the operation is abandoned before the probe
+   reads it, which is the documented residual.
    A runner savepoint the body releases or rolls past while the original block
    stays open is reported uncertain whatever the body returns: after a
    rejection SQL cannot tell that aborted block from a replacement after a body
    `COMMIT`, and after `Ok` the runner's `RELEASE` fails without a failed
-   connection. A second savepoint made at birth would let the probe identify
-   the first case, at the cost of one more subtransaction in every transaction
-   (proposed, not adopted). A fail-fast body that releases the guard and then
-   completes still commits its original transaction, identified by the
-   validation before `COMMIT`; checking the guard's presence there would add a
-   statement to every completion. No SQLSTATE is classified. Server lock
-   release after retirement is PostgreSQL behavior.
+   connection. Savepoint identity itself is not observable: names resolve to
+   the most recent savepoint of that name, so a body that recreates the
+   runner's generated name (readable from monitoring views) moves recovery's
+   target, and a fail-fast body that releases the guard and then completes
+   still commits its original transaction, identified by the validation before
+   `COMMIT`. `PgScopedSql` already disclaims such deliberate manipulation of
+   internal savepoints. Whether the guarantees should exclude it explicitly, or
+   pay for partial detection (a guard `RELEASE` in every fail-fast completion,
+   which still trusts the name), is an open contract decision recorded on the
+   owning Bead; a second savepoint made at birth would not identify a recreated
+   name either. No SQLSTATE is classified. Server lock release after retirement
+   is PostgreSQL behavior.
 
 Executed evidence: offline classifier, probe state-machine and
 rerun-orchestration unit tests, compile-fail doctests with their error codes
 checked on the pinned compiler, live `atomic_live` (`commit_submission`,
-`recovery_probe`, `probe_notifications`, `savepoint_identity`, `rerun`,
-`rerun_rules` and the reclassified existing cases), probe and rerun mutation
+`recovery_probe`, `probe_notifications`, `savepoint_identity`,
+`session_tampering`, `rerun`, `rerun_rules` and the reclassified existing
+cases), probe, reading and rerun mutation
 runs, Runledger Docker and Runlimit `attempts_live` cases, and the reference
 service's lost-session probes (fresh and replayed key) on PostgreSQL 18.7,
 recorded in the owning Bead. Fresh-agent usability evaluation remains proposed

@@ -15,7 +15,7 @@ pub use scope::PgScopedSql;
 use scope::{ScopeSavepoint, command, normalize};
 
 use crate::PgLease;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 
 /// Low-level READ COMMITTED, READ WRITE PostgreSQL transaction owner.
 /// Prefer [`crate::run_atomic`], which withholds outputs until completion.
@@ -126,9 +126,12 @@ impl PgAtomicTransaction {
             "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
         )
         .await?;
-        let xid = sqlx::query_scalar("SELECT pg_catalog.pg_current_xact_id()::text")
+        // Read the way every later continuity reading is: parsed afresh and
+        // fully qualified (see `scope::Continuity::read`).
+        let xid = sqlx::raw_sql("SELECT pg_catalog.pg_current_xact_id()::pg_catalog.text")
             .fetch_one(lease.connection_mut())
-            .await?;
+            .await?
+            .try_get(0)?;
         Ok(Self {
             lease,
             xid,
@@ -154,7 +157,11 @@ impl PgAtomicTransaction {
     /// Run a composable library operation inside its own savepoint.
     ///
     /// `Ok((owner, Err(error)))` means savepoint rollback and revalidation both
-    /// succeeded, so none of this operation's transactional writes remain.
+    /// succeeded, so none of this operation's transactional writes remain,
+    /// unless the work released the operation's savepoint and recreated its
+    /// generated name: the rollback then stops at the recreated savepoint.
+    /// [`PgScopedSql`] is not a sandbox against such deliberate manipulation of
+    /// internal savepoints.
     /// Nontransactional effects such as sequence increments are not reversed.
     /// Terminal errors preserve the primary error when recovery also fails.
     /// Cancellation never returns an owner, including during savepoint cleanup.

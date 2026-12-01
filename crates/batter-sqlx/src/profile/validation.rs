@@ -1,5 +1,5 @@
 use super::{PgSessionProfile, mismatch};
-use sqlx::{PgConnection, Row, postgres::PgRow};
+use sqlx::{FromRow, PgConnection, Row, postgres::PgRow};
 
 // All declared profile facts and atomic continuity come from one statement.
 // Arrays preserve declaration order and missing timeout rows remain explicit;
@@ -11,13 +11,14 @@ struct Observation {
     path: String,
     schemas: Vec<bool>,
     timeouts: Vec<Option<i64>>,
+    // Hex-encoded values; see `OBSERVATION`.
     settings: Vec<String>,
     xid: Option<String>,
     isolation: String,
     read_only: String,
 }
 
-impl sqlx::FromRow<'_, PgRow> for Observation {
+impl FromRow<'_, PgRow> for Observation {
     fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
             login: row.try_get("login")?,
@@ -68,12 +69,11 @@ impl PgSessionProfile {
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         )
         .unzip();
-        let observed: Observation = sqlx::query_as(include_str!("validation.sql"))
-            .bind(&self.schemas)
-            .bind(timeout_names)
-            .bind(setting_names)
+        let statement = observation(&self.schemas, &timeout_names, &setting_names);
+        let row = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
             .fetch_one(connection)
             .await?;
+        let observed = Observation::from_row(&row)?;
         let profile = self.check(&observed, &timeout_values, &setting_values);
         Ok(ProfiledContinuity {
             xid: observed.xid,
@@ -109,10 +109,71 @@ impl PgSessionProfile {
                 .iter()
                 .zip(timeout_values)
                 .any(|(actual, expected)| *actual != Some(i64::from(*expected)))
-            || observed.settings != setting_values
+            || observed.settings.len() != setting_values.len()
+            || observed
+                .settings
+                .iter()
+                .zip(setting_values)
+                .any(|(actual, expected)| *actual != hex(expected))
         {
             return Err(mismatch());
         }
         Ok(())
     }
 }
+
+// The observation runs while body SQL controls the session, so it must not
+// depend on session state the body can change. The simple-query protocol
+// parses it afresh on every call, so no prepared statement the body could
+// deallocate and re-create under the same name answers for it; every type,
+// function and operator is `pg_catalog`-qualified, so neither `search_path`
+// nor `pg_temp` can redirect it; and the declared names are inlined as
+// hex-decoded literals, which no `standard_conforming_strings` setting can
+// reinterpret. Setting values come back hex-encoded for the same reason: a
+// value spelled like `NULL` must not read as a missing array element.
+const OBSERVATION: &str = include_str!("validation.sql");
+
+fn observation(schemas: &[String], timeouts: &[&str], settings: &[&str]) -> String {
+    OBSERVATION
+        .replacen(
+            "$1::pg_catalog.text[]",
+            &text_array(schemas.iter().map(String::as_str)),
+            1,
+        )
+        .replacen(
+            "$2::pg_catalog.text[]",
+            &text_array(timeouts.iter().copied()),
+            1,
+        )
+        .replacen(
+            "$3::pg_catalog.text[]",
+            &text_array(settings.iter().copied()),
+            1,
+        )
+}
+
+fn text_array<'a>(values: impl Iterator<Item = &'a str>) -> String {
+    let elements: Vec<String> = values
+        .map(|value| {
+            format!(
+                "pg_catalog.convert_from(pg_catalog.decode('{}', 'hex'), 'UTF8')",
+                hex(value)
+            )
+        })
+        .collect();
+    format!("ARRAY[{}]::pg_catalog.text[]", elements.join(", "))
+}
+
+// Lower-case hex, as PostgreSQL's `encode(..., 'hex')` writes it.
+fn hex(value: &str) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for byte in value.bytes() {
+        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
+#[cfg(test)]
+mod tests;

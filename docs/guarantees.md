@@ -1799,11 +1799,14 @@ Outcomes are classified once at completion by the cause's variant and by the
 change evidence recorded beside it, never by error text or SQLSTATE. Only `Ok`
 and `Uncertain(CommitUnconfirmed)` follow a `COMMIT` the runner submitted;
 every other outcome ended without one, including `Rejected`,
-`Uncertain(RollbackUnconfirmed)` and `Uncertain(ScopeLost)`. The same lost
-session therefore ends as `CommitNotSubmitted` when the body returned `Ok` and
-as `RollbackUnconfirmed` when it rejected: the runner was then completing by
-rollback, and neither the validation before `ROLLBACK` nor `ROLLBACK` itself
-was acknowledged, so `ROLLBACK` may never have been submitted.
+`Uncertain(RollbackUnconfirmed)` and `Uncertain(ScopeLost)`. A session lost
+at completion, while the runner still held its owner, therefore ends as
+`CommitNotSubmitted` when the body returned `Ok` and as `RollbackUnconfirmed`
+when it rejected: the runner was then completing by rollback, and neither the
+validation before `ROLLBACK` nor `ROLLBACK` itself was acknowledged, so
+`ROLLBACK` may never have been submitted. A scope that already lost its owner
+during the body is classified by that loss whatever the body returned, so a
+rejection then arrives inside `CommitNotSubmitted` or `ScopeLost`.
 `PgAtomicError::CommitNotSubmitted` is returned when the runner retired its
 session without submitting `COMMIT` and its continuity checks never observed a
 change to the transaction: an abandoned operation; a native failure with no
@@ -1816,7 +1819,13 @@ session then identified the original transaction or proved that nothing can
 answer. The probe runs one continuity `SELECT`; if that fails it rolls back to
 the runner's own savepoint and reads again; if the rollback or the second
 reading fails it sends `ROLLBACK` to learn whether the connection still
-answers. None of these statements can commit. Only a continuity reading
+answers. None of these statements can commit. Every continuity reading, the
+validations included, is parsed afresh through the simple-query protocol from
+text that names only `pg_catalog` types, functions and operators, with
+declared profile names inlined as hex-decoded literals: no prepared statement
+the body deallocated and re-created under the same name answers for it, and no
+type or operator the body placed in the search path or `pg_temp` runs inside
+it. Only a continuity reading
 identifies the original transaction: a successful rollback to the savepoint
 only makes a failed block readable again, because a replacement block after a
 body `COMMIT` can hold a savepoint of the same name. Only a probe statement
@@ -1834,9 +1843,14 @@ past the runner's savepoint while its transaction stays open is therefore
 reported uncertain too, whatever it returns: after a rejection the aborted
 original block cannot be told from an aborted replacement, and after `Ok` the
 runner's `RELEASE` of that savepoint fails, which is uncertain unless the
-connection failed. A fail-fast guard matters only to a later failure: a body
-that releases it and then completes commits its original transaction, which
-the validation immediately before `COMMIT` identifies. The opaque
+connection failed. The runner notices a removed savepoint only through its
+own statements on that name, and PostgreSQL exposes no other savepoint
+identity: a body that recreates a savepoint under the runner's generated name
+(readable from monitoring views) makes recovery succeed at the recreated
+position, and a fail-fast body that releases the guard and then completes
+commits its original transaction, which the validation immediately before
+`COMMIT` identifies. `PgScopedSql` is not a sandbox against such deliberate
+manipulation of the library's internal savepoints. The opaque
 `PgCommitNotSubmitted` evidence has no public constructor and no conversion
 from an uncertain outcome. It proves that no command of the runner can commit
 that transaction and, when the body issued no transaction control, that the

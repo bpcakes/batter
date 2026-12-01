@@ -117,7 +117,10 @@ There is no trusted-proxy configuration, task-local/spawn propagation, quota
 backend, or durable correlation storage in this stage.
 
 The idempotency key is 1–128 URL-safe ASCII bytes (`A-Z`, `a-z`, `0-9`, `.`,
-`_`, `:`, `-`); the meaningful JSON payload is at most 16 KiB encoded. The
+`_`, `:`, `-`); the meaningful JSON payload is at most 16 KiB encoded. Its
+lookup path is `/delivery-commands/{key}`, except that the dot-only keys `.`
+and `..`, which URL clients remove as dot segments, are written `~.` and
+`~..`; every `reconciliation_path` a response advertises uses that form. The
 application retains the owner, record, expected positive generation, canonical
 JSONB payload, stable delivery UUID, and immutable Runledger enqueue inputs.
 An exact retry returns the same delivery without another enqueue. Changed

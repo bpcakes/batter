@@ -30,7 +30,13 @@ contracts, capability facts and validation history.
   `ScopeLost` with the original native cause: no transaction, another one or a
   changed isolation or access mode, and any probe failure of another variant or
   I/O kind, which can be a stale response to an earlier statement, a
-  notification that reached the client first or a transient socket error. Savepoint
+  notification that reached the client first or a transient socket error. Every
+  continuity reading and profiled validation runs through the simple-query
+  protocol from text naming only `pg_catalog` types, functions and operators,
+  with declared profile names inlined as hex-decoded literals, so neither a
+  prepared statement the body re-created under the runner's statement name nor
+  a type or operator it placed in the search path can answer for the
+  transaction or run inside the reading; statement counts are unchanged. Savepoint
   recovery now ends with that identifying reading inside the same boundary,
   and a failed `RELEASE` of the runner's operation savepoint after a body that
   returned `Ok` is uncertain unless the connection failed. Unless the body
@@ -160,13 +166,38 @@ contracts, capability facts and validation history.
   returns `AttemptError::Atomic(PgAtomicError::CommitNotSubmitted(_))` for a
   completion that never submitted `COMMIT` and still emits
   `AttemptObservation::CommitUncertain` for it, because its `decide` callback
-  runs arbitrary SQL. The reference service maps the new outcome to
-  `SubmitError::NotCommitted` and answers HTTP 503 with code
-  `submission_not_committed` where it answered `submission_scope_uncertain`.
-  That response speaks for the failed attempt only ("this attempt committed
-  nothing; an earlier attempt with this key may have; ...") and keeps the
-  key's `reconciliation_path`, because an earlier attempt with the same key
-  may already have committed the command.
+  runs arbitrary SQL.
+
+  The reference service example library's public `SubmitError` gains
+  `NotCommitted`, so an exhaustive match on it stops compiling:
+
+  ```rust,ignore
+  // Before:
+  match error {
+      SubmitError::Invalid(_) | SubmitError::Rejected(_) => client_error(error),
+      SubmitError::Interrupted(_) | SubmitError::Storage(_) => retry_later(error),
+      SubmitError::Uncertain(uncertain) => reconcile(uncertain),
+  }
+  // After: a never-submitted attempt is its own arm; it committed nothing.
+  match error {
+      SubmitError::Invalid(_) | SubmitError::Rejected(_) => client_error(error),
+      SubmitError::Interrupted(_) | SubmitError::Storage(_) => retry_later(error),
+      SubmitError::NotCommitted(evidence) => resubmit_same_key(evidence),
+      SubmitError::Uncertain(uncertain) => reconcile(uncertain),
+  }
+  ```
+
+  On the wire it answers HTTP 503 with code `submission_not_committed` where
+  it answered `submission_scope_uncertain` (an abandoned operation or a native
+  scope failure) or `commit_acknowledgement_lost` (a native failure of the
+  validation before `COMMIT`); a client that matches those codes must handle
+  the new one. That response speaks for the failed attempt only ("this attempt
+  committed nothing; an earlier attempt with this key may have; ...") and
+  keeps the key's `reconciliation_path`, because an earlier attempt with the
+  same key may already have committed the command. Both reconciliation paths
+  now write the dot-only keys `.` and `..` as `~.` and `~..`, which the lookup
+  route reads back: URL clients drop dot segments, literal or percent-encoded,
+  and `~` never occurs in a valid key.
   No deprecated shim or compatibility variant is kept: a variant cannot be
   hidden from an exhaustive match, and folding never-submitted evidence back
   into `Uncertain` is the conflation this change removes.

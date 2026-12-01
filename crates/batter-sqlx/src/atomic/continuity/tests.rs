@@ -98,6 +98,19 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
     }
 }
 
+// The reading the probe trusts is parsed afresh and fully qualified: neither a
+// prepared statement nor a body-defined type can answer for it.
+#[test]
+fn the_continuity_reading_names_only_catalog_objects() {
+    let reading = crate::atomic::scope::OBSERVE_CONTINUITY;
+    assert!(!reading.contains("::text"), "{reading}");
+    assert!(reading.contains("::pg_catalog.text"), "{reading}");
+    assert!(
+        !reading.contains('$'),
+        "a parameter needs a prepared statement"
+    );
+}
+
 fn io(kind: io::ErrorKind) -> PgTransactionError {
     PgTransactionError::Query(sqlx::Error::Io(kind.into()).into())
 }

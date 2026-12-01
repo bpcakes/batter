@@ -98,7 +98,11 @@ keep body SQL and every runner statement up to the identifying continuity
 reading (validation, savepoint release, savepoint recovery and the reading after
 it) inside `Unconfirmed`, and never let an unidentified transaction block count
 as no change. Only a continuity reading identifies: a successful rollback to a
-runner savepoint does not, because a replacement block can reuse its name. A
+runner savepoint does not, because a replacement block can reuse its name. Run
+every runner reading through `raw_sql` from text that names only `pg_catalog`
+types, functions and operators, with values inlined as hex-decoded literals;
+never a cached prepared statement, an unqualified cast or operator, or a bind
+parameter, all of which body SQL on the same session can redirect. A
 failed `RELEASE` of the runner's savepoint after that reading is uncertain unless
 the connection failed. Transport loss the probe cannot reach, other native
 failures with confirmed continuity and

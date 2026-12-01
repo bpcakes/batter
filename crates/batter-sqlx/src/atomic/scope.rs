@@ -1,5 +1,5 @@
 use super::PgTransactionError;
-use sqlx::{Connection, Executor, PgConnection, Postgres};
+use sqlx::{Connection, Executor, PgConnection, Postgres, Row};
 
 /// Native SQL execution confined to a library-owned scope.
 ///
@@ -140,6 +140,11 @@ pub(crate) async fn validate_transaction(
     Ok(())
 }
 
+// The continuity reading; see `Continuity::read` for why it is written so.
+pub(super) const OBSERVE_CONTINUITY: &str = "SELECT pg_catalog.pg_current_xact_id_if_assigned()::pg_catalog.text, \
+     pg_catalog.current_setting('transaction_isolation'), \
+     pg_catalog.current_setting('transaction_read_only')";
+
 /// The transaction a session answers from: what continuity validation compares.
 pub(crate) struct Continuity {
     xid: Option<String>,
@@ -149,18 +154,21 @@ pub(crate) struct Continuity {
 
 impl Continuity {
     /// Read the session's current transaction, without any profile check.
+    ///
+    /// Body SQL controls the session this reads, so the reading must not
+    /// depend on session state the body can change. The simple-query protocol
+    /// parses this text afresh on every call: no prepared statement, which the
+    /// body could deallocate and re-create under the same name, answers for
+    /// it. Every function and type is `pg_catalog`-qualified, so neither
+    /// `search_path` nor `pg_temp` can redirect it to body-defined code.
     pub(crate) async fn read(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
-        let (xid, isolation, read_only) = sqlx::query_as::<_, (Option<String>, String, String)>(
-            "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text, \
-             pg_catalog.current_setting('transaction_isolation'), \
-             pg_catalog.current_setting('transaction_read_only')",
-        )
-        .fetch_one(connection)
-        .await?;
+        let row = sqlx::raw_sql(OBSERVE_CONTINUITY)
+            .fetch_one(connection)
+            .await?;
         Ok(Self {
-            xid,
-            isolation,
-            read_only,
+            xid: row.try_get(0)?,
+            isolation: row.try_get(1)?,
+            read_only: row.try_get(2)?,
         })
     }
 

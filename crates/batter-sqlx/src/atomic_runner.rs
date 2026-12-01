@@ -10,9 +10,11 @@ use sqlx::PgPool;
 
 /// Execute one atomic workflow, releasing its output only after COMMIT is
 /// acknowledged. A rejection is returned only after acknowledged ROLLBACK.
-/// A workflow that ends before `COMMIT` is submitted returns
-/// [`PgAtomicError::CommitNotSubmitted`]; uncertainty retains the body's result
-/// without presenting it as committed.
+/// When the runner lost its owner before completion, or failed the validation
+/// before `COMMIT`, without seeing a change to the transaction, the workflow
+/// returns [`PgAtomicError::CommitNotSubmitted`] whatever the body returned;
+/// an observed or unexcluded change is [`PgAtomicUncertainty::ScopeLost`].
+/// Uncertainty retains the body's result without presenting it as committed.
 ///
 /// Bound this entire future with an OperationContext when needed. Cancellation
 /// or panic retires the session and returns no output; neither proves rollback.

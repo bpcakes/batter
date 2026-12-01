@@ -59,6 +59,8 @@ mod runner;
 mod savepoint_identity;
 #[path = "atomic_live/session_state.rs"]
 mod session_state;
+#[path = "atomic_live/session_tampering.rs"]
+mod session_tampering;
 #[path = "atomic_live/snapshots.rs"]
 mod snapshots;
 mod support;

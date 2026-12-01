@@ -1,14 +1,15 @@
 //! A submission whose session is lost before COMMIT, through HTTP: the
 //! runner's never-submitted outcome becomes 503 `submission_not_committed`.
 //! The response speaks for that attempt only: nothing of it commits, and a
-//! command an earlier attempt committed under the same key stays committed.
+//! command an earlier attempt committed under the same key stays committed
+//! and reachable through the advertised path, even for a dot-only key.
 use super::ProbeResult;
 use super::delivery::{TOKEN_A, assert_code, envelope_request, prepare_commands};
 use axum::http::{Method, StatusCode};
 use batter_example_reference_service::http::InProcessRequestClient;
 use serde_json::Value;
 use sqlx::{Connection, PgConnection, PgPool};
-use std::time::Duration;
+use std::{fmt, time::Duration};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -21,10 +22,13 @@ const COMMAND: &str = r#"{
     "payload": {"primary": 7}
 }"#;
 
-const REPLAYED_KEY: &str = "command-replayed-lost-session";
+// A dot-only key: URL clients drop `..` as a path segment, so the advertised
+// path must carry it in a form they keep.
+const REPLAYED_KEY: &str = "..";
+const REPLAYED_PATH: &str = "/delivery-commands/~..";
 const REPLAYED_COMMAND: &str = r#"{
     "expected_generation": 1,
-    "idempotency_key": "command-replayed-lost-session",
+    "idempotency_key": "..",
     "payload": {"primary": 8}
 }"#;
 
@@ -41,7 +45,12 @@ pub async fn lost_session_is_not_committed(pool: PgPool) -> ProbeResult {
         COMMAND,
     )
     .await?;
-    assert_not_committed(status, &body, KEY);
+    assert_not_committed(
+        status,
+        &body,
+        KEY,
+        "/delivery-commands/command-lost-session",
+    );
     assert_eq!(
         retained(&fixture.pool, KEY).await?,
         0,
@@ -75,7 +84,7 @@ pub async fn replayed_key_lost_session_speaks_for_the_attempt(pool: PgPool) -> P
         REPLAYED_COMMAND,
     )
     .await?;
-    assert_not_committed(status, &body, REPLAYED_KEY);
+    assert_not_committed(status, &body, REPLAYED_KEY, REPLAYED_PATH);
     assert_eq!(
         retained(&fixture.pool, REPLAYED_KEY).await?,
         1,
@@ -127,26 +136,48 @@ async fn lost_submission(
                 .await
         }
     };
-    let submitted = match held {
+    let (submitted, ended) = match held {
         Ok(_) => {
             let path = format!("/records/{record}/deliveries");
-            let (submitted, ended) = tokio::join!(
+            tokio::join!(
                 envelope_request(app, Method::POST, &path, TOKEN_A, Some(command)),
                 end_waiting_backend(&mut control),
-            );
-            ended.and(submitted)
+            )
         }
-        Err(error) => Err(error.into()),
+        Err(error) => (Err(error.into()), Ok(())),
     };
-    let released = holder.rollback().await;
-    let closed = control.close().await;
-    let submitted = submitted?;
-    released?;
-    closed?;
-    Ok(submitted)
+    let released = holder.rollback().await.map_err(Into::into);
+    let closed = control.close().await.map_err(Into::into);
+    retained_failures(submitted, [ended, released, closed])
 }
 
-fn assert_not_committed(status: StatusCode, body: &Value, key: &str) {
+// Every failure of one probe step, so a failed check never hides a failed
+// teardown, or the other way round.
+#[derive(Debug)]
+struct Failures(Vec<Box<dyn std::error::Error + Send + Sync>>);
+
+impl fmt::Display for Failures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let messages: Vec<String> = self.0.iter().map(ToString::to_string).collect();
+        write!(f, "{}", messages.join("; "))
+    }
+}
+
+impl std::error::Error for Failures {}
+
+fn retained_failures<T>(primary: TestResult<T>, teardown: [TestResult; 3]) -> TestResult<T> {
+    let mut failures: Vec<_> = teardown.into_iter().filter_map(Result::err).collect();
+    match primary {
+        Ok(value) if failures.is_empty() => Ok(value),
+        Ok(_) => Err(Box::new(Failures(failures))),
+        Err(error) => {
+            failures.insert(0, error);
+            Err(Box::new(Failures(failures)))
+        }
+    }
+}
+
+fn assert_not_committed(status: StatusCode, body: &Value, key: &str, path: &str) {
     assert_code(
         status,
         body,
@@ -155,10 +186,7 @@ fn assert_not_committed(status: StatusCode, body: &Value, key: &str) {
     );
     assert_eq!(body["outcome"], "not_committed");
     assert_eq!(body["idempotency_key"], key);
-    assert_eq!(
-        body["reconciliation_path"],
-        format!("/delivery-commands/{key}")
-    );
+    assert_eq!(body["reconciliation_path"], path);
     assert_eq!(body["message"], ATTEMPT_ONLY);
 }
 

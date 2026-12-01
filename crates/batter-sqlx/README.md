@@ -45,10 +45,14 @@ the original transaction, or a probe statement fails with an `sqlx::Error::Io`
 whose kind shows the connection is gone (end of stream, reset, aborted, broken
 pipe, not connected, timed out), proving that nothing can answer. A successful
 rollback to the runner's savepoint identifies nothing by itself, since a
-replacement block can hold a savepoint of that name. A changed transaction, a
-block no reading identifies while the connection can still answer, and a failed
-`RELEASE` of the runner's operation savepoint after the body removed it keep
-the outcome uncertain. Its
+replacement block can hold a savepoint of that name. Each reading is parsed
+afresh through the simple-query protocol from `pg_catalog`-qualified text, so a
+prepared statement or a type the body replaced cannot answer for it. A changed
+transaction, a block no reading identifies while the connection can still
+answer, and a failed `RELEASE` of the runner's operation savepoint after the
+body removed it keep the outcome uncertain. A body that recreates a runner
+savepoint under its generated name, which only monitoring views reveal, is not
+detected; `PgScopedSql` is not a sandbox against such manipulation. Its
 opaque `PgCommitNotSubmitted` evidence retains the body result and first loss
 cause, has no public constructor, and means the transaction did not commit
 unless the body issued transaction control itself; it is not rollback
@@ -776,7 +780,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 82-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 84-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases, the Runlimit adapter's
 sixteen attempt-runner cases and thirty-six authority-
 and-protected-verification cases,
