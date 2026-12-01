@@ -35,10 +35,12 @@ batter-core.workspace = true
 # shape for sqlx-core's trait and sqlx-postgres's executor; no item of either is
 # named in source. SQLx's `macros` feature turns `offline` on for every other
 # driver selected through the sqlx crate, which the two alone would break.
-# Neither changes how a query runs.
+# Pin the PostgreSQL driver used for the one-dispatch decision contract.
+# Driver 0.9.1 retries selected stale-plan Bind errors outside a transaction.
+# The sqlx facade depends on its matching driver by exact version.
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
 sqlx-core = { version = "0.9.0", default-features = false, features = ["offline"] }
-sqlx-postgres = { version = "0.9.0", default-features = false, features = ["offline"] }
+sqlx-postgres = { version = "=0.9.0", default-features = false, features = ["offline"] }
 
 [dev-dependencies]
 tracing.workspace = true

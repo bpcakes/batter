@@ -419,3 +419,46 @@ async fn the_poll_that_reads_the_result_returns_it_with_the_connection_retired()
     }
     retired_after_statement(&peer, &database, 0).await;
 }
+
+async fn stale_bind_retires_at_the_first_dispatch(
+    reason: crate::peer::StalePlan,
+    code: &str,
+    routine: Option<&str>,
+) {
+    let peer = Peer::start(Script::StalePlan(reason)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(OBSERVE).unwrap();
+    let result = read(&database, owner.context()).fetch_one(query()).await;
+    retired_after_statement(&peer, &database, 0).await;
+    assert_eq!(peer.accepted(), 1, "no resend on a replacement connection");
+    let Err(PgDecisionError::Statement(failure)) = result else {
+        panic!("the first Bind error must be returned");
+    };
+    let server = failure
+        .native()
+        .as_database_error()
+        .unwrap()
+        .downcast_ref::<sqlx::postgres::PgDatabaseError>();
+    assert_eq!(server.code(), code);
+    assert_eq!(server.routine(), routine);
+}
+
+#[tokio::test]
+async fn changed_plan_result_type_is_reported_without_resending() {
+    stale_bind_retires_at_the_first_dispatch(
+        crate::peer::StalePlan::ChangedResultType,
+        "0A000",
+        Some("RevalidateCachedQuery"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn missing_prepared_statement_is_reported_without_resending() {
+    stale_bind_retires_at_the_first_dispatch(
+        crate::peer::StalePlan::MissingStatement,
+        "26000",
+        None,
+    )
+    .await;
+}

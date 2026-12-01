@@ -9,6 +9,7 @@ pub use error::{PgDecisionError, PgDecisionStage};
 
 use crate::{
     PgLease, PgNativeQuery, PgProfiledPool, SendFuture,
+    native_query::Dispatch,
     pooled_query::{Execute, FetchAll, FetchOne, FetchOptional, NativeCall},
 };
 use batter_core::{
@@ -146,7 +147,11 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///   Use [`crate::PgReadOnlySnapshot`] for read-only inspection across queries.
 /// - **What the command does.** SQL text is checked by PostgreSQL, not by the
 ///   read, and a write it performs commits with it.
-/// - **SQLx 0.9's protocol and pool.** The one-command rule relies on SQLx
+/// - **SQLx 0.9.0's protocol and pool.** The adapter pins the PostgreSQL
+///   driver so a stale-plan Bind error returns to the caller on the first
+///   dispatch. SQLx PostgreSQL 0.9.1 can automatically reprepare and resend
+///   the query outside an explicit transaction.
+///   The one-command rule relies on SQLx
 ///   sending a value that carries arguments through Parse, Bind and Execute; the
 ///   start state on SQLx running the profiled pool's hooks on every path to
 ///   acquisition; an `Ok` that follows the server's acknowledgement on SQLx
@@ -188,6 +193,11 @@ use std::{fmt, sync::Mutex, time::Duration};
 /// The name states the purpose. The disposition is that of
 /// [`PgLease::with_retiring_connection`] and the fetch vocabulary that of
 /// [`crate::PgQueryHandle`].
+///
+/// Migration: Pass the intact query to this read, which performs the former
+/// `PgNativeQuery::take_bound_arguments` step during execution. For explicit
+/// argument extraction from a concrete native query, use
+/// `sqlx::Execute::take_arguments(&mut query)`.
 ///
 /// ```no_run
 /// use batter_core::operation::OperationContext;
@@ -299,6 +309,9 @@ impl<'pool> PgDecisionRead<'pool> {
     /// [`PgDecisionError::Statement`] carrying SQLx's `RowNotFound`. Additional
     /// rows are discarded. Enforce uniqueness in SQL or the schema when the
     /// decision requires it, including for writes with `RETURNING`.
+    ///
+    /// Migration: For a final decision, replace `query.fetch_one_on(connection)` or
+    /// `query.fetch_one_with(executor)` with `decision.fetch_one(query)`.
     pub async fn fetch_one<Q: PgNativeQuery>(self, query: Q) -> Result<Q::Output, PgDecisionError> {
         let read: SendFuture<'_, _> = Box::pin(decide(self, query, FetchOne));
         read.await
@@ -306,6 +319,9 @@ impl<'pool> PgDecisionRead<'pool> {
 
     /// Return the first row after the full response succeeds, or `None` for zero
     /// rows. Additional rows are discarded.
+    ///
+    /// Migration: For a final decision, replace `query.fetch_optional_on(connection)` or
+    /// `query.fetch_optional_with(executor)` with `decision.fetch_optional(query)`.
     pub async fn fetch_optional<Q: PgNativeQuery>(
         self,
         query: Q,
@@ -319,6 +335,9 @@ impl<'pool> PgDecisionRead<'pool> {
     /// buffer before any mapper runs. Bound the result set in SQL to limit
     /// memory for the buffered rows and the output vector. This batch selects
     /// the first 100 pending IDs in ID order, or fewer if fewer match.
+    ///
+    /// Migration: For a final decision, replace `query.fetch_all_on(connection)` or
+    /// `query.fetch_all_with(executor)` with `decision.fetch_all(query)`.
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -350,6 +369,9 @@ impl<'pool> PgDecisionRead<'pool> {
     /// interruption at [`PgDecisionStage::Statement`] it may have committed.
     /// The example predicates on the target row alone. If PostgreSQL waits
     /// for another writer, it rechecks that row's state before updating it.
+    ///
+    /// Migration: For a final decision, replace `query.execute_on(connection)` or
+    /// `query.execute_with(executor)` with `decision.execute(query)`.
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -404,7 +426,7 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
             move |scope| async move {
                 // Without bind arguments SQLx would take the simple query
                 // protocol, which runs every command in the text.
-                let arguments = match query.take_bound_arguments() {
+                let arguments = match Q::Driver::take_arguments(&mut query) {
                     Ok(Some(arguments)) => arguments,
                     Ok(None) => return Err(Stop::Failed(Native::ArgumentsTaken)),
                     Err(error) => {
@@ -429,7 +451,7 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
                                 .ok_or(Native::StatementCacheDisabled)?;
                         *progress.lock().expect("private decision stage") =
                             PgDecisionStage::Statement;
-                        let result = call.call_with(query, executor).await;
+                        let result = call.call(query, executor).await;
                         drop(lease);
                         result.map_err(|error| match completion {
                             Completion::NoCommand => Native::NoCommand,

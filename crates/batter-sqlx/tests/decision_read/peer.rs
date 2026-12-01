@@ -43,6 +43,8 @@ pub enum Script {
     /// Answer the decision as a text with no command: NoData at Describe and
     /// EmptyQueryResponse at Execute.
     Empty,
+    /// Refuse the first decision Bind. A subsequent Bind succeeds with a row.
+    StalePlan(StalePlan),
     /// Answer every decision execution with SQLSTATE 22012 and [`MARKER`].
     Error,
     /// Answer the startup message with SQLSTATE 28P01.
@@ -53,6 +55,12 @@ pub enum Script {
     SilentVerification,
     /// Answer startup and the profile, never a decision execution.
     SilentExecution,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StalePlan {
+    ChangedResultType,
+    MissingStatement,
 }
 
 /// Message text the `Error` and `RejectLogin` scripts send; diagnostics must omit it.

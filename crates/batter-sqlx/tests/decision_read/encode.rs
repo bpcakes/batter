@@ -85,13 +85,20 @@ fn value(body: &mut Vec<u8>, value: Option<&[u8]>) {
 }
 
 pub fn error(out: &mut Vec<u8>, severity: &str, code: &str) {
+    error_with_routine(out, severity, code, None);
+}
+
+pub fn error_with_routine(out: &mut Vec<u8>, severity: &str, code: &str, routine: Option<&str>) {
     let mut body = Vec::new();
     for (field, value) in [
         (b'S', severity),
         (b'V', severity),
         (b'C', code),
         (b'M', MARKER),
-    ] {
+    ]
+    .into_iter()
+    .chain(routine.map(|name| (b'R', name)))
+    {
         body.push(field);
         body.extend_from_slice(value.as_bytes());
         body.push(0);

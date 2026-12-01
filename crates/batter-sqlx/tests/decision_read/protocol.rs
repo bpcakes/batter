@@ -6,11 +6,11 @@
 //! statement is the decision, answered as its `Script` says.
 
 use crate::encode::{
-    BOOL, BOOL_ARRAY, INT8, INT8_ARRAY, TEXT, TEXT_ARRAY, data_row, error, message,
-    parameter_description, row, verification_row,
+    BOOL, BOOL_ARRAY, INT8, INT8_ARRAY, TEXT, TEXT_ARRAY, data_row, error, error_with_routine,
+    message, parameter_description, row, verification_row,
 };
 use crate::frontend::{Target, Wire};
-use crate::peer::Script;
+use crate::peer::{Script, StalePlan};
 use std::collections::HashMap;
 
 /// Login and effective role of the profile every peer session satisfies: one
@@ -228,10 +228,7 @@ impl Conversation {
                 Some(p) if !results.serves_binary(columns(p.kind, self.script).len()) => {
                     self.fail(out, "0A000");
                 }
-                Some(p) => {
-                    self.portal = Portal::Bound(p.kind);
-                    message(out, b'2', &[]);
-                }
+                Some(p) => self.bind(p.kind, statement, out),
                 None => self.fail(out, "26000"),
             },
             Wire::Execute => return self.execute(out),
@@ -267,6 +264,27 @@ impl Conversation {
         Flush::Later
     }
 
+    fn bind(&mut self, kind: Kind, statement: &str, out: &mut Vec<u8>) {
+        if let (Kind::Decision, Script::StalePlan(reason)) = (kind, self.script) {
+            match reason {
+                StalePlan::ChangedResultType => {
+                    error_with_routine(out, "ERROR", "0A000", Some("RevalidateCachedQuery"));
+                }
+                StalePlan::MissingStatement => {
+                    self.statements.remove(statement);
+                    error(out, "ERROR", "26000");
+                }
+            }
+            // ErrorResponse precedes BindComplete. Skip the rest of the batch.
+            // A driver that sends the decision again would now receive a row.
+            self.session = Session::Failed;
+            self.script = Script::Row(42);
+        } else {
+            self.portal = Portal::Bound(kind);
+            message(out, b'2', &[]);
+        }
+    }
+
     fn execute(&mut self, out: &mut Vec<u8>) -> Flush {
         match self.portal {
             Portal::Bound(Kind::Profile) => message(out, b'C', b"SELECT 0\0"),
@@ -298,6 +316,7 @@ impl Conversation {
                     return Flush::Now;
                 }
                 Script::Empty => message(out, b'I', &[]), // EmptyQueryResponse
+                Script::StalePlan(_) => self.fail(out, "34000"), // decision portal never bound
                 Script::Error => self.fail(out, "22012"),
                 Script::SilentExecution
                 | Script::SilentVerification

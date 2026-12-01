@@ -240,6 +240,18 @@ class SqlxResolvedShapeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "sqlx-core package ID mismatch"):
             facade.resolved_sqlx_shape(self.graph(driver_core=None))
 
+    def test_consumer_driver_requirement_is_exactly_the_wire_tested_version(self):
+        metadata = json.loads(facade.execute(
+            ["cargo", "metadata", "--format-version", "1", "--locked"], facade.ROOT))
+        adapter = facade.workspace_sqlx_adapter(metadata)
+        declared, = (dep for dep in adapter["dependencies"]
+                     if dep["name"] == "sqlx-postgres" and dep["kind"] is None)
+        node = next(node for node in metadata["resolve"]["nodes"] if node["id"] == adapter["id"])
+        edge, = (edge for edge in node["deps"] if edge["name"] == "sqlx_postgres"
+                 and any(kind["kind"] is None for kind in edge["dep_kinds"]))
+        driver = next(pkg for pkg in metadata["packages"] if pkg["id"] == edge["pkg"])
+        self.assertEqual(declared["req"], "=" + driver["version"])
+
     def test_the_workspace_adapter_and_driver_resolve_the_same_packages(self):
         metadata = json.loads(facade.execute(
             ["cargo", "metadata", "--format-version", "1", "--locked"], facade.ROOT))

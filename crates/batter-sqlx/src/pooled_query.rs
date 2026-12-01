@@ -1,14 +1,15 @@
 use crate::CompletionStatus;
 
 use crate::{
-    PgLease, PgNativeQuery, SendFuture, atomic_context::retain_with_fallback,
-    native_query::QueryFuture,
+    PgLease, PgNativeQuery, SendFuture,
+    atomic_context::retain_with_fallback,
+    native_query::{Dispatch, QueryFuture},
 };
 use batter_core::{
     ConfigurationError,
     operation::{OperationContext, OperationError},
 };
-use sqlx::{Executor, PgConnection, PgPool, Postgres, postgres::PgQueryResult};
+use sqlx::{Executor, PgPool, Postgres, postgres::PgQueryResult};
 use std::{sync::Mutex, time::Duration};
 
 /// Native queries with one total operation budget and one consumer error mapping.
@@ -68,22 +69,34 @@ where
     }
 
     /// Fetch one native mapped row; absence returns SQLx's `RowNotFound`.
+    ///
+    /// Migration: Replace `query.fetch_one_on(connection)` or `query.fetch_one_with(executor)`
+    /// with `handle.fetch_one(query)` in this budgeted pooled operation.
     pub async fn fetch_one<Q: PgNativeQuery>(&self, query: Q) -> Result<Q::Output, E> {
         self.run(query, FetchOne).await
     }
 
     /// Fetch one optional native mapped row.
+    ///
+    /// Migration: Replace `query.fetch_optional_on(connection)` or `query.fetch_optional_with(executor)`
+    /// with `handle.fetch_optional(query)` in this budgeted pooled operation.
     pub async fn fetch_optional<Q: PgNativeQuery>(&self, query: Q) -> Result<Option<Q::Output>, E> {
         self.run(query, FetchOptional).await
     }
 
     /// Fetch all native mapped rows into SQLx's ordinary in-memory vector.
+    ///
+    /// Migration: Replace `query.fetch_all_on(connection)` or `query.fetch_all_with(executor)`
+    /// with `handle.fetch_all(query)` in this budgeted pooled operation.
     pub async fn fetch_all<Q: PgNativeQuery>(&self, query: Q) -> Result<Vec<Q::Output>, E> {
         self.run(query, FetchAll).await
     }
 
     /// Execute and return affected-row information, discarding rows and mappers
     /// as native `Executor::execute` does, including for mapped/scalar queries.
+    ///
+    /// Migration: Replace `query.execute_on(connection)` or `query.execute_with(executor)`
+    /// with `handle.execute(query)` in this budgeted pooled operation.
     pub async fn execute<Q: PgNativeQuery>(&self, query: Q) -> Result<PgQueryResult, E> {
         self.run(query, Execute).await
     }
@@ -149,19 +162,11 @@ async fn pooled<Q: PgNativeQuery, C: NativeCall<Q>>(
 // their own executor. Both share these four fetch shapes.
 pub(crate) trait NativeCall<Q: PgNativeQuery>: Send {
     type Output: Send;
-    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Self::Output>
+    fn call<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Self::Output>
     where
         Q: 'e,
         Self::Output: 'e,
         X: 'e + Executor<'e, Database = Postgres>;
-    fn call<'e>(self, query: Q, connection: &'e mut PgConnection) -> QueryFuture<'e, Self::Output>
-    where
-        Self: Sized,
-        Q: 'e,
-        Self::Output: 'e,
-    {
-        self.call_with(query, connection)
-    }
 }
 
 pub(crate) struct FetchOne;
@@ -171,48 +176,48 @@ pub(crate) struct Execute;
 
 impl<Q: PgNativeQuery> NativeCall<Q> for FetchOne {
     type Output = Q::Output;
-    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Q::Output>
+    fn call<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Q::Output>
     where
         Q: 'e,
         Q::Output: 'e,
         X: 'e + Executor<'e, Database = Postgres>,
     {
-        query.fetch_one_with(executor)
+        Q::Driver::fetch_one(query, executor)
     }
 }
 
 impl<Q: PgNativeQuery> NativeCall<Q> for FetchOptional {
     type Output = Option<Q::Output>;
-    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Option<Q::Output>>
+    fn call<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Option<Q::Output>>
     where
         Q: 'e,
         Q::Output: 'e,
         X: 'e + Executor<'e, Database = Postgres>,
     {
-        query.fetch_optional_with(executor)
+        Q::Driver::fetch_optional(query, executor)
     }
 }
 
 impl<Q: PgNativeQuery> NativeCall<Q> for FetchAll {
     type Output = Vec<Q::Output>;
-    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Vec<Q::Output>>
+    fn call<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Vec<Q::Output>>
     where
         Q: 'e,
         Q::Output: 'e,
         X: 'e + Executor<'e, Database = Postgres>,
     {
-        query.fetch_all_with(executor)
+        Q::Driver::fetch_all(query, executor)
     }
 }
 
 impl<Q: PgNativeQuery> NativeCall<Q> for Execute {
     type Output = PgQueryResult;
-    fn call_with<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, PgQueryResult>
+    fn call<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, PgQueryResult>
     where
         Q: 'e,
         X: 'e + Executor<'e, Database = Postgres>,
     {
-        query.execute_with(executor)
+        Q::Driver::execute(query, executor)
     }
 }
 
