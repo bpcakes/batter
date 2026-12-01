@@ -455,11 +455,10 @@ impl http_body::Body for Answers {
     }
 }
 
-/// A transport asks the body for its end and size as well as polling it, on
-/// its own task. Answering runs application code, so it is observed under the
-/// handler's subscriber and inside the request span, like a poll.
+/// Only hand-over needs the source's size. Repeated holder queries and a
+/// release consume the recorded evidence without calling either source hint.
 #[test]
-fn a_transports_end_and_size_queries_keep_the_handlers_subscriber_and_span() {
+fn a_transport_reads_the_size_cached_under_the_handlers_subscriber() {
     let capture = Capture::new();
     let transport = Capture::new();
     paused(&capture, async {
@@ -482,13 +481,13 @@ fn a_transports_end_and_size_queries_keep_the_handlers_subscriber_and_span() {
         });
     });
     let text = capture.text();
-    for answered in [END_ANSWERED, SIZE_ANSWERED] {
-        let line = text
-            .lines()
-            .find(|line| line.contains(answered))
-            .unwrap_or_else(|| panic!("{text}"));
-        assert!(line.contains("batter.http{"), "{line}");
-    }
+    assert!(!text.contains(END_ANSWERED), "{text}");
+    let sizes: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(SIZE_ANSWERED))
+        .collect();
+    assert_eq!(sizes.len(), 1, "{text}");
+    assert!(sizes[0].contains("batter.http{"), "{text}");
     assert_finished(&capture, "INFO", "dropped");
     let foreign = transport.text();
     assert!(!foreign.contains(END_ANSWERED), "{foreign}");

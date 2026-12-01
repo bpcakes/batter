@@ -158,57 +158,43 @@ impl http_body::Body for EndQueryPanics {
     }
 }
 
-/// Asking an application's body for its end runs application code: when the
-/// body is destroyed, or first by a transport whose task catches the unwind
-/// and destroys the body afterwards without asking again. Either way the body
-/// still ends under protection: one `panicked` event, its scope cancelled and
-/// the application's body destroyed under the handler's subscriber.
+/// Neither a holder query nor destruction may enter the source to discover EOF.
 #[test]
-fn a_body_whose_end_query_panics_still_ends_under_protection() {
-    for transport_asks in [false, true] {
-        let capture = Capture::new();
-        let elsewhere = Capture::new();
-        let escaped = Escaped::default();
-        let kept = escaped.clone();
-        let foreign = elsewhere.dispatch.clone();
-        let unwound = paused(&capture, async move {
-            let handle = ready();
-            let app = client(
-                &handle,
-                GuardedRouter::new().route(
-                    "/",
-                    route(move |admitted: AdmittedRequest| async move {
-                        admitted.into_streaming_response(budget(60, 5), |scope| {
-                            kept.keep(scope.context());
-                            Body::new(EndQueryPanics { _marker: Marker })
-                        })
-                    }),
-                ),
-            )
-            .await;
-            let response = get(&app, "/").await;
-            tracing::dispatcher::with_default(&foreign, || {
-                if transport_asks {
-                    let asked = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        response.body().is_end_stream()
-                    }));
-                    // Destroyed after the caught unwind: no second panic.
-                    drop(response);
-                    asked.is_err()
-                } else {
-                    std::panic::catch_unwind(AssertUnwindSafe(|| drop(response))).is_err()
-                }
-            })
+fn releasing_an_unpolled_body_uses_only_recorded_evidence() {
+    let capture = Capture::new();
+    let elsewhere = Capture::new();
+    let escaped = Escaped::default();
+    let kept = escaped.clone();
+    paused(&capture, async {
+        let handle = ready();
+        let app = client(
+            &handle,
+            GuardedRouter::new().route(
+                "/",
+                route(move |admitted: AdmittedRequest| async move {
+                    admitted.into_streaming_response(budget(60, 5), |scope| {
+                        kept.keep(scope.context());
+                        Body::new(EndQueryPanics { _marker: Marker })
+                    })
+                }),
+            ),
+        )
+        .await;
+        let response = get(&app, "/").await;
+        tracing::dispatcher::with_default(&elsewhere.dispatch, || {
+            tracing::dispatcher::get_default(|_| {
+                assert!(!response.body().is_end_stream());
+                assert_eq!(response.body().size_hint().exact(), None);
+            });
+            drop(response);
         });
-        assert!(unwound, "the query's panic propagates");
-        assert_eq!(escaped.context().check(), Err(Interruption::Cancelled));
-        let event = assert_finished(&capture, "WARN", "panicked");
-        assert!(!event.contains("end query failed"), "{event}");
-        assert!(capture.text().contains(DESTROYED), "{}", capture.text());
-        let foreign = elsewhere.text();
-        assert!(!foreign.contains(FINISHED), "{foreign}");
-        assert!(!foreign.contains(DESTROYED), "{foreign}");
-    }
+    });
+    assert_eq!(escaped.context().check(), Err(Interruption::Cancelled));
+    assert_finished(&capture, "INFO", "dropped");
+    assert!(capture.text().contains(DESTROYED));
+    let foreign = elsewhere.text();
+    assert!(!foreign.contains(FINISHED), "{foreign}");
+    assert!(!foreign.contains(DESTROYED), "{foreign}");
 }
 
 /// Panics when first asked for its size, and records from its destructor
@@ -331,13 +317,10 @@ fn a_body_discarded_by_head_or_by_a_construction_timeout_is_observed_as_dropped(
     }
 }
 
-/// A response without a body frames none, so a length it declares is not one
-/// the body must produce: an empty body behind a 304 or a 204, answering a HEAD
-/// request, or a 2xx answer to CONNECT, completed rather than ending short.
-/// Hyper refuses any other final 1xx (see `sockets::undeclared`); the bodyless 101
-/// is not exercised, since upgrades are a non-goal.
+/// An unpolled contentless response supplies no terminal evidence. A length
+/// describing another response cannot mark this body completed.
 #[test]
-fn a_declared_length_on_a_response_without_a_body_is_observed_as_completed() {
+fn releasing_an_unpolled_contentless_response_is_observed_as_dropped() {
     for (method, status) in [
         (Method::GET, StatusCode::NOT_MODIFIED),
         (Method::GET, StatusCode::NO_CONTENT),
@@ -365,7 +348,7 @@ fn a_declared_length_on_a_response_without_a_body_is_observed_as_completed() {
             app.request(request).await.status()
         });
         assert_eq!(answered, status);
-        let event = assert_finished(&capture, "INFO", "completed");
+        let event = assert_finished(&capture, "INFO", "dropped");
         assert!(event.contains("bytes=0"), "{event}");
     }
 }
@@ -424,35 +407,49 @@ fn the_completion_event_precedes_the_application_bodys_destruction() {
     }
 }
 
-/// A transport learns an empty body's end from `is_end_stream` and drops it
-/// unpolled, so a refused start is reported on destruction, while an admitted
-/// empty body is still a completed one.
+/// Refusal owes one error even for an empty source. Dropping another refused
+/// response unpolled reports the same cancellation.
 #[test]
 fn a_refused_start_with_an_empty_body_is_reported_cancelled_unpolled() {
     let capture = Capture::new();
     let status = paused(&capture, async {
         let handle = ready();
-        let app = client(
-            &handle,
-            GuardedRouter::new().route(
-                "/",
-                route(|once: AdmittedRequest, again: AdmittedRequest| async move {
-                    let admitted = once.into_streaming_response(budget(60, 5), |_scope| ());
-                    // The request's one body already started.
-                    let refused = again.into_streaming_response(budget(60, 5), |_scope| ());
-                    assert!(refused.body().is_end_stream());
-                    drop(refused);
-                    admitted
-                }),
-            ),
-        )
-        .await;
+        let app =
+            client(
+                &handle,
+                GuardedRouter::new().route(
+                    "/",
+                    route(
+                        |once: AdmittedRequest,
+                         again: AdmittedRequest,
+                         unpolled: AdmittedRequest| async move {
+                            let admitted = once.into_streaming_response(budget(60, 5), |_scope| ());
+                            // The request's one body already started.
+                            let mut refused =
+                                again.into_streaming_response(budget(60, 5), |_scope| ());
+                            assert!(!refused.body().is_end_stream());
+                            let error = next(refused.body_mut()).await.unwrap().unwrap_err();
+                            assert_eq!(error.to_string(), "response body ended: cancelled");
+                            assert!(refused.body().is_end_stream());
+                            assert!(next(refused.body_mut()).await.is_none());
+                            drop(unpolled.into_streaming_response(budget(60, 5), |_| ()));
+                            admitted
+                        },
+                    ),
+                ),
+            )
+            .await;
         get(&app, "/").await.status()
     });
     assert_eq!(status, StatusCode::OK);
     let events = finished(&capture);
-    assert_eq!(events.len(), 2, "{}", capture.text());
-    let (refused, admitted) = (&events[0], &events[1]);
+    assert_eq!(events.len(), 3, "{}", capture.text());
+    assert!(
+        events[1].contains("body_outcome=\"cancelled\""),
+        "{}",
+        events[1]
+    );
+    let (refused, admitted) = (&events[0], &events[2]);
     assert!(refused.trim_start().starts_with("WARN"), "{refused}");
     assert!(refused.contains("body_outcome=\"cancelled\""), "{refused}");
     assert!(admitted.trim_start().starts_with("INFO"), "{admitted}");
@@ -491,4 +488,199 @@ fn an_admitted_request_kept_beyond_its_response_does_not_hold_the_request_span()
     assert!(kept.lock().unwrap().is_some());
     let names = closed.names();
     assert!(names.contains(&"batter.http"), "{names:?}");
+}
+
+/// A clean end advertised before the deadline stays final across that deadline.
+/// A body first queried after expiry still owes its holder the error.
+#[test]
+fn an_empty_bodys_hint_and_next_poll_agree_across_expiry() {
+    for polled_before_expiry in [false, true] {
+        let capture = Capture::new();
+        paused(&capture, async {
+            let handle = ready();
+            let app = client(
+                &handle,
+                GuardedRouter::new().route(
+                    "/",
+                    route(|admitted: AdmittedRequest| async move {
+                        admitted.into_streaming_response(budget(60, 5), |_| ())
+                    }),
+                ),
+            )
+            .await;
+            let mut response = get(&app, "/").await;
+            assert!(!response.body().is_end_stream());
+            if polled_before_expiry {
+                assert!(next(response.body_mut()).await.is_none());
+                assert!(response.body().is_end_stream());
+            }
+            tokio::time::advance(Duration::from_secs(61)).await;
+            assert_eq!(response.body().is_end_stream(), polled_before_expiry);
+            if !polled_before_expiry {
+                let error = next(response.body_mut()).await.unwrap().unwrap_err();
+                assert_eq!(error.to_string(), "response body ended: deadline_exceeded");
+            }
+            assert!(next(response.body_mut()).await.is_none());
+            assert!(response.body().is_end_stream());
+        });
+        if polled_before_expiry {
+            assert_finished(&capture, "INFO", "completed");
+        } else {
+            assert_finished(&capture, "WARN", "deadline_exceeded");
+        }
+    }
+}
+
+/// Axum reads `size_hint()` after hand-over to synthesize `Content-Length` on
+/// HEAD and to strip nonempty 2xx CONNECT bodies. Preserve the source hint
+/// without reclassifying those contentless responses as length-declared.
+#[test]
+fn head_keeps_content_length_and_connect_strips_nonempty_body_from_source_size_hint() {
+    for method in [Method::HEAD, Method::CONNECT] {
+        let capture = Capture::new();
+        let requested = method.clone();
+        let (status, content_length, body) = paused(&capture, async move {
+            let handle = ready();
+            let handler = |admitted: AdmittedRequest| async move {
+                admitted.into_streaming_response(budget(60, 5), |_scope| Body::from("hello"))
+            };
+            let app = client(
+                &handle,
+                GuardedRouter::new().route("/", route(handler).connect(handler)),
+            )
+            .await;
+            let request = Request::builder()
+                .method(requested)
+                .uri("/")
+                .body(Body::empty())
+                .unwrap();
+            let mut response = app.request(request).await;
+            let status = response.status();
+            let content_length = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body = drain(response.body_mut()).await;
+            (status, content_length, body)
+        });
+        assert_eq!(status, StatusCode::OK, "{method}");
+        assert_eq!(body, (String::new(), None), "{method}");
+        if method == Method::HEAD {
+            assert_eq!(content_length.as_deref(), Some("5"));
+        } else {
+            assert_eq!(content_length, None);
+        }
+        let event = assert_finished(&capture, "INFO", "dropped");
+        assert!(event.contains("bytes=0"), "{event}");
+    }
+}
+
+/// A conditional GET and HEAD use the exact size of the same representation.
+#[test]
+fn conditional_get_keeps_the_representation_length_on_not_modified() {
+    let capture = Capture::new();
+    paused(&capture, async {
+        let handle = ready();
+        let app = client(
+            &handle,
+            GuardedRouter::new().route(
+                "/",
+                route(
+                    |admitted: AdmittedRequest, headers: axum::http::HeaderMap| async move {
+                        let status = if headers.contains_key(header::IF_NONE_MATCH) {
+                            StatusCode::NOT_MODIFIED
+                        } else {
+                            StatusCode::OK
+                        };
+                        admitted.into_streaming_response(budget(60, 5), |_| {
+                            (status, Body::from("hello"))
+                        })
+                    },
+                ),
+            ),
+        )
+        .await;
+        for (request, status) in [
+            (Request::head("/"), StatusCode::OK),
+            (
+                Request::get("/").header(header::IF_NONE_MATCH, "*"),
+                StatusCode::NOT_MODIFIED,
+            ),
+        ] {
+            let response = app.request(request.body(Body::empty()).unwrap()).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|h| h.to_str().ok()),
+                Some("5"),
+                "{status}"
+            );
+            drop(response);
+        }
+    });
+    let events = finished(&capture);
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.contains("body_outcome=\"dropped\"") && event.contains("bytes=0")),
+        "{events:?}"
+    );
+}
+
+/// Response parts drop before `OwnedBody` if the hand-over `size_hint()`
+/// panics. Cancel the scope before propagating that panic so response
+/// extensions holding the body context observe cancellation immediately.
+#[test]
+fn a_size_query_panic_cancels_the_scope_before_response_extensions_drop() {
+    #[derive(Clone)]
+    struct ExtensionDrop {
+        scope: OperationContext,
+        observed: Arc<Mutex<Option<Result<(), Interruption>>>>,
+    }
+    impl Drop for ExtensionDrop {
+        fn drop(&mut self) {
+            *self.observed.lock().unwrap() = Some(self.scope.check());
+        }
+    }
+    let capture = Arc::new(Capture::new());
+    let body_seen: Arc<Mutex<Option<(bool, usize)>>> = Arc::default();
+    let extension_seen: Arc<Mutex<Option<Result<(), Interruption>>>> = Arc::default();
+    let panicked = panicking_request(&capture, {
+        let (observed_capture, body_seen, extension_seen) =
+            (capture.clone(), body_seen.clone(), extension_seen.clone());
+        GuardedRouter::new().route(
+            "/",
+            route(move |admitted: AdmittedRequest| async move {
+                admitted.into_streaming_response(budget(60, 5), move |scope| {
+                    let mut response =
+                        axum::response::IntoResponse::into_response(Body::new(SizeQueryPanics {
+                            scope: scope.context().clone(),
+                            capture: observed_capture,
+                            seen: body_seen,
+                        }));
+                    response.extensions_mut().insert(ExtensionDrop {
+                        scope: scope.context().clone(),
+                        observed: extension_seen,
+                    });
+                    response
+                })
+            }),
+        )
+    });
+    assert!(panicked);
+    assert_eq!(
+        *extension_seen.lock().unwrap(),
+        Some(Err(Interruption::Cancelled))
+    );
+    assert_eq!(
+        *body_seen.lock().unwrap(),
+        Some((true, 1)),
+        "{}",
+        capture.text()
+    );
+    assert_finished(&capture, "WARN", "panicked");
 }

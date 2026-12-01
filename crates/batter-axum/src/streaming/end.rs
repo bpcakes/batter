@@ -89,121 +89,138 @@ impl Wake {
     }
 }
 
-/// What is left of a body as it ends, torn down in stages. The stages that
-/// destroy application values may unwind.
-///
-/// `source` is the application's body, `rejected` an answer it gave too
-/// late, and `kept` what it yielded that the poll has yet to return. All
-/// three are the application's, and each is destroyed on its own, under the
-/// dispatcher `under` and inside the request span. If one of those
-/// destructions unwinds, the others still happen, the same way and with
-/// that unwind caught, and `kept` is destroyed instead of returned: a later
-/// destructor that panics then replaces the earlier panic, where one
-/// running inside that unwind would abort the process. `wait` is the body's
-/// wait, which holds the polling task's waker and is released on every
-/// path, under `under` as well, where it was created and polled.
-pub(super) struct Ending<S, R, K> {
-    source: Option<S>,
-    rejected: Option<R>,
-    kept: Option<K>,
+/// Consume the ending in one operation under the hand-over dispatcher. Only
+/// a successful teardown returns the kept value. A destructor that panics
+/// leaves its payload here while the remaining values are destroyed.
+pub(super) fn destroy_values<S, R: IntoIterator, K>(
+    under: &tracing::Dispatch,
+    source: S,
+    rejected: R,
+    kept: K,
     wait: Option<Wake>,
-    under: Option<tracing::Dispatch>,
-    /// Declared last: on an unwind the span is left, and its handle
-    /// released, after the values were destroyed.
-    entered: Option<tracing::span::EnteredSpan>,
+    on_unwind: impl FnOnce(Unwound) -> K,
+) -> K {
+    tracing::dispatcher::with_default(under, || {
+        let mut unwound = None;
+        destroy(source, &mut unwound);
+        for value in rejected {
+            destroy(value, &mut unwound);
+        }
+        if let Some(first) = unwound {
+            let failure = match catch_unwind(AssertUnwindSafe(|| drop(kept))) {
+                Ok(()) => first,
+                Err(later) => {
+                    discard_superseded(first);
+                    later
+                }
+            };
+            drop(wait);
+            return on_unwind(failure);
+        }
+        drop(wait);
+        kept
+    })
 }
 
-/// What a destructor that unwound was carrying.
-type Unwound = Box<dyn std::any::Any + Send>;
+pub(super) type Unwound = Box<dyn std::any::Any + Send>;
 
-impl<S, R, K> Ending<S, R, K> {
-    pub(super) fn armed(
-        (source, rejected, kept): (S, R, K),
-        wait: Option<Wake>,
-        under: Option<tracing::Dispatch>,
-    ) -> Self {
-        Self {
-            source: Some(source),
-            rejected: Some(rejected),
-            kept: Some(kept),
-            wait,
-            under,
-            entered: None,
+pub(super) fn propagate<K>(payload: Unwound) -> K {
+    resume_unwind(payload)
+}
+
+/// Keep the latest unwind. Dispose of the earlier payload with its panic
+/// caught too. If that disposal creates another opaque payload, releasing it
+/// could recurse indefinitely or unwind into still-owned values. As in core
+/// startup cleanup, retain that allocation without invoking its destructor.
+fn destroy<T>(value: T, unwound: &mut Option<Unwound>) {
+    if let Err(later) = catch_unwind(AssertUnwindSafe(|| drop(value)))
+        && let Some(earlier) = unwound.replace(later)
+    {
+        discard_superseded(earlier);
+    }
+}
+
+pub(super) fn discard_superseded(earlier: Unwound) {
+    if let Err(disposal) = catch_unwind(AssertUnwindSafe(|| drop(earlier)))
+        && !disposal.is::<String>()
+        && !disposal.is::<&'static str>()
+    {
+        std::mem::forget(disposal);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Bytes, http::HeaderValue};
+    use std::{
+        panic::panic_any,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    struct Superseded;
+    struct Replacement;
+    impl Drop for Superseded {
+        fn drop(&mut self) {
+            panic_any(Replacement);
+        }
+    }
+    impl Drop for Replacement {
+        fn drop(&mut self) {
+            panic!("replacement payload released");
         }
     }
 
-    /// Enter the request span and own it.
-    pub(super) fn enter(&mut self, span: Option<tracing::Span>) {
-        self.entered = span.map(tracing::Span::entered);
+    enum Original {
+        First,
+        Second,
+        Last(std::sync::Arc<AtomicBool>),
     }
-
-    /// Destroy the source and any rejected answer, inside the span. If
-    /// either unwinds, the poll returns nothing, so `kept` is destroyed as
-    /// well before the unwind continues.
-    pub(super) fn destroy_source(&mut self) {
-        let source = self.source.take();
-        let rejected = self.rejected.take();
-        let first = self.destroy(source);
-        let second = self.destroy(rejected);
-        if let Some(unwound) = self.latest(first, second) {
-            let kept = self.kept.take();
-            let third = self.destroy(kept);
-            if let Some(unwound) = self.latest(Some(unwound), third) {
-                resume_unwind(unwound);
+    impl AsRef<[u8]> for Original {
+        fn as_ref(&self) -> &[u8] {
+            b"value"
+        }
+    }
+    impl Drop for Original {
+        fn drop(&mut self) {
+            match self {
+                Self::First => panic_any(Superseded),
+                Self::Second => panic!("second value"),
+                Self::Last(destroyed) => {
+                    destroyed.store(!std::thread::panicking(), Ordering::SeqCst)
+                }
             }
         }
     }
 
-    /// Destroy one application value, catching an unwind from it.
-    fn destroy<T>(&self, value: T) -> Option<Unwound> {
-        catch_unwind(AssertUnwindSafe(|| self.under(|| drop(value)))).err()
+    #[test]
+    fn panicking_payload_disposal_keeps_remaining_trailer_destruction_outside_the_unwind() {
+        let destroyed = std::sync::Arc::new(AtomicBool::new(false));
+        let values = [
+            Original::First,
+            Original::Second,
+            Original::Last(destroyed.clone()),
+        ]
+        .map(|owner| HeaderValue::from_maybe_shared(Bytes::from_owner(owner)).unwrap());
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            destroy_values(&tracing::Dispatch::none(), (), values, (), None, propagate);
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"second value"));
+        assert!(destroyed.load(Ordering::SeqCst));
     }
 
-    /// The later of two unwinds. A panic's payload is the application's
-    /// too, so one that is superseded is destroyed like the values were.
-    /// What its own destructor does if it panics is not followed further.
-    fn latest(&self, earlier: Option<Unwound>, later: Option<Unwound>) -> Option<Unwound> {
-        let Some(later) = later else { return earlier };
-        drop(self.destroy(earlier));
-        Some(later)
-    }
-
-    /// Release the wait, and with it the polling task's waker, under the
-    /// dispatcher the wait was created and polled under.
-    pub(super) fn release_wait(&mut self) {
-        let wait = self.wait.take();
-        self.under(|| drop(wait));
-    }
-
-    /// Leave the span and release its handle, which closes it if this was
-    /// the last, under the dispatcher current here.
-    pub(super) fn leave_span(&mut self) {
-        if let Some(entered) = self.entered.take() {
-            drop(entered.exit());
-        }
-    }
-
-    /// Release the hand-over dispatcher and hand `kept` on.
-    pub(super) fn release(mut self) -> Option<K> {
-        let kept = self.kept.take();
-        drop(self.under.take());
-        kept
-    }
-
-    fn under(&self, destroy: impl FnOnce()) {
-        match &self.under {
-            Some(under) => tracing::dispatcher::with_default(under, destroy),
-            None => destroy(),
-        }
-    }
-}
-
-impl<S, R, K> Drop for Ending<S, R, K> {
-    fn drop(&mut self) {
-        let left = (self.source.take(), self.rejected.take(), self.kept.take());
-        let wait = self.wait.take();
-        if left.0.is_some() || left.1.is_some() || left.2.is_some() || wait.is_some() {
-            self.under(|| drop((left, wait)));
-        }
+    #[test]
+    fn abandonment_discards_a_secondary_failure_after_releasing_the_remaining_values() {
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        destroy_values(
+            &tracing::Dispatch::none(),
+            Original::First,
+            [Original::Last(released.clone())],
+            (),
+            None,
+            discard_superseded,
+        );
+        assert!(released.load(Ordering::SeqCst));
     }
 }

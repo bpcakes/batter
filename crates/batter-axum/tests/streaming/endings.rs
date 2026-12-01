@@ -142,7 +142,7 @@ fn assert_ended_with_trailers(capture: &Capture, seen: AroundTrailers) {
 #[test]
 fn trailers_end_the_body_for_a_holder_that_polls_on() {
     let capture = Capture::new();
-    let seen = polled_past_trailers(&capture, None);
+    let seen = polled_past_trailers(&capture, Some(5));
     assert_ended_with_trailers(&capture, seen);
     let event = assert_finished(&capture, "INFO", "completed");
     assert!(event.contains("bytes=5"), "{event}");
@@ -449,5 +449,45 @@ fn a_collecting_holder_meets_an_outcome_a_transport_that_stops_does_not() {
         )
     );
     let event = assert_finished(&capture, "WARN", "idle_timeout");
+    assert!(event.contains("bytes=5"), "{event}");
+}
+
+/// A collecting holder can see a source error after all declared bytes.
+#[test]
+fn fulfilling_the_declaration_does_not_hide_a_later_source_error() {
+    let capture = Capture::new();
+    paused(&capture, async {
+        let handle = ready();
+        let app = client(
+            &handle,
+            GuardedRouter::new().route(
+                "/",
+                route(|admitted: AdmittedRequest| async move {
+                    admitted.into_streaming_response(budget(60, 5), |_| {
+                        let frames = [
+                            Ok(Bytes::from_static(b"hello")),
+                            Err(std::io::Error::other("source failed")),
+                        ];
+                        (
+                            [(axum::http::header::CONTENT_LENGTH, "5")],
+                            Body::from_stream(futures_util::stream::iter(frames)),
+                        )
+                    })
+                }),
+            ),
+        )
+        .await;
+        let mut response = get(&app, "/").await;
+        let body = response.body_mut();
+        assert_eq!(next(body).await.unwrap().unwrap(), "hello");
+        assert!(!body.is_end_stream());
+        assert_eq!(
+            next(body).await.unwrap().unwrap_err().to_string(),
+            "response body ended: failed"
+        );
+        assert!(body.is_end_stream());
+        assert!(next(body).await.is_none());
+    });
+    let event = assert_finished(&capture, "WARN", "failed");
     assert!(event.contains("bytes=5"), "{event}");
 }

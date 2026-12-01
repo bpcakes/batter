@@ -84,10 +84,14 @@ fn a_question_that_unwinds_still_wakes_a_pending_poll() {
     let capture = Capture::new();
     let task = Arc::new(CountsWakes::default());
     let (unwound, woken, next) = paused(&capture, async {
-        let (mut response, _escaped) = served(|| Body::new(PanicsWhenAsked)).await;
+        let (mut response, _escaped) =
+            served(|| Body::new(PanicsWhenAsked { pending: true })).await;
         let waker = std::task::Waker::from(task.clone());
         assert!(poll_with(response.body_mut(), &waker).is_pending());
-        let unwound = catch_unwind(AssertUnwindSafe(|| response.body().is_end_stream())).is_err();
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            poll_with(response.body_mut(), std::task::Waker::noop())
+        }))
+        .is_err();
         let woken = task.0.load(Ordering::SeqCst);
         let next = match poll_with(response.body_mut(), &waker) {
             Poll::Ready(Some(Err(error))) => std::error::Error::source(&error).unwrap().to_string(),

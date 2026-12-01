@@ -4,9 +4,14 @@
 use crate::lock;
 use axum::{
     extract::Request,
-    http::{HeaderMap, Method, StatusCode, header::CONTENT_LENGTH, response::Parts},
+    http::{
+        HeaderMap, Method, StatusCode,
+        header::{CONTENT_LENGTH, TRANSFER_ENCODING},
+        response::Parts,
+    },
 };
 use batter_core::lifecycle::low_level::OperationContinuation;
+use http_body::SizeHint;
 use std::sync::{Arc, Mutex};
 
 /// One request's owned-body start: a single allocation per admitted request,
@@ -21,45 +26,71 @@ struct Shared {
 
 impl BodyStart {
     /// Admission's record for `request`.
-    pub(crate) fn new(request: &Request) -> Self {
+    pub(crate) fn new(request: &Request, continuation: OperationContinuation) -> Self {
         Self(Arc::new(Shared {
             method: request.method().clone(),
-            continuation: Mutex::new(None),
+            continuation: Mutex::new(Some(continuation)),
         }))
-    }
-
-    pub(crate) fn admit(&self, continuation: OperationContinuation) {
-        *lock(&self.0.continuation) = Some(continuation);
     }
 
     pub(crate) fn take_continuation(&self) -> Option<OperationContinuation> {
         lock(&self.0.continuation).take()
     }
 
-    /// The length the response the builder returned declares for its body, by
-    /// which the owned body's outcome is judged: its `Content-Length`, else
-    /// the exact size its body reports, which `exact` asks for. Asking is
-    /// application code, so it happens only where nothing else decides.
+    /// Read the length that classifies completion and the initial transport
+    /// size hint from the built response, querying the source at most once.
     ///
-    /// These are facts of the application's own response at the hand-over,
-    /// read once. Nothing later changes the answer: not a header a handler's
-    /// tuple or a layer adds afterwards, and not how a transport frames the
-    /// message, which the body cannot observe.
-    ///
-    /// A response that carries no content by HTTP's own rules declares none,
-    /// whatever its headers say (RFC 9110, section 6.4.1): one answering
-    /// HEAD, a 2xx answer to CONNECT, and any 1xx, 204 or 304 status. Its
-    /// `Content-Length`, where one is allowed, describes another response.
-    pub(super) fn declared(
+    /// Contentless responses declare no length for outcome accounting. Axum
+    /// can still use the hint for a HEAD or conditional GET representation
+    /// length, or to strip a nonempty successful CONNECT body.
+    pub(super) fn hand_over_size(
         &self,
         parts: &Parts,
-        exact: impl FnOnce() -> Option<u64>,
-    ) -> Option<u64> {
-        if carries_no_content(&self.0.method, parts.status) {
-            return None;
-        }
-        content_length(&parts.headers).or_else(exact)
+        size: impl FnOnce() -> SizeHint,
+    ) -> HandOverSize {
+        hand_over_size(&self.0.method, parts, size)
     }
+}
+
+pub(super) struct HandOverSize {
+    pub(super) declared: Option<u64>,
+    pub(super) transport_hint: SizeHint,
+}
+
+fn hand_over_size(method: &Method, parts: &Parts, size: impl FnOnce() -> SizeHint) -> HandOverSize {
+    let (header_length, needs_exact_length) = if carries_no_content(method, parts.status) {
+        (None, false)
+    } else {
+        let length = content_length(&parts.headers);
+        (length, length.is_none())
+    };
+    let transport_hint = if needs_exact_length || transport_needs_size_hint(method, parts) {
+        size()
+    } else {
+        SizeHint::default()
+    };
+    let declared = if needs_exact_length {
+        transport_hint.exact()
+    } else {
+        header_length
+    };
+    HandOverSize {
+        declared,
+        transport_hint,
+    }
+}
+
+fn transport_needs_size_hint(method: &Method, parts: &Parts) -> bool {
+    if parts.headers.contains_key(CONTENT_LENGTH) {
+        return false;
+    }
+    if method == Method::CONNECT && parts.status.is_success() {
+        return !parts.headers.contains_key(TRANSFER_ENCODING);
+    }
+    (method == Method::HEAD
+        && !parts.status.is_informational()
+        && parts.status != StatusCode::NO_CONTENT)
+        || (method == Method::GET && parts.status == StatusCode::NOT_MODIFIED)
 }
 
 fn carries_no_content(method: &Method, status: StatusCode) -> bool {

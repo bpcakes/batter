@@ -92,6 +92,7 @@ impl HttpBody for PanicsThenTrailers {
 /// A source whose first poll panics. It reports every entry that follows.
 struct PanicsWhenPolled {
     polled: bool,
+    _cleanup: Option<PanicsWhenDestroyed>,
 }
 
 impl HttpBody for PanicsWhenPolled {
@@ -133,9 +134,20 @@ impl HttpBody for PanicsWhenPolled {
 /// its end, or trailers that would otherwise complete the body.
 #[test]
 fn a_body_whose_call_unwound_ends_as_panicked_for_a_holder_that_polls_on() {
-    let sources: [fn() -> Body; 2] = [
+    let sources: [fn() -> Body; 3] = [
         || Body::new(PanicsThenTrailers { polled: false }),
-        || Body::new(PanicsWhenPolled { polled: false }),
+        || {
+            Body::new(PanicsWhenPolled {
+                polled: false,
+                _cleanup: None,
+            })
+        },
+        || {
+            Body::new(PanicsWhenPolled {
+                polled: false,
+                _cleanup: Some(PanicsWhenDestroyed),
+            })
+        },
     ];
     for (case, source) in sources.into_iter().enumerate() {
         let capture = Capture::new();
@@ -160,7 +172,8 @@ fn a_body_whose_call_unwound_ends_as_panicked_for_a_holder_that_polls_on() {
             assert!(escaped.context().check().is_ok());
             let unwound = poll_fn(|cx| {
                 let body = Pin::new(response.body_mut());
-                Poll::Ready(catch_unwind(AssertUnwindSafe(|| body.poll_frame(cx))).is_err())
+                let unwound = catch_unwind(AssertUnwindSafe(|| body.poll_frame(cx))).unwrap_err();
+                Poll::Ready(unwound.downcast_ref::<&str>().copied())
             })
             .await;
             // Before the body is touched again.
@@ -191,7 +204,15 @@ fn a_body_whose_call_unwound_ends_as_panicked_for_a_holder_that_polls_on() {
                 (third, exhausted),
             )
         });
-        assert!(unwound, "case {case}");
+        assert_eq!(
+            unwound,
+            Some(if case == 0 {
+                "empty frame destroyed"
+            } else {
+                "source polled"
+            }),
+            "case {case}"
+        );
         assert_eq!(
             cancelled_at_once,
             Err(Interruption::Cancelled),
@@ -219,6 +240,12 @@ const ASKED: &str = "source asked for its end or size";
 struct Watched {
     sent: bool,
     _destroyed: Marker,
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        panic!("source cleanup failed");
+    }
 }
 
 impl HttpBody for Watched {
@@ -320,7 +347,8 @@ fn the_hand_over_asks_no_size_the_declaration_does_not_need() {
 
 /// A body can also be destroyed while its holder unwinds for a reason of its
 /// own. Nothing is wrong with the subscriber then, so the source is still
-/// destroyed inside the request span, after the `panicked` event.
+/// destroyed inside the request span, after the `panicked` event, and a
+/// panicking source destructor does not abort or replace the holder's unwind.
 #[test]
 fn a_body_destroyed_while_its_holder_unwinds_keeps_its_span() {
     let capture = Capture::new();
@@ -341,12 +369,33 @@ fn a_body_destroyed_while_its_holder_unwinds_keeps_its_span() {
             ),
         )
         .await;
+        // A test guard observes whether secondary cleanup unwound out of
+        // the adapter. Catch it here so a regression stays an assertion.
+        struct ObserveDrop<'a> {
+            response: Option<axum::response::Response>,
+            returned: &'a std::cell::Cell<bool>,
+        }
+        impl Drop for ObserveDrop<'_> {
+            fn drop(&mut self) {
+                let response = self.response.take();
+                self.returned
+                    .set(catch_unwind(AssertUnwindSafe(|| drop(response))).is_ok());
+            }
+        }
         let response = get(&app, "/").await;
-        let unwound = catch_unwind(AssertUnwindSafe(move || {
-            let _held = response;
+        let returned = std::cell::Cell::new(false);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _held = ObserveDrop {
+                response: Some(response),
+                returned: &returned,
+            };
             panic!("holder panicked");
         }));
-        assert!(unwound.is_err());
+        assert!(returned.get(), "teardown preserved the active unwind");
+        assert_eq!(
+            unwound.unwrap_err().downcast_ref::<&str>(),
+            Some(&"holder panicked")
+        );
     });
     assert_finished(&capture, "WARN", "panicked");
     let text = capture.text();
@@ -355,17 +404,22 @@ fn a_body_destroyed_while_its_holder_unwinds_keeps_its_span() {
 }
 
 /// A source that panics when asked whether it has ended.
-struct PanicsWhenAsked;
+struct PanicsWhenAsked {
+    pending: bool,
+}
 
 impl HttpBody for PanicsWhenAsked {
     type Data = Bytes;
     type Error = Infallible;
 
     fn poll_frame(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        Poll::Pending
+        if std::mem::take(&mut self.pending) {
+            return Poll::Pending;
+        }
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"data")))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -389,15 +443,20 @@ fn a_question_that_unwinds_cancels_the_scope_at_once() {
                 route(move |admitted: AdmittedRequest| async move {
                     admitted.into_streaming_response(budget(60, 5), move |scope| {
                         kept.keep(scope.context());
-                        Body::new(PanicsWhenAsked)
+                        Body::new(PanicsWhenAsked { pending: false })
                     })
                 }),
             ),
         )
         .await;
-        let response = get(&app, "/").await;
+        let mut response = get(&app, "/").await;
         assert!(escaped.context().check().is_ok());
-        let unwound = catch_unwind(AssertUnwindSafe(|| response.body().is_end_stream())).is_err();
+        assert!(!response.body().is_end_stream());
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            Pin::new(response.body_mut())
+                .poll_frame(&mut Context::from_waker(std::task::Waker::noop()))
+        }))
+        .is_err();
         let cancelled_at_once = escaped.context().check();
         drop(response);
         (unwound, cancelled_at_once)

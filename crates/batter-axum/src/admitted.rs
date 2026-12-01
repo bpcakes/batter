@@ -74,10 +74,9 @@ pub(crate) fn record(
     let Some((correlation_id, continuation)) = recorded else {
         return;
     };
-    let start = BodyStart::new(request);
     let observation = request.extensions().get::<ObservationState>().cloned();
     let shutdown = continuation.signal();
-    start.admit(continuation);
+    let start = BodyStart::new(request, continuation);
     request.extensions_mut().insert(Admission {
         context,
         correlation_id,

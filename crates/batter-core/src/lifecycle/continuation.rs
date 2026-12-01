@@ -142,10 +142,18 @@ impl OperationContinuation {
     }
 
     /// Consume the proof and start continued work if the admitted operation
-    /// is still live. `None` records refusal at this check. A returned owner
+    /// is still live and process forced cancellation has not been published.
+    /// The published instant closes admission even before the operation token
+    /// notifies its children. `None` records refusal at this check. A returned owner
     /// remains subject to forced cancellation and its own deadline.
     /// See [the continuation example](Self).
     pub fn try_start(self, deadline: RootDeadline) -> Option<OperationOwner> {
+        // The forced transition is published before its token wakes waiters.
+        // Spending a proof during that notification must see the same cutoff
+        // as finite and periodic admission, even if the request token is live.
+        if self.shared.cancelled_at().is_some() {
+            return None;
+        }
         self.admitted.check().ok()?;
         Some(OperationOwner::under(
             deadline,
@@ -242,5 +250,43 @@ mod tests {
         let (_live, proof) = admitted(&admission);
         proof.shared.force_cancel();
         assert_eq!(started(proof), Err(Interruption::Cancelled), "forced");
+    }
+
+    /// Drain notification runs after force_cancel publishes the clock and
+    /// before it cancels the operation token. Spend the proof from that wake
+    /// to exercise the interval without a scheduler race.
+    #[tokio::test(start_paused = true)]
+    async fn continuation_refuses_during_forced_cancellation_notification() {
+        use std::{
+            sync::Mutex,
+            task::{Context, Wake, Waker},
+        };
+        struct Spend(Mutex<Option<OperationContinuation>>);
+        impl Wake for Spend {
+            fn wake(self: Arc<Self>) {
+                let proof = self.0.lock().unwrap().take().unwrap();
+                assert!(proof.shared.cancelled_at().is_some());
+                assert!(proof.admitted.check().is_ok());
+                assert!(
+                    proof
+                        .try_start(RootDeadline::after(SECOND).unwrap())
+                        .is_none()
+                );
+            }
+        }
+        let (_control, admission) = ready();
+        let (_live, proof) = admitted(&admission);
+        let shared = proof.shared.clone();
+        let spend = Arc::new(Spend(Mutex::new(Some(proof))));
+        let waker = Waker::from(spend.clone());
+        let mut draining = std::pin::pin!(shared.draining());
+        assert!(
+            draining
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        shared.force_cancel();
+        assert!(spend.0.lock().unwrap().is_none());
     }
 }

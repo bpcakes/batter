@@ -173,11 +173,13 @@ impl HttpBody for BothPanic {
         _cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         std::thread::sleep(self.blocks);
-        let value = HeaderValue::from_maybe_shared(Bytes::from_owner(TrailerValuePanics)).unwrap();
-        Poll::Ready(Some(Ok(Frame::trailers(HeaderMap::from_iter([(
-            HeaderName::from_static("x-digest"),
-            value,
-        )])))))
+        let mut trailers = HeaderMap::new();
+        for _ in 0..2 {
+            let value =
+                HeaderValue::from_maybe_shared(Bytes::from_owner(TrailerValuePanics)).unwrap();
+            trailers.append("x-digest", value);
+        }
+        Poll::Ready(Some(Ok(Frame::trailers(trailers))))
     }
 }
 
@@ -365,4 +367,186 @@ fn a_superseded_panic_payload_is_destroyed_under_the_hand_over_dispatcher() {
     assert!(text.contains(PAYLOAD_DESTROYED), "{text}");
     let elsewhere = requests.text();
     assert!(!elsewhere.contains(PAYLOAD_DESTROYED), "{elsewhere}");
+}
+
+struct PanickingSecondaryPayload;
+struct LeakedReplacement;
+
+impl Drop for PanickingSecondaryPayload {
+    fn drop(&mut self) {
+        tracing::info!("{PAYLOAD_DESTROYED}");
+        std::panic::panic_any(LeakedReplacement);
+    }
+}
+
+impl Drop for LeakedReplacement {
+    fn drop(&mut self) {
+        panic!("opaque replacement payload must not be dropped");
+    }
+}
+
+/// A pending source whose destructor always panics, even during an active
+/// unwind, with a payload that records which dispatcher destroys it.
+struct PendingSourcePanicsOnDrop {
+    panicking_payload: bool,
+    _destroyed: Marker,
+}
+
+impl Drop for PendingSourcePanicsOnDrop {
+    fn drop(&mut self) {
+        if self.panicking_payload {
+            std::panic::panic_any(PanickingSecondaryPayload);
+        } else {
+            std::panic::panic_any(MarkedPayload);
+        }
+    }
+}
+
+impl HttpBody for PendingSourcePanicsOnDrop {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Poll::Pending
+    }
+}
+
+/// A handler that panics after hand-over while holding a response whose source
+/// destructor also panics preserves the original handler unwind instead of
+/// aborting, and disposes of the secondary panic payload under the hand-over
+/// dispatcher inside the request span—even if that payload's own destructor
+/// panics too.
+#[test]
+fn a_handler_unwind_disposes_a_panicking_sources_payload_under_the_hand_over_dispatcher() {
+    for panicking_payload in [false, true] {
+        let requests = Capture::new();
+        let handed_over = Capture::new();
+        let escaped = Escaped::default();
+        let kept = escaped.clone();
+        let under = handed_over.dispatch.clone();
+        let panic_message = paused(&requests, async move {
+            let handle = ready();
+            let app = client(
+                &handle,
+                GuardedRouter::new().route(
+                    "/",
+                    route(move |admitted: AdmittedRequest| async move {
+                        let response = tracing::dispatcher::with_default(&under, || {
+                            admitted.into_streaming_response(budget(60, 5), |scope| {
+                                kept.keep(scope.context());
+                                Body::new(PendingSourcePanicsOnDrop {
+                                    panicking_payload,
+                                    _destroyed: Marker,
+                                })
+                            })
+                        });
+                        if std::hint::black_box(true) {
+                            panic!("handler failed after the hand-over");
+                        }
+                        response
+                    }),
+                ),
+            )
+            .await;
+            let request = tokio::spawn(async move { get(&app, "/").await });
+            let err = request.await.unwrap_err();
+            assert!(err.is_panic(), "panicking_payload={panicking_payload}");
+            err.into_panic()
+                .downcast_ref::<&str>()
+                .copied()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        assert_eq!(
+            panic_message, "handler failed after the hand-over",
+            "panicking_payload={panicking_payload}"
+        );
+        assert_eq!(
+            escaped.context().check(),
+            Err(Interruption::Cancelled),
+            "panicking_payload={panicking_payload}"
+        );
+        let event = assert_finished(&requests, "WARN", "panicked");
+        assert!(!event.contains("handler failed"), "{event}");
+        let hand_over_text = handed_over.text();
+        assert!(
+            hand_over_text.contains(DESTROYED),
+            "panicking_payload={panicking_payload}: {hand_over_text}"
+        );
+        assert!(
+            hand_over_text.contains(PAYLOAD_DESTROYED),
+            "panicking_payload={panicking_payload}: {hand_over_text}"
+        );
+        let request_text = requests.text();
+        assert!(
+            !request_text.contains(DESTROYED),
+            "panicking_payload={panicking_payload}: {request_text}"
+        );
+        assert!(
+            !request_text.contains(PAYLOAD_DESTROYED),
+            "panicking_payload={panicking_payload}: {request_text}"
+        );
+    }
+}
+
+#[test]
+fn the_completion_event_counts_final_data_accepted_before_teardown_unwinds() {
+    struct LastData {
+        sent: bool,
+        _cleanup: PanicsWhenDestroyed,
+    }
+
+    impl HttpBody for LastData {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            if std::mem::replace(&mut self.sent, true) {
+                return Poll::Ready(None);
+            }
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"final")))))
+        }
+        fn is_end_stream(&self) -> bool {
+            self.sent
+        }
+    }
+    let capture = Capture::new();
+    paused(&capture, async {
+        let handle = ready();
+        let app = client(
+            &handle,
+            GuardedRouter::new().route(
+                "/",
+                route(|admitted: AdmittedRequest| async move {
+                    admitted.into_streaming_response(budget(60, 5), |_| {
+                        Body::new(LastData {
+                            sent: false,
+                            _cleanup: PanicsWhenDestroyed,
+                        })
+                    })
+                }),
+            ),
+        )
+        .await;
+        let mut response = get(&app, "/").await;
+        let mut body = Pin::new(response.body_mut());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(catch_unwind(AssertUnwindSafe(|| body.as_mut().poll_frame(&mut cx))).is_err());
+        let event = assert_finished(&capture, "INFO", "completed");
+        assert!(event.contains("bytes=5"), "{event}");
+        let Poll::Ready(Some(Err(error))) = body.as_mut().poll_frame(&mut cx) else {
+            panic!("expected the interruption")
+        };
+        assert_eq!(error.to_string(), "response body ended: panicked");
+        assert!(matches!(
+            body.as_mut().poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
+    });
 }

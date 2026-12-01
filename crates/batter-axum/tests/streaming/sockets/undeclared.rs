@@ -114,10 +114,8 @@ fn a_source_pending_at_a_later_length_is_dropped_beside_a_complete_message() {
     assert!(event.contains("bytes=5"), "{event}");
 }
 
-/// Five bytes and then pending, never its end. Its size is unknown until its
-/// end has been asked once and exact afterwards, as a body fed by a producer
-/// that finishes after the hand-over answers. The hand-over asks only its
-/// size; Hyper asks its end, then its size, before writing the head.
+/// The source learns its size after hand-over and reports EOF on the last
+/// data frame. The transport must keep the original unknown size.
 struct SizedOnlyLater {
     end_asked: AtomicBool,
     sent: bool,
@@ -132,19 +130,18 @@ impl http_body::Body for SizedOnlyLater {
         _cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         if std::mem::replace(&mut self.sent, true) {
-            return Poll::Pending;
+            return Poll::Ready(None);
         }
         Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"hello")))))
     }
 
     fn is_end_stream(&self) -> bool {
         self.end_asked.store(true, Ordering::SeqCst);
-        false
+        self.sent
     }
 
     fn size_hint(&self) -> SizeHint {
-        // The bytes still to come, as `http-body` defines it: none once the
-        // five were yielded, although the source never reports its end.
+        // The byte count becomes known only after the initial size capture.
         match (self.end_asked.load(Ordering::SeqCst), self.sent) {
             (false, _) => SizeHint::default(),
             (true, false) => SizeHint::with_exact(5),
@@ -153,10 +150,7 @@ impl http_body::Body for SizedOnlyLater {
     }
 }
 
-/// A size the body reports only after the hand-over was not declared either:
-/// Hyper frames the message by it and stops polling after five bytes, and the
-/// body, whose source never reached its end, is `dropped` with those bytes
-/// counted. `dropped` therefore does not say the peer's message was cut.
+/// An unknown length at hand-over stays chunked through the final data frame.
 #[test]
 fn a_size_reported_only_after_the_hand_over_does_not_decide_the_outcome() {
     let capture = Capture::new();
@@ -183,9 +177,9 @@ fn a_size_reported_only_after_the_hand_over_does_not_decide_the_outcome() {
         served.shut_down().await;
         text
     });
-    assert!(text.contains("content-length: 5\r\n"), "{text}");
-    assert!(text.ends_with("\r\n\r\nhello"), "{text}");
-    let event = assert_finished(&capture, "INFO", "dropped");
+    assert!(text.contains("transfer-encoding: chunked\r\n"), "{text}");
+    assert!(text.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), "{text}");
+    let event = assert_finished(&capture, "INFO", "completed");
     assert!(event.contains("bytes=5"), "{event}");
 }
 
@@ -253,13 +247,8 @@ fn length_beside_chunked(length: &'static str, body: Body) -> Response {
 /// connection with nothing written. It polls the body of neither, which the
 /// sources count. The owner cannot see the refusal, and its outcome does not
 /// detect it: the unpolled body is judged like any other destroyed unpolled,
-/// by what its builder's response declared and what its source reports. A pending source with no
-/// length declared is `dropped`, like one whose peer went away; a source
-/// already at its end is `completed`; a pending source that declared zero
-/// bytes is `completed` too, having yielded all it declared; and a source at
-/// its end short of the five bytes its builder declared, under a 103 status
-/// the handler's tuple set afterwards, is `failed`. The peer received none of
-/// them.
+/// by the builder's declaration and previously observed frames. Only the
+/// zero-byte declaration is satisfied when a holder releases an unpolled body.
 #[test]
 fn a_head_the_transport_refuses_is_not_detected() {
     /// What the peer reads in place of the refused answer.
@@ -286,7 +275,7 @@ fn a_head_the_transport_refuses_is_not_detected() {
             |admitted| owned(admitted, || early_hints(empty())),
             REPLACED,
             "INFO",
-            "completed",
+            "dropped",
         ),
         (
             |admitted| owned(admitted, || length_beside_chunked("0", pending())),
@@ -300,8 +289,8 @@ fn a_head_the_transport_refuses_is_not_detected() {
                 (StatusCode::EARLY_HINTS, owned(admitted, declared)).into_response()
             },
             REPLACED,
-            "WARN",
-            "failed",
+            "INFO",
+            "dropped",
         ),
     ];
     for (case, (handler, answered, level, outcome)) in cases.into_iter().enumerate() {
@@ -328,5 +317,42 @@ fn a_head_the_transport_refuses_is_not_detected() {
         let event = assert_finished(&capture, level, outcome);
         assert!(event.contains("bytes=0"), "case {case}: {event}");
         assert_eq!(REFUSED_POLLS.load(Ordering::SeqCst), 0, "case {case}");
+    }
+}
+
+/// Axum strips the HEAD body without polling it. GET can establish its end
+/// on the first pull. Both responses carry an empty payload on the wire.
+#[test]
+fn head_and_get_release_an_empty_source_with_different_evidence() {
+    for (request, outcome) in [
+        (
+            b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_slice(),
+            "dropped",
+        ),
+        (GET, "completed"),
+    ] {
+        let capture = Capture::new();
+        capture.block_on(async {
+            let served = serve(GuardedRouter::new().route(
+                "/",
+                route(|admitted: AdmittedRequest| async move {
+                    admitted.into_streaming_response(budget(60, 5), |_| Body::empty())
+                }),
+            ))
+            .await;
+            let mut socket = TcpStream::connect(served.address).await.unwrap();
+            socket.write_all(request).await.unwrap();
+            let mut text = String::new();
+            timeout(WAIT, socket.read_to_string(&mut text))
+                .await
+                .unwrap()
+                .unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 "), "{text}");
+            assert!(body.is_empty(), "{text}");
+            wait_for_finished(&capture).await;
+            served.shut_down().await;
+        });
+        assert_finished(&capture, "INFO", outcome);
     }
 }

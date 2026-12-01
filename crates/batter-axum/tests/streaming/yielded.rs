@@ -1,5 +1,5 @@
 //! A transport can keep or clone a successful poll's answer past body teardown.
-use super::support::{assert_finished, budget, client, get, paused, ready};
+use super::support::{Escaped, assert_finished, budget, client, get, paused, ready};
 use crate::capture::Capture;
 use axum::{
     body::{Body, Bytes, HttpBody},
@@ -271,4 +271,87 @@ fn trailer_validation_counts_against_the_current_frame_wait() {
         assert_eq!(error.to_string(), "response body ended: idle_timeout");
     });
     assert_finished(&capture, "WARN", "idle_timeout");
+}
+
+/// A live response needs its captured dispatchers for its completion event
+/// and source destruction. Release the callback's borrow
+/// before allowing its evicted response to drop.
+#[test]
+fn transport_can_return_a_live_response_from_a_dispatcher_callback_for_destruction() {
+    let application = Capture::new();
+    let transport = Capture::new();
+    let escaped = Escaped::default();
+    let kept = escaped.clone();
+    let response = paused(&application, async {
+        let handle = ready();
+        let app = client(
+            &handle,
+            GuardedRouter::new().route(
+                "/",
+                route(move |request: AdmittedRequest| async move {
+                    // Return the input from the borrowed callback before
+                    // constructing the owned response and capturing its dispatcher.
+                    let source = tracing::dispatcher::get_default(|_| Source::Data);
+                    request.into_streaming_response(budget(60, 5), |scope| {
+                        kept.keep(scope.context());
+                        Body::new(source)
+                    })
+                }),
+            ),
+        )
+        .await;
+        get(&app, "/").await
+    });
+    let mut slot = Some(response);
+    tracing::dispatcher::with_default(&transport.dispatch, || {
+        let mut evicted = tracing::dispatcher::get_default(|_| slot.take());
+        assert!(escaped.context().check().is_ok());
+        let body = evicted.as_mut().unwrap().body_mut();
+        let data = Pin::new(body).poll_frame(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(data, Poll::Ready(Some(Ok(_)))));
+        assert!(application.text().contains("yielded payload released"));
+        assert!(!transport.text().contains("yielded payload released"));
+        drop(evicted);
+    });
+    assert_eq!(
+        escaped.context().check(),
+        Err(batter_core::operation::Interruption::Cancelled)
+    );
+    assert_finished(&application, "INFO", "dropped");
+}
+
+#[test]
+fn dropping_a_live_response_inside_a_dispatcher_callback_still_cancels_its_scope() {
+    let application = Capture::new();
+    let transport = Capture::new();
+    let escaped = Escaped::default();
+    let kept = escaped.clone();
+    let response = paused(&application, async {
+        let handle = ready();
+        let app = client(
+            &handle,
+            GuardedRouter::new().route(
+                "/",
+                route(move |request: AdmittedRequest| async move {
+                    request.into_streaming_response(budget(60, 5), |scope| {
+                        kept.keep(scope.context());
+                        Body::new(Source::Data)
+                    })
+                }),
+            ),
+        )
+        .await;
+        get(&app, "/").await
+    });
+    let mut slot = Some(response);
+    tracing::dispatcher::with_default(&transport.dispatch, || {
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracing::dispatcher::get_default(|_| drop(slot.take()));
+        }));
+        assert!(dropped.is_err());
+    });
+    assert_eq!(
+        escaped.context().check(),
+        Err(batter_core::operation::Interruption::Cancelled)
+    );
 }

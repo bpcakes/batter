@@ -1,5 +1,5 @@
 use super::*;
-use axum::{body::Body, http::HeaderValue, response::Response};
+use axum::{http::HeaderValue, response::Response};
 
 fn declared(
     method: Method,
@@ -7,8 +7,6 @@ fn declared(
     headers: &[(&'static str, &'static str)],
     exact: Option<u64>,
 ) -> Option<u64> {
-    let mut request = Request::new(Body::empty());
-    *request.method_mut() = method;
     let mut built = Response::new(());
     *built.status_mut() = status;
     for (name, value) in headers {
@@ -16,41 +14,10 @@ fn declared(
             .headers_mut()
             .append(*name, HeaderValue::from_static(value));
     }
-    BodyStart::new(&request).declared(&built.into_parts().0, || exact)
-}
-
-/// The body's size is asked only where it decides: not for a response
-/// without content, and not beside a `Content-Length` that states a length.
-#[test]
-fn the_bodys_size_is_asked_only_where_nothing_else_decides() {
-    let asked = |method: Method, status: StatusCode, headers: &[(&'static str, &'static str)]| {
-        let mut request = Request::new(Body::empty());
-        *request.method_mut() = method;
-        let mut built = Response::new(());
-        *built.status_mut() = status;
-        for (name, value) in headers {
-            built
-                .headers_mut()
-                .append(*name, HeaderValue::from_static(value));
-        }
-        let asked = std::cell::Cell::new(0);
-        BodyStart::new(&request).declared(&built.into_parts().0, || {
-            asked.set(asked.get() + 1);
-            Some(5)
-        });
-        asked.get()
-    };
-    assert_eq!(
-        asked(Method::GET, StatusCode::OK, &[("content-length", "10")]),
-        0
-    );
-    assert_eq!(asked(Method::HEAD, StatusCode::OK, &[]), 0);
-    assert_eq!(asked(Method::GET, StatusCode::NO_CONTENT, &[]), 0);
-    assert_eq!(asked(Method::GET, StatusCode::OK, &[]), 1);
-    assert_eq!(
-        asked(Method::GET, StatusCode::OK, &[("content-length", "+10")]),
-        1
-    );
+    hand_over_size(&method, &built.into_parts().0, || {
+        exact.map(SizeHint::with_exact).unwrap_or_default()
+    })
+    .declared
 }
 
 fn get(headers: &[(&'static str, &'static str)], exact: Option<u64>) -> Option<u64> {
@@ -123,5 +90,77 @@ fn a_response_without_content_declares_no_length() {
     assert_eq!(
         declared(Method::CONNECT, StatusCode::FORBIDDEN, length, None),
         Some(10)
+    );
+}
+
+#[test]
+fn hand_over_queries_once_when_the_declaration_or_transport_needs_the_hint() {
+    let probe = |method: Method, status: StatusCode, headers: &[(&'static str, &'static str)]| {
+        let mut built = Response::new(());
+        *built.status_mut() = status;
+        for (name, value) in headers {
+            built
+                .headers_mut()
+                .append(*name, HeaderValue::from_static(value));
+        }
+        let asked = std::cell::Cell::new(0);
+        let sized = hand_over_size(&method, &built.into_parts().0, || {
+            asked.set(asked.get() + 1);
+            SizeHint::with_exact(5)
+        });
+        (asked.get(), sized.declared, sized.transport_hint.exact())
+    };
+    assert_eq!(
+        probe(Method::GET, StatusCode::NOT_MODIFIED, &[]),
+        (1, None, Some(5))
+    );
+    assert_eq!(
+        probe(
+            Method::GET,
+            StatusCode::NOT_MODIFIED,
+            &[("content-length", "7")]
+        ),
+        (0, None, None)
+    );
+    assert_eq!(
+        probe(Method::GET, StatusCode::OK, &[("content-length", "+10")]),
+        (1, Some(5), Some(5))
+    );
+    assert_eq!(probe(Method::HEAD, StatusCode::OK, &[]), (1, None, Some(5)));
+    assert_eq!(
+        probe(Method::HEAD, StatusCode::OK, &[("content-length", "5")]),
+        (0, None, None)
+    );
+    assert_eq!(
+        probe(Method::HEAD, StatusCode::NO_CONTENT, &[]),
+        (0, None, None)
+    );
+    assert_eq!(
+        probe(Method::CONNECT, StatusCode::OK, &[]),
+        (1, None, Some(5))
+    );
+    assert_eq!(
+        probe(Method::CONNECT, StatusCode::OK, &[("content-length", "5")]),
+        (0, None, None)
+    );
+    assert_eq!(
+        probe(
+            Method::CONNECT,
+            StatusCode::OK,
+            &[("transfer-encoding", "chunked")]
+        ),
+        (0, None, None)
+    );
+    assert_eq!(
+        probe(Method::GET, StatusCode::OK, &[]),
+        (1, Some(5), Some(5))
+    );
+    assert_eq!(
+        probe(Method::GET, StatusCode::OK, &[("content-length", "5")]),
+        (0, Some(5), None)
+    );
+    assert_eq!(
+        probe(Method::GET, StatusCode::NO_CONTENT, &[]),
+        (0, None, None)
     );
 }
