@@ -733,6 +733,65 @@ def declared_features(metadata: dict) -> None:
         )
 
 
+# SQLx declares `Executor::describe` only with its `offline` feature, and each
+# driver's executors must agree. batter-sqlx implements a private executor: it may
+# fix that shape with feature-only `offline` dependencies on sqlx-core and
+# sqlx-postgres, and must select SQLx's own `macros` feature, which turns
+# `offline` on for every driver a build selects through sqlx. Any other direct
+# internal SQLx dependency, or `offline` on those two crates alone, breaks a
+# consumer's other drivers inside the driver crate. The two edges must also
+# resolve to the single copy of each crate that sqlx itself uses.
+SQLX_INTERNAL_CRATES = {"sqlx-core", "sqlx-macros", "sqlx-macros-core", "sqlx-mysql",
+                        "sqlx-postgres", "sqlx-sqlite"}
+SQLX_SHAPE_CRATES = {"sqlx-core", "sqlx-postgres"}
+
+
+def workspace_sqlx_adapter(metadata: dict) -> dict:
+    members = set(metadata["workspace_members"])
+    adapters = [p for p in metadata["packages"] if p["name"] == "batter-sqlx" and p["id"] in members]
+    if len(adapters) != 1:
+        raise RuntimeError("expected exactly one batter-sqlx workspace member")
+    return adapters[0]
+
+
+def declared_sqlx_offline(metadata: dict) -> None:
+    normal = [dep for dep in workspace_sqlx_adapter(metadata)["dependencies"] if dep["kind"] is None]
+    internal = sorted(dependency["name"] for dependency in normal
+                      if dependency["name"] in SQLX_INTERNAL_CRATES
+                      and (dependency["name"] not in SQLX_SHAPE_CRATES
+                           or dependency["features"] != ["offline"]
+                           or dependency["uses_default_features"]))
+    if internal:
+        raise RuntimeError("batter-sqlx may name internal SQLx crates only as feature-only "
+                           f"offline dependencies on sqlx-core and sqlx-postgres: {internal}")
+    sqlx = [dependency for dependency in normal if dependency["name"] == "sqlx"]
+    if len(sqlx) != 1 or "macros" not in sqlx[0]["features"]:
+        raise RuntimeError("batter-sqlx must select sqlx's macros feature, which turns on "
+                           "offline for every driver a build selects")
+
+
+def resolved_sqlx_shape(metadata: dict) -> None:
+    """Check feature unification on the adapter's own normal dependency edges."""
+    adapter = workspace_sqlx_adapter(metadata)["id"]
+    names = {package["id"]: package["name"] for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+
+    def normal_ids(owner: str, package: str) -> set[str]:
+        return {edge["pkg"] for edge in nodes[owner]["deps"]
+                if names[edge["pkg"]] == package and any(k["kind"] is None for k in edge["dep_kinds"])}
+
+    drivers = normal_ids(adapter, "sqlx")
+    if len(drivers) != 1:
+        raise RuntimeError(f"expected one normal sqlx dependency of batter-sqlx, observed {sorted(drivers)}")
+    driver = drivers.pop()
+    for name in sorted(SQLX_SHAPE_CRATES):
+        native = normal_ids(driver, name)
+        direct = normal_ids(adapter, name)
+        if len(native) != 1 or (direct and direct != native):
+            raise RuntimeError(f"{name} package ID mismatch: {driver} uses {sorted(native)}, "
+                               f"batter-sqlx uses {sorted(direct)}")
+
+
 def internal_batter_crate_roots(metadata: dict) -> tuple[str, ...]:
     """Return Rust crate roots for facade implementation dependencies."""
     packages = [package for package in metadata["packages"] if package["name"] == "batter"]
@@ -799,6 +858,8 @@ def main() -> int:
     ))
     target = consumer_target(baseline, rustc_info)
     declared_features(baseline)
+    declared_sqlx_offline(baseline)
+    resolved_sqlx_shape(baseline)
     internal_roots = internal_batter_crate_roots(baseline)
     check_facade_import_detector(internal_roots)
     check_facade_example_imports(internal_roots)
