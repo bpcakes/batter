@@ -31,13 +31,22 @@ finalizer is skipped instead of awaited:
   `src/pool/options.rs:161-162`) through the native close, which sends
   Terminate (`sqlx-postgres` `src/connection/mod.rs:162-169`).
 
-So a skipped close does not leave sessions the server cannot end: each backend
-exits when its socket closes, at the latest when the process does, and rolls
-back an open transaction. What is lost is the Terminate message for
-connections dropped rather than closed by a surviving pool, the wait for
-checked-out connections to return, and any bound on how long handles held by
-surviving tasks keep sessions open. This is source reading; no live server
-observed `pg_stat_activity` after a skipped close.
+Dropping the client connection or exiting the client process closes the local
+socket. The backend cleans up and rolls back any still-open transaction when
+it detects the disconnect. A long statement can continue to hold locks after
+client exit, which sets no upper bound on backend exit or rollback. By default
+PostgreSQL checks for a disconnect at its next socket interaction.
+[PostgreSQL 18 connection checks](https://www.postgresql.org/docs/18/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL).
+
+Skipping pool close also skips its wait for checked-out connections to return.
+Connections dropped locally send no Terminate, and surviving tasks may retain
+pool handles. The SQLx skipped-finalizer case is based on source inspection.
+
+On PostgreSQL 18.6 (Linux, 2026-11-20), a client held a transaction-level
+advisory lock while running `pg_sleep(6)` with `client_connection_check_interval=0`.
+After killing and reaping that client, a second connection still saw its
+backend in `PgSleep` and its lock granted in `pg_locks`. A later observation
+found the session gone.
 
 ## PostgreSQL 18 GCRA response timing, 2026-11-08
 

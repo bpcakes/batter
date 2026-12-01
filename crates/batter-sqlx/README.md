@@ -302,9 +302,10 @@ does not establish connectivity or readiness, and native minimum-connection
 maintenance may begin during construction. Release checkouts and join dependent
 work before cleanup expects `Pool::close` to complete.
 If cleanup is skipped after an unsafe task exit, that close is not awaited: the
-finalizer's handle is dropped. Connections dropped with the last pool handle, or
-at process exit, end when their sockets close, without a Terminate message, and
-PostgreSQL rolls back an open transaction on such a disconnect. While another
+finalizer's handle is dropped. Dropping a connection with the last pool handle or exiting the
+process closes the client socket without a Terminate message. PostgreSQL
+cleans up any still-open transaction when it detects the disconnect. Client
+exit sets no upper bound on rollback or lock release. While another
 handle survives, SQLx's normal maintenance still closes idle or expired
 connections gracefully, sending Terminate. This is from the protocol text and the
 SQLx 0.9 source, not from a live observation.
