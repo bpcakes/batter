@@ -2,7 +2,9 @@
 
 use super::policy::{Composition, PublicPolicy};
 use super::schema;
-use super::support::{Fixture, Result, quote, require, require_denied, require_within_policy};
+use super::support::{
+    Fixture, Result, limiter_schema, quote, require, require_denied, require_within_policy,
+};
 use batter::runlimit::grants::RunlimitOperation;
 use batter::runlimit::native::attempts::{
     AttemptAdmission, AttemptCompletionResult, AttemptOutcome, AttemptPolicy, AttemptSubject,
@@ -159,7 +161,7 @@ async fn authentication_attempts_admit_settle_and_clean_up_under_one_selection()
             period(3_600_000)?,
         )?;
         let hasher = hasher();
-        let limiter = PostgresAttemptLimiter::new(pool.clone());
+        let limiter = PostgresAttemptLimiter::new(pool.clone(), limiter_schema(&quotas));
 
         // Admission, failure settlement with an incremented retry delay, and the
         // denial that the resulting quiet period produces.
@@ -459,7 +461,7 @@ async fn exercise_fixed_window(pool: &PgPool, quotas: &str, owner: Option<&PgPoo
         LONG_WINDOW,
     )?;
     let subject = hasher().hash_for(&policy, subject_label.as_str());
-    let limiter = PostgresLimiter::new(pool.clone());
+    let limiter = PostgresLimiter::new(pool.clone(), limiter_schema(quotas));
     let before = counter_rows(pool, quotas, "runlimit_fixed_windows").await?;
     // Two admissions then a denial, decided by the stored counter rather than by
     // elapsed time.
@@ -529,7 +531,7 @@ async fn exercise_gcra(pool: &PgPool, quotas: &str, owner: Option<&PgPool>) -> R
         .fetch_one(pool)
         .await?;
     let gcra_subject = hasher().hash_for(&gcra_policy, subject_label.as_str());
-    let gcra = PostgresGcraLimiter::new(pool.clone());
+    let gcra = PostgresGcraLimiter::new(pool.clone(), limiter_schema(quotas));
     let before = counter_rows(pool, quotas, "runlimit_gcra").await?;
     require!(
         gcra.check(&Check::new(gcra_subject))

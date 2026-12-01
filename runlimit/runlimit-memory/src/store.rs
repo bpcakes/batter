@@ -1,109 +1,152 @@
-use std::{
-    fmt,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{fmt, sync::Arc};
 
-use runlimit_core::{
-    AdmissionObservation, Allowance, BatchDecision, BatchError, Capacity, CapacityObservation,
-    Check, CleanupObservation, CleanupOutcome, ConsumptionStatus, CounterKey, Decision, Limiter,
-    Observation, Observer, QuotaDenial, QuotaMode, observe_safely, validate_batch,
-};
-use thiserror::Error;
+use runlimit_core::{Allowance, BatchDecision, Check, Decision, Limiter, Observer, QuotaDenial};
 
 use crate::{
-    Clock, MemoryStoreConfig, SystemClock,
-    shards::{
-        BatchTopology, BoundedShards, CleanupEffect, Shard, ShardEffect, collect_shard_effects,
-        usize_to_u64,
-    },
+    Clock, MemoryBatchError, MemoryStoreConfig, MemoryStoreStats, PoisonedShardError, SystemClock,
+    shards::{BatchSessionError, CheckSessionError, remaining_duration},
+    shell::{ShellBuilder, StoreAlgorithm, StoreShell},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Entry {
+pub(crate) struct Entry {
     used: u64,
 }
 
-impl Shard<Entry> {
-    fn quota_denial(&self, check: &PreparedCheck, now_millis: u128) -> Option<QuotaDenial> {
-        let (entry, expires_at_millis) = self.active_entry(check.counter_key, now_millis)?;
-        let remaining = remaining_quota(check.limit, entry.used);
-        (check.cost > remaining).then(|| {
-            QuotaDenial::new(
-                check.limit,
-                duration_from_millis(expires_at_millis.saturating_sub(now_millis)),
-            )
-        })
-    }
-
-    fn consume(&mut self, check: &PreparedCheck, now_millis: u128) -> Allowance {
-        let expires_at_millis = now_millis + u128::from(check.window_millis);
-        if let Some((entry, active_expires_at_millis)) =
-            self.active_entry(check.counter_key, now_millis)
-        {
-            let remaining = remaining_quota(check.limit, entry.used);
-            debug_assert!(
-                check.cost <= remaining,
-                "quota denial must be checked before consumption"
-            );
-            self.update_value(check.counter_key, |entry| {
-                entry.used = entry.used.saturating_add(check.cost);
+impl Entry {
+    /// Charges `check` to this active window, or denies it when the stored
+    /// usage and the cost exceed the limit. Usage above the limit, which no
+    /// path writes, leaves nothing to spend, so it fails closed as a denial
+    /// in every build.
+    pub(crate) fn evaluate(
+        self,
+        check: &Check<'_>,
+        expires: u128,
+        now: u128,
+    ) -> Result<(Self, Allowance), QuotaDenial> {
+        let limit = check.policy().limit();
+        let replenishes_after = remaining_duration(expires - now);
+        self.used
+            .checked_add(check.cost())
+            .and_then(|used| {
+                // Usage above the limit cannot pay for the check; it reads
+                // as ordinary exhaustion rather than as a storage error.
+                let allowance = Allowance::from_usage(limit, used, replenishes_after).ok()?;
+                Some((Self { used }, allowance))
             })
-            .expect("the active entry was present");
-            return allowance(
-                check.limit,
-                remaining.saturating_sub(check.cost),
-                duration_from_millis(active_expires_at_millis.saturating_sub(now_millis)),
-            );
-        }
+            .ok_or_else(|| QuotaDenial::new(limit, replenishes_after))
+    }
 
-        self.replace(
-            check.counter_key,
-            Entry { used: check.cost },
-            expires_at_millis,
-        );
-        allowance(
-            check.limit,
-            remaining_quota(check.limit, check.cost),
-            duration_from_millis(expires_at_millis.saturating_sub(now_millis)),
-        )
+    pub(crate) fn denial(self, check: &Check<'_>, expires: u128, now: u128) -> Option<QuotaDenial> {
+        self.evaluate(check, expires, now).err()
+    }
+
+    /// Charges a check that [`Self::denial`] admitted during preflight, under
+    /// the same shard locks and clock sample.
+    pub(crate) fn charge(self, check: &Check<'_>, expires: u128, now: u128) -> (Self, Allowance) {
+        self.evaluate(check, expires, now)
+            .expect("a preflighted check is admitted at commit under the same locks and clock")
+    }
+
+    pub(crate) fn open(check: &Check<'_>, now: u128) -> (Self, Allowance, u128) {
+        let window = check.policy().window();
+        let allowance =
+            Allowance::from_usage(check.policy().limit(), check.cost(), window.duration())
+                .expect("a check's cost never exceeds its policy's capacity");
+        let entry = Self { used: check.cost() };
+        (entry, allowance, now + u128::from(window.millis()))
     }
 }
 
-/// Builds an allowance whose `available` was derived by subtracting from
-/// `limit`, so it can never exceed the capacity.
-fn allowance(limit: Capacity, available: u64, replenishes_after: Duration) -> Allowance {
-    Allowance::new(limit, available, replenishes_after)
-        .expect("remaining quota is derived from the limit and cannot exceed it")
-}
+mod fixed_window {
+    use std::convert::Infallible;
 
-#[derive(Debug)]
-struct PreparedCheck {
-    input_index: usize,
-    counter_key: CounterKey,
-    shard_position: usize,
-    limit: Capacity,
-    window_millis: u64,
-    cost: u64,
-}
+    use runlimit_core::{Allowance, Check, CounterKey, FixedWindowPolicy};
 
-impl PreparedCheck {
-    fn new(input_index: usize, check: &Check<'_>, shard_position: usize) -> Self {
-        Self {
-            input_index,
-            counter_key: check.counter_key(),
-            shard_position,
-            limit: check.policy().limit(),
-            window_millis: check.policy().window().millis(),
-            cost: check.cost(),
+    use super::Entry;
+    use crate::shards::{EntryWrite, PendingToken, QuotaAlgorithm, QuotaEvaluation, Shard};
+
+    pub(crate) struct FixedWindowAlgorithm;
+
+    /// Single-use, non-`Copy` fixed-window consumption proof constructed only
+    /// by [`FixedWindowAlgorithm::evaluate`].
+    pub(crate) struct PendingConsumption {
+        counter_key: CounterKey,
+        allowance: Allowance,
+        write: EntryWrite<Entry>,
+    }
+
+    impl PendingToken for PendingConsumption {
+        type Entry = Entry;
+
+        fn into_write(self) -> EntryWrite<Entry> {
+            self.write
+        }
+        fn counter_key(&self) -> CounterKey {
+            self.counter_key
+        }
+
+        fn allowance(&self) -> Allowance {
+            self.allowance
+        }
+    }
+
+    impl QuotaAlgorithm for FixedWindowAlgorithm {
+        type Policy = FixedWindowPolicy;
+        type Entry = Entry;
+        type Token = PendingConsumption;
+        type EvalError = Infallible;
+
+        fn evaluate(
+            shard: &Shard<Self::Entry>,
+            check: &Check<'_, Self::Policy>,
+            now_millis: u128,
+        ) -> Result<QuotaEvaluation<Self::Token>, Self::EvalError> {
+            let counter_key = check.counter_key();
+            if let Some((active, expires)) = shard.active_entry(counter_key, now_millis) {
+                let (entry, allowance) = match active.evaluate(check, expires, now_millis) {
+                    Ok(charged) => charged,
+                    Err(denial) => return Ok(QuotaEvaluation::Denied(denial)),
+                };
+                return Ok(QuotaEvaluation::Allowed(PendingConsumption {
+                    counter_key,
+                    allowance,
+                    write: EntryWrite::UpdateActive(entry),
+                }));
+            }
+
+            let (entry, allowance, expires_at_millis) = Entry::open(check, now_millis);
+            Ok(QuotaEvaluation::Allowed(PendingConsumption {
+                counter_key,
+                allowance,
+                write: EntryWrite::Replace {
+                    entry,
+                    expires_at_millis,
+                },
+            }))
         }
     }
 }
 
-#[derive(Debug)]
-struct Evaluation<T, E> {
-    value: T,
-    effect: E,
+pub(crate) use fixed_window::FixedWindowAlgorithm;
+
+impl StoreAlgorithm for FixedWindowAlgorithm {
+    type CheckError = PoisonedShardError;
+    type CheckAllError = MemoryBatchError;
+
+    fn check_error(error: CheckSessionError<Self::EvalError>) -> PoisonedShardError {
+        match error {
+            CheckSessionError::PoisonedShard(poisoned) => poisoned,
+            CheckSessionError::Evaluation(never) => match never {},
+        }
+    }
+
+    fn check_all_error(error: BatchSessionError<Self::EvalError>) -> MemoryBatchError {
+        match error {
+            BatchSessionError::Store(store) => store,
+            BatchSessionError::Evaluation(never) => match never {},
+        }
+    }
 }
 
 /// A sharded, hard-bounded, process-local fixed-window store.
@@ -118,10 +161,7 @@ struct Evaluation<T, E> {
 /// availability tradeoff: it restores poisoned shards by discarding their
 /// counters rather than trusting state whose consistency is unknown.
 pub struct MemoryStore<C = SystemClock> {
-    config: MemoryStoreConfig,
-    clock: C,
-    shards: BoundedShards<Entry>,
-    observer: Option<Arc<dyn Observer>>,
+    shell: StoreShell<FixedWindowAlgorithm, C>,
 }
 
 /// Builds an empty [`MemoryStore`] with its clock chosen before any quota
@@ -146,29 +186,12 @@ pub struct MemoryStore<C = SystemClock> {
 /// ```
 #[must_use]
 pub struct MemoryStoreBuilder<C = SystemClock> {
-    config: MemoryStoreConfig,
-    clock: C,
+    shell: ShellBuilder<C>,
 }
 
 impl<C> fmt::Debug for MemoryStore<C> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let poisoned_shards = self.shards.poisoned_count();
-
-        formatter
-            .debug_struct("MemoryStore")
-            .field("config", &self.config)
-            .field("has_observer", &self.observer.is_some())
-            .field("poisoned_shards", &poisoned_shards)
-            .field("shard_state", &Redacted)
-            .finish_non_exhaustive()
-    }
-}
-
-struct Redacted;
-
-impl fmt::Debug for Redacted {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("[REDACTED]")
+        self.shell.fmt_debug("MemoryStore", formatter)
     }
 }
 
@@ -186,8 +209,7 @@ impl MemoryStore<SystemClock> {
     /// clock's coordinate system.
     pub fn builder(config: MemoryStoreConfig) -> MemoryStoreBuilder<SystemClock> {
         MemoryStoreBuilder {
-            config,
-            clock: SystemClock::new(),
+            shell: ShellBuilder::new(config),
         }
     }
 }
@@ -196,8 +218,7 @@ impl<C> MemoryStoreBuilder<C> {
     /// Returns this builder with a caller-supplied monotonic clock.
     pub fn with_clock<D: Clock>(self, clock: D) -> MemoryStoreBuilder<D> {
         MemoryStoreBuilder {
-            config: self.config,
-            clock,
+            shell: self.shell.with_clock(clock),
         }
     }
 }
@@ -205,12 +226,8 @@ impl<C> MemoryStoreBuilder<C> {
 impl<C: Clock> MemoryStoreBuilder<C> {
     /// Builds an empty store whose timestamps use the selected clock.
     pub fn build(self) -> MemoryStore<C> {
-        let shards = BoundedShards::new(&self.config);
         MemoryStore {
-            config: self.config,
-            clock: self.clock,
-            shards,
-            observer: None,
+            shell: self.shell.build(),
         }
     }
 }
@@ -222,51 +239,12 @@ impl<C> MemoryStore<C> {
     /// panic is isolated and cannot change the admission result.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
-        self.observer = Some(observer);
+        self.shell.set_observer(observer);
         self
     }
 }
 
 impl<C: Clock> MemoryStore<C> {
-    fn observe_shard_effects(&self, effects: &[ShardEffect]) {
-        for effect in effects {
-            self.observe_shard_effect(effect);
-        }
-    }
-
-    fn observe_shard_effect(&self, effect: &ShardEffect) {
-        let Some(observer) = &self.observer else {
-            return;
-        };
-
-        observe_safely(
-            observer.as_ref(),
-            &Observation::Cleanup(CleanupObservation::new(
-                effect.cleanup.requested,
-                CleanupOutcome::Confirmed {
-                    removed: usize_to_u64(effect.cleanup.removed),
-                },
-                effect.cleanup.elapsed,
-            )),
-        );
-        observe_safely(
-            observer.as_ref(),
-            &Observation::Capacity(CapacityObservation::new(
-                usize_to_u64(effect.used),
-                usize_to_u64(effect.capacity),
-                effect.shard_index,
-            )),
-        );
-    }
-
-    fn observe_admission<'a>(&self, build_observation: impl FnOnce() -> AdmissionObservation<'a>) {
-        let Some(observer) = &self.observer else {
-            return;
-        };
-        let admission = build_observation();
-        observe_safely(observer.as_ref(), &Observation::Admission(admission));
-    }
-
     /// Evaluates and, when allowed, consumes one check.
     ///
     /// # Errors
@@ -274,66 +252,7 @@ impl<C: Clock> MemoryStore<C> {
     /// Returns an error without allowing the request when the target shard is
     /// poisoned.
     pub fn check(&self, check: &Check<'_>) -> Result<Decision, PoisonedShardError> {
-        let started = self.observer.as_ref().map(|_| Instant::now());
-        let result = self.check_inner(check);
-        let elapsed = started.map_or_default(|start| start.elapsed());
-
-        match &result {
-            Ok(evaluation) => {
-                self.observe_shard_effect(&evaluation.effect);
-                self.observe_admission(|| {
-                    AdmissionObservation::from_check(check, &evaluation.value, elapsed)
-                });
-            }
-            Err(_) => self.observe_admission(|| {
-                AdmissionObservation::failed_check(check, ConsumptionStatus::NotConsumed, elapsed)
-            }),
-        }
-
-        result.map(|evaluation| evaluation.value)
-    }
-
-    fn check_inner(
-        &self,
-        check: &Check<'_>,
-    ) -> Result<Evaluation<Decision, ShardEffect>, PoisonedShardError> {
-        let counter_key = check.counter_key();
-        let shard_index = self.shards.shard_index(&counter_key);
-        let prepared = PreparedCheck::new(0, check, 0);
-        let mut shard = self.shards.lock_shard(shard_index)?;
-        let observed_millis = self.clock.now().as_millis();
-        let now_millis = observed_millis.max(shard.latest_observed_millis());
-        shard.record_observed_millis(now_millis);
-        let cleanup_requested = self.config.max_expired_removals_per_check();
-        let started = self.observer.as_ref().map(|_| Instant::now());
-        let cleanup_removed = shard.prune_expired(now_millis, cleanup_requested);
-        let cleanup_elapsed = started.map_or_default(|start| start.elapsed());
-
-        let decision = if let Some(denial) = shard.quota_denial(&prepared, now_millis) {
-            if check.policy().quota_mode() == QuotaMode::Shadow {
-                Decision::shadow_denied(denial)
-            } else {
-                Decision::denied(denial)
-            }
-        } else if !shard.contains_key(counter_key) && shard.used() >= shard.capacity() {
-            Decision::denied(shard.storage_capacity_denial(now_millis))
-        } else {
-            Decision::allowed(shard.consume(&prepared, now_millis))
-        };
-
-        Ok(Evaluation {
-            value: decision,
-            effect: ShardEffect {
-                shard_index,
-                cleanup: CleanupEffect {
-                    requested: cleanup_requested,
-                    removed: cleanup_removed,
-                    elapsed: cleanup_elapsed,
-                },
-                used: shard.used(),
-                capacity: shard.capacity(),
-            },
-        })
+        self.shell.check(check)
     }
 
     /// Evaluates a nonempty batch atomically.
@@ -348,113 +267,7 @@ impl<C: Clock> MemoryStore<C> {
     /// key, targets more distinct keys at one shard than that shard can ever
     /// store, or a touched shard is poisoned.
     pub fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, MemoryBatchError> {
-        let started = self.observer.as_ref().map(|_| Instant::now());
-        let result = self.check_all_inner(checks);
-        let elapsed = started.map_or_default(|start| start.elapsed());
-
-        match &result {
-            Ok(evaluation) => {
-                self.observe_shard_effects(&evaluation.effect);
-                self.observe_admission(|| {
-                    AdmissionObservation::from_batch(checks, &evaluation.value, elapsed)
-                });
-            }
-            Err(_) => self.observe_admission(|| {
-                AdmissionObservation::failed_batch(checks, ConsumptionStatus::NotConsumed, elapsed)
-            }),
-        }
-
-        result.map(|evaluation| evaluation.value)
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn check_all_inner(
-        &self,
-        checks: &[Check<'_>],
-    ) -> Result<Evaluation<BatchDecision, Vec<ShardEffect>>, MemoryBatchError> {
-        validate_batch(checks, self.config.max_batch_size())?;
-
-        let topology = BatchTopology::new(
-            checks
-                .iter()
-                .map(|check| self.shards.shard_index(&check.counter_key())),
-            &self.config,
-        )?;
-        let prepared = checks
-            .iter()
-            .enumerate()
-            .map(|(input_index, check)| {
-                PreparedCheck::new(input_index, check, topology.shard_position(input_index))
-            })
-            .collect::<Vec<_>>();
-
-        let mut locked_shards = self.shards.lock_topology(&topology)?;
-        let observed_millis = self.clock.now().as_millis();
-        let now_millis = locked_shards
-            .iter()
-            .map(|(_, shard)| shard.latest_observed_millis())
-            .fold(observed_millis, u128::max);
-        let mut cleanup_effects = Vec::with_capacity(locked_shards.len());
-        for ((_, shard), check_count) in locked_shards.iter_mut().zip(topology.check_counts()) {
-            shard.record_observed_millis(now_millis);
-            let cleanup_limit = self
-                .config
-                .max_expired_removals_per_check()
-                .saturating_mul(check_count);
-            let started = self.observer.as_ref().map(|_| Instant::now());
-            let removed = shard.prune_expired(now_millis, cleanup_limit);
-            cleanup_effects.push(CleanupEffect {
-                requested: cleanup_limit,
-                removed,
-                elapsed: started.map_or_default(|start| start.elapsed()),
-            });
-        }
-
-        let mut pending_insertions = vec![0_usize; locked_shards.len()];
-        for check in &prepared {
-            let shard = &locked_shards[check.shard_position].1;
-            if let Some(denial) = shard.quota_denial(check, now_millis) {
-                let value = if checks[check.input_index].policy().quota_mode() == QuotaMode::Shadow
-                {
-                    BatchDecision::shadow_denied(check.input_index, checks.len(), denial)
-                } else {
-                    BatchDecision::denied(check.input_index, checks.len(), denial)
-                }
-                .expect("a prepared check's input index is below the batch size");
-                return Ok(Evaluation {
-                    value,
-                    effect: collect_shard_effects(&locked_shards, &cleanup_effects),
-                });
-            }
-
-            if !shard.contains_key(check.counter_key) {
-                let projected_len = shard.used() + pending_insertions[check.shard_position];
-                if projected_len >= shard.capacity() {
-                    return Ok(Evaluation {
-                        value: BatchDecision::denied(
-                            check.input_index,
-                            checks.len(),
-                            shard.storage_capacity_denial(now_millis),
-                        )
-                        .expect("a prepared check's input index is below the batch size"),
-                        effect: collect_shard_effects(&locked_shards, &cleanup_effects),
-                    });
-                }
-                pending_insertions[check.shard_position] += 1;
-            }
-        }
-
-        let mut allowances = Vec::with_capacity(prepared.len());
-        for check in &prepared {
-            let shard = &mut locked_shards[check.shard_position].1;
-            allowances.push(shard.consume(check, now_millis));
-        }
-
-        Ok(Evaluation {
-            value: BatchDecision::allowed(allowances)
-                .expect("batch validation rejected the empty batch"),
-            effect: collect_shard_effects(&locked_shards, &cleanup_effects),
-        })
+        self.shell.check_all(checks)
     }
 
     /// Returns current storage usage.
@@ -463,7 +276,7 @@ impl<C: Clock> MemoryStore<C> {
     ///
     /// Returns an error if a shard is poisoned.
     pub fn stats(&self) -> Result<MemoryStoreStats, PoisonedShardError> {
-        self.shards.stats(&self.config)
+        self.shell.stats()
     }
 
     /// Removes every stored counter.
@@ -472,7 +285,7 @@ impl<C: Clock> MemoryStore<C> {
     ///
     /// Returns an error if a shard is poisoned.
     pub fn clear(&self) -> Result<(), PoisonedShardError> {
-        self.shards.clear()
+        self.shell.clear()
     }
 
     /// Rebuilds every poisoned shard and returns the number recovered.
@@ -489,141 +302,32 @@ impl<C: Clock> MemoryStore<C> {
     /// observe either the pre-recovery poisoned store or the complete recovered
     /// state, never a partially reopened multi-shard store.
     pub fn recover_poisoned(&self) -> usize {
-        self.shards.recover_poisoned(&self.config)
+        self.shell.recover_poisoned()
     }
 }
 
-fn remaining_quota(limit: Capacity, used: u64) -> u64 {
-    debug_assert!(
-        used <= limit.get(),
-        "stored quota usage ({used}) exceeded its policy limit ({limit})"
-    );
-    limit.get().saturating_sub(used)
-}
-
-// Both async bodies contain no `.await`: they exist to defer the synchronous
-// check until the first poll, which the `Limiter` contract requires.
-// `unknown_lints` keeps Clippy releases that predate this lint quiet.
-#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl<C: Clock> Limiter for MemoryStore<C> {
     type Policy = runlimit_core::FixedWindowPolicy;
     type CheckError = PoisonedShardError;
     type CheckAllError = MemoryBatchError;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
+                  requires; `future::ready` would evaluate it eagerly"
+    )]
     async fn check(&self, check: &Check<'_>) -> Result<Decision, Self::CheckError> {
         MemoryStore::check(self, check)
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the async body defers the synchronous check to first poll, as `Limiter` \
+                  requires; `future::ready` would evaluate it eagerly"
+    )]
     async fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, Self::CheckAllError> {
         MemoryStore::check_all(self, checks)
     }
-}
-
-fn duration_from_millis(millis: u128) -> Duration {
-    Duration::from_millis(
-        u64::try_from(millis)
-            .expect("a counter's remaining duration cannot exceed its portable policy window"),
-    )
-}
-
-/// Current bounded-store usage.
-///
-/// With the `serde` feature, this serializes as an object containing `entries`,
-/// `capacity`, and `shard_count`. Telemetry is intentionally serialize-only.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MemoryStoreStats {
-    entries: usize,
-    capacity: usize,
-    shard_count: usize,
-}
-
-impl MemoryStoreStats {
-    pub(crate) const fn from_parts(entries: usize, capacity: usize, shard_count: usize) -> Self {
-        Self {
-            entries,
-            capacity,
-            shard_count,
-        }
-    }
-
-    /// Returns the number of stored counters.
-    pub const fn entries(self) -> usize {
-        self.entries
-    }
-
-    /// Returns the hard maximum number of stored counters.
-    pub const fn capacity(self) -> usize {
-        self.capacity
-    }
-
-    /// Returns the number of independently locked shards.
-    pub const fn shard_count(self) -> usize {
-        self.shard_count
-    }
-}
-
-#[cfg(feature = "serde")]
-#[derive(serde::Serialize)]
-struct MemoryStoreStatsWire {
-    entries: usize,
-    capacity: usize,
-    shard_count: usize,
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for MemoryStoreStats {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serde::Serialize::serialize(
-            &MemoryStoreStatsWire {
-                entries: self.entries(),
-                capacity: self.capacity(),
-                shard_count: self.shard_count(),
-            },
-            serializer,
-        )
-    }
-}
-
-/// A shard mutex was poisoned by a panic and remains unavailable.
-///
-/// This is the only failure a single check, [`MemoryStore::stats`], or
-/// [`MemoryStore::clear`] can report. Every operation touching the shard
-/// fails closed until [`MemoryStore::recover_poisoned`] rebuilds it.
-#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
-#[error("memory-store shard {shard_index} is poisoned and unavailable")]
-pub struct PoisonedShardError {
-    /// Poisoned shard index.
-    pub shard_index: usize,
-}
-
-/// A fail-closed failure of an in-memory atomic batch.
-///
-/// Every variant is reachable from [`MemoryStore::check_all`]; failures that
-/// only a batch can produce never appear on the single-check path.
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
-pub enum MemoryBatchError {
-    /// The atomic batch violated a backend-independent structural requirement.
-    #[error(transparent)]
-    InvalidBatch(#[from] BatchError),
-    /// An atomic batch can never fit in one shard, regardless of expiry.
-    #[error(
-        "batch targets {key_count} distinct keys at memory-store shard {shard_index}, \
-         but that shard can store at most {capacity}"
-    )]
-    BatchExceedsShardCapacity {
-        /// Index of the shard that cannot hold all targeted keys.
-        shard_index: usize,
-        /// Number of distinct batch keys targeting the shard.
-        key_count: usize,
-        /// Hard key capacity of the shard.
-        capacity: usize,
-    },
-    /// A touched shard was poisoned and remains unavailable.
-    #[error(transparent)]
-    PoisonedShard(#[from] PoisonedShardError),
 }
 
 #[cfg(test)]
@@ -645,7 +349,7 @@ mod tests {
         Observation, Observer, PolicyId, QuotaDenial, QuotaMode, ScopeId, SubjectKey,
     };
 
-    use super::{Entry, MemoryBatchError, MemoryStore, PoisonedShardError, remaining_quota};
+    use super::{Entry, MemoryBatchError, MemoryStore, PoisonedShardError};
     use crate::{Clock, MemoryStoreConfig, shards::counter_key_hash};
 
     fn capacity(value: u64) -> Capacity {
@@ -882,7 +586,7 @@ mod tests {
         shard_index: usize,
         count: usize,
     ) -> Vec<SubjectKey> {
-        assert!(shard_index < store.shards.len());
+        assert!(shard_index < store.shell.shards().len());
         let mut subjects = Vec::with_capacity(count);
 
         for value in 0_u64..10_000 {
@@ -890,7 +594,7 @@ mod tests {
             digest[..8].copy_from_slice(&value.to_le_bytes());
             let candidate = SubjectKey::from_digest(digest);
             let counter_key = Check::new(candidate.bind(policy)).counter_key();
-            if store.shards.shard_index(&counter_key) == shard_index {
+            if store.shell.shards().shard_index(&counter_key) == shard_index {
                 subjects.push(candidate);
                 if subjects.len() == count {
                     break;
@@ -924,9 +628,9 @@ mod tests {
         for value in 0_u64..SUBJECT_COUNT {
             let subject = key_hasher.hash_for(&policy, value.to_le_bytes());
             let key = Check::new(subject).counter_key();
-            let first_index = first.shards.shard_index(&key);
+            let first_index = first.shell.shards().shard_index(&key);
 
-            assert_eq!(first_index, second.shards.shard_index(&key));
+            assert_eq!(first_index, second.shell.shards().shard_index(&key));
             counts[first_index] += 1;
         }
 
@@ -966,35 +670,42 @@ mod tests {
         assert!(store.check(&second_check).unwrap().permits_request());
     }
 
+    // No path writes usage above the limit; if storage held it, the check
+    // would fail closed as a denial, the same in every build profile.
     #[test]
-    fn remaining_quota_reaches_zero_without_wrapping() {
-        assert_eq!(remaining_quota(capacity(3), 0), 3);
-        assert_eq!(remaining_quota(capacity(3), 3), 0);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "stored quota usage (4) exceeded its policy limit (3)")]
-    fn corrupt_quota_state_trips_the_debug_invariant() {
-        let _ = remaining_quota(capacity(3), 4);
-    }
-
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn corrupt_quota_state_fails_closed_in_release_builds() {
+    fn corrupt_quota_state_fails_closed() {
         let policy = policy("auth.login", "client", 3, Duration::from_secs(60));
         let check = Check::new(subject(1).bind(&policy));
         let key = check.counter_key();
-        let store = with_clock(MemoryStoreConfig::new(1).unwrap(), ManualClock::default());
-        {
-            let mut shard = store.shards.shard(0).lock().unwrap();
-            assert!(shard.replace(key, Entry { used: 4 }, 60_000).is_none());
-        }
+        for used in [4, u64::MAX] {
+            let store = with_clock(MemoryStoreConfig::new(2).unwrap(), ManualClock::default());
+            {
+                let mut shard = store.shell.shards().shard(0).lock().unwrap();
+                assert!(shard.replace(key, Entry { used }, 60_000).is_none());
+            }
 
-        assert_eq!(
-            store.check(&check),
-            Ok(Decision::denied(quota(3, Duration::from_secs(60))))
-        );
+            let prefix = Check::new(subject(2).bind(&policy));
+            let result = store.check_all(&[prefix, check]).unwrap();
+            assert!(matches!(
+                result.view(),
+                BatchDecisionView::Denied {
+                    index: 1,
+                    denial: Denial::QuotaExceeded(_),
+                    ..
+                }
+            ));
+            assert_eq!(store.stats().unwrap().entries(), 1);
+            assert!(
+                store
+                    .check(&prefix.with_cost(3).unwrap())
+                    .unwrap()
+                    .permits_request()
+            );
+            assert_eq!(
+                store.check(&check),
+                Ok(Decision::denied(quota(3, Duration::from_secs(60))))
+            );
+        }
     }
 
     #[test]
@@ -1460,8 +1171,8 @@ mod tests {
             ])
             .unwrap())
         );
-        assert_eq!(store.shards.shard(0).lock().unwrap().used(), 1);
-        assert_eq!(store.shards.shard(1).lock().unwrap().used(), 2);
+        assert_eq!(store.shell.shards().shard(0).lock().unwrap().used(), 1);
+        assert_eq!(store.shell.shards().shard(1).lock().unwrap().used(), 2);
     }
 
     #[test]
@@ -1498,8 +1209,8 @@ mod tests {
                     .unwrap()
             )
         );
-        assert_eq!(store.shards.shard(0).lock().unwrap().used(), 2);
-        assert_eq!(store.shards.shard(1).lock().unwrap().used(), 0);
+        assert_eq!(store.shell.shards().shard(0).lock().unwrap().used(), 2);
+        assert_eq!(store.shell.shards().shard(1).lock().unwrap().used(), 0);
 
         assert!(
             store
@@ -1633,12 +1344,12 @@ mod tests {
             "the two checks targeting shard 0 need two cleanup slots: {cleanup_batch:?}"
         );
 
-        let shard = store.shards.shard(0).lock().unwrap();
+        let shard = store.shell.shards().shard(0).lock().unwrap();
         assert_eq!(shard.used(), 4);
         assert_eq!(shard.expiration_count_at_or_before(1_000), 2);
         drop(shard);
 
-        let shard = store.shards.shard(1).lock().unwrap();
+        let shard = store.shell.shards().shard(1).lock().unwrap();
         assert_eq!(shard.used(), 4);
         assert_eq!(shard.expiration_count_at_or_before(1_000), 3);
     }
@@ -1692,7 +1403,7 @@ mod tests {
             clock.advance(Duration::from_millis(1));
         }
 
-        let shard = store.shards.shard(0).lock().unwrap();
+        let shard = store.shell.shards().shard(0).lock().unwrap();
         assert_eq!(shard.used(), 1);
         assert_eq!(shard.expiration_count(), 1);
     }
@@ -1730,7 +1441,7 @@ mod tests {
             );
 
             let key = target.counter_key();
-            let shard = store.shards.shard(0).lock().unwrap();
+            let shard = store.shell.shards().shard(0).lock().unwrap();
             assert_eq!(shard.used(), 1);
             assert_eq!(shard.expiration_count(), 1);
             assert_eq!(shard.entry(key), Some((&Entry { used: 1 }, 5)));

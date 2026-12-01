@@ -70,7 +70,7 @@ use runlimit_core::attempts::{
     AttemptOutcome, AttemptSubject, StagedAttemptCompletion, observe_attempt_safely,
 };
 use runlimit_postgres::{
-    CheckError, PostgresConfig,
+    CheckError, PostgresConfig, PostgresSchema,
     attempts::{PgAttemptClaimResult, PgAttemptReceipt, PostgresAttemptLimiter},
 };
 use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc};
@@ -279,8 +279,12 @@ impl AttemptRunner {
                 "attempt runner requires one authoritative schema, without fallback schemas".into(),
             ));
         }
+        // The profile already validated this schema and pins its sessions to
+        // it; native admission pins each of its own transactions to it too.
+        let schema = PostgresSchema::new(database.profile().schema())
+            .map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
         Ok(Self {
-            limiter: PostgresAttemptLimiter::new(database.pool().clone()),
+            limiter: PostgresAttemptLimiter::new(database.pool().clone(), schema),
             database,
             observer: None,
         })

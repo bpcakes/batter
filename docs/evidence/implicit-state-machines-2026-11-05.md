@@ -22,6 +22,12 @@ runner consumes private unstarted/started observation owners and accepts only a
 terminal native result when finishing. The HTTP adapter transfers its writer
 without paired optional owners. Authentication and quota-before-body ordering,
 interrupted consumption uncertainty and public APIs remain unchanged.
+The lease lifecycle in L04 and L05 is addressed by `batter-ctk7.6`, `.7` and
+`.8`: `runlimit_core::attempts::AttemptState` is the one explicit state and
+pure transition, the memory store holds it, and PostgreSQL admission decodes
+each row into it. PostgreSQL completion still applies the live-lease case in one
+SQL statement, with its delay bound from Rust. L05's claim and transaction
+fencing protocol and L04's receipt handling remain as catalogued.
 
 R09 has a targeted safety repair in `batter-mpub`: caught main-handler panics
 become fixed-text failures and settlement diagnostics before downstream storage
@@ -49,6 +55,19 @@ constructing separate capacity. Standalone constructors move to `low_level`.
 This addresses acquisition/cleanup publication and shared session-policy ownership,
 not all transitions in those four families. See
 [implementation evidence](owned-profiled-pool-2026-11-05.md).
+
+L01/L02/L03's in-memory shard session and batch preflight-to-commit protocols
+are addressed by `batter-ctk7.10` and `batter-ctk7.10.1`. Both memory stores
+carry the checks and their shard routing through a consuming session. GCRA
+arithmetic succeeds before bounded pruning. Fixed-window batches perform
+bounded pruning before checking quota and capacity together in input order.
+Single checks and GCRA batches retain their proposed entry updates. A
+preflighted fixed-window batch owns the validated checks, their shard routing
+and guards, and the sampled time. It computes allowances during its consuming
+commit (`batter-ctk7.10.3`). This removes the fixed-window consumption
+`debug_assert!` and the empty-batch `expect` guards. Entry-state
+predicates and dual-index alignment remain in `batter-ctk7.9`, and core GCRA
+commit records remain in `batter-ctk7.2`.
 
 The inventory contains 89 machine families. The largest concentrations are
 lifecycle admission and shutdown, native task settlement, database lease
@@ -207,7 +226,7 @@ a named machine enum.
 | L02 | GCRA quota debt | Implicit. Optional theoretical-arrival time and wall/monotonic clock encode replenished versus indebted quota; allowed evaluation produces a provisional new arrival time that storage commits after batch preflight. | [core/gcra.rs](../../runlimit/runlimit-core/src/gcra.rs), line 46; [memory/gcra.rs](../../runlimit/runlimit-memory/src/gcra.rs); [postgres/gcra.rs](../../runlimit/runlimit-postgres/src/gcra.rs) |
 | L03 | Memory shard expiry and poison recovery | Implicit. Entries and expiration index must transition together; time never regresses. Mutex poisoning closes the shard until explicit recovery rebuilds it and clears poison. Attempt-store cleanup also uses a wrapping scan cursor. | [memory/shards.rs](../../runlimit/runlimit-memory/src/shards.rs), lines 62, 119, 147, 371; [memory/attempts.rs](../../runlimit/runlimit-memory/src/attempts.rs), line 253 |
 | L04 | Memory attempt lease and backoff | Implicit. Lease absent/present, receipt generation, failures, last failure, and retry time encode eligible → leased → success/removal or failure/backoff; expired lease counts as failure; quiet period resets failures. Stale receipts cannot complete a newer lease. | [memory/attempts.rs](../../runlimit/runlimit-memory/src/attempts.rs), lines 20, 109, 168, 216 |
-| L05 | PostgreSQL attempt lease and transactional completion | Implicit with explicit receipt/claim types. Admission creates token/expiry; claim rotates token and binds transaction identity; completion checks the appropriate fence, clears lease, and sets backoff. Quiet expiry permits cleanup. | [postgres/attempts.rs](../../runlimit/runlimit-postgres/src/attempts.rs), lines 217, 411, 441; [attempt_complete.sql](../../runlimit/runlimit-postgres/src/attempt_complete.sql); [attempt_cleanup.sql](../../runlimit/runlimit-postgres/src/attempt_cleanup.sql) |
+| L05 | PostgreSQL attempt lease and transactional completion | Implicit with explicit receipt/claim types. Admission creates token/expiry; claim rotates token and binds transaction identity; completion checks the appropriate fence, clears lease, and sets backoff. Quiet expiry permits cleanup. | [postgres/attempts.rs](../../runlimit/runlimit-postgres/src/attempts.rs), lines 217, 411, 441; [attempt_complete.sql](../../runlimit/provenance/runlimit-postgres/attempt_complete.sql); [attempt_cleanup.sql](../../runlimit/provenance/runlimit-postgres/attempt_cleanup.sql) |
 | L06 | PostgreSQL limiter transaction and connection disposition | Protocol/implicit. Acquire guarded connection → set bounds → serialize keys/capacity → evaluate → persist → commit/rollback → reusable or close. `ConnectionCancellationGuard.armed` defaults to closing and is disarmed only for reusable outcomes. | [postgres/protocol.rs](../../runlimit/runlimit-postgres/src/protocol.rs); [postgres/lib.rs](../../runlimit/runlimit-postgres/src/lib.rs), line 508 |
 | L07 | Protected outcome-aware attempt runner | Protocol. Admit receipt → verify → claim under transaction → application work → finish native attempt in that transaction → acknowledge transaction → release typed output. Returned error phase does not itself drive this sequence; the runner does. | [batter-runlimit/attempts.rs](../../crates/batter-runlimit/src/attempts.rs), line 312 |
 

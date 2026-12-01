@@ -6,7 +6,9 @@
 //! pass under the combined role and still break a cleanup-only consumer.
 
 use super::policy::{Composition, PublicPolicy};
-use super::support::{Fixture, Result, quote, require, require_denied, require_within_policy};
+use super::support::{
+    Fixture, Result, limiter_schema, quote, require, require_denied, require_within_policy,
+};
 use batter::runlimit::grants::RunlimitOperation;
 use batter::runlimit::postgres::{PostgresGcraLimiter, PostgresLimiter};
 use sqlx::PgPool;
@@ -39,7 +41,7 @@ pub(crate) async fn exercise_cleanup_only(
                 family.label()
             ),
         )?;
-        let deleted = family.cleanup_expired(&pool).await?;
+        let deleted = family.cleanup_expired(&pool, quotas).await?;
         require!(
             deleted >= 1,
             &format!(
@@ -139,14 +141,16 @@ impl Family {
         }
     }
 
-    async fn cleanup_expired(self, pool: &PgPool) -> Result<u64> {
+    async fn cleanup_expired(self, pool: &PgPool, quotas: &str) -> Result<u64> {
         match self {
-            Self::FixedWindow => Ok(PostgresLimiter::new(pool.clone())
+            Self::FixedWindow => Ok(PostgresLimiter::new(pool.clone(), limiter_schema(quotas))
                 .cleanup_expired(16)
                 .await?),
-            Self::Gcra => Ok(PostgresGcraLimiter::new(pool.clone())
-                .cleanup_expired(16)
-                .await?),
+            Self::Gcra => Ok(
+                PostgresGcraLimiter::new(pool.clone(), limiter_schema(quotas))
+                    .cleanup_expired(16)
+                    .await?,
+            ),
         }
     }
 }

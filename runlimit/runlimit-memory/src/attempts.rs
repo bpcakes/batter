@@ -1,12 +1,12 @@
 //! Bounded process-local outcome-aware attempts. Dropped receipts expire as failures.
+//!
+//! Every lease rule is `runlimit_core::attempts::AttemptState`'s. This module
+//! owns only storage: the bounded map, receipt generations and the clock clamp.
 use crate::{Clock, SystemClock};
-use runlimit_core::{
-    Delay,
-    attempts::{
-        AttemptAdmission, AttemptCompletion, AttemptCompletionResult, AttemptDenial,
-        AttemptObservation, AttemptObserver, AttemptOutcome, AttemptPolicy, AttemptSubject,
-        observe_attempt_safely,
-    },
+use runlimit_core::attempts::{
+    AdmitEvaluation, AttemptAdmission, AttemptCompletionResult, AttemptDenial, AttemptObservation,
+    AttemptObserver, AttemptOutcome, AttemptPolicy, AttemptState, AttemptSubject,
+    CompleteEvaluation, UnleasedAttempt, observe_attempt_safely,
 };
 use std::{
     collections::BTreeMap,
@@ -17,12 +17,11 @@ use std::{
 use thiserror::Error;
 
 type Key = ([u8; 32], [u8; 32]);
+/// One retained subject. A lease's token is the generation of its receipt. A
+/// subject that becomes [`AttemptState::Clear`] is removed, not retained.
 struct Entry {
     policy: AttemptPolicy,
-    failures: u32,
-    last_failure: Duration,
-    retry_at: Duration,
-    lease: Option<(u64, Duration)>,
+    state: AttemptState<u64>,
 }
 #[derive(Default)]
 struct State {
@@ -30,6 +29,13 @@ struct State {
     generation: u64,
     now: Duration,
     cursor: Option<Key>,
+}
+impl State {
+    /// The evaluation instant for a clock sample. It never decreases.
+    fn advance(&mut self, sample: Duration) -> Duration {
+        self.now = self.now.max(sample);
+        self.now
+    }
 }
 
 /// A consuming reservation, bound to the creating store and exact policy key.
@@ -61,6 +67,11 @@ pub enum MemoryAttemptError {
     /// The process exhausted its unique receipt sequence.
     #[error("attempt receipt sequence exhausted")]
     SequenceExhausted,
+    /// The clock is within one lease of the end of representable time, so the
+    /// lease deadline of an otherwise admitted attempt cannot be held. Only an
+    /// injected clock reaches it; denials are still reported there.
+    #[error("attempt clock exhausted its representable range")]
+    ClockExhausted,
 }
 
 /// The only process-local completion failure: poisoned attempt state.
@@ -69,22 +80,72 @@ pub enum MemoryAttemptError {
 #[error("attempt state mutex poisoned")]
 pub struct MemoryAttemptCompletionError;
 
+/// Builds a [`MemoryAttemptLimiter`], with an injected clock when
+/// deterministic time is required.
+///
+/// Migration: `MemoryAttemptLimiter::with_clock(capacity, clock)` is now
+/// `MemoryAttemptLimiter::builder(capacity).with_clock(clock).build()`.
+///
+/// ```
+/// use std::{num::NonZeroUsize, time::Duration};
+///
+/// use runlimit_memory::{Clock, attempts::MemoryAttemptLimiter};
+///
+/// struct TestClock;
+/// impl Clock for TestClock {
+///     fn now(&self) -> Duration { Duration::ZERO }
+/// }
+///
+/// let limiter = MemoryAttemptLimiter::builder(NonZeroUsize::new(8).unwrap())
+///     .with_clock(TestClock)
+///     .build();
+/// # drop(limiter);
+/// ```
+#[must_use]
+pub struct MemoryAttemptLimiterBuilder<C = SystemClock> {
+    capacity: NonZeroUsize,
+    clock: C,
+}
+
 impl MemoryAttemptLimiter {
     /// Creates a hard-bounded limiter using monotonic system time.
     pub fn new(capacity: NonZeroUsize) -> Self {
-        Self::with_clock(capacity, SystemClock::new())
+        Self::builder(capacity).build()
+    }
+
+    /// Begins constructing a hard-bounded limiter for at most `capacity`
+    /// retained subjects. Use [`MemoryAttemptLimiterBuilder::with_clock`]
+    /// before [`MemoryAttemptLimiterBuilder::build`] for deterministic time.
+    pub fn builder(capacity: NonZeroUsize) -> MemoryAttemptLimiterBuilder {
+        MemoryAttemptLimiterBuilder {
+            capacity,
+            clock: SystemClock::new(),
+        }
     }
 }
-impl<C: Clock> MemoryAttemptLimiter<C> {
-    /// Creates a limiter with an injected monotonic clock.
-    pub fn with_clock(capacity: NonZeroUsize, clock: C) -> Self {
-        Self {
-            state: Arc::default(),
+
+impl<C: Clock> MemoryAttemptLimiterBuilder<C> {
+    /// Replaces the clock. A sample earlier than one already seen is read as
+    /// that one.
+    pub fn with_clock<D: Clock>(self, clock: D) -> MemoryAttemptLimiterBuilder<D> {
+        MemoryAttemptLimiterBuilder {
+            capacity: self.capacity,
             clock,
-            capacity,
+        }
+    }
+
+    /// Builds the limiter with no retained subjects.
+    pub fn build(self) -> MemoryAttemptLimiter<C> {
+        MemoryAttemptLimiter {
+            state: Arc::default(),
+            clock: self.clock,
+            capacity: self.capacity,
             observer: None,
         }
     }
+}
+
+impl<C: Clock> MemoryAttemptLimiter<C> {
     /// Installs a panic-isolated observer.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn AttemptObserver>) -> Self {
@@ -99,52 +160,71 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
     /// Reserves exactly one attempt. Expired reservations count as failures.
     ///
     /// # Errors
-    /// Returns an error on poisoned state or exhausted receipt sequence.
+    /// Returns an error on poisoned state, an exhausted receipt sequence, or a
+    /// clock too close to the end of representable time to hold a lease.
     pub fn admit(
         &self,
         subject: AttemptSubject<'_>,
     ) -> Result<AttemptAdmission<MemoryAttemptReceipt>, MemoryAttemptError> {
         let policy = subject.policy();
-        let key = (
-            policy.fingerprint().into_bytes(),
-            subject.into_unbound_subject_key().into_bytes(),
-        );
+        let key = {
+            let key = subject.counter_key();
+            (key.fingerprint().into_bytes(), key.subject().into_bytes())
+        };
         let mut state = self
             .state
             .lock()
             .map_err(|_| MemoryAttemptError::Poisoned)?;
-        state.now = state.now.max(self.clock.now());
-        let now = state.now;
+        let now = state.advance(self.clock.now());
         cleanup(&mut state, now);
-        let denial = if let Some(entry) = state.entries.get_mut(&key) {
-            reconcile(entry, now);
-            deny(entry, now)
-        } else if state.entries.len() >= self.capacity.get() {
-            Some(AttemptDenial::StorageCapacity)
+        let full = state.entries.len() >= self.capacity.get();
+        let stored = state.entries.get_mut(&key);
+        let evaluated = if stored.is_none() && full {
+            Err(AttemptDenial::StorageCapacity)
         } else {
-            None
+            // A subject without an entry is `Clear`.
+            let evaluation = match &stored {
+                Some(entry) => entry.state.admit(&entry.policy, now),
+                None => AttemptState::Clear.admit(policy, now),
+            };
+            match evaluation {
+                AdmitEvaluation::Grant(pending) => Ok(pending),
+                AdmitEvaluation::Denied(denied) => {
+                    let denial = denied.denial().into();
+                    // The denial's own held state is what the entry retains.
+                    if let Some(entry) = stored {
+                        entry.state = denied.held().into();
+                    }
+                    Err(denial)
+                }
+                AdmitEvaluation::DeadlineOverflow(unleased) => {
+                    retain(&mut state.entries, &key, unleased);
+                    return Err(MemoryAttemptError::ClockExhausted);
+                }
+            }
         };
-        if let Some(denial) = denial {
-            drop(state);
-            self.observe(AttemptObservation::Denied(denial));
-            return Ok(AttemptAdmission::Denied(denial));
-        }
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .ok_or(MemoryAttemptError::SequenceExhausted)?;
-        let generation = state.generation;
-        let entry = state.entries.entry(key).or_insert_with(|| Entry {
-            policy: policy.clone(),
-            failures: 0,
-            last_failure: now,
-            retry_at: now,
-            lease: None,
-        });
-        entry.lease = Some((
-            generation,
-            now.saturating_add(entry.policy.lease().duration()),
-        ));
+        let pending = match evaluated {
+            Ok(pending) => pending,
+            Err(denial) => {
+                drop(state);
+                self.observe(AttemptObservation::Denied(denial));
+                return Ok(AttemptAdmission::Denied(denial));
+            }
+        };
+        let Some(generation) = state.generation.checked_add(1) else {
+            retain(&mut state.entries, &key, pending.replaces());
+            return Err(MemoryAttemptError::SequenceExhausted);
+        };
+        state.generation = generation;
+        let leased = AttemptState::Leased(pending.issue(generation));
+        state
+            .entries
+            .entry(key)
+            .and_modify(|entry| entry.state = leased)
+            .or_insert_with(|| Entry {
+                policy: policy.clone(),
+                state: leased,
+            });
         drop(state);
         self.observe(AttemptObservation::Admitted);
         Ok(AttemptAdmission::Admitted(MemoryAttemptReceipt {
@@ -153,7 +233,9 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
             generation,
         }))
     }
-    /// Completes a reservation once. Stale receipts never mutate current state.
+    /// Completes a reservation once. A stale receipt never applies its outcome.
+    /// A receipt presented after its lease expired is stale: the expiry has
+    /// already counted as a failure at the lease deadline.
     ///
     /// # Errors
     /// Returns [`MemoryAttemptCompletionError`] when the state mutex is poisoned.
@@ -163,35 +245,43 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
         receipt: MemoryAttemptReceipt,
         outcome: AttemptOutcome,
     ) -> Result<AttemptCompletionResult, MemoryAttemptCompletionError> {
-        let mut state = self
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| MemoryAttemptCompletionError)?;
-        state.now = state.now.max(self.clock.now());
-        let now = state.now;
-        let valid_store = Weak::ptr_eq(&receipt.store, &Arc::downgrade(&self.state));
+        let state = &mut *guard;
+        let now = state.advance(self.clock.now());
+        // A receipt from another store names no reservation here, whatever
+        // generation it carries.
+        let same_store = Weak::ptr_eq(&receipt.store, &Arc::downgrade(&self.state));
         let result = match state.entries.get_mut(&receipt.key) {
-            Some(entry)
-                if valid_store
-                    && entry.lease.is_some_and(|(generation, until)| {
-                        generation == receipt.generation && now < until
-                    }) =>
-            {
-                entry.lease = None;
-                let (failures, delay) = if outcome == AttemptOutcome::Success {
-                    (0, Duration::ZERO)
-                } else {
-                    fail(entry, now);
-                    (entry.failures, entry.policy.delay(entry.failures))
+            Some(entry) if same_store => {
+                let evaluation =
+                    entry
+                        .state
+                        .complete(&entry.policy, now, &receipt.generation, outcome);
+                // The state stored and the result reported both come from this
+                // one evaluation.
+                let next = match evaluation {
+                    CompleteEvaluation::Applied(applied) => applied.released().into(),
+                    CompleteEvaluation::Stale { settled } => settled,
                 };
-                if outcome == AttemptOutcome::Success {
-                    state.entries.remove(&receipt.key);
+                match next {
+                    AttemptState::Clear => {
+                        state.entries.remove(&receipt.key);
+                    }
+                    AttemptState::Leased(_) | AttemptState::Failed(_) => entry.state = next,
                 }
-                AttemptCompletionResult::Applied(completion(outcome, failures, delay))
+                match evaluation {
+                    CompleteEvaluation::Applied(applied) => {
+                        AttemptCompletionResult::Applied(applied.completion())
+                    }
+                    CompleteEvaluation::Stale { .. } => AttemptCompletionResult::Stale,
+                }
             }
-            _ => AttemptCompletionResult::Stale,
+            Some(_) | None => AttemptCompletionResult::Stale,
         };
-        drop(state);
+        drop(guard);
         self.observe(match result {
             AttemptCompletionResult::Applied(completion) => {
                 AttemptObservation::Completed(completion)
@@ -201,46 +291,27 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
         Ok(result)
     }
 }
-fn completion(outcome: AttemptOutcome, failures: u32, delay: Duration) -> AttemptCompletion {
-    AttemptCompletion::new(outcome, failures, Delay::new(delay))
-        .expect("policy transition produces consistent completion metadata")
-}
-fn fail(entry: &mut Entry, now: Duration) {
-    entry.failures = entry.failures.saturating_add(1);
-    entry.last_failure = now;
-    entry.retry_at = now.saturating_add(entry.policy.delay(entry.failures));
-}
-fn reconcile(entry: &mut Entry, now: Duration) {
-    if let Some((_, until)) = entry.lease
-        && now >= until
-    {
-        entry.lease = None;
-        fail(entry, until);
+/// Retains the state of a subject whose reservation could not be made, as
+/// every other evaluation retains its own. A `Clear` subject is removed.
+fn retain(entries: &mut BTreeMap<Key, Entry>, key: &Key, unleased: UnleasedAttempt) {
+    match unleased {
+        UnleasedAttempt::Clear => {
+            entries.remove(key);
+        }
+        UnleasedAttempt::Failed(failed) => {
+            if let Some(entry) = entries.get_mut(key) {
+                entry.state = AttemptState::Failed(failed);
+            }
+        }
     }
-    if entry.lease.is_none()
-        && now
-            >= entry
-                .last_failure
-                .saturating_add(entry.policy.quiet_period().duration())
-    {
-        entry.failures = 0;
-        entry.retry_at = now;
-    }
-}
-fn deny(entry: &Entry, now: Duration) -> Option<AttemptDenial> {
-    if let Some((_, until)) = entry.lease {
-        return Some(AttemptDenial::Busy {
-            retry_after: Delay::new(until.saturating_sub(now)),
-        });
-    }
-    (now < entry.retry_at).then(|| AttemptDenial::Backoff {
-        retry_after: Delay::new(entry.retry_at.saturating_sub(now)),
-    })
 }
 /// Keys one admission's cleanup examines, and the size of its stack scratch.
 const CLEANUP_SCAN: usize = 16;
-/// Reclaims quiet-expired entries among the next keys after the cursor. The
-/// cursor rests on the last examined key, or wraps when nothing follows it.
+/// Settles the next keys after the cursor and reclaims those that reach
+/// [`AttemptState::Clear`]: no live lease and a full quiet period since the
+/// last failure. A retained entry keeps its settled state, so an expired lease
+/// is stored as its failure. The cursor rests on the last examined key, or
+/// wraps when nothing follows it.
 fn cleanup(state: &mut State, now: Duration) {
     use std::ops::Bound::{Excluded, Unbounded};
     let mut scratch = [([0; 32], [0; 32]); CLEANUP_SCAN];
@@ -256,11 +327,15 @@ fn cleanup(state: &mut State, now: Duration) {
     let keys = &scratch[..scanned];
     state.cursor = keys.last().copied();
     for key in keys {
-        if state.entries.get(key).is_some_and(|entry| {
-            let origin = entry.lease.map_or(entry.last_failure, |(_, until)| until);
-            now >= origin.saturating_add(entry.policy.quiet_period().duration())
-        }) {
+        let Some(entry) = state.entries.get_mut(key) else {
+            continue;
+        };
+        entry.state = entry.state.settle(&entry.policy, now);
+        if matches!(entry.state, AttemptState::Clear) {
             state.entries.remove(key);
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -8,12 +8,12 @@ use runlimit_core::{
 };
 use runlimit_memory::{
     Clock,
-    attempts::{MemoryAttemptLimiter, MemoryAttemptReceipt},
+    attempts::{MemoryAttemptError, MemoryAttemptLimiter, MemoryAttemptReceipt},
 };
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -55,7 +55,9 @@ fn receipt(value: AttemptAdmission<MemoryAttemptReceipt>) -> MemoryAttemptReceip
 #[test]
 fn failure_delays_escalate_cap_and_success_resets() {
     let clock = TestClock::default();
-    let store = MemoryAttemptLimiter::with_clock(NonZeroUsize::new(2).unwrap(), clock.clone());
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(2).unwrap())
+        .with_clock(clock.clone())
+        .build();
     let policy = policy();
     let hasher = KeyHasher::new([7; 32]).unwrap();
     let subject = hasher.hash_attempt_for(&policy, b"user");
@@ -93,8 +95,12 @@ fn failure_delays_escalate_cap_and_success_resets() {
 #[test]
 fn stale_receipts_cannot_reset_new_failure_state_or_other_stores() {
     let clock = TestClock::default();
-    let store = MemoryAttemptLimiter::with_clock(NonZeroUsize::new(1).unwrap(), clock.clone());
-    let other = MemoryAttemptLimiter::with_clock(NonZeroUsize::new(1).unwrap(), clock.clone());
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+        .with_clock(clock.clone())
+        .build();
+    let other = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+        .with_clock(clock.clone())
+        .build();
     let policy = policy();
     let hasher = KeyHasher::new([7; 32]).unwrap();
     let subject = hasher.hash_attempt_for(&policy, b"user");
@@ -121,9 +127,91 @@ fn stale_receipts_cannot_reset_new_failure_state_or_other_stores() {
 }
 
 #[test]
+fn a_receipt_that_outlives_its_removed_subject_cannot_complete_a_later_lease() {
+    let clock = TestClock::default();
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+        .with_clock(clock.clone())
+        .build();
+    let policy = policy();
+    let hasher = KeyHasher::new([7; 32]).unwrap();
+    let subject = hasher.hash_attempt_for(&policy, b"user");
+    let first = receipt(store.admit(subject).unwrap());
+    // The first lease expires at 20 and its failure clears at 120, so this
+    // admission's cleanup removes the subject before storing it again.
+    clock.set(120);
+    let second = receipt(store.admit(subject).unwrap());
+    // A success removes the subject a second time.
+    assert!(matches!(
+        store.complete(second, AttemptOutcome::Success).unwrap(),
+        AttemptCompletionResult::Applied(done) if done.consecutive_failures() == 0
+    ));
+    let third = receipt(store.admit(subject).unwrap());
+    // A sequence restarting with the stored subject would number these leases
+    // alike and let the first receipt clear the third.
+    assert_eq!(
+        store.complete(first, AttemptOutcome::Success).unwrap(),
+        AttemptCompletionResult::Stale
+    );
+    assert!(matches!(
+        store.admit(subject).unwrap(),
+        AttemptAdmission::Denied(AttemptDenial::Busy { .. })
+    ));
+    assert!(matches!(
+        store.complete(third, AttemptOutcome::Failure).unwrap(),
+        AttemptCompletionResult::Applied(done) if done.consecutive_failures() == 1
+    ));
+}
+
+/// A lease is granted whole or not at all, and one that ends exactly at the
+/// end of representable time still expires there.
+#[test]
+fn a_lease_deadline_past_representable_time_is_refused_and_a_held_lease_still_expires() {
+    #[derive(Clone)]
+    struct Late(Arc<Mutex<Duration>>);
+    impl Clock for Late {
+        fn now(&self) -> Duration {
+            *self.0.lock().unwrap()
+        }
+    }
+    let end = Duration::MAX;
+    let clock = Late(Arc::new(Mutex::new(
+        end.saturating_sub(Duration::from_millis(20)),
+    )));
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+        .with_clock(clock.clone())
+        .build();
+    let policy = policy();
+    let hasher = KeyHasher::new([7; 32]).unwrap();
+    let subject = hasher.hash_attempt_for(&policy, b"user");
+    // The 20 ms lease ends at the last instant, which is still representable.
+    let first = receipt(store.admit(subject).unwrap());
+    *clock.0.lock().unwrap() = end.saturating_sub(Duration::from_millis(1));
+    assert!(matches!(
+        store.admit(subject).unwrap(),
+        AttemptAdmission::Denied(AttemptDenial::Busy { retry_after })
+            if retry_after.duration() == Duration::from_millis(1)
+    ));
+    // At its deadline the lease has expired, so its receipt is stale. No new
+    // lease fits after that instant, and none is granted.
+    *clock.0.lock().unwrap() = end;
+    for _ in 0..2 {
+        assert!(matches!(
+            store.admit(subject),
+            Err(MemoryAttemptError::ClockExhausted)
+        ));
+    }
+    assert_eq!(
+        store.complete(first, AttemptOutcome::Success).unwrap(),
+        AttemptCompletionResult::Stale
+    );
+}
+
+#[test]
 fn bounded_storage_reclaims_quiet_subjects_and_never_evicts_live_lease() {
     let clock = TestClock::default();
-    let store = MemoryAttemptLimiter::with_clock(NonZeroUsize::new(1).unwrap(), clock.clone());
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+        .with_clock(clock.clone())
+        .build();
     let policy = policy();
     let hasher = KeyHasher::new([7; 32]).unwrap();
     let first = hasher.hash_attempt_for(&policy, b"first");
@@ -151,7 +239,9 @@ fn bounded_storage_reclaims_quiet_subjects_and_never_evicts_live_lease() {
 #[test]
 fn quiet_period_resets_failures_and_abandonment_counts() {
     let clock = TestClock::default();
-    let store = MemoryAttemptLimiter::with_clock(NonZeroUsize::new(1).unwrap(), clock.clone());
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+        .with_clock(clock.clone())
+        .build();
     let policy = policy();
     let hasher = KeyHasher::new([7; 32]).unwrap();
     let subject = hasher.hash_attempt_for(&policy, b"user");
@@ -202,7 +292,9 @@ fn policy_validates_relations_fingerprints_all_parameters_and_bounds_overflow() 
 fn backwards_clock_does_not_shorten_delay_or_clear_active_lease() {
     let clock = TestClock::default();
     clock.set(100);
-    let store = MemoryAttemptLimiter::with_clock(NonZeroUsize::new(1).unwrap(), clock.clone());
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+        .with_clock(clock.clone())
+        .build();
     let policy = policy();
     let hasher = KeyHasher::new([7; 32]).unwrap();
     let subject = hasher.hash_attempt_for(&policy, b"user");
@@ -227,7 +319,9 @@ fn backwards_clock_does_not_shorten_delay_or_clear_active_lease() {
 #[test]
 fn quiet_expiry_never_evicts_a_longer_active_lease() {
     let clock = TestClock::default();
-    let store = MemoryAttemptLimiter::with_clock(NonZeroUsize::new(1).unwrap(), clock.clone());
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+        .with_clock(clock.clone())
+        .build();
     let policy = AttemptPolicy::new(
         PolicyId::new("auth").unwrap(),
         ScopeId::new("identifier").unwrap(),
@@ -270,10 +364,9 @@ fn completion_error_can_only_report_poisoned_state() {
         }
     }
     let panic_clock = Arc::new(AtomicBool::new(false));
-    let store = MemoryAttemptLimiter::with_clock(
-        NonZeroUsize::new(1).unwrap(),
-        PanickingClock(panic_clock.clone()),
-    );
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+        .with_clock(PanickingClock(panic_clock.clone()))
+        .build();
     let policy = policy();
     let h = KeyHasher::new([7; 32]).unwrap();
     let subject = h.hash_attempt_for(&policy, b"user");
@@ -290,7 +383,9 @@ fn cleanup_examines_sixteen_keys_per_admission_then_resumes_and_wraps() {
     // A 2000 ms lease keeps held reservations live for the whole test, while a
     // completed failure becomes reclaimable 1000 ms after it is recorded.
     let clock = TestClock::default();
-    let store = MemoryAttemptLimiter::with_clock(NonZeroUsize::new(20).unwrap(), clock.clone());
+    let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(20).unwrap())
+        .with_clock(clock.clone())
+        .build();
     let policy = AttemptPolicy::new(
         PolicyId::new("auth").unwrap(),
         ScopeId::new("identifier").unwrap(),
