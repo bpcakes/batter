@@ -25,6 +25,9 @@ Keep Testcontainers and `astral-tokio-tar` absent from the dependency graph.
 The private Docker handle releases a runtime-owned cleanup task on drop; explicit
 test removal awaits its result. Runtime death cannot prove remote cleanup. The
 existing optional CLI reaper retains process-exit ownership of shared containers.
+Only a process-owned container holds a sealed migrated template. Keep every
+test database independently writable and disposable. External admin URLs run
+the bundle in each tracked database and leave no persistent template.
 
 ## Common commands
 From the root: `cargo test -p runledger-test-support --locked` and

@@ -1,9 +1,14 @@
-use super::{client::Client, fixture::Fixture};
+use super::{client::Client, fixture::Fixture, resource::wait_on_test_clock};
 use crate::capture::Capture;
 use crate::http_graceful;
 use std::time::Duration;
 
-pub async fn exercise(case: &str, fixture: &Fixture, capture: &Capture) {
+pub async fn exercise(
+    case: &str,
+    fixture: &Fixture,
+    capture: &Capture,
+    deadline: tokio::time::Instant,
+) {
     let mut client = Client::connect(fixture.address, fixture.events.clone()).await;
     match case {
         "slow_failure" => {
@@ -11,16 +16,16 @@ pub async fn exercise(case: &str, fixture: &Fixture, capture: &Capture) {
             client.headers(200).await;
             let _drop =
                 super::resource::DropEvent(fixture.events.clone(), "exercise-resource-drop");
-            std::future::pending::<()>().await;
+            wait_on_test_clock(deadline, std::future::pending::<()>()).await;
         }
         "missing_exercise_event" | "missing_wire_marker" => {
             client.get("/fast").await;
             client.headers(200).await;
             client.through(b"\r\n\r\nok").await;
             if case == "missing_wire_marker" {
-                client.through(b"never-on-wire").await;
+                wait_on_test_clock(deadline, client.through(b"never-on-wire")).await;
             } else {
-                fixture.events.wait("never-exercised").await;
+                wait_on_test_clock(deadline, fixture.events.wait("never-exercised")).await;
             }
         }
         "dual_failure" => {

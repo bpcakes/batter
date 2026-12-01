@@ -34,17 +34,7 @@ async fn busy_writer_refuses_metadata_drop_and_later_recovery_succeeds() {
         let history = sqlx_history(&harness.pool).await;
         let writer = hold_writer_lock(&harness.pool).await;
         let database = profiled_database(&harness.pool).await;
-        // Every NOWAIT attempt is refused while this writer outlasts the
-        // documented five-second retry budget.
-        let started = std::time::Instant::now();
-        let error = tokio::time::timeout(Duration::from_secs(15), run(&database, prepare))
-            .await
-            .expect("bounded table lock refusal")
-            .expect_err("writer keeps invalid object intact");
-        assert!(
-            started.elapsed() >= Duration::from_secs(4),
-            "refused attempts are retried for the budget, not abandoned at once"
-        );
+        let error = exhaust_repair_budget(&database, &harness.pool, prepare).await;
         let SchemaCompatibilityError::Query(cause) = execution(&error).cause() else {
             panic!("native lock refusal")
         };
@@ -62,6 +52,67 @@ async fn busy_writer_refuses_metadata_drop_and_later_recovery_succeeds() {
         database.pool().close().await;
         harness.teardown().await;
     }
+}
+
+async fn exhaust_repair_budget(
+    database: &RunledgerDatabase,
+    admin: &PgPool,
+    prepare: bool,
+) -> SchemaCompatibilityError {
+    // Both entrypoints use this single-connection pool. Observe the actual
+    // rollbacks from a different session while the writer still owns its lock.
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(database.pool())
+        .await
+        .expect("repair backend");
+    let started = tokio::time::Instant::now();
+    let mut repair = std::pin::pin!(run(database, prepare));
+    tokio::time::timeout_at(started + Duration::from_secs(15), async {
+        tokio::select! {
+            result = &mut repair => panic!("repair returned before its late retry: {result:?}"),
+            () = async {
+                let first = next_repair_rollback(admin, pid, None).await;
+                advance_to(started + Duration::from_secs(4)).await;
+                // A rollback already in flight at the jump can satisfy the
+                // first observation. The next one requires a new attempt.
+                let second = next_repair_rollback(admin, pid, Some(first)).await;
+                next_repair_rollback(admin, pid, Some(second)).await;
+            } => {}
+        }
+        advance_to(started + Duration::from_secs(5)).await;
+        repair.await
+    })
+    .await
+    .expect("bounded table lock refusal")
+    .expect_err("writer keeps invalid object intact")
+}
+
+async fn next_repair_rollback(
+    admin: &PgPool,
+    pid: i32,
+    previous: Option<chrono::DateTime<chrono::Utc>>,
+) -> chrono::DateTime<chrono::Utc> {
+    loop {
+        let observed = sqlx::query_scalar(
+            "SELECT query_start FROM pg_stat_activity WHERE pid = $1 AND state = 'idle'
+             AND query IN ('ROLLBACK', 'ROLLBACK;') AND query_start IS DISTINCT FROM $2",
+        )
+        .bind(pid)
+        .bind(previous)
+        .fetch_optional(admin)
+        .await
+        .expect("observe repair rollback");
+        if let Some(at) = observed {
+            return at;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn advance_to(deadline: tokio::time::Instant) {
+    tokio::time::pause();
+    tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+    tokio::time::resume();
 }
 
 #[tokio::test]

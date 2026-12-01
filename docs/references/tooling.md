@@ -6,6 +6,15 @@ These source checks support current contracts. Each record names the
 version and date actually inspected; it is not a new dependency audit.
 Re-check the resolved dependency before changing an integration.
 
+## Cargo test target selection, 2026-12-01
+
+Cargo 1.100.0 reports the target kind, name, test profile and executable path
+for fresh and newly built artifacts. The local matrix reads these fields from
+the original `cargo test --no-run` build and passes the selected targets back
+to Cargo. Cargo sets the package working directory for unit and integration
+tests. [Artifact messages](https://doc.rust-lang.org/cargo/reference/external-tools.html#artifact-messages)
+and [cargo test](https://doc.rust-lang.org/cargo/commands/cargo-test.html#target-selection).
+
 ## Cargo test artifacts and profiles, 2026-09-24
 
 - The [Cargo build-cache reference](https://doc.rust-lang.org/cargo/reference/build-cache.html)
