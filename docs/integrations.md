@@ -504,11 +504,12 @@ as built: one whose arguments were taken through `sqlx::Execute` is refused as
 simple protocol. Pass an ordinary query or DML statement, not `BEGIN`,
 `START TRANSACTION`, `CALL` or `DO`, whose transaction effects the read cannot
 observe. Keep the type metadata of bound values trusted (type names, a
-deserialized `PgTypeInfo`, a custom `Encode::produces`): SQLx 0.9 interpolates
-array element type names unescaped into the catalog lookups it runs as simple
-queries before Parse, so a crafted name can add commands on the decision
-connection. A text without a
-command returns `PgDecisionError::NoCommand`, never an empty result. Treat an
+deserialized `PgTypeInfo`, a custom `Encode::produces`). SQLx 0.9 interpolates
+array element type names unescaped into the lookups by name it runs as simple
+queries, before Parse for an argument's own type and between Parse and Bind for
+types nested in composite or array arguments. A crafted name can therefore add
+commands on the decision connection. A text without a command returns
+`PgDecisionError::NoCommand`, never an empty result. Treat an
 interruption at `PgDecisionStage::Statement` as an unknown outcome. The read is
 one statement, not a transaction, lock or fence: the application still owns the
 protocol that keeps its effect correct when the state changes after the read.

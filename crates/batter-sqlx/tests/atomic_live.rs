@@ -11,6 +11,8 @@ mod decision_objects;
 mod decision_read;
 #[path = "atomic_live/decision_table.rs"]
 mod decision_table;
+#[path = "atomic_live/decision_types.rs"]
+mod decision_types;
 #[path = "atomic_live/fail_fast.rs"]
 mod fail_fast;
 #[path = "atomic_live/fail_fast_context.rs"]

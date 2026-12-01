@@ -739,7 +739,8 @@ def declared_features(metadata: dict) -> None:
 # sqlx-postgres, and must select SQLx's own `macros` feature, which turns
 # `offline` on for every driver a build selects through sqlx. Any other direct
 # internal SQLx dependency, or `offline` on those two crates alone, breaks a
-# consumer's other drivers inside the driver crate.
+# consumer's other drivers inside the driver crate. The two edges must also
+# resolve to the single copy of each crate that sqlx itself uses.
 SQLX_INTERNAL_CRATES = {"sqlx-core", "sqlx-macros", "sqlx-macros-core", "sqlx-mysql",
                         "sqlx-postgres", "sqlx-sqlite"}
 SQLX_SHAPE_CRATES = {"sqlx-core", "sqlx-postgres"}
@@ -762,6 +763,30 @@ def declared_sqlx_offline(metadata: dict) -> None:
     if len(sqlx) != 1 or "macros" not in sqlx[0]["features"]:
         raise RuntimeError("batter-sqlx must select sqlx's macros feature, which turns on "
                            "offline for every driver a build selects")
+
+
+def resolved_sqlx_shape(metadata: dict) -> None:
+    """Require the offline edges to resolve to the copies sqlx itself uses.
+
+    The two edges carry their own version requirement outside the workspace
+    table. A SQLx bump that missed them would resolve a second copy; `offline`
+    would then shape a trait the decision read does not implement, and only
+    sqlx's `macros` feature would still keep the build compiling.
+    """
+    packages = {package["id"]: package for package in metadata["packages"]}
+    resolved = [packages[node["id"]] for node in metadata["resolve"]["nodes"]]
+    versions = {
+        name: sorted({package["version"] for package in resolved if package["name"] == name})
+        for name in ("sqlx", *sorted(SQLX_SHAPE_CRATES))
+    }
+    for name, found in versions.items():
+        if len(found) != 1:
+            raise RuntimeError(f"expected exactly one resolved {name} version, observed {found}")
+    drift = sorted(f"{name} {versions[name][0]}" for name in SQLX_SHAPE_CRATES
+                   if versions[name] != versions["sqlx"])
+    if drift:
+        raise RuntimeError(f"the offline edges must resolve at sqlx {versions['sqlx'][0]}, "
+                           f"observed {drift}")
 
 
 def internal_batter_crate_roots(metadata: dict) -> tuple[str, ...]:
@@ -831,6 +856,7 @@ def main() -> int:
     target = consumer_target(baseline, rustc_info)
     declared_features(baseline)
     declared_sqlx_offline(baseline)
+    resolved_sqlx_shape(baseline)
     internal_roots = internal_batter_crate_roots(baseline)
     check_facade_import_detector(internal_roots)
     check_facade_example_imports(internal_roots)

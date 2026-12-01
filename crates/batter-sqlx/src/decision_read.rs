@@ -61,12 +61,18 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   savepoint or validation statement. Acquisition (the pool's reset and
 ///   profile checks, SQLx's idle-connection ping when enabled) and SQLx's own
 ///   preparation of the statement precede it. On a new connection that
-///   preparation runs catalog lookups of its own for custom types SQLx has not
-///   cached: before Parse, for argument types declared by name, built from the
-///   type metadata the arguments carry (what that metadata may contain is the
-///   caller's obligation below); between Parse and Bind, by OID, for the
-///   parameter and result types PostgreSQL describes. Those later lookups are
-///   simple queries, which would destroy an unnamed statement.
+///   preparation runs catalog lookups of its own, as simple queries, for
+///   custom types SQLx has not cached:
+///   - before Parse, by name, for the arguments' own types;
+///   - between Parse and Bind, by OID, for the parameter and result types
+///     PostgreSQL describes;
+///   - between Parse and Bind, on every execution, by name, for types nested
+///     in composite or array arguments.
+///
+///   The lookups by name are built from the type metadata the arguments carry
+///   (what that metadata may contain is the caller's obligation below). A
+///   simple query between Parse and Bind would destroy an unnamed statement,
+///   so the read always names its statement.
 /// - **Retirement, with no await after the result.** In the poll that observes
 ///   the statement's result, the connection is detached from the pool and
 ///   dropped, and the result is returned. The connection never returns to the
@@ -84,17 +90,19 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 /// What rests on the caller, on PostgreSQL and on SQLx:
 ///
 /// - **Trusted type metadata.** SQLx 0.9 interpolates an array element type
-///   name, unescaped, into the catalog lookup it runs before Parse for an
-///   argument type it has not cached, and sends that lookup as a simple query,
-///   whose text may hold several commands. A name need not be a source
-///   constant: a deserialized `PgTypeInfo` or one a custom `Encode::produces`
-///   returns is a runtime value. A name containing a quote therefore changes
-///   that lookup's SQL and can add commands that run, and commit, on the
-///   decision connection before the decision statement. The read cannot
-///   inspect argument types, so the type metadata the query's arguments carry
-///   must be trusted application constants, never built from untrusted input.
-///   The defect is SQLx's; the one-command bound covers the decision
-///   statement.
+///   name, unescaped, into its lookups by name, which it sends as simple
+///   queries whose text may hold several commands: before Parse for an
+///   argument's own type, and between Parse and Bind for a type nested in a
+///   composite or array argument. A name need not be a source constant: a
+///   deserialized `PgTypeInfo` or one a custom `Encode::produces` returns is a
+///   runtime value. A name containing a quote therefore changes that lookup's
+///   SQL. A legitimate one breaks the lookup, and a crafted one can add
+///   commands that run, and commit, on the decision connection before the
+///   decision statement executes. The read cannot inspect argument types, so
+///   the type metadata the query's arguments carry must be trusted application
+///   constants, never built from untrusted input. The defect is SQLx's; the
+///   one-command bound covers the decision statement, and SQLx's lookups stay
+///   SQLx's own statements.
 /// - **The command's own transaction semantics.** An ordinary query or DML
 ///   statement runs in its own implicit transaction, which closes at the
 ///   statement's `Sync` before the server waits for another message, so a

@@ -201,5 +201,34 @@ class SqlxOfflineTests(unittest.TestCase):
         facade.declared_sqlx_offline(metadata)
 
 
+class SqlxResolvedShapeTests(unittest.TestCase):
+    @staticmethod
+    def graph(*packages):
+        listed = [{"id": f"{name} {version}", "name": name, "version": version}
+                  for name, version in packages]
+        return {"packages": listed, "resolve": {"nodes": [{"id": package["id"]} for package in listed]}}
+
+    def test_one_copy_of_each_at_the_sqlx_version_passes(self):
+        facade.resolved_sqlx_shape(self.graph(
+            ("sqlx", "0.9.0"), ("sqlx-core", "0.9.0"), ("sqlx-postgres", "0.9.0")))
+
+    def test_a_second_copy_of_an_edge_crate_is_rejected(self):
+        for name in ("sqlx-core", "sqlx-postgres"):
+            others = [(other, "0.10.0") for other in ("sqlx-core", "sqlx-postgres") if other != name]
+            graph = self.graph(("sqlx", "0.10.0"), (name, "0.10.0"), (name, "0.9.3"), *others)
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, f"one resolved {name}"):
+                facade.resolved_sqlx_shape(graph)
+
+    def test_an_edge_crate_at_another_version_than_sqlx_is_rejected(self):
+        graph = self.graph(("sqlx", "0.10.0"), ("sqlx-core", "0.10.0"), ("sqlx-postgres", "0.9.3"))
+        with self.assertRaisesRegex(RuntimeError, "sqlx-postgres 0.9.3"):
+            facade.resolved_sqlx_shape(graph)
+
+    def test_the_workspace_graph_resolves_one_copy_at_the_sqlx_version(self):
+        metadata = json.loads(facade.execute(
+            ["cargo", "metadata", "--format-version", "1", "--locked"], facade.ROOT))
+        facade.resolved_sqlx_shape(metadata)
+
+
 if __name__ == "__main__":
     unittest.main()

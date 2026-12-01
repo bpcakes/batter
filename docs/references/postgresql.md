@@ -33,7 +33,21 @@ documentation before adding `PgDecisionRead`:
   ignores EmptyQueryResponse (`executor.rs:315-327`), so a text without a
   command would otherwise end with an empty result. Lookups of uncached
   argument types declared by name precede Parse (`resolve_types`,
-  `executor.rs:42`). `sqlx-core/src/pool/connection.rs`:
+  `executor.rs:42`). After `get_or_prepare` and before Bind, on every
+  execution, `run` calls `apply_patches` (`executor.rs:230-249`), which calls
+  `resolve_types` on the argument buffer's hole types (`arguments.rs:105-132`).
+  Holes are types without a static OID nested in an argument: each field of a
+  composite that `PgRecordEncoder::encode` writes (`types/record.rs:42-48`,
+  used by derived composites) and the elements `PgBindIter` writes
+  (`bind_iter.rs:89-102`), which encodes every `&[T]`, `Vec<T>` and `[T; N]`
+  argument (`types/array.rs:153-167`). Those lookups by name therefore run as
+  simple queries between Parse and Bind too. The live case
+  `decision_read_resolves_types_nested_in_arguments_between_parse_and_bind`
+  shows it on PostgreSQL 18.7 with an enum field of a composite argument,
+  declared by its qualified name, which the composite's own lookup caches only
+  under unqualified names. Plain SQLx with `persistent(false)` fails with
+  SQLSTATE 26000, and the decision read's named statement succeeds.
+  `sqlx-core/src/pool/connection.rs`:
   `PoolConnection::detach` releases pool accounting synchronously, and dropping
   the raw connection closes its socket without Terminate. Pool return runs
   `after_release`, then `ping` (a lone Sync), which does not end a transaction
@@ -93,25 +107,30 @@ documentation before adding `PgDecisionRead`:
   connection describes its own statement. `resolve.rs:166-169` formats a
   declared array element type name into `E'...'` without `escape_default`
   (unchanged in 0.9.1) and runs the lookup through `raw_sql`, one simple
-  `Query` message, before the decision's Parse (`resolve_types`,
-  `executor.rs:42`). The name need not be a source constant: with the `offline`
-  feature `PgTypeInfo` and `PgArrayOf` deserialize from owned strings
-  (`type_info.rs:43`, `:189`; sqlx-core `ext/ustr.rs:101`), and
+  `Query` message. `resolve_types` does this before the decision's Parse for
+  an argument's own type (`executor.rs:42`) and between Parse and Bind for a
+  nested hole type (`arguments.rs:105-132`). The name need not be a source
+  constant: with the `offline` feature `PgTypeInfo` and `PgArrayOf`
+  deserialize from owned strings (`type_info.rs:43`, `:189`; sqlx-core
+  `ext/ustr.rs:101`), and
   `Encode::produces` supplies per-value metadata (`arguments.rs:83`). A name
-  containing a quote therefore changes the lookup's SQL, and since PostgreSQL
-  runs every command a simple `Query` message holds ([multiple statements in a
+  containing a quote therefore changes the lookup's SQL: a legitimate one
+  breaks the lookup, and since PostgreSQL runs every command a simple `Query`
+  message holds ([multiple statements in a
   simple Query](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT)),
-  it can add commands that run on the decision connection before Parse.
+  a crafted one can add commands that run on the decision connection before the
+  decision statement executes.
   Observed once against PostgreSQL 18.7 with plain SQLx 0.9.0 on a new
   connection: a bound value whose `Encode::produces` returned
   `PgTypeInfo::array_of` of a crafted runtime string made SQLx run an added
   `INSERT`, which committed, before the statement's Parse; the statement then
   failed with SQLx's `TypeNotFound`. The scratch program is not kept in the
-  repository, so no working name is published here. `PgArguments.types` is `pub(crate)`, so
-  the read cannot inspect it: the type metadata is a caller trust boundary until
-  SQLx escapes or binds the name. A `try_map` mapper may return any `sqlx::Error`, an encode
-  error included, after the response was drained, so a statement error's native
-  variant does not show whether the statement ran.
+  repository, so no working name is published here. `PgArguments.types` is
+  `pub(crate)`, so the read cannot inspect it: the type metadata is a caller
+  trust boundary until SQLx escapes or binds the name. A `try_map` mapper may
+  return any `sqlx::Error`, an encode error included, after the response was
+  drained, so a statement error's native variant does not show whether the
+  statement ran.
 - SQLx 0.9.0 transaction status: `Connection::is_in_transaction` counts SQLx's
   own `begin` depth (`sqlx-postgres/src/transaction.rs`); the ReadyForQuery
   status that `PgConnection` records is read only by the `pub(crate)`

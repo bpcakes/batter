@@ -1869,16 +1869,20 @@ through the read's private executor, which supplies those arguments, so SQLx
 uses the extended query protocol, whose Parse admits one SQL command. The
 executor returns a result only after PostgreSQL reported a completed command; a
 text without one gets EmptyQueryResponse and becomes `NoCommand` rather than an
-empty result. It always prepares a named statement, since SQLx's lookups by
-OID of uncached described parameter and result types run as simple queries
-between Parse and Bind and destroy an unnamed one, and never reuses a value's
-prepared metadata, so SQLx describes the statement on the decision connection.
-The one-command bound covers the decision statement. SQLx's lookups of
-uncached argument types declared by name run before Parse as separate simple
-queries built from the arguments' type metadata; SQLx 0.9 interpolates array
-element type names into them unescaped, so a crafted name can add commands on
-the decision connection, and that metadata is a caller trust boundary the read
-cannot inspect. The consuming fetch method retires the connection in the poll
+empty result. SQLx runs its own simple-query lookups for uncached custom types:
+by name for the arguments' own types before Parse, by OID for described
+parameter and result types between Parse and Bind, and, on every execution, by
+name for types nested in composite or array arguments between Parse and Bind.
+A lookup between Parse and Bind destroys an unnamed statement, so the read
+always prepares a named one, and it never reuses a value's prepared metadata,
+so SQLx describes the statement on the decision connection. The one-command
+bound covers the decision statement; SQLx's lookups stay SQLx's own statements.
+Its lookups by name are built from the arguments' type metadata, and SQLx 0.9
+interpolates array element type names into them unescaped. A legitimate name
+containing a quote breaks the lookup, and a crafted one can add commands on
+the decision connection before the decision statement executes, so that
+metadata is a caller trust boundary the read cannot inspect. The consuming
+fetch method retires the connection in the poll
 that observes the result, for every outcome: no pool return, no normalization
 handshake and no await after the result. The read checks the exact clock and
 cancellation before every poll of its work: an interruption present when a

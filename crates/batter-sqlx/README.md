@@ -138,23 +138,30 @@ protocol, whose Parse admits one command (PostgreSQL refuses more with SQLSTATE
 reports a completed command: a text with none (empty, `;` or only a comment)
 gets EmptyQueryResponse, which SQLx ignores, and the read reports
 `PgDecisionError::NoCommand` instead of an empty result that would look like a
-negative decision. It always prepares a named statement, which ends with the
-retired session: between Parse and Bind on a new connection, SQLx looks up by
-OID the parameter and result types PostgreSQL describes that it has not cached,
-as simple queries, which destroy an unnamed statement. It never reuses a
-value's prepared metadata, so SQLx describes the statement on the decision
-connection and a statement prepared under another search path cannot map
-columns in another order. The one-command bound is about the decision
-statement. Before Parse, SQLx also looks up argument types declared by name
-that it has not cached, with statements it builds from the arguments' type
-metadata: SQLx 0.9 interpolates array element type names into them unescaped
-and runs them as simple queries, whose text can hold several commands. A name
-can be a runtime value (a deserialized `PgTypeInfo`, or one a custom
-`Encode::produces` returns), and a quote in it changes that SQL and can add
-commands that run on the decision connection, so that metadata must be
-trusted, never built from untrusted input; the read cannot inspect it, and the
-defect is SQLx's. The read adds no `BEGIN`, savepoint or validation
-statement. In the poll that observes the result, the connection is detached
+negative decision. On a new connection SQLx runs its own catalog lookups, as
+simple queries, for custom types it has not cached:
+
+- before Parse, by name, for the arguments' own types;
+- between Parse and Bind, by OID, for the parameter and result types
+  PostgreSQL describes;
+- between Parse and Bind, on every execution, by name, for types nested in
+  composite or array arguments.
+
+A simple query between Parse and Bind destroys an unnamed statement, so the
+read always prepares a named one, which ends with the retired session. It never
+reuses a value's prepared metadata, so SQLx describes the statement on the
+decision connection and a statement prepared under another search path cannot
+map columns in another order. The one-command bound is about the decision
+statement; SQLx's lookups stay SQLx's own statements. Its lookups by name are
+built from the arguments' type metadata, and SQLx 0.9 interpolates array
+element type names into them unescaped, in a text that can hold several
+commands. A name can be a runtime value (a deserialized `PgTypeInfo`, or one a
+custom `Encode::produces` returns), and a quote in it changes that SQL. A
+legitimate one breaks the lookup, and a crafted one can add commands that run
+on the decision connection before the decision statement executes. That
+metadata must therefore be trusted, never built from untrusted input; the read
+cannot inspect it, and the defect is SQLx's. The read adds no `BEGIN`,
+savepoint or validation statement. In the poll that observes the result, the connection is detached
 and dropped for every outcome: it never returns to the pool, no normalization
 handshake runs and nothing is awaited after the result. Before every poll of
 its work the read checks the exact clock and cancellation, so a deadline or
@@ -191,7 +198,9 @@ profile's statements; the live PostgreSQL cases, including a raw transaction
 abandoned on the pool before a decision, drained two-command values, texts
 without a command, custom result types on new connections and a statement
 prepared under another search path, are in
-`tests/atomic_live/decision_{read,table}.rs`.
+`tests/atomic_live/decision_{read,table}.rs`; a type declared by name nested in
+a composite argument, which SQLx looks up between Parse and Bind, is in
+`tests/atomic_live/decision_types.rs`.
 
 ### Future size and composition depth
 
@@ -819,7 +828,7 @@ authentication case first completes a query with those parsed connection options
 then changes only their password and requires exact PostgreSQL SQLSTATE `28P01`.
 A trust endpoint, missing role or connection refusal is not equivalent.
 The runner verifies
-an exact 73-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
+an exact 74-case atomic inventory, alongside the eleven PostgreSQL lease/read-only
 verification cases, fourteen pool ownership cases and thirty-six authority-
 and-protected-verification cases,
 executes each target serially, and bounds every child process.

@@ -48,7 +48,9 @@ PostgreSQL 18 is the minimum supported server.
   exact text and acknowledges its simple-query reset commands (`ROLLBACK`,
   `DISCARD ALL`, `SET ROLE`) by their first word, so it records but does not
   validate them; the live cases in `tests/atomic_live/decision_{read,table}.rs`
-  supply the server evidence for the reset.
+  supply the server evidence for the reset. The transcripts bind no type
+  declared by name; `tests/atomic_live/decision_types.rs` shows SQLx looking one
+  up between Parse and Bind when it is nested in a composite argument.
 - `tests/atomic_live/decision_objects.rs`: the live decision cases' ownership
   ledger: an object is owned only when `CREATE <kind> <name>` and a nonce
   COMMENT commit together (or the catalog shows the nonce once the observer's
@@ -131,12 +133,16 @@ diagnostic. It checks the exact clock and cancellation before every poll of its
 work. The executor needs SQLx's `offline` feature: this crate fixes it with
 feature-only `sqlx-core` and `sqlx-postgres` dependencies, naming no item of
 either, and SQLx's `macros` feature for every driver selected through `sqlx`;
-never enable it on any other internal SQLx crate directly. SQLx 0.9 interpolates
-array element type names unescaped into the catalog lookups it runs as simple
-queries before Parse, and a name can be a runtime value; keep that documented as
-the caller's trust obligation and never describe the lookups as safe. Its
-lookups by OID of described types run between Parse and Bind, which is why the
-decision statement is always named.
+never enable it on any other internal SQLx crate directly. SQLx runs three sets
+of simple-query lookups on the decision connection: by name for the arguments'
+own types before Parse; by OID for described types between Parse and Bind; and
+on every execution, by name, for types nested in composite or array arguments,
+also between Parse and Bind (`apply_patches`). The two sets between Parse and
+Bind are why the decision statement is always named. SQLx 0.9 interpolates array
+element type names unescaped into the lookups by name, and a name can be a
+runtime value; keep that documented as the caller's trust obligation, keep the
+lookups outside the one-command bound as SQLx's own statements (the
+coordinator's recorded scope decision), and never describe them as safe.
 Canonical entry points (`PgLease::acquire`, `PgQueryHandle` helpers,
 `PgDecisionRead` fetch methods, every `run_atomic*`) heap-allocate their whole
 operation exactly once on first poll;
