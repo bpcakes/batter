@@ -35,7 +35,9 @@ documentation before adding `PgDecisionRead`:
   argument types declared by name precede Parse (`resolve_types`,
   `executor.rs:42`). After `get_or_prepare` and before Bind, on every
   execution, `run` calls `apply_patches` (`executor.rs:230-249`), which calls
-  `resolve_types` on the argument buffer's hole types (`arguments.rs:105-132`).
+  `resolve_types` on the argument buffer's hole types (`arguments.rs:105-132`);
+  `resolve_types` returns without a query when every type is cached
+  (`resolve.rs:152-155`), so the lookup query runs only on a cache miss.
   Holes are types without a static OID nested in an argument: each field of a
   composite that `PgRecordEncoder::encode` writes (`types/record.rs:42-48`,
   used by derived composites) and the elements `PgBindIter` writes

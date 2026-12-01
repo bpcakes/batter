@@ -66,8 +66,9 @@ use std::{fmt, future::Future, pin::pin, sync::Mutex, task::Poll, time::Duration
 ///   - before Parse, by name, for the arguments' own types;
 ///   - between Parse and Bind, by OID, for the parameter and result types
 ///     PostgreSQL describes;
-///   - between Parse and Bind, on every execution, by name, for types nested
-///     in composite or array arguments.
+///   - between Parse and Bind, by name, for types nested in composite or array
+///     arguments, which SQLx checks on every execution, a statement it has
+///     prepared before included, and looks up only on a cache miss.
 ///
 ///   The lookups by name are built from the type metadata the arguments carry
 ///   (what that metadata may contain is the caller's obligation below). A

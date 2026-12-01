@@ -124,6 +124,31 @@ async fn idle(database: &PgProfiledPool) {
     .unwrap();
 }
 
+/// The executor drains a response before it returns a row, so the single-row
+/// fetches must keep its first row, not the last one they read.
+#[tokio::test]
+async fn single_row_fetches_return_the_first_of_several_rows() {
+    let peer = Peer::start(Script::Rows(1, 2)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let context = owner.context();
+    let one = read(&database, context).fetch_one(query()).await.unwrap();
+    assert_eq!(one, 1, "fetch_one returns the first row");
+    let optional = read(&database, context).fetch_optional(query()).await;
+    assert_eq!(
+        optional.unwrap(),
+        Some(1),
+        "fetch_optional returns the first row"
+    );
+    let mapped = sqlx::query(SQL).map(|row: PgRow| row.get::<i64, _>(0));
+    let first = read(&database, context).fetch_one(mapped).await.unwrap();
+    assert_eq!(first, 1, "a mapped fetch_one returns the first row");
+    let all = read(&database, context).fetch_all(query()).await;
+    assert_eq!(all.unwrap(), [1, 2], "fetch_all keeps every row in order");
+    assert_eq!(peer.accepted(), 4, "every read used its own connection");
+    database.pool().close().await;
+}
+
 fn interrupted(error: &PgDecisionError, expected: Interruption, at: PgDecisionStage) {
     assert!(
         matches!(error, PgDecisionError::Interrupted { reason, stage } if *reason == expected && *stage == at),

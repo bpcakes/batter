@@ -25,6 +25,8 @@ use tokio::{
 pub enum Script {
     /// Answer every decision execution with one `int8` row holding this value.
     Row(i64),
+    /// Answer every decision execution with two `int8` rows, in this order.
+    Rows(i64, i64),
     /// As `Row`, but hold the execution's replies until the test releases them.
     Withheld(i64),
     /// Write the decision's row at once and hold its CommandComplete and

@@ -342,6 +342,11 @@ impl Conversation {
             }
             Portal::Bound(Kind::Decision) => match self.script {
                 Script::Row(value) => row(out, value),
+                Script::Rows(first, second) => {
+                    data_row(out, &[Some(first.to_be_bytes().to_vec())]);
+                    data_row(out, &[Some(second.to_be_bytes().to_vec())]);
+                    message(out, b'C', b"SELECT 2\0");
+                }
                 Script::Withheld(value) => {
                     row(out, value);
                     self.session = Session::Withholding;

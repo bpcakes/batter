@@ -1,17 +1,18 @@
-//! A decision read that binds a custom type nested in an argument. SQLx looks
-//! up a type declared by name inside a composite or array argument between
-//! Parse and Bind, with a simple query, on every execution. The read's named
-//! statement survives that lookup; an unnamed one would not.
+//! A decision read that binds a custom type nested in an argument. On every
+//! execution SQLx checks the types nested in a composite or array argument
+//! between Parse and Bind, and looks up by name, with a simple query, one it
+//! has not cached. The read's named statement survives that lookup; an
+//! unnamed one would not.
 use super::{
     decision_objects::{Created, Kind, Object},
     decision_read::{close, profiled},
     fixture,
-    support::{Result, bounded, combine, require},
+    support::{Fixture, Result, bounded, combine, require},
 };
 use batter_core::operation::OperationOwner;
 use batter_sqlx::PgDecisionRead;
 use sqlx::{
-    Encode, Postgres, Type,
+    Encode, PgConnection, Postgres, Type,
     encode::IsNull,
     error::BoxDynError,
     postgres::{PgArgumentBuffer, PgTypeInfo, types::PgRecordEncoder},
@@ -74,6 +75,15 @@ impl Encode<'_, Postgres> for Holder {
     }
 }
 
+/// A new plain SQLx connection with the profile's search path. Which type
+/// names SQLx caches depends on it: regtype output is qualified only for a
+/// type outside the path, so the controls must not inherit the login's.
+async fn control(fixture: &Fixture) -> Result<PgConnection> {
+    let mut plain = bounded(fixture.pool.acquire()).await??.detach();
+    bounded(sqlx::raw_sql("SET search_path TO public").execute(&mut plain)).await??;
+    Ok(plain)
+}
+
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind() -> Result {
@@ -102,7 +112,7 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
         let select = "SELECT ($1).state::text";
         // Plain SQLx on a new connection with an unnamed statement: the lookup
         // between Parse and Bind destroys the statement before Bind.
-        let mut plain = bounded(fixture.pool.acquire()).await??.detach();
+        let mut plain = control(&fixture).await?;
         let unnamed = bounded(
             sqlx::query_scalar::<_, String>(select)
                 .bind(holder)
@@ -125,8 +135,8 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
             composite: holder.composite,
             field: format!("batter_decision_state_{}", fixture.key).leak(),
         };
-        let mut plain = bounded(fixture.pool.acquire()).await??.detach();
-        let control = bounded(
+        let mut plain = control(&fixture).await?;
+        let survived = bounded(
             sqlx::query_scalar::<_, String>(select)
                 .bind(cached)
                 .persistent(false)
@@ -135,7 +145,7 @@ async fn decision_read_resolves_types_nested_in_arguments_between_parse_and_bind
         .await??;
         drop(plain);
         require!(
-            control == "ready",
+            survived == "ready",
             "without that lookup an unnamed statement runs"
         )?;
         // The read always names its statement, which survives that lookup.

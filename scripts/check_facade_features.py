@@ -775,17 +775,18 @@ def resolved_sqlx_shape(metadata: dict) -> None:
     """
     packages = {package["id"]: package for package in metadata["packages"]}
     resolved = [packages[node["id"]] for node in metadata["resolve"]["nodes"]]
-    versions = {
-        name: sorted({package["version"] for package in resolved if package["name"] == name})
-        for name in ("sqlx", *sorted(SQLX_SHAPE_CRATES))
-    }
-    for name, found in versions.items():
-        if len(found) != 1:
-            raise RuntimeError(f"expected exactly one resolved {name} version, observed {found}")
-    drift = sorted(f"{name} {versions[name][0]}" for name in SQLX_SHAPE_CRATES
+    # Cargo features attach to a package identity, not a version: two copies
+    # at one version from different sources are still two copies.
+    versions = {}
+    for name in ("sqlx", *sorted(SQLX_SHAPE_CRATES)):
+        identities = sorted({package["id"] for package in resolved if package["name"] == name})
+        if len(identities) != 1:
+            raise RuntimeError(f"expected exactly one resolved {name} package, observed {identities}")
+        versions[name] = packages[identities[0]]["version"]
+    drift = sorted(f"{name} {versions[name]}" for name in SQLX_SHAPE_CRATES
                    if versions[name] != versions["sqlx"])
     if drift:
-        raise RuntimeError(f"the offline edges must resolve at sqlx {versions['sqlx'][0]}, "
+        raise RuntimeError(f"the offline edges must resolve at sqlx {versions['sqlx']}, "
                            f"observed {drift}")
 
 

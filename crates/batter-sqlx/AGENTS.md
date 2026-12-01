@@ -52,12 +52,15 @@ PostgreSQL 18 is the minimum supported server.
   declared by name; `tests/atomic_live/decision_types.rs` shows SQLx looking one
   up between Parse and Bind when it is nested in a composite argument.
 - `tests/atomic_live/decision_objects.rs`: the live decision cases' ownership
-  ledger: an object is owned only when `CREATE <kind> <name>` and a nonce
-  COMMENT commit together (or the catalog shows the nonce once the observer's
-  pending responses have arrived); an attempt whose outcome that check cannot
-  establish stays `Unresolved` with its nonce, and teardown checks it again,
-  drops owned objects in reverse order with RESTRICT and keeps what it cannot
-  drop or resolve, with the error.
+  ledger. A fresh nonce is each object's identity from creation to removal: an
+  object is owned only when `CREATE <kind> <name>` and a nonce COMMENT commit
+  together (or a nonce carrier exists once the observer's pending responses
+  have arrived), and an attempt whose outcome cannot be established stays
+  `Unresolved` with its nonce. Removal, in reverse order, finds the object that
+  carries the nonce wherever it now is, renames it to a fresh name, verifies it
+  and drops it with RESTRICT in one transaction, so a replacement that took a
+  name the case used is never dropped; a failed removal is checked again by
+  the nonce and keeps its error. Never drop by name.
 - `tests/managed_objects_live.rs`, `tests/managed_objects_fixture.rs`: managed
   object apply/verify contracts on a self-provisioned schema and logins.
 
@@ -136,8 +139,10 @@ either, and SQLx's `macros` feature for every driver selected through `sqlx`;
 never enable it on any other internal SQLx crate directly. SQLx runs three sets
 of simple-query lookups on the decision connection: by name for the arguments'
 own types before Parse; by OID for described types between Parse and Bind; and
-on every execution, by name, for types nested in composite or array arguments,
-also between Parse and Bind (`apply_patches`). The two sets between Parse and
+by name for types nested in composite or array arguments, which SQLx checks
+between Parse and Bind on every execution (`apply_patches`) and looks up only
+on a cache miss (`resolve_types` returns early when every type is cached).
+Never claim a wire query on every execution. The two sets between Parse and
 Bind are why the decision statement is always named. SQLx 0.9 interpolates array
 element type names unescaped into the lookups by name, and a name can be a
 runtime value; keep that documented as the caller's trust obligation, keep the

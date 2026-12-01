@@ -144,8 +144,9 @@ simple queries, for custom types it has not cached:
 - before Parse, by name, for the arguments' own types;
 - between Parse and Bind, by OID, for the parameter and result types
   PostgreSQL describes;
-- between Parse and Bind, on every execution, by name, for types nested in
-  composite or array arguments.
+- between Parse and Bind, by name, for types nested in composite or array
+  arguments, which SQLx checks on every execution, a statement it has prepared
+  before included, and looks up only on a cache miss.
 
 A simple query between Parse and Bind destroys an unnamed statement, so the
 read always prepares a named one, which ends with the retired session. It never

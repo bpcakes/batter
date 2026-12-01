@@ -37,12 +37,26 @@ async fn decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_st
         // Through the native escape hatch, leave a raw transaction holding an
         // uncommitted write on the pool's only session, then return it.
         let mut abandoned = bounded(database.pool().acquire()).await??;
-        let stale: i32 = sqlx::query_scalar(PID).fetch_one(&mut *abandoned).await?;
         let write = format!("BEGIN; INSERT INTO {table} VALUES ('stale', pg_backend_pid())");
-        sqlx::raw_sql(AssertSqlSafe(write))
-            .execute(&mut *abandoned)
-            .await?;
-        drop(abandoned);
+        let setup: Result<i32> = async {
+            let stale = bounded(sqlx::query_scalar(PID).fetch_one(&mut *abandoned)).await??;
+            bounded(sqlx::raw_sql(AssertSqlSafe(write)).execute(&mut *abandoned)).await??;
+            Ok(stale)
+        }
+        .await;
+        let stale = match setup {
+            // The case exercises this return: the release hook must roll the
+            // raw transaction back.
+            Ok(stale) => {
+                drop(abandoned);
+                stale
+            }
+            // A session left in an unknown state never returns to the pool.
+            Err(error) => {
+                drop(abandoned.detach());
+                return Err(error);
+            }
+        };
         bounded(async {
             while database.pool().num_idle() != 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -321,6 +335,7 @@ async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result 
     let (existing, view) = (name("existing"), name("dependent"));
     let (failed, aborted) = (name("failed"), name("aborted"));
     let (late, later) = (name("late"), name("later"));
+    let (moved, renamed) = (name("moved"), name("renamed"));
     let schema = format!("batter_decision_owned_{}", fixture.key);
     let inner = format!("{schema}.batter_decision_inner");
     // `direct` owns what this case creates for itself; `created` is under test.
@@ -381,6 +396,23 @@ async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result 
             unproven.is_err() && created.unresolved(&later),
             "a CREATE acknowledged after both bounds stays recorded"
         )?;
+        // Owned, then renamed away with a replacement under its name: teardown
+        // finds the original by its nonce and never touches the replacement.
+        let object = Object::new(Kind::Table, &moved);
+        created
+            .create(&mut fixture.observer, object, "(marker text)")
+            .await?;
+        let away = format!("ALTER TABLE {moved} RENAME TO batter_decision_renamed_{}", fixture.key);
+        run(&mut fixture.observer, away).await?;
+        let object = Object::new(Kind::Table, &moved);
+        direct
+            .create(&mut fixture.observer, object, "(marker text)")
+            .await?;
+        run(
+            &mut fixture.observer,
+            format!("INSERT INTO {moved} VALUES ('replacement')"),
+        )
+        .await?;
         let object = Object::new(Kind::Schema, &schema);
         created.create(&mut fixture.observer, object, "").await?;
         let object = Object::new(Kind::Table, &inner);
@@ -392,11 +424,12 @@ async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result 
         direct
             .create(&mut fixture.observer, object, &dependent)
             .await?;
-        // Teardown checks each unresolved attempt's nonce: it drops the late
-        // tables, forgets the rolled-back attempt, and RESTRICT refuses to drop
-        // what an object the fixture does not own depends on.
+        // Teardown removes only the objects carrying the attempts' nonces: it
+        // drops the late tables and the renamed original, forgets the
+        // rolled-back attempt, and RESTRICT refuses to drop what an object the
+        // fixture does not own depends on.
         let refused = created.remove(&mut fixture.observer).await;
-        let settled = [&aborted, &late, &later]
+        let settled = [&aborted, &late, &later, &moved]
             .into_iter()
             .all(|table| !created.owns(table) && !created.unresolved(table));
         require!(
@@ -405,6 +438,7 @@ async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result 
         )?;
         let survivors = format!(
             "SELECT (SELECT count(*) FROM {existing} WHERE marker = 'kept') \
+             + (SELECT count(*) FROM {moved} WHERE marker = 'replacement') \
              + (to_regclass($1) IS NOT NULL)::int"
         );
         let kept: i64 = bounded(
@@ -413,21 +447,25 @@ async fn decision_fixtures_never_drop_an_object_they_did_not_create() -> Result 
                 .fetch_one(&mut fixture.observer),
         )
         .await??;
-        require!(kept == 2, "the existing row and the dependent view survive")?;
+        require!(
+            kept == 3,
+            "the existing row, the replacement's row and the dependent view survive"
+        )?;
         let absent = "SELECT num_nulls(to_regclass($1), to_regclass($2), to_regclass($3), \
-                      to_regclass($4)) = 4";
+                      to_regclass($4), to_regclass($5)) = 5";
         let gone: bool = bounded(
             sqlx::query_scalar(absent)
                 .bind(&failed)
                 .bind(&aborted)
                 .bind(&late)
                 .bind(&later)
+                .bind(&renamed)
                 .fetch_one(&mut fixture.observer),
         )
         .await??;
         require!(
             gone,
-            "the late tables were dropped and the rolled-back ones never committed"
+            "the late tables and the renamed original were dropped; the rolled-back ones never committed"
         )?;
         Ok(())
     }

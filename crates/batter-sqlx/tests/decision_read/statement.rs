@@ -85,11 +85,12 @@ async fn a_two_command_text_with_arguments_reaches_the_server_only_as_one_prepar
 /// Connection `index` verified the profile, then received `TWO` only through
 /// Parse, Bind and Execute, wrote no simple Query after it and closed, and the
 /// pool holds nothing. No simple Query follows Parse because these values bind
-/// no type declared by name. A type declared by name nested in a composite or
-/// array argument makes SQLx look it up between Parse and Bind with a simple
-/// query on every execution, which the named statement survives; the live case
+/// no type declared by name. SQLx checks types nested in a composite or array
+/// argument between Parse and Bind on every execution and looks one up with a
+/// simple query only when it has not cached it, which the named statement
+/// survives; the live case
 /// `decision_read_resolves_types_nested_in_arguments_between_parse_and_bind`
-/// covers that.
+/// covers both the lookup and a cached control.
 async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: usize) {
     assert_eq!(database.pool().size(), 0, "the connection never returns");
     let transcript = peer.ended(index).await;

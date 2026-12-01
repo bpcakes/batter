@@ -202,11 +202,23 @@ class SqlxOfflineTests(unittest.TestCase):
 
 
 class SqlxResolvedShapeTests(unittest.TestCase):
-    @staticmethod
-    def graph(*packages):
-        listed = [{"id": f"{name} {version}", "name": name, "version": version}
-                  for name, version in packages]
+    REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+    @classmethod
+    def graph(cls, *packages):
+        """Packages as (name, version) or (name, version, source)."""
+        listed = []
+        for package in packages:
+            name, version, source = (*package, cls.REGISTRY)[:3]
+            listed.append({"id": f"{source}#{name}@{version}", "name": name, "version": version})
         return {"packages": listed, "resolve": {"nodes": [{"id": package["id"]} for package in listed]}}
+
+    def test_two_sources_at_one_version_are_two_copies(self):
+        for name in ("sqlx-core", "sqlx-postgres"):
+            vendored = (name, "0.9.0", f"path+file:///vendor/{name}")
+            graph = self.graph(("sqlx", "0.9.0"), ("sqlx-core", "0.9.0"), ("sqlx-postgres", "0.9.0"), vendored)
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, f"one resolved {name} package"):
+                facade.resolved_sqlx_shape(graph)
 
     def test_one_copy_of_each_at_the_sqlx_version_passes(self):
         facade.resolved_sqlx_shape(self.graph(

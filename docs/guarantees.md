@@ -1871,8 +1871,9 @@ executor returns a result only after PostgreSQL reported a completed command; a
 text without one gets EmptyQueryResponse and becomes `NoCommand` rather than an
 empty result. SQLx runs its own simple-query lookups for uncached custom types:
 by name for the arguments' own types before Parse, by OID for described
-parameter and result types between Parse and Bind, and, on every execution, by
-name for types nested in composite or array arguments between Parse and Bind.
+parameter and result types between Parse and Bind, and by name for types
+nested in composite or array arguments, which SQLx checks between Parse and Bind
+on every execution and looks up only on a cache miss.
 A lookup between Parse and Bind destroys an unnamed statement, so the read
 always prepares a named one, and it never reuses a value's prepared metadata,
 so SQLx describes the statement on the decision connection. The one-command
