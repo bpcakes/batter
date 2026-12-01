@@ -70,9 +70,10 @@ use std::{fmt, sync::Mutex, time::Duration};
 /// - **Nothing of its own around the statement.** It adds no `BEGIN`,
 ///   savepoint or validation statement. Acquisition (the pool's reset and
 ///   profile checks, SQLx's idle-connection ping when enabled) and SQLx's own
-///   preparation of the statement precede it. On a new connection that
-///   preparation runs catalog lookups of its own, as simple queries, for
-///   custom types SQLx has not cached:
+///   preparation of the statement precede it. That preparation runs catalog
+///   lookups of its own, as simple queries, for custom types missing from the
+///   connection's SQLx caches (`after_connect` and `after_release` clear
+///   SQLx's name-to-OID cache while keeping its OID-keyed caches):
 ///   - before Parse, by name, for the arguments' own types;
 ///   - between Parse and Bind, by OID, for the parameter and result types
 ///     PostgreSQL describes;
@@ -109,20 +110,19 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///   where needed to keep their types compatible. If the order can vary,
 ///   give decision fields distinct SQL aliases and use [`try_get_unique`]
 ///   to reject an absent or ambiguous name before decoding.
-/// - **Trusted type metadata.** SQLx 0.9 interpolates an array element type
-///   name, unescaped, into its lookups by name, which it sends as simple
-///   queries whose text may hold several commands: before Parse for an
-///   argument's own type, and between Parse and Bind for a type nested in a
-///   composite or array argument. A name need not be a source constant: a
-///   deserialized `PgTypeInfo` or one a custom `Encode::produces` returns is a
-///   runtime value. A name containing a quote therefore changes that lookup's
-///   SQL. A legitimate one breaks the lookup, and a crafted one can add
-///   commands that run, and commit, on the decision connection before the
-///   decision statement executes. The read cannot inspect argument types, so
-///   the type metadata the query's arguments carry must be trusted application
-///   constants, never built from untrusted input. The defect is SQLx's; the
-///   one-command bound covers the decision statement, and SQLx's lookups stay
-///   SQLx's own statements.
+/// - **Static schema type metadata.** SQLx 0.9 builds its lookups by name as
+///   simple-query SQL text (where PostgreSQL is not restricted to a single
+///   command): before Parse for an argument's own type, and between Parse and
+///   Bind for a type nested in a composite or array argument. A `PgTypeInfo`
+///   from `Encode::produces` or `offline` deserialization can hold a runtime
+///   string, and SQLx 0.9 formats declared array element names directly into
+///   those `E'...'` literals without quoting or escaping, so delimiter
+///   characters alter the lookup SQL text instead of being bound as data.
+///   `PgArguments` keeps its type list private to `sqlx-postgres`, so the read
+///   cannot validate it: argument type metadata must come only from fixed
+///   application schema definitions, never external strings. The one-command
+///   bound covers the decision statement; SQLx's lookups stay SQLx's own
+///   preparation statements.
 /// - **The command's own transaction semantics.** An ordinary query or DML
 ///   statement runs in its own implicit transaction, which closes at the
 ///   statement's `Sync` before the server waits for another message, so a

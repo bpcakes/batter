@@ -43,6 +43,13 @@
 //! [`PgDecisionRead`]: one prepared native statement whose connection is
 //! retired for every outcome, with nothing awaited after its result.
 //!
+//! Migration: `batter-sqlx` enables SQLx's `offline` feature for its private
+//! decision executor, so custom [`sqlx::Executor`] and
+//! `sqlx_core::any::AnyConnectionBackend` implementations in the same build
+//! must implement `describe`, and crates depending on another SQLx driver crate
+//! directly rather than through `sqlx` must enable that driver's `offline`
+//! feature.
+//!
 #![forbid(unsafe_code)]
 
 use crate::managed::ConnectionDisposition;
