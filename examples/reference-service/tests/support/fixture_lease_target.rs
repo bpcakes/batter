@@ -143,8 +143,8 @@ async fn owned_refusals(
         Box::pin(async move {
             let acquired = scope.empty(&plan).await;
             let templated = scope
-                .template(template_spec(&[], "retarget-owned-v1"), |_| async {
-                    Err("initializer ran for a refused endpoint".into())
+                .template(template_spec(&[], "retarget-owned-v1"), |_| {
+                    Box::pin(async { Err("initializer ran for a refused endpoint".into()) })
                 })
                 .await;
             let mut seen = body_seen.lock().expect("refusal slot");
@@ -187,7 +187,7 @@ async fn low_level_refusals(
         Err(error) => is_database_parameter(&error),
     };
     let templated = suite
-        .template(template_spec(&[], "retarget-low-level-v1"), |_| async {
+        .template(template_spec(&[], "retarget-low-level-v1"), async |_| {
             Err("initializer ran for a refused endpoint".into())
         })
         .await

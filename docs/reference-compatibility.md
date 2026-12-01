@@ -339,8 +339,8 @@ an independent pool and rejects a wrong-blocker observation by timeout. Explicit
 unlock and operation join precede row readback and body return. The runner retains
 all acquired resources, closes each database's pools, cleans its lease, then
 drains deferred cleanup. Server shutdown remains caller-owned. Catalog observers independently check
-absence after the complete report. Suite initializer/catalog pools are separately
-bounded to one connection each except the creation-cancellation observer, which
+absence after the complete report. Batter owns the one-slot template initializer pool.
+The consumer bounds catalog pools to one connection each except the creation-cancellation observer, which
 uses two for holding and observing its catalog lock; the lock operation declares three one-slot pools
 under the eight-connection per-lease limit. Upstream sessions and independent
 harnesses remain additional server usage.

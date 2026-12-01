@@ -43,15 +43,11 @@ fn spec(sql: &str) -> postgres_test_harness::TemplateSpec {
 }
 
 async fn initialize(
-    target: TemplateTarget,
+    target: &TemplateTarget,
     sql: &'static str,
     count: Arc<AtomicUsize>,
 ) -> ProbeResult {
     count.fetch_add(1, Ordering::SeqCst);
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(target.connect_options())
-        .await?;
     let migrator = Migrator {
         migrations: Cow::Owned(vec![Migration::new(
             1,
@@ -62,9 +58,7 @@ async fn initialize(
         )]),
         ..Migrator::DEFAULT
     };
-    let result = migrator.run(&pool).await;
-    pool.close().await;
-    result?;
+    target.migrate(&migrator).await?;
     Ok(())
 }
 
@@ -93,13 +87,15 @@ pub async fn templates() -> ProbeResult {
     fixture_run::run(move |scope, _observer| {
         Box::pin(async move {
             let template = scope
-                .template(spec(SQL), |_| async {
-                    Err("persisted template unexpectedly initialized".into())
+                .template(spec(SQL), |_| {
+                    Box::pin(async { Err("persisted template unexpectedly initialized".into()) })
                 })
                 .await?;
             let changed = scope
-                .template(spec(CHANGED_SQL), |_| async {
-                    Err("persisted changed template unexpectedly initialized".into())
+                .template(spec(CHANGED_SQL), |_| {
+                    Box::pin(async {
+                        Err("persisted changed template unexpectedly initialized".into())
+                    })
                 })
                 .await?;
             assert_eq!(
@@ -139,16 +135,12 @@ async fn derived_template(
 ) -> ProbeResult {
     let parent_name = parent.database_name().to_owned();
     let child = scope
-        .derive(parent, spec(SEED_SQL), move |target| async move {
-            assert_ne!(target.database_name(), parent_name);
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(target.connect_options())
-                .await?;
-            let result = sqlx::query(SEED_SQL).execute(&pool).await;
-            pool.close().await;
-            result?;
-            Ok(())
+        .derive(parent, spec(SEED_SQL), move |target| {
+            Box::pin(async move {
+                assert_ne!(target.database_name(), parent_name);
+                sqlx::query(SEED_SQL).execute(target.executor()).await?;
+                Ok(())
+            })
         })
         .await?;
     assert_ne!(child.database_name(), parent.database_name());
@@ -167,20 +159,20 @@ async fn retained_templates(
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
     let template = scope
-        .template(spec(SQL), |target| initialize(target, SQL, calls))
+        .template(spec(SQL), |target| Box::pin(initialize(target, SQL, calls)))
         .await?;
     let first_calls = count.load(Ordering::SeqCst);
     assert!(first_calls <= 1); // Zero is a persisted cache hit, one is cold initialization.
     let calls = count.clone();
     let reused = scope
-        .template(spec(SQL), |target| initialize(target, SQL, calls))
+        .template(spec(SQL), |target| Box::pin(initialize(target, SQL, calls)))
         .await?;
     assert_eq!(template.database_name(), reused.database_name());
     assert_eq!(count.load(Ordering::SeqCst), first_calls);
     let calls = count.clone();
     let changed = scope
         .template(spec(CHANGED_SQL), |target| {
-            initialize(target, CHANGED_SQL, calls)
+            Box::pin(initialize(target, CHANGED_SQL, calls))
         })
         .await?;
     assert_ne!(template.database_name(), changed.database_name());

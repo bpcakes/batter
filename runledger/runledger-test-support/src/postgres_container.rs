@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use crate::container_lifecycle::ProcessContainer;
 use crate::container_start::start_postgres;
@@ -38,21 +38,19 @@ enum PostgresSource {
 }
 
 pub async fn admin_database_url() -> &'static str {
-    shared_admin_database_url().await
-}
-
-async fn shared_admin_database_url() -> &'static str {
-    &shared_postgres().await.admin_url
-}
-
-async fn shared_postgres() -> &'static SharedPostgres {
-    // Checked on every use, before initialization too: provisioning and each
-    // later create or drop open a fresh SQLx pool, which would follow a PG*
-    // variable set since the previous use.
+    // Refuse new fixture work even when the shared server is already running.
     reject_ambient_postgres_environment(&ambient_postgres_variables());
-    SHARED_POSTGRES
+    &SHARED_POSTGRES
         .get_or_init(initialize_shared_postgres)
         .await
+        .admin_url
+}
+
+/// Check immediately before SQLx reads client settings. Keep the resolved
+/// options across waits and retries belonging to this acquisition.
+pub(crate) fn fixture_options(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+    reject_ambient_postgres_environment(&ambient_postgres_variables());
+    url.parse()
 }
 
 async fn initialize_shared_postgres() -> SharedPostgres {
@@ -219,14 +217,17 @@ pub(crate) fn postgres_admin_url(port: u16) -> String {
     )
 }
 
-async fn connect_postgres(admin_url: &str, timeout: Duration) -> Result<sqlx::PgPool, sqlx::Error> {
+async fn connect_postgres(
+    options: &PgConnectOptions,
+    timeout: Duration,
+) -> Result<sqlx::PgPool, sqlx::Error> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(remaining.min(POSTGRES_CONNECT_TIMEOUT))
-            .connect(admin_url)
+            .connect_with(options.clone())
             .await
         {
             Ok(pool) => return Ok(pool),
@@ -245,7 +246,8 @@ async fn connect_postgres(admin_url: &str, timeout: Duration) -> Result<sqlx::Pg
 }
 
 async fn wait_for_postgres(admin_url: &str) {
-    let pool = connect_postgres(admin_url, POSTGRES_BOOTSTRAP_TIMEOUT)
+    let options = fixture_options(admin_url).expect("parse fixture admin URL");
+    let pool = connect_postgres(&options, POSTGRES_BOOTSTRAP_TIMEOUT)
         .await
         .unwrap_or_else(|error| {
             panic!(
@@ -316,13 +318,17 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind stalled PostgreSQL listener");
-        let admin_url = postgres_admin_url(listener.local_addr().expect("listener address").port());
+        let address = listener.local_addr().expect("listener address");
+        let options = postgres_admin_url(address.port())
+            .parse::<PgConnectOptions>()
+            .expect("parse listener URL")
+            .hostaddr(address.ip());
         let (result, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
             // Keep the accepted socket open without replying to SQLx. A
             // connection attempt must respect the shorter bootstrap budget,
             // rather than SQLx's default 30-second acquisition timeout.
             tokio::join!(
-                connect_postgres(&admin_url, Duration::from_millis(100)),
+                connect_postgres(&options, Duration::from_millis(100)),
                 listener.accept(),
             )
         })

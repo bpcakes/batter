@@ -23,10 +23,7 @@ async fn unconfirmed_commit_recovers_the_same_intent_without_duplicate_submissio
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("complete fixture database operation");
-    let port = listener
-        .local_addr()
-        .expect("proxy listener address")
-        .port();
+    let address = listener.local_addr().expect("proxy listener address");
     let upstream = (source.get_host().to_owned(), source.get_port());
     let armed = Arc::new(AtomicBool::new(false));
     let guard = Arc::clone(&armed);
@@ -60,7 +57,8 @@ async fn unconfirmed_commit_recovers_the_same_intent_without_duplicate_submissio
         (*source)
             .clone()
             .host("127.0.0.1")
-            .port(port)
+            .hostaddr(address.ip())
+            .port(address.port())
             .ssl_mode(PgSslMode::Disable),
         f.service.profile().clone(),
         PgPoolOptions::new().max_connections(1).min_connections(0),

@@ -41,7 +41,7 @@ async fn template_environment_is_checked_on_cold_and_warm_lookups()
     let specs = [template_spec(&[], "cold"), warm];
     for spec in specs {
         let Err(error) = suite
-            .template(spec, |_| async {
+            .template(spec, async |_| {
                 panic!("initializer must not run");
             })
             .await
@@ -61,8 +61,10 @@ async fn template_environment_is_checked_on_cold_and_warm_lookups()
             Box::pin(async move {
                 for spec in specs {
                     let Err(error) = scope
-                        .template(spec, |_| async {
-                            panic!("initializer must not run");
+                        .template(spec, |_| {
+                            Box::pin(async {
+                                panic!("initializer must not run");
+                            })
                         })
                         .await
                     else {

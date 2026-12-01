@@ -1101,9 +1101,10 @@ SQLx pool is shared across destroyed runtimes. Empty-database probes stay separa
 `ConnectionPlan` rejects empty, overflowing and over-budget declarations before
 lease/pool acquisition. Pool maxima plus reserved standalone connections must fit
 the selected per-database limit; per-lease admin observers count too. Suite
-initializer/catalog pools are separately bounded in the consumer (normally one
-connection each; the creation-cancellation observer uses two to hold and inspect
-a catalog lock concurrently); upstream owner/template/lifecycle sessions are additional server usage.
+template initialization uses an adapter-owned one-slot pool. Consumers bound
+their catalog pools separately, normally to one connection. The creation-cancellation
+observer uses two to hold and inspect a catalog lock concurrently. Upstream
+owner, template and lifecycle sessions consume additional server connections.
 Independent harnesses do not share a server-wide budget. The lock probe declares
 three one-slot pools (operation, blocker, observer), acknowledges an advisory
 lock, observes the exact `pg_blocking_pids` relation, then explicitly releases and
@@ -1118,8 +1119,10 @@ cannot move creation beyond that barrier. `FixtureReport` retains the body,
 all acquisition outcomes, all database cleanup results and drain. Native producer
 errors remain failures in the report even if the body handled their delivered
 error. Template initializers are Send and static; their task panics become native
-initializer errors so upstream awaits template abort. Initializer-owned pools and
-operations still require explicit close/join before returning.
+initializer errors so upstream awaits template abort. Initializers borrow
+`TemplateTarget` for SQL and migrations. The adapter awaits closure of its pool
+before the harness receives success or failure. Callers opening extra connections
+through `low_level_connect_options()` own their closure.
 
 A run rejects allocation beyond its own simultaneous-lease capacity. Harness
 clones share native admission: other owners must release leases for waiting
@@ -1459,7 +1462,7 @@ close, it requires database presence and absence of all database sessions,
 including detached ones. Applications must stop new connection producers first;
 this read does not fence a later connection. The minimal reference fixture uses
 two separately bounded one-slot admin pools: session observation and independent
-body/catalog diagnostics. Initializer pools remain caller-owned.
+body/catalog diagnostics. The template target owns the initializer’s one-slot pool.
 
 A timeout or native observation failure retains the lease and appears in
 `cleanup_progress`; independent databases keep cleaning. Repair the cause and

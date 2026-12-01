@@ -3067,8 +3067,10 @@ shared deferred drain covers prior accepted submissions, including other owners'
 result. A completed driver is never polled again; repeated observation borrows
 the same report or join error, and `into_report` moves the retained result out.
 Cancelling `FixtureRun::wait` permits resumed observation. Dropping the waiter
-loses the report but detaches the driver. Application operations/checkouts and
-initializer-created pools still require explicit join/release/close. Detached
+loses the report but detaches the driver. Template initializers borrow the bound
+target for SQL and migrations. The adapter awaits pool closure before returning
+to the harness. Application checkouts and connections opened through the
+initializer’s low-level options still require explicit release and closure. Detached
 backend termination, runtime death and internal driver failure have no completion
 guarantee. Low-level `DatabaseFixture` is must-use; its finish remains caller-owned
 and cancellation can trigger destructive lease Drop. Low-level template waiter

@@ -1,17 +1,21 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::postgres_container::{FIXTURE_TRANSPORT_QUERY, admin_database_url};
+use crate::postgres_container::{FIXTURE_TRANSPORT_QUERY, admin_database_url, fixture_options};
+
+mod name;
+use name::DatabaseName;
 
 const TEST_DB_CONNECTION_BUDGET_ENV: &str = "RUNLEDGER_TEST_DB_CONNECTION_BUDGET";
 const DEFAULT_TEST_DB_CONNECTION_BUDGET: usize = 64;
 const DEFAULT_CREATE_DATABASE_PERMITS: u32 = 9;
 
-static DATABASE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static EPHEMERAL_DB_CONNECTION_BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 #[derive(Debug)]
@@ -54,7 +58,7 @@ pub async fn setup_unmigrated_ephemeral_pool(
         .expect("create ephemeral database");
     let pool = PgPoolOptions::new()
         .max_connections(max_connections)
-        .connect(database.url())
+        .connect_with(fixture_options(database.url()).expect("resolve fixture connection"))
         .await
         .expect("connect postgres");
     (pool, database)
@@ -97,46 +101,60 @@ pub async fn teardown_ephemeral_pool(pool: PgPool, database: EphemeralDatabase) 
     database.teardown().await.expect("drop ephemeral database");
 }
 
-#[derive(Debug)]
 pub struct EphemeralDatabase {
-    identity: EphemeralDatabaseIdentity,
-    permit: Option<OwnedSemaphorePermit>,
+    name: DatabaseName,
+    url: String,
+    cleanup: DatabaseCleanup,
 }
 
-#[derive(Debug)]
-struct EphemeralDatabaseIdentity {
-    name: String,
-    url: String,
+enum DatabaseCleanup {
+    Armed {
+        admin: Arc<PgConnectOptions>,
+        permit: OwnedSemaphorePermit,
+    },
+    Complete,
+}
+
+impl std::fmt::Debug for EphemeralDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralDatabase")
+            .field("name", &self.name())
+            .finish_non_exhaustive()
+    }
 }
 
 impl EphemeralDatabase {
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.identity.name
+        self.name.as_str()
     }
 
     #[must_use]
     pub fn url(&self) -> &str {
-        &self.identity.url
+        &self.url
     }
 
     pub async fn teardown(mut self) -> Result<(), sqlx::Error> {
-        drop_database(self.name()).await?;
-        drop(self.permit.take());
+        if let DatabaseCleanup::Armed { admin, .. } = &self.cleanup {
+            drop_database_at(admin, &self.name).await?;
+            self.cleanup = DatabaseCleanup::Complete;
+        }
         Ok(())
     }
 }
 
 impl Drop for EphemeralDatabase {
     fn drop(&mut self) {
-        let Some(permit) = self.permit.take() else {
+        let DatabaseCleanup::Armed { admin, permit } =
+            std::mem::replace(&mut self.cleanup, DatabaseCleanup::Complete)
+        else {
             return;
         };
-        let name = self.identity.name.clone();
+        let name = self.name.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _permit = permit;
-                let _ = drop_database(&name).await;
+                let _ = drop_database_at(&admin, &name).await;
             });
         }
     }
@@ -152,23 +170,35 @@ async fn create_ephemeral_database_with_permit(
     permit: OwnedSemaphorePermit,
 ) -> Result<EphemeralDatabase, sqlx::Error> {
     let admin_url = admin_database_url().await;
-    let name = build_database_name(prefix);
-    let admin_pool = connect_admin_pool(admin_url).await?;
+    let admin = fixture_options(admin_url)?;
+    create_database_at(admin_url, admin, prefix, permit).await
+}
 
-    // build_database_name restricts the identifier to ASCII letters, digits and underscores.
-    let create_sql = format!("CREATE DATABASE {name}");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(create_sql))
-        .execute(&admin_pool)
-        .await?;
-    admin_pool.close().await;
-
-    Ok(EphemeralDatabase {
-        identity: EphemeralDatabaseIdentity {
-            url: with_database_name(admin_url, &name),
-            name,
+async fn create_database_at(
+    admin_url: &str,
+    admin: PgConnectOptions,
+    prefix: &str,
+    permit: OwnedSemaphorePermit,
+) -> Result<EphemeralDatabase, sqlx::Error> {
+    let name = DatabaseName::generate(prefix);
+    let url = with_database_name(admin_url, name.as_str());
+    let pool = connect_admin_pool(admin).await?;
+    // The generated name consists of ASCII letters, digits and underscores.
+    let create_sql = format!("CREATE DATABASE {}", name.as_str());
+    let result = sqlx::raw_sql(sqlx::AssertSqlSafe(create_sql))
+        .execute(&pool)
+        .await;
+    // Arm cleanup at acknowledgement, before the next await can be cancelled.
+    let database = result.map(|_| EphemeralDatabase {
+        name,
+        url,
+        cleanup: DatabaseCleanup::Armed {
+            admin: pool.connect_options(),
+            permit,
         },
-        permit: Some(permit),
-    })
+    });
+    pool.close().await;
+    database
 }
 
 pub async fn acquire_test_db_connection_budget(
@@ -207,47 +237,53 @@ fn ephemeral_db_connection_budget_size() -> usize {
         .unwrap_or(DEFAULT_TEST_DB_CONNECTION_BUDGET)
 }
 
+/// Drop a database by name on the currently admitted admin endpoint.
+/// Lowercase fixture identifiers are used exactly, including consecutive
+/// underscores. Other free-form input uses the historical prefix normalization.
+/// Prefer [`EphemeralDatabase::teardown`] for an acquired fixture.
 pub async fn drop_database(database_name: &str) -> Result<(), sqlx::Error> {
     let admin_url = admin_database_url().await;
-    let normalized = sanitize_identifier(database_name);
-    let admin_pool = connect_admin_pool(admin_url).await?;
+    drop_database_at(
+        &fixture_options(admin_url)?,
+        &DatabaseName::from_input(database_name),
+    )
+    .await
+}
 
+async fn drop_database_at(
+    admin: &PgConnectOptions,
+    name: &DatabaseName,
+) -> Result<(), sqlx::Error> {
+    let admin_pool = connect_admin_pool(admin.clone()).await?;
+    let result = terminate_and_drop(&admin_pool, name).await;
+    admin_pool.close().await;
+    result
+}
+
+async fn terminate_and_drop(admin_pool: &PgPool, name: &DatabaseName) -> Result<(), sqlx::Error> {
     sqlx::query(
         "SELECT pg_terminate_backend(pid)
          FROM pg_stat_activity
          WHERE datname = $1
            AND pid <> pg_backend_pid()",
     )
-    .bind(&normalized)
-    .fetch_all(&admin_pool)
+    .bind(name.as_str())
+    .execute(admin_pool)
     .await?;
 
-    // sanitize_identifier restricts the database name to a single SQL identifier.
-    let drop_sql = format!("DROP DATABASE IF EXISTS {normalized}");
+    let drop_sql = format!("DROP DATABASE IF EXISTS {}", name.as_str());
     sqlx::raw_sql(sqlx::AssertSqlSafe(drop_sql))
-        .execute(&admin_pool)
+        .execute(admin_pool)
         .await?;
-    admin_pool.close().await;
 
     Ok(())
 }
 
-async fn connect_admin_pool(admin_url: &str) -> Result<PgPool, sqlx::Error> {
+async fn connect_admin_pool(admin: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
         .max_connections(1)
-        .connect(admin_url)
+        .connect_with(admin)
         .await
-}
-
-fn build_database_name(prefix: &str) -> String {
-    let sanitized_prefix = sanitize_identifier(prefix);
-    let compact_prefix = if sanitized_prefix.len() > 24 {
-        sanitized_prefix[..24].to_string()
-    } else {
-        sanitized_prefix
-    };
-    let index = DATABASE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{}_{}_{}", compact_prefix, std::process::id(), index)
 }
 
 /// Replace the admin URL's database, dropping whatever followed it, and
@@ -260,42 +296,6 @@ fn with_database_name(admin_url: &str, database_name: &str) -> String {
         .rsplit_once('/')
         .expect("DATABASE_URL must include database name");
     format!("{base}/{database_name}{FIXTURE_TRANSPORT_QUERY}")
-}
-
-fn sanitize_identifier(input: &str) -> String {
-    let mut normalized = String::with_capacity(input.len() + 3);
-    let mut previous_was_underscore = false;
-
-    for ch in input.chars() {
-        let mapped = if ch.is_ascii_alphanumeric() || ch == '_' {
-            ch.to_ascii_lowercase()
-        } else {
-            '_'
-        };
-
-        if mapped == '_' {
-            if !previous_was_underscore {
-                normalized.push(mapped);
-            }
-            previous_was_underscore = true;
-        } else {
-            normalized.push(mapped);
-            previous_was_underscore = false;
-        }
-    }
-
-    if normalized.is_empty() {
-        normalized.push_str("db");
-    }
-    if normalized
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_ascii_digit())
-    {
-        normalized.insert_str(0, "db_");
-    }
-
-    normalized
 }
 
 #[cfg(test)]
@@ -502,9 +502,11 @@ mod tests {
     }
 
     async fn database_exists(database_name: &str) -> bool {
-        let admin_pool = connect_admin_pool(admin_database_url().await)
-            .await
-            .expect("connect admin pool");
+        let admin_pool = connect_admin_pool(
+            fixture_options(admin_database_url().await).expect("resolve admin options"),
+        )
+        .await
+        .expect("connect admin pool");
         let exists = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)",
         )
@@ -524,3 +526,6 @@ mod tests {
             .expect("query relation existence")
     }
 }
+
+#[cfg(test)]
+mod cleanup_tests;

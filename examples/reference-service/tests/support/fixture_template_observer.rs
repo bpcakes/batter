@@ -21,8 +21,8 @@ pub async fn template_recovery() -> ProbeResult {
             Box::pin(async move {
                 let spec = template_spec(&[], "observed-template-recovery-v1");
                 let template = scope
-                    .template(spec, |_| async {
-                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                    .template(spec, |_| {
+                        Box::pin(async { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()) })
                     })
                     .await?;
                 let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;

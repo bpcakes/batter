@@ -185,7 +185,9 @@ options and refuses unrepresentable endpoints before provisioning. Suite
 pools take the database name from their native lease. Only the standalone
 `harness_connect_options` helper checks an independently supplied lease URL.
 The pinned harness gives template initializers a URL. Use only its generated
-database path to build a `TemplateTarget` on the suite endpoint. The registry
+database path to bind the initializer’s private one-slot pool. Lend its SQL
+executor and migrator access through `TemplateTarget`, then await pool closure
+before the harness proceeds. Native options are an explicit escape hatch. The registry
 in `src/test_support/template.rs` owns native template locks across `start`
 and issues identity-only handles scoped to its entries. Refusal types live
 in `endpoint/refusal.rs`. Session observation and

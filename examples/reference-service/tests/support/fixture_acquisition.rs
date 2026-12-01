@@ -62,8 +62,8 @@ async fn create(
         }
         Creation::Template => {
             scope
-                .template(template_spec(&[], "cancelled-template-v1"), |_| async {
-                    Ok(())
+                .template(template_spec(&[], "cancelled-template-v1"), |_| {
+                    Box::pin(async { Ok(()) })
                 })
                 .await?;
         }
@@ -157,7 +157,7 @@ async fn prepare_suite(
     let template = if matches!(mode, Creation::Clone) {
         Some(
             suite
-                .template(template_spec(&[], "clone-source-v1"), |_| async { Ok(()) })
+                .template(template_spec(&[], "clone-source-v1"), async |_| Ok(()))
                 .await?,
         )
     } else {
@@ -232,12 +232,12 @@ async fn failed_template(panic_choice: FixtureFailure) -> ProbeResult {
     let (body_sender, body_receiver) = oneshot::channel();
     let mut run = FixtureSuite::new(harness.clone()).start(move |scope| Box::pin(async move {
         let result = tokio::select! {
-            result = scope.template(template_spec(&[], "failed-template-v1"), move |_| async move {
+            result = scope.template(template_spec(&[], "failed-template-v1"), move |_| Box::pin(async move {
                 let _ = ready_sender.send(());
                 let _ = release_receiver.await;
                 assert!(!panic, "controlled template initializer panic");
                 Err(std::io::Error::other("controlled initializer failure").into())
-            }) => result.map(|_| ()),
+            })) => result.map(|_| ()),
             _ = cancel_receiver => Err(FixtureError::ObservationTimeout),
         };
         let _ = body_sender.send(());

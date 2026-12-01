@@ -20,19 +20,18 @@ use super::{ConnectionPlan, DatabaseFixture, FixtureError, FixtureSuite};
 /// The target check runs inside the same task: a refusal then drops the
 /// initializer there too, so a panic in its destructor still reaches the
 /// awaited abort instead of unwinding past it.
-async fn in_task<F, Fut>(
+async fn in_task<F>(
     endpoint: Arc<HarnessEndpoint>,
     url: String,
     initializer: F,
 ) -> Result<(), BoxError>
 where
-    F: FnOnce(TemplateTarget) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<(), BoxError>> + Send + 'static,
+    F: for<'a> FnOnce(&'a TemplateTarget) -> FixtureBody<'a, (), BoxError> + Send + 'static,
 {
     tokio::spawn(with_current_dispatch(initialize(
         endpoint,
         url,
-        initializer,
+        async move |target: &TemplateTarget| initializer(target).await,
     )))
     .await
     .map_err(|error| Box::new(error) as BoxError)?
@@ -109,7 +108,8 @@ pub struct FixtureScope {
 
 impl FixtureScope {
     /// Retain a stable upstream template. Initializer policy remains caller-owned.
-    /// Initializers must explicitly close any pools they create before returning.
+    /// Initializers borrow the bound target. The adapter closes its pool before
+    /// the harness receives success or failure.
     /// Preparation is an owned producer, so its initializer must be Send and static.
     /// Cancelling this waiter does not cancel preparation or discard its failure.
     /// The initializer receives the same [`TemplateTarget`] as
@@ -118,15 +118,15 @@ impl FixtureScope {
     /// starts no producer, so the report records nothing for it.
     ///
     /// Migration: 0.0.1 took `FnOnce(String)` and returned the harness's
-    /// `DatabaseTemplate`; see [`TemplateTarget`] and [`FixtureTemplate`].
-    pub async fn template<F, Fut>(
+    /// `DatabaseTemplate`. Return a boxed future borrowing the [`TemplateTarget`]
+    /// and retain the [`FixtureTemplate`] that this scope issues.
+    pub async fn template<F>(
         &mut self,
         spec: TemplateSpec,
         initializer: F,
     ) -> Result<FixtureTemplate, FixtureError>
     where
-        F: FnOnce(TemplateTarget) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(), BoxError>> + Send + 'static,
+        F: for<'a> FnOnce(&'a TemplateTarget) -> FixtureBody<'a, (), BoxError> + Send + 'static,
     {
         // Refuse before the lookup: the harness can return a cached template
         // without polling the initializer.
@@ -152,20 +152,16 @@ impl FixtureScope {
     /// # async fn example(suite: FixtureSuite) -> Result<(), Box<dyn std::error::Error>> {
     /// let run = suite.start(|scope| Box::pin(async move {
     ///     let schema = scope
-    ///         .template(template_spec(&[], "schema-v1"), |target| async move {
-    ///             let pool = PgPoolOptions::new().connect_with(target.connect_options()).await?;
-    ///             sqlx::query("CREATE TABLE items (id bigint)").execute(&pool).await?;
-    ///             pool.close().await;
+    ///         .template(template_spec(&[], "schema-v1"), |target| Box::pin(async move {
+    ///             sqlx::query("CREATE TABLE items (id bigint)").execute(target.executor()).await?;
     ///             Ok(())
-    ///         })
+    ///         }))
     ///         .await?;
     ///     let seeded = scope
-    ///         .derive(&schema, template_spec(&[], "seed-v1"), |target| async move {
-    ///             let pool = PgPoolOptions::new().connect_with(target.connect_options()).await?;
-    ///             sqlx::query("INSERT INTO items VALUES (1)").execute(&pool).await?;
-    ///             pool.close().await;
+    ///         .derive(&schema, template_spec(&[], "seed-v1"), |target| Box::pin(async move {
+    ///             sqlx::query("INSERT INTO items VALUES (1)").execute(target.executor()).await?;
     ///             Ok(())
-    ///         })
+    ///         }))
     ///         .await?;
     ///     let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
     ///     let _fixture = scope.from_template(&seeded, &plan).await?;
@@ -174,15 +170,17 @@ impl FixtureScope {
     /// run.into_report().await?.into_result()?;
     /// # Ok(()) }
     /// ```
-    pub async fn derive<F, Fut>(
+    ///
+    /// Migration: replace the owned `TemplateTarget` initializer with a boxed
+    /// future borrowing the child target, as above.
+    pub async fn derive<F>(
         &mut self,
         parent: &FixtureTemplate,
         spec: TemplateSpec,
         initializer: F,
     ) -> Result<FixtureTemplate, FixtureError>
     where
-        F: FnOnce(TemplateTarget) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(), BoxError>> + Send + 'static,
+        F: for<'a> FnOnce(&'a TemplateTarget) -> FixtureBody<'a, (), BoxError> + Send + 'static,
     {
         // The endpoint refusal comes first on every template entry point.
         let endpoint = self.endpoint.checked()?;
@@ -234,6 +232,9 @@ impl FixtureScope {
     }
 
     /// Clone only a template retained by this scope's suite, with checked capacity.
+    ///
+    /// Migration: replace `&postgres_test_harness::DatabaseTemplate` with a
+    /// [`FixtureTemplate`] issued by this scope or its receiving suite.
     pub async fn from_template(
         &self,
         template: &FixtureTemplate,

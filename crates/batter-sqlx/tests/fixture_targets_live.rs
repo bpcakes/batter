@@ -8,7 +8,7 @@ use batter_sqlx::test_support::{
 use postgres_test_harness::{
     BoxError, HarnessConfig, POSTGRES_TEST_ADMIN_URL_ENV, PostgresHarness, cleanup_stale_databases,
 };
-use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use url::Url;
 
 fn admin_url() -> Result<Url, BoxError> {
@@ -75,12 +75,12 @@ async fn fragment_refusal_precedes_provisioning() -> Result<(), BoxError> {
         }
         assert_fragment(suite.empty(&plan).await);
         let spec = template_spec(&[], "fragment");
-        assert_fragment(suite.template(spec, |_| async { Ok(()) }).await);
+        assert_fragment(suite.template(spec, async |_| Ok(())).await);
         let report = suite
             .start(move |scope| {
                 Box::pin(async move {
                     assert_fragment(scope.empty(&plan).await);
-                    assert_fragment(scope.template(spec, |_| async { Ok(()) }).await);
+                    assert_fragment(scope.template(spec, |_| Box::pin(async { Ok(()) })).await);
                     Ok::<_, FixtureError>(())
                 })
             })
@@ -106,14 +106,31 @@ async fn encoded_application_name_reaches_template_and_lease() -> Result<(), Box
         let mut suite = FixtureSuite::new(harness);
         let query = "SELECT current_database()::text, session_user::text, \
                      current_setting('application_name')";
+        let spec = template_spec(&[], "encoded");
+        let failure = suite
+            .template(spec, async |target| {
+                sqlx::query("SELECT 1 / 0")
+                    .execute(target.executor())
+                    .await?;
+                Ok(())
+            })
+            .await
+            .expect_err("an SQL failure must abort the template");
+        assert!(
+            matches!(failure,
+                FixtureError::Harness(postgres_test_harness::Error::TemplateInitializer { source })
+                if source.downcast_ref::<sqlx::Error>().and_then(sqlx::Error::as_database_error)
+                    .and_then(|error| error.code()).as_deref() == Some("22012")
+            ),
+            "retain the original query failure after abort"
+        );
+        // Retrying the same fingerprint must run the initializer on a fresh child.
         let owner = user.clone();
         let template = suite
-            .template(template_spec(&[], "encoded"), |target| async move {
-                let mut connection = PgConnection::connect_with(&target.connect_options()).await?;
-                let result = sqlx::query_as::<_, (String, String, String)>(query)
-                    .fetch_one(&mut connection)
-                    .await;
-                let actual = batter_test_support::finish(result, connection.close().await)?;
+            .template(spec, async move |target| {
+                let actual = sqlx::query_as::<_, (String, String, String)>(query)
+                    .fetch_one(target.executor())
+                    .await?;
                 let expected = (
                     target.database_name().to_owned(),
                     owner,
@@ -159,18 +176,16 @@ async fn same_native_template_has_distinct_suite_handles() -> Result<(), BoxErro
         let mut first = FixtureSuite::new(harness.clone());
         let mut second = FixtureSuite::new(harness);
         let spec = template_spec(&[], "shared");
-        let foreign = first.template(spec, |_| async { Ok(()) }).await?;
+        let foreign = first.template(spec, async |_| Ok(())).await?;
         let local = second
-            .template(spec, |_| async {
-                Err("unexpected native cache miss".into())
-            })
+            .template(spec, async |_| Err("unexpected native cache miss".into()))
             .await?;
         assert_eq!(foreign.database_name(), local.database_name());
         assert_eq!(foreign.fingerprint(), local.fingerprint());
         let child = template_spec(&[], "child");
         let plan = plan()?;
         assert!(matches!(
-            second.derive(&foreign, child, |_| async { Ok(()) }).await,
+            second.derive(&foreign, child, async |_| { Ok(()) }).await,
             Err(FixtureError::UnknownTemplate)
         ));
         assert!(matches!(
@@ -181,7 +196,9 @@ async fn same_native_template_has_distinct_suite_handles() -> Result<(), BoxErro
             .start(move |scope| {
                 Box::pin(async move {
                     assert!(matches!(
-                        scope.derive(&foreign, child, |_| async { Ok(()) }).await,
+                        scope
+                            .derive(&foreign, child, |_| Box::pin(async { Ok(()) }))
+                            .await,
                         Err(FixtureError::UnknownTemplate)
                     ));
                     assert!(matches!(
@@ -189,11 +206,13 @@ async fn same_native_template_has_distinct_suite_handles() -> Result<(), BoxErro
                         Err(FixtureError::UnknownTemplate)
                     ));
                     let cached = scope
-                        .template(spec, |_| async {
-                            Err("unexpected native cache miss".into())
+                        .template(spec, |_| {
+                            Box::pin(async { Err("unexpected native cache miss".into()) })
                         })
                         .await?;
-                    scope.derive(&cached, child, |_| async { Ok(()) }).await?;
+                    scope
+                        .derive(&cached, child, |_| Box::pin(async { Ok(()) }))
+                        .await?;
                     scope.from_template(&local, &plan).await?;
                     Ok::<_, FixtureError>(())
                 })
@@ -216,14 +235,12 @@ async fn retained_report_does_not_hold_template_lock() -> Result<(), BoxError> {
         let project = harness.project().as_str().to_owned();
         let mut suite = FixtureSuite::new(harness.clone());
         let spec = template_spec(&[], "lock");
-        let template = suite.template(spec, |_| async { Ok(()) }).await?;
+        let template = suite.template(spec, async |_| Ok(())).await?;
         let before = cleanup_stale_databases(url.as_str(), &project, Duration::ZERO).await?;
         assert_eq!((before.skipped_active, before.dropped_templates), (1, 0));
         let mut other_suite = FixtureSuite::new(harness);
         other_suite
-            .template(spec, |_| async {
-                Err("unexpected native cache miss".into())
-            })
+            .template(spec, async |_| Err("unexpected native cache miss".into()))
             .await?;
         let name = template.database_name().to_owned();
         let report = suite

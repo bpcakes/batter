@@ -1019,8 +1019,9 @@ pool capacity, ordered template inputs and bounded lock observation. Use
 waiters is possible. The driver joins producers after body exit, then closes
 pools, cleans leases and drains deferred cleanup. Reports preserve acquisition
 failures even when the body handles them. Template initializers must be Send and
-static; panic reaches upstream's awaited abort path. Their own pools/operations
-still require explicit close/join.
+static. They borrow a target for SQL and migrations. The adapter closes its
+one-slot pool before passing success, failure or a task panic to the harness.
+Connections opened via `low_level_connect_options()` require caller-owned closure.
 
 Harness clones share native admission; other owners must release leases for
 waiting acquisitions to progress. The caller owns server shutdown after all runs

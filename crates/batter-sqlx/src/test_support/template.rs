@@ -1,9 +1,12 @@
 //! Fixture templates and the typed target their initializers prepare.
 
-use std::{fmt, future::Future, sync::Arc};
+use std::{fmt, panic::AssertUnwindSafe, sync::Arc};
+
+use futures_util::FutureExt;
 
 use postgres_test_harness::{BoxError, DatabaseTemplate, TemplateFingerprint};
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{Executor, PgPool, Postgres};
 
 use super::FixtureError;
 use super::endpoint::HarnessEndpoint;
@@ -30,7 +33,7 @@ use super::endpoint::HarnessEndpoint;
 /// use sqlx::postgres::PgPoolOptions;
 /// # async fn example(mut suite: FixtureSuite) -> Result<(), Box<dyn std::error::Error>> {
 /// let template: FixtureTemplate = suite
-///     .template(template_spec(&[], "empty-v1"), |_target| async { Ok(()) })
+///     .template(template_spec(&[], "empty-v1"), async |_| Ok(()))
 ///     .await?;
 /// println!("cloning {}", template.database_name());
 /// let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
@@ -72,42 +75,36 @@ impl fmt::Debug for FixtureTemplate {
 /// The database a template initializer prepares, on the server the harness
 /// provisioned it on.
 ///
-/// Built from the suite's one parse of the harness admin URL and the name the
-/// harness recorded, exactly as fixture pools are, so the initializer never
-/// handles URL text that SQLx could read differently from the harness. The
-/// process environment is checked again, and the options built, just before
-/// the initializer runs; later calls return clones of those options.
+/// The initializer borrows a one-connection pool bound to the provisioned
+/// database. Use [`Self::executor`] for SQL and [`Self::migrate`] for SQLx
+/// migrations. The adapter closes the pool before returning to the harness.
 ///
-/// Migration: 0.0.1 initializers took the harness URL as a `String`. Replace
-/// `|url| async move { PgPoolOptions::new().connect(&url).await? .. }` with
-/// `|target| async move { PgPoolOptions::new().connect_with(target.connect_options()).await? .. }`.
+/// Migration: replace a harness URL `String` or `TemplateTarget::connect_options`
+/// and caller-owned pool with SQL executed on the borrowed target.
 ///
 /// ```no_run
-/// use batter_sqlx::test_support::{FixtureSuite, TemplateTarget};
+/// use batter_sqlx::test_support::FixtureSuite;
 /// use postgres_test_harness::TemplateSpec;
-/// use sqlx::postgres::PgPoolOptions;
 /// # async fn example(mut suite: FixtureSuite, spec: TemplateSpec) -> Result<(), Box<dyn std::error::Error>> {
-/// let template = suite
-///     .template(spec, |target: TemplateTarget| async move {
-///         let pool = PgPoolOptions::new()
-///             .max_connections(1)
-///             .connect_with(target.connect_options())
-///             .await?;
-///         sqlx::query("CREATE TABLE items (id bigint PRIMARY KEY)")
-///             .execute(&pool)
-///             .await?;
-///         pool.close().await;
-///         Ok(())
-///     })
-///     .await?;
+/// let template = suite.template(spec, async |target| {
+///     sqlx::query("CREATE TABLE items (id bigint PRIMARY KEY)")
+///         .execute(target.executor())
+///         .await?;
+///     Ok(())
+/// }).await?;
 /// # drop(template);
 /// # Ok(()) }
 /// ```
+///
+/// ```compile_fail,E0521
+/// use batter_sqlx::test_support::TemplateTarget;
+/// fn detach(target: &TemplateTarget) {
+///     tokio::spawn(async move { sqlx::query("SELECT 1").execute(target.executor()).await });
+/// }
+/// ```
 pub struct TemplateTarget {
     database: String,
-    /// Built when the target is, right after the environment check, so caller
-    /// code never runs SQLx's environment-reading constructor.
-    options: PgConnectOptions,
+    pool: PgPool,
 }
 
 impl TemplateTarget {
@@ -127,7 +124,10 @@ impl TemplateTarget {
             .ok_or_else(|| sqlx::Error::Configuration(Box::new(super::LeaseDatabaseMismatch)))?
             .to_owned();
         let options = endpoint.fixture_options(&database)?;
-        Ok(Self { database, options })
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
+        Ok(Self { database, pool })
     }
 
     /// The template database being initialized.
@@ -135,13 +135,31 @@ impl TemplateTarget {
         &self.database
     }
 
-    /// SQLx options for the template database, every endpoint field set
-    /// explicitly as for fixture pools: host or Unix socket, port, the harness
-    /// admin login, plaintext transport, `application_name` and startup
-    /// `options`. A caller that changes the host or database afterwards
-    /// leaves the template.
-    pub fn connect_options(&self) -> PgConnectOptions {
-        self.options.clone()
+    /// Execute SQL on the template's pool. Its endpoint and owner stay private.
+    ///
+    /// Migration: replace `TemplateTarget::connect_options` and pool construction
+    /// with `sqlx::query("SELECT 1").execute(target.executor()).await?`.
+    pub fn executor(&self) -> impl Executor<'_, Database = Postgres> {
+        &self.pool
+    }
+
+    /// Apply a SQLx migration bundle on this template, e.g.
+    /// `target.migrate(&sqlx::migrate!()).await?`.
+    pub async fn migrate(
+        &self,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> Result<(), sqlx::migrate::MigrateError> {
+        migrator.run(&self.pool).await
+    }
+
+    /// Escape hatch for clients that require native options. Changing these
+    /// options can select another server or database. The caller owns every
+    /// connection it opens and must close it before the initializer returns.
+    ///
+    /// Migration: for custom clients that used `TemplateTarget::connect_options`,
+    /// use `target.low_level_connect_options()` and retain those obligations.
+    pub fn low_level_connect_options(&self) -> PgConnectOptions {
+        (*self.pool.connect_options()).clone()
     }
 }
 
@@ -191,17 +209,17 @@ impl TemplateRegistry {
 
 /// Run `initializer` on the suite endpoint for the native callback's database.
 /// A refusal fails initialization, so the harness aborts the template.
-pub(super) async fn initialize<F, Fut>(
+pub(super) async fn initialize(
     endpoint: Arc<HarnessEndpoint>,
     harness_url: String,
-    initializer: F,
-) -> Result<(), BoxError>
-where
-    F: FnOnce(TemplateTarget) -> Fut,
-    Fut: Future<Output = Result<(), BoxError>>,
-{
+    initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
+) -> Result<(), BoxError> {
     let target = TemplateTarget::new(&endpoint, &harness_url)?;
-    initializer(target).await
+    let result = AssertUnwindSafe(async { initializer(&target).await })
+        .catch_unwind()
+        .await;
+    target.pool.close().await;
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[cfg(test)]

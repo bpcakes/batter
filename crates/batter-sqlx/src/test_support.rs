@@ -53,10 +53,12 @@ pub use verification::{
     pause_next_verification_ledger_lock,
 };
 
-use std::{fmt, future::Future, sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use batter_test_support::{TestFailure, finish};
-use postgres_test_harness::{DatabaseLease, FingerprintBuilder, PostgresHarness, TemplateSpec};
+use postgres_test_harness::{
+    BoxError, DatabaseLease, FingerprintBuilder, PostgresHarness, TemplateSpec,
+};
 use sqlx::{PgConnection, PgPool};
 pub(crate) use verification::{
     pause_after_verification_ledger_lock, pause_before_verification_ledger_history,
@@ -230,11 +232,10 @@ impl FixtureSuite {
 
     /// Retain a template so unchanged inputs reuse upstream initialization.
     ///
-    /// The initializer owns and must close its native pools on returned success
-    /// and failure. Its capacity is a separately bounded suite resource.
-    /// This manual path does not catch initializer panic or retain preparation
-    /// after cancellation; upstream can retain an initializing template outside
-    /// deferred drain. Use [`FixtureScope::template`] inside [`Self::start`] for
+    /// The adapter owns the target’s one-slot pool and awaits closure before
+    /// returning an initializer result or propagating its panic.
+    /// This manual path propagates initializer panics. Cancelling preparation
+    /// can leave an initializing template outside upstream deferred drain. Use [`FixtureScope::template`] inside [`Self::start`] for
     /// owned preparation and panic-to-abort handling. Neither path joins detached
     /// initializer operations or promises cleanup of initializer-owned live pools.
     /// Both return [`FixtureError::Endpoint`] for an ambient `PG*` variable or
@@ -246,17 +247,14 @@ impl FixtureSuite {
     /// appeared since the lookup, the harness aborts the template before
     /// invoking the caller's initializer.
     ///
-    /// Migration: 0.0.1 took `FnOnce(String)` and returned the harness's
-    /// `DatabaseTemplate`; see [`TemplateTarget`] and [`FixtureTemplate`].
-    pub async fn template<F, Fut>(
+    /// Migration: replace `FnOnce(String)` or an owned `TemplateTarget` callback
+    /// with `async |target| { ... }` borrowing the target. The returned
+    /// [`FixtureTemplate`] replaces the harness’s `DatabaseTemplate`.
+    pub async fn template(
         &mut self,
         spec: TemplateSpec,
-        initializer: F,
-    ) -> Result<FixtureTemplate, FixtureError>
-    where
-        F: FnOnce(TemplateTarget) -> Fut,
-        Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>,
-    {
+        initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
+    ) -> Result<FixtureTemplate, FixtureError> {
         // Refuse before the lookup: the harness can return a cached template
         // without polling the initializer.
         let endpoint = self.endpoint.checked()?;
@@ -275,39 +273,32 @@ impl FixtureSuite {
     ///
     /// The same contract as [`Self::template`], including the endpoint
     /// refusal before lookup and the [`TemplateTarget`] the initializer
-    /// receives, here for the writable child copy. `spec` fingerprints only
+    /// borrows, here for the writable child copy. `spec` fingerprints only
     /// the local step. A `parent` this suite did not retain is refused with
     /// [`FixtureError::UnknownTemplate`].
     ///
     /// ```no_run
     /// use batter_sqlx::test_support::{FixtureSuite, FixtureTemplate};
     /// use postgres_test_harness::TemplateSpec;
-    /// use sqlx::postgres::PgPoolOptions;
     /// # async fn example(mut suite: FixtureSuite, parent: FixtureTemplate, spec: TemplateSpec) -> Result<(), Box<dyn std::error::Error>> {
     /// let child = suite
-    ///     .derive(&parent, spec, |target| async move {
-    ///         let pool = PgPoolOptions::new()
-    ///             .max_connections(1)
-    ///             .connect_with(target.connect_options())
-    ///             .await?;
-    ///         sqlx::query("INSERT INTO items VALUES (1)").execute(&pool).await?;
-    ///         pool.close().await;
+    ///     .derive(&parent, spec, async |target| {
+    ///         sqlx::query("INSERT INTO items VALUES (1)").execute(target.executor()).await?;
     ///         Ok(())
     ///     })
     ///     .await?;
     /// # drop(child);
     /// # Ok(()) }
     /// ```
-    pub async fn derive<F, Fut>(
+    ///
+    /// Migration: replace the owned `TemplateTarget` initializer with an
+    /// async closure borrowing the child target, as above.
+    pub async fn derive(
         &mut self,
         parent: &FixtureTemplate,
         spec: TemplateSpec,
-        initializer: F,
-    ) -> Result<FixtureTemplate, FixtureError>
-    where
-        F: FnOnce(TemplateTarget) -> Fut,
-        Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>,
-    {
+        initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
+    ) -> Result<FixtureTemplate, FixtureError> {
         // The endpoint refusal comes first on every template entry point.
         let endpoint = self.endpoint.checked()?;
         let parent = self.templates.get(parent)?.clone();
@@ -337,6 +328,9 @@ impl FixtureSuite {
 
     /// Low-level clone acquisition, validating capacity and retained template identity.
     /// Prefer `start` when cleanup must survive a body error or panic.
+    ///
+    /// Migration: replace `&postgres_test_harness::DatabaseTemplate` with a
+    /// [`FixtureTemplate`] obtained from this suite’s `template` or `derive`.
     pub async fn from_template(
         &self,
         template: &FixtureTemplate,

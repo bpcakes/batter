@@ -59,7 +59,7 @@ async fn ambient_after_endpoint_validation_refuses_pool_and_initializer_options(
     let error = initialize(
         Arc::new(endpoint),
         "postgres://owner@127.0.0.1/pgh_template".into(),
-        |_| async { panic!("initializer ran after the environment changed") },
+        async |_| panic!("initializer ran after the environment changed"),
     )
     .await
     .unwrap_err();
@@ -69,8 +69,8 @@ async fn ambient_after_endpoint_validation_refuses_pool_and_initializer_options(
     );
 }
 
-#[test]
-fn targets_select_the_recorded_database_on_the_harness_endpoint() {
+#[tokio::test]
+async fn targets_select_the_recorded_database_on_the_harness_endpoint() {
     for (admin, harness_url) in [
         (
             "postgres://owner:p@127.0.0.1:6543/postgres?sslmode=disable&application_name=a%20b",
@@ -89,7 +89,7 @@ fn targets_select_the_recorded_database_on_the_harness_endpoint() {
     ] {
         let target = TemplateTarget::new(&endpoint(admin), harness_url).expect(harness_url);
         assert_eq!(target.database_name(), "pgh_template_1");
-        let options = target.connect_options();
+        let options = target.low_level_connect_options();
         assert_eq!(options.get_database(), Some("pgh_template_1"), "{admin}");
         assert_eq!(options.get_username(), "owner");
         assert!(matches!(
@@ -102,18 +102,21 @@ fn targets_select_the_recorded_database_on_the_harness_endpoint() {
         "postgres://owner:p@db%2Bblue.example/pgh_template_1",
     )
     .unwrap();
-    assert_eq!(tcp.connect_options().get_host(), "db+blue.example");
+    assert_eq!(
+        tcp.low_level_connect_options().get_host(),
+        "db+blue.example"
+    );
 }
 
-#[test]
-fn only_the_generated_path_selects_the_template_database() {
+#[tokio::test]
+async fn only_the_generated_path_selects_the_template_database() {
     let admin = endpoint("postgres://u@127.0.0.1:5432/postgres?application_name=fixture%23local");
     let target = TemplateTarget::new(
         &admin,
         "postgres://ignored@elsewhere:6543/pgh_template_1?application_name=other",
     )
     .unwrap();
-    let options = target.connect_options();
+    let options = target.low_level_connect_options();
     assert_eq!(options.get_username(), "u");
     assert_eq!(options.get_port(), 5432);
     assert_eq!(options.get_host(), "127.0.0.1");
@@ -137,8 +140,8 @@ fn only_the_generated_path_selects_the_template_database() {
     );
 }
 
-#[test]
-fn debug_output_names_only_the_database() {
+#[tokio::test]
+async fn debug_output_names_only_the_database() {
     let target = TemplateTarget::new(
         &endpoint("postgres://owner:secret-marker@127.0.0.1:5432/postgres"),
         "postgres://owner:secret-marker@127.0.0.1:5432/pgh_template_1",
@@ -149,4 +152,21 @@ fn debug_output_names_only_the_database() {
         !text.contains("secret-marker") && text.contains("pgh_template_1"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn returned_initializer_error_closes_the_target_pool() {
+    let mut witness = None;
+    let error = initialize(
+        endpoint("postgres://u@127.0.0.1/postgres"),
+        "postgres://u@127.0.0.1/pgh_child".into(),
+        async |target| {
+            witness = Some(target.pool.clone());
+            Err("seed failed".into())
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "seed failed");
+    assert!(witness.expect("initializer ran").is_closed());
 }

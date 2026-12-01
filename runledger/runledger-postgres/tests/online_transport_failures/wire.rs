@@ -204,6 +204,7 @@ impl Relay {
             options: options
                 .clone()
                 .host("127.0.0.1")
+                .hostaddr(address.ip())
                 .port(address.port())
                 .ssl_mode(PgSslMode::Disable),
             reached,

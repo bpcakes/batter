@@ -6,6 +6,16 @@ All notable changes to this workspace are documented here.
 
 [Compare changes](https://github.com/bpcakes/batter/compare/runledger-v0.13.0...HEAD)
 
+### Test database cleanup
+
+- Acquired databases retain their exact generated identifier and admin connection
+  options through explicit teardown and the runtime drop fallback (`batter-c5ci.28`).
+- **Breaking:** the standalone `runledger_test_support::drop_database` preserves
+  repeated underscores in a lowercase fixture identifier. Previously
+  `drop_database("fixture__1").await?` dropped `fixture_1`. To remove
+  `fixture_1`, now pass `drop_database("fixture_1").await?`. Passing
+  `"fixture__1"` removes that exact database. There is no new diagnostic.
+
 ### Workflow completion lock order
 
 Workflow job completion, external completion, append, step-key listing for

@@ -20,6 +20,12 @@ Checked the locked postgres-test-harness revision `3d525e6f` for `batter-c5ci.26
   callers only the generated name, fingerprint and registry-entry identity.
   [Lease and template implementation](https://github.com/bpcakes/postgres-test-harness/blob/3d525e6fc5745ce2e2437c7997de5cccdecff4ac/src/harness.rs)
 
+- SQLx 0.9.1 stores connection options in a lazily constructed pool, and
+  `Pool::close` waits for checked-out connections. Template initialization
+  lends the pool’s executor and runs migrations through the pool, then awaits
+  close before yielding the initializer result. [Pool construction](https://github.com/transact-rs/sqlx/blob/v0.9.1/sqlx-core/src/pool/options.rs),
+  [pool closure](https://github.com/transact-rs/sqlx/blob/v0.9.1/sqlx-core/src/pool/mod.rs)
+
 ## Fixture login pools (2026-10-31)
 
 Owning Bead: `batter-7r3.8`. Checked the locked SQLx 0.9.0 registry sources,

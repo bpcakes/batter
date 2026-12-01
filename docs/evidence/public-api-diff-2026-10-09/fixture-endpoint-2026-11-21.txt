@@ -74,3 +74,18 @@ module through a glob re-export, so its walked entries are unchanged.
 
 ## runledger-test-support: 30 -> 30 entries; 0 removed, 0 added
 
+
+## Follow-up comparison, 2026-12-01 (batter-c5ci.28)
+
+Before: chore/sqlx-0.9.1 a8431823. After: the repaired working tree.
+Same nightly, all-features rustdoc JSON and surface.py procedure as above.
+The by-name changes follow. Manual template and derive callbacks now borrow
+&TemplateTarget in an async closure. Owned scope callbacks return a boxed Send
+future borrowing the same target. Both from_template methods take &FixtureTemplate.
+
+## batter-sqlx: 1431 -> 1433 entries; 1 removed, 3 added
+- REMOVED method batter_sqlx::test_support::TemplateTarget::connect_options
++ ADDED   method batter_sqlx::test_support::TemplateTarget::executor
++ ADDED   method batter_sqlx::test_support::TemplateTarget::low_level_connect_options
++ ADDED   method batter_sqlx::test_support::TemplateTarget::migrate
+

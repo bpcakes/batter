@@ -14,11 +14,40 @@ contracts, capability facts and validation history.
   and IPv6 URL hosts keep correct brackets, so the reference native-options test
   now round-trips `[::1]`. The private live fixture still rejects IPv6
   literals. See [the upgrade record](docs/references/ecosystem.md#sqlx-091-upgrade-2026-11-18).
-- Behavior change inherited from SQLx 0.9.1: URL parsing now fills an unset
-  `hostaddr` from an ambient `PGHOSTADDR`, as libpq does, so applications whose
-  only PostgreSQL client is SQLx follow libpq's environment semantics. SQLx
-  still differs from libpq in one case: a Unix socket takes precedence over a
-  declared `hostaddr`.
+- **Breaking:** SQLx 0.9.1 stores TCP `hostaddr` separately from `host`.
+  On 0.9.0 an explicit URL host or `.host("db.internal")` selected that host.
+  On 0.9.1 an inherited `PGHOSTADDR` selects the TCP address even with that
+  explicit host. A stale address can cause a connection error or a successful
+  connection to a different server. There is no dedicated warning.
+  For a direct SQLx application that should dial the URL host:
+
+  ```sh
+  # Before (0.9.0): connects to db.internal.
+  PGHOSTADDR=127.0.0.2 DATABASE_URL=postgres://owner@db.internal/app ./service
+  # After (0.9.1): remove the address override.
+  env -u PGHOSTADDR DATABASE_URL=postgres://owner@db.internal/app ./service
+  ```
+
+  SQLx still prefers a Unix socket to a declared `hostaddr`. The fixture
+  admission rules below apply separately.
+- **Breaking:** the reference service’s `ServingSettings` and
+  `MaintenanceSettings` now validate the decoded TCP host in `DATABASE_URL`
+  during `from_sources` and `from_process`. Both previously accepted
+  percent-encoded brackets in a domain, including brackets around an IPv6
+  literal. Both now report `DATABASE_URL: explicit TCP host required`.
+
+  | Previously accepted host in `DATABASE_URL` | Replacement |
+  | --- | --- |
+  | `postgres://user:pw@%5B%3A%3A1%5D/db?sslmode=disable` | `postgres://user:pw@[::1]/db?sslmode=disable` |
+  | `postgres://user:pw@%5Blocalhost%5D/db?sslmode=disable` | `postgres://user:pw@localhost/db?sslmode=disable` |
+  | `postgres://user:pw@localhost%3A5432/db?sslmode=disable` | `postgres://user:pw@localhost:5432/db?sslmode=disable` |
+  | `postgres://user:pw@localhost%20/db?sslmode=disable` | `postgres://user:pw@localhost/db?sslmode=disable` |
+
+  Remove stray brackets, decoded whitespace and control characters from the
+  host. Give the intended TCP hostname when encoded URL delimiters appear
+  inside its name. A percent-encoded bare IPv6 host such as `%3A%3A1` still
+  selects `::1`.
+
 - Fixture pools now read their endpoint once with the fixture harness's own
   parser (`batter-c5ci`). `ConnectionPlan` resolution, both template paths and
   the new `batter_sqlx::test_support::{harness_connect_options,
@@ -109,6 +138,12 @@ contracts, capability facts and validation history.
   // After: encode a literal # in a setting, or remove an unintended fragment.
   "postgres://owner@db.internal/postgres?application_name=fixture%23local"
 
+  // Before: peer authentication could use the OS username.
+  "postgres://%2Ftmp/postgres"
+  // After: name the peer-authenticated OS user explicitly (here, owner).
+  // Endpoint(MissingUser): "the fixture admin URL names no user".
+  "postgres://owner@%2Ftmp/postgres"
+
   // Before: `hostaddr`, several hosts (`db-a,db-b`), several ports, no host,
   // or settings SQLx options cannot carry (`target_session_attrs`,
   // `load_balance_hosts`, `keepalives*`, `tcp_user_timeout`, a required TLS
@@ -180,9 +215,9 @@ contracts, capability facts and validation history.
   (`batter-c5ci.24`). In 0.0.1 the initializer received the harness URL text,
   which SQLx could read differently from the harness (an ambient `PG*`
   variable, a `dbname` parameter, a passfile), and the returned template's own
-  `derive` handed its initializer that raw URL too. `TemplateTarget` exposes
-  only `connect_options()`, built from the suite's tokio-postgres parse
-  exactly as fixture pools are, and `database_name()`. `FixtureTemplate`
+  `derive` handed its initializer that raw URL too. The initializer now borrows
+  the target for SQL and migrations. The adapter owns its one-slot pool and
+  awaits closure before returning to the harness. `FixtureTemplate`
   exposes only `database_name()` and `fingerprint()`; children are derived
   through the new `FixtureSuite::derive` and `FixtureScope::derive`, which
   retain the child, refuse an unretained parent with `UnknownTemplate`, check
@@ -203,27 +238,66 @@ contracts, capability facts and validation history.
   let lease = template.database().await?;
   let pool = template.prewarm(4).await?;
   // After
-  let template: FixtureTemplate = suite
-      .template(spec, |target: TemplateTarget| async move {
-          let pool = PgPoolOptions::new().connect_with(target.connect_options()).await?;
-          migrate(&pool).await?;
-          pool.close().await;
-          Ok(())
-      })
-      .await?;
-  let child = suite.derive(&template, child_spec, |target| async move { seed(target).await }).await?;
-  let fixture = suite.from_template(&template, &plan).await?; // or scope.from_template
+  let template: FixtureTemplate = suite.template(spec, async |target| {
+      target.migrate(&MIGRATOR).await?;
+      Ok(())
+  }).await?;
+  let child = suite.derive(&template, child_spec, async |target| {
+      sqlx::query("INSERT INTO items VALUES (1)").execute(target.executor()).await?;
+      Ok(())
+  }).await?;
+  let fixture = suite.from_template(&template, &plan).await?;
   // `prewarm` has no fixture-path replacement.
   ```
+
+  Both clone methods now require the handle issued by the receiving suite or scope:
+
+  ```rust
+  // Before (0.0.1): each method accepted a native DatabaseTemplate.
+  suite.from_template(&native_template, &plan).await?;
+  scope.from_template(&native_template, &plan).await?;
+  // After: obtain a FixtureTemplate from the receiving owner.
+  let local = suite.template(spec, async |_| Ok(())).await?;
+  suite.from_template(&local, &plan).await?;
+  let local = scope.template(spec, |_| Box::pin(async { Ok(()) })).await?;
+  scope.from_template(&local, &plan).await?;
+  ```
+
+  **Breaking:** callers of the interim owned `TemplateTarget` API must also
+  migrate. The same callback forms work for a root and a derived template:
+
+  ```rust
+  // Before: suite.template / scope.template and suite.derive / scope.derive
+  |target: TemplateTarget| async move {
+      let pool = PgPoolOptions::new().connect_with(target.connect_options()).await?;
+      let result = sqlx::query("SELECT 1").execute(&pool).await;
+      pool.close().await;
+      result?;
+      Ok(())
+  }
+  // After: suite.template / suite.derive
+  async |target| { sqlx::query("SELECT 1").execute(target.executor()).await?; Ok(()) }
+  // After: scope.template / scope.derive
+  |target| Box::pin(async move { sqlx::query("SELECT 1").execute(target.executor()).await?; Ok(()) })
+  ```
+
+  Custom clients that previously called `target.connect_options()` can use
+  `target.low_level_connect_options()`. They must preserve the endpoint and
+  close every connection they open. Most initializers need only `executor()`
+  or `migrate()`.
 
   `database()` and `prewarm` are removed from the fixture path because their
   leases would sit outside the suite's capacity, plan and cleanup; code that
   needs them uses the harness directly, outside the fixture contract. No
   `#[deprecated]` shim is kept: a `String` initializer or a returned harness
   template would restore exactly the raw-URL path this change removes.
-  A public-API surface diff against master finds no removal; the signature
-  changes it cannot see are listed in its notes
+  Public API surface checks cover the upgrade and the subsequent replacement
+  of `TemplateTarget::connect_options`. The notes also compare callback signatures
   ([output](docs/evidence/public-api-diff-2026-10-09/fixture-endpoint-2026-11-21.txt)).
+- **Breaking:** Runledger’s standalone `drop_database("fixture__1")` now
+  targets `fixture__1`. To remove the previously selected `fixture_1`, pass
+  `drop_database("fixture_1")`. Acquired fixtures use the exact name and admin
+  options captured at creation. [Native changelog](runledger/CHANGELOG.md#test-database-cleanup)
 - **Breaking:** With `PgConnectOptions::statement_cache_capacity(0)` or the
   URL setting `statement-cache-capacity=0`, SQLx 0.9.1 can fail inside a
   transaction when a default-persistent query first returns a custom

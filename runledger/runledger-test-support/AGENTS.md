@@ -29,7 +29,11 @@ carry only that from the admin URL, so every query key is refused except
 `sslmode=disable` and a `hostaddr` that repeats its own IP literal host, and the URL must name a DNS or IPv4 host the native
 proxies can dial and exactly one database path segment (`src/external_admin.rs`); otherwise provisioning and
 leases could reach different servers or leases could silently lose TLS
-settings. Failed startup cleanup verifies the
+settings. Capture the admin options used for CREATE in the database owner.
+Keep the exact generated SQL identifier alongside them. Both explicit
+teardown and the runtime Drop fallback use that identity and those options after
+admission, including when a later environment change refuses new databases.
+Failed startup cleanup verifies the
 attempt label before removing its immutable container ID and anonymous volumes;
 honor explicit keep policy and retain both startup and cleanup diagnostics.
 Keep Testcontainers and `astral-tokio-tar` absent from the dependency graph.
