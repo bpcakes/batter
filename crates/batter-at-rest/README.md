@@ -127,8 +127,9 @@ and unignored `crates/batter-at-rest` commit candidate to a fresh directory unde
 `TMPDIR` (defaulting to `/tmp`) outside the checkout and any Cargo project,
 checks the manifest, lint policy, and detached dependency metadata, runs the
 independent Node.js fixed-vector generator, and creates a standalone lockfile.
-It runs all-feature tests, a default-feature all-target check, all-target Clippy,
-and rustdoc. Clippy and rustdoc cover every feature and treat warnings as errors.
+It runs all-feature tests, then runs the doctests and an all-target check with
+default features. Clippy checks all targets, and both Clippy and rustdoc cover
+every feature and treat warnings as errors.
 It repeats these checks on the unpacked `.crate` after packaging.
 A separate consumer manifest then runs public-API tests against only
 the unpacked artifact, with default features and without package dev-dependencies.
@@ -147,6 +148,7 @@ directory the corresponding manual commands are:
 ```console
 cargo +1.100.0 generate-lockfile
 cargo +1.100.0 test --all-features --locked
+cargo +1.100.0 test --doc --locked
 cargo +1.100.0 check --all-targets --locked
 cargo +1.100.0 clippy --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo +1.100.0 doc --all-features --no-deps --locked
