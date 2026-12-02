@@ -14,17 +14,18 @@ use std::sync::Arc;
 /// [`PreparedSupervisor::start_with_enclosing_clock`] verifies that the native
 /// and enclosing runtimes share a comparable Tokio clock domain.
 ///
-/// # Caller obligations
+/// Use [`crate::low_level::request_shutdown_since`] to forward an enclosing
+/// owner's recorded stop instant. Only the owner can establish which clock
+/// produced that instant.
 ///
-/// Every instant passed to [`Self::request_shutdown_since`] must be sampled on
-/// the clock domain validated at [`PreparedSupervisor::start_with_enclosing_clock`],
-/// even when forwarded from another thread. When paired with
-/// [`crate::low_level::classify_assuming_owned_callbacks`], forward the final
-/// enclosing stop instant before classifying the report.
+/// Migration: `EnclosingSupervisorShutdown::request_shutdown_since` moved to
+/// [`crate::low_level::request_shutdown_since`].
 ///
-/// Migration: `SupervisorShutdown::request_shutdown_since` moved to
-/// [`Self::request_shutdown_since`], obtainable only from
-/// [`PreparedSupervisor::start_with_enclosing_clock`].
+/// ```compile_fail,E0599
+/// fn foreign_time(handle: runledger_runtime::EnclosingSupervisorShutdown, started: tokio::time::Instant) {
+///     handle.request_shutdown_since(started);
+/// }
+/// ```
 ///
 /// ```compile_fail,E0451
 /// fn forge() -> runledger_runtime::EnclosingSupervisorShutdown {
@@ -36,34 +37,10 @@ use std::sync::Arc;
 #[derive(Clone)]
 #[must_use = "retain the enclosing shutdown handle to forward parent stop timestamps"]
 pub struct EnclosingSupervisorShutdown {
-    handle: ShutdownHandle,
+    pub(crate) handle: ShutdownHandle,
 }
 
 impl EnclosingSupervisorShutdown {
-    /// Request shutdown using an enclosing owner's already-started stop clock.
-    ///
-    /// Returns the earliest known native/enclosing timestamp so the enclosing
-    /// owner can tighten its own deadline after a previously recorded native stop.
-    /// The first native cause remains authoritative. Earlier enclosing timestamps
-    /// tighten active phase deadlines in [`Supervisor::run_until_shutdown_report`];
-    /// repeated later requests cannot restart that allowance. Supply an instant in
-    /// the clock domain validated by [`PreparedSupervisor::start_with_enclosing_clock`],
-    /// even when calling from another thread.
-    ///
-    /// Migration: replaces `SupervisorShutdown::request_shutdown_since`; obtain
-    /// this capability from [`PreparedSupervisor::start_with_enclosing_clock`].
-    ///
-    /// ```no_run
-    /// # async fn stop(handle: runledger_runtime::EnclosingSupervisorShutdown) {
-    /// let started = tokio::time::Instant::now();
-    /// handle.request_shutdown_since(started);
-    /// handle.requested().await;
-    /// # }
-    /// ```
-    pub fn request_shutdown_since(&self, started: tokio::time::Instant) -> tokio::time::Instant {
-        self.handle.request_since(started)
-    }
-
     /// Observe the first native stop request independently of full settlement.
     /// Cancelling this borrowed waiter does not request or cancel shutdown.
     pub async fn requested(&self) {
@@ -139,7 +116,8 @@ impl PreparedSupervisor {
     /// # async fn launch(prepared: runledger_runtime::PreparedSupervisor, budget: runledger_runtime::RuntimeShutdownBudget)
     /// # -> Result<runledger_runtime::RuntimeSettlement, runledger_runtime::RuntimeError> {
     /// let (supervisor, enclosing) = prepared.start_with_enclosing_clock()?;
-    /// enclosing.request_shutdown_since(tokio::time::Instant::now());
+    /// let stopped_at = tokio::time::Instant::now(); // sampled on the validated enclosing runtime
+    /// runledger_runtime::low_level::request_shutdown_since(&enclosing, stopped_at);
     /// let report = supervisor.shutdown_report(budget).await;
     /// Ok(report.classify())
     /// # }

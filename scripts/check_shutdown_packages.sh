@@ -16,11 +16,16 @@ for package in batter-test-support batter-core; do
   mkdir "$work/$package"
   tar -xf "$work"/build/package/"$package"-*.crate -C "$work/$package" --strip-components=1
 done
-mkdir "$work/.cargo"
-cat > "$work/.cargo/config.toml" <<'TOML'
+# Give Cargo a workspace boundary even when TMPDIR is inside another checkout.
+cat > "$work/Cargo.toml" <<'TOML'
+[workspace]
+members = ["batter-core", "batter-test-support"]
+resolver = "3"
+
 [patch.crates-io]
 batter-test-support = { path = "batter-test-support" }
 TOML
+cp "$work/batter-core/Cargo.lock" "$work/Cargo.lock"
 cp rust-toolchain.toml "$work/"
 (
   cd "$work/batter-core"

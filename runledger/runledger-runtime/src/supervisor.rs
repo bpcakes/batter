@@ -86,9 +86,8 @@ pub struct SupervisorBuilder<'a> {
 /// Cloneable handle for requesting supervisor shutdown from another task.
 ///
 /// Migration: `SupervisorShutdown::request_shutdown_since` moved to
-/// [`EnclosingSupervisorShutdown::request_shutdown_since`], returned only by
-/// [`PreparedSupervisor::start_with_enclosing_clock`] after validating that the
-/// enclosing and native runtimes share a clock domain.
+/// [`crate::low_level::request_shutdown_since`]. Obtain its enclosing handle from
+/// [`PreparedSupervisor::start_with_enclosing_clock`].
 ///
 /// ```compile_fail,E0599
 /// fn unvalidated_clock(handle: runledger_runtime::SupervisorShutdown, started: tokio::time::Instant) {

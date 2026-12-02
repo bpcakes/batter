@@ -357,7 +357,10 @@ fn separate_multithread_supervisors_share_the_system_stop_clock() {
             .expect("common monotonic clock");
         assert!(!enclosing.is_shutdown_requested());
         let cutoff = tokio::time::Instant::now();
-        assert_eq!(enclosing.request_shutdown_since(cutoff), cutoff);
+        assert_eq!(
+            crate::low_level::request_shutdown_since(&enclosing, cutoff),
+            cutoff
+        );
         assert!(enclosing.is_shutdown_requested());
         enclosing.requested().await;
         let report = supervisor

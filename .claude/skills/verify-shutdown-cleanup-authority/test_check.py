@@ -318,11 +318,7 @@ printf artifact >> "$3"
         self.assertEqual(proc.returncode, 2, output)
         self.assertIn("ANCHOR  src/lib.rs", output)
 
-    def test_anchors_mode_runs_without_java_or_tlc(self):
-        del self.env["JAVA"]
-        del self.env["TLA2TOOLS_JAR"]
-        for tool in ("java", "mise", "curl"):
-            self.program(tool, "#!/bin/sh\nexit 99\n")
+    def record_sync_commit(self):
         subprocess.run(["git", "init", "-q", self.root], check=True)
         subprocess.run(["git", "-C", self.root, "add", "src/lib.rs"], check=True)
         subprocess.run(
@@ -335,6 +331,25 @@ printf artifact >> "$3"
             check=True, capture_output=True, text=True,
         ).stdout.strip()
         (self.skill / "SKILL.md").write_text(f"Sync commit: `{head}`\n")
+        return head
+
+    def test_unreadable_index_fails_the_sync_comparison(self):
+        head = self.record_sync_commit()
+        index = self.root / "invalid-index"
+        index.write_bytes(b"invalid index")
+        self.env["GIT_INDEX_FILE"] = str(index)
+        proc = self.start("--anchors")
+        output = proc.communicate(timeout=20)[0]
+        self.assertIn("ok   anchors", output)
+        self.assertEqual(proc.returncode, 2, output)
+        self.assertIn(f"FAIL: cannot compare covered files with sync commit '{head}'", output)
+
+    def test_anchors_mode_runs_without_java_or_tlc(self):
+        del self.env["JAVA"]
+        del self.env["TLA2TOOLS_JAR"]
+        for tool in ("java", "mise", "curl"):
+            self.program(tool, "#!/bin/sh\nexit 99\n")
+        self.record_sync_commit()
 
         proc = self.start("--anchors")
         output = proc.communicate(timeout=20)[0]

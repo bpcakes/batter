@@ -281,7 +281,7 @@ DriveRequestsDrain(m) ==
                  disp, wrapperVars, coordVars, interruptionFacts, supportEarly, reportsHonest>>
 
 \* propagate_stop calls the adapter's stop closure:
-\* EnclosingSupervisorShutdown::request_shutdown_since -> ShutdownSignal::request_enclosing_since
+\* low_level::request_shutdown_since -> ShutdownSignal::request_enclosing_since
 \* -> ShutdownState::record_request, under the shutdown mutex.
 DriveCallsNativeStop(m) ==
   /\ cPc # "stopped" /\ dPc[m] = "stop"

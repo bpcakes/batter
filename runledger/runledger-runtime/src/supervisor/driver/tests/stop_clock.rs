@@ -41,16 +41,16 @@ async fn classification_uses_the_enclosing_clock_even_after_report_delivery() {
         advance(Duration::from_secs(1)).await;
         let later = Instant::now();
         registry.record_callback(RuntimeCallbackFailure::TimedOut { callback: "later" });
-        parent.request_shutdown_since(later);
+        low_level::request_shutdown_since(&parent, later);
         let driver = supervisor.shutdown_report(test_budget());
         wait_for_queued_report(&driver).await;
         // Exercise both the queued report and the report already held by its consumer.
         if assuming_owned {
-            parent.request_shutdown_since(enclosing);
+            low_level::request_shutdown_since(&parent, enclosing);
         }
         let report = driver.await;
         if !assuming_owned {
-            parent.request_shutdown_since(enclosing);
+            low_level::request_shutdown_since(&parent, enclosing);
         }
         drop(parent);
         // Classification only revisits the inventory captured at the native boundary.
@@ -107,7 +107,7 @@ async fn queued_report_cannot_permit_cleanup_after_a_late_boundary_crosses_its_o
     advance(Duration::from_secs(1)).await;
     let driver = supervisor.shutdown_report(test_budget());
     wait_for_queued_report(&driver).await;
-    parent.request_shutdown_since(boundary);
+    low_level::request_shutdown_since(&parent, boundary);
     drop(parent);
     let RuntimeSettlement::Unsettled(unsettled) =
         low_level::classify_assuming_owned_callbacks(driver.await)
@@ -150,7 +150,7 @@ fn cross_runtime_terminal_harvest_uses_the_captured_clock_for_aborts() {
         supervisor.shutdown_report(test_budget()) // harvests the second join on the caller
     };
     let settlement = owner.block_on(async {
-        parent.request_shutdown_since(cutoff);
+        low_level::request_shutdown_since(&parent, cutoff);
         low_level::classify_assuming_owned_callbacks(driver.await)
     });
     let RuntimeSettlement::Unsettled(unsettled) = settlement else {
@@ -192,7 +192,7 @@ fn cross_runtime_request_preserves_a_strictly_historical_interruption() {
     let driver = {
         let _entered = caller.enter();
         assert!(Instant::now() < historical_at);
-        assert_eq!(parent.request_shutdown_since(cutoff), cutoff);
+        assert_eq!(low_level::request_shutdown_since(&parent, cutoff), cutoff);
         supervisor.shutdown_report(test_budget())
     };
     let RuntimeSettlement::StoppedWithFailures(stopped) =

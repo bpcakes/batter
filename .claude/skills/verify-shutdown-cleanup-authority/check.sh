@@ -135,7 +135,10 @@ if [ -z "$sync" ]; then
 elif [ ! -e "$root/.git" ]; then
   echo "skip sync-commit comparison: source tree has no Git metadata"
 elif git -C "$root" cat-file -e "$sync^{commit}" 2>/dev/null; then
-  drift="$(git -C "$root" diff --name-only "$sync" -- "${covered[@]}" || true)"
+  if ! drift="$(git -C "$root" diff --name-only "$sync" -- "${covered[@]}")"; then
+    echo "FAIL: cannot compare covered files with sync commit '$sync'" >&2
+    exit 2
+  fi
 elif [ "$(git -C "$root" rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
   drift="(sync commit '$sync' is outside this shallow clone)"
 else

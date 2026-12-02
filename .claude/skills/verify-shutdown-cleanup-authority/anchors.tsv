@@ -27,7 +27,7 @@ crates/batter-core/src/lifecycle.rs	1	_ = self.coordinator.shared.draining() => 
 crates/batter-core/src/lifecycle/report.rs	1	_ if *cause != ShutdownCause::Requested || *forced_cancellation =>	Classify
 crates/batter-core/src/lifecycle/report.rs	1	.all(|hook| hook.reason == SkipReason::UnsafeTaskExit)	Classify
 crates/batter-runledger/src/lib.rs	1	async move { stopping.requested().await },	DriveLeavesWait
-crates/batter-runledger/src/lib.rs	1	move |started| stop.request_shutdown_since(started),	DriveCallsNativeStop
+crates/batter-runledger/src/lib.rs	1	move |started| runledger_runtime::low_level::request_shutdown_since(&stop, started),	DriveCallsNativeStop
 crates/batter-runledger/src/lib.rs	1	CallbackCleanupPolicy::Conservative => native.classify(),	NativeClassifies: policy
 runledger/runledger-runtime/src/shutdown.rs	1	if state.request.is_some() {	CallbackInterrupted: instant and phase sampled together
 runledger/runledger-runtime/src/shutdown.rs	1	request.started_at = request.started_at.min(started);	DriveCallsNativeStop
@@ -59,7 +59,7 @@ crates/batter-core/src/lifecycle/state.rs	1	if forwarded.is_none() && self.stop_
 crates/batter-core/src/lifecycle/state/timer.rs	1	let _entered = runtime.enter();	CoreRequestSince: driver clock domain on a foreign thread
 crates/batter-runledger/src/lib.rs	1	let (native, stop) = prepared.start_with_enclosing_clock()?;	DriveCallsNativeStop: common clock domain at startup
 runledger/runledger-runtime/src/supervisor/preparation.rs	1	if !self.clock.shares_domain(&parent) {	Clock-domain validation before native work starts
-runledger/runledger-runtime/src/supervisor/preparation.rs	1	self.handle.request_since(started)	DriveCallsNativeStop: EnclosingSupervisorShutdown forwards parent stop instant
+runledger/runledger-runtime/src/low_level.rs	1	enclosing.handle.request_since(started)	DriveCallsNativeStop: EnclosingSupervisorShutdown forwards parent stop instant
 crates/batter-core/src/lifecycle.rs	1	self.coordinator.shared.bind_driver_timer();	Clock domain at synchronous owned launch
 crates/batter-core/src/lifecycle/driver.rs	2	let handle = self.owned_shutdown_handle();	Both owned process launches bind the timer
 crates/batter-core/src/startup/driver.rs	2	let handle = supervisor.owned_shutdown_handle();	Both startup owners bind the timer before exposing control

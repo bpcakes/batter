@@ -394,7 +394,7 @@ pub(crate) fn register_impl(
                     .map_err(|error| Box::new(error) as BoxError)
             },
             async move { stopping.requested().await },
-            move |started| stop.request_shutdown_since(started),
+            move |started| runledger_runtime::low_level::request_shutdown_since(&stop, started),
             ReportFuture {
                 inner: Box::pin(
                     native.run_until_shutdown_report(RuntimeShutdownSignal::pending(), budget),

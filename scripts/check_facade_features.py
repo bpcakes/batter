@@ -219,7 +219,7 @@ def facade_source(selected: tuple[str, ...]) -> str:
         lines.insert(1, "use batter::runledger::native::core::jobs::{JobHandler, JobType};")
         lines.insert(1, "use batter::runledger::native::postgres::jobs::{JobEnqueue, JobEnqueueIntent};")
         lines.insert(1, "use batter::runledger::native::postgres::{MIGRATOR, migrate_after_idempotency_cutover};")
-        lines.insert(1, "use batter::runledger::native::runtime::low_level::classify_assuming_owned_callbacks;")
+        lines.insert(1, "use batter::runledger::native::runtime::low_level::{classify_assuming_owned_callbacks, request_shutdown_since};")
         lines.insert(1, "use batter::runledger::native::runtime::{EnclosingSupervisorShutdown, PreparedSupervisor, Supervisor, catalog::JobCatalog, config::JobsConfig, registry::JobRegistry};")
     if "runledger-test-support" in chosen:
         lines.insert(1, "use batter::runledger::native::test_support::{EphemeralDatabase, create_ephemeral_database};")
