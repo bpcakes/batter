@@ -97,8 +97,16 @@ impl Gate {
     /// poll was ready, and the close must still wake it so its next pass,
     /// which flushes, fails.
     fn enter(&self, slot: &AtomicWaker, cx: &Context<'_>) -> bool {
+        if self.is_closed() {
+            drop(slot.take());
+            return true;
+        }
         slot.register(cx.waker());
-        self.is_closed()
+        if self.is_closed() {
+            drop(slot.take());
+            return true;
+        }
+        false
     }
 }
 

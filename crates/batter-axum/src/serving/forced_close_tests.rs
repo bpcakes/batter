@@ -476,3 +476,29 @@ async fn recovering_the_inner_io_removes_its_registration() {
     first_peer.read_exact(&mut read).await.unwrap();
     assert_eq!(&read, b"after");
 }
+
+#[test]
+fn polling_after_close_does_not_retain_the_callers_waker() {
+    struct Tracked(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for Tracked {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let gate = Gate::new();
+    let (mut server, _peer) = connection(&gate, 8);
+    gate.close();
+    let handle = Arc::new(Tracked(std::sync::atomic::AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(handle.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut buf = [0_u8; 4];
+    let read = Pin::new(&mut server).poll_read(&mut cx, &mut ReadBuf::new(&mut buf));
+    let write = Pin::new(&mut server).poll_write(&mut cx, b"x");
+    assert!(matches!(read, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionAborted));
+    assert!(matches!(write, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionAborted));
+    drop(waker);
+    assert_eq!(
+        (Arc::strong_count(&handle), handle.0.load(Ordering::Relaxed)),
+        (1, 0)
+    );
+}
