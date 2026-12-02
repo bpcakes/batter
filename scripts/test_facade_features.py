@@ -190,8 +190,8 @@ class SqlxOfflineTests(unittest.TestCase):
             with self.subTest(feature=feature), self.assertRaisesRegex(RuntimeError, "must not enable"):
                 facade.declared_sqlx_offline(self.metadata(bad))
 
-    def test_unpinned_sqlx_version_requirement_is_rejected(self):
-        for req in ("^0.9.0", "0.9.0", ">=0.9.0"):
+    def test_unpinned_or_partial_sqlx_version_requirement_is_rejected(self):
+        for req in ("^0.9.0", "0.9.0", ">=0.9.0", "=0.9", "=0", "=0.9.*"):
             with self.subTest(req=req), self.assertRaisesRegex(RuntimeError, "pin sqlx by exact version"):
                 facade.declared_sqlx_offline(self.metadata(dict(self.SQLX, req=req)))
 
@@ -203,7 +203,7 @@ class SqlxOfflineTests(unittest.TestCase):
 
 class SqlxResolvedShapeTests(unittest.TestCase):
     @staticmethod
-    def graph(*, direct_pg=False, driver_core="core", pg_version="0.9.0"):
+    def graph(*, direct_pg=False, driver_core="core", pg_version="0.9.0", req="=0.9.0"):
         names = {"adapter": "batter-sqlx", "tool": "other-tool", "driver": "sqlx", "pg": "sqlx-postgres",
                  "core": "sqlx-core", "old-core": "sqlx-core",
                  "old-driver": "sqlx", "old-pg": "sqlx-postgres", "old-adapter": "batter-sqlx"}
@@ -220,13 +220,20 @@ class SqlxResolvedShapeTests(unittest.TestCase):
             deps["driver"].append(edge(driver_core))
         versions = {pkg: ("0.8.0" if pkg.startswith("old-") else (pg_version if pkg == "pg" else "0.9.0"))
                     for pkg in names}
+        pkg_deps = {"adapter": [{"name": "sqlx", "kind": None, "req": req}]}
         return {"workspace_members": ["adapter", "tool"],
-                "packages": [{"id": pkg, "name": name, "version": versions[pkg]}
+                "packages": [{"id": pkg, "name": name, "version": versions[pkg],
+                              "dependencies": pkg_deps.get(pkg, [])}
                              for pkg, name in names.items()],
                 "resolve": {"nodes": [{"id": pkg, "deps": deps.get(pkg, [])} for pkg in names]}}
 
     def test_independent_graph_and_dev_edges_do_not_change_the_adapters_driver(self):
         facade.resolved_sqlx_shape(self.graph())
+
+    def test_partial_or_mismatched_declared_pin_is_rejected(self):
+        for req in ("=0.9", "=0", "^0.9.0", "=0.9.1"):
+            with self.subTest(req=req), self.assertRaisesRegex(RuntimeError, "pin sqlx to '=' \\+ resolved version"):
+                facade.resolved_sqlx_shape(self.graph(req=req))
 
     def test_direct_normal_internal_edge_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "direct normal internal SQLx edges"):

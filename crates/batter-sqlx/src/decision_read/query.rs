@@ -6,7 +6,7 @@ use sqlx::{
     error::BoxDynError,
     postgres::{PgArguments, PgRow},
 };
-use std::fmt;
+use std::{fmt, marker::PhantomData};
 
 pub(super) mod private {
     use sqlx::postgres::PgRow;
@@ -19,10 +19,10 @@ pub(super) mod private {
 /// Sealed row decoder attached to a [`PgDecisionQuery`] for `fetch_one`,
 /// `fetch_optional`, and `fetch_all`.
 ///
-/// Implemented for `()` (returning the raw [`PgRow`]) and for fallible row
-/// mapper functions `FnMut(PgRow) -> Result<O, sqlx::Error> + Send` constructed
-/// through [`PgDecisionQuery::scalar`], [`PgDecisionQuery::column`],
-/// [`PgDecisionQuery::map`], or [`PgDecisionQuery::try_map`].
+/// Implemented for `()` (returning the raw [`PgRow`]), [`PgDecisionScalar`],
+/// [`PgDecisionColumn`], [`PgDecisionMap`], and fallible row mapper functions
+/// `FnMut(PgRow) -> Result<O, sqlx::Error> + Send` attached via
+/// [`PgDecisionQuery::try_map`].
 ///
 /// ```compile_fail,E0277
 /// struct Forged;
@@ -33,6 +33,89 @@ pub(super) mod private {
 pub trait PgDecisionDecode: private::Sealed<Self::Output> + Send {
     /// Decoded row value returned after the statement's response completes.
     type Output: Send;
+}
+
+/// Checked single-column scalar decoder attached by [`PgDecisionQuery::scalar`].
+pub struct PgDecisionScalar<T>(PhantomData<fn() -> T>);
+
+impl<T> fmt::Debug for PgDecisionScalar<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PgDecisionScalar")
+    }
+}
+
+impl<T> private::Sealed<T> for PgDecisionScalar<T>
+where
+    T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
+{
+    fn decode_row(&mut self, row: PgRow) -> Result<T, sqlx::Error> {
+        decode_scalar::<T>(row)
+    }
+}
+
+impl<T> PgDecisionDecode for PgDecisionScalar<T>
+where
+    T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
+{
+    type Output = T;
+}
+
+/// Checked unique-column decoder attached by [`PgDecisionQuery::column`].
+pub struct PgDecisionColumn<T> {
+    name: &'static str,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T> fmt::Debug for PgDecisionColumn<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PgDecisionColumn")
+    }
+}
+
+impl<T> private::Sealed<T> for PgDecisionColumn<T>
+where
+    T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
+{
+    fn decode_row(&mut self, row: PgRow) -> Result<T, sqlx::Error> {
+        try_get_unique::<T>(&row, self.name)
+    }
+}
+
+impl<T> PgDecisionDecode for PgDecisionColumn<T>
+where
+    T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
+{
+    type Output = T;
+}
+
+/// Infallible row mapper attached by [`PgDecisionQuery::map`].
+pub struct PgDecisionMap<F, O> {
+    mapper: F,
+    marker: PhantomData<fn() -> O>,
+}
+
+impl<F, O> fmt::Debug for PgDecisionMap<F, O> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PgDecisionMap")
+    }
+}
+
+impl<F, O> private::Sealed<O> for PgDecisionMap<F, O>
+where
+    F: FnMut(PgRow) -> O + Send,
+    O: Send,
+{
+    fn decode_row(&mut self, row: PgRow) -> Result<O, sqlx::Error> {
+        Ok((self.mapper)(row))
+    }
+}
+
+impl<F, O> PgDecisionDecode for PgDecisionMap<F, O>
+where
+    F: FnMut(PgRow) -> O + Send,
+    O: Send,
+{
+    type Output = O;
 }
 
 impl private::Sealed<PgRow> for () {
@@ -134,27 +217,71 @@ impl PgDecisionQuery<()> {
     /// Construct a single-column scalar decision query with runtime PostgreSQL
     /// type checking, including when the column value is `NULL`.
     ///
-    /// A row with zero or more than one column, or an incompatible PostgreSQL
-    /// column type, fails closed with [`super::PgDecisionError::Statement`]
-    /// carrying [`sqlx::Error::ColumnDecode`].
-    pub fn scalar<T>(sql: impl SqlSafeStr) -> PgDecisionQuery<impl PgDecisionDecode<Output = T>>
+    /// Borrowed [`sqlx::AssertSqlSafe`] SQL text is copied into an owned
+    /// [`SqlStr`] immediately, so the returned query does not borrow the input
+    /// string. A row with zero or more than one column, or an incompatible
+    /// PostgreSQL column type, fails closed with
+    /// [`super::PgDecisionError::Statement`] carrying
+    /// [`sqlx::Error::ColumnDecode`].
+    ///
+    /// ```no_run
+    /// use batter_sqlx::{PgDecisionQuery, PgDecisionRead, PgDecisionScalar};
+    ///
+    /// fn pending_query(schema: &str, id: i64) -> PgDecisionQuery<PgDecisionScalar<bool>> {
+    ///     let sql = format!("SELECT state = 'pending' FROM {schema}.requests WHERE id = $1");
+    ///     PgDecisionQuery::scalar::<bool>(sqlx::AssertSqlSafe(sql.as_str())).bind(id)
+    /// }
+    ///
+    /// # async fn run(read: PgDecisionRead<'_>) -> Result<bool, batter_sqlx::PgDecisionError> {
+    /// read.fetch_one(pending_query("app", 7)).await
+    /// # }
+    /// ```
+    pub fn scalar<T>(sql: impl SqlSafeStr) -> PgDecisionQuery<PgDecisionScalar<T>>
     where
         T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
     {
-        Self::new(sql).try_map(decode_scalar::<T>)
+        PgDecisionQuery {
+            sql: sql.into_sql_str(),
+            arguments: ArgumentsState::Encoded(PgArguments::default()),
+            decode: PgDecisionScalar(PhantomData),
+        }
     }
 
     /// Construct a query that decodes one uniquely named output column via
     /// [`try_get_unique`], checking column uniqueness and SQL type compatibility
     /// even when the value is `NULL`.
+    ///
+    /// Borrowed [`sqlx::AssertSqlSafe`] SQL text is copied into an owned
+    /// [`SqlStr`] immediately, so the returned query does not borrow the input
+    /// string.
+    ///
+    /// ```no_run
+    /// use batter_sqlx::{PgDecisionColumn, PgDecisionQuery, PgDecisionRead};
+    ///
+    /// fn column_query(schema: &str, id: i64) -> PgDecisionQuery<PgDecisionColumn<bool>> {
+    ///     let sql = format!("SELECT state = 'pending' AS pending FROM {schema}.requests WHERE id = $1");
+    ///     PgDecisionQuery::column::<bool>(sqlx::AssertSqlSafe(sql.as_str()), "pending").bind(id)
+    /// }
+    ///
+    /// # async fn run(read: PgDecisionRead<'_>) -> Result<bool, batter_sqlx::PgDecisionError> {
+    /// read.fetch_one(column_query("app", 7)).await
+    /// # }
+    /// ```
     pub fn column<T>(
         sql: impl SqlSafeStr,
         name: &'static str,
-    ) -> PgDecisionQuery<impl PgDecisionDecode<Output = T>>
+    ) -> PgDecisionQuery<PgDecisionColumn<T>>
     where
         T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
     {
-        Self::new(sql).try_map(move |row| try_get_unique::<T>(&row, name))
+        PgDecisionQuery {
+            sql: sql.into_sql_str(),
+            arguments: ArgumentsState::Encoded(PgArguments::default()),
+            decode: PgDecisionColumn {
+                name,
+                marker: PhantomData,
+            },
+        }
     }
 
     /// Decode each acknowledged row with a fallible mapper.
@@ -174,12 +301,19 @@ impl PgDecisionQuery<()> {
     }
 
     /// Transform each acknowledged row with an infallible mapper.
-    pub fn map<O, F>(self, mut mapper: F) -> PgDecisionQuery<impl PgDecisionDecode<Output = O>>
+    pub fn map<O, F>(self, mapper: F) -> PgDecisionQuery<PgDecisionMap<F, O>>
     where
         F: FnMut(PgRow) -> O + Send,
         O: Send,
     {
-        self.try_map(move |row| Ok(mapper(row)))
+        PgDecisionQuery {
+            sql: self.sql,
+            arguments: self.arguments,
+            decode: PgDecisionMap {
+                mapper,
+                marker: PhantomData,
+            },
+        }
     }
 }
 
@@ -269,6 +403,31 @@ mod tests {
             panic!("expected Encode variant, got {error:?}");
         };
         assert_eq!(source.to_string(), expected);
+    }
+
+    #[test]
+    fn query_constructors_do_not_capture_borrowed_sql_lifetime() {
+        fn build_unmapped(table: &str) -> PgDecisionQuery {
+            let sql = format!("SELECT 1 FROM {table}");
+            PgDecisionQuery::new(sqlx::AssertSqlSafe(sql.as_str()))
+        }
+
+        fn build_scalar(table: &str) -> PgDecisionQuery<PgDecisionScalar<i64>> {
+            let sql = format!("SELECT id FROM {table}");
+            PgDecisionQuery::scalar::<i64>(sqlx::AssertSqlSafe(sql.as_str()))
+        }
+
+        fn build_column(table: &str) -> PgDecisionQuery<PgDecisionColumn<i64>> {
+            let sql = format!("SELECT id FROM {table}");
+            PgDecisionQuery::column::<i64>(sqlx::AssertSqlSafe(sql.as_str()), "id")
+        }
+
+        let (unmapped_sql, _, ()) = build_unmapped("requests").into_parts();
+        let (scalar_sql, _, _) = build_scalar("requests").into_parts();
+        let (column_sql, _, _) = build_column("requests").into_parts();
+        assert_eq!(unmapped_sql.as_str(), "SELECT 1 FROM requests");
+        assert_eq!(scalar_sql.as_str(), "SELECT id FROM requests");
+        assert_eq!(column_sql.as_str(), "SELECT id FROM requests");
     }
 
     #[test]

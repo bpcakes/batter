@@ -9,7 +9,9 @@ mod query;
 pub use bind::PgDecisionBind;
 pub use column::try_get_unique;
 pub use error::{PgDecisionError, PgDecisionStage};
-pub use query::{PgDecisionDecode, PgDecisionQuery};
+pub use query::{
+    PgDecisionColumn, PgDecisionDecode, PgDecisionMap, PgDecisionQuery, PgDecisionScalar,
+};
 
 use crate::{PgLease, PgProfiledPool, SendFuture};
 use batter_core::{
@@ -88,6 +90,15 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///   writer and recheck its target row while non-target rows come from the
 ///   statement snapshot; use [`crate::PgReadOnlySnapshot`] for multi-query
 ///   read-only inspection.
+/// - **No lock or state freeze after `Sync`.** Row locks taken by the statement
+///   (including `SELECT … FOR UPDATE`) end when its implicit transaction closes
+///   at `Sync` (while session-level locks belong to the backend until released
+///   or disconnected, which a session pooler can retain past local retirement).
+///   Another transaction can modify the observed state as soon as the statement
+///   ends, even when no `.await` sits between the decision read and the
+///   outbound send. When exclusive claim ownership across the external call is
+///   required, atomically transition state in the decision command itself (see
+///   [`Self::execute`]) instead of treating a `SELECT` observation as a claim.
 /// - **SQLx 0.9.0's protocol and local retirement.** `batter-sqlx` pins
 ///   `sqlx = "=0.9.0"` so stale-plan `Bind` errors (`0A000`, `26000`) return on
 ///   the first dispatch instead of resending outside an explicit transaction.
@@ -95,10 +106,13 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///   neither cancels an in-flight server statement nor authorizes replay. For
 ///   reusable hot read paths, use [`crate::PgQueryHandle`].
 ///
-/// Migration: Pass a [`PgDecisionQuery`] instead of a raw SQLx query; `within`
-/// now starts `maximum` on first poll rather than at construction, and
-/// `fetch_one` / `fetch_optional` return [`PgDecisionError::MultipleRows`] when
-/// more than one row is returned.
+/// Migration: Pass a [`PgDecisionQuery`] instead of a raw SQLx query;
+/// `PgDecisionQuery` owns its encoded parameters directly (replacing the former
+/// `PgNativeQuery::take_bound_arguments` step, while explicit argument
+/// extraction from a concrete native query uses
+/// `sqlx::Execute::take_arguments(&mut query)`). `within` now starts `maximum`
+/// on first poll rather than at construction, and `fetch_one` / `fetch_optional`
+/// return [`PgDecisionError::MultipleRows`] when more than one row is returned.
 ///
 /// ```no_run
 /// use batter_core::operation::OperationContext;
@@ -116,7 +130,9 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///     )
 ///     .await?;
 /// if pending {
-///     // Nothing was awaited between the observed result and this point.
+///     // Nothing was awaited between the observed result and this point, though
+///     // another writer can still change `requests` after Sync; use `execute`
+///     // with a conditional `UPDATE` when the caller must claim exclusive ownership.
 ///     send_request().await;
 /// }
 /// # Ok(()) }

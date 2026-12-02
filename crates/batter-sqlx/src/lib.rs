@@ -86,8 +86,8 @@ pub use atomic_runner::{
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].
 pub mod low_level;
 pub use decision_read::{
-    PgDecisionBind, PgDecisionDecode, PgDecisionError, PgDecisionQuery, PgDecisionRead,
-    PgDecisionStage, try_get_unique,
+    PgDecisionBind, PgDecisionColumn, PgDecisionDecode, PgDecisionError, PgDecisionMap,
+    PgDecisionQuery, PgDecisionRead, PgDecisionScalar, PgDecisionStage, try_get_unique,
 };
 pub use failure::{FailureClass, SqlxFailure};
 pub use native_query::PgNativeQuery;

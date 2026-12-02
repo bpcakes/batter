@@ -27,6 +27,11 @@ pub(crate) type QueryFuture<'e, T> = crate::SendFuture<'e, Result<T, sqlx::Error
 /// can carry several commands. Final decision reads before external effects
 /// instead require [`crate::PgDecisionQuery`] on [`crate::PgDecisionRead`].
 ///
+/// Migration: `PgNativeQuery::take_bound_arguments` was removed; pass a
+/// [`crate::PgDecisionQuery`] to [`crate::PgDecisionRead`], or call
+/// `sqlx::Execute::take_arguments(&mut query)` directly on a concrete native
+/// SQLx query when explicit argument extraction is required.
+///
 /// ```compile_fail,E0603
 /// use batter_sqlx::native_query::sealed::Sealed;
 /// ```

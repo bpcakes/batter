@@ -743,6 +743,7 @@ def declared_features(metadata: dict) -> None:
 SQLX_INTERNAL_CRATES = {"sqlx-core", "sqlx-macros", "sqlx-macros-core", "sqlx-mysql",
                         "sqlx-postgres", "sqlx-sqlite"}
 SQLX_FORBIDDEN_FEATURES = {"default", "derive", "macros", "offline"}
+EXACT_SEMVER_PIN = re.compile(r"^=\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 
 def workspace_sqlx_adapter(metadata: dict) -> dict:
@@ -768,7 +769,7 @@ def declared_sqlx_offline(metadata: dict) -> None:
         raise RuntimeError(
             f"batter-sqlx must not enable default/macros/derive/offline features on sqlx: {declared}"
         )
-    if not declared.get("req", "").startswith("="):
+    if not EXACT_SEMVER_PIN.fullmatch(declared.get("req", "")):
         raise RuntimeError(
             f"batter-sqlx must pin sqlx by exact version for the decision wire contract: {declared.get('req')!r}"
         )
@@ -793,11 +794,18 @@ def resolved_sqlx_shape(metadata: dict) -> None:
     if len(drivers) != 1:
         raise RuntimeError(f"expected one normal sqlx dependency of batter-sqlx, observed {sorted(drivers)}")
     driver = drivers.pop()
+    resolved_version = packages[driver]["version"]
+    declared_sqlx = [dep for dep in adapter_pkg.get("dependencies", ())
+                     if dep["name"] == "sqlx" and dep["kind"] is None]
+    if len(declared_sqlx) != 1 or declared_sqlx[0].get("req") != "=" + resolved_version:
+        raise RuntimeError(
+            f"batter-sqlx must pin sqlx to '=' + resolved version {resolved_version!r}: {declared_sqlx!r}"
+        )
     for name in ("sqlx-core", "sqlx-postgres"):
         native = normal_ids(driver, name)
         if len(native) != 1:
             raise RuntimeError(f"{name} package count mismatch on {driver}: {sorted(native)}")
-        if packages[next(iter(native))]["version"] != packages[driver]["version"]:
+        if packages[next(iter(native))]["version"] != resolved_version:
             raise RuntimeError(f"{name} version differs from {driver}")
 
 
