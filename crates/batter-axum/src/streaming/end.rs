@@ -74,10 +74,10 @@ enum EmptyRetry {
 pub(super) struct Wake {
     pub(super) idle_deadline: Instant,
     empty_retry: EmptyRetry,
-    pub(super) timer: Pin<Box<Sleep>>,
-    pub(super) cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
+    timer: Pin<Box<Sleep>>,
+    cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// The bound the timer expires at.
-    pub(super) timeout: BodyEnd,
+    timeout: BodyEnd,
 }
 
 impl Wake {
@@ -105,7 +105,6 @@ impl Wake {
 
     pub(super) fn schedule(&mut self, cx: &mut Context<'_>, waiting_for: WaitingFor) {
         if matches!(waiting_for, WaitingFor::Source) {
-            self.empty_retry = EmptyRetry::First;
             return;
         }
         let deadline = self
@@ -160,26 +159,25 @@ pub(super) fn destroy_values<S, R: IntoIterator, K>(
     wait: Option<Wake>,
     on_unwind: impl FnOnce(Unwound) -> K,
 ) -> K {
-    tracing::dispatcher::with_default(under, || {
-        let mut unwound = None;
-        destroy(source, &mut unwound);
-        for value in rejected {
-            destroy(value, &mut unwound);
-        }
-        if let Some(first) = unwound {
-            let failure = match catch_unwind(AssertUnwindSafe(|| drop(kept))) {
-                Ok(()) => first,
-                Err(later) => {
-                    discard_superseded(first);
-                    later
-                }
-            };
-            drop(wait);
-            return on_unwind(failure);
-        }
+    let _hand_over_dispatch = crate::unwind::teardown_dispatch(under);
+    let mut unwound = None;
+    destroy(source, &mut unwound);
+    for value in rejected {
+        destroy(value, &mut unwound);
+    }
+    if let Some(first) = unwound {
+        let failure = match catch_unwind(AssertUnwindSafe(|| drop(kept))) {
+            Ok(()) => first,
+            Err(later) => {
+                discard_superseded(first);
+                later
+            }
+        };
         drop(wait);
-        kept
-    })
+        return on_unwind(failure);
+    }
+    drop(wait);
+    kept
 }
 
 pub(super) fn propagate<K>(payload: Unwound) -> K {

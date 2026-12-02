@@ -60,8 +60,8 @@ impl AdmittedRequest {
     ///   bounds. Once a terminal answer is accepted, the completion event and
     ///   source teardown follow.
     ///   An empty data frame is no progress: it does not restart the
-    ///   idle wait. One empty frame schedules an immediate retry. Consecutive
-    ///   empty frames schedule a retry after one millisecond, bounded by the
+    ///   idle wait. The first empty frame schedules an immediate retry. Further
+    ///   empty frames in that same wait schedule a retry after one millisecond, bounded by the
     ///   existing deadlines. A final one ends the message only if destroying it
     ///   and asking the source for its end stayed inside both bounds. Each
     ///   of these ends the body with an error at a poll: the library wakes
@@ -220,11 +220,12 @@ impl AdmittedRequest {
     /// including scoped `tracing::dispatcher::get_default`. A nested lookup
     /// can capture an empty dispatcher, and the initial body query can panic
     /// while trying to install it. Return any inputs from the callback before
-    /// constructing the response. Poll and drop a live response after the
-    /// borrow ends. Holder end and size queries only read recorded state. Dropping inside the callback still cancels the
-    /// body's scope, but can panic before the completion event and protected
-    /// source destruction. A callback may transfer an already-built response to
-    /// its caller or release detached frames and the fixed transport error.
+    /// constructing or polling the response. Holder end and size queries only
+    /// read recorded state. Dropping inside a borrowed callback still cancels
+    /// the scope and releases its source under the same unwind protection.
+    /// Tracing suppresses nested events there and can prevent restoring the
+    /// request and hand-over dispatchers. Drop after the borrow ends when
+    /// completion telemetry or subscriber-specific teardown is required.
     ///
     /// ```
     /// use axum::{body::{Body, Bytes}, http::header, response::Response, routing::get};
@@ -491,37 +492,36 @@ impl OwnedBody {
         let parent = context.as_ref().and_then(tracing::Span::id);
         let handed_over = live.dispatch;
         let request = live.request_dispatch.unwrap_or_else(|| handed_over.clone());
-        tracing::dispatcher::with_default(&request, || {
-            // The request's span stays entered through the event and the
-            // entire teardown, and closes here under its own dispatcher.
-            let _entered = context.map(tracing::Span::entered);
-            let request_id = live.correlation_id.as_str();
-            // The event precedes application destructors, which may panic.
-            if matches!(end, BodyEnd::Completed | BodyEnd::Dropped) {
-                tracing::event!(
-                    target: "batter",
-                    parent: parent,
-                    tracing::Level::INFO,
-                    request_id,
-                    body_outcome = end.label(),
-                    bytes = live.bytes,
-                    duration_ms,
-                    "HTTP response body finished"
-                );
-            } else {
-                tracing::event!(
-                    target: "batter",
-                    parent: parent,
-                    tracing::Level::WARN,
-                    request_id,
-                    body_outcome = end.label(),
-                    bytes = live.bytes,
-                    duration_ms,
-                    "HTTP response body finished"
-                );
-            }
-            end::destroy_values(&handed_over, source, rejected, kept, live.wake, on_unwind)
-        })
+        let _request_dispatch = unwind::teardown_dispatch(&request);
+        // The request's span stays entered through the event and the
+        // entire teardown, and closes here under its own dispatcher.
+        let _entered = context.map(tracing::Span::entered);
+        let request_id = live.correlation_id.as_str();
+        // The event precedes application destructors, which may panic.
+        if matches!(end, BodyEnd::Completed | BodyEnd::Dropped) {
+            tracing::event!(
+                target: "batter",
+                parent: parent,
+                tracing::Level::INFO,
+                request_id,
+                body_outcome = end.label(),
+                bytes = live.bytes,
+                duration_ms,
+                "HTTP response body finished"
+            );
+        } else {
+            tracing::event!(
+                target: "batter",
+                parent: parent,
+                tracing::Level::WARN,
+                request_id,
+                body_outcome = end.label(),
+                bytes = live.bytes,
+                duration_ms,
+                "HTTP response body finished"
+            );
+        }
+        end::destroy_values(&handed_over, source, rejected, kept, live.wake, on_unwind)
     }
 
     fn interrupt(&mut self, end: BodyEnd) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {

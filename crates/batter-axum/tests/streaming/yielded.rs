@@ -345,10 +345,7 @@ fn dropping_a_live_response_inside_a_dispatcher_callback_still_cancels_its_scope
     });
     let mut slot = Some(response);
     tracing::dispatcher::with_default(&transport.dispatch, || {
-        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tracing::dispatcher::get_default(|_| drop(slot.take()));
-        }));
-        assert!(dropped.is_err());
+        tracing::dispatcher::get_default(|_| drop(slot.take()));
     });
     assert_eq!(
         escaped.context().check(),

@@ -262,9 +262,15 @@ fn empty_frame_retries_are_immediate_then_paced() {
                         admitted.into_streaming_response(budget(60, 5), |_| {
                             let mut frames = std::iter::repeat_n(Bytes::new(), empty_count)
                                 .chain([Bytes::from_static(b"hello")]);
+                            let mut between_frames = false;
                             Body::from_stream(stream::poll_fn(move |cx| {
+                                if std::mem::take(&mut between_frames) {
+                                    cx.waker().wake_by_ref();
+                                    return Poll::Pending;
+                                }
                                 let frame = frames.next();
                                 if frame.as_ref().is_some_and(Bytes::is_empty) {
+                                    between_frames = true;
                                     cx.waker().wake_by_ref();
                                 }
                                 Poll::Ready(frame.map(Ok::<_, Infallible>))
