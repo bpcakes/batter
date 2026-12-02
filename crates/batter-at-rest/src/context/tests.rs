@@ -24,6 +24,7 @@ fn row_context_has_one_canonical_encoding() {
     }
 
     assert_eq!(context.encoded(), expected);
+    assert_eq!(context.encoded.capacity(), expected.len());
     assert_eq!(context.namespace(), b"example-service");
     assert_eq!(context.purpose(), b"private-record");
 }
@@ -50,6 +51,7 @@ fn tenant_token_context_has_a_distinct_canonical_shape() {
     }
 
     assert_eq!(context.encoded(), expected);
+    assert_eq!(context.encoded.capacity(), expected.len());
     assert_eq!(context.namespace(), b"example-service");
     assert_eq!(context.purpose(), b"external-token");
 }
