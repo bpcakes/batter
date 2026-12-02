@@ -27,7 +27,6 @@ use batter_core::operation::{OperationOwner, RootDeadline};
 use end::{BodyEnd, BodyInterrupted, WaitingFor, Wake};
 use http_body::{Frame, SizeHint};
 use std::{
-    future::Future,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     task::{Context, Poll},
@@ -638,11 +637,8 @@ impl LiveBody {
                     cancellation.cancelled().await
                 })
             });
-            if wake.cancelled.as_mut().poll(cx).is_ready() {
-                return Some(BodyEnd::Cancelled);
-            }
-            if wake.timer.as_mut().poll(cx).is_ready() {
-                return Some(wake.timeout);
+            if let Some(end) = wake.interruption(cx) {
+                return Some(end);
             }
             wake.schedule(cx, waiting_for);
             None

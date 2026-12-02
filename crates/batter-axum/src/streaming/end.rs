@@ -8,6 +8,7 @@ use std::{
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
+    task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
 
@@ -80,7 +81,29 @@ pub(super) struct Wake {
 }
 
 impl Wake {
-    pub(super) fn schedule(&mut self, cx: &mut std::task::Context<'_>, waiting_for: WaitingFor) {
+    pub(super) fn interruption(&mut self, cx: &mut Context<'_>) -> Option<BodyEnd> {
+        if self.cancelled.as_mut().poll(cx).is_ready() {
+            Some(BodyEnd::Cancelled)
+        } else if self.timer.as_mut().poll(cx).is_ready() {
+            Some(self.timeout)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn retry_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BodyEnd>> {
+        if let EmptyRetry::Paced(timer) = &mut self.empty_retry
+            && timer.as_mut().poll(cx).is_pending()
+        {
+            return match self.interruption(cx) {
+                Some(end) => Poll::Ready(Err(end)),
+                None => Poll::Pending,
+            };
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    pub(super) fn schedule(&mut self, cx: &mut Context<'_>, waiting_for: WaitingFor) {
         if matches!(waiting_for, WaitingFor::Source) {
             self.empty_retry = EmptyRetry::First;
             return;

@@ -9,13 +9,10 @@ pub(crate) type Unwound = Box<dyn std::any::Any + Send>;
 pub(crate) fn teardown_dispatch(
     under: &tracing::Dispatch,
 ) -> Option<tracing::dispatcher::DefaultGuard> {
-    match catch_unwind(AssertUnwindSafe(|| tracing::dispatcher::set_default(under))) {
-        Ok(guard) => Some(guard),
-        Err(panic) => {
-            discard_superseded(panic);
-            None
-        }
-    }
+    // get_current distinguishes an ordinary empty dispatcher from a lookup
+    // inside a borrowed callback. End the lookup before installing the guard.
+    tracing_core::dispatcher::get_current(|_| ())?;
+    Some(tracing::dispatcher::set_default(under))
 }
 
 /// Keep the latest unwind. Dispose of the earlier payload with its panic

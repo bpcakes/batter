@@ -246,8 +246,8 @@ fn a_source_of_empty_frames_is_ended_at_the_idle_bound_and_yields() {
     assert!(event.contains("bytes=0"), "{event}");
 }
 
-/// A ready source never wakes the task itself. Its first empty frame gets an
-/// immediate retry, while additional empty frames let the clock advance.
+/// Even when the source wakes the task early, its first empty frame gets
+/// an immediate retry and subsequent empty frames let the clock advance.
 #[test]
 fn empty_frame_retries_are_immediate_then_paced() {
     for empty_count in [1, 4] {
@@ -260,9 +260,15 @@ fn empty_frame_retries_are_immediate_then_paced() {
                     "/",
                     route(move |admitted: AdmittedRequest| async move {
                         admitted.into_streaming_response(budget(60, 5), |_| {
-                            let frames = std::iter::repeat_n(Bytes::new(), empty_count)
+                            let mut frames = std::iter::repeat_n(Bytes::new(), empty_count)
                                 .chain([Bytes::from_static(b"hello")]);
-                            Body::from_stream(stream::iter(frames.map(Ok::<_, Infallible>)))
+                            Body::from_stream(stream::poll_fn(move |cx| {
+                                let frame = frames.next();
+                                if frame.as_ref().is_some_and(Bytes::is_empty) {
+                                    cx.waker().wake_by_ref();
+                                }
+                                Poll::Ready(frame.map(Ok::<_, Infallible>))
+                            }))
                         })
                     }),
                 ),

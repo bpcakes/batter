@@ -109,6 +109,31 @@ fn the_last_responder_retained_in_the_source_releases_metadata_under_its_request
 }
 
 #[test]
+fn the_last_responder_releases_metadata_inside_a_borrowed_dispatcher() {
+    struct Released(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let capture = Capture::new();
+    paused(&capture, async {
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let request = Request::get("/")
+            .extension(Arc::new(Released(released.clone())))
+            .body(Body::empty())
+            .unwrap();
+        let admitted = retain_request(request).await;
+        let responder = admitted.interruption_responder().clone();
+        drop(admitted);
+        assert!(!released.load(std::sync::atomic::Ordering::SeqCst));
+        let mut last = Some(responder);
+        tracing::dispatcher::get_default(|_| drop(last.take()));
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+    });
+}
+
+#[test]
 fn a_late_builder_panic_releases_the_last_request_capture_outside_the_unwind() {
     struct RequestHeader;
     impl AsRef<[u8]> for RequestHeader {

@@ -28,6 +28,17 @@ impl OwnedBody {
         if let Some(end) = live.overdue(idle_deadline) {
             return this.interrupt(end);
         }
+        if let Some(wake) = &mut live.wake {
+            let retry = tracing::dispatcher::with_default(&live.dispatch, || wake.retry_ready(cx));
+            if let Some(end) = live.overdue(idle_deadline) {
+                return this.interrupt(end);
+            }
+            match retry {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(end)) => return this.interrupt(end),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
         // A wait for the next frame starts with the poll that first asks for
         // it, so synchronous work the source does in that poll counts too.
         let Source::Streaming(inner) = &mut live.source else {
