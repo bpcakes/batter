@@ -13,7 +13,10 @@ const TENANT_TOKEN_FRAMING_BYTES: usize = 2 + 4 * size_of::<u16>();
 // The tenant-token encoding omits one binding component.
 const MAX_ROW_BYTES: usize =
     ROW_FRAMING_BYTES + 3 * MAX_CONTEXT_LABEL_BYTES + 2 * MAX_BINDING_COMPONENT_BYTES;
-const _: () = assert!(MAX_ROW_BYTES <= MAX_CONTEXT_BYTES);
+const _: () = assert!(
+    MAX_ROW_BYTES <= MAX_CONTEXT_BYTES,
+    "the largest row context must fit the encoded context limit"
+);
 
 /// Canonical application ownership and payload-schema context authenticated by an envelope.
 ///
