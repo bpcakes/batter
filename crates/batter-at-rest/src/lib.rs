@@ -14,7 +14,7 @@ pub use format::{
     BorrowedSealedPayload, ContentDescriptor, Envelope, SealedPayload, SealedPayloadRef, WrappedKey,
 };
 pub use key::{KeyId, Keyring, SecretKey};
-pub use mac::MacKey;
+pub use mac::{MacKey, constant_time_eq};
 
 /// The only cryptographic format version implemented by this crate.
 pub const FORMAT_VERSION: u8 = 1;
