@@ -37,6 +37,7 @@
 //! | Routines, triggers and constraint triggers a release owns | one `sqlx::managed::ManagedObjectManifest` built from in-place source files: `sqlx::PgLease::migrate_and_apply` at setup, then the same manifest in `sqlx::verification::VerificationPlan::with_managed_objects` at readiness (feature `sqlx`) | whole routine bodies restated in new migrations, a constraint trigger created in a migration (it binds the previously installed body), or objects applied by hand before or after `PgLease::migrate` |
 //! | A transaction write | `sqlx::run_atomic_in`, or `sqlx::run_atomic_with_in` for an exhaustive failure policy; use their `run_atomic_profiled_in` / `run_atomic_profiled_with_in` counterparts with a profiled pool. For a durable job in the same transaction, wrap `runledger::run_atomic` in the caller's `context.run` | `sqlx::low_level::PgAtomicTransaction`, which leaves commit confirmation to the caller |
 //! | The last database read before an irreversible external effect, such as a provider request | `sqlx::PgDecisionRead::within` with the service's `sqlx::PgProfiledPool` and the caller's context, then one consuming `fetch_one`, `fetch_optional`, `fetch_all` or `execute` with one SQLx query value as built, an ordinary query or DML statement; it retires the connection with nothing awaited after the result. Treat `Interrupted` at `sqlx::PgDecisionStage::Statement` as an unknown outcome (feature `sqlx`) | `sqlx::PgLease::with_connection` or `sqlx::PgQueryHandle`, which await a pool-return handshake after the result; a `with_retiring_connection` closure, which can run several statements or open a transaction; a plain `PgPool`, which `within` rejects because a returned session may still hold a raw transaction; a value drained through `sqlx::Execute::take_arguments`, which the read refuses; `BEGIN`, `START TRANSACTION`, `CALL` or `DO`, whose transaction effects it cannot observe because SQLx 0.9 exposes no await-free server transaction status, and asking with another statement would await after the result |
+//! | A probes-only HTTP health / diagnostics server | `axum::ProbeBoundary` starting from a required probe (`readiness`, `liveness`, `rendered_readiness`, or `rendered_liveness`, including always-200 synchronous capabilities reports), optional `with_response_policy`, then synchronous `assemble()` into `AssembledHttp` (`register_in` or `in_process`) (feature `axum`) | `axum::HttpBoundary::new` with a fabricated request budget and empty `GuardedRouter`, or `axum::low_level` (`dependency_readiness`, `operational_http`, `register_http_in`) |
 //! | Quota admission | `runlimit::http::HttpQuota` when Batter orders deadline, authentication and quota before the body (feature `runlimit-axum`); `runlimit::Quota::run` inside your own work; `runlimit::native_transport` when the application owns subject derivation and rejection mapping (features `runlimit-native-http`, `runlimit-native-axum`) | the native Tower layer under `HttpBoundary`, which receives no deadline or ordering from it |
 //! | Async work under a concurrency bound | [`admission::Bulkhead::run`] owns admission, execution and permit release | `Bulkhead::enter` was removed because it left permit lifetime and context checks with the caller |
 //! | Synchronous CPU work or blocking I/O under a concurrency bound | [`admission::Bulkhead::run_blocking`] with the caller's context, matching its exhaustive [`admission::BlockingError`] in separate arms | the removed `Bulkhead::enter` with its permit moved into `tokio::task::spawn_blocking` by hand, a permit held by the awaiting future, or unbounded `spawn_blocking` |
@@ -151,12 +152,19 @@ pub mod outbound_http {
 /// let _: Option<batter::axum::RequestPolicy> = None;
 /// ```
 ///
-/// `HttpBoundary` is the canonical composition and its assembly is sealed: it
-/// is consumed into protected serving or into an opaque request client, with
-/// one `batter` dependency and no direct adapter declaration. The client
+/// `HttpBoundary` (for guarded routes with optional probes) and `ProbeBoundary`
+/// (for probes-only health/diagnostics servers without admission) are the
+/// canonical compositions and their assembly is sealed: each is consumed into
+/// protected serving or into an opaque request client, with one `batter`
+/// dependency and no direct adapter declaration. The client
 /// accepts only arrival-shaped requests; one that carries Axum routing records
 /// or one of the adapter's own private request records, as a reused earlier
 /// dispatch's map does, is refused with the `InProcessRefusal` response marker.
+///
+/// ```
+/// let _: fn(batter::axum::ProbePath) -> batter::axum::ProbeBoundary =
+///     batter::axum::ProbeBoundary::liveness;
+/// ```
 ///
 /// ```
 /// use axum::{body::Body, extract::Request, http::StatusCode, routing::get};

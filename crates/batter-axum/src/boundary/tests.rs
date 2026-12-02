@@ -1,5 +1,5 @@
 use super::{
-    BoundaryAssemblyError, GuardedRouter, HttpBoundary, ProbePath, ProbePathError,
+    BoundaryAssemblyError, GuardedRouter, HttpBoundary, ProbeBoundary, ProbePath, ProbePathError,
     ProbeRegistrationError,
 };
 use crate::{ReadinessPolicy, RequestPolicy, ResponseConstructionBudget};
@@ -260,4 +260,51 @@ async fn boundary_rejects_nested_guarded_probe_paths_without_polling_application
         Err(BoundaryAssemblyError::GuardedProbePath)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn probe_boundary_rejects_duplicate_paths_across_all_probe_kinds() {
+    use axum::response::{IntoResponse, Response};
+
+    let path = ProbePath::new("/health").unwrap();
+    let readiness = || ReadinessPolicy::lifecycle_only(ShutdownHandle::new_unapproved().status());
+    let live = |_: &axum::http::request::Parts| -> Response { "live".into_response() };
+    let ready = |_, _: &axum::http::request::Parts| -> Response { "ready".into_response() };
+
+    let results = [
+        ProbeBoundary::liveness(path).with_liveness(path).err(),
+        ProbeBoundary::liveness(path)
+            .with_rendered_liveness(path, live)
+            .err(),
+        ProbeBoundary::liveness(path)
+            .with_readiness(path, readiness())
+            .err(),
+        ProbeBoundary::liveness(path)
+            .with_rendered_readiness(path, readiness(), ready)
+            .err(),
+        ProbeBoundary::rendered_liveness(path, live)
+            .with_liveness(path)
+            .err(),
+        ProbeBoundary::rendered_liveness(path, live)
+            .with_rendered_liveness(path, live)
+            .err(),
+        ProbeBoundary::readiness(path, readiness())
+            .with_readiness(path, readiness())
+            .err(),
+        ProbeBoundary::readiness(path, readiness())
+            .with_rendered_readiness(path, readiness(), ready)
+            .err(),
+        ProbeBoundary::rendered_readiness(path, readiness(), ready)
+            .with_liveness(path)
+            .err(),
+        ProbeBoundary::rendered_readiness(path, readiness(), ready)
+            .with_readiness(path, readiness())
+            .err(),
+        ProbeBoundary::rendered_readiness(path, readiness(), ready)
+            .with_rendered_readiness(path, readiness(), ready)
+            .err(),
+    ];
+    for result in results {
+        assert_eq!(result, Some(ProbeRegistrationError::DuplicatePath));
+    }
 }
