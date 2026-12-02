@@ -40,6 +40,71 @@ fn panicking_request(capture: &Capture, guarded: GuardedRouter) -> Box<dyn std::
     })
 }
 
+async fn retain_request(request: Request<Body>) -> AdmittedRequest {
+    let kept = Arc::new(Mutex::new(None));
+    let handle = ready();
+    let policy = RequestPolicy::new(
+        handle.operation_admission(),
+        ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
+    )
+    .with_failure_renderer(|_, _| StatusCode::SERVICE_UNAVAILABLE.into_response());
+    let guarded = GuardedRouter::new().route(
+        "/",
+        route({
+            let kept = kept.clone();
+            move |admitted: AdmittedRequest| async move {
+                *kept.lock().unwrap() = Some(admitted);
+            }
+        }),
+    );
+    let app = HttpBoundary::new(policy)
+        .assemble(guarded)
+        .await
+        .unwrap()
+        .in_process();
+    assert_eq!(app.request(request).await.status(), StatusCode::OK);
+    kept.lock().unwrap().take().unwrap()
+}
+
+#[test]
+fn late_hand_over_releases_request_metadata_under_its_own_subscriber() {
+    fn build(_: batter_axum::BodyScope) -> Body {
+        Body::empty()
+    }
+    fn fail(_: batter_axum::BodyScope) -> Body {
+        panic!("builder failed");
+    }
+
+    for (builder, outcome) in [(build as fn(_) -> _, "cancelled"), (fail, "panicked")] {
+        let request_capture = Capture::new();
+        let hand_over = Capture::new();
+        paused(&request_capture, async {
+            let request = Request::builder()
+                .uri("/")
+                .extension(Arc::new(Marker))
+                .body(Body::empty())
+                .unwrap();
+            let admitted = retain_request(request).await;
+            assert!(!request_capture.text().contains(DESTROYED));
+            let result = tracing::dispatcher::with_default(&hand_over.dispatch, || {
+                std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    drop(admitted.into_streaming_response(budget(60, 5), builder));
+                }))
+            });
+            match result {
+                Ok(()) => assert_eq!(outcome, "cancelled"),
+                Err(primary) => {
+                    assert_eq!(outcome, "panicked");
+                    assert_eq!(primary.downcast_ref::<&str>(), Some(&"builder failed"));
+                }
+            }
+        });
+        assert!(request_capture.text().contains(DESTROYED));
+        assert!(!hand_over.text().contains(DESTROYED));
+        assert_finished(&request_capture, "WARN", outcome);
+    }
+}
+
 #[test]
 fn a_late_builder_panic_releases_the_last_request_capture_outside_the_unwind() {
     struct RequestHeader;
@@ -66,27 +131,6 @@ fn a_late_builder_panic_releases_the_last_request_capture_outside_the_unwind() {
     let capture = Capture::new();
     let released = Arc::new(Mutex::new(None));
     paused(&capture, async {
-        let kept = Arc::new(Mutex::new(None));
-        let handle = ready();
-        let policy = RequestPolicy::new(
-            handle.operation_admission(),
-            ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
-        )
-        .with_failure_renderer(|_, _| StatusCode::SERVICE_UNAVAILABLE.into_response());
-        let guarded = GuardedRouter::new().route(
-            "/",
-            route({
-                let kept = kept.clone();
-                move |admitted: AdmittedRequest| async move {
-                    *kept.lock().unwrap() = Some(admitted);
-                }
-            }),
-        );
-        let app = HttpBoundary::new(policy)
-            .assemble(guarded)
-            .await
-            .unwrap()
-            .in_process();
         let request = Request::builder()
             .uri("/")
             .header(
@@ -96,8 +140,7 @@ fn a_late_builder_panic_releases_the_last_request_capture_outside_the_unwind() {
             .extension(Arc::new(LastCapture(released.clone())))
             .body(Body::empty())
             .unwrap();
-        assert_eq!(app.request(request).await.status(), StatusCode::OK);
-        let admitted = kept.lock().unwrap().take().unwrap();
+        let admitted = retain_request(request).await;
         assert_eq!(*released.lock().unwrap(), None);
         let primary = std::panic::catch_unwind(AssertUnwindSafe(|| {
             admitted

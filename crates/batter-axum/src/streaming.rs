@@ -16,7 +16,9 @@ pub use budget::BodyBudget;
 pub use scope::BodyScope;
 pub(crate) use start::BodyStart;
 
-use crate::{AdmittedRequest, CorrelationId, observation::ObservationState, unwind};
+use crate::{
+    AdmittedRequest, CorrelationId, admitted::Admission, observation::ObservationState, unwind,
+};
 use axum::{
     body::{Body, Bytes, HttpBody},
     response::{IntoResponse, Response},
@@ -210,6 +212,8 @@ impl AdmittedRequest {
     /// a header value or the extension collection unwinds. HTTP exposes
     /// extensions as one collection, so independent recovery from multiple
     /// panicking destructors inside that collection is outside this guarantee.
+    /// Retained admission metadata is released under the admission dispatcher
+    /// while it still exists, falling back to the hand-over dispatcher.
     ///
     /// Call this method outside callbacks that borrow the tracing dispatcher,
     /// including scoped `tracing::dispatcher::get_default`. A nested lookup
@@ -342,7 +346,7 @@ impl AdmittedRequest {
         let (parts, body) = match catch_unwind(AssertUnwindSafe(|| build(scope).into_response())) {
             Ok(response) => response.into_parts(),
             Err(primary) => {
-                live.cancel_and_discard(admission);
+                live.cancel_and_release_admission(admission);
                 resume_unwind(primary)
             }
         };
@@ -366,9 +370,9 @@ impl AdmittedRequest {
         // Admission can own request extension captures with application
         // destructors. Release it before transferring the built response.
         let prepared = match sized {
-            Ok(()) => catch_unwind(AssertUnwindSafe(|| drop(admission))),
+            Ok(()) => catch_unwind(AssertUnwindSafe(|| live.release_admission(admission, drop))),
             Err(primary) => {
-                live.cancel_and_discard(admission);
+                live.cancel_and_release_admission(admission);
                 Err(primary)
             }
         };
@@ -569,9 +573,16 @@ impl LiveBody {
         self.in_span(|| drop(answer));
     }
 
-    fn cancel_and_discard<T>(&self, value: T) {
+    fn release_admission(&self, admission: Admission, release: impl FnOnce(Admission)) {
+        let request = admission.dispatch.upgrade();
+        tracing::dispatcher::with_default(request.as_ref().unwrap_or(&self.dispatch), || {
+            release(admission);
+        });
+    }
+
+    fn cancel_and_release_admission(&self, admission: Admission) {
         self.owner.cancel();
-        self.in_span(|| unwind::discard_after_panic(value));
+        self.release_admission(admission, unwind::discard_after_panic);
     }
 
     /// One absolute idle deadline covers polling, releasing the previous
