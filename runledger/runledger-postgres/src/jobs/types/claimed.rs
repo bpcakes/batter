@@ -10,7 +10,10 @@ use super::{JobAttemptNumber, JobLeaseIdentity, JobLeaseOwner, JobLeaseState, Jo
 ///
 /// Before returning a batch, the claim transaction verifies that the status
 /// trigger advanced each returned row’s generation by one. A mismatch rolls
-/// back the batch and reports `job.claim_generation_not_advanced`.
+/// back the batch and reports `job.claim_generation_not_advanced`. A pending
+/// row at the maximum generation is skipped before reserving a resource or
+/// counting it toward the batch. Bounded queue-head inspection reports
+/// `job.claim_generation_exhausted` for that row.
 ///
 /// It dereferences to the claimed [`JobQueueRecord`]. Pass [`Self::identity`] to
 /// the `_for_lease` lifecycle functions and to

@@ -370,6 +370,7 @@ async fn inspect_malformed_pending_head_tx(
                 jq.run_number,
                 jq.status::text AS status,
                 jq.attempt,
+                jq.claim_generation,
                 jq.next_run_at,
                 jq.reap_deferred_until,
                 jq.lease_expires_at,
@@ -390,6 +391,7 @@ async fn inspect_malformed_pending_head_tx(
          )
          SELECT
             id AS \"id!\",
+            claim_generation AS \"claim_generation!\",
             run_number AS \"run_number!\",
             status AS \"status!\",
             attempt AS \"attempt!\",
@@ -402,7 +404,8 @@ async fn inspect_malformed_pending_head_tx(
             finished_at AS \"finished_at: RawPgTimestamp\"
          FROM head
          WHERE NOT (
-             isfinite(next_run_at)
+             claim_generation < $3
+             AND isfinite(next_run_at)
              AND worker_id IS NULL
              AND lease_expires_at IS NULL
              AND last_heartbeat_at IS NULL
@@ -419,6 +422,7 @@ async fn inspect_malformed_pending_head_tx(
          )",
         allowed_job_types.as_deref(),
         head_window,
+        i64::MAX,
     )
     .fetch_all(&mut **tx)
     .await
@@ -445,16 +449,26 @@ async fn inspect_malformed_pending_head_tx(
             finished_at: row.finished_at,
         }
         .into_state();
-        if let Err(error) = decoded {
-            if logged_count < MAX_MALFORMED_CLAIM_WARNINGS {
-                log_sanitized_malformed_claim_candidate(job_id, run_number, attempt, &error);
-                logged_count += 1;
-            } else {
-                omitted_count += 1;
+        let error = match decoded {
+            Err(error) => error,
+            Ok(_) if row.claim_generation == i64::MAX => {
+                Error::QueryError(QueryError::from_classified(
+                    QueryErrorCategory::Internal,
+                    "job.claim_generation_exhausted",
+                    "The job cannot issue another claim generation.",
+                    "pending job_queue row has reached the maximum claim_generation",
+                ))
             }
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+            Ok(_) => continue,
+        };
+        if logged_count < MAX_MALFORMED_CLAIM_WARNINGS {
+            log_sanitized_malformed_claim_candidate(job_id, run_number, attempt, &error);
+            logged_count += 1;
+        } else {
+            omitted_count += 1;
+        }
+        if first_error.is_none() {
+            first_error = Some(error);
         }
     }
     if omitted_count > 0 {
@@ -570,6 +584,7 @@ async fn fetch_claim_ids(tx: &mut DbTx<'_>, request: &ClaimRequest<'_>) -> Resul
         request.lease_duration_seconds,
         allowed_job_types.as_deref(),
         resource_head_window,
+        i64::MAX,
     )
     .fetch_all(&mut **tx)
     .await;

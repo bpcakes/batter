@@ -511,7 +511,7 @@ pub enum Ineligibility {
     OwnerMismatch,
     PriorIdentity,
     StartedOrDirectAttempt,
-    LeaseExpired,
+    NoLiveExpiry,
     AttemptAboveBudget,
 }
 
@@ -550,16 +550,9 @@ pub const fn row_scope(entry: EntryPoint, spec: &RowSpec) -> RowScope {
             RowScope::NotEligible(Ineligibility::OwnerMismatch)
         }
         (EntryPoint::ReleaseUnstarted | EntryPoint::Heartbeat, StatusClass::Leased)
-            if matches!(
-                spec.lease_expires_at,
-                TimestampClass::Past
-                    | TimestampClass::Renewed
-                    | TimestampClass::AfterRenewal
-                    | TimestampClass::NegativeInfinity
-                    | TimestampClass::Null
-            ) =>
+            if !matches!(spec.lease_expires_at, TimestampClass::Future) =>
         {
-            RowScope::NotEligible(Ineligibility::LeaseExpired)
+            RowScope::NotEligible(Ineligibility::NoLiveExpiry)
         }
         (EntryPoint::Heartbeat, StatusClass::Leased) if spec.attempt > spec.max_attempts => {
             RowScope::NotEligible(Ineligibility::AttemptAboveBudget)

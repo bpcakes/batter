@@ -129,13 +129,13 @@ VARIABLES
 vars == <<row, now, handles, nextClaim, dead, staleWrite,
           reaperNextAt, passes, waitPasses, retryDue, silentPasses>>
 
-Live(r, t) == r.status = "LEASED" /\ r.expires # NoTime /\ r.expires > t
+Live(r, t) == r.status = "LEASED" /\ r.expires \notin {NoTime, Inf} /\ r.expires > t
 \* Requirement for the progress counters, independent of every selector switch:
 \* the reaper owes inspection at expiry and for every unreadable lease expiry.
 InspectionRequired(r, t) ==
     r.status = "LEASED" /\ (r.expires \in {NoTime, Inf} \/ r.expires <= t)
 
-LiveClaims(rows, t) == {rows[j].claim : j \in {k \in Jobs : Live(rows[k], t)}}
+LiveClaims(rows, t) == {rows[j].claim : j \in {k \in Jobs : rows[k].status = "LEASED" /\ ~InspectionRequired(rows[k], t)}}
 
 \* rows/lease.rs decode_leased and the opaque
 \* Malformed input.
@@ -160,10 +160,10 @@ Book(newRow, newNow, newClaims) ==
     /\ retryDue' = [j \in Jobs |-> IF InspectionRequired(newRow[j], newNow) THEN retryDue[j] ELSE 0]
     /\ silentPasses' = [j \in Jobs |-> IF InspectionRequired(newRow[j], newNow) THEN silentPasses[j] ELSE 0]
 
-Init ==
+InitWith(initialHandles) ==
     /\ row = [j \in Jobs |-> InitialRow(j)]
     /\ now = InitialNow
-    /\ handles = {}
+    /\ handles = initialHandles
     /\ nextClaim = InitialClaims
     /\ dead = (1..InitialClaims) \ LiveClaims([j \in Jobs |-> InitialRow(j)], InitialNow)
     /\ staleWrite = FALSE
@@ -172,6 +172,8 @@ Init ==
     /\ waitPasses = [j \in Jobs |-> 0]
     /\ retryDue = [j \in Jobs |-> 0]
     /\ silentPasses = [j \in Jobs |-> 0]
+
+Init == InitWith({})
 
 (* ------------------------------ Clock ---------------------------------- *)
 Tick ==
@@ -222,8 +224,9 @@ Heartbeat(h) ==
     /\ Unlocked(h.job)
     /\ LET start == h.phase[2]
            r == row[h.job]
-           fence == CASE HeartbeatFence = "wall" -> r.expires > now
-                      [] HeartbeatFence = "transaction" -> r.expires > start
+           fence == CASE HeartbeatFence = "wall" -> Live(r, now)
+                      [] HeartbeatFence = "ordered" -> r.expires > now
+                      [] HeartbeatFence = "transaction" -> Live(r, start)
                       [] HeartbeatFence = "none" -> TRUE
            write == Matches(h, r) /\ fence
            newRow == IF write THEN [row EXCEPT ![h.job].expires = start + LeaseDuration] ELSE row
@@ -300,7 +303,7 @@ ReleaseBegin(h, delay) ==
 
 ReleaseLookupMatches(h, r) ==
     /\ Matches(h, r)
-    /\ ReleaseLookupFenced => (r.expires # Inf /\ Live(r, now))
+    /\ ReleaseLookupFenced => Live(r, now)
 
 ReleaseLock(h) ==
     LET j == h.job IN
@@ -318,7 +321,7 @@ ReleaseUpdateMatches(h, r) ==
     /\ r.attempt = h.attempt /\ r.status = "LEASED" /\ r.owner = h.worker
     /\ IdentityNamesClaim => r.claim = h.claim
     /\ r.origin = "PRESTART" /\ ~r.started
-    /\ ReleaseWriteFenced => r.expires > now
+    /\ ReleaseWriteFenced => Live(r, now)
 
 ReleasedToPending(r, nextRun) ==
     [r EXCEPT !.status = "PENDING", !.attempt = @ - 1, !.owner = NoOwner,
@@ -460,6 +463,20 @@ Next ==
     \/ DropHandleStep
 
 Spec == Init /\ [][Next]_vars
+
+\* A worker retains the identity issued before its stored expiry became unreadable.
+\* Admit its operations only after the reaper has reported that row.
+DeferredWorkerInit ==
+    LET j == "infinite_expiry"
+        r == InitialRow(j)
+    IN InitWith({Handle(r.claim, j, r.attempt, r.owner, <<"awaiting_deferral">>)})
+ObserveDeferralStep ==
+    \E h \in handles :
+        /\ h.phase[1] = "awaiting_deferral" /\ retryDue[h.job] > 0
+        /\ ReturnToCaller(h)
+        /\ UNCHANGED <<row, now, nextClaim, dead, staleWrite, reaperNextAt,
+                       passes, waitPasses, retryDue, silentPasses>>
+DeferredWorkerSpec == DeferredWorkerInit /\ [][Next \/ ObserveDeferralStep]_vars
 
 \* Isolate the worker's two release statements. The clock can advance while
 \* the release holds the row, and no unrelated lifecycle write can mask it.

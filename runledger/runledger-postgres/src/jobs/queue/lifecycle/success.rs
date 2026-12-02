@@ -11,6 +11,7 @@ use super::super::super::types::{
     JobCompletionUpdate, JobLeaseIdentity, JobSuccessCompletionOutcome,
 };
 use super::super::super::workflows::on_terminal;
+use super::super::MAX_LEASE_EXPIRY;
 use super::common::{
     COMPLETE_SUCCESS_LEASE_MISMATCH_CONTEXT, coalesce_completion_progress,
     finish_successful_attempt_tx, lock_live_job_lease_tx, rollback_and_return_lease_mismatch,
@@ -67,8 +68,8 @@ async fn mark_job_succeeded_tx(
            AND worker_id = $4
            AND claim_generation = $10
            AND status = 'LEASED'
-           AND lease_expires_at IS NOT NULL
-           AND job_queue.lease_expires_at > clock_timestamp()",
+           AND job_queue.lease_expires_at > clock_timestamp()
+           AND job_queue.lease_expires_at <= $11",
     )
     .bind(identity.job_id())
     .bind(identity.run_number())
@@ -80,6 +81,7 @@ async fn mark_job_succeeded_tx(
     .bind(progress.checkpoint)
     .bind(progress.output)
     .bind(identity.claim_generation())
+    .bind(MAX_LEASE_EXPIRY)
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("complete job success", error))?

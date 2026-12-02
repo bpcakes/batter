@@ -277,7 +277,7 @@ fn check_single_rejection(evidence: &Evidence<'_>, clauses: &mut Vec<Clause>) {
         "job.lease_owner_mismatch" => {
             let expected_scope = match scope {
                 RowScope::NotEligible(
-                    Ineligibility::OwnerMismatch | Ineligibility::LeaseExpired,
+                    Ineligibility::OwnerMismatch | Ineligibility::NoLiveExpiry,
                 ) => true,
                 RowScope::OutOfScope | RowScope::NotEligible(Ineligibility::PriorIdentity) => {
                     evidence.entry == EntryPoint::Heartbeat
@@ -298,7 +298,7 @@ fn check_single_rejection(evidence: &Evidence<'_>, clauses: &mut Vec<Clause>) {
                     | RowScope::NotEligible(
                         Ineligibility::StartedOrDirectAttempt
                             | Ineligibility::PriorIdentity
-                            | Ineligibility::LeaseExpired
+                            | Ineligibility::NoLiveExpiry
                     )
             )
         }

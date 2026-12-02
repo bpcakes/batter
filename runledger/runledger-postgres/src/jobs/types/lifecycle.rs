@@ -13,7 +13,8 @@ use sqlx::types::Uuid;
 /// on a job row. Releasing a claim before it starts lowers its attempt, so the
 /// same worker can claim the job again with the same four fields. Every
 /// lifecycle write compares the generation too, so a copy kept from the earlier
-/// claim is refused.
+/// claim is refused. Worker writes also require a future expiry representable
+/// by chrono. An unreadable expiry leaves the job for reaper diagnosis.
 ///
 /// The value is `Copy`, so one claim can still be used in the wrong phase, such
 /// as heartbeating before marking it running.

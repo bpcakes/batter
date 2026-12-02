@@ -11,6 +11,7 @@ use super::super::super::types::{
     JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureUpdate,
     JobLeaseIdentity,
 };
+use super::super::MAX_LEASE_EXPIRY;
 #[cfg(test)]
 use super::super::failure_transition::RetryTimingSource;
 use super::super::failure_transition::{
@@ -55,7 +56,8 @@ async fn load_failure_lookup_row(
                AND worker_id = $4
                AND claim_generation = $5
                AND status = 'LEASED'
-               AND lease_expires_at IS NOT NULL
+               AND lease_expires_at > clock_timestamp()
+               AND lease_expires_at <= $6
              FOR UPDATE
          )
          SELECT
@@ -66,12 +68,14 @@ async fn load_failure_lookup_row(
             organization_id,
             clock_timestamp() AS \"completion_base_at!\"
          FROM locked_job
-         WHERE lease_expires_at > clock_timestamp()",
+         WHERE lease_expires_at > clock_timestamp()
+         AND lease_expires_at <= $6",
         identity.job_id(),
         identity.run_number(),
         identity.attempt(),
         identity.worker_id(),
         identity.claim_generation(),
+        MAX_LEASE_EXPIRY,
     )
     .fetch_optional(&mut **tx)
     .await

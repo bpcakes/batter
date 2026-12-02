@@ -2,6 +2,8 @@ use runledger_core::jobs::{JobStage, validate_job_progress};
 
 use crate::{DbPool, DbTx, Error, QueryError, Result};
 
+use super::super::MAX_LEASE_EXPIRY;
+
 #[allow(
     deprecated,
     reason = "the legacy stage-bearing API delegates through the shared transaction"
@@ -75,7 +77,8 @@ async fn update_job_progress_row_tx(
            AND worker_id = $4
            AND claim_generation = $9
            AND status = 'LEASED'
-           AND lease_expires_at > clock_timestamp()",
+           AND lease_expires_at > clock_timestamp()
+           AND lease_expires_at <= $10",
         identity.job_id(),
         identity.run_number(),
         identity.attempt(),
@@ -85,6 +88,7 @@ async fn update_job_progress_row_tx(
         progress.progress_total,
         progress.checkpoint,
         identity.claim_generation(),
+        MAX_LEASE_EXPIRY,
     )
     .execute(&mut **tx)
     .await

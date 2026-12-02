@@ -473,18 +473,9 @@ struct LiveEffectTransaction {
 
 impl LiveEffectTransaction {
     async fn lock_job(
-        mut transaction: Transaction<'static, Postgres>,
+        transaction: Transaction<'static, Postgres>,
         execution: JobExecution<'_>,
     ) -> Result<Self, StateError> {
-        let locked: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE")
-                .bind(execution.context().job_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(|_| StateError::Storage)?;
-        if locked.is_none() {
-            return Err(StateError::LeaseLost);
-        }
         let mut live = Self {
             transaction,
             job_id: execution.context().job_id,
@@ -498,16 +489,19 @@ impl LiveEffectTransaction {
 
     async fn validate_lease(&mut self) -> Result<(), StateError> {
         let live: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM job_queue WHERE id = $1 AND run_number = $2
-                 AND attempt = $3 AND worker_id = $4 AND status::text = 'LEASED'
-                 AND lease_expires_at > clock_timestamp()
-            )",
+            "WITH locked_job AS MATERIALIZED (
+                SELECT lease_expires_at FROM job_queue WHERE id = $1 AND run_number = $2
+                  AND attempt = $3 AND worker_id = $4 AND status = 'LEASED'
+                  AND lease_expires_at > clock_timestamp() AND lease_expires_at <= $5
+                FOR UPDATE
+             )
+             SELECT EXISTS (SELECT FROM locked_job WHERE lease_expires_at > clock_timestamp())",
         )
         .bind(self.job_id)
         .bind(self.run_number)
         .bind(self.attempt)
         .bind(&self.worker_id)
+        .bind(sqlx::types::chrono::DateTime::<sqlx::types::chrono::Utc>::MAX_UTC)
         .fetch_one(&mut *self.transaction)
         .await
         .map_err(|_| StateError::Storage)?;

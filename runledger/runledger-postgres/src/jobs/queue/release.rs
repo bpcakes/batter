@@ -9,6 +9,7 @@ use super::super::row_decode::parse_job_stage;
 use super::super::rows::{JobLeaseStateRow, RawPgTimestamp};
 use super::super::types::{JobLeaseIdentity, JobLeaseState};
 use super::super::workflows::on_claim_released;
+use super::MAX_LEASE_EXPIRY;
 use super::attempts::{ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART, AttemptExecution};
 use super::events::{
     RequeuedEventPayload, RequeuedJobEvent,
@@ -57,13 +58,14 @@ async fn lock_and_classify_unstarted_claim_tx(
          WHERE id = $1 AND run_number = $2 AND status = 'LEASED'
            AND attempt = $3 AND worker_id = $4 AND claim_generation = $5
            AND lease_expires_at > clock_timestamp()
-           AND lease_expires_at < TIMESTAMPTZ '262143-01-01 00:00:00+00'
+           AND lease_expires_at <= $6
          FOR NO KEY UPDATE",
         identity.job_id,
         identity.run_number,
         identity.attempt,
         identity.worker_id,
         identity.claim_generation,
+        MAX_LEASE_EXPIRY,
     )
     .fetch_optional(&mut **tx)
     .await
@@ -199,7 +201,7 @@ async fn release_unstarted_job_queue_row_tx(
            AND status = 'LEASED'
            AND worker_id = $4
            AND claim_generation = $8
-           AND ($9 OR lease_expires_at > clock_timestamp())
+           AND ($9 OR (lease_expires_at > clock_timestamp() AND lease_expires_at <= $10))
            AND EXISTS (
                 SELECT 1
                 FROM job_attempts ja
@@ -227,6 +229,7 @@ async fn release_unstarted_job_queue_row_tx(
         ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART,
         identity.claim_generation,
         matches!(authority, ReleaseAuthority::ExpiredLeaseReaper),
+        MAX_LEASE_EXPIRY,
     )
     .execute(&mut **tx)
     .await

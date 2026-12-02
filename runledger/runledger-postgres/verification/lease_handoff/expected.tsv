@@ -8,6 +8,7 @@ current_malformed_batch	pass
 current_mixed_retry	pass
 current_silent_skip	pass
 current_unreadable_expiry	pass
+mutant_unreadable_heartbeat	violates:ExpiredWorkerFenced@HeartbeatStep#5
 mutant_unreadable_expiry_filter	violates:NoSilentSkip@ReaperPass#7
 current_attempt_budget	violates:AttemptBudget@Claim#2
 current_silent_after_deferral	pass

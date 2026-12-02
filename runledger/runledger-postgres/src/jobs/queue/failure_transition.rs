@@ -15,6 +15,7 @@ use crate::{DbTx, Error, Result};
 use super::super::errors::lease_owner_mismatch_error;
 use super::super::types::JobLeaseIdentity;
 use super::super::workflows::{on_retry_scheduled, on_terminal};
+use super::MAX_LEASE_EXPIRY;
 
 mod retry_timing;
 
@@ -270,7 +271,8 @@ async fn mark_handler_dead_lettered_queue(
            AND worker_id = $4
            AND claim_generation = $8
            AND status = 'LEASED'
-           AND lease_expires_at > clock_timestamp()",
+           AND lease_expires_at > clock_timestamp()
+           AND lease_expires_at <= $9",
         identity.job_id(),
         identity.run_number(),
         identity.attempt(),
@@ -279,6 +281,7 @@ async fn mark_handler_dead_lettered_queue(
         failure.code,
         failure.message,
         identity.claim_generation(),
+        MAX_LEASE_EXPIRY,
     )
     .execute(&mut **tx)
     .await
@@ -542,7 +545,8 @@ async fn mark_handler_retryable_queue(
            AND worker_id = $4
            AND claim_generation = $9
            AND status = 'LEASED'
-           AND lease_expires_at > clock_timestamp()",
+           AND lease_expires_at > clock_timestamp()
+           AND lease_expires_at <= $10",
         identity.job_id(),
         identity.run_number(),
         identity.attempt(),
@@ -552,6 +556,7 @@ async fn mark_handler_retryable_queue(
         failure.code,
         failure.message,
         identity.claim_generation(),
+        MAX_LEASE_EXPIRY,
     )
     .execute(&mut **tx)
     .await

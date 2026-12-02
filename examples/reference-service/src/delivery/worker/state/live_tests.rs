@@ -205,6 +205,7 @@ async fn probes(pool: &PgPool) -> Result<(), BoxError> {
         )
         .await?;
     }
+    unreadable_expiry(&worker).await?;
     durable_eligibility(&worker).await?;
     stale_terminal_sources(&worker).await?;
     final_state_reserve_outlives_provider_work(&worker).await?;
@@ -402,7 +403,7 @@ async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: LockedRow) -> Re
         (
             "SELECT id FROM job_queue WHERE id = $1 FOR UPDATE",
             context.job_id,
-            "%SELECT id FROM job_queue WHERE id = $1 FOR UPDATE%",
+            "%WITH locked_job AS MATERIALIZED%FOR UPDATE%",
         )
     };
     // Both query alternatives above are static, controlled test SQL.
@@ -464,6 +465,29 @@ async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: LockedRow) -> Re
         state, "AWAITING_ATTEMPT",
         "failed authority check must roll back effect writes"
     );
+    Ok(())
+}
+
+async fn unreadable_expiry(worker: &DeliveryWorker) -> Result<(), BoxError> {
+    let (context, _) = claimed(&worker.pool).await?;
+    for expiry in ["infinity", "270000-01-01 UTC"] {
+        sqlx::query("UPDATE job_queue SET lease_expires_at = $2::text::timestamptz WHERE id = $1")
+            .bind(context.job_id)
+            .bind(expiry)
+            .execute(&worker.pool)
+            .await?;
+        let worker = worker.clone();
+        let refused = in_invocation(PROBE_BUDGET, context.clone(), move |execution| {
+            Box::pin(async move {
+                matches!(
+                    worker.begin_live_effect(execution).await,
+                    Err(StateError::LeaseLost)
+                )
+            })
+        })
+        .await;
+        assert!(refused, "effect transaction accepted {expiry}");
+    }
     Ok(())
 }
 
