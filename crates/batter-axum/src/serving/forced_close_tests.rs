@@ -2,7 +2,10 @@ use super::*;
 use batter_core::{
     BoxError,
     cleanup::CleanupBudget,
-    lifecycle::{ComponentExit, ManagedComponent, ManagedSettlement, ShutdownBudget, Supervisor},
+    lifecycle::{
+        ComponentExit, ManagedComponent, ManagedDisposition, ManagedSettlement, ShutdownBudget,
+        Supervisor,
+    },
     operation::OperationOwner,
 };
 use std::{future::poll_fn, time::Duration};
@@ -249,12 +252,8 @@ async fn a_deadline_moved_into_the_past_never_closes_the_gate() {
 struct Settled;
 
 impl ManagedSettlement for Settled {
-    fn is_success(&self) -> bool {
-        true
-    }
-
-    fn allows_dependency_cleanup(&self) -> bool {
-        true
+    fn disposition(&self) -> ManagedDisposition {
+        ManagedDisposition::Clean
     }
 }
 

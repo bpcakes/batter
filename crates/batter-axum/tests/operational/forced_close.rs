@@ -16,8 +16,8 @@ use batter_core::{
     BoxError,
     cleanup::{CleanupBudget, SkipReason},
     lifecycle::{
-        ManagedComponent, ManagedSettlement, SharedShutdownReport, ShutdownBudget, ShutdownHandle,
-        ShutdownReport, Supervisor,
+        ManagedComponent, ManagedDisposition, ManagedSettlement, SharedShutdownReport,
+        ShutdownBudget, ShutdownHandle, ShutdownReport, Supervisor,
     },
     operation::OperationOwner,
 };
@@ -293,12 +293,8 @@ async fn pending_body_after_pipelined_bytes_is_closed_and_cleanup_runs() {
 struct Settled;
 
 impl ManagedSettlement for Settled {
-    fn is_success(&self) -> bool {
-        true
-    }
-
-    fn allows_dependency_cleanup(&self) -> bool {
-        true
+    fn disposition(&self) -> ManagedDisposition {
+        ManagedDisposition::Clean
     }
 }
 
