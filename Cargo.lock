@@ -317,6 +317,7 @@ name = "batter-at-rest"
 version = "0.0.1"
 dependencies = [
  "aes-gcm",
+ "ctutils",
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
