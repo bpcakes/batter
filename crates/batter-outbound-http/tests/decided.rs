@@ -22,7 +22,7 @@ use peer::{
 };
 use std::{
     future::{pending, poll_fn},
-    pin::{Pin, pin},
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -198,31 +198,30 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
 /// exchange deadline during a stalled TLS handshake, because the decided setup
 /// wait reads its stops directly. Every poll of the exchange here comes after
 /// the task's budget was spent.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_setup_starved_of_budget_still_ends_at_the_exchange_deadline() {
     let peer = Peer::start([Step::Sniff, Step::Hold]).await;
     let invoked = AtomicBool::new(false);
-    // Prepared first, so building the HTTPS client spends none of the
-    // deadline and the exchange starts its setup.
     let request = effect(&peer.tls_client(Duration::from_secs(10)));
     let deadline = after(millis(600));
     let exchange = request.send_decided(deadline, limit(1024), recorded(&invoked));
     let mut exchange = pin!(exchange);
-    let mut starved = poll_fn(|cx| {
+    let mut poll_starved = |cx: &mut std::task::Context<'_>| {
         while let Poll::Ready(unit) = coop::poll_proceed(cx) {
             unit.made_progress();
         }
-        exchange.as_mut().poll(cx)
-    });
+        Poll::Ready(exchange.as_mut().poll(cx))
+    };
     // The first starved poll is still in setup, not refused at entry.
-    let first = poll_fn(|cx| Poll::Ready(Pin::new(&mut starved).poll(cx))).await;
+    let first = poll_fn(&mut poll_starved).await;
     assert!(
         first.is_pending(),
         "the exchange ended before its setup wait"
     );
-    let outcome = tokio::time::timeout(Duration::from_secs(5), starved)
-        .await
-        .expect("a setup starved of budget outlived its deadline");
+    tokio::time::advance(deadline - RESERVE - Instant::now()).await;
+    let Poll::Ready(outcome) = poll_fn(poll_starved).await else {
+        panic!("a setup starved of budget outlived its deadline");
+    };
     assert_eq!(outcome.label(), "not_asked.deadline", "{outcome:?}");
     assert!(!invoked.load(Ordering::SeqCst), "asked during setup");
 }
