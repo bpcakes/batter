@@ -63,6 +63,45 @@ fn a_pending_bodys_deadline_moves_to_the_runtime_polling_it() {
     assert_finished(&capture, "WARN", "idle_timeout");
 }
 
+#[test]
+fn polling_without_a_timer_driver_cancels_the_body_before_the_panic_escapes() {
+    fn poll_pending(body: &mut Body) {
+        let _ = Pin::new(body).poll_frame(&mut Context::from_waker(std::task::Waker::noop()));
+    }
+    let no_time = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for runtime in [None, Some(&no_time)] {
+        let capture = Capture::new();
+        let escaped = Escaped::default();
+        let built = escaped.clone();
+        let mut body = paused(&capture, async {
+            let handle = ready();
+            let app = client(
+                &handle,
+                GuardedRouter::new().route(
+                    "/",
+                    route(move |request: AdmittedRequest| async move {
+                        request.into_streaming_response(budget(60, 5), |scope| {
+                            built.keep(scope.context());
+                            Body::from_stream(stream::pending::<Result<Bytes, Infallible>>())
+                        })
+                    }),
+                ),
+            )
+            .await;
+            get(&app, "/").await.into_body()
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _entered = runtime.map(tokio::runtime::Runtime::enter);
+            poll_pending(&mut body);
+        }));
+        assert!(result.is_err());
+        assert_eq!(escaped.context().check(), Err(Interruption::Cancelled));
+        assert_finished(&capture, "WARN", "panicked");
+    }
+}
+
 /// One chunk every `every`, forever, ignoring every signal it was given.
 fn endless(every: Duration) -> Body {
     Body::from_stream(stream::unfold((), move |()| async move {

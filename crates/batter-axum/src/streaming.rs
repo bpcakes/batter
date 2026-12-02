@@ -47,6 +47,11 @@ impl AdmittedRequest {
     /// - Its context lives until the body ends, `budget`'s total bound passes
     ///   or the process forces cancellation. It starts from this request's
     ///   admission, so a body that begins during drain is not refused.
+    /// - Poll the body inside a Tokio runtime with time enabled. This applies
+    ///   to in-process consumers as well as native servers. A pending source
+    ///   or a nonterminal empty frame needs a timer. Without an entered
+    ///   time-enabled runtime, creating that timer panics, the body cancels
+    ///   its scope, and the poll resumes the panic.
     /// - A wait for the next frame longer than `budget`'s idle bound, the total
     ///   bound and forced cancellation each end the body with an error. Both
     ///   bounds are checked before and after each poll of the source, so a frame
@@ -228,8 +233,10 @@ impl AdmittedRequest {
     /// read recorded state. Dropping inside a borrowed callback still cancels
     /// the scope and releases its source under the same unwind protection.
     /// Tracing suppresses nested events there and can prevent restoring the
-    /// request and hand-over dispatchers. Drop after the borrow ends when
-    /// completion telemetry or subscriber-specific teardown is required.
+    /// request and hand-over dispatchers. A tracing registry closing a child
+    /// there can retain its parent for the subscriber’s lifetime. Return the
+    /// live response from the callback and drop it after the borrow ends to
+    /// guarantee parent-span release under the captured dispatcher.
     ///
     /// ```
     /// use axum::{body::{Body, Bytes}, http::header, response::Response, routing::get};
