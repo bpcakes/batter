@@ -146,10 +146,8 @@ pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
 ///
 /// Copying a whole extension map from one request into another carries the
 /// group's record too, like every other value in the map. A handler can still
-/// parse the raw `Cookie` field itself, and
-/// [`crate::low_level::read_unchecked_cookie`]
-/// reads one without the group's decision; both leave the mutation check with
-/// the caller.
+/// parse the raw `Cookie` field itself, without the group's decision; that
+/// leaves the mutation check with the caller.
 pub struct BrowserCredentials {
     cookies: Box<[HeaderValue]>,
 }
@@ -169,6 +167,10 @@ impl BrowserCredentials {
     /// policy, results and errors; put the route in a group whose
     /// [`BrowserPolicy`](crate::BrowserPolicy) accepts credentials for its
     /// methods.
+    ///
+    /// Migration: `batter_axum::low_level::read_unchecked_cookie`, which read
+    /// any header map without the group's decision, is removed. Use this
+    /// method the same way; its policy, results and errors are the same.
     pub fn cookie(
         &self,
         name: &CookieName,

@@ -3,6 +3,8 @@ name: Batter at-rest crate portability
 on:
   pull_request:
     paths:
+      - "Cargo.toml"
+      - "clippy.toml"
       - "crates/batter-at-rest/**"
       - "scripts/check-batter-at-rest-portability.sh"
       - ".github/workflows/batter-at-rest-portability.yml"
@@ -10,6 +12,8 @@ on:
     branches:
       - master
     paths:
+      - "Cargo.toml"
+      - "clippy.toml"
       - "crates/batter-at-rest/**"
       - "scripts/check-batter-at-rest-portability.sh"
       - ".github/workflows/batter-at-rest-portability.yml"
@@ -37,7 +41,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.100.0
-        run: rustup toolchain install 1.100.0 --profile minimal
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy
 
       - name: Run the repository portability gate
         run: scripts/check-batter-at-rest-portability.sh

@@ -2,8 +2,7 @@
 
 Batter has not had a dedicated security audit.
 Authentication, authorization, and related controls remain application-owned;
-do not treat Batter itself as a security control. Application-specific hardening
-still belongs with the consumer; see [backlog access](docs/roadmap.md).
+do not treat Batter itself as a security control.
 
 ## Boundaries that remain application-owned
 
@@ -37,13 +36,9 @@ calls reqwest or hyper-util's legacy client. Each exchange owns its TCP/TLS
 connection and driver, with deadline/cancellation gates at handoff and each
 write/flush, including below TLS. No background writer can outlive its future;
 bytes already accepted by the kernel remain remotely uncertain. An optional
-application decision (`send_decided`) runs inside the same future before the
-handoff gate; no request byte is written while it decides, and no formatted
-outcome includes its values. No hosted
-macOS run covers the new transport. Earlier local macOS evidence in
-`batter-8e8r` predates it; the package's suites have since run locally on macOS
-arm64 for the decision gate (`batter-0naj.1`), which is not hosted evidence.
-See [references](docs/references.md#owned-outbound-http1-connections-2026-11-04).
+application decision (`send_decided` / `send_decided_in`) runs inside the same
+future before the handoff gate; no request byte is written while it decides, and
+no formatted outcome includes its values.
 
 The outbound exchange zeroes the response-body storage it allocates before
 releasing it, including partial bodies, replaced allocations and a returned
@@ -51,7 +46,7 @@ body's last `Bytes` handle. This removes the plaintext from memory the package
 hands back to the allocator; it is not a secrecy boundary. hyper, rustls and
 kernel buffers, response headers, request bodies and application copies are not
 wiped, and a leak, an abort, swap, hibernation or a core dump bypasses the wipe.
-See the [contract](docs/guarantees.md#outbound-provider-exchange).
+See [ADR-015](docs/adr/015-outbound-transport-evidence.md).
 
 Bulkhead does not bound its waiter count or request memory. HTTP deadlines stop
 at response construction and do not protect streaming sessions or every slow

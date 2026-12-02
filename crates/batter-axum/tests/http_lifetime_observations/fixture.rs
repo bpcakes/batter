@@ -12,7 +12,7 @@ use axum::{
 };
 use batter_axum::{
     RequestPolicy, ResponseConstructionBudget,
-    low_level::{observe_http, request_admission},
+    low_level::{operational_http, request_admission},
 };
 use batter_core::{
     cleanup::SkipReason,
@@ -258,7 +258,7 @@ fn router(state: HandlerState, policy: RequestPolicy) -> Router {
                 request_admission(State(policy), request, next).await
             }
         }))
-        .layer(middleware::from_fn(observe_http))
+        .layer(middleware::from_fn(operational_http))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let response = response.clone();
             async move {

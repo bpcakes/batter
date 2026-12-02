@@ -1,6 +1,8 @@
+//! Exercises the public API as a standalone consumer of the packaged crate.
+
 use batter_at_rest::{
     BorrowedSealedPayload, ContentDescriptor, Context, Envelope, Error, KeyId, Keyring, MacKey,
-    SealedPayload, SealedPayloadRef, SecretKey, TAG_BYTES, WrappedKey,
+    SealedPayload, SealedPayloadRef, SecretKey, TAG_BYTES, WrappedKey, constant_time_eq,
 };
 
 const FIXTURE: &str = include_str!("fixtures/envelope-v1.txt");
@@ -15,7 +17,10 @@ fn fixture_bytes(name: &str) -> Vec<u8> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).expect("fixture hex digits are ASCII");
+            u8::from_str_radix(digits, 16).expect("fixture byte has two hex digits")
+        })
         .collect()
 }
 
@@ -29,12 +34,16 @@ fn assert_split_rotation_opens(
     let descriptor = ContentDescriptor::decode(descriptor_bytes)?;
     let wrapper = WrappedKey::decode_for(&descriptor, &envelope.wrapped_key().encode())?;
     let reconstructed = Envelope::from_parts(descriptor, wrapper);
-    assert_eq!(reconstructed, *envelope);
+    assert_eq!(
+        reconstructed, *envelope,
+        "decoding the split fields must reconstruct the rotated envelope"
+    );
     assert_eq!(
         keyring
             .open(context, SealedPayloadRef::new(&reconstructed, body)?)?
             .as_slice(),
-        b"portable secret"
+        b"portable secret",
+        "the reconstructed envelope must open the original body"
     );
     Ok(())
 }
@@ -179,11 +188,8 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
     let expected_body = fixture_bytes("body");
     let expected_plaintext = fixture_bytes("plaintext");
     let key_id = KeyId::new("primary-2026")?;
-    let master_key: [u8; 32] = fixture_bytes("master_key").try_into().unwrap();
-    let keyring = Keyring::new(
-        key_id.clone(),
-        [(key_id, SecretKey::from_bytes(master_key))],
-    )?;
+    let master_key = SecretKey::try_from_slice(&fixture_bytes("master_key"))?;
+    let keyring = Keyring::new(key_id.clone(), [(key_id, master_key)])?;
     let context = Context::for_row(
         "example-service",
         "private-record",
@@ -244,4 +250,22 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
         Some(Error::KeyUnavailable)
     );
     Ok(())
+}
+
+#[test]
+fn independent_consumer_can_compare_fixed_length_digests_without_a_key() {
+    let expected = [0x9e_u8; 32];
+    let matching = [0x9e_u8; 32];
+    let mut first_byte_mismatch = expected;
+    first_byte_mismatch[0] ^= 0x01;
+    let mut last_byte_mismatch = expected;
+    last_byte_mismatch[31] ^= 0x01;
+
+    assert!(constant_time_eq(&expected, &matching));
+    assert!(!constant_time_eq(&expected, &first_byte_mismatch));
+    assert!(!constant_time_eq(&expected, &last_byte_mismatch));
+    assert!(!constant_time_eq(&expected, &expected[..31]));
+    assert!(!constant_time_eq(&expected[..31], &expected));
+    assert!(constant_time_eq(b"", b""));
+    assert!(!constant_time_eq(b"", &expected));
 }

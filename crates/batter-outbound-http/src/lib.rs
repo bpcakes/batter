@@ -190,8 +190,8 @@
 //! outcome is then `AllowedUnsent` with the stop's reason. An allow verdict
 //! that arrives with no stop ready while the connection is still running is
 //! handed off: `Handed` with `Unknown`, or `Responded` when bytes the peer sent early
-//! are read as the response. Which ends Tokio's read returns is recorded in the workspace's
-//! `docs/references/outbound-http.md`.
+//! are read as the response. Which ends Tokio's read returns is upstream runtime
+//! behaviour.
 //!
 //! # Response-body storage
 //!

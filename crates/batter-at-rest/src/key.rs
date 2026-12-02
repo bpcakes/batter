@@ -125,6 +125,7 @@ impl Keyring {
         &self.current_id
     }
 
+    /// Returns a test keyring with `key_id` as its current key, inserting or replacing its secret.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_current_key_for_test(&self, key_id: KeyId, secret_key: SecretKey) -> Self {
@@ -136,6 +137,11 @@ impl Keyring {
         }
     }
 
+    /// Returns a test keyring with the historical key `key_id` removed if present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key_id` is the current wrapping key.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn without_historical_key_for_test(&self, key_id: &KeyId) -> Self {

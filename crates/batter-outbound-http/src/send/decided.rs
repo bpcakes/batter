@@ -200,8 +200,8 @@ where
 /// poll. While it is pending, the cancellation future and then the timer are
 /// polled so that another poll is arranged, and then the stops are read
 /// through the gate, cancellation first, which decides. Which ends Tokio's
-/// read returns, and how the next poll is arranged, is recorded in
-/// `docs/references/outbound-http.md`.
+/// read returns, and how the next poll is arranged, are upstream runtime
+/// behaviour.
 async fn ask<A, R, C, F, D, E>(
     mut decision: Pin<&mut D>,
     driver: &mut Driver<'_, E>,

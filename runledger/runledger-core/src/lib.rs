@@ -26,7 +26,6 @@
 //! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
 //! - [Run a worker binary](https://github.com/bpcakes/batter/blob/master/runledger/runledger-runtime/examples/worker_binary.rs)
 //! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
-//! - [Adopt continuation, coordination, replay, and recovery](https://github.com/bpcakes/batter/blob/master/runledger/docs/downstream-agent-guide.md)
 //!
 //! # Prelude
 //!

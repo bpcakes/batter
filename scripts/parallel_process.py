@@ -161,12 +161,16 @@ def run_parallel(commands, *, timeout, output_limit, grace=10, reap_allowance=5,
     return [job.outcome for job in jobs]
 
 
-def render_outcomes(labels, outcomes):
+def render_outcomes(labels, outcomes, *, hide_success_stdout=()):
     """Emit each bounded test log and outcome together, without interleaving jobs."""
     import json
     import sys
     for label, outcome in zip(labels, outcomes):
         print(f"=== {label} ===", file=sys.stderr, flush=True)
-        print(outcome.output, end="" if outcome.output.endswith("\n") else "\n", flush=True)
+        # Cargo's successful build inventory can be large. Keep its original
+        # byte count and stderr, and always show both streams on failure.
+        output = (outcome.stderr.decode(errors="replace") if outcome.ok and label in hide_success_stdout
+                  else outcome.output)
+        print(output, end="" if output.endswith("\n") else "\n", flush=True)
         print(f"{label}: {json.dumps(outcome.metadata(), sort_keys=True)}", file=sys.stderr,
               flush=True)

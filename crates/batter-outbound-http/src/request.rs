@@ -318,8 +318,7 @@ impl PreparedRequest {
     /// bytes the peer sent early are read as the response. While the connection runs, no stop is
     /// ready and the task has no cooperative budget left, the exchange yields
     /// instead of asking the decision, so the next poll's read can look. Which
-    /// ends Tokio's read returns is recorded in the workspace's
-    /// `docs/references/outbound-http.md`.
+    /// ends Tokio's read returns is upstream runtime behaviour.
     ///
     /// - A decision still pending when the exchange deadline passes is
     ///   dropped: [`DecidedExchange::Undecided`]. The clock is read directly,

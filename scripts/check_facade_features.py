@@ -213,7 +213,7 @@ def facade_source(selected: tuple[str, ...]) -> str:
         # an opaque request client, and the raw helpers live in low_level.
         lines.insert(1, "use batter::axum::{AssembledHttp, HttpBoundary, InProcessClient, InProcessRefusal, RequestPolicy};")
     if chosen & ({"sqlx", "sqlx-test-support"} | RUNLEDGER_SELECTORS):
-        lines.insert(1, "use batter::sqlx::{PgLease, PgAtomicScope, PgReadOnlySnapshot, run_atomic, pool_in};")
+        lines.insert(1, "use batter::sqlx::{PgLease, PgAtomicScope, PgDecisionQuery, PgDecisionRead, PgReadOnlySnapshot, run_atomic, pool_in};")
     if chosen & RUNLEDGER_SELECTORS:
         lines.insert(1, "use batter::runledger::{PhasedJob, PhasedJobHandler, PhasedJobFailure, JobWork, JobFinalization, JobPhasesRejection, NativeReport, register_in, PgIntentScope, PgQueueScope, run_atomic as run_runledger_atomic};")
         lines.insert(1, "use batter::runledger::native::core::jobs::{JobHandler, JobType};")
@@ -279,6 +279,13 @@ def run_metadata(cargo: list[str], host: str, cwd: Path) -> dict:
     return json.loads(execute(args + ["--offline"], cwd))
 
 
+def is_sqlx_only_consumer(selected: tuple[str, ...]) -> bool:
+    chosen = set(selected)
+    return bool(chosen & {"sqlx", "sqlx-test-support"}) and not (
+        chosen & (RUNLEDGER_SELECTORS | {"runlimit-postgres"})
+    )
+
+
 def check_graph(metadata: dict, selected: tuple[str, ...], known: set[tuple[str, str, str | None]]) -> None:
     drift = source_tuples(metadata) - known
     if drift:
@@ -292,6 +299,32 @@ def check_graph(metadata: dict, selected: tuple[str, ...], known: set[tuple[str,
                 f"{selected}: normal graph expected {package}={expected}, "
                 f"observed {package in names}; names={sorted(names)}"
             )
+    if is_sqlx_only_consumer(selected):
+        forbidden_sqlx = sorted(
+            resolved_features(metadata, "sqlx") & (SQLX_FORBIDDEN_FEATURES | {"sqlx-macros"})
+        )
+        if forbidden_sqlx:
+            raise RuntimeError(
+                f"{selected}: SQLx-only consumer graph enabled forbidden SQLx features {forbidden_sqlx}"
+            )
+
+
+def check_sqlx_consumer_tree(tree: str, selected: tuple[str, ...]) -> None:
+    """Verify Resolver-v3 consumer trees exclude SQLx proc-macros and offline support."""
+    for macro_pkg in ("sqlx-macros", "sqlx-macros-core"):
+        if tree_features(tree, macro_pkg):
+            raise RuntimeError(f"{selected}: SQLx-only consumer compiled {macro_pkg}")
+    sqlx_sets = tree_features(tree, "sqlx")
+    if not sqlx_sets:
+        raise RuntimeError(f"{selected}: expected sqlx in consumer tree")
+    for features in sqlx_sets.values():
+        bad = sorted(features & (SQLX_FORBIDDEN_FEATURES | {"sqlx-macros"}))
+        if bad:
+            raise RuntimeError(f"{selected}: consumer tree enabled forbidden sqlx features {bad}")
+    for driver_pkg in ("sqlx-core", "sqlx-postgres"):
+        driver_sets = tree_features(tree, driver_pkg)
+        if not driver_sets or any("offline" in features for features in driver_sets.values()):
+            raise RuntimeError(f"{selected}: consumer tree enabled {driver_pkg}/offline")
 
 
 # `cargo tree` flags that list each package with its features, one per line,
@@ -355,6 +388,9 @@ def run_positive_case(cargo: list[str], host: str, root_lock: bytes,
     (case / "src/main.rs").write_text(facade_source(selected))
     metadata = run_metadata(cargo, host, case)
     check_graph(metadata, selected, known)
+    if is_sqlx_only_consumer(selected):
+        tree = execute(cargo + ["tree", "-e", "normal", "--locked"] + TREE_FEATURES, case)
+        check_sqlx_consumer_tree(tree, selected)
     execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
     if (ROOT / "Cargo.lock").read_bytes() != root_lock:
         raise RuntimeError("repository Cargo.lock changed during facade consumer checks")
@@ -444,6 +480,9 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "fn sqlx_identity(_: DirectPgLease) {}",
             "const _: fn(PgLease) = sqlx_identity;",
             "const _: fn(batter::sqlx::PgAtomicScope) = |_: batter_sqlx::PgAtomicScope| {};",
+            "const _: fn(batter::sqlx::PgDecisionQuery) = |_: batter_sqlx::PgDecisionQuery| {};",
+            "fn decision_read_identity(_: batter_sqlx::PgDecisionRead<'_>) {}",
+            "const _: for<'a> fn(batter::sqlx::PgDecisionRead<'a>) = decision_read_identity;",
         ]
     if "sqlx-test-support" in chosen:
         lines += [
@@ -737,6 +776,96 @@ def declared_features(metadata: dict) -> None:
         )
 
 
+# batter-sqlx does not implement `sqlx::Executor`, so it must not depend on any
+# internal `sqlx-*` driver/core crate or force `macros`/`derive` onto consumers.
+# It pins `sqlx` by exact version (`=X.Y.Z`), and `sqlx` in turn pins its
+# matching `sqlx-core` and `sqlx-postgres` crates by exact version.
+SQLX_INTERNAL_CRATES = {"sqlx-core", "sqlx-macros", "sqlx-macros-core", "sqlx-mysql",
+                        "sqlx-postgres", "sqlx-sqlite"}
+SQLX_FORBIDDEN_FEATURES = {"default", "derive", "macros", "offline"}
+EXACT_SEMVER_PIN = re.compile(r"^=\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+
+
+def workspace_sqlx_adapter(metadata: dict) -> dict:
+    members = set(metadata["workspace_members"])
+    adapters = [p for p in metadata["packages"] if p["name"] == "batter-sqlx" and p["id"] in members]
+    if len(adapters) != 1:
+        raise RuntimeError("expected exactly one batter-sqlx workspace member")
+    return adapters[0]
+
+
+def declared_sqlx_offline(metadata: dict) -> None:
+    adapter = workspace_sqlx_adapter(metadata)
+    normal = [dep for dep in adapter["dependencies"] if dep["kind"] is None]
+    internal = sorted(dependency["name"] for dependency in normal
+                      if dependency["name"] in SQLX_INTERNAL_CRATES)
+    if internal:
+        raise RuntimeError(f"batter-sqlx must not declare internal SQLx crates directly: {internal}")
+    sqlx = [dependency for dependency in normal if dependency["name"] == "sqlx"]
+    if len(sqlx) != 1:
+        raise RuntimeError(f"expected one normal sqlx dependency on batter-sqlx, observed {len(sqlx)}")
+    declared = sqlx[0]
+    forbidden = sorted(set(declared["features"]) & SQLX_FORBIDDEN_FEATURES)
+    if declared["uses_default_features"] or forbidden:
+        raise RuntimeError(
+            f"batter-sqlx must not enable default/macros/derive/offline features on sqlx: {declared}"
+        )
+    forwarded: list[str] = []
+    for feature_name, actions in adapter.get("features", {}).items():
+        for action in actions:
+            target, sep, subfeature = action.removeprefix("dep:").partition("/")
+            if sep and target.rstrip("?") == "sqlx" and subfeature in SQLX_FORBIDDEN_FEATURES:
+                forwarded.append(f"{feature_name} -> {action}")
+    if forwarded:
+        raise RuntimeError(
+            f"batter-sqlx features must not forward forbidden sqlx features: {sorted(forwarded)}"
+        )
+    if not EXACT_SEMVER_PIN.fullmatch(declared.get("req", "")):
+        raise RuntimeError(
+            f"batter-sqlx must pin sqlx by exact version for the decision wire contract: {declared.get('req')!r}"
+        )
+
+
+def resolved_sqlx_shape(metadata: dict) -> None:
+    """Check that batter-sqlx resolves a single exact-pinned SQLx driver stack."""
+    adapter_pkg = workspace_sqlx_adapter(metadata)
+    adapter = adapter_pkg["id"]
+    packages = {package["id"]: package for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+
+    def normal_ids(owner: str, package: str) -> set[str]:
+        return {edge["pkg"] for edge in nodes[owner]["deps"]
+                if packages[edge["pkg"]]["name"] == package
+                and any(k["kind"] is None for k in edge["dep_kinds"])}
+
+    direct_internal = sorted(name for name in SQLX_INTERNAL_CRATES if normal_ids(adapter, name))
+    if direct_internal:
+        raise RuntimeError(f"batter-sqlx resolved direct normal internal SQLx edges: {direct_internal}")
+    drivers = normal_ids(adapter, "sqlx")
+    if len(drivers) != 1:
+        raise RuntimeError(f"expected one normal sqlx dependency of batter-sqlx, observed {sorted(drivers)}")
+    driver = drivers.pop()
+    resolved_version = packages[driver]["version"]
+    declared_sqlx = [dep for dep in adapter_pkg.get("dependencies", ())
+                     if dep["name"] == "sqlx" and dep["kind"] is None]
+    if len(declared_sqlx) != 1 or declared_sqlx[0].get("req") != "=" + resolved_version:
+        raise RuntimeError(
+            f"batter-sqlx must pin sqlx to '=' + resolved version {resolved_version!r}: {declared_sqlx!r}"
+        )
+    for name in ("sqlx-core", "sqlx-postgres"):
+        declared_driver = [dep for dep in packages[driver].get("dependencies", ())
+                           if dep["name"] == name and dep["kind"] is None]
+        if len(declared_driver) != 1 or declared_driver[0].get("req") != "=" + resolved_version:
+            raise RuntimeError(
+                f"{driver} must pin {name} to '=' + resolved version {resolved_version!r}: {declared_driver!r}"
+            )
+        native = normal_ids(driver, name)
+        if len(native) != 1:
+            raise RuntimeError(f"{name} package count mismatch on {driver}: {sorted(native)}")
+        if packages[next(iter(native))]["version"] != resolved_version:
+            raise RuntimeError(f"{name} version differs from {driver}")
+
+
 def internal_batter_crate_roots(metadata: dict) -> tuple[str, ...]:
     """Return Rust crate roots for facade implementation dependencies."""
     packages = [package for package in metadata["packages"] if package["name"] == "batter"]
@@ -803,6 +932,8 @@ def main() -> int:
     ))
     target = consumer_target(baseline, rustc_info)
     declared_features(baseline)
+    declared_sqlx_offline(baseline)
+    resolved_sqlx_shape(baseline)
     internal_roots = internal_batter_crate_roots(baseline)
     check_facade_import_detector(internal_roots)
     check_facade_example_imports(internal_roots)
