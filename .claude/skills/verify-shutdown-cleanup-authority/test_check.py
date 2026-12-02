@@ -29,8 +29,11 @@ class CheckerTests(unittest.TestCase):
             f'tlc_sha256="{hashlib.sha256(JAR).hexdigest()}"\n'
             if line.startswith("tlc_sha256=") else line for line in script
         ))
-        for name in ("SKILL.md", "anchors.tsv"):
-            (self.skill / name).touch()
+        (self.skill / "SKILL.md").touch()
+        self.source = self.root / "src/lib.rs"
+        self.source.parent.mkdir()
+        self.source.write_text("let anchored = true;\n")
+        (self.skill / "anchors.tsv").write_text("src/lib.rs\t1\tlet anchored = true;\tExampleAction\n")
         subprocess.run(["git", "init", "-q", self.root], check=True)
         self.jar = self.root / "cache/tla2tools.jar"
         self.jar.parent.mkdir()
@@ -114,10 +117,72 @@ echo '1 states generated, 1 distinct states found, 0 states left on queue.'
         self.assertEqual(proc.returncode, 1, output)
         replay, = self.skill.glob("last-failure.*/Trace.cfg")
         original = (self.skill / "model/CleanupAuthority.cfg").read_text()
-        expected = original.replace("MaxTime = 1", "MaxTime = 2").replace("SYMMETRY ComponentSymmetry\n", "")
+        expected = (original.replace("{a, b}", "{a}").replace("MaxTime = 1", "MaxTime = 2")
+                    .replace("SYMMETRY ComponentSymmetry\n", ""))
         self.assertEqual(replay.read_text(), expected)
-        self.assertEqual(replay.with_name("TraceOne.cfg").read_text(), expected.replace("{a, b}", "{a}"))
         self.assertIn("Replay this violation with one runtime", output)
+
+    def log_configs(self, fail_when="false"):
+        """Replace TLC with a program that records the shape of every configuration."""
+        self.program("java", f'''#!/bin/sh
+while [ "$1" != -config ]; do shift; done
+shape="$(sed -n 's/^  Components = //p; s/^  MaxTime = //p; s/^  Mutation = //p; s/^  QuietPeers = //p; s/^SYMMETRY.*/symmetric/p' "$2" | tr '\\n' ' ')"
+echo "$shape" >> "{self.root}/configs.log"
+if {fail_when}; then
+  echo "Error: Invariant $(tail -1 "$2" | tr -d ' ') is violated."
+  exit 12
+fi
+echo '1 states generated, 1 distinct states found, 0 states left on queue.'
+''')
+        return self.root / "configs.log"
+
+    def test_default_runs_only_the_reduced_shapes(self):
+        self.jar.write_bytes(JAR)
+        log = self.log_configs()
+        proc = self.start()
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertEqual(log.read_text().splitlines(),
+                         ['{a} 1 "none" {} ', '{a, b} 1 "none" {b} '])
+        self.assertIn("skip two unrestricted runtimes", output)
+
+    def test_deep_and_full_add_larger_explorations_after_the_reduced_ones(self):
+        self.jar.write_bytes(JAR)
+        log = self.log_configs()
+        proc = self.start("--full", "--deep")
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertEqual(log.read_text().splitlines(), [
+            '{a} 1 "none" {} ', '{a, b} 1 "none" {b} ',
+            '{a} 2 "none" {} ', '{a, b} 2 "none" {b} ',
+            '{a, b} 1 "none" {} symmetric ',
+        ])
+        self.assertNotIn("skip", output)
+
+    def test_quiet_peer_violation_skips_larger_explorations_and_keeps_its_shape(self):
+        self.jar.write_bytes(JAR)
+        log = self.log_configs("grep -q 'QuietPeers = {b}' \"$2\"")
+        proc = self.start("--full")
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        self.assertIn("The one-runtime check passed", output)
+        replay, = self.skill.glob("last-failure.*/Trace.cfg")
+        self.assertIn("  Components = {a, b}\n", replay.read_text())
+        self.assertIn("  QuietPeers = {b}\n", replay.read_text())
+
+    def test_mutant_missed_by_one_runtime_is_tried_with_the_quiet_peer(self):
+        self.jar.write_bytes(JAR)
+        log = self.log_configs("grep -q per_record_cutoff \"$2\" && grep -q 'QuietPeers = {b}' \"$2\"")
+        proc = self.start("--mutants")
+        output = proc.communicate(timeout=60)[0]
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("ok   broken variant per_record_cutoff is caught by FrozenRecordsHonorClock "
+                      "(two runtimes, one a quiet peer)", output)
+        self.assertIn("FAIL broken variant no_core_reconcile was not caught by "
+                      "FinalizersRunOnlyWhenProvenStopped in either reduced check", output)
+        self.assertEqual([line for line in log.read_text().splitlines() if "per_record_cutoff" in line],
+                         ['{a} 1 "per_record_cutoff" {} ', '{a, b} 1 "per_record_cutoff" {b} '])
 
     def test_relative_java_and_work_directory_survive_model_chdir(self):
         self.jar.write_bytes(JAR)
@@ -214,6 +279,72 @@ printf artifact >> "$3"
             self.assertEqual(proc.returncode, 0, output)
         self.assertEqual(self.jar.read_bytes(), JAR)
         self.assertEqual(list(self.jar.parent.iterdir()), [self.jar])
+
+    def test_empty_anchor_inventory_fails_before_success(self):
+        for inventory in ("", "# file\tcount\texact text\tmodel element\n\n"):
+            with self.subTest(inventory=inventory):
+                (self.skill / "anchors.tsv").write_text(inventory)
+                proc = self.start("--anchors")
+                output = proc.communicate(timeout=20)[0]
+                self.assertEqual(proc.returncode, 2, output)
+                self.assertIn("no source anchors", output)
+                self.assertNotIn("ok   anchors", output)
+
+    def test_anchors_mode_runs_without_java_or_tlc(self):
+        del self.env["JAVA"]
+        del self.env["TLA2TOOLS_JAR"]
+        for tool in ("java", "mise", "curl"):
+            self.program(tool, "#!/bin/sh\nexit 99\n")
+        subprocess.run(["git", "-C", self.root, "add", "src/lib.rs"], check=True)
+        subprocess.run(
+            ["git", "-C", self.root, "-c", "user.name=test", "-c", "user.email=test@example.com",
+             "commit", "-q", "-m", "initial"],
+            check=True,
+        )
+        head = subprocess.run(
+            ["git", "-C", self.root, "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        (self.skill / "SKILL.md").write_text(f"Sync commit: `{head}`\n")
+
+        proc = self.start("--anchors")
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn("ok   anchors", output)
+        self.assertNotIn("NOTE:", output)
+
+        self.source.write_text("let anchored = true;\nlet extra = 1;\n")
+        proc = self.start("--anchors")
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn("NOTE: covered files changed since sync commit", output)
+        self.assertIn("  src/lib.rs", output)
+
+        self.source.write_text("let anchored = false;\n")
+        proc = self.start("--anchors")
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 2, output)
+        self.assertIn("ANCHOR  src/lib.rs", output)
+
+    def test_anchors_mode_rejects_exploration_flags_and_invalid_sync_commits(self):
+        for flag in ("--mutants", "--deep", "--full"):
+            with self.subTest(flag=flag):
+                proc = self.start("--anchors", flag)
+                output = proc.communicate(timeout=20)[0]
+                self.assertEqual(proc.returncode, 2, output)
+                self.assertIn("--anchors cannot be combined", output)
+
+        (self.skill / "SKILL.md").write_text("Sync commit: `not-a-sha`\n")
+        proc = self.start("--anchors")
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 2, output)
+        self.assertIn("malformed Sync commit", output)
+
+        (self.skill / "SKILL.md").write_text("Sync commit: `deadbeefdeadbeefdeadbeefdeadbeefdeadbeef`\n")
+        proc = self.start("--anchors")
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 2, output)
+        self.assertIn("is not in this repository", output)
 
 
 if __name__ == "__main__":

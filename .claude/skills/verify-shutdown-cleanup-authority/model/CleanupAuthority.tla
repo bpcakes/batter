@@ -22,7 +22,10 @@ EXTENDS Integers, FiniteSets, TLC
 CONSTANTS
   Components,   \* managed native runtimes registered on one supervisor
   MaxTime,      \* instants are 0..MaxTime
-  Mutation      \* "none", or the name of one deliberately broken variant
+  Mutation,     \* "none", or the name of one deliberately broken variant
+  QuietPeers    \* runtimes reduced to quiet peers (see QuietStep); {} restricts none
+
+ASSUME QuietPeers \subseteq Components
 
 Never == MaxTime + 1   \* a stop clock that has not started; later than every instant
 NoInstant == -1        \* "no prior interruption"; earlier than every instant
@@ -278,7 +281,7 @@ DriveRequestsDrain(m) ==
                  disp, wrapperVars, coordVars, interruptionFacts, supportEarly, reportsHonest>>
 
 \* propagate_stop calls the adapter's stop closure:
-\* SupervisorShutdown::request_shutdown_since -> ShutdownSignal::request_enclosing_since
+\* EnclosingSupervisorShutdown::request_shutdown_since -> ShutdownSignal::request_enclosing_since
 \* -> ShutdownState::record_request, under the shutdown mutex.
 DriveCallsNativeStop(m) ==
   /\ cPc # "stopped" /\ dPc[m] = "stop"
@@ -533,37 +536,74 @@ FinalizersDecided(finalizersSucceed) ==
 \* The report is published.  Later native settlement is outside this model.
 Done == cPc = "stopped" /\ UNCHANGED vars
 
+\* Steps taken by one runtime's own tasks: its native runtime, its managed
+\* driver and its wrapper.
+RuntimeStep(m) ==
+  \/ CallbackInterrupted(m)
+  \/ \E cause \in {"Requested", "Failure"} : NativeStopsOnItsOwn(m, cause)
+  \/ NativeSnapshots(m)
+  \/ \E q \in {"clean", "joined_failure", "unsettled"},
+       p \in {"Conservative", "AssumeOwned"} : NativeClassifies(m, q, p)
+  \/ DriveLeavesWait(m)
+  \/ DriveRequestsDrain(m)
+  \/ DriveCallsNativeStop(m)
+  \/ DrivePublishesNativeClock(m)
+  \/ DriveSeesEarlierClock(m)
+  \/ DriveFinishes(m)
+  \/ WrapperReturns(m)
+  \/ WrapperCancelled(m)
+
+\* A quiet peer is a runtime with choices removed and none added, so every
+\* behavior with quiet peers is also a behavior without them.  No callback of a
+\* quiet peer is interrupted, it stops cleanly, and it reports only once its
+\* driver waits for settlement.  It can still begin stopping on its own, tell
+\* the supervisor late, finish late or never, and have its wrapper aborted:
+\* the ways one runtime changes what the supervisor may conclude about another.
+QuietStep(m) ==
+  \/ NativeStopsOnItsOwn(m, "Requested")
+  \/ dPc[m] = "settle" /\ NativeSnapshots(m)
+  \/ NativeClassifies(m, "clean", "Conservative")
+  \/ DriveLeavesWait(m)
+  \/ DriveRequestsDrain(m)
+  \/ DriveCallsNativeStop(m)
+  \/ DrivePublishesNativeClock(m)
+  \/ DriveSeesEarlierClock(m)
+  \/ DriveFinishes(m)
+  \/ WrapperReturns(m)
+  \/ WrapperCancelled(m)
+
+\* A quiet peer takes two runs of steps without anything else in between: from
+\* waking to publishing its stop time, and from reporting to publishing its
+\* settlement.  Each step is still one of the actions above.
+MidSequence(m) ==
+  \/ dPc[m] \in {"request", "stop", "ack"}
+  \/ nPc[m] = "snapshot"
+  \/ nPc[m] = "reported" /\ dPc[m] = "settle"
+
+\* With QuietPeers = {} this is every step of every runtime and the supervisor.
 Next ==
-  \/ Tick
-  \/ ShutdownRequested
-  \/ CoordinatorStartsDrain
-  \/ SupportCheckBegins
-  \/ \E support \in {"absent", "running", "finished", "joined"} : DrainPhaseEnds(support)
-  \/ SupportReturns
-  \/ SupportCancelled
-  \/ SupportJoinObserved
-  \/ DirectTasksFrozen
-  \/ UnfinishedWrappersAborted
-  \/ FreezeReconciles
-  \/ \E ok \in BOOLEAN : FinalizersDecided(ok)
-  \/ \E m \in Components :
-       \/ CallbackInterrupted(m)
-       \/ \E cause \in {"Requested", "Failure"} : NativeStopsOnItsOwn(m, cause)
-       \/ NativeSnapshots(m)
-       \/ \E q \in {"clean", "joined_failure", "unsettled"},
-            p \in {"Conservative", "AssumeOwned"} : NativeClassifies(m, q, p)
-       \/ DriveLeavesWait(m)
-       \/ DriveRequestsDrain(m)
-       \/ DriveCallsNativeStop(m)
-       \/ DrivePublishesNativeClock(m)
-       \/ DriveSeesEarlierClock(m)
-       \/ DriveFinishes(m)
-       \/ WrapperReturns(m)
-       \/ WrapperCancelled(m)
-       \/ WrapperJoinObserved(m)
-       \/ SupportCheckReads(m)
-       \/ FreezeCaptures(m)
-  \/ Done
+  IF \E m \in QuietPeers : MidSequence(m)
+  THEN \E m \in QuietPeers : MidSequence(m) /\ QuietStep(m)
+  ELSE
+    \/ Tick
+    \/ ShutdownRequested
+    \/ CoordinatorStartsDrain
+    \/ SupportCheckBegins
+    \/ \E support \in {"absent", "running", "finished", "joined"} : DrainPhaseEnds(support)
+    \/ SupportReturns
+    \/ SupportCancelled
+    \/ SupportJoinObserved
+    \/ DirectTasksFrozen
+    \/ UnfinishedWrappersAborted
+    \/ FreezeReconciles
+    \/ \E ok \in BOOLEAN : FinalizersDecided(ok)
+    \/ \E m \in Components \ QuietPeers : RuntimeStep(m)
+    \/ \E m \in QuietPeers : QuietStep(m)
+    \/ \E m \in Components :
+         \/ WrapperJoinObserved(m)
+         \/ SupportCheckReads(m)
+         \/ FreezeCaptures(m)
+    \/ Done
 
 Spec == Init /\ [][Next]_vars
 

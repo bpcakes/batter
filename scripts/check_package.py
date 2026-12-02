@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import tomllib
@@ -15,13 +16,17 @@ AGENT_MARKDOWN_ARCHIVES = {"plans", "reviews"}
 
 def files(root: Path, suffix: str) -> list[Path]:
     candidates = []
-    for path in root.rglob(f"*{suffix}"):
-        parts = path.relative_to(root).parts
-        if EXCLUDED.intersection(parts):
-            continue
-        if len(parts) > 1 and parts[0] == ".agent" and parts[1] in AGENT_TRANSIENT:
-            continue
-        candidates.append(path)
+    for directory, names, entries in os.walk(root):
+        relative = Path(directory).relative_to(root)
+        names[:] = sorted(
+            name for name in names
+            if name not in EXCLUDED
+            and not (relative.parts == (".claude",) and name == "worktrees")
+            and not (relative.parts == (".agent",) and name in AGENT_TRANSIENT)
+        )
+        for name in entries:
+            if name.endswith(suffix):
+                candidates.append(Path(directory) / name)
     return sorted(candidates)
 
 

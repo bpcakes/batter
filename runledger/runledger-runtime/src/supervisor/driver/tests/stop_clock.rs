@@ -1,13 +1,30 @@
 use super::{disabled_supervisor, test_budget, wait_for_queued_report};
-use crate::{RuntimeCallbackFailure, RuntimeSettlement, RuntimeShutdownFailure, low_level};
+use crate::{
+    EnclosingSupervisorShutdown, RuntimeCallbackFailure, RuntimeSettlement, RuntimeShutdownFailure,
+    Supervisor, low_level,
+};
 use std::time::Duration;
 use tokio::time::{Instant, advance};
+
+fn disabled_enclosing_supervisor() -> (Supervisor, EnclosingSupervisorShutdown) {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:65535/runledger")
+        .expect("construct lazy pool");
+    Supervisor::builder(&pool, crate::supervisor::tests::test_config())
+        .expect("supervisor builder has runtime")
+        .disable_worker()
+        .disable_scheduler()
+        .disable_reaper()
+        .prepare()
+        .expect("prepare disabled supervisor")
+        .start_with_enclosing_clock()
+        .expect("start with enclosing clock")
+}
 
 #[tokio::test(start_paused = true)]
 async fn classification_uses_the_enclosing_clock_even_after_report_delivery() {
     for assuming_owned in [true, false] {
-        let supervisor = disabled_supervisor();
-        let parent = supervisor.shutdown_handle();
+        let (supervisor, parent) = disabled_enclosing_supervisor();
         let registry = supervisor.descendants.clone();
         let prior_at = Instant::now();
         registry.record_callback(RuntimeCallbackFailure::TimedOut {
@@ -80,8 +97,7 @@ async fn classification_uses_the_enclosing_clock_even_after_report_delivery() {
 
 #[tokio::test(start_paused = true)]
 async fn queued_report_cannot_permit_cleanup_after_a_late_boundary_crosses_its_only_interruption() {
-    let supervisor = disabled_supervisor();
-    let parent = supervisor.shutdown_handle();
+    let (supervisor, parent) = disabled_enclosing_supervisor();
     let boundary = Instant::now();
     supervisor
         .descendants
@@ -111,8 +127,8 @@ async fn queued_report_cannot_permit_cleanup_after_a_late_boundary_crosses_its_o
 fn cross_runtime_terminal_harvest_uses_the_captured_clock_for_aborts() {
     let caller = paused_runtime();
     let owner = paused_runtime();
-    let (supervisor, cutoff) = owner.block_on(async {
-        let supervisor = disabled_supervisor();
+    let (supervisor, parent, cutoff) = owner.block_on(async {
+        let (supervisor, parent) = disabled_enclosing_supervisor();
         let cutoff = Instant::now() + Duration::from_secs(3);
         advance(Duration::from_secs(5)).await;
         let registry = &supervisor.descendants;
@@ -126,9 +142,8 @@ fn cross_runtime_terminal_harvest_uses_the_captured_clock_for_aborts() {
         while !second.is_finished() {
             tokio::task::yield_now().await;
         }
-        (supervisor, cutoff)
+        (supervisor, parent, cutoff)
     });
-    let parent = supervisor.shutdown_handle();
     let driver = {
         let _entered = caller.enter();
         assert!(Instant::now() < cutoff);
@@ -162,8 +177,8 @@ fn paused_runtime() -> tokio::runtime::Runtime {
 fn cross_runtime_request_preserves_a_strictly_historical_interruption() {
     let caller = paused_runtime();
     let owner = paused_runtime();
-    let (supervisor, historical_at, cutoff) = owner.block_on(async {
-        let supervisor = disabled_supervisor();
+    let (supervisor, parent, historical_at, cutoff) = owner.block_on(async {
+        let (supervisor, parent) = disabled_enclosing_supervisor();
         advance(Duration::from_secs(5)).await;
         let historical_at = Instant::now();
         supervisor
@@ -172,9 +187,8 @@ fn cross_runtime_request_preserves_a_strictly_historical_interruption() {
                 callback: "handler",
             });
         advance(Duration::from_secs(1)).await;
-        (supervisor, historical_at, Instant::now())
+        (supervisor, parent, historical_at, Instant::now())
     });
-    let parent = supervisor.shutdown_handle();
     let driver = {
         let _entered = caller.enter();
         assert!(Instant::now() < historical_at);

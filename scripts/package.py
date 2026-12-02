@@ -11,11 +11,18 @@ import zipfile
 
 EXCLUDED_PARTS = {".git", "target", "__pycache__", ".venv"}
 AGENT_TRANSIENT = {".cache", "runtime", "tmp", "state", "plans"}
+SHUTDOWN_SKILL = Path(".claude/skills/verify-shutdown-cleanup-authority")
+SHUTDOWN_ASSETS = {SHUTDOWN_SKILL / name for name in (
+    "anchors.tsv", "model/CleanupAuthority.tla", "model/CleanupAuthority.cfg",
+    "model/view.mjs", "model/view.test.mjs",
+)}
 
 
 def eligible(path: Path, root: Path) -> bool:
     relative = path.relative_to(root)
     if EXCLUDED_PARTS.intersection(relative.parts) or path.is_symlink() or not path.is_file():
+        return False
+    if relative.parts[:2] == (".claude", "worktrees"):
         return False
     if len(relative.parts) > 1 and relative.parts[0] == ".agent":
         if relative.parts[1] in AGENT_TRANSIENT:
@@ -26,7 +33,7 @@ def eligible(path: Path, root: Path) -> bool:
         return False
     allowed = {".rs", ".md", ".toml", ".py", ".sh", ".yml", ".yaml", ".json", ".jsonl", ".sql", ".txt", ".patch"}
     named = {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock", ".gitignore", ".gitattributes", ".gitkeep"}
-    if relative.as_posix() in {"scripts/jig", ".jig/runtime-version"}:
+    if relative in SHUTDOWN_ASSETS or relative.as_posix() in {"scripts/jig", ".jig/runtime-version"}:
         return True
     return path.name != "SHA256SUMS" and (path.suffix in allowed or path.name in named)
 
@@ -43,6 +50,7 @@ def source_files(root: Path, skip_top_level=frozenset()):
         names[:] = sorted(
             name for name in names
             if name not in EXCLUDED_PARTS
+            and not (relative.parts == (".claude",) and name == "worktrees")
             and not (relative.parts == (".agent",) and name in AGENT_TRANSIENT)
             and not (not relative.parts and name in skip_top_level))
         for name in sorted(files):

@@ -62,6 +62,9 @@ RUNLIMIT_DEFAULT = ["cargo", "test", "-p", "runlimit-core", "-p", "runlimit-memo
 FACADE_FEATURES = [sys.executable, "scripts/check_facade_features.py"]
 OUTBOUND_MEASUREMENTS = [sys.executable, "scripts/measure_outbound_http.py", "--check"]
 FACADE_CACHE_CONTROLS = [sys.executable, "scripts/test_facade_features.py", "-v"]
+SHUTDOWN_MODEL_ANCHORS = ["bash", ".claude/skills/verify-shutdown-cleanup-authority/check.sh", "--anchors"]
+SHUTDOWN_MODEL_CONTROLS = [sys.executable, "-m", "unittest", "discover", "-s",
+                           ".claude/skills/verify-shutdown-cleanup-authority", "-p", "test_check.py", "-v"]
 
 # Cargo uplifts one debug executable per binary target, and reference-service
 # integration tests spawn it through CARGO_BIN_EXE_*. Cargo releases the build
@@ -147,7 +150,9 @@ def parts():
                      [RUNNER_TESTS, SMOKE_TESTS, SQLX_RUNNER_TESTS, RUNLIMIT_CONTROLS]),
                     (["runlimit-consumer-controls", "single-facade-controls", "http-smoke-controls", "outbound-measurement-build"],
                      [RUNLIMIT_CONSUMER_CONTROLS, SINGLE_FACADE_CONTROLS, HTTP_SMOKE_CONTROLS,
-                      OUTBOUND_MEASUREMENTS])],
+                      OUTBOUND_MEASUREMENTS]),
+                    (["shutdown-model-anchors", "shutdown-model-controls"],
+                     [SHUTDOWN_MODEL_ANCHORS, SHUTDOWN_MODEL_CONTROLS])],
     })
 
 

@@ -168,7 +168,8 @@ pub use shutdown_signal::{
 };
 pub use startup::{RuntimeStartup, RuntimeStartupObserver, RuntimeStartupStopped};
 pub use supervisor::{
-    PreparedSupervisor, RuntimeShutdownDriver, Supervisor, SupervisorBuilder, SupervisorShutdown,
+    EnclosingSupervisorShutdown, PreparedSupervisor, RuntimeShutdownDriver, Supervisor,
+    SupervisorBuilder, SupervisorShutdown,
 };
 
 /// Common `runledger-runtime` imports for worker-process integration.

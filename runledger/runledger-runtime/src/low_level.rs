@@ -19,7 +19,8 @@ use crate::{RuntimeSettlement, RuntimeShutdownReport};
 /// dropped on timeout or lease loss.
 ///
 /// This call checks the captured interruptions against the latest enclosing
-/// clock supplied through [`crate::SupervisorShutdown::request_shutdown_since`],
+/// clock supplied through
+/// [`crate::EnclosingSupervisorShutdown::request_shutdown_since`],
 /// including clocks forwarded after the terminal driver queued its report.
 /// A direct enclosing owner must finish forwarding its earliest stop instant
 /// before classification. If a peer can still tighten it, retain the report and

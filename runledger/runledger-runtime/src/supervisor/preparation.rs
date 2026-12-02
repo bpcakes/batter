@@ -1,5 +1,5 @@
 use super::{INTENT_PROMOTER_TASK, REAPER_TASK, SCHEDULER_TASK, Supervisor, WORKER_TASK};
-use crate::shutdown::CapturedClock;
+use crate::shutdown::{CapturedClock, ShutdownHandle};
 use crate::{
     config::{IntentPromoterConfig, JobsConfig},
     observer::{JobLifecycleObserver, JobLifecycleObservers},
@@ -9,6 +9,73 @@ use crate::{
     task_group::TaskGroup,
 };
 use std::sync::Arc;
+
+/// Enclosing-clock shutdown capability minted only after
+/// [`PreparedSupervisor::start_with_enclosing_clock`] verifies that the native
+/// and enclosing runtimes share a comparable Tokio clock domain.
+///
+/// # Caller obligations
+///
+/// Every instant passed to [`Self::request_shutdown_since`] must be sampled on
+/// the clock domain validated at [`PreparedSupervisor::start_with_enclosing_clock`],
+/// even when forwarded from another thread. When paired with
+/// [`crate::low_level::classify_assuming_owned_callbacks`], forward the final
+/// enclosing stop instant before classifying the report.
+///
+/// Migration: `SupervisorShutdown::request_shutdown_since` moved to
+/// [`Self::request_shutdown_since`], obtainable only from
+/// [`PreparedSupervisor::start_with_enclosing_clock`].
+///
+/// ```compile_fail,E0451
+/// fn forge() -> runledger_runtime::EnclosingSupervisorShutdown {
+///     runledger_runtime::EnclosingSupervisorShutdown {
+///         handle: panic!("cannot forge enclosing clock capability"),
+///     }
+/// }
+/// ```
+#[derive(Clone)]
+#[must_use = "retain the enclosing shutdown handle to forward parent stop timestamps"]
+pub struct EnclosingSupervisorShutdown {
+    handle: ShutdownHandle,
+}
+
+impl EnclosingSupervisorShutdown {
+    /// Request shutdown using an enclosing owner's already-started stop clock.
+    ///
+    /// Returns the earliest known native/enclosing timestamp so the enclosing
+    /// owner can tighten its own deadline after a previously recorded native stop.
+    /// The first native cause remains authoritative. Earlier enclosing timestamps
+    /// tighten active phase deadlines in [`Supervisor::run_until_shutdown_report`];
+    /// repeated later requests cannot restart that allowance. Supply an instant in
+    /// the clock domain validated by [`PreparedSupervisor::start_with_enclosing_clock`],
+    /// even when calling from another thread.
+    ///
+    /// Migration: replaces `SupervisorShutdown::request_shutdown_since`; obtain
+    /// this capability from [`PreparedSupervisor::start_with_enclosing_clock`].
+    ///
+    /// ```no_run
+    /// # async fn stop(handle: runledger_runtime::EnclosingSupervisorShutdown) {
+    /// let started = tokio::time::Instant::now();
+    /// handle.request_shutdown_since(started);
+    /// handle.requested().await;
+    /// # }
+    /// ```
+    pub fn request_shutdown_since(&self, started: tokio::time::Instant) -> tokio::time::Instant {
+        self.handle.request_since(started)
+    }
+
+    /// Observe the first native stop request independently of full settlement.
+    /// Cancelling this borrowed waiter does not request or cancel shutdown.
+    pub async fn requested(&self) {
+        self.handle.requested().await;
+    }
+
+    /// Returns whether shutdown has been requested.
+    #[must_use]
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.handle.is_requested()
+    }
+}
 
 /// Owned, validated native configuration with no started tasks or database work.
 /// Construct with [`super::SupervisorBuilder::prepare`] and transfer it to the
@@ -61,23 +128,35 @@ impl PreparedSupervisor {
 
     /// Start inside an enclosing supervisor that forwards its Tokio stop timestamps.
     /// Both owners must share a runtime or use multithread runtimes with the system
-    /// monotonic clock. Validation precedes every native task spawn.
+    /// monotonic clock. Validation precedes every native task spawn and mints the
+    /// sole [`EnclosingSupervisorShutdown`] capability for forwarding parent clocks.
+    ///
+    /// Migration: `PreparedSupervisor::start_with_enclosing_clock` now returns
+    /// `(Supervisor, EnclosingSupervisorShutdown)` so clock-forwarding authority
+    /// requires validated clock-domain compatibility.
     ///
     /// ```no_run
     /// # async fn launch(prepared: runledger_runtime::PreparedSupervisor, budget: runledger_runtime::RuntimeShutdownBudget)
     /// # -> Result<runledger_runtime::RuntimeSettlement, runledger_runtime::RuntimeError> {
-    /// let supervisor = prepared.start_with_enclosing_clock()?;
+    /// let (supervisor, enclosing) = prepared.start_with_enclosing_clock()?;
+    /// enclosing.request_shutdown_since(tokio::time::Instant::now());
     /// let report = supervisor.shutdown_report(budget).await;
     /// Ok(report.classify())
     /// # }
     /// ```
-    pub fn start_with_enclosing_clock(self) -> Result<Supervisor, crate::RuntimeError> {
+    pub fn start_with_enclosing_clock(
+        self,
+    ) -> Result<(Supervisor, EnclosingSupervisorShutdown), crate::RuntimeError> {
         let parent = tokio::runtime::Handle::try_current()
             .map_err(|source| crate::RuntimeError::MissingTokioRuntime { source })?;
         if !self.clock.shares_domain(&parent) {
             return Err(crate::RuntimeError::IncompatibleShutdownClocks);
         }
-        Ok(self.start())
+        let supervisor = self.start();
+        let shutdown = EnclosingSupervisorShutdown {
+            handle: supervisor.shutdown.handle(),
+        };
+        Ok((supervisor, shutdown))
     }
 
     /// Start the selected native loops on the runtime captured during preparation.

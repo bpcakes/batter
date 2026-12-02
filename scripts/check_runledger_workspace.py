@@ -80,6 +80,9 @@ def validate_assets(root):
     for name in ("runledger-postgres", "runledger-runtime"):
         if files(native / name / ".sqlx", ".json") != cache:
             raise ValueError("bundled SQLx metadata differs: " + name)
+    process = files(Path(root) / "test-support/process", ".rs")
+    if not process or files(native / "runledger-runtime/src/test_subprocess", ".rs") != process:
+        raise ValueError("bundled runledger-runtime test helpers differ from test-support/process")
 
 
 def validate_readme(root):

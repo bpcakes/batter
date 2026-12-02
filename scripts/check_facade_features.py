@@ -220,7 +220,7 @@ def facade_source(selected: tuple[str, ...]) -> str:
         lines.insert(1, "use batter::runledger::native::postgres::jobs::{JobEnqueue, JobEnqueueIntent};")
         lines.insert(1, "use batter::runledger::native::postgres::{MIGRATOR, migrate_after_idempotency_cutover};")
         lines.insert(1, "use batter::runledger::native::runtime::low_level::classify_assuming_owned_callbacks;")
-        lines.insert(1, "use batter::runledger::native::runtime::{PreparedSupervisor, Supervisor, catalog::JobCatalog, config::JobsConfig, registry::JobRegistry};")
+        lines.insert(1, "use batter::runledger::native::runtime::{EnclosingSupervisorShutdown, PreparedSupervisor, Supervisor, catalog::JobCatalog, config::JobsConfig, registry::JobRegistry};")
     if "runledger-test-support" in chosen:
         lines.insert(1, "use batter::runledger::native::test_support::{EphemeralDatabase, create_ephemeral_database};")
         lines.insert(1, "use batter::runledger::test_support::{HandlerExit, HandlerInvocation, HandlerRun, PersistedProgress};")
@@ -467,6 +467,7 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "const _: fn(batter::runledger::native::core::jobs::JobType<'static>) = |_: runledger_core::jobs::JobType<'static>| {};",
             "const _: fn(batter::runledger::native::postgres::SchemaCompatibilitySnapshot) = |_: runledger_postgres::SchemaCompatibilitySnapshot| {};",
             "const _: fn(batter::runledger::native::runtime::config::JobsConfig) = |_: runledger_runtime::config::JobsConfig| {};",
+            "const _: fn(batter::runledger::native::runtime::EnclosingSupervisorShutdown) = |_: runledger_runtime::EnclosingSupervisorShutdown| {};",
             "fn native_preparation(pool: &runledger_postgres::DbPool, config: batter::runledger::native::runtime::config::JobsConfig, registry: batter::runledger::native::runtime::registry::JobRegistry) -> Result<batter::runledger::native::runtime::PreparedSupervisor, batter::runledger::native::runtime::RuntimeError> { batter::runledger::native::runtime::Supervisor::builder(pool, config)?.with_registry(registry).prepare() }",
         ]
     if "runledger-test-support" in chosen:

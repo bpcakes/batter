@@ -383,9 +383,8 @@ pub(crate) fn register_impl(
 ) -> Result<(), RegistrationError> {
     registration.register_managed(name, startup, move |budget| {
         let budget = RuntimeShutdownBudget::new(budget.graceful(), budget.abort())?;
-        let native = prepared.start_with_enclosing_clock()?;
+        let (native, stop) = prepared.start_with_enclosing_clock()?;
         let initialization = native.startup_observer();
-        let stop = native.shutdown_handle();
         let stopping = stop.clone();
         Ok(ManagedComponent::new(
             async move {

@@ -2,15 +2,12 @@
 #![allow(dead_code, reason = "this suite uses part of the shared Unix fixture")]
 #![allow(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
-#[path = "../../../test-support/process/capture.rs"]
+// Bundled from test-support/process for cargo package. The workspace asset check
+// keeps these private copies in sync with the shared fixtures.
 mod capture;
-#[path = "../../../test-support/process/evidence.rs"]
 mod evidence;
-#[path = "../../../test-support/process/launch.rs"]
 mod launch;
-#[path = "../../../test-support/process/timing.rs"]
 mod timing;
-#[path = "../../../test-support/process/watchdog.rs"]
 mod watchdog;
 
 pub(crate) fn child_scenario(test: &str) -> Option<String> {
