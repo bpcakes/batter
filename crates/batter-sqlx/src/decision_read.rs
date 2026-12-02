@@ -199,6 +199,9 @@ impl<'pool> PgDecisionRead<'pool> {
     /// `parent.deadline()`) begins when the consuming fetch or execute future
     /// is first polled and is then fixed across acquisition and statement
     /// execution.
+    ///
+    /// Migration: `maximum` now starts on the first poll of the consuming
+    /// decision future rather than eagerly when `within` is called.
     pub fn within(
         database: &'pool PgProfiledPool,
         parent: &OperationContext,
@@ -335,7 +338,7 @@ where
     // Start the validated child allowance on first poll, clamped to parent.
     let context = parent
         .child(maximum)
-        .expect("maximum validated in PgDecisionRead::within")
+        .unwrap_or_else(|_| parent.child_until(parent.deadline()))
         .into_context();
     let (sql, arguments, decode) = query.into_parts();
     let reached = Mutex::new(PgDecisionStage::Acquisition);

@@ -12,8 +12,9 @@
 
 use batter_core::operation::{OperationContext, OperationOwner};
 use batter_sqlx::{
-    PgDecisionQuery, PgDecisionRead, PgFailurePolicy, PgLease, PgProfiledPool, PgQueryHandle,
-    PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile, PgTransactionError,
+    PgDecisionDecode, PgDecisionQuery, PgDecisionRead, PgFailurePolicy, PgLease, PgProfiledPool,
+    PgQueryHandle, PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile,
+    PgTransactionError,
 };
 use std::{future::Future, time::Duration};
 
@@ -37,7 +38,7 @@ fn query() -> sqlx::query::QueryScalar<'static, sqlx::Postgres, i64, sqlx::postg
     )
 }
 
-fn decision_scalar() -> PgDecisionQuery<fn(sqlx::postgres::PgRow) -> Result<i64, sqlx::Error>> {
+fn decision_scalar() -> PgDecisionQuery<impl PgDecisionDecode<Output = i64>> {
     (1..=8).fold(
         PgDecisionQuery::scalar("SELECT $1::bigint + $2 + $3 + $4 + $5 + $6 + $7 + $8"),
         |query, value: i64| query.bind(value),

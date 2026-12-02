@@ -33,8 +33,8 @@ mod statement;
 
 use batter_core::operation::{Interruption, OperationContext, OperationOwner, RootDeadline};
 use batter_sqlx::{
-    FailureClass, PgDecisionError, PgDecisionQuery, PgDecisionRead, PgDecisionStage,
-    PgProfiledPool, PgQueryHandle,
+    FailureClass, PgDecisionDecode, PgDecisionError, PgDecisionQuery, PgDecisionRead,
+    PgDecisionStage, PgProfiledPool, PgQueryHandle,
 };
 use frontend::Frontend;
 use peer::{End, MARKER, OBSERVE, Peer, Script};
@@ -51,7 +51,7 @@ use std::{
 const SQL: &str = "SELECT 42::bigint AS decision";
 const BUDGET: Duration = Duration::from_secs(5);
 
-fn query() -> PgDecisionQuery<fn(PgRow) -> Result<i64, sqlx::Error>> {
+fn query() -> PgDecisionQuery<impl PgDecisionDecode<Output = i64>> {
     PgDecisionQuery::scalar(SQL)
 }
 

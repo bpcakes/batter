@@ -89,9 +89,9 @@ pub enum PgDecisionStage {
 /// ```
 pub enum PgDecisionError {
     /// Encoding the query's bind arguments failed (for example exceeding
-    /// PostgreSQL's binary parameter size limit), and the read found it before
-    /// acquiring a connection: nothing was sent. The payload is SQLx's encode
-    /// error.
+    /// PostgreSQL's `65,535`-parameter count limit or `i32::MAX`-byte binary
+    /// parameter size limit), and the read found it before acquiring a
+    /// connection: nothing was sent. The payload is SQLx's encode error.
     Arguments(SqlxFailure),
     /// The pool supplied no connection, so the statement was never sent: SQLx's
     /// acquisition error, such as a closed pool, a refused login, or its own

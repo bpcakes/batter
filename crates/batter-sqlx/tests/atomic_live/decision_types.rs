@@ -22,10 +22,15 @@ async fn decision_read_binds_builtin_oids_and_fails_closed_on_multiple_rows() ->
 
         let id = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
         let ids = [id];
+        let local = String::from("ready");
+        let opt_owned = Some(local.clone());
+        let opt_cow = Some(std::borrow::Cow::Borrowed(local.as_str()));
+        let local_tags = vec![local.as_str(), "steady"];
         let sql = "SELECT $1 AND $2 = 2::smallint AND $3 = 3 AND $4 = 4::bigint \
                    AND $5 > 1.0::real AND $6 > 2.0::double precision AND $7 = 'ready' \
                    AND octet_length($8) = 3 AND $9 = ANY($11) AND $10 IS NULL \
-                   AND cardinality($12) = 2";
+                   AND cardinality($12) = 2 AND $13 = 'ready' AND $14 = 'ready' \
+                   AND $15 = ARRAY['ready', 'steady'] AND $16 = 'ready'";
         let query = PgDecisionQuery::scalar::<bool>(sql)
             .bind(true)
             .bind(2_i16)
@@ -38,7 +43,11 @@ async fn decision_read_binds_builtin_oids_and_fails_closed_on_multiple_rows() ->
             .bind(id)
             .bind(None::<i64>)
             .bind(&ids[..])
-            .bind(vec![10_i64, 20]);
+            .bind(vec![10_i64, 20])
+            .bind(&opt_owned)
+            .bind(&opt_cow)
+            .bind(&local_tags)
+            .bind(Some(local.as_str()));
 
         let read = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.oids")?;
         let (matched, executed) = statements(read.fetch_one(query)).await;

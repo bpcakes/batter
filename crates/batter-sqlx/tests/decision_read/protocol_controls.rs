@@ -131,6 +131,31 @@ async fn decision_read_resupplies_the_parameter_required_by_its_sql() {
     );
 }
 
+#[tokio::test]
+async fn parameter_count_overflow_reports_arguments_without_connecting() {
+    use crate::{OperationOwner, Peer, PgDecisionError, PgDecisionQuery, read};
+    use std::time::Duration;
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let overflow = (0..=usize::from(u16::MAX))
+        .fold(PgDecisionQuery::scalar::<i64>(PARAMETERIZED), |query, _| {
+            query.bind(1_i16)
+        });
+    let error = read(&database, owner.context())
+        .fetch_one(overflow)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, PgDecisionError::Arguments(failure)
+            if matches!(failure.native(), sqlx::Error::Encode(_))),
+        "{error:?}"
+    );
+    assert_eq!(peer.accepted(), 0, "never connects when arguments overflow");
+    assert_eq!(database.pool().size(), 0);
+    database.pool().close().await;
+}
+
 #[test]
 fn discard_all_releases_named_statements_while_other_simple_queries_keep_them() {
     let (mut peer, _) = Conversation::start(Script::Row(1));

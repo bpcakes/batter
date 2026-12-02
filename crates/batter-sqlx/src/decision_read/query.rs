@@ -2,7 +2,7 @@
 
 use super::{PgDecisionBind, try_get_unique};
 use sqlx::{
-    Column, Decode, Postgres, Row, SqlSafeStr, SqlStr, Type,
+    Arguments, Column, Decode, Postgres, Row, SqlSafeStr, SqlStr, Type,
     error::BoxDynError,
     postgres::{PgArguments, PgRow},
 };
@@ -137,7 +137,7 @@ impl PgDecisionQuery<()> {
     /// A row with zero or more than one column, or an incompatible PostgreSQL
     /// column type, fails closed with [`super::PgDecisionError::Statement`]
     /// carrying [`sqlx::Error::ColumnDecode`].
-    pub fn scalar<T>(sql: impl SqlSafeStr) -> PgDecisionQuery<fn(PgRow) -> Result<T, sqlx::Error>>
+    pub fn scalar<T>(sql: impl SqlSafeStr) -> PgDecisionQuery<impl PgDecisionDecode<Output = T>>
     where
         T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
     {
@@ -150,7 +150,7 @@ impl PgDecisionQuery<()> {
     pub fn column<T>(
         sql: impl SqlSafeStr,
         name: &'static str,
-    ) -> PgDecisionQuery<impl FnMut(PgRow) -> Result<T, sqlx::Error> + Send>
+    ) -> PgDecisionQuery<impl PgDecisionDecode<Output = T>>
     where
         T: for<'r> Decode<'r, Postgres> + Type<Postgres> + Send,
     {
@@ -174,10 +174,7 @@ impl PgDecisionQuery<()> {
     }
 
     /// Transform each acknowledged row with an infallible mapper.
-    pub fn map<O, F>(
-        self,
-        mut mapper: F,
-    ) -> PgDecisionQuery<impl FnMut(PgRow) -> Result<O, sqlx::Error> + Send>
+    pub fn map<O, F>(self, mut mapper: F) -> PgDecisionQuery<impl PgDecisionDecode<Output = O>>
     where
         F: FnMut(PgRow) -> O + Send,
         O: Send,
@@ -191,15 +188,20 @@ impl<D> PgDecisionQuery<D> {
     ///
     /// Borrowed slices and strings are encoded immediately into the owned
     /// parameter buffer without tying the query's type to the borrow lifetime.
-    /// If an earlier or current parameter exceeds PostgreSQL's binary wire-size
-    /// limit (`i32::MAX` bytes), the first encode failure is retained and
-    /// reported as [`super::PgDecisionError::Arguments`] before any connection
-    /// is acquired.
-    pub fn bind<'a, T: PgDecisionBind<'a>>(mut self, value: T) -> Self {
-        if let ArgumentsState::Encoded(arguments) = &mut self.arguments
-            && let Err(error) = value.encode_oid_bound(arguments)
-        {
-            self.arguments = ArgumentsState::Failed(error);
+    /// If an earlier or current parameter exceeds PostgreSQL's extended-protocol
+    /// parameter count limit (`u16::MAX`, `65,535` parameters) or binary
+    /// wire-size limit (`i32::MAX` bytes), the first encode failure is retained
+    /// and reported as [`super::PgDecisionError::Arguments`] before any
+    /// connection is acquired.
+    pub fn bind<T: PgDecisionBind>(mut self, value: T) -> Self {
+        if let ArgumentsState::Encoded(arguments) = &mut self.arguments {
+            if arguments.len() >= usize::from(u16::MAX) {
+                self.arguments = ArgumentsState::Failed(
+                    "PostgreSQL prepared statements support at most 65535 parameters".into(),
+                );
+            } else if let Err(error) = value.encode_oid_bound(arguments) {
+                self.arguments = ArgumentsState::Failed(error);
+            }
         }
         self
     }
@@ -210,18 +212,6 @@ impl<D> PgDecisionQuery<D> {
             ArgumentsState::Failed(error) => Err(sqlx::Error::Encode(error)),
         };
         (self.sql, arguments, self.decode)
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_encode_failure_for_test(sql: &'static str, message: &'static str) -> Self
-    where
-        D: Default,
-    {
-        Self {
-            sql: sql.into_sql_str(),
-            arguments: ArgumentsState::Failed(message.into()),
-            decode: D::default(),
-        }
     }
 }
 
@@ -263,21 +253,55 @@ mod tests {
     use batter_core::operation::OperationOwner;
     use std::{error::Error, time::Duration};
 
-    #[test]
-    fn encode_failure_retains_first_error_and_redacts_debug() {
-        let query = PgDecisionQuery::<()>::with_encode_failure_for_test("SELECT $1", "secret-arg")
-            .bind(42_i64);
-        assert_eq!(format!("{query:?}"), "PgDecisionQuery");
-        let (_, result, ()) = query.into_parts();
+    struct FailingBind(&'static str);
+
+    impl crate::decision_read::bind::private::Sealed for FailingBind {
+        fn encode_oid_bound(self, _: &mut PgArguments) -> Result<(), BoxDynError> {
+            Err(self.0.into())
+        }
+    }
+
+    impl PgDecisionBind for FailingBind {}
+
+    fn assert_encode_message(result: Result<PgArguments, sqlx::Error>, expected: &str) {
         let error = result.expect_err("encode failure must be retained");
-        assert!(
-            matches!(error, sqlx::Error::Encode(_)),
-            "must preserve Encode error variant"
+        let sqlx::Error::Encode(source) = error else {
+            panic!("expected Encode variant, got {error:?}");
+        };
+        assert_eq!(source.to_string(), expected);
+    }
+
+    #[test]
+    fn bind_retains_first_encoder_and_overflow_failures_and_redacts_debug() {
+        let encoder_failed = PgDecisionQuery::new("SELECT $1, $2, $3")
+            .bind(FailingBind("first-secret-marker"))
+            .bind(FailingBind("second-marker"))
+            .bind(42_i64);
+        assert_eq!(format!("{encoder_failed:?}"), "PgDecisionQuery");
+        let (_, result, ()) = encoder_failed.into_parts();
+        assert_encode_message(result, "first-secret-marker");
+
+        let at_limit =
+            (0..usize::from(u16::MAX)).fold(PgDecisionQuery::new("SELECT 1"), |q, _| q.bind(1_i16));
+        let (_, ok_at_limit, ()) = at_limit.into_parts();
+        assert_eq!(
+            ok_at_limit.expect("65535 parameters must succeed").len(),
+            usize::from(u16::MAX)
+        );
+
+        let overflow = (0..=usize::from(u16::MAX))
+            .fold(PgDecisionQuery::new("SELECT 1"), |q, _| q.bind(1_i16))
+            .bind(FailingBind("later-encoder-error"));
+        assert_eq!(format!("{overflow:?}"), "PgDecisionQuery");
+        let (_, result, ()) = overflow.into_parts();
+        assert_encode_message(
+            result,
+            "PostgreSQL prepared statements support at most 65535 parameters",
         );
     }
 
     #[tokio::test]
-    async fn retained_encode_failure_reports_arguments_before_acquiring() {
+    async fn failing_bind_and_overflow_report_arguments_on_all_four_methods_without_acquiring() {
         let profile = PgSessionProfile::new(
             "login",
             "login",
@@ -292,32 +316,58 @@ mod tests {
         )
         .expect("lazy pool");
         let owner = OperationOwner::new(Duration::from_secs(5)).expect("owner");
-        let query =
-            PgDecisionQuery::<()>::with_encode_failure_for_test("SELECT $1", "secret-arg-marker");
-        let error = PgDecisionRead::within(
-            &database,
-            owner.context(),
-            Duration::from_secs(1),
-            "decision.args",
-        )
-        .expect("within")
-        .execute(query)
-        .await
-        .expect_err("encode failure must fail before acquisition");
-        assert!(
-            matches!(error, PgDecisionError::Arguments(_)),
-            "expected Arguments, got {error:?}"
-        );
-        let formatted = format!("{error} {error:?}");
-        assert!(
-            !formatted.contains("secret-arg-marker"),
-            "diagnostics must redact encode payload: {formatted}"
-        );
-        assert_eq!(
-            error.to_string(),
-            "PostgreSQL decision read could not encode its arguments; nothing was sent"
-        );
-        assert!(error.source().is_some(), "source must retain SqlxFailure");
+        let read = || {
+            PgDecisionRead::within(
+                &database,
+                owner.context(),
+                Duration::from_secs(1),
+                "decision.args",
+            )
+            .expect("within")
+        };
+        let failing_scalar = || {
+            PgDecisionQuery::scalar::<i64>("SELECT $1, $2")
+                .bind(FailingBind("first-secret-marker"))
+                .bind(FailingBind("second-marker"))
+        };
+        let failing_exec = PgDecisionQuery::new("SELECT $1, $2")
+            .bind(FailingBind("first-secret-marker"))
+            .bind(42_i64);
+
+        let outcomes = [
+            read().fetch_one(failing_scalar()).await.err(),
+            read().fetch_optional(failing_scalar()).await.err(),
+            read().fetch_all(failing_scalar()).await.err(),
+            read().execute(failing_exec).await.err(),
+        ];
+        for outcome in outcomes {
+            let error = outcome.expect("failing bind must fail before acquisition");
+            let formatted = format!("{error} {error:?}");
+            assert!(
+                !formatted.contains("first-secret-marker"),
+                "diagnostics must redact encode payload: {formatted}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "PostgreSQL decision read could not encode its arguments; nothing was sent"
+            );
+            assert!(error.source().is_some(), "source must retain SqlxFailure");
+            let PgDecisionError::Arguments(failure) = error else {
+                panic!("expected Arguments, got {error:?}");
+            };
+            let sqlx::Error::Encode(cause) = failure.native() else {
+                panic!("expected Encode cause, got {:?}", failure.native());
+            };
+            assert_eq!(cause.to_string(), "first-secret-marker");
+        }
+
+        let overflow = (0..=usize::from(u16::MAX))
+            .fold(PgDecisionQuery::new("SELECT 1"), |q, _| q.bind(1_i16));
+        let overflow_err = read()
+            .execute(overflow)
+            .await
+            .expect_err("count overflow must fail before acquisition");
+        assert!(matches!(overflow_err, PgDecisionError::Arguments(_)));
         assert_eq!(database.pool().size(), 0, "must never acquire");
     }
 }
