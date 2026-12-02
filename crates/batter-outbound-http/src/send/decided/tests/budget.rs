@@ -417,16 +417,26 @@ async fn a_read_that_spends_the_budget_defers_the_decision_until_the_close_is_re
     let timer = sleep_until(gate.deadline);
     let cancelled = cancellation(&cancel);
     tokio::pin!(timer, cancelled);
-    let outcome = decide_on(
+    let invoked = AtomicBool::new(false);
+    let exchange = decide_on(
         connection,
         request(),
         &gate,
         limit(),
         timer,
         cancelled,
-        |_| ((), ready(Verdict::Allow(GRANT))),
-    )
-    .await;
+        |_| {
+            invoked.store(true, Ordering::SeqCst);
+            ((), ready(Verdict::Allow(GRANT)))
+        },
+    );
+    tokio::pin!(exchange);
+    assert!(poll_once(exchange.as_mut()).await.is_pending());
+    assert!(
+        !invoked.load(Ordering::SeqCst),
+        "factory ran before the yield"
+    );
+    let outcome = exchange.await;
     assert!(
         matches!(&outcome, Decided::AllowedUnsent(GRANT, unsent) if unsent.reason() == UnsentReason::ConnectionEnded),
         "{outcome:?}"

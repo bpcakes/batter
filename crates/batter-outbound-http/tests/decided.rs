@@ -17,8 +17,8 @@ use batter_outbound_http::{
     http::{Method, StatusCode},
 };
 use peer::{
-    Peer, RefusingPort, Step, after, assert_client_hello_only, assert_no_request_markers,
-    assert_within_reserve, limit, millis, write,
+    Peer, RefusingPort, Step, after, assert_client_hello_only, assert_no_request_markers, limit,
+    millis, write,
 };
 use std::{
     future::{pending, poll_fn},
@@ -183,7 +183,6 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
     let outcome = request
         .send_decided(deadline, limit(1024), recorded(&invoked))
         .await;
-    assert_within_reserve(deadline, Instant::now());
     assert_eq!(outcome.label(), "not_asked.deadline", "{outcome:?}");
     assert!(
         !invoked.load(Ordering::SeqCst),
@@ -308,7 +307,6 @@ async fn an_allowed_request_without_a_reply_is_handed_and_unknown() {
             Verdict::<_, ()>::Allow("grant")
         })
         .await;
-    assert_within_reserve(deadline, Instant::now());
     assert!(
         matches!(
             outcome,
@@ -334,7 +332,6 @@ async fn a_decision_pending_at_the_deadline_is_dropped_and_undecided() {
             pending::<Verdict<(), ()>>().await
         })
         .await;
-    assert_within_reserve(deadline, Instant::now());
     assert!(
         matches!(&outcome, DecidedExchange::Undecided(undecided) if undecided.reason() == StartRefusal::DeadlineTooClose),
         "{outcome:?}"

@@ -258,11 +258,11 @@ async fn a_cancellation_arriving_while_the_stops_are_polled_ends_that_poll() {
 /// current waker. The exchange is polled with a counting waker here.
 #[tokio::test(start_paused = true)]
 async fn the_deadline_wakes_an_exchange_parked_on_a_silent_decision() {
-    let cancel = AtomicBool::new(false);
-    let gate = gate(&cancel);
+    let caller_deadline = Instant::now() + BUDGET;
+    let gate = open(caller_deadline, || false).unwrap();
     let (connection, peer) = idle().await;
     let timer = sleep_until(gate.deadline);
-    let cancelled = cancellation(&cancel);
+    let cancelled = pending::<()>();
     tokio::pin!(timer, cancelled);
     let exchange = decide_on(
         connection,
@@ -283,13 +283,17 @@ async fn the_deadline_wakes_an_exchange_parked_on_a_silent_decision() {
         0,
         "woken before the deadline"
     );
-    advance(BUDGET).await;
+    let tick = Duration::from_millis(1);
+    advance(BUDGET - crate::RESERVE - tick).await;
+    assert!(exchange.as_mut().poll(&mut cx).is_pending(), "ended early");
+    advance(tick).await;
     let woken = wakes.0.load(Ordering::SeqCst);
     assert!(woken > 0, "the deadline did not wake the parked exchange");
     let Poll::Ready(outcome) = exchange.as_mut().poll(&mut cx) else {
         panic!("the deadline did not end the exchange");
     };
     assert_eq!(outcome.label(), "undecided.deadline", "{outcome:?}");
+    assert_eq!(caller_deadline - Instant::now(), crate::RESERVE);
     assert!(
         written(peer).await.is_empty(),
         "an undecided exchange wrote"

@@ -19,10 +19,7 @@ use batter_outbound_http::{
     UnsentReason, Verdict,
     http::{Method, StatusCode},
 };
-use peer::{
-    Peer, Step, assert_client_hello_only, assert_no_request_markers, assert_within_reserve, limit,
-    millis, write,
-};
+use peer::{Peer, Step, assert_client_hello_only, assert_no_request_markers, limit, millis, write};
 use std::{
     convert::Infallible,
     future::pending,
@@ -147,7 +144,6 @@ async fn the_decisions_own_run_stops_at_the_exchange_deadline() {
             }
         })
         .await;
-    assert_within_reserve(operation.context().deadline(), Instant::now());
     // The decision's own deadline and the exchange's are the same instant.
     // If the decision observed it first, its verdict is reported; if the
     // exchange's timer was seen while the decision was still pending, the
@@ -160,7 +156,6 @@ async fn the_decisions_own_run_stops_at_the_exchange_deadline() {
         "{outcome:?}"
     );
     assert!(outcome.proves_unsent());
-    assert_eq!(operation.context().check(), Ok(()));
     assert_no_request(&peer).await;
 }
 

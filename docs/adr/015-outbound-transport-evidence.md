@@ -214,61 +214,15 @@ consumers have no new ordering or cleanup obligation (ADR-010 review).
 
 ### Decision gate placement (2026-11-30)
 
-`batter-0naj.1`. A downstream consumer needed a last application check, such
-as current authorization or a live key lease, to be the final step before an
-irreversible request. It could run that check only before `send`, so DNS, TCP,
-TLS and HTTP/1 setup always followed it. It wrapped the check in its own outer
-timeout and recorded which step an interruption belonged to. Reviews of
-several of its pull requests found that the check was not last, and one
-attributed an interruption to the wrong step. Under ADR-010 this is a
-library design gap: the exchange owns the only point that can be last, the
-synchronous handoff.
+A consumer needed a final authorization check before sending a request.
+Checking before `send` left time for authorization to expire during DNS, TCP,
+TLS or HTTP/1 setup. The consumer also had to track which step an interruption
+belonged to. Only the exchange controls both setup and the
+synchronous request handoff. Placing the application's decision there lets
+the transport enforce the ordering and report where the exchange stopped.
+The application still decides what authorizes the request.
 
-`PreparedRequest::send_decided(deadline, limit, decide)` and, with `operation`,
-`send_decided_in(context, limit, decide)` invoke an `AsyncFnOnce` decision only
-after setup succeeds, poll it inside the exchange future with the idle
-connection, and allow only the existing clock/cancellation gate and a check
-that the connection future has not completed between an allow verdict and
-`send_request`. A completed decision is always reported. While it is pending,
-the cancellation future and then the timer are polled for their wakers and then
-cancellation and the clock are read through the gate, because Tokio's timer
-checks the task's cooperative budget first and a decision that spends it would
-otherwise outlive the deadline; a stop that arrives while they are polled
-still ends that poll. The setup wait likewise reads its stops directly before
-every poll, because `tokio::select!` polls no branch without budget. While no stop is ready, a poll whose idle read
-stopped at a spent budget does not ask the decision but yields; with a stop
-ready no handoff can follow, so the decision is asked as usual. The exchange
-owns the completed decision future and, for the context form, the decision's
-scope until right after the handoff, so no application destructor runs
-between the verdict and the handoff, and it ends the scope before destroying
-the decision future, so state that future still holds sees the scope ended;
-cleanup inside the decision's own final poll runs while the scope is live. `DecidedExchange`
-gives each stop point its own variant, so the consumer's attribution comes
-from the library. Its unsent proof is the owned fact that `send_request` was
-never called; no hyper error, `try_send_request` returned request or
-`is_closed` result grants it. Every unsent variant, the refusal included,
-carries evidence only this package constructs, so no wrapper can create one;
-like `Exchange`'s, that evidence is not tied to its exchange or to the value
-beside it. The decision shares the exchange deadline and has no budget of its
-own. The context form passes a child context bounded by that deadline under
-the caller's cancellation, so the decision's own operations need no reserve
-arithmetic.
-
-The gate owns only where the decision runs. What the decision checks and
-anything it changes, provider meaning, replay, idempotency keys, dispatch
-fences and reconciliation stay application-owned, and a decision that was
-dropped while pending may already have acted. Plain `send` and `send_in`,
-`Exchange` and its twelve labels are unchanged; the new API is additive, so
-no hard cut, `Migration:` note or shim applies. An end that the exchange's
-own idle read returned before the verdict yields
-`AllowedUnsent(ConnectionEnded)` with no request bytes at the peer; a refusal
-in the same situation is `Refused`. A stop that is ready when an allow verdict
-arrives outranks the end: the outcome is then `AllowedUnsent` with the stop's
-reason. An allow verdict that arrives with no stop ready while the connection
-is still running is handed off: the outcome is post-handoff evidence, `Unknown` or
-`Responded` when early bytes are read as the response, never an unsent claim.
-Which ends Tokio's read returns is upstream runtime behaviour; the package implies
-no stronger local guarantee. While the connection runs, the gate is open and
-the task has no cooperative budget left, the exchange yields instead of asking
-the decision, so the next poll's read can look. This bound is a coordinator decision for `batter-0naj.1`, made with the
-owner informed, and it is reversible.
+The public contract is in the rustdoc for
+[`PreparedRequest::send_decided`](../../crates/batter-outbound-http/src/request.rs#L297)
+and, with the `operation` feature,
+[`PreparedRequest::send_decided_in`](../../crates/batter-outbound-http/src/operation.rs#L79).

@@ -18,7 +18,7 @@ use hyper::{body::Incoming, client::conn::http1};
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
-    task::Poll,
+    task::{Context, Poll},
 };
 use tokio::{
     task::coop,
@@ -143,7 +143,8 @@ where
     tokio::pin!(connection);
     let mut driver = Driver::Running(connection);
     let (grant, pending) = {
-        // Setup has succeeded: only now is the application's decision invoked.
+        // A factory can decide synchronously, before returning its future.
+        poll_fn(|cx| poll_idle(&mut driver, gate, cx)).await;
         let (scope, decision) = start(gate.deadline);
         tokio::pin!(decision);
         // Bound after the pinned decision, so every way out of this block,
@@ -187,6 +188,23 @@ where
     DecidedExchange::Handed(grant, handed)
 }
 
+/// Drive the idle connection before application code can produce a verdict.
+fn poll_idle<E: Future, F: Fn() -> bool>(
+    driver: &mut Driver<'_, E>,
+    gate: &Gate<F>,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    driver.poll(cx);
+    if let Driver::Running(_) = driver
+        && !coop::has_budget_remaining()
+        && gate.stopped().is_none()
+        && coop::poll_proceed(cx).is_pending()
+    {
+        return Poll::Pending;
+    }
+    Poll::Ready(())
+}
+
 /// Poll the decision inside this future while driving the idle connection.
 ///
 /// Each poll drives the connection first, so an end that this idle read
@@ -215,19 +233,17 @@ where
     D: Future<Output = Verdict<A, R>>,
     E: Future,
 {
+    // The factory just passed the idle check in this same poll. Every
+    // subsequent poll must drive the connection again before resuming it.
+    enum DecisionPoll {
+        First,
+        Resumed,
+    }
+    let mut phase = DecisionPoll::First;
     poll_fn(|cx| {
-        driver.poll(cx);
-        // Only while the gate is open could a verdict lead to a handoff after
-        // a read that stopped for lack of budget. Then yield: poll_proceed is
-        // pending with no budget and arranges another poll, which has a fresh
-        // budget. A stopped gate stays stopped, so the decision is then asked
-        // as usual and a ready verdict reported.
-        if let Driver::Running(_) = driver
-            && !coop::has_budget_remaining()
-            && gate.stopped().is_none()
-            && coop::poll_proceed(cx).is_pending()
-        {
-            return Poll::Pending;
+        match phase {
+            DecisionPoll::First => phase = DecisionPoll::Resumed,
+            DecisionPoll::Resumed => std::task::ready!(poll_idle(driver, gate, cx)),
         }
         if let Poll::Ready(verdict) = decision.as_mut().poll(cx) {
             return Poll::Ready(Asked::Decided(verdict));
