@@ -1,5 +1,6 @@
 use std::{fmt, sync::Arc};
 
+use ctutils::CtEq;
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -8,6 +9,76 @@ use zeroize::Zeroizing;
 use crate::{Error, MAC_BYTES};
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Compares two byte strings for equality without short-circuiting on content mismatches.
+///
+/// Use this function to compare fixed-length, domain-separated digests (such as
+/// stored SHA-256 outputs of high-entropy secrets) when no HMAC key is involved.
+/// It delegates to the same `ctutils` slice comparison (`ctutils::CtEq`) used by
+/// [`MacKey::verify`].
+///
+/// # Security boundary
+///
+/// - **Content comparison and target-dependent timing:** When
+///   `left.len() == right.len()`, every chunk and remainder byte of both slices
+///   is folded into the comparison without algorithmic short-circuiting on an
+///   early mismatch. When `left.len() != right.len()`, this function returns
+///   `false` on the length check without inspecting content bytes. Underneath
+///   `ctutils`, `cmov` uses architecture-specific inline-assembly predication on
+///   `aarch64`, `x86`, and `x86_64` to avoid content-dependent timing branches;
+///   on other Unix targets (such as `powerpc64le`) and under Miri it uses a
+///   portable best-effort backend (with inline-assembly mask helpers only on
+///   `arm`, `riscv32`, and `riscv64`) that cannot guarantee branch-free code
+///   generation, and final `Choice`-to-`bool` lowering remains subject to the
+///   optimizer.
+/// - **Not hidden (length):** Input lengths are **not** hidden. Mismatched
+///   lengths return `false` immediately on `left.len() != right.len()`, and work
+///   for equal-length inputs scales with `left.len()`. Comparing fixed-size
+///   digests removes input-length dependence from `constant_time_eq` itself, not
+///   from an enclosing request or operation that hashes or MACs a
+///   variable-length secret on the observable path (whose hash/MAC computation
+///   still takes time proportional to the number of input blocks).
+/// - **Not keyed:** No key, hashing, or framing is applied. Prefer
+///   [`MacKey::verify`] or [`MacKey::verify_segments`] when verifying keyed
+///   authentication tags, and apply explicit domain separation when computing
+///   unkeyed digests of high-entropy values.
+///
+/// ```
+/// use batter_at_rest::constant_time_eq;
+///
+/// let expected = [0x4a_u8; 32];
+/// let matching = [0x4a_u8; 32];
+/// let mismatch = [0x4b_u8; 32];
+///
+/// assert!(constant_time_eq(&expected, &matching));
+/// assert!(!constant_time_eq(&expected, &mismatch));
+/// assert!(!constant_time_eq(&expected, &expected[..31]));
+/// ```
+///
+/// Ignoring the boolean outcome fails to compile when `unused_must_use` is
+/// denied, preventing callers from mistaking it for [`MacKey::verify`]:
+///
+/// ```compile_fail
+/// use batter_at_rest::constant_time_eq;
+///
+/// #[deny(unused_must_use)]
+/// fn invalid(left: &[u8], right: &[u8]) {
+///     constant_time_eq(left, right);
+/// }
+/// ```
+///
+/// Passing a string slice (such as hex text instead of decoded digest bytes)
+/// fails to compile:
+///
+/// ```compile_fail,E0308
+/// use batter_at_rest::constant_time_eq;
+///
+/// let _ = constant_time_eq("deadbeef", &[0xde, 0xad, 0xbe, 0xef]);
+/// ```
+#[must_use]
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.ct_eq(right).to_bool()
+}
 
 /// An opaque, independently owned HMAC-SHA256 key.
 ///

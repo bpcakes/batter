@@ -1,6 +1,6 @@
 use batter_at_rest::{
     BorrowedSealedPayload, ContentDescriptor, Context, Envelope, Error, KeyId, Keyring, MacKey,
-    SealedPayload, SealedPayloadRef, SecretKey, TAG_BYTES, WrappedKey,
+    SealedPayload, SealedPayloadRef, SecretKey, TAG_BYTES, WrappedKey, constant_time_eq,
 };
 
 const FIXTURE: &str = include_str!("fixtures/envelope-v1.txt");
@@ -244,4 +244,22 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
         Some(Error::KeyUnavailable)
     );
     Ok(())
+}
+
+#[test]
+fn independent_consumer_can_compare_fixed_length_digests_without_a_key() {
+    let expected = [0x9e_u8; 32];
+    let matching = [0x9e_u8; 32];
+    let mut first_byte_mismatch = expected;
+    first_byte_mismatch[0] ^= 0x01;
+    let mut last_byte_mismatch = expected;
+    last_byte_mismatch[31] ^= 0x01;
+
+    assert!(constant_time_eq(&expected, &matching));
+    assert!(!constant_time_eq(&expected, &first_byte_mismatch));
+    assert!(!constant_time_eq(&expected, &last_byte_mismatch));
+    assert!(!constant_time_eq(&expected, &expected[..31]));
+    assert!(!constant_time_eq(&expected[..31], &expected));
+    assert!(constant_time_eq(b"", b""));
+    assert!(!constant_time_eq(b"", &expected));
 }

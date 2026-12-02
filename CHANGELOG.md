@@ -7,3 +7,16 @@ record upgrade instructions directly on the replacement item's rustdoc in a
 sentence beginning with `Migration:` (see [AGENTS.md](AGENTS.md#changes-and-hard-cuts)).
 Git history retains pre-release commit records; release entries will start at
 the first crates.io publication.
+
+**Added:** `batter_at_rest::constant_time_eq` (re-exported as
+`batter::at_rest::constant_time_eq` under feature `at-rest`) compares two byte
+slices without an HMAC key via `ctutils::CtEq`, returning `false` when lengths
+differ without inspecting content bytes (`batter-2pkp`). See
+[mac.rs](crates/batter-at-rest/src/mac.rs) for its target-dependent timing and
+length boundary.
+
+**Breaking:** The SQLx adapter removed raw executor dispatch from
+`PgNativeQuery`. The replacement methods carry the before/after examples.
+[Transactional scopes](crates/batter-sqlx/src/native_query/scope.rs),
+[pooled queries](crates/batter-sqlx/src/pooled_query.rs), and
+[decision reads](crates/batter-sqlx/src/decision_read.rs).

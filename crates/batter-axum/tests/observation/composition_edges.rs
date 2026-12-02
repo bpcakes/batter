@@ -12,7 +12,7 @@ use axum::{
     routing::get,
 };
 use batter_axum::{
-    HttpObservationLevel, RequestPolicy, ResponseConstructionBudget, low_level::observe_http,
+    HttpObservationLevel, RequestPolicy, ResponseConstructionBudget, low_level::operational_http,
 };
 use batter_core::lifecycle::ShutdownHandle;
 use std::time::Duration;
@@ -30,7 +30,7 @@ fn ready_policy() -> RequestPolicy {
 
 #[test]
 fn response_overrides_below_info_are_filtered_without_changing_the_response() {
-    for mode in [Boundary::Observation, Boundary::Split, Boundary::Combined] {
+    for mode in [Boundary::Operational, Boundary::Split] {
         // WARN is a positive control for this same subscriber and response.
         for level in [Level::WARN, Level::DEBUG, Level::TRACE] {
             let capture = Capture::new();
@@ -81,7 +81,7 @@ async fn rewrite_response(request: Request, next: Next) -> Response {
 
 #[test]
 fn outer_rewriting_does_not_retroactively_change_the_observed_response() {
-    for mode in [Boundary::Observation, Boundary::Split, Boundary::Combined] {
+    for mode in [Boundary::Operational, Boundary::Split] {
         let capture = Capture::new();
         capture.block_on(async {
             let app = mode
@@ -114,7 +114,7 @@ fn outer_rewriting_does_not_retroactively_change_the_observed_response() {
 
 #[test]
 fn outermost_observer_emits_once_with_the_retained_response_override() {
-    for inner in [Boundary::Observation, Boundary::Combined] {
+    for inner in [Boundary::Operational, Boundary::Split] {
         for level in [Level::INFO, Level::ERROR] {
             let capture = Capture::new();
             capture.block_on(async {
@@ -131,7 +131,7 @@ fn outermost_observer_emits_once_with_the_retained_response_override() {
                         ),
                         ready_policy(),
                     )
-                    .layer(middleware::from_fn(observe_http))
+                    .layer(middleware::from_fn(operational_http))
                     .layer(middleware::from_fn(identity));
                 let response = app.oneshot(request("GET", "/work")).await.unwrap();
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -144,7 +144,7 @@ fn outermost_observer_emits_once_with_the_retained_response_override() {
             let text = capture.text();
             assert_no_secrets(&text);
             let events = completions(&text);
-            // The nested observer performs admission only; the outer one emits.
+            // The nested wrapper observes nothing again; the outer one emits.
             assert_eq!(events.len(), 1, "{text}");
             for event in events {
                 assert_completion(event, 503, "server_error", "/work", "GET");

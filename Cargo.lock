@@ -298,6 +298,7 @@ dependencies = [
  "batter-sqlx",
  "batter-test-support",
  "chrono",
+ "futures-util",
  "runlimit-axum",
  "runlimit-core",
  "runlimit-http",
@@ -317,6 +318,7 @@ name = "batter-at-rest"
 version = "0.0.1"
 dependencies = [
  "aes-gcm",
+ "ctutils",
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
@@ -329,19 +331,25 @@ dependencies = [
 name = "batter-axum"
 version = "0.0.1"
 dependencies = [
+ "atomic-waker",
  "axum",
  "batter-core",
  "cookie",
+ "futures-util",
  "http-body",
+ "hyper",
+ "hyper-util",
  "pin-project-lite",
  "rcgen",
  "rustls",
  "serde",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http 0.7.1",
  "tracing",
+ "tracing-core",
  "tracing-subscriber",
  "url",
 ]
@@ -1025,9 +1033,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.2"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
+checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
 dependencies = [
  "cmov",
 ]
@@ -3879,13 +3887,14 @@ dependencies = [
 
 [[package]]
 name = "tokio-util"
-version = "0.7.19"
+version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "494815d09bf52b5548659851081238f0ca39ff638363907596da739561c62c52"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
