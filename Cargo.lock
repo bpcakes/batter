@@ -509,6 +509,8 @@ dependencies = [
  "postgres-test-harness",
  "sha2",
  "sqlx",
+ "sqlx-core",
+ "sqlx-postgres",
  "tokio",
  "tokio-postgres",
  "tracing",

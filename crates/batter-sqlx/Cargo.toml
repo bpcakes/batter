@@ -18,12 +18,12 @@ autoexamples = false
 workspace = true
 
 [features]
-test-support = ["dep:postgres-test-harness", "dep:batter-test-support", "dep:tokio", "dep:futures-util", "dep:tokio-postgres"]
+test-support = ["dep:postgres-test-harness", "dep:batter-test-support", "dep:tokio", "dep:tokio-postgres"]
 
 [dependencies]
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.11.0"
-futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 postgres-test-harness = { workspace = true, optional = true }
 batter-test-support = { workspace = true, optional = true }
 # The harness's own URL parser, so fixture pools read its endpoint the same way.
@@ -31,16 +31,29 @@ tokio-postgres = { version = "0.7.18", default-features = false, optional = true
 url.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 batter-core.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
+# The decision read owns a private SQLx executor. SQLx declares
+# `Executor::describe` only with its `offline` feature, and each driver's
+# executors must agree, so the trait's shape would otherwise depend on unrelated
+# crates in the build graph. The two feature-only dependencies below fix that
+# shape for sqlx-core's trait and sqlx-postgres's executor; no item of either is
+# named in source. SQLx's `macros` feature turns `offline` on for every other
+# driver selected through the sqlx crate, which the two alone would break.
+# Pin the PostgreSQL driver to the exact wire-tested 0.9.1 version so the
+# decision read's wire contract (at most one Bind-phase stale-plan reprepare,
+# zero Execute-phase resends) matches the driver actually compiled.
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
+sqlx-core = { version = "0.9.1", default-features = false, features = ["offline"] }
+sqlx-postgres = { version = "=0.9.1", default-features = false, features = ["offline"] }
 
 [dev-dependencies]
 log = "0.4"
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
-# `async-await-macro` provides `poll!` for the atomic live tests; a lone
-# `-p batter-sqlx` build must not rely on another package enabling it.
+# `async-await-macro` enables `async-await` and provides `poll!` for the atomic
+# and decision tests; a lone `-p batter-sqlx` build must not rely on another
+# package enabling it.
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await-macro"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util", "net", "io-util"] }
 sqlx = { workspace = true, features = ["tls-rustls-ring", "macros"] }
 batter-test-support.workspace = true
 
@@ -89,3 +102,6 @@ name = "profile_privileges_live"
 
 [[test]]
 name = "future_size"
+
+[[test]]
+name = "decision_read"
