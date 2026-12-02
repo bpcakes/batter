@@ -246,58 +246,44 @@ fn a_source_of_empty_frames_is_ended_at_the_idle_bound_and_yields() {
     assert!(event.contains("bytes=0"), "{event}");
 }
 
-/// Answers with an empty data frame, then data, then its end, each ready at
-/// once and without ever waking its task itself.
-struct EmptyThenData {
-    polls: u8,
-}
-
-impl HttpBody for EmptyThenData {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        self.polls += 1;
-        match self.polls {
-            1 => Poll::Ready(Some(Ok(Frame::data(Bytes::new())))),
-            2 => Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"hello"))))),
-            _ => Poll::Ready(None),
-        }
-    }
-}
-
-/// After swallowing an empty frame the body wakes its own task, so data the
-/// source has ready follows at once instead of waiting for the idle bound.
+/// A ready source never wakes the task itself. Its first empty frame gets an
+/// immediate retry, while additional empty frames let the clock advance.
 #[test]
-fn data_after_an_empty_frame_follows_at_once() {
-    let capture = Capture::new();
-    let (text, error, elapsed) = paused(&capture, async {
-        let handle = ready();
-        let app = client(
-            &handle,
-            GuardedRouter::new().route(
-                "/",
-                route(|admitted: AdmittedRequest| async move {
-                    admitted.into_streaming_response(budget(60, 5), |_scope| {
-                        Body::new(EmptyThenData { polls: 0 })
-                    })
-                }),
-            ),
-        )
-        .await;
-        let mut response = get(&app, "/").await;
-        let started = Instant::now();
-        let (text, error) = drain(response.body_mut()).await;
-        (text, error, started.elapsed())
-    });
-    assert_eq!(text, "hello");
-    assert_eq!(error, None);
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
-    let event = assert_finished(&capture, "INFO", "completed");
-    assert!(event.contains("bytes=5"), "{event}");
+fn empty_frame_retries_are_immediate_then_paced() {
+    for empty_count in [1, 4] {
+        let capture = Capture::new();
+        let (text, error, elapsed) = paused(&capture, async {
+            let handle = ready();
+            let app = client(
+                &handle,
+                GuardedRouter::new().route(
+                    "/",
+                    route(move |admitted: AdmittedRequest| async move {
+                        admitted.into_streaming_response(budget(60, 5), |_| {
+                            let frames = std::iter::repeat_n(Bytes::new(), empty_count)
+                                .chain([Bytes::from_static(b"hello")]);
+                            Body::from_stream(stream::iter(frames.map(Ok::<_, Infallible>)))
+                        })
+                    }),
+                ),
+            )
+            .await;
+            let mut response = get(&app, "/").await;
+            let started = Instant::now();
+            let (text, error) = drain(response.body_mut()).await;
+            (text, error, started.elapsed())
+        });
+        assert_eq!(text, "hello");
+        assert_eq!(error, None);
+        if empty_count == 1 {
+            assert_eq!(elapsed, Duration::ZERO);
+        } else {
+            assert!(elapsed >= Duration::from_millis(3), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        }
+        let event = assert_finished(&capture, "INFO", "completed");
+        assert!(event.contains("bytes=5"), "{event}");
+    }
 }
 
 /// The empty buffer of a swallowed frame, which reports its destruction.

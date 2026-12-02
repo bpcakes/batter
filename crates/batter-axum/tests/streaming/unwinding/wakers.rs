@@ -212,47 +212,53 @@ impl Drop for MarksItsRelease {
 /// release is seen through the task waker it holds.
 #[test]
 fn a_pending_bodys_wait_is_released_under_the_hand_over_subscriber() {
-    let requests = Capture::new();
-    // Both at TRACE, so that a timer's own tracing state, where the build
-    // has any, exists under them.
-    let handed_over = Capture::with_max_level(tracing::Level::TRACE);
-    let polling = Capture::with_max_level(tracing::Level::TRACE);
-    paused(&requests, async {
-        let handle = ready();
-        let under = handed_over.dispatch.clone();
-        let app = client(
-            &handle,
-            GuardedRouter::new().route(
-                "/",
-                route(move |admitted: AdmittedRequest| async move {
-                    tracing::dispatcher::with_default(&under, || {
-                        admitted.into_streaming_response(budget(60, 5), |_scope| {
-                            Body::new(PendingThenTrailers {
-                                polled: false,
-                                _destroyed: Marker,
-                                _panics: None,
+    for timer_fired in [false, true] {
+        let requests = Capture::new();
+        // Both at TRACE, so that a timer's own tracing state, where the build
+        // has any, exists under them.
+        let handed_over = Capture::with_max_level(tracing::Level::TRACE);
+        let polling = Capture::with_max_level(tracing::Level::TRACE);
+        paused(&requests, async {
+            let handle = ready();
+            let under = handed_over.dispatch.clone();
+            let app = client(
+                &handle,
+                GuardedRouter::new().route(
+                    "/",
+                    route(move |admitted: AdmittedRequest| async move {
+                        tracing::dispatcher::with_default(&under, || {
+                            admitted.into_streaming_response(budget(60, 5), |_scope| {
+                                Body::new(PendingThenTrailers {
+                                    polled: false,
+                                    _destroyed: Marker,
+                                    _panics: None,
+                                })
                             })
                         })
-                    })
-                }),
-            ),
-        )
-        .await;
-        let mut response = get(&app, "/").await;
-        let waker = std::task::Waker::from(Arc::new(MarksItsRelease));
-        tracing::dispatcher::with_default(&polling.dispatch, || {
-            assert!(poll_with(response.body_mut(), &waker).is_pending());
-            drop(waker);
-            drop(response);
+                    }),
+                ),
+            )
+            .await;
+            let mut response = get(&app, "/").await;
+            let waker = std::task::Waker::from(Arc::new(MarksItsRelease));
+            tracing::dispatcher::with_default(&polling.dispatch, || {
+                assert!(poll_with(response.body_mut(), &waker).is_pending());
+                drop(waker);
+            });
+            if timer_fired {
+                tokio::time::advance(std::time::Duration::from_secs(6)).await;
+                tokio::task::yield_now().await;
+            }
+            tracing::dispatcher::with_default(&polling.dispatch, || drop(response));
         });
-    });
-    let text = handed_over.text();
-    assert!(text.contains(WAKER_RELEASED), "{text}");
-    for elsewhere in [&requests, &polling] {
-        let text = elsewhere.text();
-        assert!(!text.contains(WAKER_RELEASED), "{text}");
+        let text = handed_over.text();
+        assert!(text.contains(WAKER_RELEASED), "{text}");
+        for elsewhere in [&requests, &polling] {
+            let text = elsewhere.text();
+            assert!(!text.contains(WAKER_RELEASED), "{text}");
+        }
+        assert_finished(&requests, "INFO", "dropped");
     }
-    assert_finished(&requests, "INFO", "dropped");
 }
 
 #[test]

@@ -5,10 +5,7 @@ use axum::{
     http::request::Parts,
     response::{IntoResponse, Response},
 };
-use std::{
-    mem,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-};
+use std::{mem, panic::resume_unwind};
 use tracing::dispatcher;
 
 /// Request metadata retained by a custom renderer. The last shared owner
@@ -33,15 +30,11 @@ impl Drop for RendererParts {
         // A responder clone can be the last owner on another task. A scoped
         // get_default callback can already borrow tracing's dispatcher slot.
         // If it prevents installation, still destroy each value independently.
-        let _guard = self.dispatch.upgrade().and_then(|dispatch| {
-            match catch_unwind(AssertUnwindSafe(|| dispatcher::set_default(&dispatch))) {
-                Ok(guard) => Some(guard),
-                Err(panic) => {
-                    unwind::discard_superseded(panic);
-                    None
-                }
-            }
-        });
+        let _guard = self
+            .dispatch
+            .upgrade()
+            .as_ref()
+            .and_then(unwind::teardown_dispatch);
         let mut failure = None;
         let uri = mem::take(&mut self.parts.uri);
         // The consuming conversion can release an empty path's backing

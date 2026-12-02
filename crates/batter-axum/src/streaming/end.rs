@@ -57,10 +57,22 @@ impl fmt::Display for BodyInterrupted {
 
 impl std::error::Error for BodyInterrupted {}
 
+pub(super) enum WaitingFor {
+    Source,
+    AfterEmpty,
+}
+
+enum EmptyRetry {
+    First,
+    Retried,
+    Paced(Pin<Box<Sleep>>),
+}
+
 /// The wakeups a pending body needs, allocated on its first pending poll.
 /// Both hold the waker of the task that polled last.
 pub(super) struct Wake {
     pub(super) idle_deadline: Instant,
+    empty_retry: EmptyRetry,
     pub(super) timer: Pin<Box<Sleep>>,
     pub(super) cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// The bound the timer expires at.
@@ -68,6 +80,33 @@ pub(super) struct Wake {
 }
 
 impl Wake {
+    pub(super) fn schedule(&mut self, cx: &mut std::task::Context<'_>, waiting_for: WaitingFor) {
+        if matches!(waiting_for, WaitingFor::Source) {
+            self.empty_retry = EmptyRetry::First;
+            return;
+        }
+        let deadline = self
+            .timer
+            .deadline()
+            .min(Instant::now() + std::time::Duration::from_millis(1));
+        match &mut self.empty_retry {
+            EmptyRetry::First => {
+                self.empty_retry = EmptyRetry::Retried;
+                cx.waker().wake_by_ref();
+                return;
+            }
+            EmptyRetry::Retried => {
+                self.empty_retry = EmptyRetry::Paced(Box::pin(tokio::time::sleep_until(deadline)));
+            }
+            EmptyRetry::Paced(timer) => timer.as_mut().reset(deadline),
+        }
+        if let EmptyRetry::Paced(timer) = &mut self.empty_retry
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            cx.waker().wake_by_ref();
+        }
+    }
+
     pub(super) fn new(
         idle: Instant,
         total: Instant,
@@ -75,6 +114,7 @@ impl Wake {
     ) -> Self {
         Self {
             idle_deadline: idle,
+            empty_retry: EmptyRetry::First,
             timer: Box::pin(tokio::time::sleep_until(idle.min(total))),
             cancelled: Box::pin(cancelled),
             timeout: if idle < total {

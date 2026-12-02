@@ -24,7 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use batter_core::operation::{OperationOwner, RootDeadline};
-use end::{BodyEnd, BodyInterrupted, Wake};
+use end::{BodyEnd, BodyInterrupted, WaitingFor, Wake};
 use http_body::{Frame, SizeHint};
 use std::{
     future::Future,
@@ -61,7 +61,9 @@ impl AdmittedRequest {
     ///   bounds. Once a terminal answer is accepted, the completion event and
     ///   source teardown follow.
     ///   An empty data frame is no progress: it does not restart the
-    ///   idle wait, and a final one ends the message only if destroying it
+    ///   idle wait. One empty frame schedules an immediate retry. Consecutive
+    ///   empty frames schedule a retry after one millisecond, bounded by the
+    ///   existing deadlines. A final one ends the message only if destroying it
     ///   and asking the source for its end stayed inside both bounds. Each
     ///   of these ends the body with an error at a poll: the library wakes
     ///   a poll it left pending, a holder not waiting on one meets the bound
@@ -377,7 +379,7 @@ impl AdmittedRequest {
             }
         };
         if let Err(primary) = prepared {
-            live.owner.cancel();
+            live.cancel();
             live.in_span(|| {
                 for (_, header) in parts.headers {
                     unwind::discard_after_panic(header);
@@ -480,7 +482,7 @@ impl OwnedBody {
         let BodyPhase::Live(live) = std::mem::replace(&mut self.phase, BodyPhase::Exhausted) else {
             unreachable!("body already released");
         };
-        live.owner.cancel();
+        live.cancel();
         let source = match live.source {
             Source::Streaming(source) | Source::Refused(source) => Some(source),
             Source::Building => None,
@@ -573,6 +575,11 @@ impl LiveBody {
         self.in_span(|| drop(answer));
     }
 
+    fn cancel(&self) {
+        let _guard = unwind::teardown_dispatch(&self.dispatch);
+        self.owner.cancel();
+    }
+
     fn release_admission(&self, admission: Admission, release: impl FnOnce(Admission)) {
         let request = admission.dispatch.upgrade();
         tracing::dispatcher::with_default(request.as_ref().unwrap_or(&self.dispatch), || {
@@ -581,7 +588,7 @@ impl LiveBody {
     }
 
     fn cancel_and_release_admission(&self, admission: Admission) {
-        self.owner.cancel();
+        self.cancel();
         self.release_admission(admission, unwind::discard_after_panic);
     }
 
@@ -610,7 +617,12 @@ impl LiveBody {
 
     /// Register the poller under the hand-over dispatcher, then check the
     /// bounds again since replacing a waker can run its destructor.
-    fn wait(&mut self, cx: &mut Context<'_>, idle_deadline: Instant) -> Option<BodyEnd> {
+    fn wait(
+        &mut self,
+        cx: &mut Context<'_>,
+        idle_deadline: Instant,
+        waiting_for: WaitingFor,
+    ) -> Option<BodyEnd> {
         let Self {
             dispatch,
             owner,
@@ -632,6 +644,7 @@ impl LiveBody {
             if wake.timer.as_mut().poll(cx).is_ready() {
                 return Some(wake.timeout);
             }
+            wake.schedule(cx, waiting_for);
             None
         };
         // A timer can carry tracing state of its own, as Tokio's does when

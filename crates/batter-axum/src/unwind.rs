@@ -4,6 +4,20 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub(crate) type Unwound = Box<dyn std::any::Any + Send>;
 
+/// Install the owner’s subscriber when tracing permits it. Cancellation and
+/// destruction still run if a callback already holds the dispatcher slot.
+pub(crate) fn teardown_dispatch(
+    under: &tracing::Dispatch,
+) -> Option<tracing::dispatcher::DefaultGuard> {
+    match catch_unwind(AssertUnwindSafe(|| tracing::dispatcher::set_default(under))) {
+        Ok(guard) => Some(guard),
+        Err(panic) => {
+            discard_superseded(panic);
+            None
+        }
+    }
+}
+
 /// Keep the latest unwind. Dispose of the earlier payload with its panic
 /// caught too. If that disposal creates another opaque payload, releasing it
 /// could recurse indefinitely or unwind into still-owned values. As in core

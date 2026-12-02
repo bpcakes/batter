@@ -1,7 +1,7 @@
 //! One poll of an owned body's source: the bounds around it, what each
 //! answer means for the body, and the wait a pending answer leaves.
 
-use super::{BodyEnd, OwnedBody, Source, yielded::ReadyAnswer};
+use super::{BodyEnd, OwnedBody, Source, WaitingFor, yielded::ReadyAnswer};
 use axum::body::{Bytes, HttpBody};
 use http_body::Frame;
 use std::{
@@ -71,11 +71,7 @@ impl OwnedBody {
                 if let Some(end) = live.overdue(idle_deadline) {
                     return this.interrupt(end);
                 }
-                if let Some(end) = live.wait(cx, idle_deadline) {
-                    return this.interrupt(end);
-                }
-                cx.waker().wake_by_ref();
-                match live.overdue(idle_deadline) {
+                match live.wait(cx, idle_deadline, WaitingFor::AfterEmpty) {
                     Some(end) => this.interrupt(end),
                     None => Poll::Pending,
                 }
@@ -85,7 +81,7 @@ impl OwnedBody {
                 this.commit_answer(ReadyAnswer::Failed(error), idle_deadline)
             }
             Poll::Ready(None) => this.commit_answer(ReadyAnswer::Eof, idle_deadline),
-            Poll::Pending => match live.wait(cx, idle_deadline) {
+            Poll::Pending => match live.wait(cx, idle_deadline, WaitingFor::Source) {
                 Some(end) => this.interrupt(end),
                 None => Poll::Pending,
             },
