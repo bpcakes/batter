@@ -1,73 +1,127 @@
-//! The only SQLx executor a decision statement reaches.
+//! Private one-statement wire driver for [`super::PgDecisionRead`].
 //!
-//! The read takes the query value's bind arguments before it acquires a
-//! connection. Every sealed query type then hands its inner value to this
-//! executor (`Map` applies its mapper to the rows it returns), and the executor
-//! passes the connection that value together with the taken arguments. SQLx
-//! chooses the simple query protocol only for a value without arguments, so a
-//! statement sent from here always uses Parse, Bind and Execute.
+//! `PgDecisionRead` extracts the query's owned SQL text and `PgArguments`
+//! before acquiring a connection, then runs the bound statement directly on
+//! `&mut PgConnection` without exposing or implementing [`sqlx::Executor`].
+//! Because `Bound::take_arguments` always supplies `Some(PgArguments)`, SQLx
+//! always uses the extended protocol (`Parse`, `Bind`, `Execute`), never its
+//! multi-command simple query protocol.
 //!
-//! The executor also watches the statement's response: a text with no command
-//! completes none (PostgreSQL answers with EmptyQueryResponse, which SQLx
-//! ignores), so a response that ends without a completed command ends with an
-//! error here instead of an empty result.
+//! Every response is drained through `CommandComplete` and `ReadyForQuery`
+//! before any row decoder runs:
+//! - a text with no command yields `EmptyQueryResponse` without `CommandComplete`
+//!   and fails closed with [`WireFailure::NoCommand`];
+//! - `fetch_single` tracks cardinality explicitly (`Zero`, `One`, `Multiple`)
+//!   and fails closed with [`WireFailure::MultipleRows`] when a completed
+//!   command yields more than one row.
 
-use futures_util::{
-    TryStreamExt,
-    future::BoxFuture,
-    stream::{self, BoxStream},
-};
+use super::PgDecisionDecode;
+use futures_util::TryStreamExt;
 use sqlx::{
-    Connection, Describe, Either, Execute, Executor, PgConnection, Postgres, SqlStr,
+    Connection, Either, Execute as SqlxExecute, Executor, PgConnection, Postgres, SqlStr,
     error::BoxDynError,
-    postgres::{PgArguments, PgQueryResult, PgRow, PgStatement, PgTypeInfo},
+    postgres::{PgArguments, PgQueryResult, PgRow, PgStatement},
 };
-use std::fmt;
+use std::{fmt, future::Future};
 
 pub(super) struct Prepared<'c> {
     connection: &'c mut PgConnection,
-    arguments: PgArguments,
-    completion: &'c mut Completion,
+}
+
+pub(super) enum WireFailure {
+    NoCommand,
+    MultipleRows,
+    Sqlx(sqlx::Error),
+}
+
+enum Completion {
+    AwaitingCommand,
+    CommandComplete,
+}
+
+enum SingleRow {
+    Zero,
+    One(PgRow),
+    Multiple,
 }
 
 impl<'c> Prepared<'c> {
-    pub(super) fn new(
-        connection: &'c mut PgConnection,
-        arguments: PgArguments,
-        completion: &'c mut Completion,
-    ) -> Option<Self> {
+    pub(super) fn new(connection: &'c mut PgConnection) -> Option<Self> {
         // Mandatory profile verification just executed a persistent query on this
         // physical connection. An entry proves its cache is enabled, including
         // when the pool's current connect options differ from this checkout's.
-        (connection.cached_statements_size() > 0).then_some(Self {
-            connection,
-            arguments,
-            completion,
-        })
+        (connection.cached_statements_size() > 0).then_some(Self { connection })
     }
 
-    /// The sole consumer of the driver stream. Its accumulator is private until
-    /// CommandComplete and a successful end of stream (ReadyForQuery). Only
-    /// adapter-owned retention runs here, never a caller's mapper or decoder.
-    async fn collect<'q, E, T>(
+    pub(super) async fn fetch_single(
         self,
-        query: E,
+        sql: SqlStr,
+        arguments: PgArguments,
+    ) -> Result<Option<PgRow>, WireFailure> {
+        let cardinality = self
+            .collect(sql, arguments, SingleRow::Zero, |state, step| {
+                if let Either::Right(row) = step {
+                    *state = match std::mem::replace(state, SingleRow::Multiple) {
+                        SingleRow::Zero => SingleRow::One(row),
+                        SingleRow::One(_) | SingleRow::Multiple => SingleRow::Multiple,
+                    };
+                }
+            })
+            .await?;
+        match cardinality {
+            SingleRow::Zero => Ok(None),
+            SingleRow::One(row) => Ok(Some(row)),
+            SingleRow::Multiple => Err(WireFailure::MultipleRows),
+        }
+    }
+
+    pub(super) async fn fetch_all(
+        self,
+        sql: SqlStr,
+        arguments: PgArguments,
+    ) -> Result<Vec<PgRow>, WireFailure> {
+        self.collect(sql, arguments, Vec::new(), |rows, step| {
+            if let Either::Right(row) = step {
+                rows.push(row);
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn execute(
+        self,
+        sql: SqlStr,
+        arguments: PgArguments,
+    ) -> Result<PgQueryResult, WireFailure> {
+        self.collect(sql, arguments, PgQueryResult::default(), |total, step| {
+            if let Either::Left(result) = step {
+                total.extend([result]);
+            }
+        })
+        .await
+    }
+
+    /// Drain the driver stream through `CommandComplete` and `ReadyForQuery`
+    /// before releasing accumulated output to any caller row decoder.
+    async fn collect<T>(
+        self,
+        sql: SqlStr,
+        arguments: PgArguments,
         mut output: T,
         mut retain: impl FnMut(&mut T, Either<PgQueryResult, PgRow>),
-    ) -> Result<T, sqlx::Error>
-    where
-        E: 'q + Execute<'q, Postgres>,
-    {
-        let mut response = self
-            .connection
-            .fetch_many(Bound::new(query, self.arguments));
-        while let Some(step) = response.try_next().await? {
+    ) -> Result<T, WireFailure> {
+        let mut completion = Completion::AwaitingCommand;
+        let mut response = self.connection.fetch_many(Bound::new(sql, arguments));
+        while let Some(step) = response.try_next().await.map_err(WireFailure::Sqlx)? {
             if step.is_left() {
-                *self.completion = Completion::CommandComplete;
+                completion = Completion::CommandComplete;
             }
             retain(&mut output, step);
         }
-        self.completion.finish(output)
+        match completion {
+            Completion::CommandComplete => Ok(output),
+            Completion::AwaitingCommand => Err(WireFailure::NoCommand),
+        }
     }
 }
 
@@ -77,131 +131,32 @@ impl fmt::Debug for Prepared<'_> {
     }
 }
 
-/// A CommandComplete can still be followed by a database or transport error.
-pub(super) enum Completion {
-    AwaitingCommand,
-    CommandComplete,
-    NoCommand,
-}
-
-impl Completion {
-    // Called only at a successful end of stream.
-    fn finish<T>(&mut self, output: T) -> Result<T, sqlx::Error> {
-        match self {
-            Self::CommandComplete => Ok(output),
-            Self::AwaitingCommand | Self::NoCommand => {
-                *self = Self::NoCommand;
-                Err(sqlx::Error::Protocol(
-                    "the decision statement completed no command".into(),
-                ))
-            }
-        }
-    }
-}
-
-impl<'c> Executor<'c> for Prepared<'c> {
-    type Database = Postgres;
-
-    fn fetch_many<'e, 'q: 'e, E>(
-        self,
-        query: E,
-    ) -> BoxStream<'e, Result<Either<PgQueryResult, PgRow>, sqlx::Error>>
-    where
-        'c: 'e,
-        E: 'q + Execute<'q, Postgres>,
-    {
-        let acknowledged = self.collect(query, Vec::new(), Vec::push);
-        Box::pin(
-            stream::once(acknowledged)
-                .map_ok(|steps| stream::iter(steps.into_iter().map(Ok)))
-                .try_flatten(),
-        )
-    }
-
-    fn fetch_optional<'e, 'q: 'e, E>(
-        self,
-        query: E,
-    ) -> BoxFuture<'e, Result<Option<PgRow>, sqlx::Error>>
-    where
-        'c: 'e,
-        E: 'q + Execute<'q, Postgres>,
-    {
-        Box::pin(self.collect(query, None, |first, step| {
-            if let Either::Right(row) = step {
-                first.get_or_insert(row);
-            }
-        }))
-    }
-
-    fn execute<'e, 'q: 'e, E>(self, query: E) -> BoxFuture<'e, Result<PgQueryResult, sqlx::Error>>
-    where
-        'c: 'e,
-        E: 'q + Execute<'q, Postgres>,
-    {
-        Box::pin(
-            self.collect(query, PgQueryResult::default(), |total, step| {
-                if let Either::Left(result) = step {
-                    total.extend([result]);
-                }
-            }),
-        )
-    }
-
-    // The sealed query types never prepare or describe through their executor.
-    // Refusing keeps every statement on the bound path above.
-    fn prepare_with<'e>(
-        self,
-        _: SqlStr,
-        _: &'e [PgTypeInfo],
-    ) -> BoxFuture<'e, Result<PgStatement, sqlx::Error>>
-    where
-        'c: 'e,
-    {
-        Box::pin(std::future::ready(Err(unbound())))
-    }
-
-    fn describe<'e>(self, _: SqlStr) -> BoxFuture<'e, Result<Describe<Postgres>, sqlx::Error>>
-    where
-        'c: 'e,
-    {
-        Box::pin(std::future::ready(Err(unbound())))
-    }
-}
-
-fn unbound() -> sqlx::Error {
-    sqlx::Error::InvalidArgument("a decision read runs only its own bound statement".into())
-}
-
-/// The value SQLx receives: the query's own SQL, with the arguments the read
-/// took before acquisition.
-struct Bound<E> {
-    query: E,
+/// Owned SQL text and OID-bound parameters handed once to `PgConnection`.
+struct Bound {
+    sql: SqlStr,
     supply: Supply,
 }
 
-/// Whether the taken arguments have been handed to SQLx yet.
 enum Supply {
     Pending(PgArguments),
     Supplied,
 }
 
-impl<E> Bound<E> {
-    fn new(query: E, arguments: PgArguments) -> Self {
+impl Bound {
+    fn new(sql: SqlStr, arguments: PgArguments) -> Self {
         Self {
-            query,
+            sql,
             supply: Supply::Pending(arguments),
         }
     }
 }
 
-impl<'q, E: Execute<'q, Postgres>> Execute<'q, Postgres> for Bound<E> {
+impl SqlxExecute<'static, Postgres> for Bound {
     fn sql(self) -> SqlStr {
-        self.query.sql()
+        self.sql
     }
 
-    // Never the value's own prepared statement: its metadata came from another
-    // connection, where the same text can name columns in another order. Without
-    // it SQLx describes the statement on the decision connection.
+    // Always describe on the decision connection itself.
     fn statement(&self) -> Option<&PgStatement> {
         None
     }
@@ -209,17 +164,108 @@ impl<'q, E: Execute<'q, Postgres>> Execute<'q, Postgres> for Bound<E> {
     fn take_arguments(&mut self) -> Result<Option<PgArguments>, BoxDynError> {
         match std::mem::replace(&mut self.supply, Supply::Supplied) {
             Supply::Pending(arguments) => Ok(Some(arguments)),
-            // Never `None`, which would select the simple query protocol.
+            // Never `None`, which would select SQLx's simple query protocol.
             Supply::Supplied => Err("decision arguments were already supplied".into()),
         }
     }
 
-    // Always a named statement. Between Parse and Bind SQLx runs simple-query
-    // lookups for the described types it has not cached (by OID) and for
-    // uncached types declared by name nested in composite or array arguments,
-    // which it checks on every execution. A simple query destroys the unnamed
-    // statement; a named one ends with the retired session.
+    // Always prepare a named statement. Between Parse and Bind SQLx resolves
+    // any uncached described result or parameter OIDs via simple-query catalog
+    // lookups, which destroy an unnamed statement; the named statement ends
+    // with the retired session.
     fn persistent(&self) -> bool {
         true
+    }
+}
+
+pub(super) trait Mode<D>: Send {
+    type Wire: Send;
+    type Output: Send;
+
+    fn run<'c>(
+        prepared: Prepared<'c>,
+        sql: SqlStr,
+        arguments: PgArguments,
+    ) -> impl Future<Output = Result<Self::Wire, WireFailure>> + Send + 'c;
+
+    fn decode(decode: D, wire: Self::Wire) -> Result<Self::Output, sqlx::Error>;
+}
+
+pub(super) struct FetchOne;
+pub(super) struct FetchOptional;
+pub(super) struct FetchAll;
+pub(super) struct Execute;
+
+impl<D: PgDecisionDecode> Mode<D> for FetchOne {
+    type Wire = Option<PgRow>;
+    type Output = D::Output;
+
+    fn run<'c>(
+        prepared: Prepared<'c>,
+        sql: SqlStr,
+        arguments: PgArguments,
+    ) -> impl Future<Output = Result<Option<PgRow>, WireFailure>> + Send + 'c {
+        prepared.fetch_single(sql, arguments)
+    }
+
+    fn decode(mut decode: D, wire: Option<PgRow>) -> Result<D::Output, sqlx::Error> {
+        match wire {
+            Some(row) => decode.decode_row(row),
+            None => Err(sqlx::Error::RowNotFound),
+        }
+    }
+}
+
+impl<D: PgDecisionDecode> Mode<D> for FetchOptional {
+    type Wire = Option<PgRow>;
+    type Output = Option<D::Output>;
+
+    fn run<'c>(
+        prepared: Prepared<'c>,
+        sql: SqlStr,
+        arguments: PgArguments,
+    ) -> impl Future<Output = Result<Option<PgRow>, WireFailure>> + Send + 'c {
+        prepared.fetch_single(sql, arguments)
+    }
+
+    fn decode(mut decode: D, wire: Option<PgRow>) -> Result<Option<D::Output>, sqlx::Error> {
+        match wire {
+            Some(row) => decode.decode_row(row).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+impl<D: PgDecisionDecode> Mode<D> for FetchAll {
+    type Wire = Vec<PgRow>;
+    type Output = Vec<D::Output>;
+
+    fn run<'c>(
+        prepared: Prepared<'c>,
+        sql: SqlStr,
+        arguments: PgArguments,
+    ) -> impl Future<Output = Result<Vec<PgRow>, WireFailure>> + Send + 'c {
+        prepared.fetch_all(sql, arguments)
+    }
+
+    fn decode(mut decode: D, wire: Vec<PgRow>) -> Result<Vec<D::Output>, sqlx::Error> {
+        wire.into_iter().map(|row| decode.decode_row(row)).collect()
+    }
+}
+
+impl Mode<()> for Execute {
+    type Wire = PgQueryResult;
+    type Output = PgQueryResult;
+
+    fn run<'c>(
+        prepared: Prepared<'c>,
+        sql: SqlStr,
+        arguments: PgArguments,
+    ) -> impl Future<Output = Result<PgQueryResult, WireFailure>> + Send + 'c {
+        prepared.execute(sql, arguments)
+    }
+
+    fn decode((): (), wire: PgQueryResult) -> Result<PgQueryResult, sqlx::Error> {
+        Ok(wire)
     }
 }

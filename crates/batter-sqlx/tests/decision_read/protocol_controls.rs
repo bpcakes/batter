@@ -92,13 +92,13 @@ fn named_parse_preserves_an_occupied_statement_and_unnamed_parse_replaces_it() {
 
 #[tokio::test]
 async fn decision_read_resupplies_the_parameter_required_by_its_sql() {
-    use crate::{OperationOwner, Peer, PgDecisionError, read};
+    use crate::{OperationOwner, Peer, PgDecisionError, PgDecisionQuery, read};
     use std::time::Duration;
     let peer = Peer::start(Script::Row(42)).await;
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let decide = || read(&database, owner.context());
-    let query = || sqlx::query_scalar::<_, i64>(PARAMETERIZED);
+    let query = || PgDecisionQuery::scalar::<i64>(PARAMETERIZED);
     assert_eq!(decide().fetch_one(query().bind(42_i64)).await.unwrap(), 42);
     let transcript = peer.ended(0).await;
     assert_eq!(transcript.end, crate::End::BoundaryEof);
@@ -129,6 +129,69 @@ async fn decision_read_resupplies_the_parameter_required_by_its_sql() {
             .as_deref(),
         Some("08P01")
     );
+}
+
+#[tokio::test]
+async fn parameter_count_overflow_reports_arguments_without_connecting() {
+    use crate::{OperationOwner, Peer, PgDecisionError, PgDecisionQuery, read};
+    use std::time::Duration;
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let overflow = (0..=usize::from(u16::MAX))
+        .fold(PgDecisionQuery::scalar::<i64>(PARAMETERIZED), |query, _| {
+            query.bind(1_i16)
+        });
+    let error = read(&database, owner.context())
+        .fetch_one(overflow)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, PgDecisionError::Arguments(failure)
+            if matches!(failure.native(), sqlx::Error::Encode(_))),
+        "{error:?}"
+    );
+    assert_eq!(peer.accepted(), 0, "never connects when arguments overflow");
+    assert_eq!(database.pool().size(), 0);
+    database.pool().close().await;
+}
+
+#[tokio::test]
+async fn checked_constructors_outlive_temporary_sql_strings_when_executed() {
+    use crate::{OperationOwner, Peer, PgDecisionQuery, read};
+    use batter_sqlx::{PgDecisionColumn, PgDecisionScalar};
+    use std::time::Duration;
+
+    fn make_scalar() -> PgDecisionQuery<PgDecisionScalar<i64>> {
+        let local = String::from(PARAMETERIZED);
+        PgDecisionQuery::scalar::<i64>(sqlx::AssertSqlSafe(local.as_str())).bind(42_i64)
+    }
+
+    fn make_column() -> PgDecisionQuery<PgDecisionColumn<i64>> {
+        let local = String::from(PARAMETERIZED);
+        PgDecisionQuery::column::<i64>(sqlx::AssertSqlSafe(local.as_str()), "value").bind(42_i64)
+    }
+
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let scalar = make_scalar();
+    let column = make_column();
+    assert_eq!(
+        read(&database, owner.context())
+            .fetch_one(scalar)
+            .await
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        read(&database, owner.context())
+            .fetch_one(column)
+            .await
+            .unwrap(),
+        42
+    );
+    database.pool().close().await;
 }
 
 #[test]

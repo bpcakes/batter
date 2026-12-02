@@ -40,6 +40,9 @@ pub enum Script {
     /// As `RowThenCommit`, but the released replies end with SQLSTATE 23503 at
     /// commit, as a deferred constraint does.
     RowThenDeferredError(i64),
+    /// Write two decision rows at once, then hold CommandComplete and a
+    /// deferred SQLSTATE 23503 commit error until the test releases them.
+    RowsThenDeferredError(i64, i64),
     /// Answer the decision as a text with no command: NoData at Describe and
     /// EmptyQueryResponse at Execute.
     Empty,
