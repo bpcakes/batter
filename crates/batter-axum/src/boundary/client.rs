@@ -27,9 +27,10 @@ use {
 ///
 /// The client accepts only an arrival-shaped request: one whose extensions
 /// carry no Axum routing record, none of Batter's own private request
-/// records and no interruption responder of request admission. A request built from a whole extension map that a router already
-/// dispatched, and a live request that another Axum router forwards into the
-/// client, are refused before the boundary runs, with a response carrying
+/// records and no interruption responder of request admission. A request
+/// built from a whole extension map that a router already dispatched, and a
+/// live request that another Axum router forwards into the client, are
+/// refused before the boundary runs, with a response carrying
 /// [`InProcessRefusal`]; see [`InProcessClient::request`] for the records,
 /// the outcome and the migration.
 ///
@@ -145,8 +146,9 @@ impl InProcessClient {
     ///
     /// Every call reuses the router prepared at construction. Application
     /// extensions the caller inserts are kept, while a request carrying an
-    /// Axum routing record or one of Batter's own private request records is
-    /// refused, as described below.
+    /// Axum routing record, one of Batter's own private request records or
+    /// request admission's interruption responder is refused, as described
+    /// below.
     ///
     /// # Accepted requests
     ///
@@ -192,13 +194,13 @@ impl InProcessClient {
     /// behind it, before a rendered probe, the fallback renderer or one of
     /// admission's own renderers can receive the earlier request's context.
     ///
-    /// The adapter's public values that a caller can build are not among
-    /// them. A copied
-    /// [`CorrelationId`](crate::CorrelationId) is not refused, and the
-    /// boundary generates its own identity. Nor is an `OperationContext`
-    /// inserted on its own: an admitted route gets a fresh context in its
-    /// place, and a rendered probe or the fallback renderer, which run
-    /// outside admission, see the one the caller chose.
+    /// Other public Batter values are not refused. A copied
+    /// [`CorrelationId`](crate::CorrelationId) is accepted, and the boundary
+    /// generates its own identity in its place. An `OperationContext` inserted
+    /// on its own is accepted too, because a caller can build one: an admitted
+    /// route gets a fresh context in its place, while a rendered probe, the
+    /// fallback renderer and admission's own renderers see the one the caller
+    /// chose.
     ///
     /// Application extensions, such as a chosen
     /// [`ConnectInfo`](axum::extract::ConnectInfo) or an application's own

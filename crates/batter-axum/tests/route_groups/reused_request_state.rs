@@ -1,6 +1,7 @@
-//! Batter's own request records, and a live request another router already
-//! dispatched, are refused at client entry like a reused routing map. Public
-//! values copied from an earlier request are accepted.
+//! Batter's own private request records, and a live request another router
+//! already dispatched, are refused at client entry like a reused routing map.
+//! A copied `CorrelationId` is accepted and replaced; request admission's
+//! public values are covered in `reused_admission_values.rs`.
 
 use super::{
     reused_routing::{Fixture, Label, assert_refusal, get_request, raw_params, reusing},
