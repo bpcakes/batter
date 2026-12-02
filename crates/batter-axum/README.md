@@ -5,11 +5,12 @@ also exposed as `batter::axum`.
 
 ## Capabilities
 
-- **Sealed boundary assembly (`HttpBoundary`, `GuardedRouter`, `RouteGroup`)**:
+- **Sealed boundary assembly (`HttpBoundary`, `ProbeBoundary`, `GuardedRouter`, `RouteGroup`)**:
   composes non-overlapping route groups with per-group response-construction
   budgets and browser credential policies, admission-exempt liveness/readiness
   probes (with optional application body renderers that cannot override probe
-  status), and optional metadata-only unmatched-path fallbacks into
+  status), and optional metadata-only unmatched-path fallbacks — or a
+  probes-only surface without admission via `ProbeBoundary` — into
   `AssembledHttp`, consumed only by supervisor registration or `InProcessClient`.
 - **Admitted request authority (`AdmittedRequest`)**: extracts the admitted
   `OperationContext`, generated `CorrelationId`, and `RequestInterruptionResponder`

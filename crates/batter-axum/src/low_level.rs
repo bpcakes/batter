@@ -1,7 +1,8 @@
 //! Deliberately caller-ordered HTTP composition.
 //!
-//! [`HttpBoundary`](crate::HttpBoundary) is the canonical path: it owns the
-//! layer order, keeps probes outside admission and consumes into protected
+//! [`HttpBoundary`](crate::HttpBoundary) and
+//! [`ProbeBoundary`](crate::ProbeBoundary) are the canonical paths: they own
+//! the layer order, keep probes outside admission and consume into protected
 //! serving or an opaque [`InProcessClient`](crate::InProcessClient). The
 //! helpers in this module are the low-level escape hatch for compositions that
 //! boundary cannot express. They are not equivalent to the protected path: each

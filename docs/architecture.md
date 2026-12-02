@@ -106,10 +106,10 @@ last so drain always overrides earlier reads.
 
 ## Adapter boundaries
 
-- **Inbound HTTP (`batter-axum`)**: `HttpBoundary` seals route-inventory
-  validation, per-group deadlines and browser credential gates, probe status
-  enforcement outside admission, and fallback exclusivity into `AssembledHttp`,
-  consumed only by supervisor registration or `InProcessClient`
+- **Inbound HTTP (`batter-axum`)**: `HttpBoundary` and `ProbeBoundary` seal
+  route-inventory validation, per-group deadlines and browser credential gates,
+  probe status enforcement outside admission, and fallback exclusivity into
+  `AssembledHttp`, consumed only by supervisor registration or `InProcessClient`
   ([ADR-008](adr/008-http-transport-ownership.md), [ADR-009](adr/009-http-lifetime-observations.md)).
 - **PostgreSQL (`batter-sqlx`)**: `pool_in` registers pool closure before
   returning `PgProfiledPool` with mandatory four-timeout `PgSessionProfile`s.
