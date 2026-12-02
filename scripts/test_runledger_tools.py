@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from package import source_files
 from check_runledger_workspace import validate_readme
 from check_runledger_consumer import ROUND_TRIP, require_round_trip, selected_cargo
 from refresh_runledger_sqlx import (environment_bytes, refuse_sqlx_config, cargo_compiler_endpoint, migrations_current, parse_database_url,
@@ -435,7 +436,13 @@ class RefreshTests(unittest.TestCase):
             config.write_text('[build]\ntarget-dir = "local target"\n')
             self.assertEqual(refresh_build_root(root), root.resolve() / 'local target/runledger-prepare/target')
             config.write_text('[build]\ntarget-dir = "final"\nbuild-dir = "intermediate"\n')
-            self.assertEqual(refresh_build_root(root), root.resolve() / 'intermediate/runledger-prepare/target')
+            build = refresh_build_root(root)
+            self.assertEqual(build, root.resolve() / 'intermediate/runledger-prepare/target')
+            for phase in ('prepare', 'offline'):
+                artifact = build / phase / '.fingerprint/query.json'
+                artifact.parent.mkdir(parents=True)
+                artifact.write_text('{}')
+            self.assertFalse(any('runledger-prepare' in path.parts for path in source_files(root)))
 
     @unittest.skipUnless(shutil.which('cargo'), 'requires cargo')
     def test_probe_selects_a_workspace_outside_configured_temp_parents(self):
@@ -525,6 +532,10 @@ class RefreshTests(unittest.TestCase):
             expected_cache = root / '.sqlx'
 
             def check(*, offline_dir=None, extra_env=None):
+                # The guard checks the invocation that compiles each package.
+                # Make each case compile even if Cargo cached an earlier check.
+                for package in packages:
+                    (root / package / 'src/lib.rs').touch()
                 with guard_preparation(compiler, url, packages, target, offline_dir=offline_dir) as (launcher, config):
                     self.assertEqual(launcher.parent.parent, target.parent)
                     self.assertFalse(launcher.is_relative_to(target))
@@ -557,6 +568,10 @@ class RefreshTests(unittest.TestCase):
             offline_target.mkdir()
 
             def check_offline(extra_env=None):
+                # The guard checks the invocation that compiles each package.
+                # Make each case compile even if Cargo cached an earlier check.
+                for package in packages:
+                    (root / package / 'src/lib.rs').touch()
                 with guard_offline_verification(compiler, packages, offline_target) as (launcher, cfg):
                     env = {k: v for k, v in os.environ.items() if k not in ('DATABASE_URL', 'SQLX_OFFLINE_DIR')}
                     env.update(RUSTC=str(launcher), SQLX_OFFLINE='true', CARGO_TARGET_DIR=str(offline_target))
@@ -674,7 +689,8 @@ class RefreshTests(unittest.TestCase):
             self.assertEqual(len(seen_check), 1)
             args, root_cache_present, candidate = seen_check[0]
             self.assertEqual(seen_prepare_offline_dir, [candidate / '.sqlx'])
-            guard_offline.assert_called_once()
+            guard_offline.assert_called_once_with('/test/rustc', ('runledger-postgres', 'runledger-runtime'),
+                                                  self.build / 'offline')
             self.assertFalse(root_cache_present)
             self.assertEqual(args[:6], ['env', '-u', 'DATABASE_URL', '-u', 'SQLX_OFFLINE_DIR', 'SQLX_OFFLINE=true'])
             self.assertIn('RUSTC=rustc-off', args)
@@ -738,9 +754,12 @@ class RefreshTests(unittest.TestCase):
                         refresh(root)
                     self.assertEqual(command.call_count, 2)
 
+
+
+class LiveRefreshTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('RUNLEDGER_REFRESH_LIVE') == '1',
                          'set RUNLEDGER_REFRESH_LIVE=1 with Docker, psql and SQLx CLI 0.9.1')
-    def test_database_ahead_of_checkout_is_rejected_before_preparation(self):
+    def test_live_refresh_prepares_caches_and_refuses_ahead_database(self):
         root = Path(__file__).resolve().parent.parent
         container = run(['docker', 'run', '-d', '--rm', '-e', 'POSTGRES_PASSWORD=fixture',
                          '-p', '127.0.0.1::5432', 'postgres:18'], root).strip()
@@ -752,8 +771,11 @@ class RefreshTests(unittest.TestCase):
                     self.fail('owned PostgreSQL fixture did not become ready')
                 time.sleep(0.25)
             port = run(['docker', 'port', container, '5432/tcp'], root).strip().rsplit(':', 1)[1]
-            with tempfile.TemporaryDirectory() as directory, \
-                 patch.dict(os.environ, DATABASE_URL=f'postgresql://postgres:fixture@127.0.0.1:{port}/postgres'):
+            volume = refresh_build_root(root)
+            rustc = run(['rustup', 'which', 'rustc'], root).strip()
+            with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory(dir=volume) as build, \
+                 patch.dict(os.environ, DATABASE_URL=f'postgresql://postgres:fixture@127.0.0.1:{port}/postgres',
+                            CARGO_BUILD_BUILD_DIR=build, RUSTC=rustc, CARGO_BUILD_RUSTC='/unused/fallback-rustc'):
                 # The setup commands below are SQLx CLI too; no PG* setting may
                 # send them elsewhere than the owned container.
                 for key in [key for key in os.environ if key.startswith('PG')]:
@@ -761,6 +783,17 @@ class RefreshTests(unittest.TestCase):
                 source = Path(directory)
                 migrations = source / 'runledger/migrations'
                 shutil.copytree(root / 'runledger/migrations', migrations)
+                run(['cargo', 'sqlx', 'migrate', 'run', '--no-dotenv', '--source', str(migrations)], source)
+                checkout = copy_source(root, source / 'checkout')
+                native = checkout / 'runledger'
+                entry = next((native / '.sqlx').glob('query-*.json')).name
+                copies = [native / package / '.sqlx' / entry for package in ('', 'runledger-postgres', 'runledger-runtime')]
+                expected = copies[0].read_bytes()
+                for path in copies:
+                    path.unlink()
+                refresh(checkout)
+                for path in copies:
+                    self.assertEqual(path.read_bytes(), expected)
                 extra = migrations / '999999999999_review_fixture.up.sql'
                 extra.write_text('SELECT 1;')
                 run(['cargo', 'sqlx', 'migrate', 'run', '--no-dotenv', '--source', str(migrations)], source)
@@ -781,7 +814,7 @@ class RefreshTests(unittest.TestCase):
                                 DATABASE_URL=f'postgresql://postgres:@127.0.0.1:{port}/postgres'), \
                      patch('refresh_runledger_sqlx.copy_source') as prepare_copy:
                     with self.assertRaisesRegex(ValueError, 'inventory must exactly match'):
-                        refresh(source)
+                        refresh(checkout)
                     prepare_copy.assert_not_called()
         finally:
             run(['docker', 'rm', '-f', '-v', container], root)

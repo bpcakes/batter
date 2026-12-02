@@ -163,7 +163,7 @@ class ExplicitDatabaseUrl(unittest.TestCase):
                 listener.listen()
                 listener.setblocking(False)
                 url = f"postgres://probe@127.0.0.1:{listener.getsockname()[1]}/probe"
-                with subprocess.Popen([self.programs[name]], env=self.environment(url, PGPASSFILE=str(fifo)),
+                with subprocess.Popen([self.programs[name]], env=self.environment(url, PGPASSFILE=str(fifo), HOME=directory),
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                     try:
                         end = time.monotonic() + 10
@@ -175,9 +175,13 @@ class ExplicitDatabaseUrl(unittest.TestCase):
                                 if error.errno != errno.ENXIO or child.poll() is not None or time.monotonic() >= end:
                                     raise
                                 time.sleep(0.02)
-                        with os.fdopen(writer, "wb") as password:
-                            time.sleep(budget + 0.3)
-                            password.write(b"*:*:*:*:test\n")
+                        with os.fdopen(writer, "wb"):
+                            if name == "verification":
+                                # This synchronous example checks its budget as soon as I/O returns.
+                                time.sleep(budget + 0.3)
+                            else:
+                                # Both runtime owners must finish with the reader still blocked.
+                                child.communicate(timeout=budget + 3)
                         child.communicate(timeout=10)
                         self.assertNotEqual(child.returncode, 0, name)
                         with self.assertRaises(BlockingIOError, msg=name):
@@ -201,7 +205,7 @@ class ExplicitDatabaseUrl(unittest.TestCase):
             listener.setblocking(False)
             url = f"postgres://probe@127.0.0.1:{listener.getsockname()[1]}/probe"
             with subprocess.Popen([self.programs["owned_pool"]],
-                                  env=self.environment(url, PGPASSFILE=str(fifo)),
+                                  env=self.environment(url, PGPASSFILE=str(fifo), HOME=directory),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                 try:
                     end = time.monotonic() + 10
@@ -213,15 +217,13 @@ class ExplicitDatabaseUrl(unittest.TestCase):
                             if error.errno != errno.ENXIO or child.poll() is not None or time.monotonic() >= end:
                                 raise
                             time.sleep(0.02)
-                    with os.fdopen(writer, "wb") as password:
+                    with os.fdopen(writer, "wb"):
                         child.send_signal(signal.SIGTERM)
-                        # Let the command's signal driver cancel the operation while
-                        # the blocking passfile reader is still stalled, then release
-                        # the reader well before the 5-second command budget expires.
-                        time.sleep(0.25)
-                        password.write(b"*:*:*:*:test\n")
-                    child.communicate(timeout=10)
-                    self.assertNotEqual(child.returncode, 0)
+                        # Exit before the five-second command deadline while the
+                        # credential read is still blocked inside the kernel.
+                        stdout, _ = child.communicate(timeout=3)
+                        self.assertEqual(child.returncode, 1)
+                        self.assertIn(b"cleanup succeeded: true", stdout)
                     with self.assertRaises(BlockingIOError):
                         listener.accept()
                 finally:

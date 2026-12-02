@@ -61,10 +61,20 @@ impl Error for ExampleError {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<ExitCode, BoxError> {
+fn main() -> Result<ExitCode, BoxError> {
     // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // Command finalizers have settled. A blocking password-file read can last
+    // until the process exits, so runtime destruction must not wait for it.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> Result<ExitCode, BoxError> {
     let Some(database_url) = std::env::var_os("DATABASE_URL") else {
         eprintln!("DATABASE_URL is required");
         return Ok(ExitCode::FAILURE);
@@ -82,7 +92,7 @@ async fn main() -> Result<ExitCode, BoxError> {
             // Keep synchronous .pgpass I/O off the command's single-threaded
             // Tokio runtime so the SIGINT/SIGTERM driver stays responsive.
             let lookup_context = scope.context().clone();
-            let lookup_url = database_url.clone();
+            let lookup_url = database_url;
             let connect_options = tokio::task::spawn_blocking(move || {
                 batter::sqlx::low_level::explicit_connect_options_in(&lookup_context, &lookup_url)
             })

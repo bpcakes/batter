@@ -163,6 +163,7 @@ impl Peer {
     pub fn database(&self) -> PgProfiledPool {
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
+            .hostaddr(self.address.ip())
             .port(self.address.port())
             .username(LOGIN)
             .database(LOGIN)

@@ -127,7 +127,7 @@ async fn failed_teardown_releases_permit_without_spawning_duplicate_drop() {
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local listener");
     listener.set_nonblocking(true).expect("nonblocking");
-    let port = listener.local_addr().expect("listener address").port();
+    let address = listener.local_addr().expect("listener address");
     let connections = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
     let (counter, stop) = (Arc::clone(&connections), Arc::clone(&done));
@@ -150,13 +150,14 @@ async fn failed_teardown_releases_permit_without_spawning_duplicate_drop() {
     let permit = permits.clone().acquire_owned().await.expect("permit");
     let admin = PgConnectOptions::new_without_pgpass()
         .host("127.0.0.1")
-        .port(port)
+        .hostaddr(address.ip())
+        .port(address.port())
         .username("runledger")
         .database("postgres")
         .ssl_mode(sqlx::postgres::PgSslMode::Disable);
     let database = EphemeralDatabase {
         name: DatabaseName::generate("failed_teardown"),
-        url: format!("postgres://runledger@127.0.0.1:{port}/failed_teardown?sslmode=disable"),
+        url: format!("postgres://runledger@{address}/failed_teardown?sslmode=disable"),
         cleanup: DatabaseCleanup::Armed {
             admin: Arc::new(admin),
             permit,

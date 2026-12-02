@@ -5,7 +5,9 @@ use std::time::Duration;
 use url::Url;
 
 pub(super) fn admin_url() -> Result<Url, BoxError> {
-    Ok(Url::parse(&std::env::var(POSTGRES_TEST_ADMIN_URL_ENV)?)?)
+    let value = std::env::var(POSTGRES_TEST_ADMIN_URL_ENV)
+        .map_err(|_| "POSTGRES_TEST_ADMIN_URL must be set and valid Unicode")?;
+    Ok(Url::parse(&value)?)
 }
 
 pub(super) async fn with_project<F>(

@@ -5,15 +5,13 @@
 //! that call in `tracing::dispatcher::with_default` fails in both `log` bridge
 //! modes: `tracing/log-always` still forwards those warnings to `log`, while
 //! ordinary `tracing/log` permanently marks a dispatcher as set process-wide
-//! and suppresses unrelated caller events afterward. Parsing recognized SQLx
-//! settings and `.pgpass` directly suppresses sensitive diagnostics at their
-//! source without touching the process's tracing dispatcher.
+//! and suppresses unrelated caller events afterward. Filter unrecognized keys
+//! before native URL parsing and read the passfile without logging its contents.
 
 use std::{
     borrow::Cow,
     fs::File,
     io::{BufRead, BufReader},
-    net::IpAddr,
     path::PathBuf,
 };
 
@@ -40,149 +38,45 @@ pub(super) fn parse(raw: &str) -> Result<PgConnectOptions, sqlx::Error> {
     if !url.has_authority() || !Postgres::URL_SCHEMES.contains(&url.scheme()) {
         return Err(invalid());
     }
-    let mut parsed = parse_url_without_pgpass(&url)?;
-    if parsed.options.get_database().is_none_or(str::is_empty)
+    // SQLx applies pgpass at the end of URL parsing. An explicit empty password
+    // skips that lookup and is the same value SQLx sends for missing credentials.
+    // Keep SQLx in charge of all accepted URL values, including raw startup options.
+    let use_passfile = url.password().is_none()
+        && !url.query_pairs().any(|(key, _)| key == "password")
+        && crate::environment::variable_os(b"PGPASSWORD")
+            .and_then(|v| v.into_string().ok())
+            .is_none();
+    let mut cleaned = url.clone();
+    {
+        let mut query = cleaned.query_pairs_mut();
+        query.clear();
+        query.extend_pairs(
+            url.query_pairs()
+                .filter(|(key, _)| is_recognized_query_key(key)),
+        );
+        if use_passfile {
+            query.append_pair("password", "");
+        }
+    }
+    let mut options = PgConnectOptions::from_url(&cleaned).map_err(|_| invalid())?;
+    if options.get_database().is_none_or(str::is_empty)
         && url.username().is_empty()
-        && !parsed.has_query_user
+        && !url.query_pairs().any(|(key, _)| key == "user")
         && crate::environment::first_variable(|name| name == b"PGUSER").is_some()
     {
         return Err(sqlx::Error::Configuration(
             "unset PGUSER or name the database or login in the PostgreSQL URL".into(),
         ));
     }
-    if !parsed.has_password {
-        if let Some(password) = load_pgpass_password(
-            parsed.options.get_host(),
-            parsed.options.get_port(),
-            parsed.options.get_username(),
-            parsed.options.get_database(),
-        ) {
-            parsed.options = parsed.options.password(&password);
-            if parsed.needs_raw_options {
-                return parse_cleaned_url(&url, Some(&password));
-            }
-        } else if parsed.needs_raw_options {
-            return Err(invalid());
-        }
-    } else if parsed.needs_raw_options {
-        return parse_cleaned_url(&url, None);
-    }
-    Ok(parsed.options)
-}
-
-struct ParsedUrl {
-    options: PgConnectOptions,
-    has_password: bool,
-    has_query_user: bool,
-    needs_raw_options: bool,
-}
-
-fn parse_url_without_pgpass(url: &Url) -> Result<ParsedUrl, sqlx::Error> {
-    let mut options = PgConnectOptions::new_without_pgpass();
-    let mut has_password = crate::environment::variable_os(b"PGPASSWORD")
-        .is_some_and(|value| value.into_string().is_ok());
-    let mut has_query_user = false;
-    let mut needs_raw_options = false;
-
-    if let Some(host) = url.host_str() {
-        let decoded = percent_decode(host);
-        if decoded.first() == Some(&b'/') {
-            let socket = String::from_utf8(decoded).map_err(|_| invalid())?;
-            options = options.socket(socket);
-        } else {
-            options = options.host(host);
-        }
-    }
-    if let Some(port) = url.port() {
-        options = options.port(port);
-    }
-    let username = url.username();
-    if !username.is_empty() {
-        let decoded = String::from_utf8(percent_decode(username)).map_err(|_| invalid())?;
-        options = options.username(&decoded);
-    }
-    if let Some(password) = url.password() {
-        let decoded = String::from_utf8(percent_decode(password)).map_err(|_| invalid())?;
-        options = options.password(&decoded);
-        has_password = true;
-    }
-    let path = url.path().trim_start_matches('/');
-    if !path.is_empty() {
-        let decoded = String::from_utf8(percent_decode(path)).map_err(|_| invalid())?;
-        options = options.database(&decoded);
-    }
-    for (key, value) in url.query_pairs() {
-        options = apply_query_pair(
-            options,
-            &key,
-            &value,
-            &mut has_password,
-            &mut has_query_user,
-            &mut needs_raw_options,
-        )?;
-    }
-    Ok(ParsedUrl {
-        options,
-        has_password,
-        has_query_user,
-        needs_raw_options,
-    })
-}
-
-fn apply_query_pair(
-    mut options: PgConnectOptions,
-    key: &str,
-    value: &str,
-    has_password: &mut bool,
-    has_query_user: &mut bool,
-    needs_raw_options: &mut bool,
-) -> Result<PgConnectOptions, sqlx::Error> {
-    match key {
-        "sslmode" | "ssl-mode" => {
-            options = options.ssl_mode(value.parse().map_err(|_| invalid())?);
-        }
-        "sslrootcert" | "ssl-root-cert" | "ssl-ca" => options = options.ssl_root_cert(value),
-        "sslcert" | "ssl-cert" => options = options.ssl_client_cert(value),
-        "sslkey" | "ssl-key" => options = options.ssl_client_key(value),
-        "statement-cache-capacity" => {
-            options = options.statement_cache_capacity(value.parse().map_err(|_| invalid())?);
-        }
-        "host" => {
-            if value.starts_with('/') {
-                options = options.socket(value);
-            } else {
-                options = options.host(value);
-            }
-        }
-        "hostaddr" => {
-            options = options.hostaddr(value.parse::<IpAddr>().map_err(|_| invalid())?);
-        }
-        "port" => options = options.port(value.parse().map_err(|_| invalid())?),
-        "dbname" => options = options.database(value),
-        "user" => {
-            options = options.username(value);
-            *has_query_user = true;
-        }
-        "password" => {
-            options = options.password(value);
-            *has_password = true;
-        }
-        "application_name" => options = options.application_name(value),
-        "options" => match parse_guc_options(value) {
-            Some(pairs) if !*needs_raw_options => options = options.options(pairs),
-            _ => *needs_raw_options = true,
-        },
-        key if key.starts_with("options[") => {
-            if let Some(name) = key
-                .strip_prefix("options[")
-                .and_then(|rest| rest.strip_suffix(']'))
-            {
-                options = options.options([(name, value)]);
-            }
-        }
-        // Silently ignore unrecognized connect parameters instead of emitting
-        // SQLx's tracing warning containing the parameter key and value.
-        _ => {}
+    if use_passfile
+        && let Some(password) = load_pgpass_password(
+            options.get_host(),
+            options.get_port(),
+            options.get_username(),
+            options.get_database(),
+        )
+    {
+        options = options.password(&password);
     }
     Ok(options)
 }
@@ -209,101 +103,6 @@ fn is_recognized_query_key(key: &str) -> bool {
             | "application_name"
             | "options"
     ) || key.starts_with("options[")
-}
-
-/// Delegate raw non-GUC `?options=` strings to SQLx only after stripping
-/// unrecognized query keys and ensuring a password is already present so
-/// neither SQLx's unknown-key warning nor its `.pgpass` warning path can run.
-fn parse_cleaned_url(
-    url: &Url,
-    injected_password: Option<&str>,
-) -> Result<PgConnectOptions, sqlx::Error> {
-    let mut cleaned = url.clone();
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(key, _)| is_recognized_query_key(key))
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    {
-        let mut query = cleaned.query_pairs_mut();
-        query.clear();
-        for (key, value) in &pairs {
-            query.append_pair(key, value);
-        }
-        if let Some(password) = injected_password {
-            query.append_pair("password", password);
-        }
-    }
-    PgConnectOptions::from_url(&cleaned).map_err(|_| invalid())
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            out.push((hi << 4) | lo);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    out
-}
-
-/// Parse standard PostgreSQL GUC startup options (`-c k=v`, `-ck=v`, `--k=v`)
-/// with libpq backslash escaping so passwordless URLs need never invoke
-/// `PgConnectOptions::from_url`.
-fn parse_guc_options(raw: &str) -> Option<Vec<(String, String)>> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut chars = raw.chars();
-    while let Some(character) = chars.next() {
-        match character {
-            '\\' => word.push(chars.next()?),
-            c if c.is_ascii_whitespace() => {
-                if !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                }
-            }
-            other => word.push(other),
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    let mut pairs = Vec::new();
-    let mut iter = words.into_iter();
-    while let Some(token) = iter.next() {
-        let setting = if token == "-c" {
-            iter.next()?
-        } else {
-            token
-                .strip_prefix("-c")
-                .or_else(|| token.strip_prefix("--"))?
-                .to_owned()
-        };
-        let (key, value) = setting.split_once('=')?;
-        if key.is_empty() {
-            return None;
-        }
-        pairs.push((key.to_owned(), value.to_owned()));
-    }
-    Some(pairs)
 }
 
 /// Silent `.pgpass` lookup matching `sqlx-postgres 0.9.1`'s file discovery,

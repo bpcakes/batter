@@ -35,11 +35,21 @@ fn process_result(result: Result<(), BoxError>) -> Result<(), ProcessFailure> {
     result.map_err(|cause| ProcessFailure { cause })
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
-    report_exit(run().await, &mut std::io::stderr().lock())
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(BoxError::from)
+        .and_then(|runtime| {
+            let result = runtime.block_on(run());
+            // The driver has settled the service. A stalled credential read can
+            // outlive its startup future and must not keep this process alive.
+            runtime.shutdown_background();
+            result
+        });
+    report_exit(result, &mut std::io::stderr().lock())
 }
 
 fn report_exit(result: Result<(), BoxError>, diagnostics: &mut impl Write) -> ExitCode {

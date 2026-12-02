@@ -24,8 +24,8 @@ pub use crate::atomic::PgAtomicTransaction;
 /// too. Other authentication and SQLx settings retain native semantics.
 /// The caller owns the resulting options and every connection it opens.
 /// Both refusal and parse errors omit the supplied URL. SQLx can synchronously
-/// look up credentials in a password file. Recognized URL parameters and
-/// `.pgpass` entries are parsed directly so unknown URL parameters and
+/// look up credentials in a password file. SQLx parses recognized URL parameters.
+/// The adapter reads `.pgpass` directly so unknown URL parameters and
 /// malformed password-file lines emit no `tracing` or `log` diagnostics and
 /// caller logging configuration is left untouched.
 /// For a caller with an operation budget, use [`explicit_connect_options_in`].

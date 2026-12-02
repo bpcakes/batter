@@ -380,12 +380,13 @@ def refresh(root):
 def refresh_with(root, parts):
     rebuilt = os.environ["DATABASE_URL"]
     refuse_sqlx_config(root)
-    target = refresh_build_root(root)
+    build = refresh_build_root(root)
+    target = build / "prepare"
     # Fail before any database command. Cargo applies [env] to builds, not to
     # external subcommands such as `cargo sqlx migrate info`, so the binding
     # check is the source copy's probe below, under the configuration
     # discovery preparation really uses; this one only refuses early.
-    refuse_cargo_endpoint(root, rebuilt, target)
+    refuse_cargo_endpoint(root, rebuilt, build)
     cli_version = run(["cargo", "sqlx", "--version"], root).split()
     if not cli_version or cli_version[-1] != "0.9.1":
         raise ValueError("SQLx CLI 0.9.1 is required to match the workspace dependency")
@@ -412,12 +413,14 @@ def refresh_with(root, parts):
         for package in MIGRATION_PACKAGES:
             sync_files(native / "migrations", native / package / "migrations", ".sql")
         refuse_sqlx_config(candidate)
-        compiler = refuse_cargo_endpoint(candidate, rebuilt, target)
+        compiler = refuse_cargo_endpoint(candidate, rebuilt, build)
         generated = candidate / ".sqlx"
-        with guard_preparation(compiler, rebuilt, CACHE_PACKAGES, target, offline_dir=generated) as (launcher, config):
-            run(["env", "CARGO_TARGET_DIR=" + str(target), "CARGO_BUILD_BUILD_DIR=" + str(target),
-                 "RUSTC=" + str(launcher),
-                 "cargo", "--config", str(config), "sqlx", "prepare", "--workspace", "--no-dotenv",
+        # SQLx runs Cargo metadata before setting the live compilation environment.
+        # Forward the checked compiler configuration only to its inner cargo check.
+        with guard_preparation(compiler, rebuilt, CACHE_PACKAGES, target, offline_dir=generated) as (_, config):
+            run(["env", "-u", "RUSTC", "CARGO_BUILD_RUSTC=" + str(compiler),
+                 "CARGO_TARGET_DIR=" + str(target), "CARGO_BUILD_BUILD_DIR=" + str(target),
+                 "cargo", "sqlx", "prepare", "--workspace", "--no-dotenv",
                  "--", "--config", str(config), "-p", "runledger-postgres", "-p", "runledger-runtime",
                  "--all-targets", "--all-features", "--locked"], candidate)
         for destination in (native / ".sqlx", *(native / p / ".sqlx" for p in CACHE_PACKAGES)):
@@ -427,7 +430,7 @@ def refresh_with(root, parts):
         # Use a separate target directory from `prepare` so Cargo never reuses
         # online-compiled crate fingerprints instead of checking offline macros.
         shutil.rmtree(generated)
-        offline_target = target.with_name("offline-target")
+        offline_target = build / "offline"
         with guard_offline_verification(compiler, CACHE_PACKAGES, offline_target) as (launcher, config):
             run(["env", "-u", "DATABASE_URL", "-u", "SQLX_OFFLINE_DIR", "SQLX_OFFLINE=true",
                  "CARGO_TARGET_DIR=" + str(offline_target), "CARGO_BUILD_BUILD_DIR=" + str(offline_target),

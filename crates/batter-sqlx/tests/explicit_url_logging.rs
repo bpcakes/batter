@@ -78,6 +78,8 @@ fn explicit_connect_options_suppresses_sensitive_diagnostics_and_preserves_log_b
                 "explicit_connect_options_suppresses_sensitive_diagnostics_and_preserves_log_bridge",
                 "--nocapture",
             ])
+            .env_remove("PGOPTIONS")
+            .env("HOME", &dir)
             .env("PGPASSFILE", &passfile)
             .env(PROBE_PASSFILE_ENV, &passfile)
             .output()
@@ -105,6 +107,20 @@ fn explicit_connect_options_suppresses_sensitive_diagnostics_and_preserves_log_b
         Some("fixturepgpasssecret")
     );
     assert_eq!(accepted.get_options(), Some("-c statement_timeout=500ms"));
+
+    // Trust and peer authentication do not need a password. PostgreSQL startup
+    // switches and their ordering are independent of credential discovery.
+    fs::write(&passfile, "fixture_malformed_passfile\n").unwrap();
+    let raw = "options=-fs&options%5Bwork_mem%5D=4MB&options=-c%20TimeZone%3DUTC";
+    for credentials in ["probe", "probe:explicit"] {
+        let options =
+            explicit_connect_options(&format!("postgres://{credentials}@localhost/db?{raw}"))
+                .unwrap();
+        assert_eq!(
+            options.get_options(),
+            Some("-fs -c work_mem=4MB -c TimeZone=UTC")
+        );
+    }
 
     let rejected = explicit_connect_options(
         "postgres://probe@127.0.0.1:5432/probe?fixture_unknown_key=fixture_query_value&sslmode=invalid",

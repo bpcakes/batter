@@ -19,6 +19,30 @@ fn plan() -> Result<ConnectionPlan, FixtureError> {
     ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)
 }
 
+#[test]
+fn invalid_unicode_admin_url_is_redacted_by_the_live_test() -> Result<(), BoxError> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
+
+    let output = Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "fragment_refusal_precedes_provisioning",
+            "--nocapture",
+        ])
+        .env(
+            postgres_test_harness::POSTGRES_TEST_ADMIN_URL_ENV,
+            OsStr::from_bytes(b"postgres://probe:fixture_marker@localhost/\xff"),
+        )
+        .output()?;
+    assert!(!output.status.success());
+    let diagnostics = [output.stdout, output.stderr].concat();
+    let diagnostics = String::from_utf8_lossy(&diagnostics);
+    assert!(diagnostics.contains("POSTGRES_TEST_ADMIN_URL must be set and valid Unicode"));
+    assert!(!diagnostics.contains("fixture_marker"));
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable POSTGRES_TEST_ADMIN_URL"]
 async fn fragment_refusal_precedes_provisioning() -> Result<(), BoxError> {
