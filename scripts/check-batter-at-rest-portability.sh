@@ -606,6 +606,7 @@ check_crate() {
     local target_dir=$2
 
     cargo_msrv "$crate_dir" "$target_dir" test --all-features --locked
+    cargo_msrv "$crate_dir" "$target_dir" test --doc --locked
     cargo_msrv "$crate_dir" "$target_dir" check --all-targets --locked
     cargo_msrv "$crate_dir" "$target_dir" clippy --all-targets --all-features --locked -- -D warnings
     cargo_msrv "$crate_dir" "$target_dir" doc --all-features --no-deps --locked
