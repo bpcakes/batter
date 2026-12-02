@@ -10,7 +10,6 @@ use crate::capture::{Capture, test_dispatch};
 use axum::{
     body::{Body, Bytes, HttpBody},
     http::{Method, Request, StatusCode, header},
-    response::IntoResponse,
     routing::get as route,
 };
 use batter_axum::{AdmittedRequest, GuardedRouter};
