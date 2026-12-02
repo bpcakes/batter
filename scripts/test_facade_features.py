@@ -203,7 +203,7 @@ class SqlxOfflineTests(unittest.TestCase):
 
 class SqlxResolvedShapeTests(unittest.TestCase):
     @staticmethod
-    def graph(*, direct_pg=False, driver_core="core", pg_version="0.9.0", req="=0.9.0"):
+    def graph(*, direct_pg=False, driver_core="core", pg_version="0.9.0", req="=0.9.0", driver_pg_req="=0.9.0"):
         names = {"adapter": "batter-sqlx", "tool": "other-tool", "driver": "sqlx", "pg": "sqlx-postgres",
                  "core": "sqlx-core", "old-core": "sqlx-core",
                  "old-driver": "sqlx", "old-pg": "sqlx-postgres", "old-adapter": "batter-sqlx"}
@@ -220,7 +220,13 @@ class SqlxResolvedShapeTests(unittest.TestCase):
             deps["driver"].append(edge(driver_core))
         versions = {pkg: ("0.8.0" if pkg.startswith("old-") else (pg_version if pkg == "pg" else "0.9.0"))
                     for pkg in names}
-        pkg_deps = {"adapter": [{"name": "sqlx", "kind": None, "req": req}]}
+        pkg_deps = {
+            "adapter": [{"name": "sqlx", "kind": None, "req": req}],
+            "driver": [
+                {"name": "sqlx-core", "kind": None, "req": "=0.9.0"},
+                {"name": "sqlx-postgres", "kind": None, "req": driver_pg_req},
+            ],
+        }
         return {"workspace_members": ["adapter", "tool"],
                 "packages": [{"id": pkg, "name": name, "version": versions[pkg],
                               "dependencies": pkg_deps.get(pkg, [])}
@@ -234,6 +240,11 @@ class SqlxResolvedShapeTests(unittest.TestCase):
         for req in ("=0.9", "=0", "^0.9.0", "=0.9.1"):
             with self.subTest(req=req), self.assertRaisesRegex(RuntimeError, "pin sqlx to '=' \\+ resolved version"):
                 facade.resolved_sqlx_shape(self.graph(req=req))
+        for driver_pg_req in ("^0.9.0", "=0.9", "=0.9.1"):
+            with self.subTest(driver_pg_req=driver_pg_req), self.assertRaisesRegex(
+                RuntimeError, "must pin sqlx-postgres to '=' \\+ resolved version"
+            ):
+                facade.resolved_sqlx_shape(self.graph(driver_pg_req=driver_pg_req))
 
     def test_direct_normal_internal_edge_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "direct normal internal SQLx edges"):

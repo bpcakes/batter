@@ -802,6 +802,12 @@ def resolved_sqlx_shape(metadata: dict) -> None:
             f"batter-sqlx must pin sqlx to '=' + resolved version {resolved_version!r}: {declared_sqlx!r}"
         )
     for name in ("sqlx-core", "sqlx-postgres"):
+        declared_driver = [dep for dep in packages[driver].get("dependencies", ())
+                           if dep["name"] == name and dep["kind"] is None]
+        if len(declared_driver) != 1 or declared_driver[0].get("req") != "=" + resolved_version:
+            raise RuntimeError(
+                f"{driver} must pin {name} to '=' + resolved version {resolved_version!r}: {declared_driver!r}"
+            )
         native = normal_ids(driver, name)
         if len(native) != 1:
             raise RuntimeError(f"{name} package count mismatch on {driver}: {sorted(native)}")

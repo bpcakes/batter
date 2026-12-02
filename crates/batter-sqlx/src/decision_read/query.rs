@@ -227,13 +227,22 @@ impl PgDecisionQuery<()> {
     /// ```no_run
     /// use batter_sqlx::{PgDecisionQuery, PgDecisionRead, PgDecisionScalar};
     ///
-    /// fn pending_query(schema: &str, id: i64) -> PgDecisionQuery<PgDecisionScalar<bool>> {
-    ///     let sql = format!("SELECT state = 'pending' FROM {schema}.requests WHERE id = $1");
+    /// enum Queue {
+    ///     Primary,
+    ///     Priority,
+    /// }
+    ///
+    /// fn pending_query(queue: Queue, id: i64) -> PgDecisionQuery<PgDecisionScalar<bool>> {
+    ///     let table = match queue {
+    ///         Queue::Primary => "public.requests",
+    ///         Queue::Priority => "public.priority_requests",
+    ///     };
+    ///     let sql = format!("SELECT state = 'pending' FROM {table} WHERE id = $1");
     ///     PgDecisionQuery::scalar::<bool>(sqlx::AssertSqlSafe(sql.as_str())).bind(id)
     /// }
     ///
     /// # async fn run(read: PgDecisionRead<'_>) -> Result<bool, batter_sqlx::PgDecisionError> {
-    /// read.fetch_one(pending_query("app", 7)).await
+    /// read.fetch_one(pending_query(Queue::Primary, 7)).await
     /// # }
     /// ```
     pub fn scalar<T>(sql: impl SqlSafeStr) -> PgDecisionQuery<PgDecisionScalar<T>>
@@ -258,13 +267,22 @@ impl PgDecisionQuery<()> {
     /// ```no_run
     /// use batter_sqlx::{PgDecisionColumn, PgDecisionQuery, PgDecisionRead};
     ///
-    /// fn column_query(schema: &str, id: i64) -> PgDecisionQuery<PgDecisionColumn<bool>> {
-    ///     let sql = format!("SELECT state = 'pending' AS pending FROM {schema}.requests WHERE id = $1");
+    /// enum Queue {
+    ///     Primary,
+    ///     Priority,
+    /// }
+    ///
+    /// fn column_query(queue: Queue, id: i64) -> PgDecisionQuery<PgDecisionColumn<bool>> {
+    ///     let table = match queue {
+    ///         Queue::Primary => "public.requests",
+    ///         Queue::Priority => "public.priority_requests",
+    ///     };
+    ///     let sql = format!("SELECT state = 'pending' AS pending FROM {table} WHERE id = $1");
     ///     PgDecisionQuery::column::<bool>(sqlx::AssertSqlSafe(sql.as_str()), "pending").bind(id)
     /// }
     ///
     /// # async fn run(read: PgDecisionRead<'_>) -> Result<bool, batter_sqlx::PgDecisionError> {
-    /// read.fetch_one(column_query("app", 7)).await
+    /// read.fetch_one(column_query(Queue::Primary, 7)).await
     /// # }
     /// ```
     pub fn column<T>(
@@ -407,27 +425,39 @@ mod tests {
 
     #[test]
     fn query_constructors_do_not_capture_borrowed_sql_lifetime() {
-        fn build_unmapped(table: &str) -> PgDecisionQuery {
-            let sql = format!("SELECT 1 FROM {table}");
+        #[derive(Clone, Copy)]
+        enum Relation {
+            Requests,
+        }
+        impl Relation {
+            const fn sql_name(self) -> &'static str {
+                match self {
+                    Self::Requests => "public.requests",
+                }
+            }
+        }
+
+        fn build_unmapped(relation: Relation) -> PgDecisionQuery {
+            let sql = format!("SELECT 1 FROM {}", relation.sql_name());
             PgDecisionQuery::new(sqlx::AssertSqlSafe(sql.as_str()))
         }
 
-        fn build_scalar(table: &str) -> PgDecisionQuery<PgDecisionScalar<i64>> {
-            let sql = format!("SELECT id FROM {table}");
+        fn build_scalar(relation: Relation) -> PgDecisionQuery<PgDecisionScalar<i64>> {
+            let sql = format!("SELECT id FROM {}", relation.sql_name());
             PgDecisionQuery::scalar::<i64>(sqlx::AssertSqlSafe(sql.as_str()))
         }
 
-        fn build_column(table: &str) -> PgDecisionQuery<PgDecisionColumn<i64>> {
-            let sql = format!("SELECT id FROM {table}");
+        fn build_column(relation: Relation) -> PgDecisionQuery<PgDecisionColumn<i64>> {
+            let sql = format!("SELECT id FROM {}", relation.sql_name());
             PgDecisionQuery::column::<i64>(sqlx::AssertSqlSafe(sql.as_str()), "id")
         }
 
-        let (unmapped_sql, _, ()) = build_unmapped("requests").into_parts();
-        let (scalar_sql, _, _) = build_scalar("requests").into_parts();
-        let (column_sql, _, _) = build_column("requests").into_parts();
-        assert_eq!(unmapped_sql.as_str(), "SELECT 1 FROM requests");
-        assert_eq!(scalar_sql.as_str(), "SELECT id FROM requests");
-        assert_eq!(column_sql.as_str(), "SELECT id FROM requests");
+        let (unmapped_sql, _, ()) = build_unmapped(Relation::Requests).into_parts();
+        let (scalar_sql, _, _) = build_scalar(Relation::Requests).into_parts();
+        let (column_sql, _, _) = build_column(Relation::Requests).into_parts();
+        assert_eq!(unmapped_sql.as_str(), "SELECT 1 FROM public.requests");
+        assert_eq!(scalar_sql.as_str(), "SELECT id FROM public.requests");
+        assert_eq!(column_sql.as_str(), "SELECT id FROM public.requests");
     }
 
     #[test]

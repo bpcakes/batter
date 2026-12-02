@@ -96,8 +96,8 @@ enum Session {
     Answering(Status),
     /// A decision's replies wait for the test's release at the next Sync.
     Withholding,
-    /// A decision's row was written; its CommandComplete is not queued yet.
-    Acknowledging(Ending),
+    /// A decision's row(s) were written; its CommandComplete is not queued yet.
+    Acknowledging { rows: usize, ending: Ending },
     /// The CommandComplete is queued; the rest waits for the release at Sync.
     Committing(Ending),
     /// An error was queued; PostgreSQL skips messages until Sync.
@@ -162,8 +162,8 @@ impl Conversation {
                 self.close(target, out);
                 Flush::Later
             }
-            (Session::Acknowledging(ending), _) => {
-                message(out, b'C', b"SELECT 1\0");
+            (Session::Acknowledging { rows, ending }, _) => {
+                message(out, b'C', format!("SELECT {rows}\0").as_bytes());
                 self.session = Session::Committing(ending);
                 self.respond(wire, out)
             }
@@ -312,7 +312,16 @@ impl Conversation {
                         Script::RowThenDeferredError(_) => Ending::DeferredError,
                         _ => Ending::Commit,
                     };
-                    self.session = Session::Acknowledging(ending);
+                    self.session = Session::Acknowledging { rows: 1, ending };
+                    return Flush::Now;
+                }
+                Script::RowsThenDeferredError(first, second) => {
+                    data_row(out, &[Some(first.to_be_bytes().to_vec())]);
+                    data_row(out, &[Some(second.to_be_bytes().to_vec())]);
+                    self.session = Session::Acknowledging {
+                        rows: 2,
+                        ending: Ending::DeferredError,
+                    };
                     return Flush::Now;
                 }
                 Script::Empty => message(out, b'I', &[]), // EmptyQueryResponse

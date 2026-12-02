@@ -46,6 +46,61 @@ async fn an_error_after_the_row_is_the_outcome() {
     retired_after_statement(&peer, &database, 0).await;
 }
 
+/// Two rows arrive before a deferred commit error: `fetch_one` and
+/// `fetch_optional` stay pending until Sync, run no mapper, and report the
+/// server's `Statement` error rather than `MultipleRows` (which claims the
+/// statement completed and committed).
+#[tokio::test]
+async fn deferred_error_after_two_rows_reports_statement_not_multiple_rows() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for is_optional in [false, true] {
+        let peer = Peer::start(Script::RowsThenDeferredError(1, 2)).await;
+        let database = peer.database();
+        let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+        let calls = AtomicUsize::new(0);
+        let mapped = || {
+            PgDecisionQuery::new(SQL).map(|row: PgRow| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                row.get::<i64, _>(0)
+            })
+        };
+        let error = if is_optional {
+            let mut pending = pin!(read(&database, owner.context()).fetch_optional(mapped()));
+            drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), pending.as_mut())
+                    .await
+                    .is_err(),
+                "fetch_optional returned MultipleRows before ReadyForQuery"
+            );
+            peer.release();
+            pending.await.unwrap_err()
+        } else {
+            let mut pending = pin!(read(&database, owner.context()).fetch_one(mapped()));
+            drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), pending.as_mut())
+                    .await
+                    .is_err(),
+                "fetch_one returned MultipleRows before ReadyForQuery"
+            );
+            peer.release();
+            pending.await.unwrap_err()
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no row mapper ran");
+        let code = match &error {
+            PgDecisionError::Statement(failure) => failure
+                .native()
+                .as_database_error()
+                .and_then(|err| err.code().map(|code| code.into_owned())),
+            _ => None,
+        };
+        assert_eq!(code.as_deref(), Some("23503"), "{error:?}");
+        retired_after_statement(&peer, &database, 0).await;
+        database.pool().close().await;
+    }
+}
+
 #[tokio::test]
 async fn fetch_all_only_maps_rows_from_an_acknowledged_response() {
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -416,8 +416,13 @@ async fn the_poll_that_reads_the_result_returns_it_with_the_connection_retired()
     let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let marking = {
         let observed = observed.clone();
+        let pool = database.pool().clone();
         PgDecisionQuery::new(SQL).map(move |row: PgRow| {
-            // The connection is already detached before the synchronous mapper runs.
+            assert_eq!(
+                pool.size(),
+                0,
+                "the connection is already retired before the synchronous mapper runs"
+            );
             observed.store(true, std::sync::atomic::Ordering::SeqCst);
             row.get::<i64, _>(0)
         })
