@@ -82,7 +82,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn transition_refuses_late_readiness_before_timer_poll() {
-        let shared = Shared::new(Supervision::Driven);
+        let shared = Shared::new(Supervision::Driven(Duration::from_secs(1)));
         shared.set_readiness_deadline(Instant::now() + Duration::from_secs(1));
         shared.start_driver();
         tokio::time::advance(Duration::from_secs(1)).await;
