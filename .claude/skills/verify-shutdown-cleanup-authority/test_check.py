@@ -19,8 +19,8 @@ class CheckerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.skill = self.root / "skill"
+        self.root = Path(temp.name) / "source"
+        self.skill = self.root / ".claude/skills" / SKILL.name
         (self.skill / "model").mkdir(parents=True)
         shutil.copy(SKILL / "model/CleanupAuthority.cfg", self.skill / "model")
         script = (SKILL / "check.sh").read_text().splitlines(keepends=True)
@@ -34,7 +34,6 @@ class CheckerTests(unittest.TestCase):
         self.source.parent.mkdir()
         self.source.write_text("let anchored = true;\n")
         (self.skill / "anchors.tsv").write_text("src/lib.rs\t1\tlet anchored = true;\tExampleAction\n")
-        subprocess.run(["git", "init", "-q", self.root], check=True)
         self.jar = self.root / "cache/tla2tools.jar"
         self.jar.parent.mkdir()
         java = self.program("java", '''#!/bin/sh
@@ -290,15 +289,45 @@ printf artifact >> "$3"
                 self.assertIn("no source anchors", output)
                 self.assertNotIn("ok   anchors", output)
 
+    def test_last_anchor_without_newline_is_checked(self):
+        anchors = self.skill / "anchors.tsv"
+        valid = anchors.read_text().rstrip("\n")
+        for inventory, expected, message in (
+            (valid, 0, "ok   anchors"),
+            (valid + "\nsrc/missing.rs\t1\tmissing\tSecondAction", 2, "ANCHOR  src/missing.rs"),
+        ):
+            with self.subTest(inventory=inventory):
+                anchors.write_text(inventory)
+                proc = self.start("--anchors")
+                output = proc.communicate(timeout=20)[0]
+                self.assertEqual(proc.returncode, expected, output)
+                self.assertIn(message, output)
+
+    def test_source_archive_checks_its_own_anchors_inside_another_checkout(self):
+        subprocess.run(["git", "init", "-q", self.root.parent], check=True)
+        (self.skill / "SKILL.md").write_text("Sync commit: `deadbeef`\n")
+        proc = self.start("--anchors")
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn("ok   anchors", output)
+        self.assertIn("skip sync-commit comparison", output)
+
+        self.source.write_text("changed\n")
+        proc = self.start("--anchors")
+        output = proc.communicate(timeout=20)[0]
+        self.assertEqual(proc.returncode, 2, output)
+        self.assertIn("ANCHOR  src/lib.rs", output)
+
     def test_anchors_mode_runs_without_java_or_tlc(self):
         del self.env["JAVA"]
         del self.env["TLA2TOOLS_JAR"]
         for tool in ("java", "mise", "curl"):
             self.program(tool, "#!/bin/sh\nexit 99\n")
+        subprocess.run(["git", "init", "-q", self.root], check=True)
         subprocess.run(["git", "-C", self.root, "add", "src/lib.rs"], check=True)
         subprocess.run(
             ["git", "-C", self.root, "-c", "user.name=test", "-c", "user.email=test@example.com",
-             "commit", "-q", "-m", "initial"],
+             "commit", "--no-gpg-sign", "-q", "-m", "initial"],
             check=True,
         )
         head = subprocess.run(
@@ -327,6 +356,7 @@ printf artifact >> "$3"
         self.assertIn("ANCHOR  src/lib.rs", output)
 
     def test_anchors_mode_rejects_exploration_flags_and_invalid_sync_commits(self):
+        subprocess.run(["git", "init", "-q", self.root], check=True)
         for flag in ("--mutants", "--deep", "--full"):
             with self.subTest(flag=flag):
                 proc = self.start("--anchors", flag)

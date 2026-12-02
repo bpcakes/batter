@@ -4,7 +4,7 @@ include!("../../../../test-support/process/watchdog.rs");
 fn ordinary_command(args: &[&str]) -> ChildRun {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(args).env("BATTER_HTTP_LIFETIME_CASE", "stall");
-    let mut child = FixtureChild::spawn_command("ordinary-discovery", command, None).unwrap();
+    let mut child = FixtureChild::spawn_command("ordinary-discovery", command).unwrap();
     child.wait(Duration::from_secs(2)).unwrap()
 }
 

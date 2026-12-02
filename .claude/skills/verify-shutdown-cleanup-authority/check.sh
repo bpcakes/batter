@@ -13,8 +13,8 @@
 # Exit 2: the model no longer matches the code (anchor), or the tools are missing.
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-root="$(git -C "$here" rev-parse --show-toplevel)"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+root="$(cd "$here/../../.." && pwd -P)"
 model="$here/model"
 tlc_version="1.7.4"
 tlc_sha256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
@@ -94,7 +94,7 @@ done
 # --- 1. The model still describes the code -----------------------------------
 anchor_failures=0
 covered=()
-while IFS=$'\t' read -r file count text part; do
+while IFS=$'\t' read -r file count text part || [ -n "$file" ]; do
   case "$file" in ''|\#*) continue ;; esac
   covered+=("$file")
   if [ ! -f "$root/$file" ]; then
@@ -132,6 +132,8 @@ fi
 drift=""
 if [ -z "$sync" ]; then
   drift="(sync commit is not recorded in SKILL.md)"
+elif [ ! -e "$root/.git" ]; then
+  echo "skip sync-commit comparison: source tree has no Git metadata"
 elif git -C "$root" cat-file -e "$sync^{commit}" 2>/dev/null; then
   drift="$(git -C "$root" diff --name-only "$sync" -- "${covered[@]}" || true)"
 elif [ "$(git -C "$root" rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then

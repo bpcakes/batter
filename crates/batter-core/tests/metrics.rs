@@ -21,7 +21,7 @@ mod retry_destruction;
 mod shutdown_destruction;
 #[path = "metrics/terminal.rs"]
 mod terminal;
-#[path = "../../../test-support/dispatch.rs"]
+#[path = "support/dispatch.rs"]
 mod test_dispatch;
 
 #[test]

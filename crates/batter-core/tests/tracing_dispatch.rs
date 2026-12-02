@@ -9,7 +9,7 @@ mod capture;
 mod evidence;
 #[path = "../../../test-support/process/launch.rs"]
 mod launch;
-#[path = "../../../test-support/dispatch.rs"]
+#[path = "support/dispatch.rs"]
 mod test_dispatch;
 #[allow(dead_code, reason = "shared support; this crate uses part of it")]
 #[path = "../../../test-support/process/timing.rs"]

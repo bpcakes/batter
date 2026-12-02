@@ -7,8 +7,9 @@ description: Check the TLA+ shutdown model when changing native interruption cla
 
 Sync commit: `cb99ce9453637c6b0d9fb01263fa457d61affdc9`
 
-Run from the repository root. The default takes about two minutes, so run it
-on every change in scope.
+Run from the checkout or extracted source ZIP. The ZIP supports the same
+source-anchor and model checks. The sync-commit comparison requires Git
+history. The default takes about two minutes, so run it on every change in scope.
 
 ```sh
 bash .claude/skills/verify-shutdown-cleanup-authority/check.sh

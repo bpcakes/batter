@@ -15,7 +15,7 @@ mod blocking_ownership;
 mod blocking_refusal;
 #[path = "admission/blocking_support.rs"]
 mod blocking_support;
-#[path = "../../../test-support/dispatch.rs"]
+#[path = "support/dispatch.rs"]
 mod test_dispatch;
 
 use batter_core::{
