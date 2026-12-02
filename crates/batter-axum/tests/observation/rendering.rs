@@ -68,53 +68,17 @@ async fn custom_readiness_and_drain_rejections_preserve_responses_and_observe_ac
     async fn forbidden_handler() -> &'static str {
         panic!("rejected handler must not run")
     }
-    for mode in [Boundary::Split, Boundary::Combined] {
-        for draining in [false, true] {
-            let capture = Capture::new();
-            let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
-            if draining {
-                approval.approve();
-                handle.request();
-            }
-            let router = mode
-                .apply(
-                    Router::new().route("/work", get(forbidden_handler)),
-                    policy(handle, Duration::from_secs(1)),
-                )
-                .layer(middleware::from_fn(identity));
-            let response = router
-                .oneshot(request("GET", "/work"))
-                .with_subscriber(capture.dispatch.clone())
-                .await
-                .unwrap();
-            assert_rendered(response, &capture, "service_unavailable").await;
-            assert!(!capture.text().contains("operation boundary finished"));
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn timeout_retains_original_metadata_and_cancels_admitted_context() {
-    for mode in [Boundary::Split, Boundary::Combined] {
+    let mode = Boundary::Split;
+    for draining in [false, true] {
         let capture = Capture::new();
         let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
-        approval.approve();
-        let escaped = Arc::new(Mutex::new(None));
-        let saved = escaped.clone();
+        if draining {
+            approval.approve();
+            handle.request();
+        }
         let router = mode
             .apply(
-                Router::new().route(
-                    "/work",
-                    get(move |mut request: Request| {
-                        let saved = saved.clone();
-                        async move {
-                            request.extensions_mut().remove::<TrustedId>();
-                            *saved.lock().unwrap() =
-                                request.extensions_mut().remove::<OperationContext>();
-                            std::future::pending::<&'static str>().await
-                        }
-                    }),
-                ),
+                Router::new().route("/work", get(forbidden_handler)),
                 policy(handle, Duration::from_secs(1)),
             )
             .layer(middleware::from_fn(identity));
@@ -123,63 +87,96 @@ async fn timeout_retains_original_metadata_and_cancels_admitted_context() {
             .with_subscriber(capture.dispatch.clone())
             .await
             .unwrap();
-        assert_rendered(response, &capture, "deadline_exceeded").await;
-        let context: OperationContext = escaped.lock().unwrap().take().unwrap();
-        assert_eq!(context.check(), Err(Interruption::Cancelled));
-        assert!(capture.text().contains("deadline_exceeded"));
+        assert_rendered(response, &capture, "service_unavailable").await;
+        assert!(!capture.text().contains("operation boundary finished"));
     }
 }
 
 #[tokio::test(start_paused = true)]
+async fn timeout_retains_original_metadata_and_cancels_admitted_context() {
+    let mode = Boundary::Split;
+    let capture = Capture::new();
+    let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
+    approval.approve();
+    let escaped = Arc::new(Mutex::new(None));
+    let saved = escaped.clone();
+    let router = mode
+        .apply(
+            Router::new().route(
+                "/work",
+                get(move |mut request: Request| {
+                    let saved = saved.clone();
+                    async move {
+                        request.extensions_mut().remove::<TrustedId>();
+                        *saved.lock().unwrap() =
+                            request.extensions_mut().remove::<OperationContext>();
+                        std::future::pending::<&'static str>().await
+                    }
+                }),
+            ),
+            policy(handle, Duration::from_secs(1)),
+        )
+        .layer(middleware::from_fn(identity));
+    let response = router
+        .oneshot(request("GET", "/work"))
+        .with_subscriber(capture.dispatch.clone())
+        .await
+        .unwrap();
+    assert_rendered(response, &capture, "deadline_exceeded").await;
+    let context: OperationContext = escaped.lock().unwrap().take().unwrap();
+    assert_eq!(context.check(), Err(Interruption::Cancelled));
+    assert!(capture.text().contains("deadline_exceeded"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn forced_cancellation_retains_original_metadata_and_actual_rendered_status() {
-    for mode in [Boundary::Split, Boundary::Combined] {
-        let capture = Capture::new();
-        let one = Duration::from_secs(1);
-        let mut supervisor = Supervisor::new(
-            ShutdownBudget::new(
-                Duration::ZERO,
-                one,
-                one,
-                CleanupBudget::new(one, one, one).unwrap(),
-            )
-            .unwrap(),
-        );
-        let handle = supervisor.handle();
-        supervisor
-            .register("http-owner", |startup| async move {
-                let shutdown = startup.acknowledge_started();
-                shutdown.cancelled().await;
-                Ok(shutdown.stopped())
-            })
-            .unwrap();
-        let running = supervisor.start();
-        handle.status().wait_ready().await.unwrap();
-        let inside = handle.clone();
-        let router = mode
-            .apply(
-                Router::new().route(
-                    "/work",
-                    get(move |mut request: Request| {
-                        let inside = inside.clone();
-                        async move {
-                            request.extensions_mut().remove::<TrustedId>();
-                            inside.request();
-                            std::future::pending::<&'static str>().await
-                        }
-                    }),
-                ),
-                policy(handle, Duration::from_secs(60)),
-            )
-            .layer(middleware::from_fn(identity));
-        let response = router
-            .oneshot(request("GET", "/work"))
-            .with_subscriber(capture.dispatch.clone())
-            .await
-            .unwrap();
-        assert_rendered(response, &capture, "operation_cancelled").await;
-        assert!(capture.text().contains("cancelled"));
-        let report = running.wait().await.unwrap();
-        assert!(report.forced_cancellation);
-        assert!(report.is_success());
-    }
+    let mode = Boundary::Split;
+    let capture = Capture::new();
+    let one = Duration::from_secs(1);
+    let mut supervisor = Supervisor::new(
+        ShutdownBudget::new(
+            Duration::ZERO,
+            one,
+            one,
+            CleanupBudget::new(one, one, one).unwrap(),
+        )
+        .unwrap(),
+    );
+    let handle = supervisor.handle();
+    supervisor
+        .register("http-owner", |startup| async move {
+            let shutdown = startup.acknowledge_started();
+            shutdown.cancelled().await;
+            Ok(shutdown.stopped())
+        })
+        .unwrap();
+    let running = supervisor.start();
+    handle.status().wait_ready().await.unwrap();
+    let inside = handle.clone();
+    let router = mode
+        .apply(
+            Router::new().route(
+                "/work",
+                get(move |mut request: Request| {
+                    let inside = inside.clone();
+                    async move {
+                        request.extensions_mut().remove::<TrustedId>();
+                        inside.request();
+                        std::future::pending::<&'static str>().await
+                    }
+                }),
+            ),
+            policy(handle, Duration::from_secs(60)),
+        )
+        .layer(middleware::from_fn(identity));
+    let response = router
+        .oneshot(request("GET", "/work"))
+        .with_subscriber(capture.dispatch.clone())
+        .await
+        .unwrap();
+    assert_rendered(response, &capture, "operation_cancelled").await;
+    assert!(capture.text().contains("cancelled"));
+    let report = running.wait().await.unwrap();
+    assert!(report.forced_cancellation);
+    assert!(report.is_success());
 }

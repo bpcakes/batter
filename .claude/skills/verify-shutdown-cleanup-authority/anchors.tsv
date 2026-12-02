@@ -1,7 +1,7 @@
 # file	count	exact text	model element that depends on it
-crates/batter-core/src/lifecycle/state.rs	1	*started = started.earliest(candidate);	CoreRequestSince: the stop clock only moves earlier
-crates/batter-core/src/lifecycle/state.rs	1	.is_some_and(|interruption| interruption >= started.lower_bound())	CoreRequestSince: overlap after tightening
-crates/batter-core/src/lifecycle/state.rs	1	updated >= started.lower_bound()	DriveFinishes: overlap when a prior interruption is recorded
+crates/batter-core/src/lifecycle/state/stop_clock.rs	1	*started = started.earliest(candidate);	CoreRequestSince: the stop clock only moves earlier
+crates/batter-core/src/lifecycle/state/stop_clock.rs	1	.is_some_and(|interruption| interruption >= started.lower_bound())	CoreRequestSince: overlap after tightening
+crates/batter-core/src/lifecycle/state/stop_clock.rs	1	updated >= started.lower_bound()	DriveFinishes: overlap when a prior interruption is recorded
 crates/batter-core/src/lifecycle/state.rs	1	Some(at) => sample.earliest(ClockSample::Current(at)),	CoreRequestSince: Min(t, now)
 crates/batter-core/src/lifecycle/state.rs	1	if self.stop_clock.tighten(started) {	CoreRequestSince: sets failed
 crates/batter-core/src/lifecycle/state.rs	1	&& state.stop_clock.record_prior_interruption(at)	DriveFinishes: sets failed
@@ -60,7 +60,7 @@ crates/batter-core/src/lifecycle/state/timer.rs	1	let _entered = runtime.enter()
 crates/batter-runledger/src/lib.rs	1	let (native, stop) = prepared.start_with_enclosing_clock()?;	DriveCallsNativeStop: common clock domain at startup
 runledger/runledger-runtime/src/supervisor/preparation.rs	1	if !self.clock.shares_domain(&parent) {	Clock-domain validation before native work starts
 runledger/runledger-runtime/src/low_level.rs	1	enclosing.handle.request_since(started)	DriveCallsNativeStop: EnclosingSupervisorShutdown forwards parent stop instant
-crates/batter-core/src/lifecycle.rs	1	self.coordinator.shared.bind_driver_timer();	Clock domain at synchronous owned launch
+crates/batter-core/src/lifecycle/driver.rs	1	self.coordinator.shared.bind_driver_timer();	Clock domain at synchronous owned launch
 crates/batter-core/src/lifecycle/driver.rs	2	let handle = self.owned_shutdown_handle();	Both owned process launches bind the timer
 crates/batter-core/src/startup/driver.rs	2	let handle = supervisor.owned_shutdown_handle();	Both startup owners bind the timer before exposing control
 crates/batter-core/src/startup.rs	1	self.supervisor.owned_shutdown_handle()	Service startup obtains the bound handle

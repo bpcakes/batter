@@ -61,3 +61,9 @@ control handles, abandoned startup and caller-owned drivers have no completion
 publisher. This deliberate source API change makes those invalid waits
 unrepresentable without inventing a shutdown report or coordinator error.
 Observer cloning and waiter cancellation still confer no process ownership.
+
+A joined application panic or requested abort still skips dependent cleanup.
+A finalizer releasing a lease or socket path could otherwise expose the
+resource while hidden work continues. The HTTP adapter instead addresses
+stalled connections at the transport boundary before wrapper abort
+([ADR-008](008-http-transport-ownership.md)).

@@ -11,10 +11,7 @@ use super::{
 };
 use crate::{BoxError, scoped_dispatch};
 use std::collections::HashMap;
-use tokio::{
-    sync::mpsc,
-    task::{AbortHandle, Id, JoinError, JoinSet},
-};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tracing::Instrument;
 
 pub(super) struct TaskExit {
@@ -221,7 +218,7 @@ impl TaskSet {
 
     pub(super) async fn collect_until(
         &mut self,
-        queued: &mut Option<mpsc::Receiver<process::QueuedProcess>>,
+        queued: &mut Option<process::ProcessQueue>,
         coordinator: &LifecycleCoordinator,
         elapsed: impl std::future::Future<Output = ()>,
     ) {
@@ -240,7 +237,7 @@ impl TaskSet {
     /// existing global forced-cancellation boundary instead.
     pub(super) async fn drain_phase(
         &mut self,
-        queued: &mut Option<mpsc::Receiver<process::QueuedProcess>>,
+        queued: &mut Option<process::ProcessQueue>,
         coordinator: &LifecycleCoordinator,
         elapsed: impl std::future::Future<Output = ()>,
         managed: &[(&'static str, ManagedObserver)],
@@ -263,7 +260,7 @@ impl TaskSet {
     /// neither owns nor joins work.
     async fn collect_while(
         &mut self,
-        queued: &mut Option<mpsc::Receiver<process::QueuedProcess>>,
+        queued: &mut Option<process::ProcessQueue>,
         coordinator: &LifecycleCoordinator,
         elapsed: impl std::future::Future<Output = ()>,
         mut each: impl FnMut(&Self, &LifecycleCoordinator),

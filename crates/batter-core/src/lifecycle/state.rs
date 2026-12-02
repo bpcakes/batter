@@ -18,6 +18,9 @@ use std::sync::{
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+mod stop_clock;
+use stop_clock::{StopClock, StopWindow};
+
 mod timer;
 use timer::{ClockSample, DriverClock, DriverState};
 
@@ -45,87 +48,14 @@ impl PendingComponentStart {
     }
 }
 
-/// Process-wide stop timestamp and any latest historical interruption reported
-/// by settled managed components once drain has begun.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum StopClock {
-    #[default]
-    NotStopping,
-    /// Drain preceded launch and its remaining allowance could not be established.
-    PrelaunchBudgetLost(Instant),
-    Stopping {
-        started: ClockSample,
-        latest_prior_interruption: Option<Instant>,
-    },
-}
-
-impl StopClock {
-    const fn started(self) -> Option<Instant> {
-        match self {
-            Self::NotStopping => None,
-            Self::PrelaunchBudgetLost(bound) => Some(bound),
-            Self::Stopping { started, .. } => Some(started.lower_bound()),
-        }
-    }
-
-    /// Record or tighten the process stop timestamp; returns `true` when any
-    /// settled managed component's prior interruption now overlaps the stop window.
-    fn tighten(&mut self, candidate: ClockSample) -> bool {
-        match self {
-            Self::PrelaunchBudgetLost(bound) => {
-                *bound = (*bound).min(candidate.lower_bound());
-                false
-            }
-            Self::NotStopping => {
-                *self = Self::Stopping {
-                    started: candidate,
-                    latest_prior_interruption: None,
-                };
-                false
-            }
-            Self::Stopping {
-                started,
-                latest_prior_interruption,
-            } => {
-                *started = started.earliest(candidate);
-                latest_prior_interruption
-                    .is_some_and(|interruption| interruption >= started.lower_bound())
-            }
-        }
-    }
-
-    /// Record a settled managed component's latest prior interruption after
-    /// drain has begun; returns `true` when it overlaps the recorded stop window.
-    fn record_prior_interruption(&mut self, latest_at: Instant) -> bool {
-        match self {
-            Self::PrelaunchBudgetLost(_) => {
-                panic!("managed work cannot start after a prelaunch drain")
-            }
-            Self::NotStopping => {
-                panic!("managed settlement prior interruption recorded before drain started")
-            }
-            Self::Stopping {
-                started,
-                latest_prior_interruption,
-            } => {
-                let updated =
-                    latest_prior_interruption.map_or(latest_at, |previous| previous.max(latest_at));
-                *latest_prior_interruption = Some(updated);
-                updated >= started.lower_bound()
-            }
-        }
-    }
-}
-
 struct AdmissionState {
     readiness: Readiness,
     progress: ReadinessProgress,
-    supervised: bool,
+    supervision: Supervision,
     driver: DriverState,
     ready_requested: bool,
     pending_startups: usize,
     finite_active: usize,
-    forced: bool,
     failed: bool,
     /// Support-through-drain admission closes at its own stopping point, which
     /// is later than ordinary drain and no later than forced cancellation.
@@ -137,7 +67,7 @@ impl AdmissionState {
     fn publish_ready(&mut self) {
         if self.readiness == Readiness::Starting
             && self.ready_requested
-            && (!self.supervised || self.driver.running())
+            && (self.supervision == Supervision::Standalone || self.driver.running())
             && self.pending_startups == 0
         {
             if !self.progress.may_become_ready(|| self.driver.sample()) {
@@ -148,34 +78,23 @@ impl AdmissionState {
         }
     }
 
-    fn bind_driver_timer(&mut self) {
+    /// Returns whether an already observable stop moved to the owner's clock.
+    fn bind_driver_timer(&mut self) -> bool {
         let previous = match &self.driver {
             DriverState::PrelaunchStop(timer) => Some(timer),
             DriverState::Unbound => None,
-            DriverState::Owned(_) | DriverState::Running(_) => return,
+            DriverState::Owned(_) | DriverState::Running(_) => return false,
         };
         let owner = DriverClock::capture();
-        if let Some(previous) = previous
-            && let StopClock::Stopping { started, .. } = &mut self.stop_clock
-            && !previous.shares_domain(&owner)
+        let changed = if let Some(previous) = previous.filter(|clock| !clock.shares_domain(&owner))
         {
-            // Read the destination first. Time spent sampling the source must
-            // consume the allowance as well as time spent before launch.
-            let now = owner.sample().lower_bound();
-            match previous.sample() {
-                ClockSample::Current(at) => {
-                    let elapsed = at.saturating_duration_since(started.lower_bound());
-                    if let Some(translated) = now.checked_sub(elapsed) {
-                        // Sequential samples preserve the phase budget conservatively.
-                        *started = ClockSample::LowerBound(translated);
-                    } else {
-                        self.stop_clock = StopClock::PrelaunchBudgetLost(now);
-                    }
-                }
-                ClockSample::LowerBound(_) => self.stop_clock = StopClock::PrelaunchBudgetLost(now),
-            }
-        }
+            self.stop_clock.rebind(previous, &owner);
+            true
+        } else {
+            false
+        };
         self.driver = DriverState::Owned(owner);
+        changed
     }
 
     fn request_drain(&mut self, forwarded: Option<Instant>) {
@@ -184,11 +103,15 @@ impl AdmissionState {
         if forwarded.is_none() && self.stop_clock.started().is_some() {
             return;
         }
+        let now = self.sample_stop_clock();
+        self.request_drain_at(now, forwarded);
+    }
+
+    fn sample_stop_clock(&mut self) -> ClockSample {
         if matches!(self.driver, DriverState::Unbound) {
             self.driver = DriverState::PrelaunchStop(DriverClock::capture());
         }
-        let now = self.driver.sample();
-        self.request_drain_at(now, forwarded);
+        self.driver.sample()
     }
 
     fn request_drain_at(&mut self, sample: ClockSample, forwarded: Option<Instant>) {
@@ -207,18 +130,16 @@ impl AdmissionState {
 }
 
 impl Shared {
-    pub(super) fn new(supervised: Supervision) -> Self {
-        let supervised = supervised == Supervision::Driven;
+    pub(super) fn new(supervision: Supervision) -> Self {
         Self {
             admission: Mutex::new(AdmissionState {
                 readiness: Readiness::Starting,
                 progress: ReadinessProgress::Pending(None),
-                supervised,
+                supervision,
                 driver: DriverState::Unbound,
                 ready_requested: false,
                 pending_startups: 0,
                 finite_active: 0,
-                forced: false,
                 failed: false,
                 support_closed: false,
                 stop_clock: StopClock::default(),
@@ -229,6 +150,16 @@ impl Shared {
             cancel: CancellationToken::new(),
             changed: Notify::new(),
         }
+    }
+
+    /// The stop time plus the recorded allowance. A tightened stop clock moves
+    /// it earlier, never later.
+    pub(super) fn abort_deadline(&self) -> Option<Instant> {
+        let state = self.lock();
+        let Supervision::Driven(allowance) = state.supervision else {
+            return None;
+        };
+        state.stop_clock.window()?.deadline(allowance)
     }
 
     fn lock(&self) -> MutexGuard<'_, AdmissionState> {
@@ -296,7 +227,10 @@ impl Shared {
     }
 
     pub(super) fn bind_driver_timer(&self) {
-        self.lock().bind_driver_timer();
+        let changed = self.lock().bind_driver_timer();
+        if changed {
+            self.changed.notify_waiters();
+        }
     }
 
     pub(super) fn start_driver(&self) -> PhaseTimer {
@@ -360,10 +294,10 @@ impl Shared {
     /// a duration for the histogram. Recorder callbacks run after this returns.
     pub(super) fn shutdown_duration(&self) -> Option<std::time::Duration> {
         let state = self.lock();
-        let StopClock::Stopping {
+        let Some(StopWindow::Recorded {
             started: ClockSample::Current(started),
             ..
-        } = state.stop_clock
+        }) = state.stop_clock.window()
         else {
             return None;
         };
@@ -388,13 +322,30 @@ impl Shared {
         }
     }
 
+    pub(super) fn cancelled_at(&self) -> Option<Instant> {
+        self.lock().stop_clock.cancelled()
+    }
+
     pub(super) async fn stop_before(&self, known: Instant) -> Instant {
+        self.earlier_than(known, Self::stop_started).await
+    }
+
+    /// Wait until the abort deadline is earlier than `known`. Only a stop
+    /// clock moving earlier changes it, and every such move notifies.
+    pub(super) async fn abort_before(&self, known: Instant) -> Instant {
+        self.earlier_than(known, Self::abort_deadline).await
+    }
+
+    /// Wait until `read` reports an instant earlier than `known`, reading it
+    /// again after each change. The notification is enabled before each read,
+    /// so a change between the read and the wait is not missed.
+    async fn earlier_than(&self, known: Instant, read: fn(&Self) -> Option<Instant>) -> Instant {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(started) = self.stop_started().filter(|started| *started < known) {
-                return started;
+            if let Some(instant) = read(self).filter(|instant| *instant < known) {
+                return instant;
             }
             changed.await;
         }
@@ -403,8 +354,13 @@ impl Shared {
     pub(super) fn force_cancel(&self) {
         {
             let mut state = self.lock();
-            state.request_drain(None);
-            state.forced = true;
+            if state.stop_clock.cancelled().is_none() {
+                let now = state.sample_stop_clock();
+                if state.stop_clock.started().is_none() {
+                    state.request_drain_at(now, None);
+                }
+                state.stop_clock.force(now);
+            }
             state.support_closed = true;
             self.publish_readiness(&state);
         }
@@ -451,7 +407,7 @@ impl Shared {
     ) -> PeriodicAdmission {
         let support = support == PeriodicRole::Support;
         let state = self.lock();
-        if state.forced || !state.driver.running() {
+        if state.stop_clock.cancelled().is_some() || !state.driver.running() {
             return PeriodicAdmission::Stopped;
         }
         let draining = matches!(state.readiness, Readiness::Draining | Readiness::Stopped);
@@ -531,12 +487,16 @@ impl PhaseTimer {
 
     pub(super) async fn elapsed(&mut self, shared: &Shared, allowance: std::time::Duration) {
         loop {
-            let started = match shared.lock().stop_clock {
-                StopClock::PrelaunchBudgetLost(_) => return,
-                StopClock::NotStopping => panic!("phase wait follows drain"),
-                StopClock::Stopping { started, .. } => started.lower_bound(),
+            let window = shared
+                .lock()
+                .stop_clock
+                .window()
+                .expect("phase wait follows drain");
+            let StopWindow::Recorded { started, .. } = window else {
+                return;
             };
-            let Some(deadline) = started.checked_add(allowance) else {
+            let started = started.lower_bound();
+            let Some(deadline) = window.deadline(allowance) else {
                 return;
             };
             self.0.as_mut().reset(deadline);
@@ -550,8 +510,8 @@ impl PhaseTimer {
 }
 
 /// Retains the transition lock through the actual bounded enqueue. There is no
-/// mutable access to state outside this module. Native enqueue may wake its
-/// receiver under this guard; readiness snapshots therefore remain lock-free.
+/// mutable access to state outside this module. The driver receives its
+/// notification after the guard is released.
 pub(super) struct Admission<'a>(MutexGuard<'a, AdmissionState>);
 
 impl Admission<'_> {
@@ -562,7 +522,7 @@ impl Admission<'_> {
     ) -> Result<(), ProcessAdmissionError> {
         let queue_closed = queue_closed == QueueState::Closed;
         let state = &self.0;
-        if state.forced
+        if state.stop_clock.cancelled().is_some()
             || state.failed
             || queue_closed
             || ancestor.is_some_and(|active| !active.load(Ordering::Acquire))
@@ -597,7 +557,8 @@ pub(super) enum PeriodicAdmission {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Supervision {
-    Driven,
+    /// Driven by a supervisor with an immutable drain-plus-cancel allowance.
+    Driven(std::time::Duration),
     Standalone,
 }
 

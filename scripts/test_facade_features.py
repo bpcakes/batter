@@ -166,5 +166,103 @@ class ShippedOutboundSelectionTests(unittest.TestCase):
         self.assertLessEqual({"gzip", "http2"}, set(next(iter(own.values()))))
 
 
+class SqlxOfflineTests(unittest.TestCase):
+    @staticmethod
+    def metadata(*dependencies):
+        return {"workspace_members": ["adapter"],
+                "packages": [{"id": "adapter", "name": "batter-sqlx", "dependencies": list(dependencies)}]}
+
+    SQLX = {"name": "sqlx", "kind": None, "features": ["runtime-tokio", "postgres", "macros"],
+            "uses_default_features": False}
+
+    @staticmethod
+    def shape(name, features=("offline",), defaults=False):
+        return {"name": name, "kind": None, "features": list(features), "uses_default_features": defaults}
+
+    def test_sqlx_macros_with_or_without_the_shape_edges_passes(self):
+        dev_core = {"name": "sqlx-core", "kind": "dev", "features": ["json"], "uses_default_features": True}
+        facade.declared_sqlx_offline(self.metadata(self.SQLX, dev_core))
+        facade.declared_sqlx_offline(
+            self.metadata(self.SQLX, self.shape("sqlx-core"), self.shape("sqlx-postgres")))
+
+    def test_a_shape_edge_beyond_offline_is_rejected(self):
+        for edge in (self.shape("sqlx-core", ("offline", "json")),
+                     self.shape("sqlx-postgres", defaults=True)):
+            with self.subTest(edge=edge), self.assertRaisesRegex(RuntimeError, edge["name"]):
+                facade.declared_sqlx_offline(self.metadata(self.SQLX, edge))
+
+    def test_another_internal_sqlx_dependency_is_rejected(self):
+        for name in ("sqlx-sqlite", "sqlx-mysql", "sqlx-macros-core"):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
+                facade.declared_sqlx_offline(self.metadata(self.SQLX, self.shape(name)))
+
+    def test_sqlx_without_macros_is_rejected_even_with_the_shape_edges(self):
+        plain = dict(self.SQLX, features=["runtime-tokio", "postgres"])
+        with self.assertRaisesRegex(RuntimeError, "macros feature"):
+            facade.declared_sqlx_offline(
+                self.metadata(plain, self.shape("sqlx-core"), self.shape("sqlx-postgres")))
+
+    def test_the_workspace_manifest_coordinates_offline_through_macros(self):
+        metadata = json.loads(facade.execute(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], facade.ROOT))
+        facade.declared_sqlx_offline(metadata)
+
+
+class SqlxResolvedShapeTests(unittest.TestCase):
+    @staticmethod
+    def graph(*, adapter_core="core", driver_core="core", core_kind=None):
+        names = {"adapter": "batter-sqlx", "tool": "other-tool", "driver": "sqlx", "pg": "sqlx-postgres",
+                 "core": "sqlx-core", "other-source": "sqlx-core", "old-core": "sqlx-core",
+                 "old-driver": "sqlx", "old-pg": "sqlx-postgres", "old-adapter": "batter-sqlx"}
+
+        def edge(pkg, kind=None):
+            return {"name": names[pkg].replace("-", "_"), "pkg": pkg, "dep_kinds": [{"kind": kind}]}
+
+        deps = {"adapter": [edge("driver"), edge("pg"), edge("old-driver", "dev")],
+                "driver": [edge("pg")], "tool": [edge("old-adapter")],
+                "old-adapter": [edge("old-driver")], "old-driver": [edge("old-core"), edge("old-pg")]}
+        if adapter_core:
+            deps["adapter"].append(edge(adapter_core, core_kind))
+        if driver_core:
+            deps["driver"].append(edge(driver_core))
+        return {"workspace_members": ["adapter", "tool"],
+                "packages": [{"id": pkg, "name": name, "version": "0.8.0" if pkg.startswith("old-") else "0.9.0"}
+                             for pkg, name in names.items()],
+                "resolve": {"nodes": [{"id": pkg, "deps": deps.get(pkg, [])} for pkg in names]}}
+
+    def test_independent_graph_and_dev_edges_do_not_change_the_adapters_driver(self):
+        facade.resolved_sqlx_shape(self.graph())
+        facade.resolved_sqlx_shape(self.graph(adapter_core="old-core", core_kind="build"))
+
+    def test_feature_only_edges_are_optional_when_macros_provides_offline(self):
+        facade.resolved_sqlx_shape(self.graph(adapter_core=None))
+
+    def test_mismatched_package_ids_on_the_normal_edges_are_rejected(self):
+        for other in ("other-source", "old-core"):
+            with self.subTest(other=other), self.assertRaisesRegex(RuntimeError, "sqlx-core package ID mismatch"):
+                facade.resolved_sqlx_shape(self.graph(adapter_core=other))
+
+    def test_a_missing_driver_edge_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "sqlx-core package ID mismatch"):
+            facade.resolved_sqlx_shape(self.graph(driver_core=None))
+
+    def test_consumer_driver_requirement_is_exactly_the_wire_tested_version(self):
+        metadata = json.loads(facade.execute(
+            ["cargo", "metadata", "--format-version", "1", "--locked"], facade.ROOT))
+        adapter = facade.workspace_sqlx_adapter(metadata)
+        declared, = (dep for dep in adapter["dependencies"]
+                     if dep["name"] == "sqlx-postgres" and dep["kind"] is None)
+        node = next(node for node in metadata["resolve"]["nodes"] if node["id"] == adapter["id"])
+        edge, = (edge for edge in node["deps"] if edge["name"] == "sqlx_postgres"
+                 and any(kind["kind"] is None for kind in edge["dep_kinds"]))
+        driver = next(pkg for pkg in metadata["packages"] if pkg["id"] == edge["pkg"])
+        self.assertEqual(declared["req"], "=" + driver["version"])
+
+    def test_the_workspace_adapter_and_driver_resolve_the_same_packages(self):
+        metadata = json.loads(facade.execute(
+            ["cargo", "metadata", "--format-version", "1", "--locked"], facade.ROOT))
+        facade.resolved_sqlx_shape(metadata)
+
+
 if __name__ == "__main__":
     unittest.main()

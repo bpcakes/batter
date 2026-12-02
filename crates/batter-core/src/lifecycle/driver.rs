@@ -529,6 +529,12 @@ impl RunningSupervisor {
 }
 
 impl Supervisor {
+    /// Bind the owner clock at synchronous launch, before exposing shutdown control.
+    pub(crate) fn owned_shutdown_handle(&self) -> ShutdownHandle {
+        self.coordinator.shared.bind_driver_timer();
+        self.handle()
+    }
+
     /// Start an owned driver on the current Tokio runtime. Calling this method
     /// is the explicit execution boundary; registration itself remains inert.
     ///

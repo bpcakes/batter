@@ -8,7 +8,9 @@ use tokio::time::Instant;
 async fn settlement_propagates_each_earlier_clock_even_during_a_stop_callback() {
     use std::task::{Context, Waker};
     let mut cx = Context::from_waker(Waker::noop());
-    let shared = Arc::new(crate::lifecycle::state::Shared::new(Supervision::Driven));
+    let shared = Arc::new(crate::lifecycle::state::Shared::new(Supervision::Driven(
+        Duration::from_secs(1),
+    )));
     let coordinator = crate::lifecycle::LifecycleCoordinator {
         shared: shared.clone(),
     };

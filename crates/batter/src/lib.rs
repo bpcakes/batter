@@ -36,6 +36,7 @@
 //! | A PostgreSQL pool the service owns | `sqlx::pool_in` after `reserve_cleanup` with the pool's `sqlx::PgSessionProfile`, returning the `sqlx::PgProfiledPool` (feature `sqlx`); `runledger::RunledgerDatabase` when Runledger runs on the same pool (feature `runledger`) | a pool built outside startup with a manual close |
 //! | Routines, triggers and constraint triggers a release owns | one `sqlx::managed::ManagedObjectManifest` built from in-place source files: `sqlx::PgLease::migrate_and_apply` at setup, then the same manifest in `sqlx::verification::VerificationPlan::with_managed_objects` at readiness (feature `sqlx`) | whole routine bodies restated in new migrations, a constraint trigger created in a migration (it binds the previously installed body), or objects applied by hand before or after `PgLease::migrate` |
 //! | A transaction write | `sqlx::run_atomic_in`, or `sqlx::run_atomic_with_in` for an exhaustive failure policy; use their `run_atomic_profiled_in` / `run_atomic_profiled_with_in` counterparts with a profiled pool. For a durable job in the same transaction, wrap `runledger::run_atomic` in the caller's `context.run` | `sqlx::low_level::PgAtomicTransaction`, which leaves commit confirmation to the caller |
+//! | The last database read before an irreversible external effect, such as a provider request | `sqlx::PgDecisionRead::within` with the service's `sqlx::PgProfiledPool` and the caller's context, then one consuming `fetch_one`, `fetch_optional`, `fetch_all` or `execute` with one SQLx query value as built, an ordinary query or DML statement; it retires the connection with nothing awaited after the result. Treat `Interrupted` at `sqlx::PgDecisionStage::Statement` as an unknown outcome (feature `sqlx`) | `sqlx::PgLease::with_connection` or `sqlx::PgQueryHandle`, which await a pool-return handshake after the result; a `with_retiring_connection` closure, which can run several statements or open a transaction; a plain `PgPool`, which `within` rejects because a returned session may still hold a raw transaction; a value drained through `sqlx::Execute::take_arguments`, which the read refuses; `BEGIN`, `START TRANSACTION`, `CALL` or `DO`, whose transaction effects it cannot observe because SQLx 0.9 exposes no await-free server transaction status, and asking with another statement would await after the result |
 //! | Quota admission | `runlimit::http::HttpQuota` when Batter orders deadline, authentication and quota before the body (feature `runlimit-axum`); `runlimit::Quota::run` inside your own work; `runlimit::native_transport` when the application owns subject derivation and rejection mapping (features `runlimit-native-http`, `runlimit-native-axum`) | the native Tower layer under `HttpBoundary`, which receives no deadline or ordering from it |
 //! | Async work under a concurrency bound | [`admission::Bulkhead::run`] owns admission, execution and permit release | `Bulkhead::enter` was removed because it left permit lifetime and context checks with the caller |
 //! | Synchronous CPU work or blocking I/O under a concurrency bound | [`admission::Bulkhead::run_blocking`] with the caller's context, matching its exhaustive [`admission::BlockingError`] in separate arms | the removed `Bulkhead::enter` with its permit moved into `tokio::task::spawn_blocking` by hand, a permit held by the awaiting future, or unbounded `spawn_blocking` |
@@ -91,7 +92,7 @@
 
 pub use batter_core::*;
 
-/// Synchronous envelope encryption and stable MAC keys.
+/// Synchronous envelope encryption, stable MAC keys, and unkeyed digest comparison.
 ///
 /// Enabled by the `at-rest` feature. The implementation remains the standalone
 /// [`batter_at_rest`] package, and every item has the same type identity through
@@ -99,6 +100,7 @@ pub use batter_core::*;
 ///
 /// ```
 /// let _: Option<batter::at_rest::Keyring> = None;
+/// assert!(batter::at_rest::constant_time_eq(&[7_u8; 32], &[7_u8; 32]));
 /// ```
 #[cfg(feature = "at-rest")]
 pub mod at_rest {
@@ -191,11 +193,11 @@ pub mod outbound_http {
 ///     &'static str,
 ///     tokio::net::TcpListener,
 ///     ::axum::Router,
-/// ) -> Result<(), batter::RegistrationError> = batter::axum::low_level::register_http;
+/// ) -> Result<(), batter::RegistrationError> = batter::axum::low_level::register_http_in;
 /// ```
 ///
 /// ```compile_fail,E0432
-/// use batter::axum::register_http;
+/// use batter::axum::register_http_in;
 /// ```
 #[cfg(feature = "axum")]
 pub mod axum {

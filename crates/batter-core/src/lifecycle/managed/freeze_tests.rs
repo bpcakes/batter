@@ -19,7 +19,7 @@ impl ManagedSettlement for Earlier {
 
 #[tokio::test(start_paused = true)]
 async fn clock_tightened_between_outcome_captures_applies_to_every_frozen_record() {
-    let shared = Arc::new(Shared::new(Supervision::Driven));
+    let shared = Arc::new(Shared::new(Supervision::Driven(Duration::from_secs(1))));
     let earlier = Instant::now();
     tokio::time::advance(Duration::from_secs(1)).await;
     shared.request();

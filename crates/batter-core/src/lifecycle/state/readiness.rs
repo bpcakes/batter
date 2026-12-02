@@ -28,12 +28,16 @@ impl ReadinessProgress {
 
 impl Shared {
     pub(crate) fn set_readiness_deadline(&self, deadline: Instant) {
-        {
+        let clock_changed = {
             let mut state = self.lock();
-            state.bind_driver_timer();
+            let changed = state.bind_driver_timer();
             if matches!(state.progress, ReadinessProgress::Pending(_)) {
                 state.progress = ReadinessProgress::Pending(Some(deadline));
             }
+            changed
+        };
+        if clock_changed {
+            self.changed.notify_waiters();
         }
         self.expire_readiness();
     }
@@ -111,7 +115,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn transition_refuses_late_readiness_before_timer_poll() {
-        let shared = Shared::new(Supervision::Driven);
+        let shared = Shared::new(Supervision::Driven(Duration::from_secs(1)));
         shared.set_readiness_deadline(Instant::now() + Duration::from_secs(1));
         shared.start_driver();
         tokio::time::advance(Duration::from_secs(1)).await;

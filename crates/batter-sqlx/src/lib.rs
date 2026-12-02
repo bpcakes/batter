@@ -39,6 +39,17 @@
 //! rollback. Detached server sessions can outlive [`PgPool::close`] and exceed
 //! the pool's `max_connections`. Applications own remote outcome reconciliation.
 //!
+//! For the last decision before an irreversible external effect, use
+//! [`PgDecisionRead`]: one prepared native statement whose connection is
+//! retired for every outcome, with nothing awaited after its result.
+//!
+//! Migration: `batter-sqlx` enables SQLx's `offline` feature for its private
+//! decision executor, so custom [`sqlx::Executor`] and
+//! `sqlx_core::any::AnyConnectionBackend` implementations in the same build
+//! must implement `describe`, and crates depending on another SQLx driver crate
+//! directly rather than through `sqlx` must enable that driver's `offline`
+//! feature.
+//!
 #![forbid(unsafe_code)]
 
 use crate::managed::ConnectionDisposition;
@@ -47,6 +58,7 @@ mod atomic;
 mod atomic_context;
 mod atomic_policy;
 mod atomic_runner;
+mod decision_read;
 mod failure;
 mod native_query;
 mod pooled_query;
@@ -75,6 +87,7 @@ pub use atomic_runner::{
 /// Caller-owned transactions and pools. These entry points require explicit
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].
 pub mod low_level;
+pub use decision_read::{PgDecisionError, PgDecisionRead, PgDecisionStage, try_get_unique};
 pub use failure::{FailureClass, SqlxFailure};
 pub use native_query::PgNativeQuery;
 pub use pooled_query::PgQueryHandle;
@@ -530,6 +543,7 @@ pub async fn probe(
 /// registration with this function. Native-hook construction is deliberately
 /// confined to [`low_level::pool_in`]. No deprecated shim preserves that gap.
 ///
+/// Configure a direct or session-pooled endpoint as required by [`PgProfiledPool`].
 /// The pre-reserved slot cannot reject registration. Positive capacity is
 /// validated before SQLx construction; construction and registration never yield.
 /// All three session hooks are library-owned; other native pool options remain.
@@ -538,6 +552,10 @@ pub async fn probe(
 /// The registered finalizer awaits native close after dependent work stops.
 /// Clones share both capacity and closure; closing one closes all views. This
 /// does not prove remote cancellation or detached server-session termination.
+/// If supervision skips cleanup, the finalizer drops its handle without
+/// awaiting pool closure. Surviving handles keep the pool live. When the client
+/// disconnects, PostgreSQL cleans up open transactions after detecting the
+/// disconnect. Client exit sets no deadline for rollback or lock release.
 ///
 /// ```no_run
 /// use batter_core::cleanup::{CleanupBudget, CleanupStack};
