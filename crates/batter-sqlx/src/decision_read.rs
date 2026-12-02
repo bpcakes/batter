@@ -239,8 +239,10 @@ impl<'pool> PgDecisionRead<'pool> {
     /// `RowNotFound`. More than one row fails closed with
     /// [`PgDecisionError::MultipleRows`] without running the row decoder.
     ///
-    /// Migration: Pass a [`PgDecisionQuery`] instead of `PgNativeQuery`, and
-    /// handle [`PgDecisionError::MultipleRows`] when a query is not unique.
+    /// Migration: For a final decision, replace `query.fetch_one_on(connection)`,
+    /// `query.fetch_one_with(executor)`, or a `PgNativeQuery` argument with
+    /// `decision.fetch_one(query)` taking a [`PgDecisionQuery`], and handle
+    /// [`PgDecisionError::MultipleRows`] when a query is not unique.
     pub async fn fetch_one<D: PgDecisionDecode>(
         self,
         query: PgDecisionQuery<D>,
@@ -253,8 +255,10 @@ impl<'pool> PgDecisionRead<'pool> {
     /// `None` for zero rows. More than one row fails closed with
     /// [`PgDecisionError::MultipleRows`] without running the row decoder.
     ///
-    /// Migration: Pass a [`PgDecisionQuery`] instead of `PgNativeQuery`, and
-    /// handle [`PgDecisionError::MultipleRows`] when a query can match >1 row.
+    /// Migration: For a final decision, replace `query.fetch_optional_on(connection)`,
+    /// `query.fetch_optional_with(executor)`, or a `PgNativeQuery` argument with
+    /// `decision.fetch_optional(query)` taking a [`PgDecisionQuery`], and handle
+    /// [`PgDecisionError::MultipleRows`] when a query can match >1 row.
     pub async fn fetch_optional<D: PgDecisionDecode>(
         self,
         query: PgDecisionQuery<D>,
@@ -268,7 +272,9 @@ impl<'pool> PgDecisionRead<'pool> {
     /// error drops the buffer before any decoder runs. Bound the result set in
     /// SQL to limit memory.
     ///
-    /// Migration: Pass a [`PgDecisionQuery`] instead of `PgNativeQuery`.
+    /// Migration: For a final decision, replace `query.fetch_all_on(connection)`,
+    /// `query.fetch_all_with(executor)`, or a `PgNativeQuery` argument with
+    /// `decision.fetch_all(query)` taking a [`PgDecisionQuery`].
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -304,7 +310,9 @@ impl<'pool> PgDecisionRead<'pool> {
     /// `map`, `try_map`) are rejected at compile time instead of discarding
     /// their decoder.
     ///
-    /// Migration: Pass an unmapped [`PgDecisionQuery::new`] instead of `PgNativeQuery`.
+    /// Migration: For a final decision, replace `query.execute_on(connection)`,
+    /// `query.execute_with(executor)`, or a `PgNativeQuery` argument with
+    /// `decision.execute(query)` taking an unmapped [`PgDecisionQuery::new`].
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,

@@ -162,9 +162,11 @@ class ShippedOutboundSelectionTests(unittest.TestCase):
 
 class SqlxOfflineTests(unittest.TestCase):
     @staticmethod
-    def metadata(*dependencies):
+    def metadata(*dependencies, features=None):
         return {"workspace_members": ["adapter"],
-                "packages": [{"id": "adapter", "name": "batter-sqlx", "dependencies": list(dependencies)}]}
+                "packages": [{"id": "adapter", "name": "batter-sqlx",
+                              "dependencies": list(dependencies),
+                              "features": features or {}}]}
 
     SQLX = {"name": "sqlx", "kind": None, "req": "=0.9.0",
             "features": ["runtime-tokio", "postgres", "migrate", "uuid"],
@@ -189,6 +191,9 @@ class SqlxOfflineTests(unittest.TestCase):
             bad = dict(self.SQLX, features=["runtime-tokio", "postgres", feature])
             with self.subTest(feature=feature), self.assertRaisesRegex(RuntimeError, "must not enable"):
                 facade.declared_sqlx_offline(self.metadata(bad))
+        for action in ("sqlx/macros", "sqlx?/offline", "sqlx/derive", "sqlx/default"):
+            with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, "must not forward forbidden sqlx features"):
+                facade.declared_sqlx_offline(self.metadata(self.SQLX, features={"test-support": [action]}))
 
     def test_unpinned_or_partial_sqlx_version_requirement_is_rejected(self):
         for req in ("^0.9.0", "0.9.0", ">=0.9.0", "=0.9", "=0", "=0.9.*"):
@@ -272,6 +277,56 @@ class SqlxResolvedShapeTests(unittest.TestCase):
         metadata = json.loads(facade.execute(
             ["cargo", "metadata", "--format-version", "1", "--locked"], facade.ROOT))
         facade.resolved_sqlx_shape(metadata)
+
+    def test_isolated_sqlx_consumer_graph_rejects_forwarded_macros_and_offline_features(self):
+        def consumer_graph(selected, *, sqlx_features=("runtime-tokio", "postgres", "migrate", "uuid")):
+            pkgs = ["consumer", "batter-core", "batter-sqlx", "sqlx"]
+            if "sqlx-test-support" in selected:
+                pkgs += ["batter-test-support", "postgres-test-harness"]
+            if "runlimit-postgres" in selected:
+                pkgs += ["batter-runlimit", "runlimit-core", "runlimit-postgres"]
+            packages = [{"id": p, "name": p, "version": "0.9.0", "source": None} for p in pkgs]
+            nodes = []
+            for p in pkgs:
+                features = list(sqlx_features) if p == "sqlx" else []
+                deps = ([{"pkg": child, "dep_kinds": [{"kind": None}]} for child in pkgs if child != "consumer"]
+                        if p == "consumer" else [])
+                nodes.append({"id": p, "features": features, "deps": deps})
+            return {"packages": packages, "resolve": {"root": "consumer", "nodes": nodes}}
+
+        facade.check_graph(consumer_graph(("sqlx",)), ("sqlx",), set())
+        facade.check_graph(consumer_graph(("sqlx-test-support",)), ("sqlx-test-support",), set())
+        for selected in (("sqlx",), ("sqlx-test-support",)):
+            for feature in ("macros", "offline", "derive", "default", "sqlx-macros"):
+                with self.subTest(selected=selected, feature=feature), self.assertRaisesRegex(
+                    RuntimeError, "SQLx-only consumer graph enabled forbidden SQLx features"
+                ):
+                    facade.check_graph(
+                        consumer_graph(selected, sqlx_features=("postgres", feature)), selected, set()
+                    )
+        # Bridges whose native crates use SQLx macros continue to pass.
+        facade.check_graph(
+            consumer_graph(("sqlx", "runlimit-postgres"), sqlx_features=("postgres", "macros")),
+            ("sqlx", "runlimit-postgres"), set(),
+        )
+
+        def build_tree(sqlx_f="migrate,postgres,runtime-tokio,sqlx-postgres,uuid",
+                       core_f="_rt-tokio,crc,default,migrate,sha2,tokio,tokio-stream,uuid",
+                       pg_f="migrate,uuid", extra=""):
+            lines = [f"sqlx v0.9.0|{sqlx_f}", f"sqlx-core v0.9.0|{core_f}", f"sqlx-postgres v0.9.0|{pg_f}"]
+            if extra:
+                lines.append(extra)
+            return "\n".join(lines)
+
+        facade.check_sqlx_consumer_tree(build_tree(), ("sqlx-test-support",))
+        for bad_tree, pattern in (
+            (build_tree(extra="sqlx-macros v0.9.0|macros,postgres"), "compiled sqlx-macros"),
+            (build_tree(sqlx_f="macros,postgres"), "forbidden sqlx features"),
+            (build_tree(core_f="migrate,offline"), "sqlx-core/offline"),
+            (build_tree(pg_f="migrate,offline"), "sqlx-postgres/offline"),
+        ):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(RuntimeError, pattern):
+                facade.check_sqlx_consumer_tree(bad_tree, ("sqlx-test-support",))
 
 
 if __name__ == "__main__":

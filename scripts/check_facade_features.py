@@ -278,6 +278,13 @@ def run_metadata(cargo: list[str], host: str, cwd: Path) -> dict:
     return json.loads(execute(args + ["--offline"], cwd))
 
 
+def is_sqlx_only_consumer(selected: tuple[str, ...]) -> bool:
+    chosen = set(selected)
+    return bool(chosen & {"sqlx", "sqlx-test-support"}) and not (
+        chosen & (RUNLEDGER_SELECTORS | {"runlimit-postgres"})
+    )
+
+
 def check_graph(metadata: dict, selected: tuple[str, ...], known: set[tuple[str, str, str | None]]) -> None:
     drift = source_tuples(metadata) - known
     if drift:
@@ -291,6 +298,32 @@ def check_graph(metadata: dict, selected: tuple[str, ...], known: set[tuple[str,
                 f"{selected}: normal graph expected {package}={expected}, "
                 f"observed {package in names}; names={sorted(names)}"
             )
+    if is_sqlx_only_consumer(selected):
+        forbidden_sqlx = sorted(
+            resolved_features(metadata, "sqlx") & (SQLX_FORBIDDEN_FEATURES | {"sqlx-macros"})
+        )
+        if forbidden_sqlx:
+            raise RuntimeError(
+                f"{selected}: SQLx-only consumer graph enabled forbidden SQLx features {forbidden_sqlx}"
+            )
+
+
+def check_sqlx_consumer_tree(tree: str, selected: tuple[str, ...]) -> None:
+    """Verify Resolver-v3 consumer trees exclude SQLx proc-macros and offline support."""
+    for macro_pkg in ("sqlx-macros", "sqlx-macros-core"):
+        if tree_features(tree, macro_pkg):
+            raise RuntimeError(f"{selected}: SQLx-only consumer compiled {macro_pkg}")
+    sqlx_sets = tree_features(tree, "sqlx")
+    if not sqlx_sets:
+        raise RuntimeError(f"{selected}: expected sqlx in consumer tree")
+    for features in sqlx_sets.values():
+        bad = sorted(features & (SQLX_FORBIDDEN_FEATURES | {"sqlx-macros"}))
+        if bad:
+            raise RuntimeError(f"{selected}: consumer tree enabled forbidden sqlx features {bad}")
+    for driver_pkg in ("sqlx-core", "sqlx-postgres"):
+        driver_sets = tree_features(tree, driver_pkg)
+        if not driver_sets or any("offline" in features for features in driver_sets.values()):
+            raise RuntimeError(f"{selected}: consumer tree enabled {driver_pkg}/offline")
 
 
 # `cargo tree` flags that list each package with its features, one per line,
@@ -354,6 +387,9 @@ def run_positive_case(cargo: list[str], host: str, root_lock: bytes,
     (case / "src/main.rs").write_text(facade_source(selected))
     metadata = run_metadata(cargo, host, case)
     check_graph(metadata, selected, known)
+    if is_sqlx_only_consumer(selected):
+        tree = execute(cargo + ["tree", "-e", "normal", "--locked"] + TREE_FEATURES, case)
+        check_sqlx_consumer_tree(tree, selected)
     execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
     if (ROOT / "Cargo.lock").read_bytes() != root_lock:
         raise RuntimeError("repository Cargo.lock changed during facade consumer checks")
@@ -755,7 +791,8 @@ def workspace_sqlx_adapter(metadata: dict) -> dict:
 
 
 def declared_sqlx_offline(metadata: dict) -> None:
-    normal = [dep for dep in workspace_sqlx_adapter(metadata)["dependencies"] if dep["kind"] is None]
+    adapter = workspace_sqlx_adapter(metadata)
+    normal = [dep for dep in adapter["dependencies"] if dep["kind"] is None]
     internal = sorted(dependency["name"] for dependency in normal
                       if dependency["name"] in SQLX_INTERNAL_CRATES)
     if internal:
@@ -768,6 +805,16 @@ def declared_sqlx_offline(metadata: dict) -> None:
     if declared["uses_default_features"] or forbidden:
         raise RuntimeError(
             f"batter-sqlx must not enable default/macros/derive/offline features on sqlx: {declared}"
+        )
+    forwarded: list[str] = []
+    for feature_name, actions in adapter.get("features", {}).items():
+        for action in actions:
+            target, sep, subfeature = action.removeprefix("dep:").partition("/")
+            if sep and target.rstrip("?") == "sqlx" and subfeature in SQLX_FORBIDDEN_FEATURES:
+                forwarded.append(f"{feature_name} -> {action}")
+    if forwarded:
+        raise RuntimeError(
+            f"batter-sqlx features must not forward forbidden sqlx features: {sorted(forwarded)}"
         )
     if not EXACT_SEMVER_PIN.fullmatch(declared.get("req", "")):
         raise RuntimeError(
