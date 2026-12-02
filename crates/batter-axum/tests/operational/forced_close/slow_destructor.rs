@@ -122,7 +122,7 @@ async fn holding(client: &mut TcpStream, holder: Holder, entered: &AtomicBool) {
 /// wrapper is aborted and cleanup is skipped instead of running beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn cleanup_waits_for_a_slow_body_destructor_or_is_skipped_at_the_abort_deadline() {
-    slow_destructor(register_http, Holder::Body).await;
+    slow_destructor(register_http_in::<Supervisor>, Holder::Body).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -132,7 +132,7 @@ async fn peer_server_cleanup_waits_for_a_slow_body_destructor_or_is_skipped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn cleanup_waits_for_a_slow_in_flight_handler_destructor_or_is_skipped() {
-    slow_destructor(register_http, Holder::Handler).await;
+    slow_destructor(register_http_in::<Supervisor>, Holder::Handler).await;
 }
 
 async fn slow_destructor(register: RegisterHttp, holder: Holder) {

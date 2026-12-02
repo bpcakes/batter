@@ -83,8 +83,8 @@ type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sy
 
 /// Application-selected HTTP completion-event level, carried in response extensions.
 ///
-/// [`low_level::observe_http`] and [`low_level::request_scope`] read this from the response returned by
-/// their inner middleware. Without it, 5xx responses emit WARN and other responses
+/// [`HttpBoundary`] and [`low_level::operational_http`] read this from the
+/// response returned by their inner middleware. Without it, 5xx responses emit WARN and other responses
 /// emit INFO. A future dropped before a response still emits WARN. This changes
 /// only event severity: actual status, HTTP outcome, sanitized fields and the
 /// number of events stay unchanged. The `batter.http` span remains at INFO.
@@ -96,7 +96,9 @@ type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sy
 /// observation. The extension is retained on the response and is not an HTTP
 /// header. Request extensions, client headers and route names do not select levels.
 /// Middleware replacing a response or its status must retain, replace or remove
-/// this extension to match its policy. The status-only probes do not set an override.
+/// this extension to match its policy. The empty-body liveness probe sets no
+/// override, rendered liveness removes one, and readiness probes set their
+/// policy's severity.
 /// Only the outermost observer emits a completion event, so it reads the
 /// override retained on the response it actually returns.
 ///
@@ -106,7 +108,7 @@ type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sy
 ///
 /// ```
 /// use axum::{Extension, Router, http::StatusCode, middleware, routing::get};
-/// use batter_axum::{HttpObservationLevel, low_level::observe_http};
+/// use batter_axum::{HttpObservationLevel, low_level::operational_http};
 /// use tracing::Level;
 ///
 /// let app: Router = Router::new()
@@ -114,7 +116,7 @@ type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sy
 ///         // Application policy has identified this as expected unavailability.
 ///         (Extension(HttpObservationLevel(Level::INFO)), StatusCode::SERVICE_UNAVAILABLE)
 ///     }))
-///     .layer(middleware::from_fn(observe_http));
+///     .layer(middleware::from_fn(operational_http));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpObservationLevel(pub Level);

@@ -1,5 +1,5 @@
 use axum::{Router, routing::get};
-use batter_axum::low_level::{register_http, register_http_in, register_http_with_connect_info_in};
+use batter_axum::low_level::{register_http_in, register_http_with_connect_info_in};
 use batter_core::{
     cleanup::CleanupBudget,
     lifecycle::{Readiness, ShutdownBudget, Supervisor},
@@ -143,21 +143,15 @@ async fn owned_startup_serves_after_acknowledgement_then_drains_and_runs_cleanup
 
 #[tokio::test]
 async fn invalid_registration_and_unstarted_supervisor_drop_release_the_bound_listener() {
-    let _: fn(
-        &mut Supervisor,
-        &'static str,
-        TcpListener,
-        Router,
-    ) -> Result<(), batter_core::RegistrationError> = register_http;
     let mut wrapped = SupervisorWrapper(supervisor());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    assert!(register_http(&mut wrapped, "", listener, Router::new()).is_err());
+    assert!(register_http_in::<Supervisor>(&mut wrapped, "", listener, Router::new()).is_err());
 
     let mut supervisor = supervisor();
     for name in ["", "http"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let result = register_http(&mut supervisor, name, listener, Router::new());
+        let result = register_http_in::<Supervisor>(&mut supervisor, name, listener, Router::new());
         if name.is_empty() {
             assert!(result.is_err());
             let rebound = TcpListener::bind(address).await.unwrap();
@@ -188,7 +182,7 @@ impl<S> tower::Layer<S> for CountBuilds {
 
 #[tokio::test]
 async fn plain_server_builds_application_layers_once_across_connections() {
-    layers_built_once(register_http).await;
+    layers_built_once(register_http_in::<Supervisor>).await;
 }
 
 #[tokio::test]
@@ -238,7 +232,7 @@ async fn layers_built_once(register: RegisterHttp) {
 
 #[tokio::test]
 async fn borrowed_startup_waiter_is_inert_but_owner_drop_releases_listener_before_cleanup() {
-    startup_abandonment(register_http).await;
+    startup_abandonment(register_http_in::<Supervisor>).await;
 }
 
 #[tokio::test]
@@ -340,10 +334,12 @@ async fn duplicate_http_registration_releases_only_the_rejected_listener() {
     let mut supervisor = supervisor();
     let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let first_address = first.local_addr().unwrap();
-    register_http(&mut supervisor, "http", first, Router::new()).unwrap();
+    register_http_in::<Supervisor>(&mut supervisor, "http", first, Router::new()).unwrap();
     let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let second_address = second.local_addr().unwrap();
-    assert!(register_http(&mut supervisor, "http", second, Router::new()).is_err());
+    assert!(
+        register_http_in::<Supervisor>(&mut supervisor, "http", second, Router::new()).is_err()
+    );
     drop(TcpListener::bind(second_address).await.unwrap());
     assert!(TcpListener::bind(first_address).await.is_err());
     drop(supervisor);

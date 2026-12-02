@@ -232,7 +232,7 @@ impl<L: Listener> Listener for ForcedCloseListener<L> {
 ///
 /// Every server registered through `AssembledHttp::register_in`,
 /// `AssembledHttp::register_with_connect_info_in` or the
-/// [`register_http`](crate::low_level::register_http) helpers gives Hyper this
+/// [`register_http_in`](crate::low_level::register_http_in) helpers gives Hyper this
 /// type in place of the listener's `Io`, so that the connection's reads and
 /// writes can be failed at forced shutdown. Ordinary handlers never see it.
 /// It matters only to code that recovers the connection after an HTTP/1

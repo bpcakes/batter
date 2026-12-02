@@ -111,7 +111,7 @@ async fn outlives_the_server(
 
 #[tokio::test]
 async fn an_upgraded_connection_is_recovered_through_the_forced_close_wrapper() {
-    upgraded_socket(register_http).await;
+    upgraded_socket(register_http_in::<Supervisor>).await;
 }
 
 #[tokio::test]
@@ -178,7 +178,7 @@ async fn bytes_read_with_the_upgrade_request_come_back_in_the_downcasts_buffer()
     let (resume, resumed) = oneshot::channel();
     let served = Served::start(
         move |supervisor, name, _bound, app| {
-            register_http(supervisor, name, OneConnection(Some(server)), app)
+            register_http_in::<Supervisor>(supervisor, name, OneConnection(Some(server)), app)
         },
         CANCEL,
         |router| {

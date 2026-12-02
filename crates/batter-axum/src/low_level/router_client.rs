@@ -190,11 +190,9 @@ impl RouterClient {
     /// or in a map copied from one. That covers a map with no Axum record
     /// left, for example the map of a dispatch no pattern matched, such as
     /// `OPTIONS *`, after the caller removed its `OriginalUri`, or one
-    /// captured behind [`observe_http`](super::observe_http),
-    /// [`operational_http`](super::operational_http),
+    /// captured behind [`operational_http`](super::operational_http) or
     /// [`operational_http_with_quota`](super::operational_http_with_quota)
-    /// or [`request_scope`](super::request_scope) around a service that is
-    /// not a `Router`. It also covers a live request that a service behind
+    /// around a service that is not a `Router`. It also covers a live request that a service behind
     /// one of those wrappers hands to this client whole, although no router
     /// ran.
     ///

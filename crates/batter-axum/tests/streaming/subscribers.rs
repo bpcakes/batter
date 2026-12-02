@@ -17,7 +17,7 @@ use axum::{
 };
 use batter_axum::{
     AdmittedRequest, RequestPolicy, ResponseConstructionBudget,
-    low_level::{observe_http, operational_http, request_admission},
+    low_level::{operational_http, request_admission},
 };
 use futures_util::future::BoxFuture;
 use std::sync::{Arc, Mutex};
@@ -49,7 +49,7 @@ fn request() -> Request {
     Request::builder().uri("/").body(Body::empty()).unwrap()
 }
 
-/// A router observed by `observe_http` alone whose handler is `handler`, with
+/// A router wrapped in `operational_http` without admission whose handler is `handler`, with
 /// a layer inside the observer that copies the request's extensions, and
 /// with them the observation record, into `copied`.
 fn observed_and_copied<H, T>(copied: &Copied, handler: H) -> Router
@@ -64,7 +64,7 @@ where
             *copied.lock().unwrap() = Some(request.extensions().clone());
             next.run(request)
         }))
-        .layer(middleware::from_fn(observe_http))
+        .layer(middleware::from_fn(operational_http))
 }
 
 /// What a layer between the operational boundary and admission does.

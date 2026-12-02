@@ -13,9 +13,9 @@
 //!
 //! Migration: `read_cookie` is no longer exported here. Extract
 //! [`BrowserCredentials`](crate::browser::BrowserCredentials) and call
-//! [`BrowserCredentials::cookie`](crate::browser::BrowserCredentials::cookie); the
-//! deliberately unchecked reader is
-//! [`crate::low_level::read_unchecked_cookie`].
+//! [`BrowserCredentials::cookie`](crate::browser::BrowserCredentials::cookie).
+//! The deliberately unchecked `low_level::read_unchecked_cookie` reader is
+//! also removed.
 //!
 //! ```compile_fail,E0432
 //! use batter_axum::browser::read_cookie;
@@ -27,7 +27,6 @@ mod mutation;
 mod origin;
 mod private_response;
 
-pub(crate) use cookie_transport::read_fields;
 pub use cookie_transport::{
     BrowserCookie, CookieHeaderError, CookieHeaderPolicy, CookieLifetime, CookieMaxAge, CookieName,
     CookieNameError, CookiePolicyError, CookieValue, CookieValueError, CookieVisibility, SameSite,

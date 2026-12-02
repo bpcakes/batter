@@ -76,6 +76,18 @@ key.verify_segments([b"purpose".as_slice(), b"message".as_slice()], &tag)?;
 # Ok::<(), batter_at_rest::Error>(())
 ```
 
+For unkeyed, domain-separated fixed-length digests, `constant_time_eq` compares
+two byte slices without an HMAC key; see its rustdoc for the target-dependent
+timing and length security boundary:
+
+```rust
+use batter_at_rest::constant_time_eq;
+
+let stored_digest = [0x3a_u8; 32];
+let candidate_digest = [0x3a_u8; 32];
+assert!(constant_time_eq(&stored_digest, &candidate_digest));
+```
+
 The encoded `Envelope` contains metadata covered by authentication tags. Decoding
 and construction validate structure only; `open` authenticates the wrapper and
 body, while `rewrap_envelope` and the wrapper-only `rewrap` authenticate only

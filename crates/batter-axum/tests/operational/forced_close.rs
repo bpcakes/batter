@@ -10,7 +10,7 @@ use axum::{
 };
 use batter_axum::{
     ResponseConstructionBudget,
-    low_level::{register_http, register_http_with_connect_info_in},
+    low_level::{register_http_in, register_http_with_connect_info_in},
 };
 use batter_core::{
     BoxError,
@@ -218,7 +218,7 @@ async fn read_first_frame(client: &mut TcpStream) -> Vec<u8> {
 
 #[tokio::test]
 async fn pending_body_is_destroyed_within_the_cancel_allowance_and_cleanup_runs() {
-    pending_body(register_http).await;
+    pending_body(register_http_in::<Supervisor>).await;
 }
 
 #[tokio::test]
@@ -259,7 +259,7 @@ async fn pending_body(register: RegisterHttp) {
 #[tokio::test]
 async fn pending_body_after_pipelined_bytes_is_closed_and_cleanup_runs() {
     let mut held = None;
-    let served = Served::start(register_http, CANCEL, |router| {
+    let served = Served::start(register_http_in::<Supervisor>, CANCEL, |router| {
         let (router, body) = held_route(router);
         held = Some(body);
         router
@@ -340,7 +340,7 @@ fn late_earlier_stop(supervisor: &mut Supervisor, held: Duration, earlier: Durat
 async fn close_follows_an_abort_deadline_tightened_after_forced_cancellation() {
     let mut held = None;
     let served = Served::start_with(
-        register_http,
+        register_http_in::<Supervisor>,
         Duration::from_secs(1),
         |router| {
             let (router, body) = held_route(router);
@@ -370,7 +370,7 @@ async fn close_follows_an_abort_deadline_tightened_after_forced_cancellation() {
 async fn stalled_reader_of_a_fixed_body_is_closed_and_cleanup_runs() {
     // Larger than both loopback socket buffers, so the write stays pending.
     let payload = Bytes::from(vec![0_u8; 64 << 20]);
-    let served = Served::start(register_http, CANCEL, |router| {
+    let served = Served::start(register_http_in::<Supervisor>, CANCEL, |router| {
         router.route("/", get(move || async move { payload.clone() }))
     })
     .await;
@@ -394,7 +394,7 @@ async fn stalled_reader_of_a_fixed_body_is_closed_and_cleanup_runs() {
 async fn forced_cancellation_still_delivers_the_interruption_response_before_closing() {
     let (entered_tx, entered) = oneshot::channel();
     let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-    let served = Served::start(register_http, CANCEL, |router| {
+    let served = Served::start(register_http_in::<Supervisor>, CANCEL, |router| {
         router.route(
             "/",
             get(move || async move {
@@ -430,7 +430,7 @@ async fn partial_request_head_does_not_force_an_abort() {
                 inner,
                 read: reported,
             };
-            register_http(supervisor, name, listener, app)
+            register_http_in::<Supervisor>(supervisor, name, listener, app)
         },
         CANCEL,
         |router| router.route("/", get(|| async {})),
@@ -455,7 +455,7 @@ async fn partial_request_head_does_not_force_an_abort() {
 /// owned by its detached connection task and dependent cleanup is skipped.
 #[tokio::test]
 async fn zero_cancel_allowance_still_aborts_the_wrapper_and_skips_cleanup() {
-    zero_allowance_aborts(register_http).await;
+    zero_allowance_aborts(register_http_in::<Supervisor>).await;
 }
 
 /// The same holds for the direct-peer server, whose listener and
@@ -521,7 +521,7 @@ async fn zero_allowance_keeps_interruption_responses() {
     let (entered_tx, entered) = oneshot::channel();
     let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
     let mut held = None;
-    let served = Served::start(register_http, Duration::ZERO, |router| {
+    let served = Served::start(register_http_in::<Supervisor>, Duration::ZERO, |router| {
         let (router, body) = held_route(router);
         held = Some(body);
         router.route(
@@ -635,7 +635,7 @@ fn blocking_route(router: Router) -> (Router, Blocking) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_that_never_yields_outlives_the_close_and_the_wrapper_is_aborted() {
     let mut blocking = None;
-    let served = Served::start(register_http, CANCEL, |router| {
+    let served = Served::start(register_http_in::<Supervisor>, CANCEL, |router| {
         let (router, body) = blocking_route(router);
         blocking = Some(body);
         router

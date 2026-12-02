@@ -92,7 +92,7 @@
 
 pub use batter_core::*;
 
-/// Synchronous envelope encryption and stable MAC keys.
+/// Synchronous envelope encryption, stable MAC keys, and unkeyed digest comparison.
 ///
 /// Enabled by the `at-rest` feature. The implementation remains the standalone
 /// [`batter_at_rest`] package, and every item has the same type identity through
@@ -100,6 +100,7 @@ pub use batter_core::*;
 ///
 /// ```
 /// let _: Option<batter::at_rest::Keyring> = None;
+/// assert!(batter::at_rest::constant_time_eq(&[7_u8; 32], &[7_u8; 32]));
 /// ```
 #[cfg(feature = "at-rest")]
 pub mod at_rest {
@@ -192,11 +193,11 @@ pub mod outbound_http {
 ///     &'static str,
 ///     tokio::net::TcpListener,
 ///     ::axum::Router,
-/// ) -> Result<(), batter::RegistrationError> = batter::axum::low_level::register_http;
+/// ) -> Result<(), batter::RegistrationError> = batter::axum::low_level::register_http_in;
 /// ```
 ///
 /// ```compile_fail,E0432
-/// use batter::axum::register_http;
+/// use batter::axum::register_http_in;
 /// ```
 #[cfg(feature = "axum")]
 pub mod axum {

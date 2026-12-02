@@ -10,6 +10,11 @@ use axum::{
 };
 use std::{error::Error, fmt, sync::Arc};
 
+/// Serve the empty-body liveness probe: answering at all is the signal.
+pub(super) fn liveness() -> MethodRouter {
+    get(|| async { StatusCode::OK })
+}
+
 /// An application renderer for liveness probe responses.
 type LivenessRenderer = dyn Fn(&Parts) -> PolicyResponse + Send + Sync;
 

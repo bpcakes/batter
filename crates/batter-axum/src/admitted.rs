@@ -165,8 +165,8 @@ pub(crate) fn record(
 /// Admission records the value only inside the [`operational_http`] wrapper
 /// that generated the request's correlation, as
 /// [`HttpBoundary`](crate::HttpBoundary) and Runlimit's protected assembly
-/// install it. A lower-level [`request_admission`] or [`request_scope`]
-/// without that wrapper outside it records nothing, so its handlers receive
+/// install it. A lower-level [`request_admission`] without that wrapper
+/// outside it records nothing, so its handlers receive
 /// the rejection. Probe renderers, failure and interruption renderers and
 /// browser rejection renderers receive request metadata without the record.
 /// Copying a whole extension map from an admitted request into another
@@ -174,7 +174,6 @@ pub(crate) fn record(
 ///
 /// [`operational_http`]: crate::low_level::operational_http
 /// [`request_admission`]: crate::low_level::request_admission
-/// [`request_scope`]: crate::low_level::request_scope
 pub struct AdmittedRequest(Admission);
 
 impl AdmittedRequest {
