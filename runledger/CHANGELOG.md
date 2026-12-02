@@ -14,6 +14,8 @@ publication.
 `claim_prestart_jobs_for_types` changed their result from `Vec<JobQueueRecord>`
 to `Vec<ClaimedJob>`. On a generation-trigger mismatch, a previously successful
 claim now returns `job.claim_generation_not_advanced` and rolls back the batch.
+A trigger that silently skips a required claim write now causes a rollback with
+`job.claim_batch_mismatch`.
 [Claim migration](runledger-postgres/src/jobs/types/claimed.rs)
 
 **Breaking:** Previously successful worker operations can return the following

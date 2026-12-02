@@ -120,41 +120,62 @@ async fn heartbeat_rejects_lease_that_expires_while_waiting_for_job_lock() {
     )
     .await;
 
-    sqlx::query(
-        "UPDATE job_queue
-         SET lease_expires_at = clock_timestamp() + interval '1 second'
-         WHERE id = $1",
-    )
-    .bind(job_id)
-    .execute(&pool)
-    .await
-    .expect("shorten lease before blocking heartbeat");
-
-    let mut lock_tx = pool.begin().await.expect("begin job lock transaction");
-    sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE")
+    // Keep every window shorter than the heartbeat's five-second lock timeout.
+    for lease_seconds in [1, 2, 3] {
+        let mut blocker = pool.begin().await.expect("begin job lock transaction");
+        sqlx::query(
+            "UPDATE job_queue SET lease_expires_at = clock_timestamp() + make_interval(secs => $2)
+             WHERE id = $1",
+        )
         .bind(job_id)
-        .execute(&mut *lock_tx)
+        .bind(f64::from(lease_seconds))
+        .execute(&pool)
         .await
-        .expect("hold job row lock");
+        .expect("arm the lease");
+        sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE")
+            .bind(job_id)
+            .execute(&mut *blocker)
+            .await
+            .expect("hold job row lock");
 
-    let heartbeat_pool = pool.clone();
-    let mut heartbeat_task = tokio::spawn(async move {
-        heartbeat_job_for_lease(&heartbeat_pool, claim.identity(), 30).await
-    });
+        let heartbeat = heartbeat_job_for_lease(&pool, claim.identity(), 30);
+        tokio::pin!(heartbeat);
+        tokio::select! {
+            result = &mut heartbeat => {
+                let error = result.expect_err("the blocker still holds the row");
+                assert_eq!(query_error_code(&error), Some("job.lease_owner_mismatch"));
+                let expired: bool = sqlx::query_scalar(
+                    "SELECT lease_expires_at <= clock_timestamp() FROM job_queue WHERE id = $1",
+                )
+                .bind(job_id)
+                .fetch_one(&mut *blocker)
+                .await
+                .expect("check early expiry");
+                assert!(expired && lease_seconds < 3, "heartbeat never reached the row lock");
+                blocker.rollback().await.expect("release blocker before retry");
+                continue;
+            }
+            () = wait_for_heartbeat_to_block_on_job_lock(&pool) => {}
+        }
 
-    wait_for_heartbeat_to_block_on_job_lock(&pool).await;
-    sleep(Duration::from_millis(1_200)).await;
-    lock_tx.rollback().await.expect("release job row lock");
-
-    let error = await_spawned_task(
-        &mut heartbeat_task,
-        Duration::from_secs(5),
-        "heartbeat should finish after row lock release",
-        "heartbeat task should not panic",
-    )
-    .await
-    .expect_err("heartbeat should reject lease expired during lock wait");
-    assert_eq!(query_error_code(&error), Some("job.lease_owner_mismatch"));
+        // Keep the original tuple locked across its deadline. Updating it to
+        // force expiry would allow PostgreSQL to re-evaluate the initial lookup.
+        sqlx::query(
+            "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp()))::float8)
+             FROM job_queue WHERE id = $1",
+        )
+        .bind(job_id)
+        .execute(&mut *blocker)
+        .await
+        .expect("cross the lease deadline during the lock wait");
+        blocker.rollback().await.expect("release job row lock");
+        let error = timeout(Duration::from_secs(5), heartbeat)
+            .await
+            .expect("heartbeat should finish after lock release")
+            .expect_err("heartbeat should reject a lease expired during the lock wait");
+        assert_eq!(query_error_code(&error), Some("job.lease_owner_mismatch"));
+        break;
+    }
 
     teardown_ephemeral_pool(pool, database).await;
 }

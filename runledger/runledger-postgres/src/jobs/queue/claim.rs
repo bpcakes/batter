@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use runledger_core::jobs::{JobStatus, JobType};
 use sqlx::types::Uuid;
 
@@ -254,6 +256,15 @@ async fn lease_claimed_rows_tx(
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("claim jobs update", error))?;
 
+    // Selection may already have reserved execution resources. A BEFORE UPDATE
+    // trigger can skip a row without an SQL error, and RETURNING has no order.
+    let mut outstanding: HashSet<_> = claim_ids.into_iter().collect();
+    if !rows.iter().all(|row| outstanding.remove(&row.id)) || !outstanding.is_empty() {
+        return Err(claim_batch_mismatch(
+            "claim update did not return every selected job ID exactly once",
+        ));
+    }
+
     rows.into_iter()
         .map(|row| {
             if row.prior_generation.checked_add(1) != Some(row.claim_generation) {
@@ -504,6 +515,15 @@ fn malformed_head_window_limit(claim_limit: i64) -> i64 {
     claim_limit.clamp(MIN_MALFORMED_HEAD_WINDOW, MAX_MALFORMED_HEAD_WINDOW)
 }
 
+fn claim_batch_mismatch(context: &'static str) -> Error {
+    Error::QueryError(QueryError::from_classified(
+        QueryErrorCategory::Internal,
+        "job.claim_batch_mismatch",
+        "The database did not persist the complete claim batch.",
+        context,
+    ))
+}
+
 async fn record_claim_side_effects_tx(
     tx: &mut DbTx<'_>,
     claimed: &[ClaimedJob],
@@ -515,7 +535,7 @@ async fn record_claim_side_effects_tx(
     // Candidate selection and leasing hold these job-row locks until commit.
     // Read each row's run, attempt and stage directly, without parallel arrays
     // or a round trip per job. Any side-effect failure rolls back the whole claim.
-    sqlx::query!(
+    let attempts = sqlx::query!(
         "INSERT INTO job_attempts (
             job_id,
             run_number,
@@ -536,8 +556,13 @@ async fn record_claim_side_effects_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("claim jobs attempt insert", error))?;
+    if attempts.rows_affected() != job_ids.len() as u64 {
+        return Err(claim_batch_mismatch(
+            "job_attempts insert skipped a claimed job",
+        ));
+    }
 
-    sqlx::query!(
+    let events = sqlx::query!(
         "INSERT INTO job_events (
             job_id,
             run_number,
@@ -561,6 +586,11 @@ async fn record_claim_side_effects_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("claim jobs event insert", error))?;
+    if events.rows_affected() != job_ids.len() as u64 {
+        return Err(claim_batch_mismatch(
+            "job_events insert skipped a claimed job",
+        ));
+    }
 
     Ok(())
 }

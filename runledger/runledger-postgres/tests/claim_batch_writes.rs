@@ -299,3 +299,59 @@ async fn every_batch_write_failure_rolls_back_leases_resources_workflows_and_aud
     );
     teardown_ephemeral_pool(pool, database).await;
 }
+
+#[tokio::test]
+async fn suppressed_claim_writes_roll_back_the_entire_selected_batch() {
+    let (pool, database) = setup_ephemeral_pool("claim_batch_suppressed", 1).await;
+    seed_batch(&pool).await;
+    let first: sqlx::types::Uuid = sqlx::query_scalar(
+        "UPDATE job_queue SET priority = 101 WHERE execution_resource_key = 'step-0' RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("give a resource-backed workflow step the first slot");
+    let before = durable_snapshot(&pool).await;
+    sqlx::query("CREATE FUNCTION suppress_claim_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+        .execute(&pool)
+        .await
+        .expect("create a trigger function that silently skips one row");
+    for (table, action, id_column) in [
+        ("job_queue", "UPDATE OF status", "id"),
+        ("job_attempts", "INSERT", "job_id"),
+        ("job_events", "INSERT", "job_id"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER suppress_claim_row BEFORE {action} ON {table}
+             FOR EACH ROW WHEN (NEW.{id_column} = '{first}'::uuid)
+             EXECUTE FUNCTION suppress_claim_row()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("suppress this job's claim write");
+        for limit in [1, 16] {
+            let result = claim_prestart_jobs(&pool, WORKER, 30, limit).await;
+            assert_eq!(
+                durable_snapshot(&pool).await,
+                before,
+                "{table}, limit {limit}"
+            );
+            let Err(Error::QueryError(error)) = result else {
+                panic!("expected an incomplete claim batch error for {table}, limit {limit}");
+            };
+            assert_eq!(error.code(), "job.claim_batch_mismatch");
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER suppress_claim_row ON {table}"
+        )))
+        .execute(&pool)
+        .await
+        .expect("restore ordinary claim writes");
+    }
+    let jobs = claim_prestart_jobs(&pool, WORKER, 30, 16)
+        .await
+        .expect("claim the batch after repair");
+    assert_eq!(jobs.len(), 16);
+    assert!(jobs.iter().any(|job| job.id == first));
+    assert_audit(&pool, &jobs, "WORKER_PRESTART").await;
+    teardown_ephemeral_pool(pool, database).await;
+}
