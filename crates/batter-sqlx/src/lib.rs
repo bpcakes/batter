@@ -552,6 +552,10 @@ pub async fn probe(
 /// The registered finalizer awaits native close after dependent work stops.
 /// Clones share both capacity and closure; closing one closes all views. This
 /// does not prove remote cancellation or detached server-session termination.
+/// If supervision skips cleanup, the finalizer drops its handle without
+/// awaiting pool closure. Surviving handles keep the pool live. When the client
+/// disconnects, PostgreSQL cleans up open transactions after detecting the
+/// disconnect. Client exit sets no deadline for rollback or lock release.
 ///
 /// ```no_run
 /// use batter_core::cleanup::{CleanupBudget, CleanupStack};

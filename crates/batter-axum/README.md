@@ -14,7 +14,8 @@ also exposed as `batter::axum`.
   `AssembledHttp`, consumed only by supervisor registration or `InProcessClient`.
 - **Admitted request authority (`AdmittedRequest`)**: extracts the admitted
   `OperationContext`, generated `CorrelationId`, and `RequestInterruptionResponder`
-  without exposing raw request extensions.
+  without exposing raw request extensions. Its `into_streaming_response` method
+  gives a response body its own lifetime after the handler returns.
 - **Browser credential mechanics (`browser`)**: validated origins, duplicate-aware
   opaque cookie scanning, mutation-signal gates, `PrivateResponsePolicy`, and
   the `BrowserCredentials` extractor. Authentication, authorization, session

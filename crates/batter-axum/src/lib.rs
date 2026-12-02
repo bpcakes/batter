@@ -1,9 +1,11 @@
 //! Axum HTTP observation, request admission, and browser transport boundaries for Batter.
 //! The workspace targets Unix backends. Windows is unsupported and not planned.
 //!
-//! This bounds obtaining a response, NOT streaming its body or a WebSocket
-//! session. It does not detect disconnects that the transport does not surface
-//! by dropping the handler future. Bodies, proxy trust and auth remain
+//! Admission bounds obtaining a response, NOT streaming its body or a WebSocket
+//! session. A body that outlives its handler gets its own lifetime from
+//! [`AdmittedRequest::into_streaming_response`]. Nothing here detects
+//! disconnects that the transport does not surface by dropping the handler
+//! future or the body. Request bodies, proxy trust and auth remain
 //! application-owned. Trusted request correlation is explicitly opt-in. The
 //! [`browser`] module supplies validated cookie/header mechanics without an
 //! account, session, authorization, CORS, or CSRF-token model; a group's
@@ -37,6 +39,8 @@ mod observation;
 mod readiness;
 mod rendering;
 mod serving;
+mod streaming;
+mod unwind;
 
 pub mod low_level;
 
@@ -56,6 +60,7 @@ pub use correlation::{CorrelationId, render_infrastructure_failure};
 pub use readiness::{
     ReadinessDecision, ReadinessPolicy, default_readiness_level, readiness_status,
 };
+pub use streaming::{BodyBudget, BodyScope};
 
 use axum::{
     Json,
@@ -63,11 +68,20 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use batter_core::{ConfigurationError, lifecycle::OperationAdmission, operation::Interruption};
-use rendering::PolicyResponse;
+use rendering::{PolicyResponse, RendererParts};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tracing::Level;
+
+/// Lock adapter-owned state, recovering it after a panic elsewhere: every
+/// value guarded this way stays consistent between statements, so a poisoned
+/// lock carries no torn update.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sync;
 
@@ -143,6 +157,10 @@ pub struct RequestPolicy {
 /// [`InProcessClient::request`] lists, so redispatch cannot mutate the original
 /// observer, admit the new request or present cookies under its decision.
 /// Public correlation and application extensions remain available.
+/// The final responder sharing a custom renderer’s request metadata releases
+/// that metadata under the dispatcher captured with it. If that dispatcher
+/// has expired or tracing already has its dispatcher slot borrowed, the
+/// release runs in the current context.
 ///
 /// ```
 /// use axum::response::Response;
@@ -166,7 +184,7 @@ enum FailureRendering {
     Default,
     Custom {
         renderer: Arc<FailureRenderer>,
-        original_parts: Arc<Parts>,
+        original_parts: Arc<RendererParts>,
     },
 }
 
@@ -175,7 +193,9 @@ impl FailureRendering {
         match &policy.failure_renderer {
             Some(renderer) => Self::Custom {
                 renderer: renderer.clone(),
-                original_parts: Arc::new(correlation::renderer_parts(original_parts.clone())),
+                original_parts: Arc::new(RendererParts::new(correlation::renderer_parts(
+                    original_parts.clone(),
+                ))),
             },
             None => Self::Default,
         }
@@ -187,7 +207,7 @@ impl FailureRendering {
             Self::Custom {
                 renderer,
                 original_parts,
-            } => renderer(failure, original_parts.as_ref()).into_response(),
+            } => renderer(failure, &original_parts.parts).into_response(),
         }
     }
 }
