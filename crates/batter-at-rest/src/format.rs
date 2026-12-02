@@ -10,7 +10,10 @@ pub(crate) const WRAPPED_DATA_KEY_BYTES: usize = SECRET_KEY_BYTES + TAG_BYTES;
 const MAX_WRAPPED_KEY_BYTES: usize =
     1 + MAX_KEY_ID_BYTES + 1 + NONCE_BYTES + 2 + WRAPPED_DATA_KEY_BYTES;
 const MAX_CANONICAL_ENVELOPE_BYTES: usize = 4 + 2 + DESCRIPTOR_BYTES + 2 + MAX_WRAPPED_KEY_BYTES;
-const _: () = assert!(MAX_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES);
+const _: () = assert!(
+    MAX_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES,
+    "the largest canonical header must fit the envelope limit"
+);
 const ENVELOPE_MAGIC: &[u8; 4] = b"ATRE";
 const SEALED_MAGIC: &[u8; 4] = b"ATRS";
 
@@ -224,7 +227,10 @@ impl Envelope {
         encoded.extend_from_slice(ENVELOPE_MAGIC);
         push_u16_length(&mut encoded, &descriptor);
         push_u16_length(&mut encoded, &wrapped_key);
-        debug_assert!(encoded.len() <= MAX_ENVELOPE_BYTES);
+        debug_assert!(
+            encoded.len() <= MAX_ENVELOPE_BYTES,
+            "encoded header exceeds the envelope limit"
+        );
         encoded
     }
 
