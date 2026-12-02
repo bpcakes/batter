@@ -82,6 +82,33 @@ fn late_hand_over_releases_request_metadata_under_its_own_subscriber() {
 }
 
 #[test]
+fn the_last_responder_retained_in_the_source_releases_metadata_under_its_request() {
+    let request_capture = Capture::new();
+    let hand_over = Capture::new();
+    paused(&request_capture, async {
+        let request = Request::get("/")
+            .extension(Arc::new(Marker))
+            .body(Body::empty())
+            .unwrap();
+        let admitted = retain_request(request).await;
+        let responder = admitted.interruption_responder().clone();
+        tracing::dispatcher::with_default(&hand_over.dispatch, || {
+            let response = admitted.into_streaming_response(budget(60, 5), |_| {
+                Body::from_stream(futures_util::stream::once(async move {
+                    drop(responder);
+                    Ok::<_, std::io::Error>(Bytes::new())
+                }))
+            });
+            assert!(!request_capture.text().contains(DESTROYED));
+            drop(response);
+        });
+    });
+    assert!(request_capture.text().contains(DESTROYED));
+    assert!(!hand_over.text().contains(DESTROYED));
+    assert_finished(&request_capture, "WARN", "cancelled");
+}
+
+#[test]
 fn a_late_builder_panic_releases_the_last_request_capture_outside_the_unwind() {
     struct RequestHeader;
     impl AsRef<[u8]> for RequestHeader {

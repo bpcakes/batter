@@ -98,6 +98,26 @@ impl StopClock for ManualClock {
     }
 }
 
+async fn wait_for_close(
+    mut serving: Pin<&mut impl Future<Output = io::Result<()>>>,
+    gate: &Gate,
+) -> Option<Instant> {
+    timeout(WAIT, async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = serving.as_mut() => unreachable!("the serving future never returns"),
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+            if gate.is_closed() {
+                return Instant::now();
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
 /// On a paused clock: cancellation is observed with the abort 4 s away, so
 /// the gate first waits for the 2 s midpoint. The abort then moves to 1 s,
 /// and the gate closes at the recomputed 0.5 s, not at the original one.
@@ -117,16 +137,9 @@ async fn the_close_is_recomputed_exactly_when_the_abort_deadline_moves_earlier()
 
     tokio::time::advance(Duration::from_millis(100)).await;
     clock.tighten(start + Duration::from_secs(1));
-    let closed_at = loop {
-        tokio::select! {
-            biased;
-            _ = serving.as_mut() => unreachable!("the serving future never returns"),
-            () = tokio::time::sleep(Duration::from_millis(1)) => {}
-        }
-        if gate.is_closed() {
-            break Instant::now();
-        }
-    };
+    let closed_at = wait_for_close(serving.as_mut(), &gate)
+        .await
+        .expect("gate closes before abort");
     let elapsed = closed_at - start;
     assert!(
         elapsed >= Duration::from_millis(500) && elapsed <= Duration::from_millis(501),
@@ -151,19 +164,9 @@ async fn closed_after_tightening(after: Duration, tightened: Duration) -> Option
     assert!(first && !gate.is_closed());
     tokio::time::advance(after).await;
     clock.tighten(start + tightened);
-    let watching = async {
-        loop {
-            tokio::select! {
-                biased;
-                _ = serving.as_mut() => unreachable!("the serving future never returns"),
-                () = tokio::time::sleep(Duration::from_millis(1)) => {}
-            }
-            if gate.is_closed() {
-                break Instant::now() - start;
-            }
-        }
-    };
-    timeout(Duration::from_secs(5), watching).await.ok()
+    wait_for_close(serving.as_mut(), &gate)
+        .await
+        .map(|closed| closed - start)
 }
 
 /// The halves are measured from when forced cancellation began, not from
@@ -181,21 +184,25 @@ async fn the_close_is_measured_from_cancellation_not_from_its_observation() {
     ));
     clock.cancel();
     tokio::time::advance(Duration::from_secs(1)).await;
-    let closed_at = loop {
-        tokio::select! {
-            biased;
-            _ = serving.as_mut() => unreachable!("the serving future never returns"),
-            () = tokio::time::sleep(Duration::from_millis(1)) => {}
-        }
-        if gate.is_closed() {
-            break Instant::now();
-        }
-    };
+    let closed_at = wait_for_close(serving.as_mut(), &gate)
+        .await
+        .expect("gate closes before abort");
     let elapsed = closed_at - start;
     assert!(
         elapsed >= Duration::from_secs(2) && elapsed <= Duration::from_millis(2001),
         "{elapsed:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn observing_the_midpoint_within_one_timer_tick_closes_on_that_poll() {
+    let clock = ManualClock::new(Instant::now() + Duration::from_micros(800));
+    let gate = Gate::new();
+    clock.cancel();
+    tokio::time::advance(Duration::from_micros(500)).await;
+    let mut serving = pin!(serve(std::future::pending(), clock, gate.clone()));
+    assert!(poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx).is_pending())).await);
+    assert!(gate.is_closed());
 }
 
 /// A clock that reports no abort deadline gives no interval to share with

@@ -151,6 +151,10 @@ pub struct RequestPolicy {
 /// [`InProcessClient::request`] lists, so redispatch cannot mutate the original
 /// observer, admit the new request or present cookies under its decision.
 /// Public correlation and application extensions remain available.
+/// The final responder sharing a custom renderer’s request metadata releases
+/// that metadata under the dispatcher captured with it. If that dispatcher
+/// has expired or tracing already has its dispatcher slot borrowed, the
+/// release runs in the current context.
 ///
 /// ```
 /// use axum::response::Response;
@@ -183,7 +187,7 @@ impl FailureRendering {
         match &policy.failure_renderer {
             Some(renderer) => Self::Custom {
                 renderer: renderer.clone(),
-                original_parts: Arc::new(RendererParts(correlation::renderer_parts(
+                original_parts: Arc::new(RendererParts::new(correlation::renderer_parts(
                     original_parts.clone(),
                 ))),
             },
@@ -197,7 +201,7 @@ impl FailureRendering {
             Self::Custom {
                 renderer,
                 original_parts,
-            } => renderer(failure, &original_parts.0).into_response(),
+            } => renderer(failure, &original_parts.parts).into_response(),
         }
     }
 }

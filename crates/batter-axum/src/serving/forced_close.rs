@@ -171,6 +171,9 @@ where
         let cancelled = signal.cancelled_at().unwrap_or_else(Instant::now);
         while let Some(abort) = signal.abort_deadline() {
             let close = cancelled + abort.saturating_duration_since(cancelled) / 2;
+            if close <= Instant::now() {
+                break;
+            }
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(close) => break,
