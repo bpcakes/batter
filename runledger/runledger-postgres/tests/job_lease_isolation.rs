@@ -318,6 +318,74 @@ async fn reaper_deferral_keeps_expired_worker_fenced_and_isolates_out_of_range_t
 }
 
 #[tokio::test]
+async fn reaper_only_reports_the_retry_deadline_that_was_persisted() {
+    let (pool, database) = setup_ephemeral_pool("reap_deferral_write", 3).await;
+    support::register_test_job_definition(&pool, JOB_TYPE).await;
+    let payload = json!({});
+    let malformed = enqueue_with_priority(&pool, 100, None, &payload).await;
+    let healthy = enqueue_with_priority(&pool, 100, None, &payload).await;
+    assert_eq!(
+        claim_jobs(&pool, "owner", 60, 2)
+            .await
+            .expect("claim both jobs")
+            .len(),
+        2
+    );
+    run_update(
+        &pool,
+        "UPDATE job_queue SET lease_expires_at = NULL WHERE id = $1",
+        malformed,
+    )
+    .await;
+    run_update(
+        &pool,
+        "UPDATE job_queue SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
+        healthy,
+    )
+    .await;
+
+    for body in [
+        "RETURN NULL",
+        "NEW.reap_deferred_until := statement_timestamp(); RETURN NEW",
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION disrupt_retry() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN {body}; END $$;
+             CREATE TRIGGER disrupt_retry BEFORE UPDATE OF reap_deferred_until ON job_queue
+             FOR EACH ROW EXECUTE FUNCTION disrupt_retry()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("inject a failed retry write");
+        let failure = reap_expired_leases_with_diagnostics(&pool, 1, 60_000).await;
+        assert!(
+            matches!(failure, Err(Error::QueryError(ref e)) if e.code() == "reaper.deferral_not_persisted"),
+            "{failure:?}"
+        );
+        let deadline: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT reap_deferred_until FROM job_queue WHERE id = $1")
+                .bind(malformed)
+                .fetch_one(&pool)
+                .await
+                .expect("check rolled-back deadline");
+        assert!(deadline.is_none());
+        sqlx::query("DROP TRIGGER disrupt_retry ON job_queue")
+            .execute(&pool)
+            .await
+            .expect("restore retry write");
+    }
+    let report = reap_expired_leases_with_diagnostics(&pool, 1, 60_000)
+        .await
+        .expect("defer malformed job");
+    assert_eq!(report.deferred_row_errors[0].job_id, malformed);
+    let next = reap_expired_leases_with_diagnostics(&pool, 1, 60_000)
+        .await
+        .expect("reap next due job");
+    assert_eq!(next.reaped_leases[0].job_id, healthy);
+    teardown_ephemeral_pool(pool, database).await;
+}
+
+#[tokio::test]
 async fn deferred_resource_owner_leaves_cleanup_capacity_for_quiesced_jobs() {
     let (pool, database) = setup_ephemeral_pool("postgres_deferred_resource_cleanup", 4).await;
     support::register_test_job_definition(&pool, JOB_TYPE).await;

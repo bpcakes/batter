@@ -3,7 +3,9 @@ use sqlx::types::Uuid;
 
 use crate::{DbTx, Error, Result};
 
-use super::super::super::errors::workflow_handler_continuation_not_enabled_error;
+use super::super::super::errors::{
+    claim_batch_mismatch, workflow_handler_continuation_not_enabled_error,
+};
 use super::super::super::row_decode::{
     parse_workflow_step_execution_kind, parse_workflow_step_status,
 };
@@ -14,22 +16,35 @@ pub(crate) async fn mark_workflow_step_running_for_claim_tx(
     tx: &mut DbTx<'_>,
     job_ids: &[Uuid],
 ) -> Result<()> {
-    sqlx::query!(
-        "UPDATE workflow_steps
-         SET status = 'RUNNING',
-             started_at = COALESCE(started_at, now()),
-             output = NULL,
-             updated_at = now()
-         WHERE job_id = ANY($1::uuid[])
-           AND status IN ('ENQUEUED', 'RUNNING')",
+    // Lock and recheck eligibility before counting obligations. Direct jobs
+    // have no step, and cancellation can change a step while the claim waits.
+    let complete = sqlx::query_scalar!(
+        "WITH eligible AS MATERIALIZED (
+             SELECT id FROM workflow_steps
+             WHERE job_id = ANY($1::uuid[]) AND status IN ('ENQUEUED', 'RUNNING')
+             ORDER BY id FOR NO KEY UPDATE
+         ), updated AS (
+             UPDATE workflow_steps s
+             SET status = 'RUNNING', started_at = COALESCE(s.started_at, now()),
+                 output = NULL, updated_at = now()
+             FROM eligible WHERE s.id = eligible.id
+             RETURNING s.id, s.status
+         )
+         SELECT NOT EXISTS (
+             SELECT id FROM eligible EXCEPT SELECT id FROM updated WHERE status = 'RUNNING'
+         ) AS \"complete!\"",
         job_ids,
     )
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(|error| {
         Error::from_query_sqlx_with_context("mark workflow step running for claim", error)
     })?;
-
+    if !complete {
+        return Err(claim_batch_mismatch(
+            "an eligible workflow step did not transition to RUNNING",
+        ));
+    }
     Ok(())
 }
 

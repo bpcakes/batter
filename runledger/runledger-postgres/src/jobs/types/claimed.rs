@@ -9,7 +9,8 @@ use super::{JobAttemptNumber, JobLeaseIdentity, JobLeaseOwner, JobLeaseState, Jo
 /// A job returned by a claim, together with the identity of that claim.
 ///
 /// Every selected job must be returned by the lease update and receive its
-/// attempt and lease event. If a trigger suppresses a required write, the
+/// attempt and lease event. Each linked ENQUEUED or RUNNING workflow step
+/// must also be updated to RUNNING. If a trigger suppresses a required write, the
 /// transaction rolls back the batch, including any execution-resource
 /// reservations, and reports `job.claim_batch_mismatch`.
 ///

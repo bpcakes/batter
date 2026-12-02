@@ -5,7 +5,9 @@ use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, QueryErrorCategory, Result};
 
-use super::super::errors::{validate_positive_lease_duration, validate_worker_id};
+use super::super::errors::{
+    claim_batch_mismatch, validate_positive_lease_duration, validate_worker_id,
+};
 use super::super::rows::{JobLeaseStateRow, JobQueueRow, RawPgTimestamp};
 use super::super::types::{ClaimedJob, JobLeaseState};
 use super::super::workflows::on_claimed;
@@ -513,15 +515,6 @@ fn log_sanitized_malformed_claim_candidate(
 
 fn malformed_head_window_limit(claim_limit: i64) -> i64 {
     claim_limit.clamp(MIN_MALFORMED_HEAD_WINDOW, MAX_MALFORMED_HEAD_WINDOW)
-}
-
-fn claim_batch_mismatch(context: &'static str) -> Error {
-    Error::QueryError(QueryError::from_classified(
-        QueryErrorCategory::Internal,
-        "job.claim_batch_mismatch",
-        "The database did not persist the complete claim batch.",
-        context,
-    ))
 }
 
 async fn record_claim_side_effects_tx(

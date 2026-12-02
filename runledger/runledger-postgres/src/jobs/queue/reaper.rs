@@ -45,6 +45,9 @@ pub async fn reap_expired_leases_with_terminal_records(
     Ok(result.summary)
 }
 
+/// Reaps due leases and reports row failures whose retry deadlines committed.
+/// If the database skips or changes a required retry deadline, the batch rolls
+/// back and returns `reaper.deferral_not_persisted`.
 pub async fn reap_expired_leases_with_diagnostics(
     pool: &DbPool,
     limit: i64,
@@ -235,23 +238,36 @@ async fn defer_failed_row(
     outcome: &mut ReapExpiredLeaseBatchOutcome,
     error: &Error,
 ) -> Result<()> {
-    log_sanitized_deferred_row_error(identity, error);
+    log_sanitized_row_error(identity, error);
     // Each deferral statement starts after lock preparation or row rollback.
     // Grant the retry interval from that point, preserving worker expiry and
     // the job schedule. The queue trigger owns updated_at (transaction time).
-    sqlx::query!(
+    let verified = sqlx::query_scalar!(
         "UPDATE job_queue
-         SET reap_deferred_until = statement_timestamp() + ($3::bigint * interval '1 millisecond')
+         SET reap_deferred_until = retry.deadline
+         FROM (VALUES (statement_timestamp() + ($3::bigint * interval '1 millisecond'))) AS retry(deadline)
          WHERE id = $1
            AND run_number = $2
-           AND status = 'LEASED'",
+           AND status = 'LEASED'
+         RETURNING reap_deferred_until IS NOT DISTINCT FROM retry.deadline AS \"verified!\"",
         identity.job_id,
         identity.run_number,
         i64::from(default_retry_delay_ms),
     )
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("reap defer failed row", error))?;
+    if verified != Some(true) {
+        return Err(Error::QueryError(crate::QueryError::from_classified(
+            crate::QueryErrorCategory::Internal,
+            "reaper.deferral_not_persisted",
+            "The database did not persist the reaper retry deadline.",
+            format!(
+                "reap defer failed row: job_id={}, run_number={}",
+                identity.job_id, identity.run_number
+            ),
+        )));
+    }
     outcome.record_deferred_row_error(identity, error);
     Ok(())
 }
@@ -542,15 +558,15 @@ fn failure_transition_for(row: &ReapExpiredLeaseRow) -> ExpiredLeaseTransition<'
     )
 }
 
-fn log_sanitized_deferred_row_error(identity: ReapRowIdentity, error: &Error) {
+fn log_sanitized_row_error(identity: ReapRowIdentity, error: &Error) {
     match error {
-        Error::RollbackFailure(_) => log_sanitized_deferred_row_non_query_error(
+        Error::RollbackFailure(_) => log_sanitized_row_non_query_error(
             identity,
             "RollbackFailure",
             "db.rollback_failed",
             "reaper row operation and rollback both failed",
         ),
-        Error::CommitUnconfirmed(_) => log_sanitized_deferred_row_non_query_error(
+        Error::CommitUnconfirmed(_) => log_sanitized_row_non_query_error(
             identity,
             "CommitUnconfirmed",
             crate::CommitUnconfirmed::CODE,
@@ -566,22 +582,22 @@ fn log_sanitized_deferred_row_error(identity: ReapRowIdentity, error: &Error) {
                 error_sqlstate = diagnostics.sqlstate().unwrap_or(""),
                 error_constraint = diagnostics.constraint().unwrap_or(""),
                 lease_decode_error = ?query_error.lease_decode_error(),
-                "reaper deferred expired leased job after row-level query error"
+                "reaper could not process expired leased job due to row-level query error"
             );
         }
-        Error::ConfigError(_) => log_sanitized_deferred_row_non_query_error(
+        Error::ConfigError(_) => log_sanitized_row_non_query_error(
             identity,
             "ConfigError",
             "reaper.config_error",
             "reaper row processing failed with a configuration error",
         ),
-        Error::ConnectionError(_) => log_sanitized_deferred_row_non_query_error(
+        Error::ConnectionError(_) => log_sanitized_row_non_query_error(
             identity,
             "ConnectionError",
             "db.connection_failed",
             "reaper row processing failed with a database connection error",
         ),
-        Error::MigrationError(_) => log_sanitized_deferred_row_non_query_error(
+        Error::MigrationError(_) => log_sanitized_row_non_query_error(
             identity,
             "MigrationError",
             "db.migration_failed",
@@ -590,7 +606,7 @@ fn log_sanitized_deferred_row_error(identity: ReapRowIdentity, error: &Error) {
     }
 }
 
-fn log_sanitized_deferred_row_non_query_error(
+fn log_sanitized_row_non_query_error(
     identity: ReapRowIdentity,
     variant: &'static str,
     error_code: &'static str,
@@ -604,7 +620,7 @@ fn log_sanitized_deferred_row_non_query_error(
         error_sqlstate = "",
         error_variant = variant,
         error_message = message,
-        "reaper deferred expired leased job after row-level non-query error"
+        "reaper could not process expired leased job due to row-level non-query error"
     );
 }
 

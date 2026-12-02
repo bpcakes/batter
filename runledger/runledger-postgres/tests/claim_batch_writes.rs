@@ -317,6 +317,7 @@ async fn suppressed_claim_writes_roll_back_the_entire_selected_batch() {
         .expect("create a trigger function that silently skips one row");
     for (table, action, id_column) in [
         ("job_queue", "UPDATE OF status", "id"),
+        ("workflow_steps", "UPDATE OF status", "job_id"),
         ("job_attempts", "INSERT", "job_id"),
         ("job_events", "INSERT", "job_id"),
     ] {

@@ -18,6 +18,10 @@ A trigger that silently skips a required claim write now causes a rollback with
 `job.claim_batch_mismatch`.
 [Claim migration](runledger-postgres/src/jobs/types/claimed.rs)
 
+A reaper pass that previously reported a deferral after a skipped or rewritten
+retry deadline now returns `reaper.deferral_not_persisted`. The row-level warning
+describes the processing failure. The detailed result reports committed deferrals.
+
 **Breaking:** Previously successful worker operations can return the following
 query error kinds. Recovery guidance lives on the corresponding APIs.
 

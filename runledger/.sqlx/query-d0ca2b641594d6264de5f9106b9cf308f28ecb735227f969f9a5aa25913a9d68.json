@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH eligible AS MATERIALIZED (\n             SELECT id FROM workflow_steps\n             WHERE job_id = ANY($1::uuid[]) AND status IN ('ENQUEUED', 'RUNNING')\n             ORDER BY id FOR NO KEY UPDATE\n         ), updated AS (\n             UPDATE workflow_steps s\n             SET status = 'RUNNING', started_at = COALESCE(s.started_at, now()),\n                 output = NULL, updated_at = now()\n             FROM eligible WHERE s.id = eligible.id\n             RETURNING s.id, s.status\n         )\n         SELECT NOT EXISTS (\n             SELECT id FROM eligible EXCEPT SELECT id FROM updated WHERE status = 'RUNNING'\n         ) AS \"complete!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "complete!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d0ca2b641594d6264de5f9106b9cf308f28ecb735227f969f9a5aa25913a9d68"
+}

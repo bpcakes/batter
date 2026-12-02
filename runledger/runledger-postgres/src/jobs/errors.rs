@@ -41,6 +41,15 @@ pub(super) fn validate_pagination(limit: i64, offset: i64) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn claim_batch_mismatch(context: &'static str) -> Error {
+    Error::QueryError(QueryError::from_classified(
+        QueryErrorCategory::Internal,
+        "job.claim_batch_mismatch",
+        "The database did not persist the complete claim batch.",
+        context,
+    ))
+}
+
 pub(super) fn invalid_job_state_error() -> Error {
     Error::QueryError(QueryError::from_classified(
         QueryErrorCategory::Validation,
