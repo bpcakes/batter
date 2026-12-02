@@ -17,6 +17,7 @@ use std::{error::Error, fmt, process::ExitCode, time::Duration};
 
 enum ExampleError {
     Registration(RegistrationError),
+    LookupJoin(tokio::task::JoinError),
     Options(OperationError<sqlx::Error>),
     Profile(PgProfileError),
     Query(OperationError<SqlxFailure>),
@@ -51,6 +52,7 @@ impl Error for ExampleError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Registration(error) => Some(error),
+            Self::LookupJoin(error) => Some(error),
             Self::Query(error) => Some(error),
             Self::Options(error) => Some(error),
             Self::Profile(error) => Some(error),
@@ -77,11 +79,19 @@ async fn main() -> Result<ExitCode, BoxError> {
     let owner = Command::new(context, cleanup, move |scope| {
         Box::pin(async move {
             scope.stage("postgres.pool")?;
-            let connect_options = batter::sqlx::low_level::explicit_connect_options_in(
-                scope.context(),
-                &database_url,
-            )
+            // Keep synchronous .pgpass I/O off the command's single-threaded
+            // Tokio runtime so the SIGINT/SIGTERM driver stays responsive.
+            let lookup_context = scope.context().clone();
+            let lookup_url = database_url.clone();
+            let connect_options = tokio::task::spawn_blocking(move || {
+                batter::sqlx::low_level::explicit_connect_options_in(&lookup_context, &lookup_url)
+            })
+            .await
+            .map_err(ExampleError::LookupJoin)?
             .map_err(ExampleError::Options)?;
+            scope.context().check().map_err(|interruption| {
+                ExampleError::Options(OperationError::Interrupted(interruption))
+            })?;
             let login = connect_options.get_username();
             let profile = PgSessionProfile::new(
                 login,

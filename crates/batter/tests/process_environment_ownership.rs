@@ -33,14 +33,14 @@ use std::{
 
 use inventory::{executable_roots, members, production_sources, workspace_root};
 
-/// The seams, and how many reads each holds. Both refuse ambient settings an
-/// upstream dependency would otherwise read, by checking that no variable of
-/// that kind is set, and neither reads a value: the OpenTelemetry adapter
-/// refuses `OTEL_*`, which its upstream builders read. SQLx URL admission uses
-/// one seam for standalone routing overrides and fixture client settings.
+/// The seams, and how many reads each holds. The OpenTelemetry adapter refuses
+/// `OTEL_*`, which its upstream builders read, by checking names only. SQLx URL
+/// admission uses one seam for standalone routing overrides, fixture client
+/// settings, and silent `.pgpass` discovery (`PGPASSWORD`, `PGPASSFILE`, and
+/// `home_dir` fallback) so SQLx's warning-emitting URL/passfile parser never runs.
 const DECLARED_SEAMS: [(&str, usize); 2] = [
     ("crates/batter-otlp/src/lib.rs", 1),
-    ("crates/batter-sqlx/src/environment.rs", 1),
+    ("crates/batter-sqlx/src/environment.rs", 2),
 ];
 
 #[test]

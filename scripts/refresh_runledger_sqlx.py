@@ -11,8 +11,8 @@ import subprocess
 import tempfile
 from urllib.parse import quote, unquote, urlsplit
 
-from runledger_compiler_endpoint import (cargo_build_config, cargo_compiler_endpoint, guard_preparation,
-                                        is_client_variable, refresh_build_root)
+from runledger_compiler_endpoint import (cargo_compiler_endpoint, guard_offline_verification,
+                                         guard_preparation, is_client_variable, refresh_build_root)
 from runledger_source import copy_source, run
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -299,10 +299,12 @@ def sqlx_database_url(parts):
 def sqlx_environment(database_url):
     """Run SQLx CLI and Cargo children with the rebuilt DATABASE_URL, restoring
     this process's environment afterwards. `refresh` already refused every
-    PG* variable, so the children inherit none."""
+    PG* variable, so the children inherit none. Any ambient SQLX_OFFLINE_DIR
+    is also removed so probes and offline checks cannot redirect caches."""
     previous = dict(os.environ)
     try:
         os.environ["DATABASE_URL"] = database_url
+        os.environ.pop("SQLX_OFFLINE_DIR", None)
         yield
     finally:
         os.environ.clear()
@@ -330,12 +332,14 @@ def refuse_sqlx_config(directory):
 
 
 def refuse_cargo_endpoint(directory, database, build):
-    names, same_url, compiler = cargo_compiler_endpoint(directory, database, build)
+    names, same_url, has_offline_dir, compiler = cargo_compiler_endpoint(directory, database, build)
     if names:
         raise ValueError("remove " + ", ".join(names) + " from Cargo [env]: the query macros would read "
                          "settings psql did not check")
     if not same_url:
         raise ValueError("remove DATABASE_URL from Cargo [env]: the query macros would use another database than psql checked")
+    if has_offline_dir:
+        raise ValueError("remove SQLX_OFFLINE_DIR from Cargo [env]: SQLx would read or write query caches outside the package cache directories")
     return compiler
 
 
@@ -409,22 +413,27 @@ def refresh_with(root, parts):
             sync_files(native / "migrations", native / package / "migrations", ".sql")
         refuse_sqlx_config(candidate)
         compiler = refuse_cargo_endpoint(candidate, rebuilt, target)
-        with guard_preparation(compiler, rebuilt, CACHE_PACKAGES, target) as (launcher, config):
+        generated = candidate / ".sqlx"
+        with guard_preparation(compiler, rebuilt, CACHE_PACKAGES, target, offline_dir=generated) as (launcher, config):
             run(["env", "CARGO_TARGET_DIR=" + str(target), "CARGO_BUILD_BUILD_DIR=" + str(target),
                  "RUSTC=" + str(launcher),
                  "cargo", "--config", str(config), "sqlx", "prepare", "--workspace", "--no-dotenv",
                  "--", "--config", str(config), "-p", "runledger-postgres", "-p", "runledger-runtime",
                  "--all-targets", "--all-features", "--locked"], candidate)
-        generated = candidate / ".sqlx"
         for destination in (native / ".sqlx", *(native / p / ".sqlx" for p in CACHE_PACKAGES)):
             sync_files(generated, destination, ".json")
         # Remove the workspace-root cache before offline checking so each crate
         # must resolve from its own synced `.sqlx` directory, matching checkout layout.
+        # Use a separate target directory from `prepare` so Cargo never reuses
+        # online-compiled crate fingerprints instead of checking offline macros.
         shutil.rmtree(generated)
-        run(["env", "-u", "DATABASE_URL", "-u", "SQLX_OFFLINE_DIR", "SQLX_OFFLINE=true",
-             "cargo", "check", "-p", "runledger-postgres",
-             "-p", "runledger-runtime", "--all-targets", "--all-features", "--locked", "--offline",
-             "--config", cargo_build_config(target), "--target-dir", str(target)], candidate)
+        offline_target = target.with_name("offline-target")
+        with guard_offline_verification(compiler, CACHE_PACKAGES, offline_target) as (launcher, config):
+            run(["env", "-u", "DATABASE_URL", "-u", "SQLX_OFFLINE_DIR", "SQLX_OFFLINE=true",
+                 "CARGO_TARGET_DIR=" + str(offline_target), "CARGO_BUILD_BUILD_DIR=" + str(offline_target),
+                 "RUSTC=" + str(launcher),
+                 "cargo", "--config", str(config), "check", "-p", "runledger-postgres",
+                 "-p", "runledger-runtime", "--all-targets", "--all-features", "--locked", "--offline"], candidate)
         # Failed preparation/verification above cannot change the original checkout.
         verified = native / ".sqlx"
         for destination in (root / "runledger/.sqlx",

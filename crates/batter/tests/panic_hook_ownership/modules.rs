@@ -290,6 +290,62 @@ pub(crate) fn test_only(sources: &[(PathBuf, String)]) -> BTreeSet<PathBuf> {
     }
 }
 
+/// Follow every non-`#[cfg(test)]` module declaration reachable from an
+/// executable crate root, returning every loaded source file. Returns `None`
+/// if any production declaration has an unplaceable location so callers fail
+/// closed rather than silently skipping an external module.
+#[allow(dead_code, reason = "used by panic_hook_ownership only")]
+pub(crate) fn reachable_production_sources(root_file: &Path) -> Option<Vec<(PathBuf, String)>> {
+    let root_file = normalize(root_file);
+    let mut visited = BTreeSet::new();
+    let mut path_loaded = BTreeSet::new();
+    let mut pending = vec![root_file.clone()];
+    let mut found = Vec::new();
+    while let Some(file) = pending.pop() {
+        if !visited.insert(file.clone()) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&file).ok()?;
+        let is_root = file == root_file;
+        for declaration in declarations(&source) {
+            let gated = declaration.gated || declaration.enclosing.iter().any(|(_, gated)| *gated);
+            if gated || declaration.inline {
+                continue;
+            }
+            let candidates = match &declaration.location {
+                Location::Path(_) => {
+                    let target = path_target(&file, &declaration)?;
+                    path_loaded.insert(target.clone());
+                    vec![target]
+                }
+                Location::Default if !path_loaded.contains(&file) => {
+                    let mut base = if is_root {
+                        file.parent()?.to_path_buf()
+                    } else {
+                        module_directory(&file)
+                    };
+                    base.extend(declaration.enclosing.iter().map(|(name, _)| name));
+                    vec![
+                        base.join(format!("{}.rs", declaration.name)),
+                        base.join(&declaration.name).join("mod.rs"),
+                    ]
+                }
+                _ => return None,
+            };
+            let existing: Vec<PathBuf> = candidates
+                .into_iter()
+                .filter(|candidate| candidate.is_file())
+                .collect();
+            if existing.is_empty() {
+                return None;
+            }
+            pending.extend(existing);
+        }
+        found.push((file, source));
+    }
+    Some(found)
+}
+
 #[test]
 fn only_files_of_cfg_test_modules_are_test_only() {
     let file = |path: &str, source: &str| (PathBuf::from(path), source.to_owned());

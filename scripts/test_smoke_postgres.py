@@ -192,6 +192,102 @@ class ExplicitDatabaseUrl(unittest.TestCase):
             for result in probes:
                 result.result()
 
+    def test_owned_pool_observes_sigterm_during_password_lookup_before_dial(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+            fifo = Path(directory) / "passwords"
+            os.mkfifo(fifo, 0o600)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.setblocking(False)
+            url = f"postgres://probe@127.0.0.1:{listener.getsockname()[1]}/probe"
+            with subprocess.Popen([self.programs["owned_pool"]],
+                                  env=self.environment(url, PGPASSFILE=str(fifo)),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    end = time.monotonic() + 10
+                    while True:
+                        try:
+                            writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                            break
+                        except OSError as error:
+                            if error.errno != errno.ENXIO or child.poll() is not None or time.monotonic() >= end:
+                                raise
+                            time.sleep(0.02)
+                    with os.fdopen(writer, "wb") as password:
+                        child.send_signal(signal.SIGTERM)
+                        # Let the command's signal driver cancel the operation while
+                        # the blocking passfile reader is still stalled, then release
+                        # the reader well before the 5-second command budget expires.
+                        time.sleep(0.25)
+                        password.write(b"*:*:*:*:test\n")
+                    child.communicate(timeout=10)
+                    self.assertNotEqual(child.returncode, 0)
+                    with self.assertRaises(BlockingIOError):
+                        listener.accept()
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate()
+
+    def test_explicit_connect_options_suppresses_diagnostics_under_log_always(self):
+        root = Path(__file__).resolve().parents[1]
+        target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")).resolve() / "log-always-probe"
+        with tempfile.TemporaryDirectory(prefix="batter-log-always-") as directory:
+            crate = Path(directory)
+            (crate / "src").mkdir()
+            (crate / "rust-toolchain.toml").write_bytes((root / "rust-toolchain.toml").read_bytes())
+            (crate / "Cargo.lock").write_bytes((root / "Cargo.lock").read_bytes())
+            passfile = crate / "pgpass"
+            passfile.write_text("fixture_malformed_passfile\n*:*:*:*:fixturepgpasssecret\n")
+            passfile.chmod(0o600)
+            (crate / "Cargo.toml").write_text(
+                '[package]\nname = "log-always-probe"\nversion = "0.0.0"\nedition = "2024"\n'
+                '[workspace]\nresolver = "3"\n'
+                '[dependencies]\n'
+                f'batter-sqlx = {{ path = {json.dumps(str(root / "crates/batter-sqlx"))} }}\n'
+                'log = "0.4"\n'
+                'sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }\n'
+                'tracing = { version = "0.1.44", features = ["log-always"] }\n'
+                'tracing-subscriber = { version = "0.3.23", features = ["registry"] }\n'
+            )
+            (crate / "src/main.rs").write_text(
+                'use std::sync::{Mutex, OnceLock};\n'
+                'use log::{Log, Metadata, Record};\n'
+                'use sqlx::ConnectOptions;\n'
+                'struct Capture(Mutex<Vec<String>>);\n'
+                'impl Log for Capture {\n'
+                '    fn enabled(&self, _: &Metadata<\'_>) -> bool { true }\n'
+                '    fn log(&self, r: &Record<\'_>) { self.0.lock().unwrap().push(format!("{} {}", r.target(), r.args())); }\n'
+                '    fn flush(&self) {}\n'
+                '}\n'
+                'fn capture() -> &\'static Capture { static C: OnceLock<Capture> = OnceLock::new(); C.get_or_init(|| Capture(Mutex::new(Vec::new()))) }\n'
+                'fn main() {\n'
+                '    log::set_logger(capture()).unwrap();\n'
+                '    log::set_max_level(log::LevelFilter::Trace);\n'
+                '    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());\n'
+                '    let opts = batter_sqlx::low_level::explicit_connect_options(\n'
+                '        "postgres://probe@127.0.0.1:5432/probe?fixture_unknown_key=fixture_query_value&options=-c%20statement_timeout%3D500ms"\n'
+                '    ).unwrap();\n'
+                '    assert_eq!(opts.to_url_lossy().password(), Some("fixturepgpasssecret"));\n'
+                '    assert!(batter_sqlx::low_level::explicit_connect_options(\n'
+                '        "postgres://probe@127.0.0.1:5432/probe?fixture_unknown_key=fixture_query_value&sslmode=invalid"\n'
+                '    ).is_err());\n'
+                '    tracing::warn!("caller_log_always_marker");\n'
+                '    let logs = capture().0.lock().unwrap().join("\\n");\n'
+                '    for secret in ["fixture_unknown_key", "fixture_query_value", "fixture_malformed_passfile", "fixturepgpasssecret"] {\n'
+                '        assert!(!logs.contains(secret), "leaked {secret}: {logs}");\n'
+                '    }\n'
+                '    assert!(logs.contains("caller_log_always_marker"), "log-always bridge inactive: {logs}");\n'
+                '}\n'
+            )
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+            env["PGPASSFILE"] = str(passfile)
+            result = subprocess.run(
+                ["cargo", "run", "--offline", "--target-dir", str(target)],
+                cwd=crate, env=env, capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
 
 class ExitEvidence(unittest.TestCase):
     def test_completed_lifecycle_is_accepted(self):

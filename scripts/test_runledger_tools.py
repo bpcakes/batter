@@ -15,7 +15,8 @@ from check_runledger_workspace import validate_readme
 from check_runledger_consumer import ROUND_TRIP, require_round_trip, selected_cargo
 from refresh_runledger_sqlx import (environment_bytes, refuse_sqlx_config, cargo_compiler_endpoint, migrations_current, parse_database_url,
                                      psql_environment, query, refresh, sqlx_database_url)
-from runledger_compiler_endpoint import guard_preparation, is_client_variable, refresh_build_root
+from runledger_compiler_endpoint import (guard_offline_verification, guard_preparation,
+                                         is_client_variable, refresh_build_root)
 from runledger_source import copy_source, run, validate_consumer
 
 
@@ -157,7 +158,7 @@ class RefreshTests(unittest.TestCase):
         layout.start()
         self.addCleanup(layout.stop)
         # The real Cargo probe compiles a crate; its own test exercises it.
-        probe = patch('refresh_runledger_sqlx.cargo_compiler_endpoint', return_value=([], True, "/test/rustc"))
+        probe = patch('refresh_runledger_sqlx.cargo_compiler_endpoint', return_value=([], True, False, "/test/rustc"))
         probe.start()
         self.addCleanup(probe.stop)
 
@@ -408,9 +409,10 @@ class RefreshTests(unittest.TestCase):
 
     def test_cargo_env_endpoint_is_refused_before_any_command(self):
         url = 'postgresql://u@db.invalid/database'
-        for answer, message in (((['PGHOSTADDR'], True), 'remove PGHOSTADDR'),
-                                ((['PGOPTIONS', 'PGSSLMODE'], True), 'remove PGOPTIONS, PGSSLMODE'),
-                                (([], False), 'remove DATABASE_URL')):
+        for answer, message in (((['PGHOSTADDR'], True, False), 'remove PGHOSTADDR'),
+                                ((['PGOPTIONS', 'PGSSLMODE'], True, False), 'remove PGOPTIONS, PGSSLMODE'),
+                                (([], False, False), 'remove DATABASE_URL'),
+                                (([], True, True), 'remove SQLX_OFFLINE_DIR')):
             with self.subTest(answer=answer), \
                  patch.dict(os.environ, DATABASE_URL=url), \
                  patch('refresh_runledger_sqlx.cargo_compiler_endpoint', return_value=(*answer, "/test/rustc")) as probe, \
@@ -472,7 +474,10 @@ class RefreshTests(unittest.TestCase):
             (home / 'config.toml').write_text(
                 '[env]\nDATABASE_URL = { value = "postgres://other.invalid:5432/db", force = true }\n'
                 'BATTER_PROBE_EXPECTED_DATABASE_URL = { value = "postgres://other.invalid:5432/db", force = true }\n')
-            self.assertEqual(cargo_compiler_endpoint(root, url, target)[:2], ([], False))
+            self.assertEqual(cargo_compiler_endpoint(root, url, target)[:3], ([], False, False))
+            (home / 'config.toml').write_text(
+                '[env]\nSQLX_OFFLINE_DIR = { value = "/shared/cache", force = true }\n')
+            self.assertEqual(cargo_compiler_endpoint(root, url, target)[:3], ([], True, True))
 
     @unittest.skipUnless(shutil.which('cargo'), 'requires cargo')
     def test_probe_observes_rustc_even_with_an_unusable_target_runner(self):
@@ -515,30 +520,77 @@ class RefreshTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'wrapper-free'):
                     cargo_compiler_endpoint(root, url, target)
             config.unlink()
-            names, matches, compiler = cargo_compiler_endpoint(root, url, target)
-            self.assertEqual((names, matches), ([], True))
-            def check():
-                with guard_preparation(compiler, url, packages, target) as (launcher, config):
+            names, matches, has_offline_dir, compiler = cargo_compiler_endpoint(root, url, target)
+            self.assertEqual((names, matches, has_offline_dir), ([], True, False))
+            expected_cache = root / '.sqlx'
+
+            def check(*, offline_dir=None, extra_env=None):
+                with guard_preparation(compiler, url, packages, target, offline_dir=offline_dir) as (launcher, config):
                     self.assertEqual(launcher.parent.parent, target.parent)
                     self.assertFalse(launcher.is_relative_to(target))
+                    env = dict(os.environ, RUSTC=str(launcher))
+                    env.pop('SQLX_OFFLINE', None)
+                    env.pop('SQLX_OFFLINE_DIR', None)
+                    if extra_env:
+                        env.update(extra_env)
                     return subprocess.run(['cargo', 'check', '--config', str(config),
                                            '--workspace', '--offline'], cwd=root,
-                                          env=dict(os.environ, RUSTC=str(launcher)), capture_output=True,
+                                          env=env, capture_output=True,
                                           check=True, timeout=60)
 
-            check()
+            check(offline_dir=expected_cache, extra_env={'SQLX_OFFLINE': 'false', 'SQLX_OFFLINE_DIR': str(expected_cache)})
             with self.assertRaisesRegex(ValueError, 'every query package'):
-                with guard_preparation(compiler, url, packages, target):
+                with guard_preparation(compiler, url, packages, target, offline_dir=expected_cache):
                     pass
+            # Forced Cargo [env] SQLX_OFFLINE_DIR or SQLX_OFFLINE=true during prepare must fail at rustc.
+            for body, expected_msg in (
+                ('[env]\nSQLX_OFFLINE_DIR = { value = "/outside/.sqlx", force = true }\n', b'SQLX_OFFLINE_DIR'),
+                ('[env]\nSQLX_OFFLINE = { value = "true", force = true }\n', b'SQLX_OFFLINE enabled'),
+            ):
+                config.write_text(body)
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    check(offline_dir=expected_cache, extra_env={'SQLX_OFFLINE': 'false', 'SQLX_OFFLINE_DIR': str(expected_cache)})
+                self.assertIn(expected_msg, failure.exception.stderr)
+            config.unlink()
+            # Offline verification must enforce SQLX_OFFLINE=true and refuse DATABASE_URL or SQLX_OFFLINE_DIR at rustc.
+            offline_target = target.with_name('offline-target')
+            offline_target.mkdir()
+
+            def check_offline(extra_env=None):
+                with guard_offline_verification(compiler, packages, offline_target) as (launcher, cfg):
+                    env = {k: v for k, v in os.environ.items() if k not in ('DATABASE_URL', 'SQLX_OFFLINE_DIR')}
+                    env.update(RUSTC=str(launcher), SQLX_OFFLINE='true', CARGO_TARGET_DIR=str(offline_target))
+                    if extra_env:
+                        env.update(extra_env)
+                    return subprocess.run(['cargo', 'check', '--config', str(cfg),
+                                           '--workspace', '--offline'], cwd=root,
+                                          env=env, capture_output=True,
+                                          check=True, timeout=60)
+
+            check_offline()
+            for body, expected_msg in (
+                ('[env]\nSQLX_OFFLINE_DIR = "/shared/.sqlx"\n', b'SQLX_OFFLINE_DIR'),
+                ('[env]\nSQLX_OFFLINE = { value = "false", force = true }\n', b'without SQLX_OFFLINE'),
+                ('[env]\nDATABASE_URL = "postgres://other.invalid/db"\n', b'DATABASE_URL set'),
+            ):
+                config.write_text(body)
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    check_offline()
+                self.assertIn(expected_msg, failure.exception.stderr)
+            config.unlink()
             # Cargo injects a package build script's rustc-env *after* applying
             # its own configuration. Only the real compilation sees the setting.
-            for assignment in ('PGHOSTADDR=192.0.2.1', 'DATABASE_URL=another-private-marker'):
+            for assignment in ('PGHOSTADDR=192.0.2.1', 'DATABASE_URL=another-private-marker',
+                               'SQLX_OFFLINE_DIR=/outside/.sqlx'):
                 (root / packages[0] / 'build.rs').write_text(
                     f'fn main() {{ println!("cargo:rustc-env={assignment}"); }}\n')
                 with self.assertRaises(subprocess.CalledProcessError) as failure:
-                    check()
-                self.assertIn(b'refusing a compiler endpoint', failure.exception.stderr)
+                    check(offline_dir=expected_cache, extra_env={'SQLX_OFFLINE': 'false', 'SQLX_OFFLINE_DIR': str(expected_cache)})
+                self.assertIn(b'refusing a compiler', failure.exception.stderr)
                 self.assertNotIn(b'compiler-private-marker', failure.exception.stderr)
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                check_offline()
+            self.assertIn(b'SQLX_OFFLINE_DIR', failure.exception.stderr)
 
     def test_migration_states_reject_incomplete_or_different_schema(self):
         self.assertTrue(migrations_current('001/installed initial\n002/installed next'))
@@ -579,6 +631,7 @@ class RefreshTests(unittest.TestCase):
 
                 with patch.dict(os.environ, DATABASE_URL='postgresql://fixture/fixture'), \
                      patch('refresh_runledger_sqlx.guard_preparation', return_value=nullcontext(('rustc', 'config'))), \
+                     patch('refresh_runledger_sqlx.guard_offline_verification', return_value=nullcontext(('rustc-off', 'config-off'))), \
                      patch('refresh_runledger_sqlx.run', side_effect=command), \
                      patch('refresh_runledger_sqlx.query', side_effect=['180006', '1:true']):
                     with self.assertRaisesRegex(RuntimeError, 'deliberate'):
@@ -591,6 +644,11 @@ class RefreshTests(unittest.TestCase):
             root = Path(directory) / 'original'
             self.fixture(root)
             seen_check = []
+            seen_prepare_offline_dir = []
+
+            def fake_prepare(compiler, database, packages, build, *, offline_dir=None):
+                seen_prepare_offline_dir.append(offline_dir)
+                return nullcontext(('rustc-prep', 'config-prep'))
 
             def command(args, cwd, **_kwargs):
                 if '--version' in args:
@@ -602,19 +660,24 @@ class RefreshTests(unittest.TestCase):
                     cache.mkdir()
                     (cache / 'query-new.json').write_text('{"ok":true}')
                 if 'check' in args:
-                    seen_check.append((list(args), (Path(cwd) / '.sqlx').exists()))
+                    seen_check.append((list(args), (Path(cwd) / '.sqlx').exists(), Path(cwd)))
                 return ''
 
             with patch.dict(os.environ, DATABASE_URL='postgresql://fixture/fixture',
                             SQLX_OFFLINE_DIR='/hostile/offline'), \
-                 patch('refresh_runledger_sqlx.guard_preparation', return_value=nullcontext(('rustc', 'config'))), \
+                 patch('refresh_runledger_sqlx.guard_preparation', side_effect=fake_prepare), \
+                 patch('refresh_runledger_sqlx.guard_offline_verification', return_value=nullcontext(('rustc-off', 'config-off'))) as guard_offline, \
                  patch('refresh_runledger_sqlx.run', side_effect=command), \
                  patch('refresh_runledger_sqlx.query', side_effect=['180006', '1:true']):
                 refresh(root)
+                self.assertEqual(os.environ['SQLX_OFFLINE_DIR'], '/hostile/offline')
             self.assertEqual(len(seen_check), 1)
-            args, root_cache_present = seen_check[0]
+            args, root_cache_present, candidate = seen_check[0]
+            self.assertEqual(seen_prepare_offline_dir, [candidate / '.sqlx'])
+            guard_offline.assert_called_once()
             self.assertFalse(root_cache_present)
             self.assertEqual(args[:6], ['env', '-u', 'DATABASE_URL', '-u', 'SQLX_OFFLINE_DIR', 'SQLX_OFFLINE=true'])
+            self.assertIn('RUSTC=rustc-off', args)
             for relative in ('runledger/.sqlx/query-new.json',
                              'runledger/runledger-postgres/.sqlx/query-new.json',
                              'runledger/runledger-runtime/.sqlx/query-new.json'):
@@ -625,17 +688,24 @@ class RefreshTests(unittest.TestCase):
             'import os, sys\n'
             'from pathlib import Path\n'
             'sys.path.insert(0, sys.argv[1])\n'
-            'from runledger_compiler_endpoint import guard_preparation\n'
-            'parent = Path(os.fsdecode(os.fsencode(sys.argv[2]) + b"/caf\\xc3\\xa9"))\n'
-            'target = parent / "target"\n'
-            'target.mkdir(parents=True)\n'
-            'with guard_preparation("/bin/rustc", "postgres://u@db.invalid/db", (), target) as (launcher, config):\n'
+            'from runledger_compiler_endpoint import guard_offline_verification, guard_preparation, refresh_build_root\n'
+            'workspace = Path(os.fsdecode(os.fsencode(sys.argv[2]) + b"/workspace"))\n'
+            'workspace.mkdir()\n'
+            '(workspace / "Cargo.toml").write_text("[workspace]\\nmembers = []\\nresolver = \\"2\\"\\n")\n'
+            'target = refresh_build_root(workspace)\n'
+            'assert target.is_dir()\n'
+            'with guard_preparation("/bin/rustc", "postgres://u@db.invalid/db", (), target, offline_dir=workspace / ".sqlx") as (launcher, config):\n'
             '    assert launcher.is_file() and config.is_file()\n'
             '    assert not launcher.is_relative_to(target)\n'
+            'with guard_offline_verification("/bin/rustc", (), target) as (launcher, config):\n'
+            '    assert launcher.is_file() and config.is_file()\n'
         )
         with tempfile.TemporaryDirectory() as directory:
-            env = {os.fsencode(k): os.fsencode(v) for k, v in os.environ.items()}
+            target_dir = os.fsencode(directory) + b'/caf\xc3\xa9'
+            env = {os.fsencode(k): os.fsencode(v) for k, v in os.environ.items()
+                   if not k.startswith('CARGO_')}
             env[b'LC_ALL'] = b'C'
+            env[b'CARGO_TARGET_DIR'] = target_dir
             child = [sys.executable, '-I', '-X', 'utf8=0', '-c', script,
                      str(Path(__file__).resolve().parent), directory]
             result = subprocess.run(child, env=env, capture_output=True, text=True, timeout=60)

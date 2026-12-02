@@ -215,13 +215,57 @@ fn the_first_statement_rule_reads_main_bodies() {
     assert!(!has_main("fn helper() {}\n    fn main() {}\n"));
 }
 
-/// A native root lives in a native package and names no Batter crate.
+/// A native root lives in a native package and names no Batter crate in the
+/// root source file or any reachable production module. Unplaceable module
+/// declarations fail closed so an external module cannot hide a Batter import.
 fn is_native(root: &Path, path: &Path) -> bool {
     let relative = path.strip_prefix(root).unwrap().to_string_lossy();
     NATIVE_PREFIXES
         .iter()
         .any(|prefix| relative.starts_with(prefix))
-        && !fs::read_to_string(path).unwrap().contains("batter")
+        && modules::reachable_production_sources(path)
+            .is_some_and(|files| files.iter().all(|(_, source)| !source.contains("batter")))
+}
+
+#[test]
+fn native_classification_follows_reachable_modules() {
+    let dir = std::env::temp_dir().join(format!("batter-native-scan-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let root = dir.join("runledger/pkg");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("examples/support")).unwrap();
+    fs::create_dir_all(root.join("examples/worker")).unwrap();
+    let main = root.join("src/main.rs");
+    let db = root.join("src/database.rs");
+    fs::write(&main, "mod database;\nfn main() {}\n").unwrap();
+    fs::write(&db, "pub fn connect() { let _ = 1; }\n").unwrap();
+    assert!(is_native(&dir, &main));
+
+    // A Batter reference inside a loaded module disqualifies the root from
+    // staying native, even though `main.rs` itself does not mention Batter.
+    fs::write(
+        &db,
+        "pub fn connect() { let _ = batter_sqlx::low_level::explicit_connect_options; }\n",
+    )
+    .unwrap();
+    assert!(!is_native(&dir, &main));
+
+    // A `#[path]` helper loaded by an example root is scanned too.
+    let example = root.join("examples/worker/worker.rs");
+    let helper = root.join("examples/support/database.rs");
+    fs::write(
+        &example,
+        "#[path = \"../support/database.rs\"]\nmod database;\nfn main() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        &helper,
+        "pub fn connect() { let _ = batter_sqlx::low_level::explicit_connect_options; }\n",
+    )
+    .unwrap();
+    assert!(!is_native(&dir, &example));
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Every executable root is classified: a root that consumes Batter installs

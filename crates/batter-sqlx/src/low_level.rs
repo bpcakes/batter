@@ -8,9 +8,11 @@ use crate::{PgProfiledPool, PgSessionProfile};
 use batter_core::operation::{OperationContext, OperationError};
 use batter_core::{RegistrationError, cleanup::CleanupSlot, lifecycle::Supervisor};
 use sqlx::{
-    ConnectOptions, Database, PgPool, Postgres,
+    PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
+
+mod explicit_url;
 
 pub use crate::atomic::PgAtomicTransaction;
 
@@ -22,9 +24,10 @@ pub use crate::atomic::PgAtomicTransaction;
 /// too. Other authentication and SQLx settings retain native semantics.
 /// The caller owns the resulting options and every connection it opens.
 /// Both refusal and parse errors omit the supplied URL. SQLx can synchronously
-/// look up credentials in a password file. Its parser also emits tracing
-/// events containing unknown URL parameters and malformed password-file lines,
-/// so this call runs that parser with tracing disabled on the current thread.
+/// look up credentials in a password file. Recognized URL parameters and
+/// `.pgpass` entries are parsed directly so unknown URL parameters and
+/// malformed password-file lines emit no `tracing` or `log` diagnostics and
+/// caller logging configuration is left untouched.
 /// For a caller with an operation budget, use [`explicit_connect_options_in`].
 ///
 /// ```no_run
@@ -34,36 +37,7 @@ pub use crate::atomic::PgAtomicTransaction;
 /// # drop(pool); Ok(()) }
 /// ```
 pub fn explicit_connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
-    if let Some(name) = crate::environment::first_variable(|name| {
-        matches!(name, b"PGHOSTADDR" | b"PGHOST" | b"PGPORT" | b"PGDATABASE")
-    }) {
-        return Err(sqlx::Error::Configuration(
-            format!(
-                "unset {} when selecting a PostgreSQL target by URL",
-                name.to_string_lossy()
-            )
-            .into(),
-        ));
-    }
-    let invalid = || sqlx::Error::Configuration("invalid PostgreSQL connection URL".into());
-    let url = url::Url::parse(url).map_err(|_| invalid())?;
-    if !url.has_authority() || !Postgres::URL_SCHEMES.contains(&url.scheme()) {
-        return Err(invalid());
-    }
-    let options = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
-        PgConnectOptions::from_url(&url)
-    })
-    .map_err(|_| invalid())?;
-    if options.get_database().is_none_or(str::is_empty)
-        && url.username().is_empty()
-        && !url.query_pairs().any(|(key, _)| key == "user")
-        && crate::environment::first_variable(|name| name == b"PGUSER").is_some()
-    {
-        return Err(sqlx::Error::Configuration(
-            "unset PGUSER or name the database or login in the PostgreSQL URL".into(),
-        ));
-    }
-    Ok(options)
+    explicit_url::parse(url)
 }
 
 /// Resolve explicit connection options within the caller's existing budget.

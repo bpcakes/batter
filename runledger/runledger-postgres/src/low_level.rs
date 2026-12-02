@@ -2,6 +2,21 @@
 use crate::{PgSessionProfile, RunledgerDatabase};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+/// Parse an explicit PostgreSQL URL for standalone Runledger tools and examples.
+/// Accepts hierarchical `postgres://` and `postgresql://` URLs while refusing
+/// ambient host, host address, port, database, and database-defaulting `PGUSER`
+/// overrides without emitting sensitive URL or `.pgpass` diagnostics.
+///
+/// ```no_run
+/// # fn example(url: &str) -> Result<(), sqlx::Error> {
+/// let options = runledger_postgres::low_level::explicit_connect_options(url)?;
+/// let _ = options.get_username();
+/// # Ok(()) }
+/// ```
+pub fn explicit_connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+    batter_sqlx::low_level::explicit_connect_options(url)
+}
+
 /// Connect a standalone native database, directly probing profile configuration.
 /// Migration: `RunledgerDatabase::connect` moved here. Protected applications use
 /// `batter_sqlx::pool_in` then [`RunledgerDatabase::from_profiled`]. This constructor

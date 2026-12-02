@@ -70,10 +70,16 @@ async fn run() -> Result<(), BoxError> {
             Box::pin(async move {
                 let result: Result<(), BoxError> = async {
                     scope.stage("postgres.acquire")?;
-                    let connection = batter::sqlx::low_level::explicit_connect_options_in(
-                        &probe_parent,
-                        &database_url,
-                    )?;
+                    let lookup_context = probe_parent.clone();
+                    let lookup_url = database_url.clone();
+                    let connection = tokio::task::spawn_blocking(move || {
+                        batter::sqlx::low_level::explicit_connect_options_in(
+                            &lookup_context,
+                            &lookup_url,
+                        )
+                    })
+                    .await??;
+                    probe_parent.check()?;
                     let pool = database_pool(scope, connection)?;
                     scope.stage("postgres.probe")?;
                     // The pool is lazy: this bounded probe establishes connectivity.

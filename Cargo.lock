@@ -505,6 +505,7 @@ dependencies = [
  "batter-core",
  "batter-test-support",
  "futures-util",
+ "log",
  "postgres-test-harness",
  "sha2",
  "sqlx",
@@ -2870,7 +2871,6 @@ name = "runledger-runtime"
 version = "0.13.0"
 dependencies = [
  "async-trait",
- "batter-sqlx",
  "chrono",
  "cron",
  "futures-util",
@@ -2903,7 +2903,6 @@ dependencies = [
 name = "runledger-tui"
 version = "0.13.0"
 dependencies = [
- "batter-sqlx",
  "chrono",
  "clap",
  "crossterm",
