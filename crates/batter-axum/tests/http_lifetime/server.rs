@@ -15,7 +15,7 @@ use axum::{
 };
 use batter_axum::{
     RequestPolicy, ResponseConstructionBudget,
-    low_level::{observe_http, request_admission},
+    low_level::{operational_http, request_admission},
 };
 use batter_core::{
     BoxError,
@@ -102,7 +102,7 @@ impl Server {
             .route("/{*path}", get(handler).post(handler))
             .route_layer(middleware::from_fn_with_state(policy, request_admission))
             .route_layer(middleware::from_fn_with_state(state.clone(), boundary))
-            .layer(middleware::from_fn(observe_http))
+            .layer(middleware::from_fn(operational_http))
             .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

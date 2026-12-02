@@ -1,7 +1,7 @@
 //! Library-owned HTTP composition with a fixed layer order.
 
 use crate::{
-    ReadinessDecision, ReadinessPolicy, browser::PrivateResponsePolicy, low_level::liveness,
+    ReadinessDecision, ReadinessPolicy, browser::PrivateResponsePolicy,
     readiness::dependency_readiness,
 };
 use assembly::Assembling;
@@ -108,10 +108,9 @@ impl Error for BoundaryAssemblyError {}
 /// its status or readiness decision. Guarded handlers extract the
 /// [`AdmittedRequest`](crate::AdmittedRequest) that their group's admission
 /// recorded. This is the canonical path.
-/// [`crate::low_level`] keeps `observe_http`, `request_admission`,
-/// `request_scope` and `operational_http` available for compositions the
-/// boundary cannot express; each documents the ordering it then leaves with the
-/// caller.
+/// [`crate::low_level`] keeps `request_admission` and `operational_http`
+/// available for compositions the boundary cannot express; each documents the
+/// ordering it then leaves with the caller.
 ///
 /// ```
 /// use axum::routing::get;
@@ -271,9 +270,12 @@ impl HttpBoundary {
     /// boundary.with_liveness("/{*path}");
     /// # }
     /// ```
+    ///
+    /// Migration: `batter_axum::low_level::liveness` is removed; mount
+    /// liveness here, outside admission.
     pub fn with_liveness(mut self, path: ProbePath) -> Result<Self, ProbeRegistrationError> {
         self.reserve_probe(path)?;
-        self.probes = self.probes.route(path.as_str(), get(liveness));
+        self.probes = self.probes.route(path.as_str(), probe::liveness());
         Ok(self)
     }
 

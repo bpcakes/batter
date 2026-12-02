@@ -1,30 +1,31 @@
 use axum::{Router, body::Body, http::Request, middleware};
 use batter_axum::{
     RequestPolicy,
-    low_level::{observe_http, request_admission, request_scope},
+    low_level::{operational_http, request_admission},
 };
 
+/// The low-level layer compositions the observation tests exercise.
 #[derive(Clone, Copy, Debug)]
 pub enum Boundary {
-    Observation,
+    /// Observation and generated correlation, without admission.
+    Operational,
+    /// Admission alone, which observes nothing.
     Admission,
+    /// Admission inside observation and correlation, the order `HttpBoundary`
+    /// installs.
     Split,
-    Combined,
 }
 
 impl Boundary {
     pub fn apply(self, router: Router, policy: RequestPolicy) -> Router {
         match self {
-            Self::Observation => router.layer(middleware::from_fn(observe_http)),
+            Self::Operational => router.layer(middleware::from_fn(operational_http)),
             Self::Admission => {
                 router.route_layer(middleware::from_fn_with_state(policy, request_admission))
             }
             Self::Split => router
                 .route_layer(middleware::from_fn_with_state(policy, request_admission))
-                .layer(middleware::from_fn(observe_http)),
-            Self::Combined => {
-                router.route_layer(middleware::from_fn_with_state(policy, request_scope))
-            }
+                .layer(middleware::from_fn(operational_http)),
         }
     }
 }

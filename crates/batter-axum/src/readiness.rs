@@ -87,8 +87,7 @@ pub const fn default_readiness_level(decision: ReadinessDecision) -> Level {
 /// conditions, so an observed drain overrides cached success. This is a
 /// point-in-time decision, not atomic with later drain. Mount outside
 /// admission, as [`crate::HttpBoundary::with_readiness`] and
-/// [`crate::HttpBoundary::with_rendered_readiness`] do. Existing
-/// [`crate::low_level::readiness`] remains status-only.
+/// [`crate::HttpBoundary::with_rendered_readiness`] do.
 ///
 /// ```
 /// use axum::{Router, routing::get};
@@ -244,6 +243,11 @@ pub(crate) type ReadinessRenderer =
 ///
 /// Migration: `batter_axum::dependency_readiness` moved to
 /// `batter_axum::low_level::dependency_readiness` with the same caller obligations.
+///
+/// Migration: `batter_axum::low_level::readiness`, the status-only lifecycle
+/// probe, is removed. Serve this handler with
+/// [`ReadinessPolicy::lifecycle_only`] for the same 200 or 503 statuses; it
+/// also selects INFO rather than WARN for an expected Starting or Draining 503.
 pub async fn dependency_readiness<E>(State(policy): State<ReadinessPolicy<E>>) -> Response {
     policy.response()
 }

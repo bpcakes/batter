@@ -4,12 +4,18 @@ use axum::{
 };
 use batter_core::{
     RegistrationError,
-    lifecycle::Supervisor,
     registration::{Registration, RegistrationTarget},
 };
 use std::fmt::Debug;
 
-/// Register an already-bound native Axum server as a supervised critical task.
+/// Register an already-bound native Axum server as a supervised critical task
+/// through constrained registration authority.
+///
+/// This is the companion to [`batter_core::startup::Startup::scoped`]: it
+/// prevents the adapter from receiving process-start or cleanup-extraction
+/// authority. A direct [`Supervisor`](batter_core::lifecycle::Supervisor) is
+/// also a registration target. The listener type is inferred, preserving
+/// explicit target arguments such as `register_http_in::<Supervisor>(...)`.
 ///
 /// `listener` is any bound [`axum::serve::Listener`]: [`tokio::net::TcpListener`],
 /// [`tokio::net::UnixListener`], or an application-owned listener such as one
@@ -61,30 +67,6 @@ use std::fmt::Debug;
 /// [`register_http_with_connect_info_in`] when middleware or handlers need the
 /// listener's own peer address.
 /// See the runnable `http_service` example for owned startup and signal composition.
-/// Prefer [`register_http_in`] inside canonical protected startup; this signature
-/// remains for lower-level direct-supervisor composition.
-///
-/// Migration: `batter_axum::register_http` moved to
-/// `batter_axum::low_level::register_http` with the same caller obligations.
-pub fn register_http(
-    supervisor: &mut Supervisor,
-    name: &'static str,
-    listener: impl Listener<Addr: Debug>,
-    application: Router,
-) -> Result<(), RegistrationError> {
-    register_http_impl(supervisor.registration(), name, listener, application)
-}
-
-/// Register an already-bound Axum server through constrained registration authority.
-///
-/// This is the canonical companion to [`batter_core::startup::Startup::scoped`]. It
-/// has the same runtime, listener, router-preparation and native descendant
-/// limits as [`register_http`], while preventing the adapter from receiving
-/// process-start or cleanup-extraction authority.
-/// It does not install connection metadata; use [`register_http_with_connect_info_in`]
-/// for the listener's peer address.
-/// The listener type is inferred, preserving existing explicit target arguments
-/// such as `register_http_in::<Supervisor>(...)`.
 ///
 /// ```no_run
 /// use axum::{Router, routing::get};
@@ -93,7 +75,7 @@ pub fn register_http(
 ///
 /// async fn register(scope: &mut ProtectedStartupScope) -> Result<(), batter_core::BoxError> {
 ///     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-///     let app = Router::new().route("/live", get(batter_axum::low_level::liveness));
+///     let app = Router::new().route("/live", get(|| async { "live" }));
 ///     register_http_in::<ProtectedStartupScope>(scope, "http", listener, app)?;
 ///     Ok(())
 /// }
@@ -124,7 +106,7 @@ pub fn register_http(
 ///     L: Listener,
 ///     L::Addr: Debug,
 /// {
-///     let app = Router::new().route("/live", get(batter_axum::low_level::liveness));
+///     let app = Router::new().route("/live", get(|| async { "live" }));
 ///     register_http_in(scope, "http", listener, app)?;
 ///     Ok(())
 /// }
@@ -132,6 +114,10 @@ pub fn register_http(
 ///
 /// Migration: `batter_axum::register_http_in` moved to
 /// `batter_axum::low_level::register_http_in` with the same caller obligations.
+///
+/// Migration: `batter_axum::low_level::register_http`, the direct-supervisor
+/// signature of this helper, is removed. Pass the same `&mut Supervisor` here;
+/// the contract is unchanged.
 pub fn register_http_in<T: RegistrationTarget + ?Sized>(
     target: &mut T,
     name: &'static str,
@@ -146,7 +132,7 @@ pub fn register_http_in<T: RegistrationTarget + ?Sized>(
 /// This opt-in companion to [`register_http_in`] installs
 /// [`axum::extract::ConnectInfo<L::Addr>`](axum::extract::ConnectInfo) using
 /// Axum's native make-service conversion, which prepares the router once exactly
-/// as [`register_http`] describes. For a [`tokio::net::TcpListener`] the
+/// as [`register_http_in`] describes. For a [`tokio::net::TcpListener`] the
 /// extension stays `ConnectInfo<SocketAddr>`: middleware and handlers receive
 /// the accepted socket's remote address, including its port. For another
 /// listener it carries whatever that listener reports as the accepted peer, so
@@ -164,7 +150,7 @@ pub fn register_http_in<T: RegistrationTarget + ?Sized>(
 ///
 /// Listener transfer, startup acknowledgement, graceful drain, released pending
 /// accepts and conservative cleanup after wrapper abortion have the same
-/// contract as [`register_http`]. No custom connection-info type or
+/// contract as [`register_http_in`]. No custom connection-info type or
 /// make-service is accepted.
 ///
 /// ```no_run

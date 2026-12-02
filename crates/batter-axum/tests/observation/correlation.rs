@@ -57,7 +57,7 @@ fn first_poll_context_survives_interleaving_completion_and_drop() {
         "application=info,batter=warn",
         "application=info,batter=info",
     ] {
-        for mode in [Boundary::Observation, Boundary::Split, Boundary::Combined] {
+        for mode in [Boundary::Operational, Boundary::Split] {
             for complete in [false, true] {
                 for same_subscriber in [false, true] {
                     let capture = Capture::with_filter(filter);
@@ -140,7 +140,7 @@ fn first_poll_context_survives_interleaving_completion_and_drop() {
 
 #[test]
 fn missing_or_filtered_original_parent_cannot_be_replaced_at_drop() {
-    for mode in [Boundary::Observation, Boundary::Split, Boundary::Combined] {
+    for mode in [Boundary::Operational, Boundary::Split] {
         for filtered_parent in [false, true] {
             let capture = Capture::with_filter("application=info,batter=warn,hidden=off");
             capture.block_on(async {
@@ -162,7 +162,12 @@ fn missing_or_filtered_original_parent_cannot_be_replaced_at_drop() {
             let text = capture.text();
             let events = completions(&text);
             assert_eq!(events.len(), 1, "{text}");
-            assert!(!events[0].contains("request_id"), "{text}");
+            // The event keeps its own generated correlation and gains no
+            // parent from the span current at drop or a filtered one.
+            assert!(events[0].contains("request_id="), "{text}");
+            for foreign in ["unrelated", "hidden"] {
+                assert!(!events[0].contains(foreign), "{text}");
+            }
             assert!(events[0].contains("http_outcome=\"dropped\""), "{text}");
             assert!(!events[0].contains("status="), "{text}");
         }
@@ -175,7 +180,7 @@ fn handler_unwind_propagates_and_preserves_dropped_observation_and_context_cance
         "application=info,batter=warn",
         "application=info,batter=info",
     ] {
-        for mode in [Boundary::Observation, Boundary::Split, Boundary::Combined] {
+        for mode in [Boundary::Operational, Boundary::Split] {
             let capture = Capture::with_filter(filter);
             let ambient = Capture::new();
             let escaped = Arc::new(Mutex::new(None));
@@ -252,7 +257,7 @@ fn handler_unwind_propagates_and_preserves_dropped_observation_and_context_cance
             );
             assert!(ambient.text().is_empty(), "{}", ambient.text());
             let escaped = escaped.lock().unwrap();
-            if matches!(mode, Boundary::Observation) {
+            if matches!(mode, Boundary::Operational) {
                 assert!(escaped.is_none());
             } else {
                 assert_eq!(
