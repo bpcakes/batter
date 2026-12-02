@@ -34,6 +34,7 @@ mod streaming {
     mod bounds;
     mod destruction;
     mod endings;
+    mod late_admission;
     mod lifetime;
     mod shutdown;
     mod sockets;
