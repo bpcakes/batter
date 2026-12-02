@@ -64,9 +64,10 @@ fn hand_over_size(method: &Method, parts: &Parts, size: impl FnOnce() -> SizeHin
         let length = content_length(&parts.headers);
         (length, length.is_none())
     };
-    // A present but invalid length still needs a source size for accounting.
-    // Forwarding that size would bypass the HTTP/1 encoder's header validation.
+    // Let explicit framing reach the encoder as supplied. Axum can add a
+    // Content-Length for an exact hint, even beside Transfer-Encoding.
     let forward_hint = !parts.headers.contains_key(CONTENT_LENGTH)
+        && !parts.headers.contains_key(TRANSFER_ENCODING)
         && (needs_exact_length || transport_needs_size_hint(method, parts));
     let hint = if needs_exact_length || forward_hint {
         size()
@@ -88,12 +89,10 @@ fn hand_over_size(method: &Method, parts: &Parts, size: impl FnOnce() -> SizeHin
 }
 
 fn transport_needs_size_hint(method: &Method, parts: &Parts) -> bool {
-    if method == Method::CONNECT && parts.status.is_success() {
-        return !parts.headers.contains_key(TRANSFER_ENCODING);
-    }
-    (method == Method::HEAD
-        && !parts.status.is_informational()
-        && parts.status != StatusCode::NO_CONTENT)
+    (method == Method::CONNECT && parts.status.is_success())
+        || (method == Method::HEAD
+            && !parts.status.is_informational()
+            && parts.status != StatusCode::NO_CONTENT)
         || (method == Method::GET && parts.status == StatusCode::NOT_MODIFIED)
 }
 

@@ -118,9 +118,9 @@ impl AdmittedRequest {
     ///     that catches the unwind and polls on gets an error, and the
     ///     source is not entered again; the same holds, once, after an
     ///     ending that unwound with another outcome already reported.
-    ///   - `failed`: the source returned an error, or reached its end short
-    ///     of the declared length, so the application's own response
-    ///     promised more than its source produced.
+    ///   - `failed`: the source returned an error, reached its end with a
+    ///     different byte count than declared, or was dropped after yielding
+    ///     more than declared. The byte count includes all accepted data.
     ///   - `completed`: the source reached its end otherwise, or the body was
     ///     destroyed having yielded its declared length, because Hyper's
     ///     HTTP/1 connection, in the cases exercised, stops polling there
@@ -168,7 +168,7 @@ impl AdmittedRequest {
     ///   once, before this method returns. A response that carries content
     ///   needs that hint when its headers supply no valid declared length.
     ///   Axum also uses the hint for a HEAD response other than 1xx or 204,
-    ///   or a GET 304, when `Content-Length` is absent. For a successful
+    ///   or a GET 304, when both framing headers are absent. For a successful
     ///   CONNECT with neither `Content-Length` nor `Transfer-Encoding`, Axum
     ///   uses the lower bound to strip a nonempty body. These transport queries
     ///   leave the body's declared length unset. Later holder queries use the
@@ -176,6 +176,7 @@ impl AdmittedRequest {
     ///   hand-over skipped the source query. With a malformed or conflicting
     ///   explicit length, body accounting uses the exact source size if known,
     ///   and the transport receives an unknown hint so it can validate the header.
+    ///   Explicit `Transfer-Encoding` also leaves the transport hint unknown.
     ///
     /// This consumes the admitted request: the handler's authority ends where
     /// the body's begins. The authority to start a body belongs to the
@@ -535,10 +536,9 @@ impl OwnedBody {
 }
 
 impl LiveBody {
-    /// How a source that ended finished: short of the length its own
-    /// response declared is a failure.
+    /// A declaration is fulfilled only at its exact byte count.
     fn yielded_end(&self) -> BodyEnd {
-        if self.declared.is_some_and(|length| self.bytes < length) {
+        if self.declared.is_some_and(|length| self.bytes != length) {
             BodyEnd::Failed
         } else {
             BodyEnd::Completed
@@ -713,7 +713,7 @@ impl Drop for OwnedBody {
             Source::Building => BodyEnd::Panicked,
             Source::Refused(_) => BodyEnd::Cancelled,
             Source::Streaming(_) if live.declared.is_some_and(|length| live.bytes >= length) => {
-                BodyEnd::Completed
+                live.yielded_end()
             }
             Source::Streaming(_) => match live.owner.context().check() {
                 Err(reason) => BodyEnd::interrupted(reason),

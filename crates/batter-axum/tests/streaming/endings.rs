@@ -491,3 +491,34 @@ fn fulfilling_the_declaration_does_not_hide_a_later_source_error() {
     let event = assert_finished(&capture, "WARN", "failed");
     assert!(event.contains("bytes=5"), "{event}");
 }
+
+#[test]
+fn exceeding_the_declared_length_is_observed_on_source_end_and_on_drop() {
+    let sources: [fn() -> Body; 2] = [
+        || Body::from("toolong"),
+        || Body::from_stream(futures_util::stream::iter([Ok::<_, Infallible>("toolong")])),
+    ];
+    for source in sources {
+        let capture = Capture::new();
+        paused(&capture, async {
+            let handle = ready();
+            let app = client(
+                &handle,
+                GuardedRouter::new().route(
+                    "/",
+                    route(move |admitted: AdmittedRequest| async move {
+                        admitted.into_streaming_response(budget(60, 5), |_| {
+                            ([(axum::http::header::CONTENT_LENGTH, "5")], source())
+                        })
+                    }),
+                ),
+            )
+            .await;
+            let mut response = get(&app, "/").await;
+            assert_eq!(next(response.body_mut()).await.unwrap().unwrap(), "toolong");
+            drop(response);
+        });
+        let event = assert_finished(&capture, "WARN", "failed");
+        assert!(event.contains("bytes=7"), "{event}");
+    }
+}

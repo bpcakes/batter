@@ -153,17 +153,27 @@ impl http_body::Body for SizedOnlyLater {
 /// An unknown length at hand-over stays chunked through the final data frame.
 #[test]
 fn a_size_reported_only_after_the_hand_over_does_not_decide_the_outcome() {
+    assert_chunked_hello(|| {
+        Body::new(SizedOnlyLater {
+            end_asked: AtomicBool::new(false),
+            sent: false,
+        })
+        .into_response()
+    });
+}
+
+#[test]
+fn explicit_chunking_serves_an_exact_sized_body() {
+    assert_chunked_hello(|| ([(header::TRANSFER_ENCODING, "chunked")], "hello").into_response());
+}
+
+fn assert_chunked_hello(build: fn() -> Response) {
     let capture = Capture::new();
     let text = capture.block_on(async {
         let served = serve(GuardedRouter::new().route(
             "/",
-            route(|admitted: AdmittedRequest| async move {
-                admitted.into_streaming_response(budget(600, 300), |_scope| {
-                    Body::new(SizedOnlyLater {
-                        end_asked: AtomicBool::new(false),
-                        sent: false,
-                    })
-                })
+            route(move |admitted: AdmittedRequest| async move {
+                admitted.into_streaming_response(budget(600, 300), |_scope| build())
             }),
         ))
         .await;
