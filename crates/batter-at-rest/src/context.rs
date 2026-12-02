@@ -7,6 +7,13 @@ use crate::{Error, MAX_BINDING_COMPONENT_BYTES, MAX_CONTEXT_BYTES, MAX_CONTEXT_L
 const CONTEXT_CODEC_VERSION: u8 = 1;
 const ROW_BINDING: u8 = 1;
 const TENANT_TOKEN_BINDING: u8 = 2;
+// Version and binding bytes, then one u16 length per component.
+const ROW_FRAMING_BYTES: usize = 2 + 5 * size_of::<u16>();
+const TENANT_TOKEN_FRAMING_BYTES: usize = 2 + 4 * size_of::<u16>();
+// The tenant-token encoding omits one binding component.
+const MAX_ROW_BYTES: usize =
+    ROW_FRAMING_BYTES + 3 * MAX_CONTEXT_LABEL_BYTES + 2 * MAX_BINDING_COMPONENT_BYTES;
+const _: () = assert!(MAX_ROW_BYTES <= MAX_CONTEXT_BYTES);
 
 /// Canonical application ownership and payload-schema context authenticated by an envelope.
 ///
@@ -38,14 +45,19 @@ impl Context {
         validate_binding(resource)?;
         validate_label(payload_schema)?;
 
-        let mut encoded = Zeroizing::new(Vec::with_capacity(MAX_CONTEXT_BYTES));
+        let capacity = ROW_FRAMING_BYTES
+            + namespace.len()
+            + purpose.len()
+            + owner.len()
+            + resource.len()
+            + payload_schema.len();
+        let mut encoded = Zeroizing::new(Vec::with_capacity(capacity));
         encoded.extend_from_slice(&[CONTEXT_CODEC_VERSION, ROW_BINDING]);
         let namespace = push_component(&mut encoded, namespace.as_bytes());
         let purpose = push_component(&mut encoded, purpose.as_bytes());
         push_component(&mut encoded, owner);
         push_component(&mut encoded, resource);
         push_component(&mut encoded, payload_schema.as_bytes());
-        validate_total(&encoded)?;
 
         Ok(Self {
             encoded,
@@ -70,13 +82,17 @@ impl Context {
         validate_binding(tenant)?;
         validate_label(payload_schema)?;
 
-        let mut encoded = Zeroizing::new(Vec::with_capacity(MAX_CONTEXT_BYTES));
+        let capacity = TENANT_TOKEN_FRAMING_BYTES
+            + namespace.len()
+            + purpose.len()
+            + tenant.len()
+            + payload_schema.len();
+        let mut encoded = Zeroizing::new(Vec::with_capacity(capacity));
         encoded.extend_from_slice(&[CONTEXT_CODEC_VERSION, TENANT_TOKEN_BINDING]);
         let namespace = push_component(&mut encoded, namespace.as_bytes());
         let purpose = push_component(&mut encoded, purpose.as_bytes());
         push_component(&mut encoded, tenant);
         push_component(&mut encoded, payload_schema.as_bytes());
-        validate_total(&encoded)?;
 
         Ok(Self {
             encoded,
@@ -129,13 +145,6 @@ fn push_component(target: &mut Vec<u8>, value: &[u8]) -> Range<usize> {
     let start = target.len();
     target.extend_from_slice(value);
     start..target.len()
-}
-
-fn validate_total(encoded: &[u8]) -> Result<(), Error> {
-    if encoded.len() > MAX_CONTEXT_BYTES {
-        return Err(Error::InvalidContext);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
