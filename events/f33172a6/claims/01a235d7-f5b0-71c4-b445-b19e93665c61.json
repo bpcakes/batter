@@ -1,0 +1,1 @@
+{"v":1,"id":"01a235d7-f5b0-71c4-b445-b19e93665c61","replica":"f33172a6","deps":["01a235d5-643a-72cd-904e-e711076b44e4"],"actor":{"agent":"human"},"op":"claim","issue":"01a235d5-2319-75ab-9faf-4ead4d7b7d49","data":{"mode":"online","generation":1},"where":{"branch":"worktree/silver-harbor-ae27","commit":"f476c4bbcc9f82d40879607da26a10f130b93152"}}
