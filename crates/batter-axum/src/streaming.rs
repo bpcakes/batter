@@ -65,7 +65,9 @@ impl AdmittedRequest {
     ///   existing deadlines. A final one ends the message only if destroying it
     ///   and asking the source for its end stayed inside both bounds. Each
     ///   of these ends the body with an error at a poll: the library wakes
-    ///   a poll it left pending, a holder not waiting on one meets the bound
+    ///   a poll it left pending. If another Tokio runtime polls the body, its
+    ///   timers move to that runtime with their original absolute deadlines.
+    ///   A holder not waiting on a poll meets the bound
     ///   at its next poll, and a body that is not polled again ends only
     ///   when it is destroyed, by the outcome rule below, which reads
     ///   cancellation and the total bound, not the idle bound. What the peer
@@ -79,8 +81,10 @@ impl AdmittedRequest {
     ///   sure the response carries a `Content-Length` where an HTTP/1.0
     ///   peer must detect it.
     /// - The application source is polled, queried and destroyed under
-    ///   the tracing dispatcher current here and inside the request's span, on
-    ///   whichever task the transport uses. Uniquely mutable data passes through
+    ///   the dispatcher and span current at hand-over, on whichever task the
+    ///   transport uses. When no span is current, the adapter creates a root
+    ///   `batter.http.body` span carrying the request ID. Subscriber filters
+    ///   determine whether it is recorded. Uniquely mutable data passes through
     ///   directly. Other data and all trailer values are copied within the frame
     ///   budget. Classify source errors in the producer. The transport receives
     ///   `response body ended: failed`. The completion event and the
@@ -326,6 +330,12 @@ impl AdmittedRequest {
             .as_ref()
             .and_then(|span| span.with_subscriber(|(_, owner)| owner.clone()))
             .or_else(|| admission.dispatch.upgrade());
+        let source_span = tracing::Span::current();
+        let source_span = if source_span.is_none() {
+            tracing::info_span!(target: "batter", parent: None, "batter.http.body", request_id = admission.correlation_id().as_str())
+        } else {
+            source_span
+        };
         // Owned before the application builds anything, so a panicking builder
         // still cancels the scope it was given and is still observed.
         let mut owned = OwnedBody {
@@ -333,6 +343,7 @@ impl AdmittedRequest {
                 source: Source::Building,
                 owner,
                 dispatch: tracing::dispatcher::get_default(Clone::clone),
+                source_span,
                 context,
                 request_dispatch,
                 correlation_id: admission.correlation_id().clone(),
@@ -417,6 +428,7 @@ struct LiveBody {
     source: Source,
     owner: OperationOwner,
     dispatch: tracing::Dispatch,
+    source_span: tracing::Span,
     context: Option<tracing::Span>,
     /// The request's dispatcher, which the completion event and the span's
     /// release belong to: the one that owns `context` where there is such a
@@ -448,7 +460,7 @@ impl OwnedBody {
     }
 
     /// Record the end once: cancel the scope, emit the event, then destroy the
-    /// application's body, inside the request span. The event and the span's
+    /// application's body inside its hand-over span. The event and the request span's
     /// release run under the request's dispatcher, the application's body is
     /// destroyed under the one current at the hand-over; they differ only when
     /// the handler switched subscribers.
@@ -459,14 +471,14 @@ impl OwnedBody {
     /// End the body for `end` and hand back `value`, which the source
     /// produced and the poll has yet to return. Until then it stays the
     /// application's: if the ending unwinds, it is destroyed like the
-    /// source, under the hand-over dispatcher and inside the request span.
+    /// source, under the hand-over dispatcher and span.
     fn finish_holding<T>(&mut self, end: BodyEnd, value: T) -> T {
         self.finish_destroying(end, std::iter::empty::<()>(), value)
     }
 
     /// End the body for `end`, destroying `rejected`, an answer the source
     /// gave too late, together with the source: after the event, under the
-    /// captured dispatcher and inside the request span. `kept` is handed
+    /// hand-over dispatcher and span. `kept` is handed
     /// back if all of that returned, and destroyed the same way if not.
     fn finish_destroying<T: IntoIterator, K>(&mut self, end: BodyEnd, rejected: T, kept: K) -> K {
         self.end_body(end, rejected, kept, end::propagate)
@@ -521,7 +533,9 @@ impl OwnedBody {
                 "HTTP response body finished"
             );
         }
-        end::destroy_values(&handed_over, source, rejected, kept, live.wake, on_unwind)
+        let _hand_over_dispatch = unwind::teardown_dispatch(&handed_over);
+        let _source_span = live.source_span.entered();
+        end::destroy_values(source, rejected, kept, live.wake, on_unwind)
     }
 
     fn interrupt(&mut self, end: BodyEnd) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
@@ -558,7 +572,7 @@ impl LiveBody {
 
     fn in_span<T>(&self, application: impl FnOnce() -> T) -> T {
         self.application(|| {
-            let _entered = self.context.as_ref().map(tracing::Span::enter);
+            let _entered = self.source_span.enter();
             application()
         })
     }

@@ -29,7 +29,10 @@ impl OwnedBody {
             return this.interrupt(end);
         }
         if let Some(wake) = &mut live.wake {
-            let retry = tracing::dispatcher::with_default(&live.dispatch, || wake.retry_ready(cx));
+            let retry = tracing::dispatcher::with_default(&live.dispatch, || {
+                wake.bind_current_runtime();
+                wake.retry_ready(cx)
+            });
             if let Some(end) = live.overdue(idle_deadline) {
                 return this.interrupt(end);
             }
@@ -46,7 +49,7 @@ impl OwnedBody {
         };
         // The source's poll is application code; see `application`.
         let poll = || {
-            let _entered = live.context.as_ref().map(tracing::Span::enter);
+            let _entered = live.source_span.enter();
             Pin::new(inner).poll_frame(cx)
         };
         let polled = tracing::dispatcher::with_default(&live.dispatch, poll);

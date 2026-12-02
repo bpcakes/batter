@@ -21,6 +21,48 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 use tracing::{Instrument, instrument::WithSubscriber};
 
+#[test]
+fn a_pending_bodys_deadline_moves_to_the_runtime_polling_it() {
+    let capture = Capture::new();
+    let first = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let mut body = tracing::dispatcher::with_default(&capture.dispatch, || {
+        first.block_on(async {
+            let handle = ready();
+            let app = client(
+                &handle,
+                GuardedRouter::new().route(
+                    "/",
+                    route(|admitted: AdmittedRequest| async move {
+                        admitted.into_streaming_response(budget(60, 5), |_| {
+                            Body::from_stream(stream::pending::<Result<Bytes, Infallible>>())
+                        })
+                    }),
+                ),
+            )
+            .await;
+            let mut body = get(&app, "/").await.into_body();
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut body).poll_frame(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            body
+        })
+    });
+    let (frames, error, _) = paused(&capture, async {
+        tokio::time::timeout(Duration::from_secs(30), until_error(&mut body))
+            .await
+            .expect("the second runtime drives the body's idle deadline")
+    });
+    assert_eq!(frames, 0);
+    assert_eq!(error, "response body ended: idle_timeout");
+    assert_finished(&capture, "WARN", "idle_timeout");
+}
+
 /// One chunk every `every`, forever, ignoring every signal it was given.
 fn endless(every: Duration) -> Body {
     Body::from_stream(stream::unfold((), move |()| async move {

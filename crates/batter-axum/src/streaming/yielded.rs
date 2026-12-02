@@ -222,7 +222,6 @@ mod tests {
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
                 super::super::end::destroy_values(
-                    &tracing::Dispatch::none(),
                     (),
                     original_values(trailers, originals),
                     (),

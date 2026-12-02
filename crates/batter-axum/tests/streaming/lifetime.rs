@@ -327,6 +327,7 @@ fn polling_and_destruction_keep_the_handlers_subscriber_and_span() {
 /// a frame inside a `caller` span, then drop the body, which then holds the
 /// request span's last reference.
 async fn hand_over_under(switched: tracing::Dispatch) {
+    let polling = switched.clone();
     let handle = ready();
     let app = client(
         &handle,
@@ -353,8 +354,17 @@ async fn hand_over_under(switched: tracing::Dispatch) {
     let mut response = get(&app, "/")
         .instrument(tracing::info_span!("caller"))
         .await;
-    assert!(next(response.body_mut()).await.unwrap().is_ok());
-    drop(response);
+    async {
+        let unrelated = tracing::info_span!("unrelated_poll");
+        async {
+            assert!(next(response.body_mut()).await.unwrap().is_ok());
+            drop(response);
+        }
+        .instrument(unrelated)
+        .await;
+    }
+    .with_subscriber(polling)
+    .await;
 }
 
 /// A handler may switch subscribers before handing its body over. The body's
@@ -376,8 +386,14 @@ fn a_body_handed_over_under_another_subscriber_keeps_the_request_span_in_its_own
     assert!(!text.contains("stream step produced"), "{text}");
     assert!(!text.contains(DESTROYED), "{text}");
     let elsewhere = other.text();
-    assert!(elsewhere.contains("stream step produced"), "{elsewhere}");
-    assert!(elsewhere.contains(DESTROYED), "{elsewhere}");
+    for message in ["stream step produced", DESTROYED] {
+        let event = elsewhere
+            .lines()
+            .find(|line| line.contains(message))
+            .unwrap();
+        assert!(event.contains("batter.http.body{"), "{event}");
+        assert!(!event.contains("unrelated_poll"), "{event}");
+    }
     assert!(!elsewhere.contains(FINISHED), "{elsewhere}");
 
     // The same request against a registry that records closes: the request

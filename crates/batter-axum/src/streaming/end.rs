@@ -74,6 +74,7 @@ enum EmptyRetry {
 pub(super) struct Wake {
     pub(super) idle_deadline: Instant,
     empty_retry: EmptyRetry,
+    runtime: tokio::runtime::Id,
     timer: Pin<Box<Sleep>>,
     cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// The bound the timer expires at.
@@ -81,6 +82,19 @@ pub(super) struct Wake {
 }
 
 impl Wake {
+    pub(super) fn bind_current_runtime(&mut self) {
+        let Ok(current) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.runtime != current.id() {
+            self.timer = Box::pin(tokio::time::sleep_until(self.timer.deadline()));
+            if let EmptyRetry::Paced(timer) = &mut self.empty_retry {
+                *timer = Box::pin(tokio::time::sleep_until(timer.deadline()));
+            }
+            self.runtime = current.id();
+        }
+    }
+
     pub(super) fn interruption(&mut self, cx: &mut Context<'_>) -> Option<BodyEnd> {
         if self.cancelled.as_mut().poll(cx).is_ready() {
             Some(BodyEnd::Cancelled)
@@ -137,6 +151,7 @@ impl Wake {
         Self {
             idle_deadline: idle,
             empty_retry: EmptyRetry::First,
+            runtime: tokio::runtime::Handle::current().id(),
             timer: Box::pin(tokio::time::sleep_until(idle.min(total))),
             cancelled: Box::pin(cancelled),
             timeout: if idle < total {
@@ -152,14 +167,12 @@ impl Wake {
 /// a successful teardown returns the kept value. A destructor that panics
 /// leaves its payload here while the remaining values are destroyed.
 pub(super) fn destroy_values<S, R: IntoIterator, K>(
-    under: &tracing::Dispatch,
     source: S,
     rejected: R,
     kept: K,
     wait: Option<Wake>,
     on_unwind: impl FnOnce(Unwound) -> K,
 ) -> K {
-    let _hand_over_dispatch = crate::unwind::teardown_dispatch(under);
     let mut unwound = None;
     destroy(source, &mut unwound);
     for value in rejected {
@@ -238,7 +251,7 @@ mod tests {
         ]
         .map(|owner| HeaderValue::from_maybe_shared(Bytes::from_owner(owner)).unwrap());
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            destroy_values(&tracing::Dispatch::none(), (), values, (), None, propagate);
+            destroy_values((), values, (), None, propagate);
         }))
         .unwrap_err();
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"second value"));
@@ -249,7 +262,6 @@ mod tests {
     fn abandonment_discards_a_secondary_failure_after_releasing_the_remaining_values() {
         let released = std::sync::Arc::new(AtomicBool::new(false));
         destroy_values(
-            &tracing::Dispatch::none(),
             Original::First,
             [Original::Last(released.clone())],
             (),
