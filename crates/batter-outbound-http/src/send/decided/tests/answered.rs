@@ -96,3 +96,37 @@ async fn a_poll_without_budget_defers_and_arranges_the_next_poll() {
         "the deferring poll arranged no next poll"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_the_initial_idle_yield_leaves_the_factory_unasked() {
+    for reason in [StartRefusal::Cancelled, StartRefusal::DeadlineTooClose] {
+        let cancel = AtomicBool::new(false);
+        let gate = gate(&cancel);
+        let (connection, peer) = idle().await;
+        let timer = sleep_until(gate.deadline);
+        let cancelled = cancellation(&cancel);
+        tokio::pin!(timer, cancelled);
+        let exchange = decide_on(
+            connection,
+            request(),
+            &gate,
+            limit(),
+            timer,
+            cancelled,
+            |_| -> ((), std::future::Ready<Choice>) { panic!("factory invoked: {reason:?}") },
+        );
+        tokio::pin!(exchange);
+        starve().await;
+        assert!(poll_once(exchange.as_mut()).await.is_pending());
+        match reason {
+            StartRefusal::Cancelled => cancel.store(true, Ordering::SeqCst),
+            StartRefusal::DeadlineTooClose => advance(BUDGET).await,
+        }
+        let outcome = exchange.await;
+        assert!(
+            matches!(&outcome, Decided::NotAsked(NotAsked::NotStarted(stop)) if stop.reason() == reason),
+            "{outcome:?}"
+        );
+        assert!(written(peer).await.is_empty());
+    }
+}

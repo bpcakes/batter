@@ -301,8 +301,10 @@ impl PreparedRequest {
     /// [`PreparedRequest::send`], except that the setup wait also reads
     /// cancellation and both deadlines directly before every poll, so a task
     /// that leaves it no cooperative budget still sees them. `decide` is never
-    /// invoked when they stop the exchange ([`DecidedExchange::NotAsked`]). Once setup has
-    /// succeeded, `decide` is invoked with the exchange deadline, `deadline`
+    /// invoked when they stop the exchange ([`DecidedExchange::NotAsked`]). After
+    /// setup and the initial idle read, the exchange checks cancellation and
+    /// the deadline again immediately before invoking `decide`. A stop here
+    /// also returns `NotAsked`. The decision receives the exchange deadline, `deadline`
     /// minus [`crate::RESERVE`], and its future is polled inside this
     /// exchange future, never spawned. No request byte can be written while it
     /// decides. Each poll reads the idle connection before it asks the

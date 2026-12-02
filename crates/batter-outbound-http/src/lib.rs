@@ -165,7 +165,7 @@
 //!
 //! | Outcome | The decision | What this attempt established |
 //! | --- | --- | --- |
-//! | [`DecidedExchange::NotAsked`] | Never invoked | Refused at entry, or setup stopped, failed or timed out. Nothing was handed off. |
+//! | [`DecidedExchange::NotAsked`] | Never invoked | The exchange stopped before invocation, or setup failed or timed out. Nothing was handed off. |
 //! | [`DecidedExchange::Undecided`] | Pending at cancellation or the exchange deadline, then dropped | Nothing was handed off. |
 //! | [`DecidedExchange::Refused`] | Refused | Nothing was handed off. |
 //! | [`DecidedExchange::AllowedUnsent`] | Allowed | The exchange had stopped or the connection had ended, so nothing was handed off. |

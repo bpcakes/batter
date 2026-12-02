@@ -145,6 +145,10 @@ where
     let (grant, pending) = {
         // A factory can decide synchronously, before returning its future.
         poll_fn(|cx| poll_idle(&mut driver, gate, cx)).await;
+        // The idle check may yield. Observe any stop before application code starts.
+        if let Some(reason) = gate.stopped() {
+            return DecidedExchange::NotAsked(NotAsked::NotStarted(NotStarted::new(reason)));
+        }
         let (scope, decision) = start(gate.deadline);
         tokio::pin!(decision);
         // Bound after the pinned decision, so every way out of this block,
@@ -213,8 +217,8 @@ fn poll_idle<E: Future, F: Fn() -> bool>(
 /// the connection runs, the gate is open and the task has no cooperative
 /// budget left, the decision is not asked: the exchange yields through
 /// `poll_proceed`, which spends no budget, so the next poll's read can look.
-/// Once the gate has stopped no handoff can follow, so the decision is asked
-/// as usual. A completed decision wins over a stop that is ready in the same
+/// Once the gate has stopped no handoff can follow, so an already-started
+/// decision is polled as usual. A completed decision wins over a stop that is ready in the same
 /// poll. While it is pending, the cancellation future and then the timer are
 /// polled so that another poll is arranged, and then the stops are read
 /// through the gate, cancellation first, which decides. Which ends Tokio's

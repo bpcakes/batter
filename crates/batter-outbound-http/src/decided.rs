@@ -53,7 +53,7 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 ///
 /// | Variant | The decision | The request |
 /// | --- | --- | --- |
-/// | `NotAsked` | Never invoked: refused at entry, or setup stopped, failed or timed out | Never handed off |
+/// | `NotAsked` | Never invoked: the exchange stopped before invocation, or setup failed or timed out | Never handed off |
 /// | `Undecided` | Invoked, still pending at cancellation or the exchange deadline, then dropped | Never handed off |
 /// | `Refused` | Returned [`Verdict::Refuse`] | Never handed off |
 /// | `AllowedUnsent` | Returned [`Verdict::Allow`], then the exchange had stopped or the connection had ended | Never handed off |
@@ -175,7 +175,7 @@ impl<A, R> fmt::Debug for Verdict<A, R> {
 #[must_use = "a decided exchange records whether the peer may have received the request"]
 pub enum DecidedExchange<A, R> {
     /// The decision was never invoked: the entry budget was too short, or the
-    /// exchange stopped, failed or timed out during connection setup.
+    /// exchange stopped before invocation, or connection setup failed or timed out.
     NotAsked(NotAsked),
     /// The decision was invoked and was still pending when cancellation or the
     /// exchange deadline arrived. Its future was dropped; nothing was handed
@@ -294,7 +294,7 @@ impl fmt::Debug for Elided {
 #[derive(Debug)]
 pub enum NotAsked {
     /// The entry budget was too short, or the exchange expired or was cancelled
-    /// during connection setup.
+    /// before the decision was invoked.
     NotStarted(NotStarted),
     /// Connection setup failed or its connect timeout elapsed.
     NotDispatched(NotDispatched),

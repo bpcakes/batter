@@ -230,10 +230,6 @@ async fn an_allow_verdict_after_a_stop_never_queues_the_request() {
             marks,
             wakes: wakes.clone(),
         };
-        match stop {
-            StoppedBy::Deadline => advance(BUDGET).await,
-            StoppedBy::Cancellation => cancel.store(true, Ordering::SeqCst),
-        }
         let handoffs = HANDOFFS.with(std::cell::Cell::get);
         let outcome = {
             let timer = sleep_until(gate.deadline);
@@ -246,7 +242,13 @@ async fn an_allow_verdict_after_a_stop_never_queues_the_request() {
                 limit(),
                 timer,
                 cancelled,
-                |_| recorded(recorder, Reply::Allow),
+                |_| {
+                    match stop {
+                        StoppedBy::Deadline => jump(BUDGET),
+                        StoppedBy::Cancellation => cancel.store(true, Ordering::SeqCst),
+                    }
+                    recorded(recorder, Reply::Allow)
+                },
             );
             tokio::pin!(exchange);
             let waker = Waker::from(wakes);
@@ -321,7 +323,12 @@ async fn teardown_by(exit: Exit) -> Vec<&'static str> {
             limit(),
             timer,
             cancelled,
-            |_| recorded(recorder, reply),
+            |_| {
+                if matches!(exit, Exit::LateAllow) {
+                    jump(BUDGET);
+                }
+                recorded(recorder, reply)
+            },
         );
         tokio::pin!(exchange);
         match exit {
@@ -330,7 +337,6 @@ async fn teardown_by(exit: Exit) -> Vec<&'static str> {
                 assert!(outcome.proves_unsent(), "{exit:?}: {outcome:?}");
             }
             Exit::LateAllow => {
-                advance(BUDGET).await;
                 let outcome = exchange.await;
                 assert_eq!(outcome.label(), "allowed_unsent.deadline", "{outcome:?}");
             }
