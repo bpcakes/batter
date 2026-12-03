@@ -81,6 +81,12 @@ const sealedPayload = Buffer.concat([text("ATRS"), frame(envelope), bodyLength, 
 const macKey = sequence(0x60, 32);
 const macMessage = text("Portable deterministic MAC fixture\n");
 const macTag = createHmac("sha256", macKey).update(macMessage).digest();
+const macEmptyTag = createHmac("sha256", macKey).update(Buffer.alloc(0)).digest();
+const macZeroTailMessage = text("zero-tail-mac-556");
+const macZeroTailTag = createHmac("sha256", macKey).update(macZeroTailMessage).digest();
+if (macZeroTailTag[macZeroTailTag.length - 1] !== 0) {
+  throw new Error("macZeroTailTag must end in 0x00");
+}
 const macHkdfIkm = sequence(0x80, 32);
 const macHkdfSalt = text("example-mac-salt");
 const macHkdfInfo = text("example:identity-mac:v1");
@@ -108,6 +114,9 @@ const values = Object.entries({
   mac_key: macKey,
   mac_message: macMessage,
   mac_tag: macTag,
+  mac_empty_tag: macEmptyTag,
+  mac_zero_tail_message: macZeroTailMessage,
+  mac_zero_tail_tag: macZeroTailTag,
   mac_hkdf_ikm: macHkdfIkm,
   mac_hkdf_salt: macHkdfSalt,
   mac_hkdf_info: macHkdfInfo,

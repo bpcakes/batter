@@ -65,7 +65,9 @@ fn pretty_and_compact_debug_outputs_are_invariant_to_sensitive_fields() {
     let first_desc = descriptor();
     let first_wrapper = wrapped_key();
     let first_env = Envelope::from_parts(first_desc.clone(), first_wrapper.clone());
-    let first_sealed = SealedPayload::from_parts(first_env.clone(), vec![0x7a; TAG_BYTES]).unwrap();
+    let mut first_body = vec![0x84; 9];
+    first_body.extend_from_slice(&[0x7a; TAG_BYTES]);
+    let first_sealed = SealedPayload::from_parts(first_env.clone(), first_body).unwrap();
     let first_encoded = first_sealed.encode();
     let first_borrowed = BorrowedSealedPayload::decode(&first_encoded).unwrap();
     let first_ref = SealedPayloadRef::new(&first_env, first_sealed.ciphertext()).unwrap();
@@ -77,11 +79,15 @@ fn pretty_and_compact_debug_outputs_are_invariant_to_sensitive_fields() {
         [0xcc; WRAPPED_DATA_KEY_BYTES],
     );
     let second_env = Envelope::from_parts(second_desc.clone(), second_wrapper.clone());
-    let second_sealed =
-        SealedPayload::from_parts(second_env.clone(), vec![0xdd; TAG_BYTES]).unwrap();
+    let mut second_body = vec![0x96; 9];
+    second_body.extend_from_slice(&[0xdd; TAG_BYTES]);
+    let second_sealed = SealedPayload::from_parts(second_env.clone(), second_body).unwrap();
     let second_encoded = second_sealed.encode();
     let second_borrowed = BorrowedSealedPayload::decode(&second_encoded).unwrap();
     let second_ref = SealedPayloadRef::new(&second_env, second_sealed.ciphertext()).unwrap();
+
+    assert_eq!(first_sealed.ciphertext().len(), TAG_BYTES + 9);
+    assert_eq!(second_sealed.ciphertext().len(), TAG_BYTES + 9);
 
     let pairs = [
         (format!("{first_desc:?}"), format!("{second_desc:?}")),
@@ -120,6 +126,8 @@ fn pretty_and_compact_debug_outputs_are_invariant_to_sensitive_fields() {
             "34",
             "51",
             "122",
+            "132",
+            "150",
             "170",
             "187",
             "204",
@@ -129,6 +137,8 @@ fn pretty_and_compact_debug_outputs_are_invariant_to_sensitive_fields() {
             "33",
             "7a",
             "7A",
+            "84",
+            "96",
             "aa",
             "AA",
             "bb",
