@@ -175,28 +175,93 @@ fn binary_and_nul_binding_components_are_preserved_and_framed() {
     assert_eq!(token.encoded(), expected_token);
     assert_eq!(token.encoded.capacity(), expected_token.len());
 
-    let max_binary: Vec<u8> = (0..MAX_BINDING_COMPONENT_BYTES)
-        .map(|index| if index % 2 == 0 { 0x00 } else { 0xff })
-        .collect();
-    assert!(
-        Context::for_row(
-            "example-service",
-            "binary-record",
-            &max_binary,
-            &max_binary,
-            "record-v1"
-        )
-        .is_ok()
-    );
-    assert!(
-        Context::for_tenant_token("example-service", "binary-token", &max_binary, "token-v1")
-            .is_ok()
-    );
-
     for rendered in [format!("{row:?}"), format!("{token:?}")] {
         assert_eq!(rendered, "Context(<redacted>)");
         for sensitive in ["owner", "resource", "tenant", "255", "128"] {
             assert!(!rendered.contains(sensitive));
         }
     }
+}
+
+#[test]
+fn maximum_length_binary_bindings_encode_all_bytes_without_truncation() {
+    let mut max_owner: Vec<u8> = (0..MAX_BINDING_COMPONENT_BYTES)
+        .map(|index| if index % 2 == 0 { 0x00 } else { 0xff })
+        .collect();
+    let mut max_resource: Vec<u8> = (0..MAX_BINDING_COMPONENT_BYTES)
+        .map(|index| if index % 2 == 0 { 0xfe } else { 0x80 })
+        .collect();
+    max_owner[MAX_BINDING_COMPONENT_BYTES - 1] = 0xab;
+    max_resource[MAX_BINDING_COMPONENT_BYTES - 1] = 0xcd;
+
+    let max_row = Context::for_row(
+        "example-service",
+        "binary-record",
+        &max_owner,
+        &max_resource,
+        "record-v1",
+    )
+    .unwrap();
+    let mut expected_row = vec![CONTEXT_CODEC_VERSION, ROW_BINDING];
+    for component in [
+        b"example-service".as_slice(),
+        b"binary-record",
+        max_owner.as_slice(),
+        max_resource.as_slice(),
+        b"record-v1",
+    ] {
+        expected_row.extend_from_slice(&(component.len() as u16).to_be_bytes());
+        expected_row.extend_from_slice(component);
+    }
+    assert_eq!(max_row.encoded(), expected_row);
+    assert_eq!(max_row.encoded.capacity(), expected_row.len());
+
+    let mut tail_mutated_owner = max_owner.clone();
+    tail_mutated_owner[MAX_BINDING_COMPONENT_BYTES - 1] ^= 0x01;
+    let mutated_owner_row = Context::for_row(
+        "example-service",
+        "binary-record",
+        &tail_mutated_owner,
+        &max_resource,
+        "record-v1",
+    )
+    .unwrap();
+    assert_ne!(max_row.encoded(), mutated_owner_row.encoded());
+
+    let mut tail_mutated_resource = max_resource.clone();
+    tail_mutated_resource[MAX_BINDING_COMPONENT_BYTES - 1] ^= 0x01;
+    let mutated_resource_row = Context::for_row(
+        "example-service",
+        "binary-record",
+        &max_owner,
+        &tail_mutated_resource,
+        "record-v1",
+    )
+    .unwrap();
+    assert_ne!(max_row.encoded(), mutated_resource_row.encoded());
+
+    let max_token =
+        Context::for_tenant_token("example-service", "binary-token", &max_owner, "token-v1")
+            .unwrap();
+    let mut expected_token = vec![CONTEXT_CODEC_VERSION, TENANT_TOKEN_BINDING];
+    for component in [
+        b"example-service".as_slice(),
+        b"binary-token",
+        max_owner.as_slice(),
+        b"token-v1",
+    ] {
+        expected_token.extend_from_slice(&(component.len() as u16).to_be_bytes());
+        expected_token.extend_from_slice(component);
+    }
+    assert_eq!(max_token.encoded(), expected_token);
+    assert_eq!(max_token.encoded.capacity(), expected_token.len());
+
+    let mutated_token = Context::for_tenant_token(
+        "example-service",
+        "binary-token",
+        &tail_mutated_owner,
+        "token-v1",
+    )
+    .unwrap();
+    assert_ne!(max_token.encoded(), mutated_token.encoded());
 }

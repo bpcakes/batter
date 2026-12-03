@@ -156,8 +156,8 @@ fn multi_block_mac_authenticates_segments_across_sha256_block_boundary() {
         .try_into()
         .expect("fixture multi-block MAC tag is 32 bytes");
     assert!(
-        message.len() > 64,
-        "multi-block fixture message must exceed one 64-byte SHA-256 block"
+        message.len() > 72,
+        "multi-block fixture message must exceed 72 bytes to leave a nonempty trailing segment"
     );
 
     // Split across the 64-byte SHA-256 block boundary: the middle segment
@@ -168,6 +168,7 @@ fn multi_block_mac_authenticates_segments_across_sha256_block_boundary() {
         &message[40..72],
         &message[72..],
     ];
+    assert!(!segments[3].is_empty());
     assert_eq!(key.sign(&message), expected_tag);
     assert_eq!(key.sign_segments(segments), expected_tag);
     key.verify(&message, &expected_tag)
@@ -195,6 +196,49 @@ fn multi_block_mac_authenticates_segments_across_sha256_block_boundary() {
             Err(Error::AuthenticationFailed)
         );
     }
+}
+
+#[test]
+fn binary_non_utf8_mac_message_matches_independent_node_fixture() {
+    let key = MacKey::try_from_slice(&fixture_bytes("mac_key")).expect("fixture key imports");
+    let message = fixture_bytes("mac_binary_message");
+    let expected_tag: [u8; MAC_BYTES] = fixture_bytes("mac_binary_tag")
+        .try_into()
+        .expect("fixture binary MAC tag is 32 bytes");
+    assert!(
+        std::str::from_utf8(&message).is_err(),
+        "binary MAC fixture message must contain invalid UTF-8 bytes"
+    );
+
+    let segments = [
+        &message[..3],
+        &message[3..message.len() - 3],
+        &message[message.len() - 3..],
+    ];
+    assert_eq!(key.sign(&message), expected_tag);
+    assert_eq!(key.sign_segments(segments), expected_tag);
+    key.verify(&message, &expected_tag)
+        .expect("binary MAC message must verify against independent tag");
+    key.verify_segments(segments, &expected_tag)
+        .expect("segmented binary MAC message must verify against independent tag");
+
+    let mut tampered = message.clone();
+    tampered[1] ^= 0x01;
+    assert_eq!(
+        key.verify(&tampered, &expected_tag),
+        Err(Error::AuthenticationFailed)
+    );
+    assert_eq!(
+        key.verify_segments(
+            [
+                &tampered[..3],
+                &tampered[3..tampered.len() - 3],
+                &tampered[tampered.len() - 3..],
+            ],
+            &expected_tag,
+        ),
+        Err(Error::AuthenticationFailed)
+    );
 }
 
 #[test]

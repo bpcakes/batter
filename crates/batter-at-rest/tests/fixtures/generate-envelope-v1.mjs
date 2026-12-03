@@ -41,6 +41,14 @@ const tenantContext = Buffer.concat([
   frame(owner),
   frame(text("token-v1")),
 ]);
+const binaryTenant = Buffer.concat([Buffer.from([0x00, 0xff]), owner, Buffer.from([0x80])]);
+const binaryTenantContext = Buffer.concat([
+  Buffer.from([1, 2]),
+  frame(namespace),
+  frame(text("external-token")),
+  frame(binaryTenant),
+  frame(text("token-v1")),
+]);
 const descriptor = Buffer.concat([Buffer.from([1, 12]), payloadNonce]);
 const hkdfInfo = Buffer.concat([
   text("ATRK"),
@@ -58,6 +66,11 @@ const wrappingKey = Buffer.from(
   ),
 );
 const payloadAad = Buffer.concat([text("ATRA"), Buffer.from([1, 1]), frame(context)]);
+const binaryTenantPayloadAad = Buffer.concat([
+  text("ATRA"),
+  Buffer.from([1, 1]),
+  frame(binaryTenantContext),
+]);
 const wrappingAad = Buffer.concat([
   text("ATRA"),
   Buffer.from([2, 1]),
@@ -67,6 +80,7 @@ const wrappingAad = Buffer.concat([
 ]);
 const encryptedDataKey = encrypt(wrappingKey, wrappingNonce, wrappingAad, dataKey);
 const body = encrypt(dataKey, payloadNonce, payloadAad, plaintext);
+const binaryTenantBody = encrypt(dataKey, payloadNonce, binaryTenantPayloadAad, plaintext);
 const wrappedKey = Buffer.concat([
   Buffer.from([keyId.length]),
   keyId,
@@ -81,6 +95,12 @@ const sealedPayload = Buffer.concat([text("ATRS"), frame(envelope), bodyLength, 
 const macKey = sequence(0x60, 32);
 const macMessage = text("Portable deterministic MAC fixture\n");
 const macTag = createHmac("sha256", macKey).update(macMessage).digest();
+const macBinaryMessage = Buffer.concat([
+  Buffer.from([0x00, 0xff, 0x80, 0xfe]),
+  text("binary-mac-payload"),
+  Buffer.from([0xc0, 0xaf, 0x00, 0xff]),
+]);
+const macBinaryTag = createHmac("sha256", macKey).update(macBinaryMessage).digest();
 const macEmptyTag = createHmac("sha256", macKey).update(Buffer.alloc(0)).digest();
 const macZeroTailMessage = text("zero-tail-mac-556");
 const macZeroTailTag = createHmac("sha256", macKey).update(macZeroTailMessage).digest();
@@ -90,8 +110,8 @@ if (macZeroTailTag[macZeroTailTag.length - 1] !== 0) {
 const macMultiblockMessage = text(
   "Portable multi-block HMAC-SHA256 fixture spanning past the 64-byte SHA-256 compression block boundary so trailing bytes are authenticated.\n",
 );
-if (macMultiblockMessage.length <= 64) {
-  throw new Error("macMultiblockMessage must exceed one 64-byte SHA-256 block");
+if (macMultiblockMessage.length <= 72) {
+  throw new Error("macMultiblockMessage must exceed 72 bytes");
 }
 const macMultiblockTag = createHmac("sha256", macKey).update(macMultiblockMessage).digest();
 const macHkdfIkm = sequence(0x80, 32);
@@ -118,9 +138,14 @@ const values = Object.entries({
   envelope,
   body,
   sealed_payload: sealedPayload,
+  binary_tenant: binaryTenant,
+  binary_tenant_context: binaryTenantContext,
+  binary_tenant_body: binaryTenantBody,
   mac_key: macKey,
   mac_message: macMessage,
   mac_tag: macTag,
+  mac_binary_message: macBinaryMessage,
+  mac_binary_tag: macBinaryTag,
   mac_empty_tag: macEmptyTag,
   mac_zero_tail_message: macZeroTailMessage,
   mac_zero_tail_tag: macZeroTailTag,

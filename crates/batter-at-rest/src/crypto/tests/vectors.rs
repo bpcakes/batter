@@ -105,3 +105,79 @@ fn deterministic_envelope_matches_the_independent_node_fixture() {
         fixture["plaintext"]
     );
 }
+
+#[test]
+fn deterministic_binary_tenant_body_matches_independent_node_fixture() {
+    let fixture = fixture();
+    let master_key: [u8; SECRET_KEY_BYTES] = fixture["master_key"].as_slice().try_into().unwrap();
+    let key_id = std::str::from_utf8(&fixture["key_id"]).unwrap();
+    let original = Keyring::new(
+        KeyId::new(key_id).unwrap(),
+        [(
+            KeyId::new(key_id).unwrap(),
+            SecretKey::from_bytes(master_key),
+        )],
+    )
+    .unwrap();
+    let binary_tenant = &fixture["binary_tenant"];
+    assert!(
+        std::str::from_utf8(binary_tenant).is_err(),
+        "binary tenant fixture must contain invalid UTF-8 bytes"
+    );
+    let context = Context::for_tenant_token(
+        "example-service",
+        "external-token",
+        binary_tenant,
+        "token-v1",
+    )
+    .unwrap();
+    assert_eq!(context.encoded(), fixture["binary_tenant_context"]);
+
+    let mut random = FixedRandom::new(
+        [
+            fixture["data_key"].as_slice(),
+            fixture["payload_nonce"].as_slice(),
+            fixture["wrapping_nonce"].as_slice(),
+        ]
+        .concat(),
+    );
+    let sealed = original
+        .seal_with_random(&context, &fixture["plaintext"], &mut random)
+        .unwrap();
+    assert!(random.is_exhausted());
+    assert_eq!(
+        sealed.ciphertext(),
+        fixture["binary_tenant_body"],
+        "payload AAD tag must authenticate raw non-UTF-8 tenant bytes identically to Node"
+    );
+    assert_eq!(
+        original.open(&context, sealed.as_ref()).unwrap().as_slice(),
+        fixture["plaintext"]
+    );
+
+    let new_id = KeyId::new("rotated-2027").unwrap();
+    let rotating = Keyring::new(
+        new_id.clone(),
+        [
+            (
+                KeyId::new(key_id).unwrap(),
+                SecretKey::from_bytes(master_key),
+            ),
+            (new_id, SecretKey::from_bytes([0x99; SECRET_KEY_BYTES])),
+        ],
+    )
+    .unwrap();
+    let rotated = rotating
+        .rewrap_envelope(&context, sealed.envelope())
+        .unwrap();
+    assert_eq!(
+        rotating
+            .open(
+                &context,
+                SealedPayloadRef::new(&rotated, &fixture["binary_tenant_body"]).unwrap(),
+            )
+            .unwrap()
+            .as_slice(),
+        fixture["plaintext"]
+    );
+}
