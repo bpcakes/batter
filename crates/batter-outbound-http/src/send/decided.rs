@@ -142,7 +142,6 @@ where
     I: hyper::rt::Read + hyper::rt::Write + Unpin,
     D: Future<Output = Verdict<A, R>>,
 {
-    tokio::pin!(connection);
     let mut driver = Driver::Running(connection);
     let (grant, pending) = {
         // A factory can decide synchronously, before returning its future.
@@ -200,8 +199,8 @@ where
 }
 
 /// Drive the idle connection before application code can produce a verdict.
-fn poll_idle<E: Future, F: Fn() -> bool>(
-    driver: &mut Driver<'_, E>,
+fn poll_idle<E: Future + Unpin, F: Fn() -> bool>(
+    driver: &mut Driver<E>,
     gate: &Gate<F>,
     cx: &mut Context<'_>,
 ) -> Poll<()> {
@@ -233,7 +232,7 @@ fn poll_idle<E: Future, F: Fn() -> bool>(
 /// behaviour.
 async fn ask<A, R, C, F, D, E>(
     mut decision: Pin<&mut D>,
-    driver: &mut Driver<'_, E>,
+    driver: &mut Driver<E>,
     gate: &Gate<F>,
     mut timer: Pin<&mut Sleep>,
     mut cancelled: Pin<&mut C>,
@@ -242,7 +241,7 @@ where
     C: Future<Output = ()>,
     F: Fn() -> bool,
     D: Future<Output = Verdict<A, R>>,
-    E: Future,
+    E: Future + Unpin,
 {
     // The factory just passed the idle check in this same poll. Every
     // subsequent poll must drive the connection again before resuming it.

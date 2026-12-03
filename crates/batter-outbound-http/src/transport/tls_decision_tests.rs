@@ -151,7 +151,12 @@ impl Server {
         let read = self.tcp.read(&mut chunk).await.unwrap_or(0);
         let mut rest = &chunk[..read];
         while !rest.is_empty() {
-            self.tls.read_tls(&mut rest).unwrap();
+            let consumed = self.tls.read_tls(&mut rest).unwrap();
+            assert!(
+                consumed > 0,
+                "server TLS read made no progress with {} bytes remaining",
+                rest.len()
+            );
             self.tls.process_new_packets().unwrap();
         }
         read
@@ -425,7 +430,12 @@ async fn the_drain_counts_plaintext_decrypted_before_it_starts() {
                     assert!(read > 0, "the server closed during the handshake");
                     let mut rest = &chunk[..read];
                     while !rest.is_empty() {
-                        tls.read_tls(&mut rest).unwrap();
+                        let consumed = tls.read_tls(&mut rest).unwrap();
+                        assert!(
+                            consumed > 0,
+                            "client TLS read made no progress with {} bytes remaining",
+                            rest.len()
+                        );
                         tls.process_new_packets().unwrap();
                     }
                 }

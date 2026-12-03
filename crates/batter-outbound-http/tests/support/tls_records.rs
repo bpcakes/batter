@@ -44,6 +44,17 @@ fn handshake_payload(bytes: &[u8]) -> Vec<u8> {
 const ALERT: u8 = 21;
 const CLIENT_HELLO: u8 = 1;
 
+/// Whether `bytes` begins with whole TLS handshake records containing at least
+/// one complete ClientHello handshake message.
+pub fn has_complete_client_hello(bytes: &[u8]) -> bool {
+    let handshake = handshake_payload(bytes);
+    let [CLIENT_HELLO, high, middle, low, body @ ..] = handshake.as_slice() else {
+        return false;
+    };
+    let length = (usize::from(*high) << 16) | (usize::from(*middle) << 8) | usize::from(*low);
+    body.len() >= length
+}
+
 /// Assert that `bytes` is exactly one TLS ClientHello: whole handshake records
 /// whose payloads together hold one client_hello message, with no other
 /// record, no further message and no partial record after it.

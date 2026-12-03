@@ -95,9 +95,9 @@ where
     Ok(Guarded { inner: tls, gate })
 }
 
-struct Guarded<'a, I, F> {
-    inner: I,
-    gate: &'a Gate<F>,
+pub(crate) struct Guarded<'a, I, F> {
+    pub(crate) inner: I,
+    pub(crate) gate: &'a Gate<F>,
 }
 
 impl<I: AsyncRead + Unpin, F> AsyncRead for Guarded<'_, I, F> {

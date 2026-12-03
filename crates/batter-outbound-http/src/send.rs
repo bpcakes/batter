@@ -207,7 +207,6 @@ where
         return not_started(reason);
     }
     let pending = sender.send_request(request);
-    tokio::pin!(connection);
     let mut driver = Driver::Running(connection);
     match conclude(pending, &mut driver, limit, timer, cancelled).await {
         Handed::Unknown(reason) => Exchange::Unknown(reason),
@@ -221,7 +220,7 @@ where
 /// write/flush checks the gate, including inside TLS.
 async fn conclude<P, C, D>(
     pending: P,
-    driver: &mut Driver<'_, D>,
+    driver: &mut Driver<D>,
     limit: ResponseLimit,
     mut timer: Pin<&mut Sleep>,
     mut cancelled: Pin<&mut C>,
@@ -229,7 +228,7 @@ async fn conclude<P, C, D>(
 where
     P: Future<Output = hyper::Result<http::Response<Incoming>>>,
     C: Future<Output = ()>,
-    D: Future,
+    D: Future + Unpin,
 {
     let response = tokio::select! {
         biased;
@@ -259,19 +258,20 @@ fn not_dispatched(failure: ConnectFailure) -> Exchange {
 }
 
 /// The exchange's own connection driver, polled only inside its future.
-enum Driver<'c, D> {
+enum Driver<D> {
     /// The connection future has not completed.
-    Running(Pin<&'c mut D>),
+    Running(D),
     /// The connection future completed: the connection closed, failed or shut
-    /// down. It is never polled again; data it already published stays usable.
+    /// down. It was dropped at this transition and is never polled again; data
+    /// it already published stays usable.
     Finished,
 }
 
-impl<D: Future> Driver<'_, D> {
-    /// Poll a running connection once, recording its completion.
+impl<D: Future + Unpin> Driver<D> {
+    /// Poll a running connection once, dropping it as soon as it completes.
     fn poll(&mut self, cx: &mut Context<'_>) {
         if let Self::Running(connection) = self
-            && connection.as_mut().poll(cx).is_ready()
+            && Pin::new(connection).poll(cx).is_ready()
         {
             *self = Self::Finished;
         }
@@ -280,7 +280,7 @@ impl<D: Future> Driver<'_, D> {
 
 /// Drive both halves in this task. Re-poll the receiver after the connection
 /// so a response it just published is observed before interruption.
-async fn drive<F: Future, D: Future>(future: F, driver: &mut Driver<'_, D>) -> F::Output {
+async fn drive<F: Future, D: Future + Unpin>(future: F, driver: &mut Driver<D>) -> F::Output {
     tokio::pin!(future);
     poll_fn(|cx| {
         if let Poll::Ready(value) = future.as_mut().poll(cx) {
@@ -300,12 +300,12 @@ fn sensitive(headers: &HeaderMap) -> HeaderMap {
     copy
 }
 
-async fn read_body<C: Future<Output = ()>, D: Future>(
+async fn read_body<C: Future<Output = ()>, D: Future + Unpin>(
     mut body: Incoming,
     limit: ResponseLimit,
     mut timer: Pin<&mut Sleep>,
     mut cancelled: Pin<&mut C>,
-    driver: &mut Driver<'_, D>,
+    driver: &mut Driver<D>,
 ) -> Body {
     use hyper::body::Body as _;
     let limit = limit.bytes();

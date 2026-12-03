@@ -246,10 +246,19 @@ async fn run_script(mut stream: TcpStream, script: Vec<Step>, reads: &Reads) {
                 }
             },
             Step::Sniff => {
-                let mut first = vec![0; 16 * 1024];
-                let read = stream.read(&mut first).await.unwrap_or(0);
-                first.truncate(read);
-                reads.keep(&first);
+                let mut first = Vec::new();
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    let read = stream.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    first.extend_from_slice(&chunk[..read]);
+                    reads.keep(&chunk[..read]);
+                    if tls_records::has_complete_client_hello(&first) {
+                        break;
+                    }
+                }
                 state.send_modify(|state| state.sniffed.push(first));
             }
             Step::Write(bytes) => {

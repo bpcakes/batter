@@ -26,17 +26,24 @@ impl Future for AllowThenClean {
     }
 }
 
-/// Run the decision phase on a fresh connection with `start` until it ends.
-async fn decided_with<S, D>(start: impl FnOnce(Instant) -> (S, D)) -> (Decided, Vec<u8>)
+/// Run the decision phase on a fresh guarded connection with `start` until it
+/// ends, returning the outcome, `send_request` calls made, and bytes written.
+async fn decided_with<S, D>(start: impl FnOnce(Instant) -> (S, D)) -> (Decided, usize, Vec<u8>)
 where
     D: Future<Output = Choice>,
 {
     let cancel = AtomicBool::new(false);
     let gate = gate(&cancel);
-    let (connection, peer) = idle().await;
+    let (stream, peer) = tokio::io::duplex(4096);
+    let guarded = crate::transport::Guarded {
+        inner: stream,
+        gate: &gate,
+    };
+    let connection = http1::handshake(TokioIo::new(guarded)).await.unwrap();
     let timer = sleep_until(gate.deadline);
     let cancelled = cancellation(&cancel);
     tokio::pin!(timer, cancelled);
+    let before = HANDOFFS.with(std::cell::Cell::get);
     let outcome = decide_on(
         connection,
         request(),
@@ -47,16 +54,19 @@ where
         |deadline| Ok(start(deadline)),
     )
     .await;
-    (outcome, written(peer).await)
+    let handoffs = HANDOFFS.with(std::cell::Cell::get) - before;
+    (outcome, handoffs, written(peer).await)
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_decision_and_its_scope_are_dropped_only_after_the_handoff() {
     // Each cleanup moves the clock past the exchange deadline. Run between
     // the verdict and the gate, it would leave the allowed request unsent.
+    // Run after the handoff, `send_request` is queued once, and the guarded
+    // transport prevents any request byte from being written past the deadline.
     let in_the_decision = decided_with(|_| ((), AllowThenClean(SlowCleanup))).await;
     let in_the_scope = decided_with(|_| (SlowCleanup, ready(Verdict::Allow(GRANT)))).await;
-    for (outcome, received) in [in_the_decision, in_the_scope] {
+    for (outcome, handoffs, received) in [in_the_decision, in_the_scope] {
         assert!(
             matches!(
                 outcome,
@@ -64,9 +74,61 @@ async fn the_decision_and_its_scope_are_dropped_only_after_the_handoff() {
             ),
             "{outcome:?}"
         );
-        let handed_off = received.starts_with(b"GET /effect HTTP/1.1\r\n");
-        assert!(handed_off, "the request did not reach the peer");
+        assert_eq!(handoffs, 1, "the request was not queued before teardown");
+        assert!(
+            received.is_empty(),
+            "the guarded transport wrote past the teardown-expired deadline: {:?}",
+            String::from_utf8_lossy(&received)
+        );
     }
+}
+
+/// When the peer closes while the decision is pending, the finished connection
+/// is dropped immediately rather than retained until the decision completes,
+/// so the peer observes EOF while the decision is still pending.
+#[tokio::test(start_paused = true)]
+async fn a_finished_idle_connection_is_dropped_while_the_decision_is_pending() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let cancel = AtomicBool::new(false);
+    let gate = gate(&cancel);
+    let (connection, mut peer) = idle().await;
+    let timer = sleep_until(gate.deadline);
+    let cancelled = cancellation(&cancel);
+    tokio::pin!(timer, cancelled);
+    let exchange = decide_on(
+        connection,
+        request(),
+        &gate,
+        limit(),
+        timer,
+        cancelled,
+        |_| Ok(((), pending::<Choice>())),
+    );
+    tokio::pin!(exchange);
+    assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
+    peer.shutdown().await.unwrap();
+    // This poll drives the idle connection to completion and drops it while
+    // the decision stays pending.
+    assert!(
+        poll_once(exchange.as_mut()).await.is_pending(),
+        "peer close alone ended the pending decision"
+    );
+    // Because the connection was dropped at Driver::Finished, the peer's read
+    // half immediately sees EOF on a single poll even though `exchange` is
+    // still alive. Polling once fails fast instead of hanging on a regression.
+    let mut buf = [0u8; 16];
+    let read = peer.read(&mut buf);
+    tokio::pin!(read);
+    let read = poll_once(read).await;
+    assert!(
+        matches!(read, Poll::Ready(Ok(0))),
+        "the finished connection was not dropped immediately: {read:?}"
+    );
+    // Keep `exchange` live past the EOF check above.
+    assert!(
+        poll_once(exchange.as_mut()).await.is_pending(),
+        "the decision should still be pending"
+    );
 }
 
 /// What the decision's scope and future recorded, in order, each with the
