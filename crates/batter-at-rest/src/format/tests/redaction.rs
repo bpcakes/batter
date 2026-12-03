@@ -58,27 +58,89 @@ fn bodies_are_bounded_and_debug_output_is_redacted() {
     assert_eq!(format!("{payload_ref:?}"), expected_ref);
     assert_eq!(format!("{:?}", sealed.as_ref()), expected_ref);
     assert_eq!(format!("{:?}", borrowed.as_ref()), expected_ref);
+}
 
-    let rendered_outputs = [
-        format!("{desc:?}"),
-        format!("{desc:#?}"),
-        format!("{wrapper:?}"),
-        format!("{wrapper:#?}"),
-        format!("{env:?}"),
-        format!("{env:#?}"),
-        format!("{sealed:?}"),
-        format!("{sealed:#?}"),
-        format!("{borrowed:?}"),
-        format!("{borrowed:#?}"),
-        format!("{payload_ref:?}"),
-        format!("{payload_ref:#?}"),
+#[test]
+fn pretty_and_compact_debug_outputs_are_invariant_to_sensitive_fields() {
+    let first_desc = descriptor();
+    let first_wrapper = wrapped_key();
+    let first_env = Envelope::from_parts(first_desc.clone(), first_wrapper.clone());
+    let first_sealed = SealedPayload::from_parts(first_env.clone(), vec![0x7a; TAG_BYTES]).unwrap();
+    let first_encoded = first_sealed.encode();
+    let first_borrowed = BorrowedSealedPayload::decode(&first_encoded).unwrap();
+    let first_ref = SealedPayloadRef::new(&first_env, first_sealed.ciphertext()).unwrap();
+
+    let second_desc = ContentDescriptor::new([0xaa; NONCE_BYTES]);
+    let second_wrapper = WrappedKey::new(
+        KeyId::new("secondary-2027").unwrap(),
+        [0xbb; NONCE_BYTES],
+        [0xcc; WRAPPED_DATA_KEY_BYTES],
+    );
+    let second_env = Envelope::from_parts(second_desc.clone(), second_wrapper.clone());
+    let second_sealed =
+        SealedPayload::from_parts(second_env.clone(), vec![0xdd; TAG_BYTES]).unwrap();
+    let second_encoded = second_sealed.encode();
+    let second_borrowed = BorrowedSealedPayload::decode(&second_encoded).unwrap();
+    let second_ref = SealedPayloadRef::new(&second_env, second_sealed.ciphertext()).unwrap();
+
+    let pairs = [
+        (format!("{first_desc:?}"), format!("{second_desc:?}")),
+        (format!("{first_desc:#?}"), format!("{second_desc:#?}")),
+        (format!("{first_wrapper:?}"), format!("{second_wrapper:?}")),
+        (
+            format!("{first_wrapper:#?}"),
+            format!("{second_wrapper:#?}"),
+        ),
+        (format!("{first_env:?}"), format!("{second_env:?}")),
+        (format!("{first_env:#?}"), format!("{second_env:#?}")),
+        (format!("{first_sealed:?}"), format!("{second_sealed:?}")),
+        (format!("{first_sealed:#?}"), format!("{second_sealed:#?}")),
+        (
+            format!("{first_borrowed:?}"),
+            format!("{second_borrowed:?}"),
+        ),
+        (
+            format!("{first_borrowed:#?}"),
+            format!("{second_borrowed:#?}"),
+        ),
+        (format!("{first_ref:?}"), format!("{second_ref:?}")),
+        (format!("{first_ref:#?}"), format!("{second_ref:#?}")),
     ];
-    for rendered in rendered_outputs {
-        assert!(rendered.contains("<redacted>"));
-        for sensitive in ["primary-2026", "17", "34", "51", "122", "7a", "7A"] {
+
+    for (first_rendered, second_rendered) in pairs {
+        assert_eq!(
+            first_rendered, second_rendered,
+            "Debug output must depend only on public metadata, never on sensitive field bytes"
+        );
+        assert!(first_rendered.contains("<redacted>"));
+        for sensitive in [
+            "primary-2026",
+            "secondary-2027",
+            "17",
+            "34",
+            "51",
+            "122",
+            "170",
+            "187",
+            "204",
+            "221",
+            "11",
+            "22",
+            "33",
+            "7a",
+            "7A",
+            "aa",
+            "AA",
+            "bb",
+            "BB",
+            "cc",
+            "CC",
+            "dd",
+            "DD",
+        ] {
             assert!(
-                !rendered.contains(sensitive),
-                "redacted Debug output leaked {sensitive}: {rendered}"
+                !first_rendered.contains(sensitive),
+                "redacted Debug output leaked {sensitive}: {first_rendered}"
             );
         }
     }

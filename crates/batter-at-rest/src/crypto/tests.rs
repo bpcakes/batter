@@ -169,10 +169,18 @@ fn descriptor_wrapper_and_body_substitution_or_tampering_is_rejected() {
 fn oversize_plaintext_and_randomness_failure_are_explicit() {
     let keyring = keyring("primary", &[("primary", 7)]);
     let context = row_context();
-    let oversized = vec![0_u8; MAX_PLAINTEXT_BYTES + 1];
-    assert_eq!(
-        keyring.seal(&context, &oversized).unwrap_err(),
-        Error::PlaintextTooLarge
+    let oversized = vec![b's'; MAX_PLAINTEXT_BYTES + 1];
+    let oversize_error = keyring.seal(&context, &oversized).unwrap_err();
+    assert_eq!(oversize_error, Error::PlaintextTooLarge);
+    errors::assert_value_free_error(
+        oversize_error,
+        &[
+            "primary",
+            "example-service",
+            "account-42",
+            "record-17",
+            "67108865",
+        ],
     );
 
     let mut failing = FailingRandom;

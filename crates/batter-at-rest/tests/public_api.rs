@@ -373,7 +373,7 @@ fn independent_consumer_verifies_node_mac_fixture_and_slice_import() -> Result<(
     let salt = fixture_bytes("mac_hkdf_salt");
     let info = fixture_bytes("mac_hkdf_info");
     let salted = MacKey::derive_hkdf(&ikm, Some(&salt), &info)?;
-    let unsalted = MacKey::derive_hkdf(&ikm, None, b"")?;
+    let unsalted = MacKey::derive_hkdf(&ikm, None, &info)?;
     let expected_salted_tag = fixture_bytes("mac_hkdf_tag");
     let expected_unsalted_tag = fixture_bytes("mac_hkdf_unsalted_tag");
     assert_eq!(
@@ -386,5 +386,9 @@ fn independent_consumer_verifies_node_mac_fixture_and_slice_import() -> Result<(
     );
     salted.verify(&message, &expected_salted_tag)?;
     unsalted.verify(&message, &expected_unsalted_tag)?;
+    assert_eq!(
+        MacKey::derive_hkdf(&ikm, None, b"")?.verify(&message, &expected_unsalted_tag),
+        Err(Error::AuthenticationFailed)
+    );
     Ok(())
 }

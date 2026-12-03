@@ -87,7 +87,7 @@ const macHkdfInfo = text("example:identity-mac:v1");
 const macHkdfKey = Buffer.from(hkdfSync("sha256", macHkdfIkm, macHkdfSalt, macHkdfInfo, 32));
 const macHkdfTag = createHmac("sha256", macHkdfKey).update(macMessage).digest();
 const macHkdfUnsaltedKey = Buffer.from(
-  hkdfSync("sha256", macHkdfIkm, Buffer.alloc(0), Buffer.alloc(0), 32),
+  hkdfSync("sha256", macHkdfIkm, Buffer.alloc(0), macHkdfInfo, 32),
 );
 const macHkdfUnsaltedTag = createHmac("sha256", macHkdfUnsaltedKey).update(macMessage).digest();
 

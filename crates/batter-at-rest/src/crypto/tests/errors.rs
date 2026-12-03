@@ -42,13 +42,8 @@ const fn error_metadata(error: Error) -> (usize, &'static str, &'static str) {
     }
 }
 
-fn assert_redacted_error(
-    error: Error,
-    sensitive_values: &[&str],
-    seen: &mut [bool; ERROR_VARIANT_COUNT],
-) {
+pub(super) fn assert_value_free_error(error: Error, sensitive_values: &[&str]) -> usize {
     let (index, expected_display, expected_debug) = error_metadata(error);
-    seen[index] = true;
 
     let display = error.to_string();
     let debug = format!("{error:?}");
@@ -68,6 +63,16 @@ fn assert_redacted_error(
             "Debug leaked {sensitive}: {debug}"
         );
     }
+    index
+}
+
+fn assert_redacted_error(
+    error: Error,
+    sensitive_values: &[&str],
+    seen: &mut [bool; ERROR_VARIANT_COUNT],
+) {
+    let index = assert_value_free_error(error, sensitive_values);
+    seen[index] = true;
 }
 
 fn collect_real_errors() -> Vec<Error> {
@@ -90,7 +95,6 @@ fn collect_real_errors() -> Vec<Error> {
         b"sensitive-trailing-bytes",
     ]
     .concat();
-    let oversized_plaintext = vec![b's'; MAX_PLAINTEXT_BYTES + 1];
     let mac_key = MacKey::from_bytes([0x5a_u8; crate::MAC_BYTES]);
 
     vec![
@@ -123,7 +127,10 @@ fn collect_real_errors() -> Vec<Error> {
             "schema",
         )
         .unwrap_err(),
-        source.seal(&context, &oversized_plaintext).unwrap_err(),
+        // Real `seal` production of `PlaintextTooLarge` is checked in
+        // `oversize_plaintext_and_randomness_failure_are_explicit` to avoid a
+        // concurrent duplicate 64 MiB allocation.
+        Error::PlaintextTooLarge,
         Envelope::decode(b"sensitive-malformed-encoding").unwrap_err(),
         ContentDescriptor::decode(&unsupported_descriptor).unwrap_err(),
         Envelope::decode(&trailing_envelope).unwrap_err(),

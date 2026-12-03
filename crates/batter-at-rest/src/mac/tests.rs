@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use super::*;
 
+mod constant_time;
+
 const FIXTURE: &str = include_str!("../../tests/fixtures/envelope-v1.txt");
 
 fn decode_hex<const N: usize>(value: &str) -> [u8; N] {
@@ -70,7 +72,9 @@ fn full_32_byte_key_matches_independent_node_hmac_sha256_fixture() {
     let from_array = MacKey::from_bytes(key_array);
     let from_slice = MacKey::try_from_slice(&key_bytes).expect("32-byte MAC key slice must import");
     let split = message.len() / 2;
-    let segments = [&message[..split], &message[split..]];
+    let segments = [b"".as_slice(), &message[..split], b"", &message[split..]];
+    let mut tampered_tail = message[split..].to_vec();
+    tampered_tail[0] ^= 0x01;
 
     for key in [&from_array, &from_slice] {
         assert_eq!(key.sign(&message), expected_tag);
@@ -79,6 +83,13 @@ fn full_32_byte_key_matches_independent_node_hmac_sha256_fixture() {
             .expect("independent 32-byte HMAC-SHA256 tag must verify");
         key.verify_segments(segments, &expected_tag)
             .expect("independent 32-byte segmented HMAC-SHA256 tag must verify");
+        assert_eq!(
+            key.verify_segments(
+                [b"".as_slice(), &message[..split], b"", &tampered_tail],
+                &expected_tag,
+            ),
+            Err(Error::AuthenticationFailed)
+        );
     }
 }
 
@@ -108,9 +119,9 @@ fn verify_and_verify_segments_reject_wrong_keys_bit_flips_and_bad_tag_lengths() 
     }
 
     for byte_index in 0..MAC_BYTES {
-        for mask in [0x01_u8, 0x80_u8] {
+        for bit in 0_u8..8 {
             let mut flipped = tag;
-            flipped[byte_index] ^= mask;
+            flipped[byte_index] ^= 1_u8 << bit;
             assert_eq!(
                 key.verify(&message, &flipped),
                 Err(Error::AuthenticationFailed)
@@ -199,12 +210,14 @@ fn derived_hkdf_keys_match_independent_node_hmac_fixture() {
     let salted =
         MacKey::derive_hkdf(&ikm, Some(&salt), &info).expect("salted HKDF fixture key must derive");
     let unsalted_none =
-        MacKey::derive_hkdf(&ikm, None, b"").expect("unsalted HKDF fixture key must derive");
-    let unsalted_empty =
-        MacKey::derive_hkdf(&ikm, Some(b""), b"").expect("empty-salt HKDF fixture key must derive");
+        MacKey::derive_hkdf(&ikm, None, &info).expect("unsalted HKDF fixture key must derive");
+    let unsalted_empty = MacKey::derive_hkdf(&ikm, Some(b""), &info)
+        .expect("empty-salt HKDF fixture key must derive");
+    let unsalted_empty_info =
+        MacKey::derive_hkdf(&ikm, None, b"").expect("unsalted empty-info HKDF key must derive");
 
     let split = message.len() / 2;
-    let segments = [&message[..split], &message[split..]];
+    let segments = [&message[..split], b"", &message[split..]];
 
     assert_eq!(salted.sign(&message), expected_salted_tag);
     salted
@@ -227,6 +240,10 @@ fn derived_hkdf_keys_match_independent_node_hmac_fixture() {
             Err(Error::AuthenticationFailed)
         );
     }
+    assert_eq!(
+        unsalted_empty_info.verify(&message, &expected_unsalted_tag),
+        Err(Error::AuthenticationFailed)
+    );
     assert_eq!(
         salted.verify(&message, &expected_unsalted_tag),
         Err(Error::AuthenticationFailed)
@@ -337,50 +354,4 @@ fn import_rejects_wrong_lengths_and_clone_shares_redacted_secret() {
     assert_eq!(format!("{imported:?}"), "MacKey(<redacted>)");
     assert!(!format!("{key:?}").contains("165"));
     assert!(!format!("{imported:?}").contains("165"));
-}
-
-#[test]
-fn constant_time_eq_compares_equal_mismatched_and_empty_slices() {
-    assert!(constant_time_eq(b"", b""));
-
-    for len in [1_usize, 7, 8, 15, 31, MAC_BYTES, 33, 64] {
-        let base: Vec<u8> = (0..len)
-            .map(|index| u8::try_from((index * 37 + 11) % 256).expect("byte value"))
-            .collect();
-        let copy = base.clone();
-        assert!(constant_time_eq(&base, &copy));
-
-        let mut first_diff = base.clone();
-        first_diff[0] ^= 0x01;
-        assert!(!constant_time_eq(&base, &first_diff));
-
-        let mut first_msb_diff = base.clone();
-        first_msb_diff[0] ^= 0x80;
-        assert!(!constant_time_eq(&base, &first_msb_diff));
-
-        let mut last_diff = base.clone();
-        last_diff[len - 1] ^= 0x01;
-        assert!(!constant_time_eq(&base, &last_diff));
-
-        let mut middle_diff = base.clone();
-        middle_diff[len / 2] ^= 0x40;
-        assert!(!constant_time_eq(&base, &middle_diff));
-    }
-}
-
-#[test]
-fn constant_time_eq_rejects_different_lengths_even_with_matching_prefix() {
-    let digest = [0x5c_u8; MAC_BYTES];
-
-    assert!(!constant_time_eq(&digest, b""));
-    assert!(!constant_time_eq(b"", &digest));
-    assert!(!constant_time_eq(&digest, &digest[..1]));
-    assert!(!constant_time_eq(&digest[..1], &digest));
-    assert!(!constant_time_eq(&digest, &digest[..MAC_BYTES - 1]));
-    assert!(!constant_time_eq(&digest[..MAC_BYTES - 1], &digest));
-
-    let mut extended = digest.to_vec();
-    extended.push(0x5c);
-    assert!(!constant_time_eq(&digest, &extended));
-    assert!(!constant_time_eq(&extended, &digest));
 }
