@@ -735,6 +735,48 @@ def run_sqlx_serde_json_isolation_case(cargo: list[str], host: str, root_lock: b
         raise RuntimeError("repository Cargo.lock changed during serde_json isolation check")
     print("facade sqlx serde_json isolation: default RawValue marker remains an object", flush=True)
 
+    # Consumer that explicitly opts into sqlx/json: verify sqlx::types::Json is
+    # genuinely available, then verify PgDecisionQuery::bind rejects it with E0277.
+    optin = parent / "sqlx-json-optin-negative"
+    (optin / "src").mkdir(parents=True)
+    optin_deps = [
+        facade_dependency(selected),
+        'serde_json = "1"',
+        'sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "json"] }',
+    ]
+    (optin / "Cargo.toml").write_text(
+        manifest("facade-sqlx-json-optin-consumer", optin_deps, selected))
+    (optin / "Cargo.lock").write_bytes(root_lock)
+    (optin / "src/main.rs").write_text(
+        "fn main() {\n"
+        "    let _wrapper = sqlx::types::Json(serde_json::json!({\"state\": \"ready\"}));\n"
+        "}\n"
+    )
+    optin_drift = source_tuples(run_metadata(cargo, host, optin)) - known
+    if optin_drift:
+        raise RuntimeError(f"sqlx-json-optin-negative dependency drift: {sorted(optin_drift)}")
+    execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], optin)
+    (optin / "src/main.rs").write_text(
+        "fn main() {\n"
+        "    let _ = batter::sqlx::PgDecisionQuery::new(\"SELECT $1\")\n"
+        "        .bind(sqlx::types::Json(serde_json::json!({\"state\": \"ready\"})));\n"
+        "}\n"
+    )
+    outcome = execute_outcome(
+        cargo + ["check", "--locked", "--offline", "--target-dir", str(target)],
+        optin, timeout=600, output_limit=2 * 1024 * 1024,
+    )
+    diagnostics = (outcome.stdout + outcome.stderr).decode(errors="replace")
+    if (outcome.status != 101 or outcome.watchdog or outcome.overflow or outcome.errors
+            or not outcome.reaped or not outcome.output_eof
+            or "error[E0277]" not in diagnostics
+            or "PgDecisionBind" not in diagnostics):
+        render_outcomes(["sqlx-json-wrapper-rejection"], [outcome])
+        raise RuntimeError("sqlx::types::Json opt-in negative control did not fail with E0277 on PgDecisionBind")
+    if (ROOT / "Cargo.lock").read_bytes() != root_lock:
+        raise RuntimeError("repository Cargo.lock changed during sqlx::types::Json negative control")
+    print("facade sqlx opt-in json negative: sqlx::types::Json rejected with E0277", flush=True)
+
 
 def negative_cases() -> list[tuple[tuple[str, ...], str, str]]:
     return [

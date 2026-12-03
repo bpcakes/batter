@@ -6,7 +6,10 @@ use super::private::Sealed;
 use super::*;
 use crate::PgDecisionQuery;
 use serde_json::{Value, json};
-use sqlx::postgres::{PgArgumentBuffer, PgTypeInfo, types::Oid};
+use sqlx::{
+    Arguments,
+    postgres::{PgArgumentBuffer, PgTypeInfo, types::Oid},
+};
 
 fn assert_oid<T: Type<Postgres> + PgHasArrayType>() {
     assert!(T::type_info().oid().is_some());
@@ -93,7 +96,7 @@ fn every_sealed_bind_family_carries_a_static_oid_and_encodes() {
     assert!(<Arc<str> as Type<Postgres>>::type_info().oid().is_some());
     assert!(<Arc<[u8]> as Type<Postgres>>::type_info().oid().is_some());
 
-    let mut args = PgArguments::default();
+    let mut args = EncodedArguments::new();
     true.encode_oid_bound(&mut args).expect("bool");
     7_i16.encode_oid_bound(&mut args).expect("i16");
     8_i32.encode_oid_bound(&mut args).expect("i32");
@@ -163,16 +166,21 @@ fn large_jsonb_document_and_null_forms_encode_with_version_one_framing() {
     );
 
     let mut wire = PgArgumentBuffer::default();
-    let null_flag = Encode::<Postgres>::encode_by_ref(&JsonbValue::new(&large), &mut wire)
-        .expect("large jsonb encodes");
+    let null_flag = Encode::<Postgres>::encode_by_ref(
+        &JsonbValue::new(&large, MAX_BIND_PARAMS_BYTES),
+        &mut wire,
+    )
+    .expect("large jsonb encodes");
     assert!(matches!(null_flag, sqlx::encode::IsNull::No));
     assert_eq!(wire[0], 1, "PostgreSQL binary jsonb version 1 prefix");
     assert_eq!(&wire[1..], expected_json.as_slice());
 
     let mut json_null_wire = PgArgumentBuffer::default();
-    let json_null_flag =
-        Encode::<Postgres>::encode_by_ref(&JsonbValue::new(&Value::Null), &mut json_null_wire)
-            .expect("JSON null encodes");
+    let json_null_flag = Encode::<Postgres>::encode_by_ref(
+        &JsonbValue::new(&Value::Null, MAX_BIND_PARAMS_BYTES),
+        &mut json_null_wire,
+    )
+    .expect("JSON null encodes");
     assert!(matches!(json_null_flag, sqlx::encode::IsNull::No));
     assert_eq!(&*json_null_wire, b"\x01null");
 
@@ -273,8 +281,11 @@ fn iterative_jsonb_encoder_matches_serde_json_and_enforces_exact_nesting_bound()
         "nested": {"a": [1, {"b": "x"}], "c": "y"},
     });
     let mut wire = PgArgumentBuffer::default();
-    let mixed_null = Encode::<Postgres>::encode_by_ref(&JsonbValue::new(&mixed), &mut wire)
-        .expect("mixed encodes");
+    let mixed_null = Encode::<Postgres>::encode_by_ref(
+        &JsonbValue::new(&mixed, MAX_BIND_PARAMS_BYTES),
+        &mut wire,
+    )
+    .expect("mixed encodes");
     assert!(matches!(mixed_null, sqlx::encode::IsNull::No));
     assert_eq!(wire[0], 1);
     assert_eq!(&wire[1..], serde_json::to_vec(&mixed).unwrap().as_slice());
@@ -284,8 +295,11 @@ fn iterative_jsonb_encoder_matches_serde_json_and_enforces_exact_nesting_bound()
         nested_object(MAX_JSONB_CONTAINER_DEPTH),
     ] {
         let mut buf = PgArgumentBuffer::default();
-        let limit_null = Encode::<Postgres>::encode_by_ref(&JsonbValue::new(&at_limit), &mut buf)
-            .expect("127 nested containers must succeed");
+        let limit_null = Encode::<Postgres>::encode_by_ref(
+            &JsonbValue::new(&at_limit, MAX_BIND_PARAMS_BYTES),
+            &mut buf,
+        )
+        .expect("127 nested containers must succeed");
         assert!(matches!(limit_null, sqlx::encode::IsNull::No));
         assert_eq!(&buf[1..], serde_json::to_vec(&at_limit).unwrap().as_slice());
         let decoded: Value =
