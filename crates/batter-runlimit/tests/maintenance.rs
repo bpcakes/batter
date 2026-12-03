@@ -43,7 +43,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
+use tokio::{net::TcpListener, time::Instant};
 
 /// A schema for limiters whose pools never reach a database.
 fn unconnected_schema() -> PostgresSchema {
@@ -88,20 +88,14 @@ async fn closed_pool() -> PgPool {
 /// A pool whose acquisitions hang: the listener accepts and never answers.
 /// SQLx's own acquisition timeout is far longer than any native budget used
 /// here, so only native and periodic deadlines can end an acquisition.
-async fn silent_pool() -> (PgPool, JoinHandle<()>) {
+async fn silent_pool() -> (PgPool, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let accepting = tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((socket, _)) = listener.accept().await {
-            held.push(socket);
-        }
-    });
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(Duration::from_secs(300))
         .connect_lazy_with(local_options(port));
-    (pool, accepting)
+    (pool, listener)
 }
 
 fn native_config(acquire: Duration, operation: Duration) -> PostgresConfig {
@@ -223,7 +217,7 @@ async fn first_success_startup_never_publishes_readiness_for_failing_cleanup() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_timeouts_classify_a_hung_acquisition_before_the_run_deadline() {
-    let (pool, accepting) = silent_pool().await;
+    let (pool, listener) = silent_pool().await;
     let millis = Duration::from_millis(200);
     let mut supervisor = supervisor();
     let limiter = register_in(
@@ -234,6 +228,10 @@ async fn native_timeouts_classify_a_hung_acquisition_before_the_run_deadline() {
     )
     .unwrap();
     let running = supervisor.start();
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("SQLx must contact the silent listener")
+        .unwrap();
     let reader = limiter.maintenance();
     wait_for(reader, |reader| {
         let snapshot = reader.snapshot();
@@ -255,12 +253,11 @@ async fn native_timeouts_classify_a_hung_acquisition_before_the_run_deadline() {
     ));
     // Retained maintenance failures do not make the process report unsuccessful.
     assert!(running.shutdown().await.unwrap().is_success());
-    accepting.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_destroys_an_active_cleanup_before_finalizers_run() {
-    let (pool, accepting) = silent_pool().await;
+    let (pool, listener) = silent_pool().await;
     let long = Duration::from_secs(30);
     let mut supervisor = supervisor();
     let limiter = register_in(
@@ -284,8 +281,10 @@ async fn drain_destroys_an_active_cleanup_before_finalizers_run() {
         })
         .unwrap();
     let running = supervisor.start();
-    let reader = limiter.maintenance();
-    wait_for(reader, |reader| reader.snapshot().invocations == 1).await;
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("SQLx must contact the silent listener")
+        .unwrap();
 
     let started = Instant::now();
     let report = running.shutdown().await.unwrap();
@@ -305,7 +304,6 @@ async fn drain_destroys_an_active_cleanup_before_finalizers_run() {
         "maintenance had not stopped, or the pool was already closed, when finalizers began",
     );
     assert!(pool.is_closed());
-    accepting.abort();
 }
 
 #[tokio::test]
