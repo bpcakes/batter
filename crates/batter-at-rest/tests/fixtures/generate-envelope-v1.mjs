@@ -65,6 +65,21 @@ const wrappingKey = Buffer.from(
     32,
   ),
 );
+const binaryTenantHkdfInfo = Buffer.concat([
+  text("ATRK"),
+  Buffer.from([1, 3]),
+  frame(namespace),
+  frame(text("external-token")),
+]);
+const binaryTenantWrappingKey = Buffer.from(
+  hkdfSync(
+    "sha256",
+    masterKey,
+    text("at-rest:envelope:v1:wrapping-key:salt"),
+    binaryTenantHkdfInfo,
+    32,
+  ),
+);
 const payloadAad = Buffer.concat([text("ATRA"), Buffer.from([1, 1]), frame(context)]);
 const binaryTenantPayloadAad = Buffer.concat([
   text("ATRA"),
@@ -78,7 +93,20 @@ const wrappingAad = Buffer.concat([
   frame(payloadNonce),
   frame(context),
 ]);
+const binaryTenantWrappingAad = Buffer.concat([
+  text("ATRA"),
+  Buffer.from([2, 1]),
+  frame(keyId),
+  frame(payloadNonce),
+  frame(binaryTenantContext),
+]);
 const encryptedDataKey = encrypt(wrappingKey, wrappingNonce, wrappingAad, dataKey);
+const binaryTenantEncryptedDataKey = encrypt(
+  binaryTenantWrappingKey,
+  wrappingNonce,
+  binaryTenantWrappingAad,
+  dataKey,
+);
 const body = encrypt(dataKey, payloadNonce, payloadAad, plaintext);
 const binaryTenantBody = encrypt(dataKey, payloadNonce, binaryTenantPayloadAad, plaintext);
 const wrappedKey = Buffer.concat([
@@ -87,6 +115,13 @@ const wrappedKey = Buffer.concat([
   Buffer.from([wrappingNonce.length]),
   wrappingNonce,
   frame(encryptedDataKey),
+]);
+const binaryTenantWrappedKey = Buffer.concat([
+  Buffer.from([keyId.length]),
+  keyId,
+  Buffer.from([wrappingNonce.length]),
+  wrappingNonce,
+  frame(binaryTenantEncryptedDataKey),
 ]);
 const envelope = Buffer.concat([text("ATRE"), frame(descriptor), frame(wrappedKey)]);
 const bodyLength = Buffer.alloc(4);
@@ -140,6 +175,7 @@ const values = Object.entries({
   sealed_payload: sealedPayload,
   binary_tenant: binaryTenant,
   binary_tenant_context: binaryTenantContext,
+  binary_tenant_wrapped_key: binaryTenantWrappedKey,
   binary_tenant_body: binaryTenantBody,
   mac_key: macKey,
   mac_message: macMessage,

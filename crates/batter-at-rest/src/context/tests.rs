@@ -185,6 +185,10 @@ fn binary_and_nul_binding_components_are_preserved_and_framed() {
 
 #[test]
 fn maximum_length_binary_bindings_encode_all_bytes_without_truncation() {
+    assert_eq!(MAX_BINDING_COMPONENT_BYTES, 128);
+    assert_eq!(MAX_CONTEXT_LABEL_BYTES, 64);
+    assert_eq!(MAX_CONTEXT_BYTES, 512);
+
     let mut max_owner: Vec<u8> = (0..MAX_BINDING_COMPONENT_BYTES)
         .map(|index| if index % 2 == 0 { 0x00 } else { 0xff })
         .collect();

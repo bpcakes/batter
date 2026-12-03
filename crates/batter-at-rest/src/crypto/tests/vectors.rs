@@ -146,12 +146,27 @@ fn deterministic_binary_tenant_body_matches_independent_node_fixture() {
         .unwrap();
     assert!(random.is_exhausted());
     assert_eq!(
+        sealed.envelope().wrapped_key().encode(),
+        fixture["binary_tenant_wrapped_key"],
+        "wrapping AAD tag must authenticate raw non-UTF-8 tenant bytes identically to Node"
+    );
+    assert_eq!(
         sealed.ciphertext(),
         fixture["binary_tenant_body"],
         "payload AAD tag must authenticate raw non-UTF-8 tenant bytes identically to Node"
     );
+    let node_descriptor = ContentDescriptor::decode(&fixture["descriptor"]).unwrap();
+    let node_wrapper =
+        WrappedKey::decode_for(&node_descriptor, &fixture["binary_tenant_wrapped_key"]).unwrap();
+    let node_envelope = Envelope::from_parts(node_descriptor, node_wrapper);
     assert_eq!(
-        original.open(&context, sealed.as_ref()).unwrap().as_slice(),
+        original
+            .open(
+                &context,
+                SealedPayloadRef::new(&node_envelope, &fixture["binary_tenant_body"]).unwrap(),
+            )
+            .unwrap()
+            .as_slice(),
         fixture["plaintext"]
     );
 
@@ -167,9 +182,7 @@ fn deterministic_binary_tenant_body_matches_independent_node_fixture() {
         ],
     )
     .unwrap();
-    let rotated = rotating
-        .rewrap_envelope(&context, sealed.envelope())
-        .unwrap();
+    let rotated = rotating.rewrap_envelope(&context, &node_envelope).unwrap();
     assert_eq!(
         rotating
             .open(

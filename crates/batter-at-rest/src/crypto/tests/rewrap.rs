@@ -300,7 +300,7 @@ fn tenant_token_rewrap_envelope_rotates_and_enforces_context_binding() {
     let wrong_tenant = Context::for_tenant_token(
         "example-service",
         "external-token",
-        b"\x00\xffaccount-43\x80",
+        b"\x00\xfeaccount-42\x80",
         "token-v1",
     )
     .unwrap();
