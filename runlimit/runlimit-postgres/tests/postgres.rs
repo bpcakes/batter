@@ -30,9 +30,7 @@ use runlimit_postgres::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, PgPool, migrate::Migrate, postgres::PgPoolOptions};
-use support::{
-    IsolatedSchema, TEST_DATABASE_URL, admin_pool, capacity_shard_for, key_in_capacity_shard,
-};
+use support::{IsolatedSchema, admin_pool, capacity_shard_for, key_in_capacity_shard};
 use tokio::{sync::Barrier, time::sleep};
 
 const CLEANUP_SQL: &str = include_str!("../src/cleanup_expired_by_key.sql");
@@ -2241,8 +2239,7 @@ async fn opposite_order_batches_across_pools_do_not_deadlock_or_over_admit() {
     const ROUNDS: u64 = 8;
 
     let first_pool = test_pool(4).await;
-    let database_url =
-        std::env::var(TEST_DATABASE_URL).expect("test URL remains available during test");
+    let database_url = support::database_url();
     let second_pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&database_url)
@@ -2337,8 +2334,7 @@ async fn opposite_order_batches_across_pools_do_not_deadlock_or_over_admit() {
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn concurrent_pools_never_over_admit() {
     let first_pool = test_pool(24).await;
-    let database_url =
-        std::env::var(TEST_DATABASE_URL).expect("test URL remains available during test");
+    let database_url = support::database_url();
     let second_pool = PgPoolOptions::new()
         .max_connections(24)
         .connect(&database_url)

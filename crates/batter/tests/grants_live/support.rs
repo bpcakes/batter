@@ -131,6 +131,10 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn create() -> Result<Self> {
+        require!(
+            std::env::var_os("PGHOSTADDR").is_none(),
+            "unset PGHOSTADDR before running live PostgreSQL suites",
+        )?;
         let url = std::env::var("BATTER_SQLX_ADMIN_URL").map_err(|_| {
             fail("the grant-composition suite requires BATTER_SQLX_ADMIN_URL, a PostgreSQL superuser connection to a dedicated disposable PostgreSQL 18 cluster")
         })?;

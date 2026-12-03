@@ -13,6 +13,14 @@ from runledger_source import copy_source, run
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATION_PACKAGES = ("runledger-postgres", "runledger-test-support")
 CACHE_PACKAGES = ("runledger-postgres", "runledger-runtime")
+# Cargo CLI `--config` overrides table-form `[env] PGHOSTADDR` entries from
+# user/project Cargo config to `""` (which SQLx 0.9.1 ignores as `None`) and
+# fails closed on short-form `[env] PGHOSTADDR = "..."` before invoking rustc.
+CARGO_DISABLE_PGHOSTADDR_ARGS = (
+    "--config", 'env.PGHOSTADDR.value=""',
+    "--config", "env.PGHOSTADDR.force=true",
+    "--config", "env.PGHOSTADDR.relative=false",
+)
 
 
 def migrations_current(output):
@@ -58,12 +66,14 @@ def query(root, database, sql, purpose):
 
 def refresh(root):
     root = Path(root).resolve()
+    if "PGHOSTADDR" in os.environ:
+        raise ValueError("unset PGHOSTADDR before running SQLx metadata refresh")
     database = os.environ.get("DATABASE_URL")
     if not database:
         raise ValueError("DATABASE_URL must identify an already migrated PostgreSQL 18 database")
     cli_version = run(["cargo", "sqlx", "--version"], root).split()
-    if not cli_version or cli_version[-1] != "0.9.0":
-        raise ValueError("SQLx CLI 0.9.0 is required to match the workspace dependency")
+    if not cli_version or cli_version[-1] != "0.9.1":
+        raise ValueError("SQLx CLI 0.9.1 is required to match the workspace dependency")
     version = query(root, database, "SELECT current_setting('server_version_num')", "version")
     if not re.fullmatch(r"18\d{4}", version):
         raise ValueError("SQLx metadata refresh requires PostgreSQL 18")
@@ -88,7 +98,8 @@ def refresh(root):
         for package in MIGRATION_PACKAGES:
             sync_files(native / "migrations", native / package / "migrations", ".sql")
         run(["env", "CARGO_TARGET_DIR=" + str(target), "cargo", "sqlx", "prepare",
-             "--workspace", "--no-dotenv", "--", "-p", "runledger-postgres", "-p", "runledger-runtime",
+             "--workspace", "--no-dotenv", "--", *CARGO_DISABLE_PGHOSTADDR_ARGS,
+             "-p", "runledger-postgres", "-p", "runledger-runtime",
              "--all-targets", "--all-features", "--locked"], candidate)
         generated = candidate / ".sqlx"
         for destination in (native / ".sqlx", *(native / p / ".sqlx" for p in CACHE_PACKAGES)):

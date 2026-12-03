@@ -72,6 +72,7 @@ fn maintenance(interval: Duration, startup: PeriodicStartup) -> ExpiryMaintenanc
 fn local_options(port: u16) -> PgConnectOptions {
     PgConnectOptions::new_without_pgpass()
         .host("127.0.0.1")
+        .hostaddr(std::net::Ipv4Addr::LOCALHOST)
         .port(port)
         .username("maintenance")
         .database("maintenance")

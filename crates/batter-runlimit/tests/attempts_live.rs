@@ -35,6 +35,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(case: &str, lease_ms: u64) -> Self {
+        assert!(
+            std::env::var_os("PGHOSTADDR").is_none(),
+            "unset PGHOSTADDR before running batter-runlimit live tests"
+        );
         let url = std::env::var("DATABASE_URL").expect("explicit live suite requires DATABASE_URL");
         let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
         let login = options.get_username();

@@ -2,7 +2,7 @@
 //! `jsonb[]` (`OID 3807`) parameter bindings for [`serde_json::Value`].
 //!
 //! Avoids four upstream hazards:
-//! 1. `sqlx-postgres` 0.9.0's `Json<T>` registers `patch_with` callbacks whose
+//! 1. `sqlx-postgres` 0.9.1's `Json<T>` registers `patch_with` callbacks whose
 //!    `apply_patches` indexes `&parameters[arg_index]` unchecked; writing binary
 //!    version-1 `jsonb` directly avoids `patch_with`.
 //! 2. `sqlx/json` enables `serde_json/raw_value` globally; declaring OIDs

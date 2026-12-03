@@ -318,7 +318,7 @@ async fn jsonb_parameters_null_arrays_and_large_documents_dispatch_once_without_
 }
 
 #[tokio::test]
-async fn jsonb_stale_plan_errors_dispatch_once_and_retire() {
+async fn jsonb_stale_plan_execute_errors_dispatch_once_and_retire() {
     use crate::{
         End, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionQuery,
         frontend::{Argument, Format},
@@ -345,7 +345,8 @@ async fn jsonb_stale_plan_errors_dispatch_once_and_retire() {
         (StalePlan::ChangedResultType, "0A000"),
         (StalePlan::MissingStatement, "26000"),
     ] {
-        let peer = Peer::start(Script::StalePlan(reason)).await;
+        // Execute-phase error after BindComplete must never resend.
+        let peer = Peer::start(Script::StalePlanExecute(reason)).await;
         let database = peer.database();
         let owner = OperationOwner::new(OBSERVE).unwrap();
         let outcome = read(&database, owner.context())
@@ -370,7 +371,81 @@ async fn jsonb_stale_plan_errors_dispatch_once_and_retire() {
             two_args.clone(),
         );
         let Err(PgDecisionError::Statement(failure)) = outcome else {
-            panic!("expected first Bind failure, got {outcome:?}");
+            panic!("expected Execute-phase failure, got {outcome:?}");
+        };
+        assert_eq!(
+            failure
+                .native()
+                .as_database_error()
+                .unwrap()
+                .code()
+                .as_deref(),
+            Some(expected_code)
+        );
+        database.pool().close().await;
+    }
+}
+
+#[tokio::test]
+async fn jsonb_stale_plan_bind_reprepares_at_most_once_and_retires() {
+    use crate::{
+        End, Frontend, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionQuery,
+        frontend::{Argument, Format},
+        peer::{StaleBindFailures, StalePlan},
+        read,
+    };
+    use serde_json::{Value, json};
+
+    const JSONB_DECIDE: &str = "SELECT decide_authority($1, $2)";
+    let acquisition = baseline_acquisition().await;
+    let gate = json!({"gate": "open"});
+    let two_args = vec![
+        Argument {
+            format: Format::Binary,
+            value: Some(jsonb_wire(&gate)),
+        },
+        Argument {
+            format: Format::Binary,
+            value: None,
+        },
+    ];
+
+    for (reason, expected_code) in [
+        (StalePlan::ChangedResultType, "0A000"),
+        (StalePlan::MissingStatement, "26000"),
+    ] {
+        let peer = Peer::start(Script::StalePlanBind(reason, StaleBindFailures::Always)).await;
+        let database = peer.database();
+        let owner = OperationOwner::new(OBSERVE).unwrap();
+        let outcome = read(&database, owner.context())
+            .fetch_one(
+                PgDecisionQuery::scalar::<i64>(JSONB_DECIDE)
+                    .bind(&gate)
+                    .bind(None::<Value>),
+            )
+            .await;
+        let transcript = peer.ended(0).await;
+        assert_eq!(transcript.end, End::BoundaryEof);
+        assert_eq!(database.pool().size(), 0);
+        assert_eq!(peer.accepted(), 1);
+        let single_attempt = [
+            Frontend::NamedParse(JSONB_DECIDE.into()),
+            Frontend::Describe,
+            Frontend::Sync,
+            Frontend::Bind(two_args.clone()),
+            Frontend::Execute,
+            Frontend::Close,
+            Frontend::Sync,
+        ];
+        let mut expected = acquisition.clone();
+        expected.extend(single_attempt.clone());
+        if matches!(reason, StalePlan::ChangedResultType) {
+            expected.extend([Frontend::Close, Frontend::Sync]);
+        }
+        expected.extend(single_attempt);
+        assert_eq!(transcript.messages, expected);
+        let Err(PgDecisionError::Statement(failure)) = outcome else {
+            panic!("expected second Bind failure without further retry, got {outcome:?}");
         };
         assert_eq!(
             failure

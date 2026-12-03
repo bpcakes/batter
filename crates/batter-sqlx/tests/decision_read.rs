@@ -28,6 +28,8 @@ mod observation;
 mod peer;
 #[path = "decision_read/protocol.rs"]
 mod protocol;
+#[path = "decision_read/stale_plan.rs"]
+mod stale_plan;
 #[path = "decision_read/statement.rs"]
 mod statement;
 
