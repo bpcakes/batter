@@ -89,14 +89,15 @@ impl StopClock for ManualClock {
         self.0.borrow().1
     }
 
-    fn deadline_instant(deadline: Self::Deadline) -> Instant {
-        deadline
+    fn deadline_instant(deadline: &Self::Deadline) -> Option<Instant> {
+        Some(*deadline)
     }
 
     fn abort_deadline_changed(
         &self,
-        known: Self::Deadline,
+        known: &Self::Deadline,
     ) -> impl Future<Output = Self::Deadline> + Send {
+        let known = *known;
         let mut state = self.0.subscribe();
         async move {
             let moved = state

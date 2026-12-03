@@ -5,8 +5,7 @@
 //! business rejection remains a typed successful task value and cannot be
 //! propagated into a drain with `?`. No automatic restart is provided.
 
-use crate::lifecycle::state::PeriodicRole;
-use crate::lifecycle::state::Supervision;
+use crate::lifecycle::state::{PeriodicRole, Supervision};
 
 mod caller_owned;
 mod capability;
@@ -52,8 +51,8 @@ pub use managed::{
     ManagedOutcome, ManagedRecord, ManagedSettlement, ManagedShutdownBudget, SettlementEvidence,
 };
 pub use outcome::{
-    CleanedUpAfterEarlierInterruptions, CleanupSkippedAfterEarlierInterruptions, ShutdownOutcome,
-    classify_shutdown,
+    CleanedUpAfterEarlierInterruptions, CleanupSkippedAfterEarlierInterruptions, FailedShutdown,
+    ShutdownOutcome, classify_shutdown,
 };
 pub use report::ShutdownReport;
 pub(crate) use unix::install_reserved_signals;

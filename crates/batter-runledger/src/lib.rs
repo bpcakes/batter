@@ -193,15 +193,45 @@ pub mod native {
     pub use runledger_test_support as test_support;
 }
 
-/// Original native shutdown evidence. The process report retains this concrete
-/// type under `managed[*].outcome.settlement`; use `downcast_ref::<NativeReport>()`
-/// for explicit inspection. Default formatting uses native redacted diagnostics.
+/// Original native shutdown evidence from a single Runledger worker.
+///
+/// The process report retains this concrete type under
+/// `managed[*].outcome.settlement`; use `downcast_ref::<NativeReport>()` for
+/// explicit diagnostic inspection of native loop and callback evidence. Default
+/// formatting uses native redacted diagnostics.
+///
+/// This value is an **unreconciled per-component diagnostic snapshot**, never
+/// process-level cleanup authority: a peer managed component can reveal an
+/// earlier process stop clock after this worker settled, causing
+/// [`batter_core::lifecycle::SettlementEvidence::disposition`] to downgrade to
+/// [`ManagedDisposition::Unsettled`] while the downcast `NativeReport` keeps
+/// its original [`RuntimeSettlement`]. Always read process cleanup authority
+/// from [`batter_core::lifecycle::ShutdownOutcome`] or
+/// [`batter_core::lifecycle::SettlementEvidence::disposition`], not from this
+/// type.
+///
+/// Migration: `NativeReport::is_success`, `NativeReport::allows_dependency_cleanup`,
+/// and `NativeReport::disposition` were removed so callers cannot act on
+/// unreconciled native snapshots; match [`batter_core::lifecycle::ShutdownOutcome`]
+/// or [`batter_core::lifecycle::SettlementEvidence::disposition`] for cleanup
+/// decisions, and downcast `NativeReport` only for diagnostics via
+/// [`Self::native`] or [`Self::settlement`].
+///
 /// The classification is owned and cannot be forged or relabeled by consumers:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// # fn forge(settlement: runledger_runtime::RuntimeSettlement) {
 /// let report = batter_runledger::NativeReport { settlement };
 /// # }
+/// ```
+///
+/// Inherent cleanup-disposition queries are intentionally absent on the
+/// diagnostic snapshot:
+///
+/// ```compile_fail,E0599
+/// fn stale_cleanup_check(report: &batter_runledger::NativeReport) {
+///     let _ = report.disposition();
+/// }
 /// ```
 #[derive(Debug)]
 pub struct NativeReport {
@@ -214,18 +244,15 @@ impl NativeReport {
         self.settlement.report()
     }
 
-    /// Borrow the unforgeable native settlement without extracting its authority.
+    /// Borrow the unforgeable native settlement for diagnostics without
+    /// treating it as reconciled process cleanup authority.
     pub fn settlement(&self) -> &RuntimeSettlement {
         &self.settlement
     }
+}
 
-    /// Exhaustive managed termination and cleanup disposition derived solely
-    /// from [`Self::settlement`] without rescanning the report's task lists.
-    ///
-    /// Migration: replace `NativeReport::is_success` and
-    /// `NativeReport::allows_dependency_cleanup` with a match on `report.disposition()`.
-    #[must_use]
-    pub fn disposition(&self) -> ManagedDisposition {
+impl ManagedSettlement for NativeReport {
+    fn disposition(&self) -> ManagedDisposition {
         let report = self.settlement.report();
         let latest_prior_interruption_at = report.latest_prior_callback_interruption_at();
         match &self.settlement {
@@ -269,12 +296,6 @@ impl NativeReport {
                 }
             }
         }
-    }
-}
-
-impl ManagedSettlement for NativeReport {
-    fn disposition(&self) -> ManagedDisposition {
-        NativeReport::disposition(self)
     }
 }
 

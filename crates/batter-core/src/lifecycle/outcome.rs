@@ -5,7 +5,7 @@ use super::{
     DriverOutcome, RunningSupervisor, SharedShutdownReport, ShutdownFailure, ShutdownSuccess,
     SupervisorObserver, UnapprovedSupervisor, report::ReportClassification,
 };
-use std::num::NonZeroU64;
+use std::{fmt, num::NonZeroU64};
 
 /// Evidence that shutdown settled cooperatively after earlier callback
 /// interruptions and all registered finalizers succeeded under an explicit
@@ -93,6 +93,78 @@ impl CleanupSkippedAfterEarlierInterruptions {
     }
 }
 
+/// Evidence that shutdown failed rather than settling cleanly or solely with
+/// earlier callback interruptions.
+///
+/// Only library classification of a completed report or coordinator error can
+/// construct this value. Formatting delegates to [`ShutdownFailure`], omitting
+/// native task, cleanup and panic contents while preserving coordinator source
+/// chains via [`std::error::Error::source`].
+///
+/// Migration: [`ShutdownOutcome::Failed`] now wraps [`FailedShutdown`] instead
+/// of [`ShutdownFailure`] directly so an unclassified [`ShutdownFailure`] from
+/// `wait_checked()` cannot be relabeled as [`ShutdownOutcome::Failed`]; call
+/// [`Self::failure`] or [`Self::into_failure`] to inspect the underlying
+/// [`ShutdownFailure`], or [`Self::report`] for the completed report when
+/// present.
+///
+/// ```compile_fail,E0451
+/// use batter_core::lifecycle::{FailedShutdown, ShutdownFailure};
+/// fn forge(failure: ShutdownFailure) -> FailedShutdown {
+///     FailedShutdown { failure }
+/// }
+/// ```
+#[derive(Clone)]
+pub struct FailedShutdown {
+    failure: ShutdownFailure,
+}
+
+impl FailedShutdown {
+    /// Borrow the underlying shutdown failure.
+    #[must_use]
+    pub fn failure(&self) -> &ShutdownFailure {
+        &self.failure
+    }
+
+    /// Consume this classified failure witness into its [`ShutdownFailure`].
+    pub fn into_failure(self) -> ShutdownFailure {
+        self.failure
+    }
+
+    /// Borrow the completed report when the coordinator produced one.
+    #[must_use]
+    pub fn report(&self) -> Option<&SharedShutdownReport> {
+        match &self.failure {
+            ShutdownFailure::Report(report) => Some(report),
+            ShutdownFailure::Coordinator(_) => None,
+        }
+    }
+}
+
+impl From<FailedShutdown> for ShutdownFailure {
+    fn from(failed: FailedShutdown) -> Self {
+        failed.failure
+    }
+}
+
+impl fmt::Display for FailedShutdown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.failure, f)
+    }
+}
+
+impl fmt::Debug for FailedShutdown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.failure, f)
+    }
+}
+
+impl std::error::Error for FailedShutdown {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.failure)
+    }
+}
+
 /// Exhaustive process shutdown classification, separating a clean stop after
 /// earlier callback interruptions from shutdown failures.
 ///
@@ -112,6 +184,16 @@ impl CleanupSkippedAfterEarlierInterruptions {
 ///     }
 /// }
 /// ```
+///
+/// An unclassified [`ShutdownFailure`] from `wait_checked()` cannot construct
+/// [`ShutdownOutcome::Failed`] directly; classify it with [`Self::from_checked`]:
+///
+/// ```compile_fail,E0308
+/// use batter_core::lifecycle::{ShutdownFailure, ShutdownOutcome};
+/// fn forge_failed(failure: ShutdownFailure) -> ShutdownOutcome {
+///     ShutdownOutcome::Failed(failure)
+/// }
+/// ```
 #[derive(Debug, Clone)]
 #[must_use = "match the shutdown outcome to handle failures and skipped cleanup"]
 pub enum ShutdownOutcome {
@@ -124,7 +206,11 @@ pub enum ShutdownOutcome {
     /// skipped solely because callbacks were interrupted before shutdown began.
     CleanupSkippedAfterEarlierInterruptions(CleanupSkippedAfterEarlierInterruptions),
     /// A task, managed component, finalizer, or coordinator failed.
-    Failed(ShutdownFailure),
+    ///
+    /// Migration: wraps [`FailedShutdown`] instead of [`ShutdownFailure`]
+    /// directly; call [`FailedShutdown::failure`], [`FailedShutdown::into_failure`],
+    /// or [`FailedShutdown::report`].
+    Failed(FailedShutdown),
 }
 
 impl ShutdownOutcome {
@@ -134,9 +220,9 @@ impl ShutdownOutcome {
         match outcome {
             Ok(success) => Self::Clean(success),
             Err(ShutdownFailure::Report(report)) => report.classify(),
-            Err(ShutdownFailure::Coordinator(error)) => {
-                Self::Failed(ShutdownFailure::Coordinator(error))
-            }
+            Err(ShutdownFailure::Coordinator(error)) => Self::Failed(FailedShutdown {
+                failure: ShutdownFailure::Coordinator(error),
+            }),
         }
     }
 
@@ -147,8 +233,7 @@ impl ShutdownOutcome {
             Self::Clean(success) => Some(success.report()),
             Self::CleanedUpAfterEarlierInterruptions(settled) => Some(settled.report()),
             Self::CleanupSkippedAfterEarlierInterruptions(skipped) => Some(skipped.report()),
-            Self::Failed(ShutdownFailure::Report(report)) => Some(report),
-            Self::Failed(ShutdownFailure::Coordinator(_)) => None,
+            Self::Failed(failed) => failed.report(),
         }
     }
 }
@@ -163,7 +248,9 @@ impl From<Result<ShutdownSuccess, ShutdownFailure>> for ShutdownOutcome {
 pub fn classify_shutdown(outcome: DriverOutcome) -> ShutdownOutcome {
     match outcome {
         Ok(report) => report.classify(),
-        Err(error) => ShutdownOutcome::Failed(ShutdownFailure::Coordinator(error)),
+        Err(error) => ShutdownOutcome::Failed(FailedShutdown {
+            failure: ShutdownFailure::Coordinator(error),
+        }),
     }
 }
 
@@ -190,9 +277,9 @@ impl SharedShutdownReport {
                     },
                 )
             }
-            ReportClassification::Failed => {
-                ShutdownOutcome::Failed(ShutdownFailure::Report(report))
-            }
+            ReportClassification::Failed => ShutdownOutcome::Failed(FailedShutdown {
+                failure: ShutdownFailure::Report(report),
+            }),
         }
     }
 }

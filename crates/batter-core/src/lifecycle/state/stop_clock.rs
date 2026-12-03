@@ -13,6 +13,8 @@ pub(crate) enum DeadlineEpoch {
 
 /// Both drain and forced cancellation retain the same stop window. Tightening
 /// that window never moves the instant at which cancellation actually began.
+/// Forced cancellation retains its [`ClockSample`] so an uncertain lower bound
+/// closes admission without publishing a fabricated cancellation timestamp.
 #[derive(Clone, Copy, Default)]
 pub(super) enum StopClock {
     #[default]
@@ -20,7 +22,7 @@ pub(super) enum StopClock {
     Draining(StopWindow),
     Forced {
         window: StopWindow,
-        cancelled: Instant,
+        cancelled: ClockSample,
     },
 }
 
@@ -78,10 +80,22 @@ impl StopClock {
         self.window().map(StopWindow::started)
     }
 
+    pub(super) fn is_forced(self) -> bool {
+        matches!(self, Self::Forced { .. })
+    }
+
     pub(super) fn cancelled(self) -> Option<Instant> {
         match self {
-            Self::NotStopping | Self::Draining(_) => None,
-            Self::Forced { cancelled, .. } => Some(cancelled),
+            Self::Forced {
+                cancelled: ClockSample::Current(at),
+                ..
+            } => Some(at),
+            Self::NotStopping
+            | Self::Draining(_)
+            | Self::Forced {
+                cancelled: ClockSample::LowerBound(_),
+                ..
+            } => None,
         }
     }
 
@@ -89,7 +103,7 @@ impl StopClock {
         if !matches!(self, Self::Forced { .. }) {
             *self = Self::Forced {
                 window: self.window().unwrap_or_else(|| StopWindow::new(now)),
-                cancelled: now.lower_bound(),
+                cancelled: now,
             };
         }
     }
@@ -166,12 +180,21 @@ impl StopClock {
                 .unwrap_or(StopWindow::PrelaunchBudgetLost(now)),
             StopWindow::PrelaunchBudgetLost(_) => StopWindow::PrelaunchBudgetLost(now),
         };
-        *self = match self.cancelled() {
-            None => Self::Draining(window),
-            Some(cancelled) => Self::Forced {
-                window,
-                cancelled: translate(cancelled).unwrap_or(now),
-            },
+        *self = match *self {
+            Self::NotStopping => return,
+            Self::Draining(_) => Self::Draining(window),
+            Self::Forced { cancelled, .. } => {
+                let rebound = match cancelled {
+                    ClockSample::Current(at) => {
+                        ClockSample::LowerBound(translate(at).unwrap_or(now))
+                    }
+                    ClockSample::LowerBound(_) => ClockSample::LowerBound(now),
+                };
+                Self::Forced {
+                    window,
+                    cancelled: rebound,
+                }
+            }
         };
     }
 }

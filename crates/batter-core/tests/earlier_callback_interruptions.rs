@@ -240,9 +240,11 @@ async fn drain_during_managed_initialization_fails_despite_historical_interrupti
         .unwrap();
     let running = supervisor.start();
     started.await.unwrap();
-    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
-    else {
+    let ShutdownOutcome::Failed(failed) = running.shutdown_outcome().await else {
         panic!("drain during managed initialization must produce Failed");
+    };
+    let ShutdownFailure::Report(report) = failed.into_failure() else {
+        panic!("drain during managed initialization must carry a report");
     };
     let managed = &report.managed[0].outcome;
     assert!(matches!(
@@ -391,10 +393,10 @@ async fn conservative_earlier_interruptions_keep_periodic_support_running_until_
 
     let running = startup.start().finish().await.unwrap();
     status.wait_ready().await.unwrap();
-    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
-    else {
+    let ShutdownOutcome::Failed(failed) = running.shutdown_outcome().await else {
         panic!("active SupportThroughDrain under conservative skip must escalate and fail");
     };
+    let report = failed.report().expect("report failure");
     assert!(report.forced_cancellation);
     assert!(!closed.load(Ordering::SeqCst));
     assert_eq!(report.cleanup.skipped.len(), 1);
@@ -550,10 +552,10 @@ async fn assert_peer_stop_clock_reclassifies(
         .unwrap();
     entering.await.unwrap();
 
-    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
-    else {
+    let ShutdownOutcome::Failed(failed) = running.shutdown_outcome().await else {
         panic!("interruption overlapping tightened process clock must fail shutdown");
     };
+    let report = failed.report().expect("report failure");
     assert!(
         receipt.wait().await.unwrap(),
         "descendant admission must close when a peer stop clock downgrades a settled component"
@@ -569,7 +571,7 @@ async fn assert_peer_stop_clock_reclassifies(
         !report.forced_cancellation,
         "the admitted parent completed during drain"
     );
-    assert_unsettled_peer_report(&report);
+    assert_unsettled_peer_report(report);
 }
 
 fn assert_unsettled_peer_report(report: &batter_core::lifecycle::ShutdownReport) {
@@ -634,10 +636,10 @@ async fn failed_cleanup_or_sibling_failure_after_earlier_interruptions_remains_f
         .unwrap();
     let running = failing_cleanup.start();
     running.status().wait_ready().await.unwrap();
-    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = running.shutdown_outcome().await
-    else {
+    let ShutdownOutcome::Failed(failed) = running.shutdown_outcome().await else {
         panic!("failed finalizer must classify as ShutdownOutcome::Failed");
     };
+    let report = failed.report().expect("report failure");
     assert_eq!(report.cleanup.records[0].outcome, CleanupOutcome::Failed);
 
     // 2. Sibling direct component fails while managed component has skipped policy -> Failed.
@@ -707,12 +709,10 @@ async fn forced_cancellation_excludes_earlier_interruption_witnesses() {
             .unwrap();
         let running = supervisor.start();
         running.status().wait_ready().await.unwrap();
-        let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) =
-            running.shutdown_outcome().await
-        else {
+        let ShutdownOutcome::Failed(failed) = running.shutdown_outcome().await else {
             panic!("forced cancellation must never mint an earlier-interruption witness");
         };
-        assert!(report.forced_cancellation);
+        assert!(failed.report().expect("report failure").forced_cancellation);
     }
 }
 

@@ -86,15 +86,10 @@ async fn native_local_initialization_requires_no_database_or_durable_witness() {
     running.status().wait_ready().await.unwrap();
     let report = running.shutdown().await.unwrap();
     assert!(report.is_success(), "{report}");
-    let native = report.managed[0]
-        .outcome
-        .settlement
-        .as_ref()
-        .unwrap()
-        .downcast_ref::<NativeReport>()
-        .unwrap();
+    let evidence = report.managed[0].outcome.settlement.as_ref().unwrap();
+    let native = evidence.downcast_ref::<NativeReport>().unwrap();
     assert_eq!(native.native().loops().len(), 2);
-    assert!(native.disposition().allows_dependency_cleanup());
+    assert!(evidence.disposition().allows_dependency_cleanup());
 }
 
 #[tokio::test(start_paused = true)]
@@ -131,15 +126,10 @@ async fn protected_startup_owns_native_local_initialization_and_settlement() {
     running.status().wait_ready().await.unwrap();
     let report = running.shutdown().await.unwrap();
     assert!(report.is_success(), "{report}");
-    let native = report.managed[0]
-        .outcome
-        .settlement
-        .as_ref()
-        .unwrap()
-        .downcast_ref::<NativeReport>()
-        .unwrap();
+    let evidence = report.managed[0].outcome.settlement.as_ref().unwrap();
+    let native = evidence.downcast_ref::<NativeReport>().unwrap();
     assert_eq!(native.native().loops().len(), 2);
-    assert!(native.disposition().allows_dependency_cleanup());
+    assert!(evidence.disposition().allows_dependency_cleanup());
 }
 
 #[tokio::test(start_paused = true)]
@@ -303,14 +293,13 @@ async fn assumed_owned_callbacks_registration_stays_inert_validated_and_clean_wi
     assert!(lazy_pool.is_closed());
     assert_eq!(success.report().cleanup.records.len(), 1);
     assert_eq!(success.report().cleanup.records[0].name, "postgres.pool");
-    let native = success.report().managed[0]
+    let evidence = success.report().managed[0]
         .outcome
         .settlement
         .as_ref()
-        .unwrap()
-        .downcast_ref::<NativeReport>()
         .unwrap();
-    assert_eq!(native.disposition(), ManagedDisposition::Clean);
+    assert_eq!(evidence.disposition(), ManagedDisposition::Clean);
+    let native = evidence.downcast_ref::<NativeReport>().unwrap();
     assert_eq!(
         <NativeReport as ManagedSettlement>::disposition(native),
         ManagedDisposition::Clean

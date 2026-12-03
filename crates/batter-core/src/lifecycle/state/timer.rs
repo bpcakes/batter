@@ -6,7 +6,7 @@ use tokio::{
 /// A lower bound can shorten an allowance or establish expiry. Only a current
 /// sample can prove that a deadline is still in the future.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ClockSample {
+pub(crate) enum ClockSample {
     Current(Instant),
     LowerBound(Instant),
 }
@@ -40,13 +40,13 @@ impl ClockSample {
 
 /// Multithread Tokio runtimes and off-runtime requests use the system clock.
 #[derive(Clone)]
-pub(super) enum DriverClock {
+pub(crate) enum DriverClock {
     System,
     Adjustable { handle: Handle, captured: Instant },
 }
 
 impl DriverClock {
-    pub(super) fn capture() -> Self {
+    pub(crate) fn capture() -> Self {
         match Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::CurrentThread => {
                 Self::Adjustable {
@@ -58,7 +58,7 @@ impl DriverClock {
         }
     }
 
-    pub(super) fn shares_domain(&self, other: &Self) -> bool {
+    pub(crate) fn shares_domain(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::System, Self::System) => true,
             (Self::Adjustable { handle: a, .. }, Self::Adjustable { handle: b, .. }) => {
@@ -68,7 +68,7 @@ impl DriverClock {
         }
     }
 
-    pub(super) fn sample(&self) -> ClockSample {
+    pub(crate) fn sample(&self) -> ClockSample {
         let Self::Adjustable { handle, captured } = self else {
             return ClockSample::Current(std::time::Instant::now().into());
         };

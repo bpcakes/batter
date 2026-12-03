@@ -11,7 +11,7 @@
 
 use batter_core::{
     cleanup::{CleanupBudget, CleanupOutcome, SkipReason},
-    lifecycle::{ShutdownBudget, ShutdownFailure, ShutdownHandle, ShutdownOutcome, Supervisor},
+    lifecycle::{ShutdownBudget, ShutdownHandle, ShutdownOutcome, Supervisor},
     operation::OperationOwner,
     periodic::{PeriodicPolicy, PeriodicShutdown, PeriodicStartup, register_periodic_in},
     startup::{ApplicationError, Startup},
@@ -380,9 +380,10 @@ async fn assert_assumed_cleaned(outcome: ShutdownOutcome, pool: &sqlx::PgPool) {
 }
 
 async fn assert_stop_time_callback_skipped(outcome: ShutdownOutcome, pool: &sqlx::PgPool) {
-    let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) = outcome else {
+    let ShutdownOutcome::Failed(failed) = outcome else {
         panic!("callback interrupted during stop must classify as Failed: {outcome:?}");
     };
+    let report = failed.report().expect("report failure");
     assert!(
         !pool.is_closed(),
         "stop-time callback interruption must skip pool close"
@@ -530,13 +531,12 @@ async fn conservative_register_in_with_active_periodic_support_escalates_and_fai
             .await
             .unwrap();
 
-        let ShutdownOutcome::Failed(ShutdownFailure::Report(report)) =
-            running.shutdown_outcome().await
-        else {
+        let ShutdownOutcome::Failed(failed) = running.shutdown_outcome().await else {
             panic!(
                 "active SupportThroughDrain under conservative register_in must escalate and fail"
             );
         };
+        let report = failed.report().expect("report failure");
         assert!(report.forced_cancellation);
         assert!(!pool.is_closed());
         assert_eq!(report.cleanup.skipped.len(), 1);

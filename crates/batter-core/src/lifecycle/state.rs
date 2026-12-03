@@ -23,7 +23,8 @@ pub(super) use stop_clock::DeadlineEpoch;
 use stop_clock::{StopClock, StopWindow};
 
 mod timer;
-use timer::{ClockSample, DriverClock, DriverState};
+use timer::DriverState;
+pub(super) use timer::{ClockSample, DriverClock};
 
 pub(super) struct Shared {
     admission: Mutex<AdmissionState>,
@@ -153,16 +154,18 @@ impl Shared {
         }
     }
 
-    /// The stop time plus the recorded allowance, paired with its clock-domain
-    /// epoch. On a fixed clock a tightened stop moves it earlier, never later;
-    /// a launch-time clock transfer advances the epoch.
-    pub(super) fn abort_deadline(&self) -> Option<AbortDeadline> {
+    /// The stop time plus the recorded allowance, bound to this coordinator,
+    /// its active clock domain, and its clock-domain epoch.
+    pub(super) fn abort_deadline(self: &Arc<Self>) -> Option<AbortDeadline> {
         let state = self.lock();
         let Supervision::Driven(allowance) = state.supervision else {
             return None;
         };
         let window = state.stop_clock.window()?;
+        let clock = state.driver.clock()?.clone();
         Some(AbortDeadline::new(
+            self.clone(),
+            clock,
             window.deadline(allowance)?,
             window.epoch(),
         ))
@@ -328,8 +331,22 @@ impl Shared {
         }
     }
 
+    pub(super) fn is_forced_cancelled(&self) -> bool {
+        self.lock().stop_clock.is_forced()
+    }
+
+    #[cfg(test)]
     pub(super) fn cancelled_at(&self) -> Option<Instant> {
         self.lock().stop_clock.cancelled()
+    }
+
+    pub(super) fn cancelled_at_on_current_clock(&self) -> Option<Instant> {
+        let state = self.lock();
+        let clock = state.driver.clock()?;
+        if !clock.shares_domain(&DriverClock::capture()) {
+            return None;
+        }
+        state.stop_clock.cancelled()
     }
 
     /// Wait until the driver-bound stop clock moves earlier than `known`.
@@ -348,13 +365,20 @@ impl Shared {
 
     /// Wait until [`Self::abort_deadline`] moves earlier on the same clock
     /// domain or rebinds onto the owning driver's clock domain.
-    pub(super) async fn abort_deadline_changed(&self, known: AbortDeadline) -> AbortDeadline {
+    pub(super) async fn abort_deadline_changed(
+        self: &Arc<Self>,
+        known: &AbortDeadline,
+    ) -> AbortDeadline {
+        debug_assert!(
+            known.belongs_to(self),
+            "abort deadline must belong to the waited coordinator"
+        );
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if let Some(current) = self.abort_deadline()
-                && (current.epoch() != known.epoch() || current.instant() < known.instant())
+                && (current.epoch() != known.epoch() || current.raw_instant() < known.raw_instant())
             {
                 return current;
             }
@@ -365,7 +389,7 @@ impl Shared {
     pub(super) fn force_cancel(&self) {
         {
             let mut state = self.lock();
-            if state.stop_clock.cancelled().is_none() {
+            if !state.stop_clock.is_forced() {
                 let now = state.sample_stop_clock();
                 if state.stop_clock.started().is_none() {
                     state.request_drain_at(now, None);
@@ -418,7 +442,7 @@ impl Shared {
     ) -> PeriodicAdmission {
         let support = support == PeriodicRole::Support;
         let state = self.lock();
-        if state.stop_clock.cancelled().is_some() || !state.driver.running() {
+        if state.stop_clock.is_forced() || !state.driver.running() {
             return PeriodicAdmission::Stopped;
         }
         let draining = matches!(state.readiness, Readiness::Draining | Readiness::Stopped);
@@ -533,7 +557,7 @@ impl Admission<'_> {
     ) -> Result<(), ProcessAdmissionError> {
         let queue_closed = queue_closed == QueueState::Closed;
         let state = &self.0;
-        if state.stop_clock.cancelled().is_some()
+        if state.stop_clock.is_forced()
             || state.failed
             || queue_closed
             || ancestor.is_some_and(|active| !active.load(Ordering::Acquire))

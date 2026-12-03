@@ -591,8 +591,9 @@ impl RunningComponent {
     /// see [`ShutdownSignal::abort_deadline`] for its limits.
     ///
     /// Migration: returns `Option<AbortDeadline>` instead of
-    /// `Option<tokio::time::Instant>`; read [`AbortDeadline::instant`] for the
-    /// timestamp.
+    /// `Option<tokio::time::Instant>`; read
+    /// [`AbortDeadline::instant_on_current_clock`] or
+    /// [`AbortDeadline::remaining`].
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};
@@ -606,7 +607,12 @@ impl RunningComponent {
     ///     assert!(running.abort_deadline().is_none());
     ///     running.draining().await;
     ///     // Descendants ended before this instant leave the component joined.
-    ///     assert!(running.abort_deadline().expect("drained").instant() > tokio::time::Instant::now());
+    ///     let abort = running
+    ///         .abort_deadline()
+    ///         .expect("drained")
+    ///         .instant_on_current_clock()
+    ///         .expect("same clock");
+    ///     assert!(abort > tokio::time::Instant::now());
     ///     Ok(running.stopped())
     /// })?;
     /// let (handle, process) = (supervisor.handle(), supervisor.start());
