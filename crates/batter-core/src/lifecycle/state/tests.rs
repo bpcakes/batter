@@ -4,6 +4,7 @@ use crate::lifecycle::state::Supervision;
 
 use super::*;
 
+mod clock_rebind;
 mod subscriber;
 
 use std::{
@@ -442,7 +443,10 @@ fn ordinary_requests_from_another_runtime_use_the_drivers_locked_stop_transition
     assert_eq!(state.cancelled_at(), Some(at_request));
     state.request_since(earlier);
     assert_eq!(state.stop_started(), Some(earlier));
-    assert_eq!(state.abort_deadline(), Some(earlier + TEST_ALLOWANCE));
+    assert_eq!(
+        state.abort_deadline().map(AbortDeadline::instant),
+        Some(earlier + TEST_ALLOWANCE)
+    );
     assert_eq!(state.cancelled_at(), Some(at_request));
 }
 
@@ -515,39 +519,6 @@ fn shutdown_and_readiness_use_the_same_owner_clock_from_either_side_of_the_deadl
             }
         );
     }
-}
-
-#[test]
-fn a_prelaunch_stop_transfers_elapsed_time_between_independent_clocks() {
-    let preparing = paused_runtime();
-    let owner = paused_runtime();
-    let state = preparing.block_on(async {
-        tokio::time::advance(std::time::Duration::from_secs(90)).await;
-        let state = Arc::new(driven());
-        state.request();
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        state
-    });
-    owner.block_on(async {
-        let expected = Instant::now() - std::time::Duration::from_secs(2);
-        let old_deadline = state.abort_deadline().unwrap();
-        let waiter = tokio::spawn({
-            let state = state.clone();
-            async move { state.abort_before(old_deadline).await }
-        });
-        tokio::task::yield_now().await;
-        state.bind_driver_timer();
-        tokio::task::yield_now().await;
-        assert!(
-            waiter.is_finished(),
-            "clock transfer must wake deadline observers"
-        );
-        assert_eq!(waiter.await.unwrap(), expected + TEST_ALLOWANCE);
-        assert_eq!(state.stop_started(), Some(expected));
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        state.start_driver();
-        assert_eq!(state.stop_started(), Some(expected));
-    });
 }
 
 #[test]
@@ -711,41 +682,65 @@ async fn abort_deadline_follows_the_stop_clock_and_only_moves_earlier() {
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
     let requested = Instant::now();
     state.request();
-    assert_eq!(state.abort_deadline(), Some(requested + allowance));
+    assert_eq!(
+        state.abort_deadline(),
+        Some(AbortDeadline::new(
+            requested + allowance,
+            DeadlineEpoch::Initial
+        ))
+    );
     // Forced cancellation and later requests cannot extend the clock.
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     state.force_cancel();
     state.request();
-    assert_eq!(state.abort_deadline(), Some(requested + allowance));
+    assert_eq!(
+        state.abort_deadline(),
+        Some(AbortDeadline::new(
+            requested + allowance,
+            DeadlineEpoch::Initial
+        ))
+    );
     // An earlier native stop time tightens it.
     state.request_since(earlier);
-    assert_eq!(state.abort_deadline(), Some(earlier + allowance));
+    assert_eq!(
+        state.abort_deadline(),
+        Some(AbortDeadline::new(
+            earlier + allowance,
+            DeadlineEpoch::Initial
+        ))
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn abort_before_resolves_only_when_the_deadline_moves_earlier() {
+async fn abort_deadline_changed_resolves_only_when_the_deadline_moves_earlier_on_same_clock() {
     let allowance = std::time::Duration::from_secs(3);
     let state = std::sync::Arc::new(Shared::new(Supervision::Driven(allowance)));
     let earliest = Instant::now();
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
     let requested = Instant::now();
-    let first = requested + allowance;
-    // Before drain, and while the deadline stays put, nothing resolves.
+    state.request();
+    let first = state.abort_deadline().unwrap();
+    assert_eq!(first.instant(), requested + allowance);
+    assert!(!first.was_rebound());
+    // While the deadline stays put on the same clock, nothing resolves.
     let waiting = tokio::spawn({
         let state = state.clone();
-        async move { state.abort_before(first).await }
+        async move { state.abort_deadline_changed(first).await }
     });
     tokio::task::yield_now().await;
-    state.request();
     state.force_cancel();
     state.request_since(requested + std::time::Duration::from_secs(1));
     tokio::task::yield_now().await;
     assert!(!waiting.is_finished(), "no earlier deadline was published");
-    // A deadline already earlier than the caller's resolves at once.
-    assert_eq!(state.abort_before(first + allowance).await, first);
+    // A deadline already earlier on the same epoch resolves at once.
+    let later = AbortDeadline::new(first.instant() + allowance, DeadlineEpoch::Initial);
+    assert_eq!(state.abort_deadline_changed(later).await, first);
     // An earlier stop wakes the waiter with the new deadline.
     state.request_since(earliest);
-    assert_eq!(waiting.await.unwrap(), earliest + allowance);
+    assert_eq!(
+        waiting.await.unwrap(),
+        AbortDeadline::new(earliest + allowance, DeadlineEpoch::Initial)
+    );
 }
 
 /// Forced cancellation records when it began before its token fires, and a

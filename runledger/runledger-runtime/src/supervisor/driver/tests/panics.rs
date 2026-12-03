@@ -349,6 +349,31 @@ fn unsubmitted_signal_case() {
     assert!(!log.text().contains("private"));
 }
 
+fn unscoped_first_hit_capture_case() {
+    fn emit_probe() {
+        tracing::warn!("capture_logs_unscoped_first_hit_probe");
+    }
+
+    let log = LogBuffer::default();
+    let _capture = capture_logs(&log);
+    // First hit is on a thread with no default subscriber (tokio-rs/tracing#2874).
+    std::thread::spawn(|| {
+        assert!(tracing::dispatcher::get_default(|dispatch| {
+            dispatch.is::<tracing::subscriber::NoSubscriber>()
+        }));
+        emit_probe();
+    })
+    .join()
+    .expect("unscoped probe thread joins");
+    emit_probe();
+    assert_eq!(
+        log.text()
+            .matches("capture_logs_unscoped_first_hit_probe")
+            .count(),
+        1
+    );
+}
+
 const CHILD_FIXTURE: &str = "supervisor::driver::tests::panics::signal_panic_child_fixture";
 
 #[test]
@@ -363,6 +388,7 @@ fn signal_panic_child_fixture() {
         "owner_loss" => submitted_signal_case(false, true),
         "unsubmitted" => unsubmitted_signal_case(),
         "waiter_tls" => super::stop_clock::drop_waiter_after_tokio_thread_local_teardown(),
+        "capture_logs_unscoped" => unscoped_first_hit_capture_case(),
         _ => panic!("unknown child case"),
     }
     crate::test_subprocess::completed();
@@ -376,6 +402,7 @@ fn signal_panic_containment_subprocess() {
         "owner_loss",
         "unsubmitted",
         "waiter_tls",
+        "capture_logs_unscoped",
     ] {
         crate::test_subprocess::run_case(CHILD_FIXTURE, case);
     }

@@ -1,7 +1,62 @@
 //! The process stop clock as a shutdown signal reads it: the abort deadline,
 //! its moves, and when forced cancellation began.
 
-use super::ShutdownSignal;
+use super::{super::state::DeadlineEpoch, ShutdownSignal};
+
+/// Observed supervisor abort deadline paired with its clock-domain epoch.
+///
+/// Returned by [`ShutdownSignal::abort_deadline`] and
+/// [`super::RunningComponent::abort_deadline`], and passed back to
+/// [`ShutdownSignal::abort_deadline_changed`] so a launch-time clock rebind
+/// wakes waiters without comparing instants across unrelated Tokio clocks.
+/// Call [`Self::instant`] to schedule timers on the active clock.
+///
+/// Migration: `ShutdownSignal::abort_deadline` and
+/// `RunningComponent::abort_deadline` now return `Option<AbortDeadline>`
+/// instead of `Option<tokio::time::Instant>`; call [`Self::instant`] for the
+/// timestamp and pass the `AbortDeadline` witness to
+/// [`ShutdownSignal::abort_deadline_changed`].
+///
+/// ```compile_fail,E0451
+/// fn forge(instant: tokio::time::Instant) -> batter_core::lifecycle::AbortDeadline {
+///     batter_core::lifecycle::AbortDeadline { instant, epoch: unreachable!() }
+/// }
+/// ```
+///
+/// ```compile_fail,E0369
+/// fn compare(a: batter_core::lifecycle::AbortDeadline, b: batter_core::lifecycle::AbortDeadline) -> bool {
+///     a < b
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AbortDeadline {
+    instant: tokio::time::Instant,
+    epoch: DeadlineEpoch,
+}
+
+impl AbortDeadline {
+    pub(crate) const fn new(instant: tokio::time::Instant, epoch: DeadlineEpoch) -> Self {
+        Self { instant, epoch }
+    }
+
+    pub(crate) const fn epoch(self) -> DeadlineEpoch {
+        self.epoch
+    }
+
+    /// The abort instant on the clock domain active when this observation was
+    /// taken.
+    #[must_use]
+    pub const fn instant(self) -> tokio::time::Instant {
+        self.instant
+    }
+
+    /// Whether this observation was translated onto the owning driver's clock
+    /// after a prelaunch drain on a different Tokio clock domain.
+    #[must_use]
+    pub const fn was_rebound(self) -> bool {
+        matches!(self.epoch, DeadlineEpoch::Rebound)
+    }
+}
 
 impl ShutdownSignal {
     /// When the owning supervisor stops waiting for cooperative cancellation
@@ -12,16 +67,19 @@ impl ShutdownSignal {
     /// which no supervisor budget governs. A component that owns descendants
     /// can use the remaining interval to end them itself, so that it returns
     /// joined rather than aborted; an abort makes the supervisor skip
-    /// dependent cleanup. This is an observation, not a guarantee: a tighter
-    /// stop clock can move the instant earlier, never later, so read it again
-    /// after waiting or wait for that move with
-    /// [`Self::abort_deadline_before`]; scheduling delay can pass it
-    /// unnoticed; and an abandoned driver cancels without phases.
+    /// dependent cleanup. This is an observation, not a guarantee: on a fixed
+    /// clock a tighter stop moves the instant earlier, never later, and launch
+    /// on a different Tokio clock transfers the elapsed time onto the driver's
+    /// clock domain (with an unmeasurable remaining allowance expiring at
+    /// launch). Pass the returned [`AbortDeadline`] to
+    /// [`Self::abort_deadline_changed`] to wake on either tightening or clock
+    /// rebinding without comparing instants across unrelated clocks; scheduling
+    /// delay can still pass the deadline unnoticed, and an abandoned driver
+    /// cancels without phases.
     ///
-    /// If drain precedes launch, the deadline uses the first requester's clock.
-    /// Launch on a different Tokio clock transfers the elapsed time to the
-    /// driver's clock. Read the deadline again on that clock before comparing
-    /// instants. An unmeasurable remaining allowance expires at launch.
+    /// Migration: returns `Option<AbortDeadline>` instead of
+    /// `Option<tokio::time::Instant>`; read [`AbortDeadline::instant`] for the
+    /// timestamp.
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget,
@@ -37,23 +95,34 @@ impl ShutdownSignal {
     /// let before = tokio::time::Instant::now();
     /// handle.request();
     /// let abort = signal.abort_deadline().expect("drain was requested");
-    /// assert!(abort >= before + 2 * second);
+    /// assert!(abort.instant() >= before + 2 * second);
+    /// assert!(!abort.was_rebound());
     /// assert!(ShutdownHandle::new_unapproved().signal().abort_deadline().is_none());
     /// # Ok(()) }
     /// ```
-    pub fn abort_deadline(&self) -> Option<tokio::time::Instant> {
+    pub fn abort_deadline(&self) -> Option<AbortDeadline> {
         self.shared.abort_deadline()
     }
 
-    /// Wait until [`Self::abort_deadline`] is earlier than `known`, and return
-    /// the new instant.
+    /// Wait until [`Self::abort_deadline`] either moves earlier on the same
+    /// clock domain or rebinds onto the owning driver's clock domain, and
+    /// return the updated [`AbortDeadline`].
     ///
-    /// The deadline moves only earlier, when a component reveals a stop time
-    /// before the recorded one, such as a native runtime that had already
-    /// begun stopping. Work scheduled against a deadline it read waits on this
-    /// beside that work and reschedules when it resolves. It resolves at once
-    /// if the deadline is already earlier, and never for a standalone handle,
-    /// which no supervisor budget governs. Read-only: waiting changes nothing.
+    /// On a fixed clock the deadline moves only earlier, when a component
+    /// reveals a stop time before the recorded one, such as a native runtime
+    /// that had already begun stopping. If `known` was observed before launch
+    /// and the supervisor launches on a different Tokio clock domain, this
+    /// resolves immediately with the rebound deadline regardless of the numeric
+    /// offset between the two clocks. Work scheduled against a deadline waits
+    /// on this beside that work and reschedules when it resolves. It resolves
+    /// at once if the current observation already differs in clock domain or
+    /// precedes `known` on the same domain, and never resolves for a standalone
+    /// handle, which no supervisor budget governs. Read-only: waiting changes
+    /// nothing.
+    ///
+    /// Migration: replaces `ShutdownSignal::abort_deadline_before`; pass the
+    /// [`AbortDeadline`] returned by [`Self::abort_deadline`] rather than a
+    /// bare `tokio::time::Instant`.
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};
@@ -66,15 +135,19 @@ impl ShutdownSignal {
     /// let signal = handle.signal();
     /// handle.request();
     /// let abort = signal.abort_deadline().expect("drain was requested");
-    /// // Nothing revealed an earlier stop, so the deadline has not moved.
-    /// let moved = signal.abort_deadline_before(abort);
+    /// // Nothing revealed an earlier stop or rebound the clock, so waiting stays pending.
+    /// let moved = signal.abort_deadline_changed(abort);
     /// assert!(tokio::time::timeout(second / 100, moved).await.is_err());
-    /// // A caller holding a later instant learns the current one at once.
-    /// assert_eq!(signal.abort_deadline_before(abort + second).await, abort);
     /// # Ok(()) }
     /// ```
-    pub async fn abort_deadline_before(&self, known: tokio::time::Instant) -> tokio::time::Instant {
-        self.shared.abort_before(known).await
+    ///
+    /// ```compile_fail,E0599
+    /// async fn old_api(signal: batter_core::lifecycle::ShutdownSignal, known: tokio::time::Instant) {
+    ///     let _ = signal.abort_deadline_before(known).await;
+    /// }
+    /// ```
+    pub async fn abort_deadline_changed(&self, known: AbortDeadline) -> AbortDeadline {
+        self.shared.abort_deadline_changed(known).await
     }
 
     /// When forced cooperative cancellation was first requested: when the
@@ -111,7 +184,7 @@ impl ShutdownSignal {
     /// handle.status().wait_ready().await.expect("the worker acknowledged");
     /// assert!(signal.forced_cancellation_at().is_none());
     /// handle.request();
-    /// let abort = signal.abort_deadline().expect("drain was requested");
+    /// let abort = signal.abort_deadline().expect("drain was requested").instant();
     /// let _report = process.wait().await.expect("the report is published");
     /// let forced = signal.forced_cancellation_at().expect("the drain phase ended");
     /// // The worker outlasted drain, so cancellation began no earlier than the

@@ -72,6 +72,8 @@ impl ManualClock {
 }
 
 impl StopClock for ManualClock {
+    type Deadline = Instant;
+
     fn cancelled(&self) -> impl Future<Output = ()> + Send {
         let mut state = self.0.subscribe();
         async move {
@@ -83,11 +85,18 @@ impl StopClock for ManualClock {
         self.0.borrow().0
     }
 
-    fn abort_deadline(&self) -> Option<Instant> {
+    fn abort_deadline(&self) -> Option<Self::Deadline> {
         self.0.borrow().1
     }
 
-    fn abort_deadline_before(&self, known: Instant) -> impl Future<Output = Instant> + Send {
+    fn deadline_instant(deadline: Self::Deadline) -> Instant {
+        deadline
+    }
+
+    fn abort_deadline_changed(
+        &self,
+        known: Self::Deadline,
+    ) -> impl Future<Output = Self::Deadline> + Send {
         let mut state = self.0.subscribe();
         async move {
             let moved = state

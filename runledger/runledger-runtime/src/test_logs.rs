@@ -5,8 +5,9 @@
 
 use std::{
     io::{self, Write},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
+use tracing_subscriber::{filter::LevelFilter, prelude::*};
 
 /// A private payload that must never reach runtime diagnostics.
 pub(crate) const PANIC_SENTINEL: &str = "runledger-private-panic-payload-6d1f";
@@ -42,14 +43,23 @@ impl LogBuffer {
 }
 
 pub(crate) fn capture_logs(log: &LogBuffer) -> tracing::subscriber::DefaultGuard {
+    // Work around tracing-core 0.1.36's single-dispatch interest cache
+    // (tokio-rs/tracing#2874) without installing a global default subscriber.
+    // Keep the bootstrap maximum OFF until the real dispatch finishes rebuilding
+    // interest with two registrations.
+    static SENTINEL: OnceLock<tracing::Dispatch> = OnceLock::new();
+    SENTINEL.get_or_init(|| {
+        tracing::Dispatch::new(tracing_subscriber::registry().with(LevelFilter::OFF))
+    });
     let writer = log.clone();
-    tracing::subscriber::set_default(
+    let dispatch = tracing::Dispatch::new(
         tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish(),
-    )
+    );
+    tracing::dispatcher::set_default(&dispatch)
 }
 
 /// The two payload types that panic formatting can print.

@@ -2,6 +2,15 @@ use super::timer::{ClockSample, DriverClock};
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// Whether a stop-clock observation belongs to the initial clock or to a clock
+/// domain rebound onto the owning driver at launch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DeadlineEpoch {
+    #[default]
+    Initial,
+    Rebound,
+}
+
 /// Both drain and forced cancellation retain the same stop window. Tightening
 /// that window never moves the instant at which cancellation actually began.
 #[derive(Clone, Copy, Default)]
@@ -22,6 +31,7 @@ pub(super) enum StopWindow {
     Recorded {
         started: ClockSample,
         latest_prior_interruption: Option<Instant>,
+        epoch: DeadlineEpoch,
     },
 }
 
@@ -30,6 +40,7 @@ impl StopWindow {
         Self::Recorded {
             started,
             latest_prior_interruption: None,
+            epoch: DeadlineEpoch::Initial,
         }
     }
 
@@ -44,6 +55,13 @@ impl StopWindow {
         match self {
             Self::PrelaunchBudgetLost(bound) => Some(bound),
             Self::Recorded { started, .. } => started.lower_bound().checked_add(allowance),
+        }
+    }
+
+    pub(super) fn epoch(self) -> DeadlineEpoch {
+        match self {
+            Self::PrelaunchBudgetLost(_) => DeadlineEpoch::Rebound,
+            Self::Recorded { epoch, .. } => epoch,
         }
     }
 }
@@ -94,6 +112,7 @@ impl StopClock {
             StopWindow::Recorded {
                 started,
                 latest_prior_interruption,
+                ..
             } => {
                 *started = started.earliest(candidate);
                 latest_prior_interruption
@@ -116,6 +135,7 @@ impl StopClock {
             StopWindow::Recorded {
                 started,
                 latest_prior_interruption,
+                ..
             } => {
                 let updated =
                     latest_prior_interruption.map_or(latest_at, |previous| previous.max(latest_at));
@@ -138,7 +158,11 @@ impl StopClock {
         };
         let window = match window {
             StopWindow::Recorded { started, .. } => translate(started.lower_bound())
-                .map(|at| StopWindow::new(ClockSample::LowerBound(at)))
+                .map(|at| StopWindow::Recorded {
+                    started: ClockSample::LowerBound(at),
+                    latest_prior_interruption: None,
+                    epoch: DeadlineEpoch::Rebound,
+                })
                 .unwrap_or(StopWindow::PrelaunchBudgetLost(now)),
             StopWindow::PrelaunchBudgetLost(_) => StopWindow::PrelaunchBudgetLost(now),
         };

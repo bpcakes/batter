@@ -10,7 +10,7 @@ mod tests;
 mod readiness;
 pub(crate) use readiness::ReadinessProgress;
 
-use super::{ProcessAdmissionError, Readiness};
+use super::{AbortDeadline, ProcessAdmissionError, Readiness};
 use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -19,6 +19,7 @@ use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 mod stop_clock;
+pub(super) use stop_clock::DeadlineEpoch;
 use stop_clock::{StopClock, StopWindow};
 
 mod timer;
@@ -152,14 +153,19 @@ impl Shared {
         }
     }
 
-    /// The stop time plus the recorded allowance. A tightened stop clock moves
-    /// it earlier, never later.
-    pub(super) fn abort_deadline(&self) -> Option<Instant> {
+    /// The stop time plus the recorded allowance, paired with its clock-domain
+    /// epoch. On a fixed clock a tightened stop moves it earlier, never later;
+    /// a launch-time clock transfer advances the epoch.
+    pub(super) fn abort_deadline(&self) -> Option<AbortDeadline> {
         let state = self.lock();
         let Supervision::Driven(allowance) = state.supervision else {
             return None;
         };
-        state.stop_clock.window()?.deadline(allowance)
+        let window = state.stop_clock.window()?;
+        Some(AbortDeadline::new(
+            window.deadline(allowance)?,
+            window.epoch(),
+        ))
     }
 
     fn lock(&self) -> MutexGuard<'_, AdmissionState> {
@@ -326,26 +332,31 @@ impl Shared {
         self.lock().stop_clock.cancelled()
     }
 
+    /// Wait until the driver-bound stop clock moves earlier than `known`.
+    /// Callers only enter after launch has bound the driver clock.
     pub(super) async fn stop_before(&self, known: Instant) -> Instant {
-        self.earlier_than(known, Self::stop_started).await
-    }
-
-    /// Wait until the abort deadline is earlier than `known`. Only a stop
-    /// clock moving earlier changes it, and every such move notifies.
-    pub(super) async fn abort_before(&self, known: Instant) -> Instant {
-        self.earlier_than(known, Self::abort_deadline).await
-    }
-
-    /// Wait until `read` reports an instant earlier than `known`, reading it
-    /// again after each change. The notification is enabled before each read,
-    /// so a change between the read and the wait is not missed.
-    async fn earlier_than(&self, known: Instant, read: fn(&Self) -> Option<Instant>) -> Instant {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(instant) = read(self).filter(|instant| *instant < known) {
+            if let Some(instant) = self.stop_started().filter(|instant| *instant < known) {
                 return instant;
+            }
+            changed.await;
+        }
+    }
+
+    /// Wait until [`Self::abort_deadline`] moves earlier on the same clock
+    /// domain or rebinds onto the owning driver's clock domain.
+    pub(super) async fn abort_deadline_changed(&self, known: AbortDeadline) -> AbortDeadline {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(current) = self.abort_deadline()
+                && (current.epoch() != known.epoch() || current.instant() < known.instant())
+            {
+                return current;
             }
             changed.await;
         }

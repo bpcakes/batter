@@ -35,7 +35,7 @@ pub(crate) use capability::PeriodicAdmission;
 
 pub use caller_owned::UnapprovedDriver;
 pub use capability::{
-    ComponentExit, ComponentStartup, LifecycleStatus, OperationAdmission, Readiness,
+    AbortDeadline, ComponentExit, ComponentStartup, LifecycleStatus, OperationAdmission, Readiness,
     ReadinessApproval, RunningComponent, ShutdownHandle, ShutdownSignal,
 };
 pub use driver::{
