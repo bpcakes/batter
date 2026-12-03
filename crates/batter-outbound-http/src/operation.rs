@@ -194,9 +194,10 @@ impl PreparedRequest {
     }
 }
 
-/// Create the decision's child scope and recheck it immediately before invoking
-/// `decide`, so a parent cancellation or deadline expiry during `child_until`
-/// returns `NotAsked` without running the application factory.
+/// Create the decision's child scope and recheck cancellation on the caller's
+/// context plus the child's own cancellation and exchange deadline before
+/// invoking `decide`, so a stop visible on either handle returns `NotAsked`
+/// without running the application factory.
 fn start_decision<A, R>(
     context: &OperationContext,
     exchange_deadline: Instant,
@@ -204,6 +205,9 @@ fn start_decision<A, R>(
 ) -> Result<(DecisionScope, impl Future<Output = Verdict<A, R>>), StartRefusal> {
     let scope = DecisionScope(context.child_until(exchange_deadline));
     let child = scope.0.context().clone();
+    if matches!(context.check(), Err(Interruption::Cancelled)) {
+        return Err(StartRefusal::Cancelled);
+    }
     match child.check() {
         Ok(()) => Ok((scope, decide(child))),
         Err(Interruption::Cancelled) => Err(StartRefusal::Cancelled),
