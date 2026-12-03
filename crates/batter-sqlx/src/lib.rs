@@ -85,9 +85,12 @@ pub use atomic_runner::{
 /// Caller-owned transactions and pools. These entry points require explicit
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].
 pub mod low_level;
+#[doc(hidden)]
+pub use decision_read::macro_support as __decision_query;
 pub use decision_read::{
-    PgDecisionBind, PgDecisionColumn, PgDecisionDecode, PgDecisionError, PgDecisionMap,
-    PgDecisionQuery, PgDecisionRead, PgDecisionScalar, PgDecisionStage, try_get_unique,
+    PgCheckedExecute, PgCheckedRow, PgCheckedScalar, PgDecisionBind, PgDecisionColumn,
+    PgDecisionDecode, PgDecisionError, PgDecisionExecute, PgDecisionMap, PgDecisionQuery,
+    PgDecisionRead, PgDecisionScalar, PgDecisionStage, PgDecisionTryMap, try_get_unique,
 };
 pub use failure::{FailureClass, SqlxFailure};
 pub use native_query::PgNativeQuery;

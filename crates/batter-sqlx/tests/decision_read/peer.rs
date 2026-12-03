@@ -51,6 +51,9 @@ pub enum Script {
     TruncatedDescribe,
     /// Refuse the first decision Bind. A subsequent Bind succeeds with a row.
     StalePlan(StalePlan),
+    /// Answer the decision with a scripted multi-column row shape to test
+    /// runtime schema-drift guards on checked row decoders.
+    RowShape(RowShape),
     /// Answer every decision execution with SQLSTATE 22012 and [`MARKER`].
     Error,
     /// Answer the startup message with SQLSTATE 28P01.
@@ -67,6 +70,17 @@ pub enum Script {
 pub enum StalePlan {
     ChangedResultType,
     MissingStatement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowShape {
+    MultiValid,
+    ExtraColumn,
+    MissingColumn,
+    AmbiguousColumn,
+    MalformedSuffix,
+    WrongType,
+    NullWrongType,
 }
 
 /// Message text the `Error` and `RejectLogin` scripts send; diagnostics must omit it.

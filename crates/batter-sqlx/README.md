@@ -13,10 +13,13 @@ also exposed as `batter::sqlx`.
   withholds provisional outputs until `COMMIT` is acknowledged, surfaces
   unconfirmed commit/rollback outcomes explicitly (`PgAtomicUncertainty` or
   `PgFailurePolicy`), and retires sessions on completion.
-- **One-statement decision reads (`PgDecisionRead`, `PgDecisionQuery`, `try_get_unique`)**:
+- **One-statement decision reads (`PgDecisionRead`, `PgDecisionQuery`, `decision_query_*!`, `try_get_unique`)**:
   executes one prepared OID-bound decision command on a `PgProfiledPool`
-  checkout, fails closed on `>1` row in single-row fetches, and retires the
-  connection in the poll that observes the result, with no await afterward.
+  checkout (text-built or compile-time-checked over SQLx offline `.sqlx/`
+  metadata via `decision_query_execute!`, `decision_query_scalar!`, and
+  `decision_query_as!`), fails closed on `>1` row in single-row fetches, and
+  retires the connection in the poll that observes the result, with no await
+  afterward.
 - **Managed database objects (`managed`, `PgLease::migrate_and_apply*`)**:
   applies revision-fenced routines, triggers, and constraint triggers on the
   same locked lease after application migrations ([ADR-013](../../docs/adr/013-managed-database-objects.md)).

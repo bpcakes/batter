@@ -7,7 +7,10 @@ use super::{
     support::{Result, require},
 };
 use batter_core::operation::OperationOwner;
-use batter_sqlx::{PgDecisionError, PgDecisionQuery, PgDecisionRead, PgProfiledPool};
+use batter_sqlx::{
+    PgDecisionError, PgDecisionQuery, PgDecisionRead, PgProfiledPool, decision_query_as,
+    decision_query_execute, decision_query_scalar,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
@@ -166,6 +169,135 @@ async fn decision_read_binds_builtin_oids_and_fails_closed_on_multiple_rows() ->
         require!(all == [10, 20], "fetch_all returns both rows in order")?;
         require!(database.pool().size() == 0, "retired after fetch_all")?;
         Ok(())
+    })
+    .await
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct CheckedDecisionRow {
+    value: i64,
+    note: Option<String>,
+    r#type: String,
+}
+
+async fn verify_checked_execute_and_cardinality(
+    database: &PgProfiledPool,
+    owner: &OperationOwner,
+    acquired: &[String],
+) -> Result {
+    let exec_sql = "SELECT pg_notify($1::text, $2::text)";
+    let read = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.exec")?;
+    let (exec_res, executed) = statements(read.execute(decision_query_execute!(
+        "SELECT pg_notify($1::text, $2::text)",
+        "decision_channel",
+        "ready",
+    )))
+    .await;
+    let _ = exec_res?;
+    require!(
+        matches!(executed.split_last(), Some((last, before))
+            if last == exec_sql && before == acquired),
+        "checked execute ran zero catalog lookup queries"
+    )?;
+    require!(database.pool().size() == 0, "retired after checked execute")?;
+
+    let multi_err = PgDecisionRead::within(
+        database,
+        owner.context(),
+        BUDGET,
+        "decision.checked.multi_one",
+    )?
+    .fetch_one(decision_query_scalar!(
+        r#"SELECT value AS "value!" FROM generate_series(1::bigint, 3) AS value ORDER BY value"#,
+    ))
+    .await;
+    require!(
+        matches!(multi_err, Err(PgDecisionError::MultipleRows)),
+        "checked fetch_one fails closed on >1 row"
+    )?;
+    require!(database.pool().size() == 0, "retired after MultipleRows")?;
+
+    let all = PgDecisionRead::within(
+        database,
+        owner.context(),
+        BUDGET,
+        "decision.checked.multi_all",
+    )?
+    .fetch_all(decision_query_scalar!(
+        r#"SELECT value AS "value!" FROM generate_series(1::bigint, 3) AS value ORDER BY value"#,
+    ))
+    .await?;
+    require!(all == [1, 2, 3], "checked fetch_all returns all rows")?;
+    require!(
+        database.pool().size() == 0,
+        "retired after checked fetch_all"
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn decision_read_checked_macros_run_live_and_preserve_retirement_and_cardinality() -> Result {
+    decision_case(profiled_on, async |_, _, database| {
+        let owner = OperationOwner::new(Duration::from_secs(30))?;
+        let acquired = acquisition(database.pool()).await?;
+
+        let read =
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.scalar")?;
+        let (scalar, executed) = statements(read.fetch_one(decision_query_scalar!(
+            r#"SELECT $1::bigint AS "value!""#,
+            42_i64,
+        )))
+        .await;
+        require!(scalar? == 42, "checked scalar returned exact value")?;
+        require!(
+            matches!(executed.split_last(), Some((last, before))
+                if last == r#"SELECT $1::bigint AS "value!""# && before == acquired.as_slice()),
+            "checked scalar ran zero catalog lookup queries"
+        )?;
+        require!(database.pool().size() == 0, "retired after checked scalar")?;
+
+        let from_file =
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.file")?
+                .fetch_one(decision_query_scalar!(
+                    file = "tests/decision_read/checked_scalar.sql",
+                    99_i64,
+                ))
+                .await?;
+        require!(from_file == 99, "checked file scalar returned exact value")?;
+        require!(database.pool().size() == 0, "retired after file scalar")?;
+
+        let row_sql = r#"SELECT $1::bigint AS "value!", $2::text AS "note", $3::text AS "type!""#;
+        let read =
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.row")?;
+        let (row, executed) = statements(read.fetch_one(decision_query_as!(
+            CheckedDecisionRow {
+                value,
+                note,
+                r#type,
+            },
+            r#"SELECT $1::bigint AS "value!", $2::text AS "note", $3::text AS "type!""#,
+            7_i64,
+            None::<&str>,
+            "handoff",
+        )))
+        .await;
+        require!(
+            row? == CheckedDecisionRow {
+                value: 7,
+                note: None,
+                r#type: "handoff".into(),
+            },
+            "checked row decoded exact fields including NULL and raw identifier"
+        )?;
+        require!(
+            matches!(executed.split_last(), Some((last, before))
+                if last == row_sql && before == acquired.as_slice()),
+            "checked row ran zero catalog lookup queries"
+        )?;
+        require!(database.pool().size() == 0, "retired after checked row")?;
+
+        verify_checked_execute_and_cardinality(database, &owner, &acquired).await
     })
     .await
 }

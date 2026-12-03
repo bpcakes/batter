@@ -18,6 +18,8 @@
 
 #[path = "decision_read/acknowledgement.rs"]
 mod acknowledgement;
+#[path = "decision_read/checked.rs"]
+mod checked;
 #[path = "decision_read/encode.rs"]
 mod encode;
 #[path = "decision_read/frontend.rs"]

@@ -15,7 +15,7 @@
 //!   and fails closed with [`WireFailure::MultipleRows`] when a completed
 //!   command yields more than one row.
 
-use super::PgDecisionDecode;
+use super::{PgDecisionDecode, PgDecisionExecute};
 use futures_util::TryStreamExt;
 use sqlx::{
     Connection, Either, Execute as SqlxExecute, Executor, PgConnection, Postgres, SqlStr,
@@ -253,7 +253,7 @@ impl<D: PgDecisionDecode> Mode<D> for FetchAll {
     }
 }
 
-impl Mode<()> for Execute {
+impl<D: PgDecisionExecute> Mode<D> for Execute {
     type Wire = PgQueryResult;
     type Output = PgQueryResult;
 
@@ -265,7 +265,7 @@ impl Mode<()> for Execute {
         prepared.execute(sql, arguments)
     }
 
-    fn decode((): (), wire: PgQueryResult) -> Result<PgQueryResult, sqlx::Error> {
+    fn decode(_: D, wire: PgQueryResult) -> Result<PgQueryResult, sqlx::Error> {
         Ok(wire)
     }
 }
