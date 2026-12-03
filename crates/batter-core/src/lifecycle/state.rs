@@ -171,6 +171,13 @@ impl Shared {
         ))
     }
 
+    pub(super) fn is_current_deadline_epoch(&self, epoch: DeadlineEpoch) -> bool {
+        self.lock()
+            .stop_clock
+            .window()
+            .is_some_and(|window| window.epoch() == epoch)
+    }
+
     fn lock(&self) -> MutexGuard<'_, AdmissionState> {
         self.admission
             .lock()

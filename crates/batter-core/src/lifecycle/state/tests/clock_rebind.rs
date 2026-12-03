@@ -327,3 +327,60 @@ async fn uncertain_forced_cancellation_closes_admission_without_publishing_a_low
         Err(ProcessAdmissionError::Closed)
     ));
 }
+
+#[test]
+fn superseded_prelaunch_deadline_rejects_projections_after_owner_clock_advances() {
+    let preparing = paused_runtime();
+    let owner = paused_runtime();
+    let (state, old_deadline) = preparing.block_on(async {
+        let state = Arc::new(driven());
+        state.request();
+        let old = state.abort_deadline().unwrap();
+        assert!(old.instant_on_current_clock().is_some());
+        assert_eq!(old.remaining(), Some(TEST_ALLOWANCE));
+        (state, old)
+    });
+    let rebound = owner.block_on(async {
+        tokio::time::advance(Duration::from_secs(90)).await;
+        state.bind_driver_timer();
+        // Advance the owning runtime past the entire abort allowance while
+        // `preparing` stays frozen at its prelaunch instant.
+        tokio::time::advance(TEST_ALLOWANCE + Duration::from_secs(10)).await;
+        let rebound = state.abort_deadline().unwrap();
+        assert!(rebound.was_rebound());
+        assert_eq!(rebound.remaining(), Some(Duration::ZERO));
+        assert_eq!(
+            old_deadline.remaining(),
+            None,
+            "superseded prelaunch observation must not project from preparing's frozen clock on owner"
+        );
+        assert_eq!(old_deadline.instant_on_current_clock(), None);
+        rebound
+    });
+    // Back on the frozen `preparing` runtime, the old witness must reject both
+    // projections instead of reporting positive remaining time or a stale instant.
+    preparing.block_on(async {
+        assert_eq!(
+            old_deadline.remaining(),
+            None,
+            "superseded prelaunch observation must not report stale positive remaining time on frozen preparing clock"
+        );
+        assert_eq!(
+            old_deadline.instant_on_current_clock(),
+            None,
+            "superseded prelaunch observation must not expose stale instant on preparing clock"
+        );
+        // Refreshing via `changed()` yields the rebound observation, whose
+        // `remaining()` reflects the expired owner clock.
+        let mut waiter = std::pin::pin!(old_deadline.changed());
+        let Poll::Ready(refreshed) = waiter
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("superseded prelaunch witness must still resolve changed() immediately");
+        };
+        assert_eq!(refreshed, rebound);
+        assert_eq!(refreshed.remaining(), Some(Duration::ZERO));
+        assert_eq!(refreshed.instant_on_current_clock(), None);
+    });
+}

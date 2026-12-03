@@ -623,8 +623,8 @@ def run_checked_completion_case(cargo: list[str], host: str, root_lock: bytes,
         (
             "raw-discard",
             "#![deny(unused_must_use)]\n"
-            "use batter::lifecycle::RunningSupervisor;\n"
-            "async fn discard(running: &RunningSupervisor) -> Result<(), std::sync::Arc<tokio::task::JoinError>> {\n"
+            "use batter::lifecycle::{CoordinatorFailure, RunningSupervisor};\n"
+            "async fn discard(running: &RunningSupervisor) -> Result<(), CoordinatorFailure> {\n"
             "    running.wait_report().await?;\n    Ok(())\n}\nfn main() {}\n",
             ("unused_must_use", "SharedShutdownReport"),
         ),

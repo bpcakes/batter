@@ -11,12 +11,96 @@ use std::{
 use tokio::{sync::watch, task::JoinError};
 use tracing::Instrument;
 
+/// Evidence that an owned supervisor coordinator task terminated without
+/// publishing a [`ShutdownReport`].
+///
+/// Only the owned-driver completion monitor constructs this value when joining
+/// the coordinator task, so an unrelated Tokio [`JoinError`] cannot mint a
+/// [`ShutdownFailure::Coordinator`] or [`super::FailedShutdown`] witness via
+/// [`check_shutdown`], [`super::classify_shutdown`], or
+/// [`super::ShutdownOutcome::from_checked`].
+///
+/// Direct `Debug` and `Display` formatting omits panic payloads. The native
+/// [`JoinError`] remains reachable via [`Deref`], [`Self::join_error`],
+/// [`Self::as_arc`], [`Self::into_join_error`], and
+/// [`std::error::Error::source`].
+///
+/// Migration: [`DriverOutcome`] and [`ShutdownFailure::Coordinator`] now carry
+/// [`CoordinatorFailure`] instead of raw `Arc<JoinError>`; inspect `JoinError`
+/// methods directly through [`Deref`] or [`Self::join_error`], or call
+/// [`Self::as_arc`] / [`Self::into_join_error`] when an `Arc<JoinError>` is
+/// needed.
+///
+/// ```compile_fail,E0451
+/// use std::sync::Arc;
+/// fn forge(error: Arc<tokio::task::JoinError>) -> batter_core::lifecycle::CoordinatorFailure {
+///     batter_core::lifecycle::CoordinatorFailure(error)
+/// }
+/// ```
+#[derive(Clone)]
+pub struct CoordinatorFailure(Arc<JoinError>);
+
+impl CoordinatorFailure {
+    fn new(error: JoinError) -> Self {
+        Self(Arc::new(error))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(error: Arc<JoinError>) -> Self {
+        Self(error)
+    }
+
+    /// Borrow the underlying coordinator [`JoinError`].
+    #[must_use]
+    pub fn join_error(&self) -> &JoinError {
+        &self.0
+    }
+
+    /// Borrow the shared [`Arc<JoinError>`] retained across observers.
+    #[must_use]
+    pub fn as_arc(&self) -> &Arc<JoinError> {
+        &self.0
+    }
+
+    /// Consume this witness into its shared [`JoinError`].
+    pub fn into_join_error(self) -> Arc<JoinError> {
+        self.0
+    }
+}
+
+impl Deref for CoordinatorFailure {
+    type Target = JoinError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CoordinatorFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shutdown coordinator terminated without a report")
+    }
+}
+
+impl std::fmt::Debug for CoordinatorFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for CoordinatorFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
 /// An owned driver's retained result, including a coordinator panic/abort.
-/// A JoinError does not establish that asynchronous cleanup completed.
-/// An Ok report must still be inspected for task and cleanup failures. Prefer
-/// [`RunningSupervisor::wait_checked`] or
-/// [`RunningSupervisor::shutdown_checked`] for ordinary application completion.
-pub type DriverOutcome = Result<SharedShutdownReport, Arc<JoinError>>;
+/// A [`CoordinatorFailure`] does not establish that asynchronous cleanup
+/// completed. An `Ok` report must still be inspected for task and cleanup
+/// failures. Prefer [`RunningSupervisor::wait_outcome`] or
+/// [`RunningSupervisor::shutdown_outcome`] (or `wait_checked` /
+/// `shutdown_checked`) for ordinary application completion.
+pub type DriverOutcome = Result<SharedShutdownReport, CoordinatorFailure>;
 
 /// Evidence that the published process report passed [`ShutdownReport::is_success`].
 ///
@@ -66,7 +150,7 @@ pub enum ShutdownFailure {
     /// The driver completed, but its report contains unsuccessful outcomes.
     Report(SharedShutdownReport),
     /// The coordinator terminated without producing a shutdown report.
-    Coordinator(Arc<JoinError>),
+    Coordinator(CoordinatorFailure),
 }
 
 impl std::fmt::Display for ShutdownFailure {
@@ -586,7 +670,7 @@ where
         let outcome = coordinator
             .await
             .map(|report| SharedShutdownReport(Arc::new(report)))
-            .map_err(Arc::new);
+            .map_err(CoordinatorFailure::new);
         let failed = outcome.is_err();
         // Publish before diagnostics: an application subscriber that panics
         // cannot prevent observers from receiving the coordinator failure.

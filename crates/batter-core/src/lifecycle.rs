@@ -38,8 +38,8 @@ pub use capability::{
     ReadinessApproval, RunningComponent, ShutdownHandle, ShutdownSignal,
 };
 pub use driver::{
-    DriverOutcome, RunningSupervisor, SharedShutdownReport, ShutdownFailure, ShutdownSuccess,
-    SupervisorObserver, UnapprovedSupervisor, check_shutdown,
+    CoordinatorFailure, DriverOutcome, RunningSupervisor, SharedShutdownReport, ShutdownFailure,
+    ShutdownSuccess, SupervisorObserver, UnapprovedSupervisor, check_shutdown,
 };
 pub use process::{
     Fatal, ProcessAdmissionError, ProcessCapacity, ProcessHandle, ProcessReceipt, ProcessScope,

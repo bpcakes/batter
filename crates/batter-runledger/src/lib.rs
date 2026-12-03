@@ -84,9 +84,11 @@ use runledger_runtime::{
     RuntimeShutdownFailure, RuntimeShutdownReport, RuntimeShutdownSignal,
 };
 use std::{
+    any::Any,
     future::Future,
     num::NonZeroU64,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -205,17 +207,26 @@ pub mod native {
 /// earlier process stop clock after this worker settled, causing
 /// [`batter_core::lifecycle::SettlementEvidence::disposition`] to downgrade to
 /// [`ManagedDisposition::Unsettled`] while the downcast `NativeReport` keeps
-/// its original [`RuntimeSettlement`]. Always read process cleanup authority
-/// from [`batter_core::lifecycle::ShutdownOutcome`] or
-/// [`batter_core::lifecycle::SettlementEvidence::disposition`], not from this
-/// type.
+/// its original [`RuntimeSettlement`]. Always read process-wide cleanup
+/// authority from [`batter_core::lifecycle::ShutdownOutcome`] (and inspect
+/// [`batter_core::lifecycle::ShutdownReport::cleanup`] for which finalizers
+/// actually ran or were skipped), not from this type or from any single
+/// component's evidence. Use
+/// [`batter_core::lifecycle::SettlementEvidence::disposition`] only to explain
+/// this single managed component's reconciled contribution to the process
+/// decision: a sibling direct or managed component can still cause the
+/// supervisor to skip process cleanup even when this worker is
+/// [`ManagedDisposition::Clean`].
 ///
 /// Migration: `NativeReport::is_success`, `NativeReport::allows_dependency_cleanup`,
-/// and `NativeReport::disposition` were removed so callers cannot act on
-/// unreconciled native snapshots; match [`batter_core::lifecycle::ShutdownOutcome`]
-/// or [`batter_core::lifecycle::SettlementEvidence::disposition`] for cleanup
-/// decisions, and downcast `NativeReport` only for diagnostics via
-/// [`Self::native`] or [`Self::settlement`].
+/// `NativeReport::disposition`, and `impl ManagedSettlement for NativeReport`
+/// were removed so callers cannot act on unreconciled native snapshots; match
+/// [`batter_core::lifecycle::ShutdownOutcome`] (and inspect
+/// [`batter_core::lifecycle::ShutdownReport::cleanup`]) for process-wide
+/// cleanup decisions, read
+/// [`batter_core::lifecycle::SettlementEvidence::disposition`] only to explain
+/// this worker's reconciled input, and downcast `NativeReport` only for
+/// diagnostics via [`Self::native`] or [`Self::settlement`].
 ///
 /// The classification is owned and cannot be forged or relabeled by consumers:
 ///
@@ -225,10 +236,11 @@ pub mod native {
 /// # }
 /// ```
 ///
-/// Inherent cleanup-disposition queries are intentionally absent on the
-/// diagnostic snapshot:
+/// Cleanup-disposition queries are intentionally absent on the diagnostic
+/// snapshot, even with [`batter_core::lifecycle::ManagedSettlement`] in scope:
 ///
 /// ```compile_fail,E0599
+/// use batter_core::lifecycle::ManagedSettlement;
 /// fn stale_cleanup_check(report: &batter_runledger::NativeReport) {
 ///     let _ = report.disposition();
 /// }
@@ -251,11 +263,16 @@ impl NativeReport {
     }
 }
 
-impl ManagedSettlement for NativeReport {
+/// Private settlement carrier so [`NativeReport`] never implements
+/// [`ManagedSettlement`] publicly and cannot expose an unreconciled
+/// disposition even when that trait is imported.
+struct ClassifiedNativeReport(NativeReport);
+
+impl ManagedSettlement for ClassifiedNativeReport {
     fn disposition(&self) -> ManagedDisposition {
-        let report = self.settlement.report();
+        let report = self.0.settlement.report();
         let latest_prior_interruption_at = report.latest_prior_callback_interruption_at();
-        match &self.settlement {
+        match &self.0.settlement {
             RuntimeSettlement::Clean(_) => ManagedDisposition::Clean,
             RuntimeSettlement::StoppedWithFailures(stopped) => {
                 match (report.cause(), stopped.failure()) {
@@ -296,6 +313,10 @@ impl ManagedSettlement for NativeReport {
                 }
             }
         }
+    }
+
+    fn into_diagnostic(self) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(self.0)
     }
 }
 
@@ -433,16 +454,18 @@ struct ReportFuture<F> {
     policy: CallbackCleanupPolicy,
 }
 impl<F: Future<Output = RuntimeShutdownReport>> Future for ReportFuture<F> {
-    type Output = NativeReport;
+    type Output = ClassifiedNativeReport;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let policy = self.policy;
-        self.inner.as_mut().poll(cx).map(|native| NativeReport {
-            settlement: match policy {
-                CallbackCleanupPolicy::Conservative => native.classify(),
-                CallbackCleanupPolicy::AssumeOwnedCallbacks => {
-                    runledger_runtime::low_level::classify_assuming_owned_callbacks(native)
-                }
-            },
+        self.inner.as_mut().poll(cx).map(|native| {
+            ClassifiedNativeReport(NativeReport {
+                settlement: match policy {
+                    CallbackCleanupPolicy::Conservative => native.classify(),
+                    CallbackCleanupPolicy::AssumeOwnedCallbacks => {
+                        runledger_runtime::low_level::classify_assuming_owned_callbacks(native)
+                    }
+                },
+            })
         })
     }
 }

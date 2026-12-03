@@ -13,8 +13,10 @@ pub use report::{
 use super::{Component, ComponentExit, ComponentFuture, RegisteredComponent, ShutdownBudget};
 use crate::{BoxError, operation::OperationContext};
 use std::{
+    any::Any,
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -79,6 +81,22 @@ pub trait ManagedSettlement: Send + Sync + 'static {
     /// Classify termination and cleanup using the process clock for every
     /// interruption timestamp, as required by [`ManagedDisposition`].
     fn disposition(&self) -> ManagedDisposition;
+
+    /// Convert this settlement into the diagnostic payload retained for
+    /// [`SettlementEvidence::downcast_ref`].
+    ///
+    /// Defaults to retaining `self`. Adapters whose raw native classification
+    /// can diverge from the coordinator's reconciled
+    /// [`SettlementEvidence::disposition`] should implement
+    /// [`ManagedSettlement`] on a private wrapper and override this method to
+    /// expose only a diagnostic view that cannot report an unreconciled
+    /// disposition.
+    fn into_diagnostic(self) -> Arc<dyn Any + Send + Sync>
+    where
+        Self: Sized,
+    {
+        Arc::new(self)
+    }
 }
 
 /// The portion of the supervisor's shutdown budget available to a native runtime.

@@ -216,6 +216,16 @@ pub enum ShutdownOutcome {
 impl ShutdownOutcome {
     /// Classify a checked shutdown result into its exhaustive outcome without
     /// reading [`super::ShutdownReport`] fields.
+    ///
+    /// An unrelated Tokio `JoinError` cannot mint a coordinator failure:
+    ///
+    /// ```compile_fail,E0308
+    /// use batter_core::lifecycle::{ShutdownFailure, ShutdownOutcome};
+    /// use std::sync::Arc;
+    /// fn forge(error: Arc<tokio::task::JoinError>) -> ShutdownOutcome {
+    ///     ShutdownOutcome::from_checked(Err(ShutdownFailure::Coordinator(error)))
+    /// }
+    /// ```
     pub fn from_checked(outcome: Result<ShutdownSuccess, ShutdownFailure>) -> Self {
         match outcome {
             Ok(success) => Self::Clean(success),
@@ -245,6 +255,16 @@ impl From<Result<ShutdownSuccess, ShutdownFailure>> for ShutdownOutcome {
 }
 
 /// Classify a raw [`DriverOutcome`] into an exhaustive [`ShutdownOutcome`].
+///
+/// An unrelated Tokio `JoinError` cannot mint a coordinator failure:
+///
+/// ```compile_fail,E0308
+/// use batter_core::lifecycle::{ShutdownOutcome, classify_shutdown};
+/// use std::sync::Arc;
+/// fn forge(error: Arc<tokio::task::JoinError>) -> ShutdownOutcome {
+///     classify_shutdown(Err(error))
+/// }
+/// ```
 pub fn classify_shutdown(outcome: DriverOutcome) -> ShutdownOutcome {
     match outcome {
         Ok(report) => report.classify(),

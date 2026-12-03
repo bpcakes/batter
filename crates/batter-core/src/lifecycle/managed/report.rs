@@ -119,12 +119,20 @@ pub struct SettlementEvidence {
 
 impl SettlementEvidence {
     pub(super) fn new<R: ManagedSettlement>(report: R) -> Self {
-        let report = Arc::new(report);
         let classified = catch_unwind(AssertUnwindSafe(|| report.disposition()));
-        let (disposition, classification_failure) = match classified {
-            Ok(disposition) => (disposition, None),
-            Err(payload) => (
+        let diagnostic = catch_unwind(AssertUnwindSafe(|| report.into_diagnostic()));
+        let (disposition, report, classification_failure) = match (classified, diagnostic) {
+            (Ok(disposition), Ok(report)) => (disposition, report, None),
+            (Err(payload), Ok(report)) => (
                 ManagedDisposition::Unsettled,
+                report,
+                Some(ManagedFailure::Panicked(Arc::new(PanicPayload::new(
+                    payload,
+                )))),
+            ),
+            (Ok(_), Err(payload)) | (Err(payload), Err(_)) => (
+                ManagedDisposition::Unsettled,
+                Arc::new(()) as Arc<dyn Any + Send + Sync>,
                 Some(ManagedFailure::Panicked(Arc::new(PanicPayload::new(
                     payload,
                 )))),
@@ -137,8 +145,15 @@ impl SettlementEvidence {
         }
     }
 
-    /// Exhaustive termination and cleanup classification for this native report,
-    /// reconciled against any earlier process stop clock observed by the coordinator.
+    /// Exhaustive termination and cleanup classification for this single
+    /// managed component, reconciled against any earlier process stop clock
+    /// observed by the coordinator.
+    ///
+    /// This explains only this component's input to the coordinator's cleanup
+    /// decision. Always read process-wide cleanup authority from
+    /// [`crate::lifecycle::ShutdownOutcome`] and inspect
+    /// [`crate::lifecycle::ShutdownReport::cleanup`] for which finalizers
+    /// actually ran or were skipped.
     ///
     /// Migration: replace `SettlementEvidence::is_success` and
     /// `SettlementEvidence::allows_dependency_cleanup` with a match on `evidence.disposition()`.
@@ -151,8 +166,9 @@ impl SettlementEvidence {
         self.disposition = self.disposition.reconcile_stop_clock(stop_started);
     }
 
-    /// Borrow the original adapter report for explicit trusted inspection.
-    pub fn downcast_ref<R: ManagedSettlement>(&self) -> Option<&R> {
+    /// Borrow the original adapter diagnostic report for explicit trusted
+    /// inspection.
+    pub fn downcast_ref<R: Any + Send + Sync + 'static>(&self) -> Option<&R> {
         self.report.downcast_ref()
     }
 }

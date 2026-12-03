@@ -88,15 +88,21 @@ impl AbortDeadline {
         Arc::ptr_eq(&self.shared, shared)
     }
 
-    /// Return the abort instant only if the current thread/runtime shares this
-    /// observation's Tokio clock domain (the same current-thread runtime, or
-    /// any multithread/system clock).
+    /// Return the abort instant only if this observation's clock epoch is still
+    /// active on the originating supervisor and the current thread/runtime
+    /// shares this observation's Tokio clock domain (the same current-thread
+    /// runtime, or any multithread/system clock).
     ///
-    /// Returns `None` on an incompatible clock domain so a caller on a
-    /// different paused or adjustable runtime cannot accidentally pass this
-    /// instant into `tokio::time::sleep_until` on the wrong clock.
+    /// Returns `None` if launch-time clock rebinding superseded this prelaunch
+    /// observation (refresh via [`Self::changed`] or
+    /// [`ShutdownSignal::abort_deadline`]) or if the current thread/runtime
+    /// uses an incompatible clock domain, so a caller cannot accidentally pass
+    /// a stale or foreign instant into `tokio::time::sleep_until`.
     #[must_use]
     pub fn instant_on_current_clock(&self) -> Option<tokio::time::Instant> {
+        if !self.shared.is_current_deadline_epoch(self.epoch) {
+            return None;
+        }
         self.clock
             .shares_domain(&DriverClock::capture())
             .then_some(self.instant)
@@ -106,9 +112,15 @@ impl AbortDeadline {
     /// domain that owns it.
     ///
     /// Returns `Some(Duration::ZERO)` once the deadline has passed on its
-    /// owning clock, or `None` if the owning clock could not be sampled.
+    /// owning clock, or `None` if launch-time clock rebinding superseded this
+    /// observation (refresh via [`Self::changed`] or
+    /// [`ShutdownSignal::abort_deadline`]) or the owning clock could not be
+    /// sampled.
     #[must_use]
     pub fn remaining(&self) -> Option<Duration> {
+        if !self.shared.is_current_deadline_epoch(self.epoch) {
+            return None;
+        }
         match self.clock.sample() {
             ClockSample::Current(now) => Some(self.instant.saturating_duration_since(now)),
             ClockSample::LowerBound(_) => None,

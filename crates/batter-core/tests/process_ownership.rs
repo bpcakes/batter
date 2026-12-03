@@ -644,7 +644,7 @@ async fn owned_driver_panic_is_retained_for_observers_without_hanging() {
     let error = outcome.unwrap_err();
     assert!(error.is_panic());
     let again = observer.wait().await.unwrap_err();
-    assert!(Arc::ptr_eq(&error, &again));
+    assert!(Arc::ptr_eq(error.as_arc(), again.as_arc()));
 }
 
 #[tokio::test]

@@ -184,7 +184,7 @@ async fn coordinator_failure_reaches_anyhow_with_original_join_error() {
     let ShutdownFailure::Coordinator(repeated) = observer.wait_checked().await.unwrap_err() else {
         panic!("repeat observation must retain coordinator failure")
     };
-    assert!(Arc::ptr_eq(join, &repeated));
+    assert!(Arc::ptr_eq(join.as_arc(), repeated.as_arc()));
     assert_eq!(process_exit(Err(error)), ExitCode::FAILURE);
 }
 

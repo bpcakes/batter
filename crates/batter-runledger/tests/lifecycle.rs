@@ -3,10 +3,7 @@
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 use batter_core::{
     cleanup::CleanupBudget,
-    lifecycle::{
-        ManagedDisposition, ManagedSettlement, Readiness, ShutdownBudget, ShutdownOutcome,
-        Supervisor,
-    },
+    lifecycle::{ManagedDisposition, Readiness, ShutdownBudget, ShutdownOutcome, Supervisor},
     operation::OperationContext,
 };
 use batter_runledger::{
@@ -300,10 +297,10 @@ async fn assumed_owned_callbacks_registration_stays_inert_validated_and_clean_wi
         .unwrap();
     assert_eq!(evidence.disposition(), ManagedDisposition::Clean);
     let native = evidence.downcast_ref::<NativeReport>().unwrap();
-    assert_eq!(
-        <NativeReport as ManagedSettlement>::disposition(native),
-        ManagedDisposition::Clean
-    );
+    assert!(matches!(
+        native.settlement(),
+        runledger_runtime::RuntimeSettlement::Clean(_)
+    ));
 }
 
 #[test]
