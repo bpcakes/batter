@@ -1,0 +1,1 @@
+{"v":1,"id":"01a23b90-68c9-7534-87cb-e471513a8cbd","replica":"f33172a6","deps":["01a23b6e-6cbe-7419-abc4-6134e975356f"],"actor":{"agent":"human"},"op":"claim","issue":"01a23731-c29a-7476-bfaa-8c54a56db6e7","data":{"mode":"online","generation":1},"where":{"branch":"feat/sqlx-decision-query-0naj.4","commit":"2416983db810f54503e403103f8926e837225008"}}
