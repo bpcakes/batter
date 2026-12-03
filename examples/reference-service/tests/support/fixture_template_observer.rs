@@ -20,11 +20,7 @@ pub async fn template_recovery() -> ProbeResult {
         .start(|scope| {
             Box::pin(async move {
                 let spec = template_spec(&[], "observed-template-recovery-v1");
-                let template = scope
-                    .template(spec, |_| async {
-                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-                    })
-                    .await?;
+                let template = scope.template(spec, |_| Box::pin(async { Ok(()) })).await?;
                 let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
                 scope.from_template(&template, &plan).await?;
                 Ok::<_, FixtureError>(template.database_name().to_owned())
