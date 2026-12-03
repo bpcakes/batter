@@ -46,6 +46,9 @@ pub(super) mod private {
     }
 
     pub trait ScalarElement: Sized {
+        /// `'static` element type preserving SQLx's compile-time array check shape.
+        type StaticElem: 'static;
+
         fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError>;
         fn encode_opt_elem_arr(
             s: Option<&[Option<Self>]>,
@@ -56,6 +59,9 @@ pub(super) mod private {
     }
 
     pub trait ArrayElement: Sized {
+        /// `'static` element type preserving SQLx's compile-time array check shape.
+        type StaticElem: 'static;
+
         fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError>;
         fn dismantle_slice(_: &mut [Self]) {}
     }
@@ -160,6 +166,20 @@ pub(super) mod private {
 /// ```
 pub trait PgDecisionBind: private::Sealed {}
 
+/// Internal lifetime-erased SQLx witness mapping for [`PgDecisionBind`] types
+/// used by checked decision query macro expansion.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "the trait bound `{Self}: PgDecisionBind` is not satisfied",
+    label = "the trait `PgDecisionBind` is not implemented for `{Self}`",
+    note = "checked decision query parameters must implement `PgDecisionBind` (built-in PostgreSQL OIDs; pass `serde_json::Value` instead of `sqlx::types::Json`, or cast from built-in OIDs in SQL)"
+)]
+pub trait CheckedBind: PgDecisionBind {
+    /// `'static` Rust type preserving `Self`'s SQLx compile-time parameter
+    /// check shape without borrowing caller locals or temporaries.
+    type StaticWitness: 'static;
+}
+
 pub(super) fn bind_parameter<T: PgDecisionBind>(state: &mut ArgumentsState, value: &mut T) {
     struct DismantleOnDrop<'a, T: private::Sealed>(&'a mut T);
     impl<T: private::Sealed> Drop for DismantleOnDrop<'_, T> {
@@ -219,6 +239,9 @@ macro_rules! impl_owned_scalar {
             fn encode_oid_bound(&self, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_bound(args, self) }
         }
         impl PgDecisionBind for $ty {}
+        impl CheckedBind for $ty {
+            type StaticWitness = $ty;
+        }
         impl private::NonOptional for $ty {
             fn encode_opt_ref(v: Option<&Self>, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_opt(args, v) }
         }
@@ -226,6 +249,9 @@ macro_rules! impl_owned_scalar {
             fn encode_oid_bound(&self, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_bound(args, *self) }
         }
         impl PgDecisionBind for &$ty {}
+        impl CheckedBind for &$ty {
+            type StaticWitness = &'static $ty;
+        }
         impl private::NonOptional for &$ty {
             fn encode_opt_ref(v: Option<&Self>, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_opt(args, v.copied()) }
         }
@@ -235,6 +261,7 @@ macro_rules! impl_owned_scalar {
 macro_rules! impl_owned_element {
     ($($ty:ty),* $(,)?) => { $(
         impl private::ScalarElement for $ty {
+            type StaticElem = $ty;
             fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_arr::<Self, _>(args, s) }
             fn encode_opt_elem_arr(s: Option<&[Option<Self>]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_arr::<Self, _>(args, s) }
         }
@@ -249,6 +276,9 @@ macro_rules! impl_borrowed_slice {
             }
         }
         impl PgDecisionBind for &$slice {}
+        impl CheckedBind for &$slice {
+            type StaticWitness = &'static $slice;
+        }
         impl private::NonOptional for &$slice {
             fn encode_opt_ref(
                 v: Option<&Self>,
@@ -263,6 +293,9 @@ macro_rules! impl_borrowed_slice {
             }
         }
         impl PgDecisionBind for &&$slice {}
+        impl CheckedBind for &&$slice {
+            type StaticWitness = &'static &'static $slice;
+        }
         impl private::NonOptional for &&$slice {
             fn encode_opt_ref(
                 v: Option<&Self>,
@@ -272,6 +305,7 @@ macro_rules! impl_borrowed_slice {
             }
         }
         impl private::ScalarElement for &$slice {
+            type StaticElem = &'static $slice;
             fn encode_arr<'r>(
                 s: Option<&'r [Self]>,
                 args: &mut EncodedArguments,
@@ -298,6 +332,9 @@ macro_rules! impl_cow {
             }
         }
         impl PgDecisionBind for Cow<'_, $borrowed> {}
+        impl CheckedBind for Cow<'_, $borrowed> {
+            type StaticWitness = Cow<'static, $borrowed>;
+        }
         impl private::NonOptional for Cow<'_, $borrowed> {
             fn encode_opt_ref(
                 v: Option<&Self>,
@@ -312,6 +349,9 @@ macro_rules! impl_cow {
             }
         }
         impl PgDecisionBind for &Cow<'_, $borrowed> {}
+        impl CheckedBind for &Cow<'_, $borrowed> {
+            type StaticWitness = &'static Cow<'static, $borrowed>;
+        }
         impl private::NonOptional for &Cow<'_, $borrowed> {
             fn encode_opt_ref(
                 v: Option<&Self>,
@@ -357,6 +397,7 @@ impl_cow!(str);
 impl_cow!([u8]);
 
 impl private::ScalarElement for Cow<'_, str> {
+    type StaticElem = Cow<'static, str>;
     fn encode_arr<'r>(
         s: Option<&'r [Self]>,
         args: &mut EncodedArguments,
@@ -379,6 +420,9 @@ impl<const N: usize> private::Sealed for [u8; N] {
     }
 }
 impl<const N: usize> PgDecisionBind for [u8; N] {}
+impl<const N: usize> CheckedBind for [u8; N] {
+    type StaticWitness = [u8; N];
+}
 impl<const N: usize> private::NonOptional for [u8; N] {
     fn encode_opt_ref(v: Option<&Self>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         add_oid_opt(args, v.map(<[u8; N]>::as_slice))
@@ -390,12 +434,16 @@ impl<const N: usize> private::Sealed for &[u8; N] {
     }
 }
 impl<const N: usize> PgDecisionBind for &[u8; N] {}
+impl<const N: usize> CheckedBind for &[u8; N] {
+    type StaticWitness = &'static [u8; N];
+}
 impl<const N: usize> private::NonOptional for &[u8; N] {
     fn encode_opt_ref(v: Option<&Self>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         add_oid_opt(args, v.copied().map(<[u8; N]>::as_slice))
     }
 }
 impl<const N: usize> private::ScalarElement for [u8; N] {
+    type StaticElem = [u8; N];
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         add_oid_arr::<Self, _>(args, s)
     }

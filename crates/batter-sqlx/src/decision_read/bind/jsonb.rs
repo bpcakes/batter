@@ -19,7 +19,7 @@ pub(super) use super::jsonb_walk::drop_value_iteratively;
 #[cfg(test)]
 pub(super) use super::jsonb_walk::{MAX_JSONB_CONTAINER_DEPTH, Step};
 use super::{
-    EncodedArguments, PgDecisionBind, add_oid_arr, add_oid_bound, add_oid_opt,
+    CheckedBind, EncodedArguments, PgDecisionBind, add_oid_arr, add_oid_bound, add_oid_opt,
     frame::{BIND_FRAME_LIMIT_ERR, WireBudget, ensure_fits},
     jsonb_walk::{
         BoundedBuf, BoundedCounter, JsonSink, drop_value_with_worklist, write_json_bounded,
@@ -220,6 +220,9 @@ impl Sealed for Value {
     }
 }
 impl PgDecisionBind for Value {}
+impl CheckedBind for Value {
+    type StaticWitness = Value;
+}
 impl NonOptional for Value {
     fn encode_opt_ref(v: Option<&Self>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         let max_bytes = args.max_bytes();
@@ -233,6 +236,9 @@ impl Sealed for &Value {
     }
 }
 impl PgDecisionBind for &Value {}
+impl CheckedBind for &Value {
+    type StaticWitness = &'static Value;
+}
 impl NonOptional for &Value {
     fn encode_opt_ref(v: Option<&Self>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         let max_bytes = args.max_bytes();
@@ -241,6 +247,7 @@ impl NonOptional for &Value {
 }
 
 impl ScalarElement for Value {
+    type StaticElem = Value;
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         encode_jsonb_slice(s.map(JsonbSlice::Owned), args)
     }
@@ -267,6 +274,7 @@ impl ScalarElement for Value {
 }
 
 impl ScalarElement for &Value {
+    type StaticElem = &'static Value;
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         encode_jsonb_slice(s.map(JsonbSlice::Borrowed), args)
     }

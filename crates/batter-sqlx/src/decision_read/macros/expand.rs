@@ -1,11 +1,14 @@
 //! Internal expansion helper for checked decision query macros.
 //!
-//! Binds each argument eagerly in left-to-right order through
-//! [`crate::__decision_query::CheckedArgs::bind`] (so owned `serde_json::Value`
-//! parameters are encoded and iteratively dismantled before subsequent argument
-//! expressions evaluate) and retains only zero-sized type witnesses for the
-//! uncalled `::sqlx::query*!` compile-time check closures. Chunked 16- and
-//! 4-argument peeling arms keep macro recursion depth well below Rust's default
+//! Evaluates and encodes each argument in strict left-to-right `let`
+//! statements via [`crate::low_level::__decision_query::CheckedArgs::bind`],
+//! dropping every argument's temporaries (including `RefCell` borrows, mutex
+//! guards, and iteratively dismantled owned `serde_json::Value`s) before the
+//! next expression evaluates. Each binding uses a `@ _` identifier pattern so
+//! caller-scope constants or unit structs can never collide as path patterns,
+//! and retains only a `'static` zero-sized `ArgWitness` for the uncalled
+//! `::sqlx::query*!` compile-time check closures. Chunked 16- and 4-argument
+//! peeling arms keep macro recursion depth well below Rust's default
 //! `recursion_limit = 128` for statements with hundreds of parameters.
 
 /// Internal expansion helper for checked decision query macros.
@@ -19,10 +22,11 @@ macro_rules! __decision_query_expand {
         src = [$($src:tt)*],
         rest = [],
     ) => {{
-        let __args = $crate::__decision_query::CheckedArgs::new();
+        let __batter_decision_query_args @ _ =
+            $crate::low_level::__decision_query::CheckedArgs::new();
         $crate::__decision_query_expand!(
             @peel
-            args = __args,
+            args = __batter_decision_query_args,
             mode = $mode,
             out = [$($out)*],
             src = [$($src)*],
@@ -38,10 +42,11 @@ macro_rules! __decision_query_expand {
         src = [$($src:tt)*],
         rest = [$($rest:expr),+],
     ) => {{
-        let mut __args = $crate::__decision_query::CheckedArgs::new();
+        let mut __batter_decision_query_args @ _ =
+            $crate::low_level::__decision_query::CheckedArgs::new();
         $crate::__decision_query_expand!(
             @peel
-            args = __args,
+            args = __batter_decision_query_args,
             mode = $mode,
             out = [$($out)*],
             src = [$($src)*],
@@ -64,37 +69,43 @@ macro_rules! __decision_query_expand {
             $e12:expr, $e13:expr, $e14:expr, $e15:expr
             $(, $tail:expr)*
         ],
-    ) => {
-        match $args.bind($e0) { w0 =>
-        match $args.bind($e1) { w1 =>
-        match $args.bind($e2) { w2 =>
-        match $args.bind($e3) { w3 =>
-        match $args.bind($e4) { w4 =>
-        match $args.bind($e5) { w5 =>
-        match $args.bind($e6) { w6 =>
-        match $args.bind($e7) { w7 =>
-        match $args.bind($e8) { w8 =>
-        match $args.bind($e9) { w9 =>
-        match $args.bind($e10) { w10 =>
-        match $args.bind($e11) { w11 =>
-        match $args.bind($e12) { w12 =>
-        match $args.bind($e13) { w13 =>
-        match $args.bind($e14) { w14 =>
-        match $args.bind($e15) { w15 =>
-            $crate::__decision_query_expand!(
-                @peel
-                args = $args,
-                mode = $mode,
-                out = [$($out)*],
-                src = [$($src)*],
-                bound = [
-                    $($bound)*
-                    w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15
-                ],
-                rest = [$($tail),*],
-            )
-        }}}}}}}}}}}}}}}}
-    };
+    ) => {{
+        let __batter_decision_query_w0 @ _ = $args.bind($e0);
+        let __batter_decision_query_w1 @ _ = $args.bind($e1);
+        let __batter_decision_query_w2 @ _ = $args.bind($e2);
+        let __batter_decision_query_w3 @ _ = $args.bind($e3);
+        let __batter_decision_query_w4 @ _ = $args.bind($e4);
+        let __batter_decision_query_w5 @ _ = $args.bind($e5);
+        let __batter_decision_query_w6 @ _ = $args.bind($e6);
+        let __batter_decision_query_w7 @ _ = $args.bind($e7);
+        let __batter_decision_query_w8 @ _ = $args.bind($e8);
+        let __batter_decision_query_w9 @ _ = $args.bind($e9);
+        let __batter_decision_query_w10 @ _ = $args.bind($e10);
+        let __batter_decision_query_w11 @ _ = $args.bind($e11);
+        let __batter_decision_query_w12 @ _ = $args.bind($e12);
+        let __batter_decision_query_w13 @ _ = $args.bind($e13);
+        let __batter_decision_query_w14 @ _ = $args.bind($e14);
+        let __batter_decision_query_w15 @ _ = $args.bind($e15);
+        $crate::__decision_query_expand!(
+            @peel
+            args = $args,
+            mode = $mode,
+            out = [$($out)*],
+            src = [$($src)*],
+            bound = [
+                $($bound)*
+                __batter_decision_query_w0 __batter_decision_query_w1
+                __batter_decision_query_w2 __batter_decision_query_w3
+                __batter_decision_query_w4 __batter_decision_query_w5
+                __batter_decision_query_w6 __batter_decision_query_w7
+                __batter_decision_query_w8 __batter_decision_query_w9
+                __batter_decision_query_w10 __batter_decision_query_w11
+                __batter_decision_query_w12 __batter_decision_query_w13
+                __batter_decision_query_w14 __batter_decision_query_w15
+            ],
+            rest = [$($tail),*],
+        )
+    }};
 
     (
         @peel
@@ -104,22 +115,25 @@ macro_rules! __decision_query_expand {
         src = [$($src:tt)*],
         bound = [$($bound:ident)*],
         rest = [$e0:expr, $e1:expr, $e2:expr, $e3:expr $(, $tail:expr)*],
-    ) => {
-        match $args.bind($e0) { w0 =>
-        match $args.bind($e1) { w1 =>
-        match $args.bind($e2) { w2 =>
-        match $args.bind($e3) { w3 =>
-            $crate::__decision_query_expand!(
-                @peel
-                args = $args,
-                mode = $mode,
-                out = [$($out)*],
-                src = [$($src)*],
-                bound = [$($bound)* w0 w1 w2 w3],
-                rest = [$($tail),*],
-            )
-        }}}}
-    };
+    ) => {{
+        let __batter_decision_query_w0 @ _ = $args.bind($e0);
+        let __batter_decision_query_w1 @ _ = $args.bind($e1);
+        let __batter_decision_query_w2 @ _ = $args.bind($e2);
+        let __batter_decision_query_w3 @ _ = $args.bind($e3);
+        $crate::__decision_query_expand!(
+            @peel
+            args = $args,
+            mode = $mode,
+            out = [$($out)*],
+            src = [$($src)*],
+            bound = [
+                $($bound)*
+                __batter_decision_query_w0 __batter_decision_query_w1
+                __batter_decision_query_w2 __batter_decision_query_w3
+            ],
+            rest = [$($tail),*],
+        )
+    }};
 
     (
         @peel
@@ -129,19 +143,18 @@ macro_rules! __decision_query_expand {
         src = [$($src:tt)*],
         bound = [$($bound:ident)*],
         rest = [$head:expr $(, $tail:expr)*],
-    ) => {
-        match $args.bind($head) {
-            w => $crate::__decision_query_expand!(
-                @peel
-                args = $args,
-                mode = $mode,
-                out = [$($out)*],
-                src = [$($src)*],
-                bound = [$($bound)* w],
-                rest = [$($tail),*],
-            ),
-        }
-    };
+    ) => {{
+        let __batter_decision_query_w @ _ = $args.bind($head);
+        $crate::__decision_query_expand!(
+            @peel
+            args = $args,
+            mode = $mode,
+            out = [$($out)*],
+            src = [$($src)*],
+            bound = [$($bound)* __batter_decision_query_w],
+            rest = [$($tail),*],
+        )
+    }};
 
     (
         @peel
@@ -152,13 +165,13 @@ macro_rules! __decision_query_expand {
         bound = [$($arg:ident)*],
         rest = [],
     ) => {{
-        let __sql: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
-        $crate::__decision_query::execute(
+        let __batter_sql @ _: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
+        $crate::low_level::__decision_query::execute(
             || ::sqlx::query!(
                 $sql $(+ $more)*
-                $(, $crate::__decision_query::phantom($arg))*
+                $(, $crate::low_level::__decision_query::phantom($arg))*
             ),
-            __sql,
+            __batter_sql,
             $args,
         )
     }};
@@ -172,17 +185,17 @@ macro_rules! __decision_query_expand {
         bound = [$($arg:ident)*],
         rest = [],
     ) => {{
-        let __sql: &'static ::core::primitive::str = ::core::include_str!(::core::concat!(
+        let __batter_sql @ _: &'static ::core::primitive::str = ::core::include_str!(::core::concat!(
             ::core::env!("CARGO_MANIFEST_DIR"),
             "/",
             $path
         ));
-        $crate::__decision_query::execute(
+        $crate::low_level::__decision_query::execute(
             || ::sqlx::query_file!(
                 $path
-                $(, $crate::__decision_query::phantom($arg))*
+                $(, $crate::low_level::__decision_query::phantom($arg))*
             ),
-            __sql,
+            __batter_sql,
             $args,
         )
     }};
@@ -196,13 +209,13 @@ macro_rules! __decision_query_expand {
         bound = [$($arg:ident)*],
         rest = [],
     ) => {{
-        let __sql: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
-        $crate::__decision_query::scalar(
+        let __batter_sql @ _: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
+        $crate::low_level::__decision_query::scalar(
             || ::sqlx::query_scalar!(
                 $sql $(+ $more)*
-                $(, $crate::__decision_query::phantom($arg))*
+                $(, $crate::low_level::__decision_query::phantom($arg))*
             ),
-            __sql,
+            __batter_sql,
             $args,
         )
     }};
@@ -216,17 +229,17 @@ macro_rules! __decision_query_expand {
         bound = [$($arg:ident)*],
         rest = [],
     ) => {{
-        let __sql: &'static ::core::primitive::str = ::core::include_str!(::core::concat!(
+        let __batter_sql @ _: &'static ::core::primitive::str = ::core::include_str!(::core::concat!(
             ::core::env!("CARGO_MANIFEST_DIR"),
             "/",
             $path
         ));
-        $crate::__decision_query::scalar(
+        $crate::low_level::__decision_query::scalar(
             || ::sqlx::query_file_scalar!(
                 $path
-                $(, $crate::__decision_query::phantom($arg))*
+                $(, $crate::low_level::__decision_query::phantom($arg))*
             ),
-            __sql,
+            __batter_sql,
             $args,
         )
     }};
@@ -240,32 +253,35 @@ macro_rules! __decision_query_expand {
         bound = [$($arg:ident)*],
         rest = [],
     ) => {{
-        let __sql: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
-        $crate::__decision_query::record_witness(|| ::sqlx::query!(
+        let __batter_sql @ _: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
+        $crate::low_level::__decision_query::record_witness(|| ::sqlx::query!(
             $sql $(+ $more)*
-            $(, $crate::__decision_query::phantom($arg))*
+            $(, $crate::low_level::__decision_query::phantom($arg))*
         ))
-        .check_fields(|__row| $($lead)* $($seg)::+ {
-            $($field: __row.$field),*
+        .check_fields(|__batter_row @ _| $($lead)* $($seg)::+ {
+            $($field: __batter_row.$field),*
         });
-        $crate::__decision_query::row(
+        $crate::low_level::__decision_query::row(
             || ::sqlx::query_as!(
                 $($lead)* $($seg)::+,
                 $sql $(+ $more)*
-                $(, $crate::__decision_query::phantom($arg))*
+                $(, $crate::low_level::__decision_query::phantom($arg))*
             ),
-            __sql,
+            __batter_sql,
             $args,
-            |__row: $crate::__decision_query::PgRow|
-                -> ::core::result::Result<$($lead)* $($seg)::+, $crate::__decision_query::SqlxError>
+            |__batter_row @ _: $crate::low_level::__decision_query::PgRow|
+                -> ::core::result::Result<
+                    $($lead)* $($seg)::+,
+                    $crate::low_level::__decision_query::SqlxError,
+                >
             {
-                $crate::__decision_query::require_column_count(
-                    &__row,
+                $crate::low_level::__decision_query::require_column_count(
+                    &__batter_row,
                     [$(::core::stringify!($field)),*].len(),
                 )?;
                 ::core::result::Result::Ok($($lead)* $($seg)::+ {
-                    $($field: $crate::__decision_query::try_get_field(
-                        &__row,
+                    $($field: $crate::low_level::__decision_query::try_get_field(
+                        &__batter_row,
                         ::core::stringify!($field),
                     )?),*
                 })
@@ -282,36 +298,39 @@ macro_rules! __decision_query_expand {
         bound = [$($arg:ident)*],
         rest = [],
     ) => {{
-        let __sql: &'static ::core::primitive::str = ::core::include_str!(::core::concat!(
+        let __batter_sql @ _: &'static ::core::primitive::str = ::core::include_str!(::core::concat!(
             ::core::env!("CARGO_MANIFEST_DIR"),
             "/",
             $path
         ));
-        $crate::__decision_query::record_witness(|| ::sqlx::query_file!(
+        $crate::low_level::__decision_query::record_witness(|| ::sqlx::query_file!(
             $path
-            $(, $crate::__decision_query::phantom($arg))*
+            $(, $crate::low_level::__decision_query::phantom($arg))*
         ))
-        .check_fields(|__row| $($lead)* $($seg)::+ {
-            $($field: __row.$field),*
+        .check_fields(|__batter_row @ _| $($lead)* $($seg)::+ {
+            $($field: __batter_row.$field),*
         });
-        $crate::__decision_query::row(
+        $crate::low_level::__decision_query::row(
             || ::sqlx::query_file_as!(
                 $($lead)* $($seg)::+,
                 $path
-                $(, $crate::__decision_query::phantom($arg))*
+                $(, $crate::low_level::__decision_query::phantom($arg))*
             ),
-            __sql,
+            __batter_sql,
             $args,
-            |__row: $crate::__decision_query::PgRow|
-                -> ::core::result::Result<$($lead)* $($seg)::+, $crate::__decision_query::SqlxError>
+            |__batter_row @ _: $crate::low_level::__decision_query::PgRow|
+                -> ::core::result::Result<
+                    $($lead)* $($seg)::+,
+                    $crate::low_level::__decision_query::SqlxError,
+                >
             {
-                $crate::__decision_query::require_column_count(
-                    &__row,
+                $crate::low_level::__decision_query::require_column_count(
+                    &__batter_row,
                     [$(::core::stringify!($field)),*].len(),
                 )?;
                 ::core::result::Result::Ok($($lead)* $($seg)::+ {
-                    $($field: $crate::__decision_query::try_get_field(
-                        &__row,
+                    $($field: $crate::low_level::__decision_query::try_get_field(
+                        &__batter_row,
                         ::core::stringify!($field),
                     )?),*
                 })

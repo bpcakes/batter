@@ -9,13 +9,15 @@ Exercises an isolated external consumer depending only on `batter` (`sqlx`) and
 - runtime execution with `sqlx/json` enabled enforces Batter's 127-container
   depth cap (with a depth-127 accepted boundary control) and eagerly dismantles
   owned deep `serde_json::Value` arguments before later `?` exits on a 256 KiB stack;
-- realistic PostgreSQL-producible `.sqlx/` routine drift (stale arity cache,
-  changed parameter type, changed scalar return type, renamed `SELECT *` row
-  column, narrowed `Int4` vs `i64`, `Void` -> returning row) and bind-count
-  mismatch fail the consumer's build;
+- realistic PostgreSQL-producible `.sqlx/` routine drift (changed parameter
+  type, changed scalar return type, renamed `SELECT *` row column, narrowed
+  `Int4` vs `i64`, `Void` -> returning row), offline cache miss, and bind-count
+  mismatch fail the consumer's build (while live `DATABASE_URL` / `cargo sqlx
+  prepare --check` detects routine arity drift on unchanged SQL);
 - non-OID parameters (`sqlx::types::Json`), post-check `.bind(...)`,
-  `PgDecisionBindable` on checked queries, and raw `sqlx::query_scalar!` on
-  `PgDecisionRead` remain rejected at compile time.
+  `PgDecisionBindable` on checked queries, non-`Debug` `decision_query_as!`
+  custom overrides, and raw `sqlx::query_scalar!` on `PgDecisionRead` remain
+  rejected at compile time.
 """
 
 from __future__ import annotations
@@ -34,6 +36,8 @@ DETAIL_SQL = (
 STATUS_SQL = "SELECT * FROM app.decide_handoff_status($1)"
 CLAIM_SQL = "SELECT app.claim_handoff($1)"
 LEGACY_JSON_SQL = 'SELECT json_typeof($1::json) AS "kind!"'
+CUSTOM_OVERRIDE_SQL = 'SELECT $1::text AS "status!: RedactedStatus"'
+NON_DEBUG_OVERRIDE_SQL = 'SELECT $1::text AS "status!: OpaqueStatus"'
 JSON_FIRST_SQL = 'SELECT jsonb_typeof($1) = $2 AS "matched!"'
 MANY_BINDS_COUNT = 130
 MANY_BINDS_SQL = (
@@ -92,6 +96,8 @@ def baseline_entries() -> list[tuple[str, dict]]:
         ),
         query_entry(CLAIM_SQL, ["Uuid"], [col(0, "claim_handoff", "Void")], [None]),
         query_entry(LEGACY_JSON_SQL, ["Json"], [col(0, "kind!", "Text")], [None]),
+        query_entry(CUSTOM_OVERRIDE_SQL, ["Text"], [col(0, "status!: RedactedStatus", "Text")], [None]),
+        query_entry(NON_DEBUG_OVERRIDE_SQL, ["Text"], [col(0, "status!: OpaqueStatus", "Text")], [None]),
         query_entry(JSON_FIRST_SQL, ["Jsonb", "Text"], [col(0, "matched!", "Bool")], [None]),
         query_entry(
             MANY_BINDS_SQL,
@@ -123,6 +129,37 @@ struct HandoffDecision {{
 struct HandoffStatus {{
     allowed: Option<bool>,
     reason: Option<String>,
+}}
+
+#[allow(dead_code)]
+struct RedactedStatus(String);
+
+impl std::fmt::Debug for RedactedStatus {{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{
+        f.write_str("RedactedStatus(<redacted>)")
+    }}
+}}
+
+impl sqlx::Type<sqlx::Postgres> for RedactedStatus {{
+    fn type_info() -> sqlx::postgres::PgTypeInfo {{
+        <String as sqlx::Type<sqlx::Postgres>>::type_info()
+    }}
+    fn compatible(ty: &sqlx::postgres::PgTypeInfo) -> bool {{
+        <String as sqlx::Type<sqlx::Postgres>>::compatible(ty)
+    }}
+}}
+
+impl<'r> sqlx::Decode<'r, sqlx::Postgres> for RedactedStatus {{
+    fn decode(
+        value: sqlx::postgres::PgValueRef<'r>,
+    ) -> Result<Self, sqlx::error::BoxDynError> {{
+        <String as sqlx::Decode<'r, sqlx::Postgres>>::decode(value).map(Self)
+    }}
+}}
+
+#[allow(dead_code)]
+struct CustomStatusRow {{
+    status: RedactedStatus,
 }}
 
 #[allow(dead_code)]
@@ -204,6 +241,37 @@ async fn legacy_json_cast(
 ) -> Result<String, batter::sqlx::PgDecisionError> {{
     let query = decision_query_scalar!(r#"SELECT json_typeof($1::json) AS "kind!""#, doc);
     read.fetch_one(query).await
+}}
+
+#[allow(dead_code)]
+fn custom_redacted_debug_override(label: String) -> PgDecisionQuery<PgCheckedRow<CustomStatusRow>> {{
+    decision_query_as!(
+        CustomStatusRow {{ status }},
+        r#"SELECT $1::text AS "status!: RedactedStatus""#,
+        label.as_str(),
+    )
+}}
+
+#[allow(dead_code)]
+fn borrow_then_move_and_hygiene() -> PgDecisionQuery<PgCheckedScalar<bool>> {{
+    #[allow(non_camel_case_types, dead_code)]
+    struct w;
+    #[allow(non_camel_case_types, dead_code)]
+    struct w0;
+    #[allow(non_upper_case_globals, dead_code)]
+    const w1: () = ();
+    let doc = serde_json::json!({{"ok": true}});
+    let tag = String::from("object");
+    let _ = decision_query_scalar!(
+        r#"SELECT jsonb_typeof($1) = $2 AS "matched!""#,
+        &doc,
+        tag.as_str(),
+    );
+    decision_query_scalar!(
+        r#"SELECT jsonb_typeof($1) = $2 AS "matched!""#,
+        doc,
+        tag,
+    )
 }}
 
 #[allow(dead_code)]
@@ -385,10 +453,10 @@ def run_checked_decision_query_case(
         raise RuntimeError("checked decision query runtime jsonb tests did not pass")
 
     base = baseline_entries()
-    # Offline routine-drift and bind-count controls (consumer source unchanged).
+    # Offline routine-drift, cache-miss, and bind-count controls (consumer source unchanged).
     metadata_drifts = [
         (
-            "routine-arity-stale-cache",
+            "offline-cache-miss",
             [
                 query_entry(DECIDE_3ARG_SQL, ["Uuid", "Jsonb", "Text"], [col(0, "allowed!", "Bool")], [None]),
                 *base[1:],
@@ -504,6 +572,25 @@ def run_checked_decision_query_case(
             '    let _ = helper(q);\n'
             '}\n',
             ("error[E0277]", "PgDecisionBindable"),
+        ),
+        (
+            "row-non-debug-override-rejected",
+            'use batter::sqlx::decision_query_as;\n'
+            'struct OpaqueStatus(String);\n'
+            'impl sqlx::Type<sqlx::Postgres> for OpaqueStatus {\n'
+            '    fn type_info() -> sqlx::postgres::PgTypeInfo { <String as sqlx::Type<sqlx::Postgres>>::type_info() }\n'
+            '    fn compatible(ty: &sqlx::postgres::PgTypeInfo) -> bool { <String as sqlx::Type<sqlx::Postgres>>::compatible(ty) }\n'
+            '}\n'
+            'impl<\'r> sqlx::Decode<\'r, sqlx::Postgres> for OpaqueStatus {\n'
+            '    fn decode(v: sqlx::postgres::PgValueRef<\'r>) -> Result<Self, sqlx::error::BoxDynError> {\n'
+            '        <String as sqlx::Decode<\'r, sqlx::Postgres>>::decode(v).map(Self)\n'
+            '    }\n'
+            '}\n'
+            'struct OpaqueRow { status: OpaqueStatus }\n'
+            'fn main() {\n'
+            '    let _ = decision_query_as!(OpaqueRow { status }, r#"SELECT $1::text AS "status!: OpaqueStatus""#, "ok");\n'
+            '}\n',
+            ("error[E0277]", "Debug"),
         ),
         (
             "raw-sqlx-macro-still-rejected",

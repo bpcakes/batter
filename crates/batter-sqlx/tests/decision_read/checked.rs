@@ -11,7 +11,7 @@ use batter_sqlx::{
 };
 use std::{cell::Cell, time::Duration};
 
-const BUDGET: Duration = Duration::from_secs(20);
+pub(super) const BUDGET: Duration = Duration::from_secs(20);
 
 mod nested {
     #[derive(Debug, Eq, PartialEq)]
@@ -27,7 +27,7 @@ struct MultiRow {
     r#type: String,
 }
 
-async fn assert_checked_wire(
+pub(super) async fn assert_checked_wire(
     peer: &Peer,
     database: &PgProfiledPool,
     index: usize,
@@ -340,6 +340,22 @@ async fn checked_row_decodes_override_and_raw_ident_columns_and_rejects_runtime_
     .await;
     database.pool().close().await;
 
+    let comment_peer = Peer::start(Script::RowShape(RowShape::CommentOverride)).await;
+    let comment_db = comment_peer.database();
+    let comment_row = read(&comment_db, owner.context())
+        .fetch_one(multi_query())
+        .await
+        .unwrap();
+    assert_eq!(
+        comment_row,
+        MultiRow {
+            value: 42,
+            note: None,
+            r#type: "send".into(),
+        }
+    );
+    comment_db.pool().close().await;
+
     for (shape, expected_not_found) in [
         (RowShape::ExtraColumn, None),
         (RowShape::MissingColumn, Some("type")),
@@ -348,6 +364,7 @@ async fn checked_row_decodes_override_and_raw_ident_columns_and_rejects_runtime_
         (RowShape::EmptyTypeOverride, Some("value")),
         (RowShape::InvalidTypeOverride, Some("value")),
         (RowShape::SpaceBeforeColon, Some("value")),
+        (RowShape::KeywordTypeOverride, Some("value")),
         (RowShape::WrongType, None),
         (RowShape::NullWrongType, None),
     ] {

@@ -407,6 +407,11 @@ fn columns(kind: Kind, script: Script) -> &'static [(&'static str, u32, i16)] {
             Script::RowShape(RowShape::MultiValid) => {
                 &[("value!", INT8, 8), ("note", TEXT, -1), ("type!", TEXT, -1)]
             }
+            Script::RowShape(RowShape::CommentOverride) => &[
+                ("value!: /*units*/ i64", INT8, 8),
+                ("note", TEXT, -1),
+                ("type!", TEXT, -1),
+            ],
             Script::RowShape(RowShape::ExtraColumn) => &[
                 ("value!", INT8, 8),
                 ("note", TEXT, -1),
@@ -439,6 +444,11 @@ fn columns(kind: Kind, script: Script) -> &'static [(&'static str, u32, i16)] {
                 ("note", TEXT, -1),
                 ("type!", TEXT, -1),
             ],
+            Script::RowShape(RowShape::KeywordTypeOverride) => &[
+                ("value!: fn", INT8, 8),
+                ("note", TEXT, -1),
+                ("type!", TEXT, -1),
+            ],
             Script::RowShape(RowShape::WrongType) => &[
                 ("value!", TEXT, -1),
                 ("note", TEXT, -1),
@@ -457,11 +467,13 @@ fn row_shape_data(out: &mut Vec<u8>, shape: RowShape) {
     let text = |v: &str| Some(v.as_bytes().to_vec());
     match shape {
         RowShape::MultiValid
+        | RowShape::CommentOverride
         | RowShape::MissingColumn
         | RowShape::MalformedSuffix
         | RowShape::EmptyTypeOverride
         | RowShape::InvalidTypeOverride
         | RowShape::SpaceBeforeColon
+        | RowShape::KeywordTypeOverride
         | RowShape::NullWrongType => data_row(out, &[int8(42), None, text("send")]),
         RowShape::ExtraColumn => data_row(out, &[int8(42), None, text("send"), int8(9)]),
         RowShape::AmbiguousColumn => data_row(out, &[int8(42), int8(7), text("send")]),

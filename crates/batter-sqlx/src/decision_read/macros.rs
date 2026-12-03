@@ -244,10 +244,15 @@ macro_rules! decision_query_scalar {
 /// (no extra columns or missing fields), and exact Rust field types without
 /// implicit `.into()` widening (for custom output types, name the concrete
 /// type in the SQL column override, such as `AS "status!: MyStatus"`, rather
-/// than the wildcard `AS "status!: _"`). Every argument is evaluated once,
-/// left to right, and immediately encoded via [`crate::PgDecisionBind`]
-/// (casting legacy `json` or `citext` routine parameters explicitly via
-/// `$n::json` / `$n::citext` when their SQLx Rust type matches `jsonb`/`text`).
+/// than the wildcard `AS "status!: _"`). Because SQLx's `query!` /
+/// `query_file!` record witness derives [`std::fmt::Debug`] on its anonymous
+/// record type, every field type must implement [`std::fmt::Debug`] (implement
+/// a redacted `Debug` for sensitive domain types). Every argument is evaluated
+/// once, left to right, immediately encoded via [`crate::PgDecisionBind`] with
+/// its temporaries and source borrows released before subsequent arguments
+/// evaluate (casting legacy `json` or `citext` routine parameters explicitly
+/// via `$n::json` / `$n::citext` when their SQLx Rust type matches
+/// `jsonb`/`text`).
 ///
 /// At runtime, [`crate::PgCheckedRow`] enforces exact column count, unique
 /// column matching (allowing SQLx's `!`, `?`, and valid `: Type` override

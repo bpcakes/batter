@@ -172,7 +172,7 @@ fn checked_args_dismantles_deep_owned_json_immediately_before_later_early_return
                 deep = serde_json::Value::Array(vec![deep]);
             }
             let result: Result<(), &'static str> = (|| {
-                let mut args = crate::__decision_query::CheckedArgs::new();
+                let mut args = crate::low_level::__decision_query::CheckedArgs::new();
                 let _witness = args.bind(deep);
                 let _second: i64 = Err("later argument failed")?;
                 Ok(())

@@ -79,6 +79,7 @@ pub enum StalePlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowShape {
     MultiValid,
+    CommentOverride,
     ExtraColumn,
     MissingColumn,
     AmbiguousColumn,
@@ -86,6 +87,7 @@ pub enum RowShape {
     EmptyTypeOverride,
     InvalidTypeOverride,
     SpaceBeforeColon,
+    KeywordTypeOverride,
     WrongType,
     NullWrongType,
 }

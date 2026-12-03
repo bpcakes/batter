@@ -24,15 +24,37 @@ use std::{fmt, marker::PhantomData};
 /// Built-in `pg_type.oid` for `void` (`src/include/catalog/pg_type.dat`).
 const VOID_OID: Oid = Oid(2278);
 
+pub(super) use execute_private::ExecuteRows;
+
+pub(super) fn validate_void_row(row: &PgRow) -> Result<(), sqlx::Error> {
+    for (ordinal, column) in row.columns().iter().enumerate() {
+        let ty = column.type_info();
+        if ty.oid() != Some(VOID_OID) {
+            return Err(sqlx::Error::ColumnDecode {
+                index: ordinal.to_string(),
+                source: format!(
+                    "checked execute query returned unexpected non-VOID column type {ty}"
+                )
+                .into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) mod execute_private {
-    use sqlx::postgres::PgRow;
+    /// How `Prepared::execute` handles returned rows during stream drain.
+    #[derive(Clone, Copy)]
+    pub enum ExecuteRows {
+        /// Text-built `PgDecisionQuery::new`: discard returned rows immediately.
+        Ignore,
+        /// Compile-time-checked `decision_query_execute!`: inspect column OIDs
+        /// inline without retaining row payloads and reject any non-`VOID` column.
+        VoidOnly,
+    }
 
     pub trait Sealed {
-        /// Validate a returned row observed during `execute` after the response
-        /// completes and the connection retires.
-        fn validate_row(&self, _row: &PgRow) -> Result<(), sqlx::Error> {
-            Ok(())
-        }
+        const ROWS: ExecuteRows;
     }
 }
 
@@ -50,7 +72,9 @@ pub(super) mod execute_private {
 /// ```
 pub trait PgDecisionExecute: execute_private::Sealed + Send {}
 
-impl execute_private::Sealed for () {}
+impl execute_private::Sealed for () {
+    const ROWS: ExecuteRows = ExecuteRows::Ignore;
+}
 impl PgDecisionExecute for () {}
 
 /// Marker attached by [`crate::decision_query_execute!`] for a compile-time
@@ -63,12 +87,14 @@ impl PgDecisionExecute for () {}
 /// At runtime, any returned row whose columns are not all PostgreSQL `VOID`
 /// (`OID 2278`) fails closed with [`super::PgDecisionError::Statement`]
 /// carrying [`sqlx::Error::ColumnDecode`], catching deployed schema drift such
-/// as a `VOID` routine changed to return a boolean decision. (A drifted
-/// statement that returns zero rows reports `rows_affected() == 0`.)
+/// as a `VOID` routine changed to return a boolean decision without retaining
+/// row payloads in memory. (A drifted statement that returns zero rows reports
+/// `rows_affected() == 0`.)
 ///
-/// Construct this marker only through [`crate::decision_query_execute!`]; the
-/// `#[doc(hidden)]` macro-expansion module exists solely to satisfy Rust's
-/// `#[macro_export]` visibility rules and is not a supported constructor API.
+/// Construct this marker through [`crate::decision_query_execute!`]; the
+/// underlying macro-expansion constructors live under [`crate::low_level`]
+/// (`#[doc(hidden)]`) because bypassing the macro skips compile-time metadata
+/// verification.
 pub struct PgCheckedExecute(());
 
 impl fmt::Debug for PgCheckedExecute {
@@ -78,21 +104,7 @@ impl fmt::Debug for PgCheckedExecute {
 }
 
 impl execute_private::Sealed for PgCheckedExecute {
-    fn validate_row(&self, row: &PgRow) -> Result<(), sqlx::Error> {
-        for (ordinal, column) in row.columns().iter().enumerate() {
-            let ty = column.type_info();
-            if ty.oid() != Some(VOID_OID) {
-                return Err(sqlx::Error::ColumnDecode {
-                    index: ordinal.to_string(),
-                    source: format!(
-                        "checked execute query returned unexpected non-VOID column type {ty}"
-                    )
-                    .into(),
-                });
-            }
-        }
-        Ok(())
-    }
+    const ROWS: ExecuteRows = ExecuteRows::VoidOnly;
 }
 
 impl PgDecisionExecute for PgCheckedExecute {}
@@ -105,9 +117,10 @@ impl PgDecisionExecute for PgCheckedExecute {}
 /// additional unchecked `.bind(...)` calls and `execute` dispatch at compile
 /// time.
 ///
-/// Construct this marker only through [`crate::decision_query_scalar!`]; the
-/// `#[doc(hidden)]` macro-expansion module exists solely to satisfy Rust's
-/// `#[macro_export]` visibility rules and is not a supported constructor API.
+/// Construct this marker through [`crate::decision_query_scalar!`]; the
+/// underlying macro-expansion constructors live under [`crate::low_level`]
+/// (`#[doc(hidden)]`) because bypassing the macro skips compile-time metadata
+/// verification.
 pub struct PgCheckedScalar<T>(PhantomData<fn() -> T>);
 
 impl<T> fmt::Debug for PgCheckedScalar<T> {
@@ -139,9 +152,10 @@ where
 /// while preventing additional unchecked `.bind(...)` calls and `execute`
 /// dispatch at compile time.
 ///
-/// Construct this marker only through [`crate::decision_query_as!`]; the
-/// `#[doc(hidden)]` macro-expansion module exists solely to satisfy Rust's
-/// `#[macro_export]` visibility rules and is not a supported constructor API.
+/// Construct this marker through [`crate::decision_query_as!`]; the
+/// underlying macro-expansion constructors live under [`crate::low_level`]
+/// (`#[doc(hidden)]`) because bypassing the macro skips compile-time metadata
+/// verification.
 pub struct PgCheckedRow<O> {
     decode: fn(PgRow) -> Result<O, sqlx::Error>,
 }
@@ -162,20 +176,23 @@ impl<O: Send> PgDecisionDecode for PgCheckedRow<O> {
     type Output = O;
 }
 
-/// Internal runtime and compile-time witness helpers used by the checked
-/// decision query macros (`decision_query_execute!`, `decision_query_scalar!`,
-/// `decision_query_as!`).
+/// Unchecked low-level macro-expansion support for [`crate::decision_query_execute!`],
+/// [`crate::decision_query_scalar!`], and [`crate::decision_query_as!`].
 ///
-/// Rust requires items invoked from `#[macro_export]` macros to be `pub` on
-/// `$crate` (there is no macro-only visibility), and SQLx's `query*!` macros
-/// evaluate to the same Rust types as runtime `sqlx::query*()` constructors.
-/// This module is therefore an unavoidable Rust visibility boundary, **not**
-/// part of the supported or semver-covered public API and **not** an unchecked
-/// escape hatch: calling these functions directly bypasses compile-time SQL
-/// verification and is unsupported.
+/// Placed under [`crate::low_level`] (and `#[doc(hidden)]`) because Rust
+/// requires items invoked from `#[macro_export]` macros to be `pub` on `$crate`
+/// and SQLx's `query*!` macros produce the same Rust types as runtime
+/// `sqlx::query*()` constructors. Calling these functions directly bypasses
+/// compile-time SQL/metadata checking while still constructing `PgChecked*`
+/// markers: callers who bypass the macros own all SQL, parameter, and output
+/// verification and have no semver compatibility guarantee.
 #[doc(hidden)]
 pub mod macro_support {
     use super::*;
+
+    /// Internal lifetime-erased SQLx witness trait implemented for every
+    /// [`PgDecisionBind`] type.
+    pub use super::super::bind::CheckedBind;
 
     /// Alias for [`sqlx::postgres::PgRow`] used in macro-generated decoders.
     pub type PgRow = sqlx::postgres::PgRow;
@@ -183,17 +200,17 @@ pub mod macro_support {
     /// Alias for [`sqlx::Error`] used in macro-generated decoders.
     pub type SqlxError = sqlx::Error;
 
-    /// Zero-sized type witness carrying an already-bound argument's exact Rust
-    /// type into an uncalled SQLx witness closure without retaining the value.
-    pub struct ArgWitness<T>(PhantomData<fn() -> T>);
+    /// Zero-sized `'static` type witness carrying an already-encoded argument's
+    /// SQLx check shape without borrowing caller locals or temporaries.
+    pub struct ArgWitness<T: 'static>(PhantomData<fn() -> T>);
 
-    impl<T> Clone for ArgWitness<T> {
+    impl<T: 'static> Clone for ArgWitness<T> {
         fn clone(&self) -> Self {
             *self
         }
     }
 
-    impl<T> Copy for ArgWitness<T> {}
+    impl<T: 'static> Copy for ArgWitness<T> {}
 
     /// Internal OID-only parameter accumulator populated eagerly as each macro
     /// argument is evaluated.
@@ -215,8 +232,11 @@ pub mod macro_support {
 
         /// Immediately encode and append one built-in OID-backed parameter
         /// (installing the iterative JSON dismantling guard before subsequent
-        /// macro arguments evaluate) and return its zero-sized type witness.
-        pub fn bind<T: PgDecisionBind>(&mut self, mut value: T) -> ArgWitness<T> {
+        /// macro arguments evaluate) and return its `'static` type witness.
+        pub fn bind<T: PgDecisionBind + CheckedBind>(
+            &mut self,
+            mut value: T,
+        ) -> ArgWitness<T::StaticWitness> {
             bind_parameter(&mut self.arguments, &mut value);
             ArgWitness(PhantomData)
         }
@@ -228,12 +248,14 @@ pub mod macro_support {
         }
     }
 
-    // CheckedArgs must stay Send so `decision_query_*!` with `.await` in a
-    // later bind expression remains Send inside spawned futures.
+    // CheckedArgs and ArgWitness must stay Send + Sync so `decision_query_*!`
+    // with `.await` in a later bind expression remains Send inside spawned futures.
     const _: fn() = || {
         fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
         assert_send::<CheckedArgs>();
         assert_send::<ArgWitness<String>>();
+        assert_sync::<ArgWitness<String>>();
     };
 
     /// Zero-sized witness connecting an anonymous `sqlx::query!` record to an
@@ -245,13 +267,13 @@ pub mod macro_support {
         pub fn check_fields<O>(self, _check: impl FnOnce(R) -> O) {}
     }
 
-    /// Materialize a previously bound argument's exact Rust type inside an
-    /// uncalled witness closure without retaining the runtime value.
+    /// Materialize a previously bound argument's `'static` SQLx check type
+    /// inside an uncalled witness closure without borrowing caller inputs.
     #[allow(
         clippy::unreachable,
         reason = "only referenced inside uncalled compile-time witness closures"
     )]
-    pub fn phantom<T>(_: ArgWitness<T>) -> T {
+    pub fn phantom<T: 'static>(_: ArgWitness<T>) -> T {
         unreachable!("compile-time type witness must never be called at runtime")
     }
 
@@ -266,8 +288,9 @@ pub mod macro_support {
         RecordWitness(PhantomData)
     }
 
-    /// Verify that a SQLx `query!` witness targets PostgreSQL with zero
-    /// non-`VOID` output columns and seal a checked execute query.
+    /// Seal a checked execute query from a SQLx `query!` witness closure, SQL
+    /// text, and eagerly bound [`CheckedArgs`]. Calling this directly bypasses
+    /// compile-time SQL verification.
     pub fn execute<'q, A>(
         _witness: impl FnOnce() -> Query<'q, Postgres, A>,
         sql: &'static str,
@@ -276,8 +299,9 @@ pub mod macro_support {
         PgDecisionQuery::from_checked(sql, args.arguments, PgCheckedExecute(()))
     }
 
-    /// Verify that a SQLx `query_scalar!` witness targets PostgreSQL with one
-    /// non-`VOID` output column and seal a checked scalar query for `O`.
+    /// Seal a checked scalar query from a SQLx `query_scalar!` witness closure,
+    /// SQL text, and eagerly bound [`CheckedArgs`]. Calling this directly
+    /// bypasses compile-time SQL verification.
     pub fn scalar<'q, O, A>(
         _witness: impl FnOnce() -> QueryScalar<'q, Postgres, O, A>,
         sql: &'static str,
@@ -289,8 +313,9 @@ pub mod macro_support {
         PgDecisionQuery::from_checked(sql, args.arguments, PgCheckedScalar(PhantomData))
     }
 
-    /// Verify that a SQLx `query_as!` witness targets PostgreSQL for `O` and
-    /// seal a checked multi-column row query.
+    /// Seal a checked multi-column row query from a SQLx `query_as!` witness
+    /// closure, SQL text, eagerly bound [`CheckedArgs`], and row decoder.
+    /// Calling this directly bypasses compile-time SQL verification.
     pub fn row<'q, O, F, A>(
         _witness: impl FnOnce() -> Map<'q, Postgres, F, A>,
         sql: &'static str,

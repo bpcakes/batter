@@ -15,7 +15,10 @@
 //!   and fails closed with [`WireFailure::MultipleRows`] when a completed
 //!   command yields more than one row.
 
-use super::{PgDecisionDecode, PgDecisionExecute};
+use super::{
+    PgDecisionDecode, PgDecisionExecute,
+    checked::{ExecuteRows, validate_void_row},
+};
 use futures_util::TryStreamExt;
 use sqlx::{
     Connection, Either, Execute as SqlxExecute, Executor, PgConnection, Postgres, SqlStr,
@@ -47,7 +50,7 @@ enum SingleRow {
 
 pub(super) struct ExecuteOutput {
     result: PgQueryResult,
-    first_row: Option<PgRow>,
+    unexpected_row: Option<sqlx::Error>,
 }
 
 impl<'c> Prepared<'c> {
@@ -97,21 +100,27 @@ impl<'c> Prepared<'c> {
         self,
         sql: SqlStr,
         arguments: PgArguments,
+        rows: ExecuteRows,
     ) -> Result<ExecuteOutput, WireFailure> {
         self.collect(
             sql,
             arguments,
             ExecuteOutput {
                 result: PgQueryResult::default(),
-                first_row: None,
+                unexpected_row: None,
             },
             |output, step| match step {
                 Either::Left(result) => output.result.extend([result]),
-                Either::Right(row) => {
-                    if output.first_row.is_none() {
-                        output.first_row = Some(row);
+                Either::Right(row) => match rows {
+                    ExecuteRows::Ignore => {}
+                    ExecuteRows::VoidOnly => {
+                        if output.unexpected_row.is_none()
+                            && let Err(error) = validate_void_row(&row)
+                        {
+                            output.unexpected_row = Some(error);
+                        }
                     }
-                }
+                },
             },
         )
         .await
@@ -278,12 +287,12 @@ impl<D: PgDecisionExecute> Mode<D> for Execute {
         sql: SqlStr,
         arguments: PgArguments,
     ) -> impl Future<Output = Result<ExecuteOutput, WireFailure>> + Send + 'c {
-        prepared.execute(sql, arguments)
+        prepared.execute(sql, arguments, D::ROWS)
     }
 
-    fn decode(decode: D, wire: ExecuteOutput) -> Result<PgQueryResult, sqlx::Error> {
-        if let Some(row) = &wire.first_row {
-            decode.validate_row(row)?;
+    fn decode(_: D, wire: ExecuteOutput) -> Result<PgQueryResult, sqlx::Error> {
+        if let Some(error) = wire.unexpected_row {
+            return Err(error);
         }
         Ok(wire.result)
     }
