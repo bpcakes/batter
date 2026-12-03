@@ -490,6 +490,8 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "const _: fn(batter::sqlx::PgCheckedExecute) = |_: batter_sqlx::PgCheckedExecute| {};",
             "const _: fn(batter::sqlx::PgCheckedScalar<i64>) = |_: batter_sqlx::PgCheckedScalar<i64>| {};",
             "const _: fn(batter::sqlx::PgCheckedRow<i64>) = |_: batter_sqlx::PgCheckedRow<i64>| {};",
+            "fn bindable_identity<D: batter::sqlx::PgDecisionBindable>(_: D) where D: batter_sqlx::PgDecisionBindable {}",
+            "const _: fn(()) = bindable_identity;",
             "fn decision_read_identity(_: batter_sqlx::PgDecisionRead<'_>) {}",
             "const _: for<'a> fn(batter::sqlx::PgDecisionRead<'a>) = decision_read_identity;",
         ]

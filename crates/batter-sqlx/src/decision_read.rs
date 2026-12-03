@@ -15,8 +15,8 @@ pub use checked::{PgCheckedExecute, PgCheckedRow, PgCheckedScalar, PgDecisionExe
 pub use column::try_get_unique;
 pub use error::{PgDecisionError, PgDecisionStage};
 pub use query::{
-    PgDecisionColumn, PgDecisionDecode, PgDecisionMap, PgDecisionQuery, PgDecisionScalar,
-    PgDecisionTryMap,
+    PgDecisionBindable, PgDecisionColumn, PgDecisionDecode, PgDecisionMap, PgDecisionQuery,
+    PgDecisionScalar, PgDecisionTryMap,
 };
 
 use crate::{PgLease, PgProfiledPool, SendFuture};

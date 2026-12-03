@@ -33,7 +33,7 @@ async fn assert_checked_wire(
     index: usize,
     expected_sql: &str,
     expected_oids: &[u32],
-    expected_arg_count: usize,
+    expected_args: &[Option<&[u8]>],
 ) {
     assert_eq!(database.pool().size(), 0, "connection retired immediately");
     let transcript = peer.ended(index).await;
@@ -55,7 +55,14 @@ async fn assert_checked_wire(
     assert_eq!(tail[1], Frontend::Describe);
     assert_eq!(tail[2], Frontend::Sync);
     match &tail[3] {
-        Frontend::Bind(args) => assert_eq!(args.len(), expected_arg_count),
+        Frontend::Bind(args) => {
+            let actual: Vec<Option<&[u8]>> = args.iter().map(|arg| arg.value.as_deref()).collect();
+            assert_eq!(
+                actual.as_slice(),
+                expected_args,
+                "bound wire parameter payloads and order"
+            );
+        }
         other => panic!("expected Bind, got {other:?}"),
     }
     assert_eq!(tail[4], Frontend::Execute);
@@ -92,7 +99,7 @@ async fn checked_scalar_macros_preserve_protocol_and_sources() {
         0,
         r#"SELECT 42::bigint AS "value!""#,
         &[],
-        0,
+        &[],
     )
     .await;
 
@@ -112,7 +119,7 @@ async fn checked_scalar_macros_preserve_protocol_and_sources() {
         1,
         r#"SELECT $1::bigint AS "value!""#,
         &[encode::INT8],
-        1,
+        &[Some(&7_i64.to_be_bytes()[..])],
     )
     .await;
 
@@ -131,20 +138,20 @@ async fn checked_scalar_macros_preserve_protocol_and_sources() {
         2,
         r#"SELECT $1::bigint AS "value!""#,
         &[encode::INT8],
-        1,
+        &[Some(&9_i64.to_be_bytes()[..])],
     )
     .await;
     database.pool().close().await;
 }
 
 #[tokio::test]
-async fn checked_execute_macros_preserve_protocol_and_evaluation_order() {
-    let peer = Peer::start(Script::Row(42)).await;
-    let database = peer.database();
+async fn checked_execute_accepts_void_and_no_rows_and_rejects_non_void_drift() {
     let owner = OperationOwner::new(BUDGET).unwrap();
     let context = owner.context();
 
-    // Checked execute query with borrowed temporaries and exact-once left-to-right evaluation.
+    // VOID-returning routine (e.g. pg_notify): exact-once left-to-right eval AND wire payload order.
+    let void_peer = Peer::start(Script::VoidRow).await;
+    let void_db = void_peer.database();
     let order = Cell::new(Vec::<u8>::new());
     let record = |step: u8| {
         let mut seen = order.take();
@@ -163,7 +170,7 @@ async fn checked_execute_macros_preserve_protocol_and_evaluation_order() {
         "arguments evaluated once left-to-right"
     );
     assert_eq!(
-        read(&database, context)
+        read(&void_db, context)
             .execute(exec_query)
             .await
             .unwrap()
@@ -171,27 +178,70 @@ async fn checked_execute_macros_preserve_protocol_and_evaluation_order() {
         1
     );
     assert_checked_wire(
-        &peer,
-        &database,
+        &void_peer,
+        &void_db,
         0,
         "SELECT pg_notify($1::text, $2::text)",
         &[encode::TEXT, encode::TEXT],
-        2,
+        &[Some(b"item-1"), Some(b"item-2")],
     )
     .await;
+    void_db.pool().close().await;
 
-    // Void DO block execute query (zero parameters).
+    // Zero-column DO block (`NoData` + `CommandComplete("DO")`).
+    let done_peer = Peer::start(Script::CommandDone).await;
+    let done_db = done_peer.database();
     let do_query = decision_query_execute!("DO $$ BEGIN NULL; END $$");
     assert_eq!(
-        read(&database, context)
+        read(&done_db, context)
             .execute(do_query)
+            .await
+            .unwrap()
+            .rows_affected(),
+        0
+    );
+    assert_checked_wire(
+        &done_peer,
+        &done_db,
+        0,
+        "DO $$ BEGIN NULL; END $$",
+        &[],
+        &[],
+    )
+    .await;
+    done_db.pool().close().await;
+
+    // Runtime schema drift: a checked execute receiving a non-VOID row must fail closed,
+    // while text-built `PgDecisionQuery::new` still permits execute on row-returning SQL.
+    let drift_peer = Peer::start(Script::Row(42)).await;
+    let drift_db = drift_peer.database();
+    let err = read(&drift_db, context)
+        .execute(decision_query_execute!(
+            "SELECT pg_notify($1::text, $2::text)",
+            "chan",
+            "msg",
+        ))
+        .await
+        .unwrap_err();
+    let PgDecisionError::Statement(failure) = err else {
+        panic!("expected Statement error on non-VOID checked execute drift, got {err:?}");
+    };
+    assert!(
+        matches!(failure.native(), sqlx::Error::ColumnDecode { .. }),
+        "expected ColumnDecode, got {:?}",
+        failure.native()
+    );
+    assert_eq!(drift_db.pool().size(), 0, "retired after non-VOID drift");
+
+    assert_eq!(
+        read(&drift_db, context)
+            .execute(PgDecisionQuery::new("SELECT 1"))
             .await
             .unwrap()
             .rows_affected(),
         1
     );
-    assert_checked_wire(&peer, &database, 1, "DO $$ BEGIN NULL; END $$", &[], 0).await;
-    database.pool().close().await;
+    drift_db.pool().close().await;
 }
 
 #[tokio::test]
@@ -281,7 +331,11 @@ async fn checked_row_decodes_override_and_raw_ident_columns_and_rejects_runtime_
         0,
         r#"SELECT $1::bigint AS "value!", $2::text AS "note", $3::text AS "type!""#,
         &[encode::INT8, encode::TEXT, encode::TEXT],
-        3,
+        &[
+            Some(&42_i64.to_be_bytes()[..]),
+            Some(b"ok"),
+            Some(b"send-1"),
+        ],
     )
     .await;
     database.pool().close().await;
@@ -291,6 +345,9 @@ async fn checked_row_decodes_override_and_raw_ident_columns_and_rejects_runtime_
         (RowShape::MissingColumn, Some("type")),
         (RowShape::AmbiguousColumn, None),
         (RowShape::MalformedSuffix, Some("value")),
+        (RowShape::EmptyTypeOverride, Some("value")),
+        (RowShape::InvalidTypeOverride, Some("value")),
+        (RowShape::SpaceBeforeColon, Some("value")),
         (RowShape::WrongType, None),
         (RowShape::NullWrongType, None),
     ] {

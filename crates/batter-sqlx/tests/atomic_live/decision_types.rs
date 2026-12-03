@@ -232,6 +232,41 @@ async fn verify_checked_execute_and_cardinality(
         database.pool().size() == 0,
         "retired after checked fetch_all"
     )?;
+
+    let do_res = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.do")?
+        .execute(decision_query_execute!("DO $$ BEGIN NULL; END $$"))
+        .await?;
+    require!(do_res.rows_affected() == 0, "DO block reports zero rows")?;
+    require!(database.pool().size() == 0, "retired after checked DO")?;
+
+    // Legacy `json` routine lookup rejects bare jsonb OID 3802 (assignment-only cast),
+    // while explicit `$1::json` succeeds.
+    let bare_json =
+        PgDecisionRead::within(database, owner.context(), BUDGET, "decision.json_bare")?
+            .fetch_one(
+                PgDecisionQuery::scalar::<String>("SELECT json_typeof($1)")
+                    .bind(json!({"ok": true})),
+            )
+            .await;
+    require!(
+        matches!(
+            &bare_json,
+            Err(PgDecisionError::Statement(failure))
+                if matches!(failure.native(), sqlx::Error::Database(db) if db.code().as_deref() == Some("42883"))
+        ),
+        "bare jsonb OID 3802 fails function lookup for legacy json parameter (42883)"
+    )?;
+    require!(database.pool().size() == 0, "retired after bare json error")?;
+
+    let cast_json =
+        PgDecisionRead::within(database, owner.context(), BUDGET, "decision.json_cast")?
+            .fetch_one(
+                PgDecisionQuery::scalar::<String>("SELECT json_typeof($1::json)")
+                    .bind(json!({"ok": true})),
+            )
+            .await?;
+    require!(cast_json == "object", "explicit $1::json cast succeeds")?;
+    require!(database.pool().size() == 0, "retired after cast json")?;
     Ok(())
 }
 

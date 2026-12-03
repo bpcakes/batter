@@ -23,15 +23,27 @@ mod expand;
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed
 /// by the exact bind expressions in `$1, $2, ...` order. Every argument is
-/// evaluated once, left to right, checked against PostgreSQL's described
-/// parameter type, and encoded strictly via [`crate::PgDecisionBind`] (static
-/// built-in OIDs, patch-free iterative `jsonb`, no catalog type-name lookups).
-/// Cast custom parameter types from built-in OIDs in SQL (for example
+/// evaluated once, left to right, immediately encoded via
+/// [`crate::PgDecisionBind`] (static built-in OIDs, stack-safe iterative
+/// `jsonb` encoding and disposal before later arguments evaluate, no catalog
+/// type-name lookups), and checked against PostgreSQL's described parameter
+/// type. Cast custom parameter types from built-in OIDs in SQL (for example
 /// `$1::text::app_state`); SQLx's `as _` parameter override is not supported.
 ///
-/// Returns `PgDecisionQuery<PgCheckedExecute>`, which rejects additional
-/// `.bind(...)`, `.map(...)`, `.try_map(...)`, and `fetch_*` calls at compile
-/// time.
+/// **Shared Rust parameter types:** SQLx maps some distinct PostgreSQL types
+/// to the same Rust type (notably legacy `json` OID `114` and `jsonb` OID
+/// `3802` both map to `serde_json::Value` under `sqlx/json`, and `citext`
+/// shares `&str`/`String` with `text`). Because [`crate::PgDecisionBind`]
+/// always sends a fixed built-in OID (`jsonb` `3802`, `text` `25`) in `Parse`,
+/// calling a routine whose parameter is legacy `json` or `citext` (whose casts
+/// from `jsonb`/`text` are assignment-only, not implicit) requires an explicit
+/// SQL cast such as `$1::json` or `$1::citext`. (`varchar`, `bpchar`, and
+/// `name` have implicit casts from `text` in PostgreSQL 18.)
+///
+/// Returns `PgDecisionQuery<PgCheckedExecute>`, which rejects non-`VOID` rows
+/// returned under runtime schema drift with [`crate::PgDecisionError::Statement`]
+/// and rejects `.bind(...)`, `.map(...)`, `.try_map(...)`, and `fetch_*` calls
+/// at compile time.
 ///
 /// ```no_run
 /// # async fn example(read: batter_sqlx::PgDecisionRead<'_>)
@@ -65,41 +77,37 @@ mod expand;
 macro_rules! decision_query_execute {
     (file = $path:literal $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = execute,
             out = [],
             src = [file ($path)],
-            bound = [],
             rest = [],
         )
     };
     (file = $path:literal, $($arg:expr),+ $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = execute,
             out = [],
             src = [file ($path)],
-            bound = [],
             rest = [$($arg),+],
         )
     };
     ($sql:literal $(+ $more:literal)* $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = execute,
             out = [],
             src = [inline ($sql $(+ $more)*)],
-            bound = [],
             rest = [],
         )
     };
     ($sql:literal $(+ $more:literal)*, $($arg:expr),+ $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = execute,
             out = [],
             src = [inline ($sql $(+ $more)*)],
-            bound = [],
             rest = [$($arg),+],
         )
     };
@@ -121,9 +129,14 @@ macro_rules! decision_query_execute {
 /// by the exact bind expressions in `$1, $2, ...` order. SQLx's column
 /// nullability and type overrides (`"value!"`, `"value?"`, `"value!: T"`,
 /// `"value!: _"`) work as in `sqlx::query_scalar!`. Every argument is
-/// evaluated once, left to right, checked against PostgreSQL's described
-/// parameter type, and encoded strictly via [`crate::PgDecisionBind`] (static
-/// built-in OIDs, patch-free iterative `jsonb`, no catalog type-name lookups).
+/// evaluated once, left to right, immediately encoded via
+/// [`crate::PgDecisionBind`] (static built-in OIDs, stack-safe iterative
+/// `jsonb` encoding and disposal before later arguments evaluate, no catalog
+/// type-name lookups), and checked against PostgreSQL's described parameter
+/// type. Where SQLx maps a non-implicit PostgreSQL parameter type to the same
+/// Rust type as a built-in OID (such as legacy `json` sharing
+/// `serde_json::Value` with `jsonb`, or `citext` sharing `&str` with `text`),
+/// cast explicitly in SQL (`$1::json`, `$1::citext`) for routine calls.
 ///
 /// Returns `PgDecisionQuery<PgCheckedScalar<T>>`, which preserves the same
 /// runtime single-column arity, `Type::compatible` (including `NULL`), and
@@ -177,41 +190,37 @@ macro_rules! decision_query_execute {
 macro_rules! decision_query_scalar {
     (file = $path:literal $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = scalar,
             out = [],
             src = [file ($path)],
-            bound = [],
             rest = [],
         )
     };
     (file = $path:literal, $($arg:expr),+ $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = scalar,
             out = [],
             src = [file ($path)],
-            bound = [],
             rest = [$($arg),+],
         )
     };
     ($sql:literal $(+ $more:literal)* $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = scalar,
             out = [],
             src = [inline ($sql $(+ $more)*)],
-            bound = [],
             rest = [],
         )
     };
     ($sql:literal $(+ $more:literal)*, $($arg:expr),+ $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = scalar,
             out = [],
             src = [inline ($sql $(+ $more)*)],
-            bound = [],
             rest = [$($arg),+],
         )
     };
@@ -236,12 +245,15 @@ macro_rules! decision_query_scalar {
 /// implicit `.into()` widening (for custom output types, name the concrete
 /// type in the SQL column override, such as `AS "status!: MyStatus"`, rather
 /// than the wildcard `AS "status!: _"`). Every argument is evaluated once,
-/// left to right, and encoded strictly via [`crate::PgDecisionBind`].
+/// left to right, and immediately encoded via [`crate::PgDecisionBind`]
+/// (casting legacy `json` or `citext` routine parameters explicitly via
+/// `$n::json` / `$n::citext` when their SQLx Rust type matches `jsonb`/`text`).
 ///
 /// At runtime, [`crate::PgCheckedRow`] enforces exact column count, unique
-/// column matching (allowing SQLx's `!`, `?`, and `: Type` override suffixes
-/// and `r#` raw identifiers), and `Type::compatible` even on `NULL`, while
-/// rejecting `.bind(...)` and `execute` at compile time.
+/// column matching (allowing SQLx's `!`, `?`, and valid `: Type` override
+/// suffixes and `r#` raw identifiers while rejecting malformed suffixes), and
+/// `Type::compatible` even on `NULL`, while rejecting `.bind(...)` and
+/// `execute` at compile time.
 ///
 /// ```no_run
 /// struct DecisionRow {
@@ -313,81 +325,73 @@ macro_rules! decision_query_scalar {
 macro_rules! decision_query_as {
     (:: $($seg:ident)::+ { $($field:ident),+ $(,)? }, file = $path:literal $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = row,
             out = [[::] [$($seg)::+] { $($field),+ }],
             src = [file ($path)],
-            bound = [],
             rest = [],
         )
     };
     (:: $($seg:ident)::+ { $($field:ident),+ $(,)? }, file = $path:literal, $($arg:expr),+ $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = row,
             out = [[::] [$($seg)::+] { $($field),+ }],
             src = [file ($path)],
-            bound = [],
             rest = [$($arg),+],
         )
     };
     (:: $($seg:ident)::+ { $($field:ident),+ $(,)? }, $sql:literal $(+ $more:literal)* $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = row,
             out = [[::] [$($seg)::+] { $($field),+ }],
             src = [inline ($sql $(+ $more)*)],
-            bound = [],
             rest = [],
         )
     };
     (:: $($seg:ident)::+ { $($field:ident),+ $(,)? }, $sql:literal $(+ $more:literal)*, $($arg:expr),+ $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = row,
             out = [[::] [$($seg)::+] { $($field),+ }],
             src = [inline ($sql $(+ $more)*)],
-            bound = [],
             rest = [$($arg),+],
         )
     };
     ($($seg:ident)::+ { $($field:ident),+ $(,)? }, file = $path:literal $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = row,
             out = [[] [$($seg)::+] { $($field),+ }],
             src = [file ($path)],
-            bound = [],
             rest = [],
         )
     };
     ($($seg:ident)::+ { $($field:ident),+ $(,)? }, file = $path:literal, $($arg:expr),+ $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = row,
             out = [[] [$($seg)::+] { $($field),+ }],
             src = [file ($path)],
-            bound = [],
             rest = [$($arg),+],
         )
     };
     ($($seg:ident)::+ { $($field:ident),+ $(,)? }, $sql:literal $(+ $more:literal)* $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = row,
             out = [[] [$($seg)::+] { $($field),+ }],
             src = [inline ($sql $(+ $more)*)],
-            bound = [],
             rest = [],
         )
     };
     ($($seg:ident)::+ { $($field:ident),+ $(,)? }, $sql:literal $(+ $more:literal)*, $($arg:expr),+ $(,)?) => {
         $crate::__decision_query_expand!(
-            @peel
+            @start
             mode = row,
             out = [[] [$($seg)::+] { $($field),+ }],
             src = [inline ($sql $(+ $more)*)],
-            bound = [],
             rest = [$($arg),+],
         )
     };

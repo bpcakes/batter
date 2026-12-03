@@ -17,6 +17,32 @@ pub(super) mod private {
     pub trait Bindable {}
 }
 
+/// Sealed marker for runtime-built [`PgDecisionQuery`] decoders that accept
+/// chained [`PgDecisionQuery::bind`] calls.
+///
+/// Implemented for `()`, [`PgDecisionScalar`], [`PgDecisionColumn`],
+/// [`PgDecisionMap`], and [`PgDecisionTryMap`]. Compile-time-checked queries
+/// ([`super::PgCheckedExecute`], [`super::PgCheckedScalar`],
+/// [`super::PgCheckedRow`]) intentionally omit this trait so unchecked
+/// parameters cannot be appended after macro checking.
+///
+/// ```no_run
+/// use batter_sqlx::{PgDecisionBindable, PgDecisionQuery};
+///
+/// fn with_tenant<D: PgDecisionBindable>(
+///     query: PgDecisionQuery<D>,
+///     tenant_id: i64,
+/// ) -> PgDecisionQuery<D> {
+///     query.bind(tenant_id)
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// struct Forged;
+/// impl batter_sqlx::PgDecisionBindable for Forged {}
+/// ```
+pub trait PgDecisionBindable: private::Bindable {}
+
 /// Sealed row decoder attached to a [`PgDecisionQuery`] for `fetch_one`,
 /// `fetch_optional`, and `fetch_all`.
 ///
@@ -66,6 +92,7 @@ where
 }
 
 impl<T> private::Bindable for PgDecisionScalar<T> {}
+impl<T> PgDecisionBindable for PgDecisionScalar<T> {}
 
 /// Checked unique-column decoder attached by [`PgDecisionQuery::column`].
 pub struct PgDecisionColumn<T> {
@@ -96,6 +123,7 @@ where
 }
 
 impl<T> private::Bindable for PgDecisionColumn<T> {}
+impl<T> PgDecisionBindable for PgDecisionColumn<T> {}
 
 /// Infallible row mapper attached by [`PgDecisionQuery::map`].
 pub struct PgDecisionMap<F, O> {
@@ -128,6 +156,7 @@ where
 }
 
 impl<F, O> private::Bindable for PgDecisionMap<F, O> {}
+impl<F, O> PgDecisionBindable for PgDecisionMap<F, O> {}
 
 /// Fallible row mapper attached by [`PgDecisionQuery::try_map`].
 pub struct PgDecisionTryMap<F, O> {
@@ -160,6 +189,7 @@ where
 }
 
 impl<F, O> private::Bindable for PgDecisionTryMap<F, O> {}
+impl<F, O> PgDecisionBindable for PgDecisionTryMap<F, O> {}
 
 impl private::Sealed<PgRow> for () {
     fn decode_row(&mut self, row: PgRow) -> Result<PgRow, sqlx::Error> {
@@ -172,6 +202,7 @@ impl PgDecisionDecode for () {
 }
 
 impl private::Bindable for () {}
+impl PgDecisionBindable for () {}
 
 /// One prepared PostgreSQL statement with OID-bound parameters for
 /// [`super::PgDecisionRead`].
@@ -365,14 +396,19 @@ impl PgDecisionQuery<()> {
     }
 }
 
-impl<D: private::Bindable> PgDecisionQuery<D> {
+impl<D: PgDecisionBindable> PgDecisionQuery<D> {
     /// Encode and append one built-in OID-backed parameter (`$1`, `$2`, …).
     ///
-    /// Available only on runtime-built text queries; compile-time-checked
-    /// queries constructed via [`crate::decision_query_execute!`],
-    /// [`crate::decision_query_scalar!`], or [`crate::decision_query_as!`] fix
-    /// their parameters at macro expansion time so unchecked parameters cannot
-    /// be appended afterward.
+    /// Available only on runtime-built text queries ([`PgDecisionBindable`]);
+    /// compile-time-checked queries constructed via
+    /// [`crate::decision_query_execute!`], [`crate::decision_query_scalar!`],
+    /// or [`crate::decision_query_as!`] fix their parameters at macro
+    /// expansion time so unchecked parameters cannot be appended afterward.
+    ///
+    /// Migration: `PgDecisionQuery::bind` now requires `D: PgDecisionBindable`
+    /// (implemented for all runtime-built text queries and omitted on
+    /// compile-time-checked `PgChecked*` queries); generic helpers calling
+    /// `query.bind(...)` should bound `D: PgDecisionBindable`.
     ///
     /// Borrowed slices and strings encode immediately into the owned buffer
     /// without tying the query type to the borrow lifetime. Binding fails on

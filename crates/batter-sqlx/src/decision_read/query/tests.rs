@@ -161,3 +161,24 @@ async fn failing_bind_and_overflow_report_arguments_on_all_four_methods_without_
     assert!(matches!(overflow_err, PgDecisionError::Arguments(_)));
     assert_eq!(database.pool().size(), 0, "must never acquire");
 }
+
+#[test]
+fn checked_args_dismantles_deep_owned_json_immediately_before_later_early_return() {
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut deep = serde_json::Value::Null;
+            for _ in 0..100_000 {
+                deep = serde_json::Value::Array(vec![deep]);
+            }
+            let result: Result<(), &'static str> = (|| {
+                let mut args = crate::__decision_query::CheckedArgs::new();
+                let _witness = args.bind(deep);
+                let _second: i64 = Err("later argument failed")?;
+                Ok(())
+            })();
+            assert_eq!(result, Err("later argument failed"));
+        })
+        .expect("spawn 256 KiB stack test thread");
+    handle.join().expect("thread must not overflow stack");
+}

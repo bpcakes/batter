@@ -45,6 +45,11 @@ enum SingleRow {
     Multiple,
 }
 
+pub(super) struct ExecuteOutput {
+    result: PgQueryResult,
+    first_row: Option<PgRow>,
+}
+
 impl<'c> Prepared<'c> {
     pub(super) fn new(connection: &'c mut PgConnection) -> Option<Self> {
         // Mandatory profile verification just executed a persistent query on this
@@ -92,12 +97,23 @@ impl<'c> Prepared<'c> {
         self,
         sql: SqlStr,
         arguments: PgArguments,
-    ) -> Result<PgQueryResult, WireFailure> {
-        self.collect(sql, arguments, PgQueryResult::default(), |total, step| {
-            if let Either::Left(result) = step {
-                total.extend([result]);
-            }
-        })
+    ) -> Result<ExecuteOutput, WireFailure> {
+        self.collect(
+            sql,
+            arguments,
+            ExecuteOutput {
+                result: PgQueryResult::default(),
+                first_row: None,
+            },
+            |output, step| match step {
+                Either::Left(result) => output.result.extend([result]),
+                Either::Right(row) => {
+                    if output.first_row.is_none() {
+                        output.first_row = Some(row);
+                    }
+                }
+            },
+        )
         .await
     }
 
@@ -254,18 +270,21 @@ impl<D: PgDecisionDecode> Mode<D> for FetchAll {
 }
 
 impl<D: PgDecisionExecute> Mode<D> for Execute {
-    type Wire = PgQueryResult;
+    type Wire = ExecuteOutput;
     type Output = PgQueryResult;
 
     fn run<'c>(
         prepared: Prepared<'c>,
         sql: SqlStr,
         arguments: PgArguments,
-    ) -> impl Future<Output = Result<PgQueryResult, WireFailure>> + Send + 'c {
+    ) -> impl Future<Output = Result<ExecuteOutput, WireFailure>> + Send + 'c {
         prepared.execute(sql, arguments)
     }
 
-    fn decode(_: D, wire: PgQueryResult) -> Result<PgQueryResult, sqlx::Error> {
-        Ok(wire)
+    fn decode(decode: D, wire: ExecuteOutput) -> Result<PgQueryResult, sqlx::Error> {
+        if let Some(row) = &wire.first_row {
+            decode.validate_row(row)?;
+        }
+        Ok(wire.result)
     }
 }

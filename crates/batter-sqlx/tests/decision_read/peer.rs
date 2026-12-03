@@ -43,6 +43,10 @@ pub enum Script {
     /// Write two decision rows at once, then hold CommandComplete and a
     /// deferred SQLSTATE 23503 commit error until the test releases them.
     RowsThenDeferredError(i64, i64),
+    /// Answer the decision with one PostgreSQL `VOID` column and one empty row.
+    VoidRow,
+    /// Answer the decision with zero columns (`NoData`) and `CommandComplete("DO")`.
+    CommandDone,
     /// Answer the decision as a text with no command: NoData at Describe and
     /// EmptyQueryResponse at Execute.
     Empty,
@@ -79,6 +83,9 @@ pub enum RowShape {
     MissingColumn,
     AmbiguousColumn,
     MalformedSuffix,
+    EmptyTypeOverride,
+    InvalidTypeOverride,
+    SpaceBeforeColon,
     WrongType,
     NullWrongType,
 }
