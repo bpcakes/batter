@@ -9,7 +9,8 @@ use std::fmt;
 pub enum Error {
     /// A master key did not contain exactly 32 bytes.
     InvalidSecretKey,
-    /// An imported MAC key did not contain exactly 32 bytes.
+    /// An imported MAC key did not contain exactly 32 bytes, or HKDF input key
+    /// material was empty.
     InvalidMacKey,
     /// A wrapping-key identifier was empty, oversized, or noncanonical.
     InvalidKeyId,
@@ -41,7 +42,7 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::InvalidSecretKey => "invalid secret-key length",
-            Self::InvalidMacKey => "invalid MAC-key length",
+            Self::InvalidMacKey => "invalid MAC key or derivation input",
             Self::InvalidKeyId => "invalid key identifier",
             Self::DuplicateKeyId => "duplicate key identifier",
             Self::CurrentKeyUnavailable => "current key is unavailable",

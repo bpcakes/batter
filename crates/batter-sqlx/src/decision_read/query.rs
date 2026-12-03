@@ -1,9 +1,8 @@
 //! Narrow OID-bound query and checked row decoders for [`super::PgDecisionRead`].
 
-use super::{PgDecisionBind, try_get_unique};
+use super::{PgDecisionBind, bind::ArgumentsState, try_get_unique};
 use sqlx::{
-    Arguments, Column, Decode, Postgres, Row, SqlSafeStr, SqlStr, Type,
-    error::BoxDynError,
+    Column, Decode, Postgres, Row, SqlSafeStr, SqlStr, Type,
     postgres::{PgArguments, PgRow},
 };
 use std::{fmt, marker::PhantomData};
@@ -146,11 +145,6 @@ where
     type Output = O;
 }
 
-pub(super) enum ArgumentsState {
-    Encoded(PgArguments),
-    Failed(BoxDynError),
-}
-
 /// One prepared PostgreSQL statement with OID-bound parameters for
 /// [`super::PgDecisionRead`].
 ///
@@ -209,7 +203,7 @@ impl PgDecisionQuery<()> {
     pub fn new(sql: impl SqlSafeStr) -> Self {
         Self {
             sql: sql.into_sql_str(),
-            arguments: ArgumentsState::Encoded(PgArguments::default()),
+            arguments: ArgumentsState::new(),
             decode: (),
         }
     }
@@ -251,7 +245,7 @@ impl PgDecisionQuery<()> {
     {
         PgDecisionQuery {
             sql: sql.into_sql_str(),
-            arguments: ArgumentsState::Encoded(PgArguments::default()),
+            arguments: ArgumentsState::new(),
             decode: PgDecisionScalar(PhantomData),
         }
     }
@@ -294,7 +288,7 @@ impl PgDecisionQuery<()> {
     {
         PgDecisionQuery {
             sql: sql.into_sql_str(),
-            arguments: ArgumentsState::Encoded(PgArguments::default()),
+            arguments: ArgumentsState::new(),
             decode: PgDecisionColumn {
                 name,
                 marker: PhantomData,
@@ -338,32 +332,27 @@ impl PgDecisionQuery<()> {
 impl<D> PgDecisionQuery<D> {
     /// Encode and append one built-in OID-backed parameter (`$1`, `$2`, …).
     ///
-    /// Borrowed slices and strings are encoded immediately into the owned
-    /// parameter buffer without tying the query's type to the borrow lifetime.
-    /// If an earlier or current parameter exceeds PostgreSQL's extended-protocol
-    /// parameter count limit (`u16::MAX`, `65,535` parameters) or binary
-    /// wire-size limit (`i32::MAX` bytes), the first encode failure is retained
-    /// and reported as [`super::PgDecisionError::Arguments`] before any
-    /// connection is acquired.
-    pub fn bind<T: PgDecisionBind>(mut self, value: T) -> Self {
-        if let ArgumentsState::Encoded(arguments) = &mut self.arguments {
-            if arguments.len() >= usize::from(u16::MAX) {
-                self.arguments = ArgumentsState::Failed(
-                    "PostgreSQL prepared statements support at most 65535 parameters".into(),
-                );
-            } else if let Err(error) = value.encode_oid_bound(arguments) {
-                self.arguments = ArgumentsState::Failed(error);
-            }
-        }
+    /// Borrowed slices and strings encode immediately into the owned buffer
+    /// without tying the query type to the borrow lifetime. Binding fails on
+    /// counts above `u16::MAX` (`65,535`), per-value lengths over `i32::MAX`,
+    /// cumulative arguments over PostgreSQL 18's ~1 GiB `Bind` frame ceiling
+    /// (`PQ_LARGE_MESSAGE_LIMIT` minus overhead), or `jsonb` nesting beyond
+    /// this binder's `127`-container cap. The first failure stops before
+    /// acquisition as [`super::PgDecisionError::Arguments`], unless already
+    /// cancelled/expired on first poll ([`super::PgDecisionError::Interrupted`]).
+    pub fn bind<T: PgDecisionBind>(mut self, mut value: T) -> Self {
+        super::bind::bind_parameter(&mut self.arguments, &mut value);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_bind_budget(mut self, max_bytes: usize) -> Self {
+        self.arguments.set_max_bytes(max_bytes);
         self
     }
 
     pub(super) fn into_parts(self) -> (SqlStr, Result<PgArguments, sqlx::Error>, D) {
-        let arguments = match self.arguments {
-            ArgumentsState::Encoded(arguments) => Ok(arguments),
-            ArgumentsState::Failed(error) => Err(sqlx::Error::Encode(error)),
-        };
-        (self.sql, arguments, self.decode)
+        (self.sql, self.arguments.into_result(), self.decode)
     }
 }
 
@@ -401,14 +390,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PgDecisionError, PgDecisionRead, PgSessionProfile, PgSessionTimeouts, low_level};
+    use crate::{
+        PgDecisionError, PgDecisionRead, PgSessionProfile, PgSessionTimeouts,
+        decision_read::bind::EncodedArguments, low_level,
+    };
     use batter_core::operation::OperationOwner;
+    use sqlx::{Arguments, error::BoxDynError};
     use std::{error::Error, time::Duration};
 
     struct FailingBind(&'static str);
 
     impl crate::decision_read::bind::private::Sealed for FailingBind {
-        fn encode_oid_bound(self, _: &mut PgArguments) -> Result<(), BoxDynError> {
+        fn encode_oid_bound(&self, _: &mut EncodedArguments) -> Result<(), BoxDynError> {
             Err(self.0.into())
         }
     }

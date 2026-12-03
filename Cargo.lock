@@ -513,6 +513,7 @@ dependencies = [
  "batter-test-support",
  "futures-util",
  "postgres-test-harness",
+ "serde_json",
  "sha2",
  "sqlx",
  "tokio",
