@@ -68,7 +68,7 @@ macro_rules! deciding {
             limit(),
             timer,
             cancelled,
-            move |deadline| ((), invoke(decide, deadline)),
+            move |deadline| Ok(((), invoke(decide, deadline))),
         );
         tokio::pin!($exchange);
     };

@@ -121,7 +121,7 @@ async fn one_poll_drives_the_connection_then_the_decision_then_cancellation_then
         limit(),
         timer.as_mut(),
         cancelled,
-        |_| ((), decision),
+        |_| Ok(((), decision)),
     );
     tokio::pin!(exchange);
     assert!(
@@ -200,7 +200,7 @@ async fn a_cancellation_arriving_during_the_timer_poll_ends_that_poll() {
     });
     tokio::pin!(cancelled);
     let before = super::super::HANDOFFS.with(std::cell::Cell::get);
-    let silent = |_| ((), pending::<Choice>());
+    let silent = |_| Ok(((), pending::<Choice>()));
     let exchange = decide_on(
         connection,
         request(),

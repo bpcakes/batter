@@ -3,7 +3,7 @@
 use crate::{
     client::Client,
     decided::{DecidedExchange, Verdict},
-    exchange::Exchange,
+    exchange::{Exchange, StartRefusal},
     limits::ResponseLimit,
     send,
 };
@@ -401,7 +401,13 @@ impl PreparedRequest {
             limit,
             std::future::pending(),
             || false,
-            move |exchange_deadline| ((), decide(exchange_deadline)),
+            move |exchange_deadline| {
+                if Instant::now() >= exchange_deadline {
+                    Err(StartRefusal::DeadlineTooClose)
+                } else {
+                    Ok(((), decide(exchange_deadline)))
+                }
+            },
         )
         .await
     }

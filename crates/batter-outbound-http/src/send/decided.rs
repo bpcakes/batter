@@ -26,10 +26,12 @@ use tokio::{
 };
 
 /// Run one decided exchange. `start` is called at most once, after setup
-/// succeeded, with the exchange deadline. It returns the scope the decision
-/// runs in and the decision future. The exchange owns both until right after
-/// the handoff, or until it returns without one, and then ends the scope
-/// before destroying the decision future.
+/// succeeded, with the exchange deadline. It prepares any decision scope,
+/// rechecks whether the exchange stopped before invoking the application
+/// factory, and returns either the scope and decision future or the stop
+/// reason. The exchange owns both until right after the handoff, or until it
+/// returns without one, and then ends the scope before destroying the decision
+/// future.
 pub(crate) async fn run<C, F, A, R, S, D>(
     client: Client,
     request: http::Request<Full<Bytes>>,
@@ -37,7 +39,7 @@ pub(crate) async fn run<C, F, A, R, S, D>(
     limit: ResponseLimit,
     cancelled: C,
     is_cancelled: F,
-    start: impl FnOnce(Instant) -> (S, D),
+    start: impl FnOnce(Instant) -> Result<(S, D), StartRefusal>,
 ) -> DecidedExchange<A, R>
 where
     C: Future<Output = ()>,
@@ -100,7 +102,7 @@ async fn after_setup<C, F, I, A, R, S, D>(
     limit: ResponseLimit,
     timer: Pin<&mut Sleep>,
     cancelled: Pin<&mut C>,
-    start: impl FnOnce(Instant) -> (S, D),
+    start: impl FnOnce(Instant) -> Result<(S, D), StartRefusal>,
 ) -> DecidedExchange<A, R>
 where
     C: Future<Output = ()>,
@@ -132,7 +134,7 @@ pub(crate) async fn decide_on<C, F, I, A, R, S, D>(
     limit: ResponseLimit,
     mut timer: Pin<&mut Sleep>,
     mut cancelled: Pin<&mut C>,
-    start: impl FnOnce(Instant) -> (S, D),
+    start: impl FnOnce(Instant) -> Result<(S, D), StartRefusal>,
 ) -> DecidedExchange<A, R>
 where
     C: Future<Output = ()>,
@@ -149,7 +151,12 @@ where
         if let Some(reason) = gate.stopped() {
             return DecidedExchange::NotAsked(NotAsked::NotStarted(NotStarted::new(reason)));
         }
-        let (scope, decision) = start(gate.deadline);
+        let (scope, decision) = match start(gate.deadline) {
+            Ok(started) => started,
+            Err(reason) => {
+                return DecidedExchange::NotAsked(NotAsked::NotStarted(NotStarted::new(reason)));
+            }
+        };
         tokio::pin!(decision);
         // Bound after the pinned decision, so every way out of this block,
         // dropping the exchange included, ends the scope first: the decision's

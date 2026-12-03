@@ -304,7 +304,7 @@ async fn allowed_after(
             limit(),
             timer,
             cancelled,
-            |_| ((), decision),
+            |_| Ok(((), decision)),
         )
         .await
     };

@@ -44,7 +44,7 @@ where
         limit(),
         timer,
         cancelled,
-        start,
+        |deadline| Ok(start(deadline)),
     )
     .await;
     (outcome, written(peer).await)
@@ -178,7 +178,7 @@ async fn the_request_is_queued_before_the_scope_ends_and_then_the_decision_is_de
         limit(),
         timer,
         cancelled,
-        |_| recorded(recorder, Reply::Allow),
+        |_| Ok(recorded(recorder, Reply::Allow)),
     );
     tokio::pin!(exchange);
     let waker = Waker::from(wakes);
@@ -247,7 +247,7 @@ async fn an_allow_verdict_after_a_stop_never_queues_the_request() {
                         StoppedBy::Deadline => jump(BUDGET),
                         StoppedBy::Cancellation => cancel.store(true, Ordering::SeqCst),
                     }
-                    recorded(recorder, Reply::Allow)
+                    Ok(recorded(recorder, Reply::Allow))
                 },
             );
             tokio::pin!(exchange);
@@ -327,7 +327,7 @@ async fn teardown_by(exit: Exit) -> Vec<&'static str> {
                 if matches!(exit, Exit::LateAllow) {
                     jump(BUDGET);
                 }
-                recorded(recorder, reply)
+                Ok(recorded(recorder, reply))
             },
         );
         tokio::pin!(exchange);

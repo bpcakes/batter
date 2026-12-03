@@ -26,7 +26,7 @@ async fn a_decision_already_answered_is_handed_off_with_one_unit_of_budget() {
         let timer = sleep_until(gate.deadline);
         let cancelled = cancellation(&cancel);
         tokio::pin!(timer, cancelled);
-        let start = move |_| ((), async move { answered.await.unwrap() });
+        let start = move |_| Ok(((), async move { answered.await.unwrap() }));
         let exchange = decide_on(
             connection,
             request(),
@@ -75,7 +75,7 @@ async fn a_poll_without_budget_defers_and_arranges_the_next_poll() {
         limit(),
         timer,
         cancelled,
-        |_| ((), ready(Choice::Allow(GRANT))),
+        |_| Ok(((), ready(Choice::Allow(GRANT)))),
     );
     tokio::pin!(exchange);
     let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
@@ -113,7 +113,9 @@ async fn a_stop_during_the_initial_idle_yield_leaves_the_factory_unasked() {
             limit(),
             timer,
             cancelled,
-            |_| -> ((), std::future::Ready<Choice>) { panic!("factory invoked: {reason:?}") },
+            |_| -> Result<((), std::future::Ready<Choice>), StartRefusal> {
+                panic!("factory invoked: {reason:?}")
+            },
         );
         tokio::pin!(exchange);
         starve().await;
@@ -127,6 +129,35 @@ async fn a_stop_during_the_initial_idle_yield_leaves_the_factory_unasked() {
             matches!(&outcome, Decided::NotAsked(NotAsked::NotStarted(stop)) if stop.reason() == reason),
             "{outcome:?}"
         );
+        assert!(written(peer).await.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_detected_while_starting_the_decision_returns_not_asked() {
+    for reason in [StartRefusal::Cancelled, StartRefusal::DeadlineTooClose] {
+        let cancel = AtomicBool::new(false);
+        let gate = gate(&cancel);
+        let (connection, peer) = idle().await;
+        let timer = sleep_until(gate.deadline);
+        let cancelled = cancellation(&cancel);
+        tokio::pin!(timer, cancelled);
+        let before = super::super::HANDOFFS.with(std::cell::Cell::get);
+        let outcome = decide_on(
+            connection,
+            request(),
+            &gate,
+            limit(),
+            timer,
+            cancelled,
+            |_| -> Result<((), std::future::Ready<Choice>), StartRefusal> { Err(reason) },
+        )
+        .await;
+        assert!(
+            matches!(&outcome, Decided::NotAsked(NotAsked::NotStarted(stop)) if stop.reason() == reason),
+            "{outcome:?}"
+        );
+        assert_eq!(super::super::HANDOFFS.with(std::cell::Cell::get), before);
         assert!(written(peer).await.is_empty());
     }
 }

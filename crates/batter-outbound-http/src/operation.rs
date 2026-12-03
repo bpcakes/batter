@@ -8,6 +8,7 @@ use crate::{
     send,
 };
 use batter_core::operation::{Interruption, OperationContext, OperationOwner};
+use std::future::Future;
 use tokio::time::Instant;
 
 impl PreparedRequest {
@@ -175,12 +176,11 @@ impl PreparedRequest {
             return DecidedExchange::NotAsked(NotAsked::NotStarted(refusal));
         }
         // The exchange owns the scope beside the decision future, so the scope
-        // ends after the handoff, not when the decision returns.
-        let start = move |exchange_deadline: Instant| {
-            let scope = DecisionScope(context.child_until(exchange_deadline));
-            let decision = decide(scope.0.context().clone());
-            (scope, decision)
-        };
+        // ends after the handoff, not when the decision returns. Create the
+        // child first and recheck it immediately before invoking `decide` so a
+        // cancellation or expiry during `child_until` never runs the factory.
+        let start =
+            move |exchange_deadline: Instant| start_decision(context, exchange_deadline, decide);
         send::decided::run(
             self.client,
             self.request,
@@ -194,6 +194,23 @@ impl PreparedRequest {
     }
 }
 
+/// Create the decision's child scope and recheck it immediately before invoking
+/// `decide`, so a parent cancellation or deadline expiry during `child_until`
+/// returns `NotAsked` without running the application factory.
+fn start_decision<A, R>(
+    context: &OperationContext,
+    exchange_deadline: Instant,
+    decide: impl AsyncFnOnce(OperationContext) -> Verdict<A, R>,
+) -> Result<(DecisionScope, impl Future<Output = Verdict<A, R>>), StartRefusal> {
+    let scope = DecisionScope(context.child_until(exchange_deadline));
+    let child = scope.0.context().clone();
+    match child.check() {
+        Ok(()) => Ok((scope, decide(child))),
+        Err(Interruption::Cancelled) => Err(StartRefusal::Cancelled),
+        Err(Interruption::DeadlineExceeded) => Err(StartRefusal::DeadlineTooClose),
+    }
+}
+
 /// The decision's child scope, owned by the exchange beside the decision
 /// future. The exchange drops it right after the handoff, or as it returns
 /// without one or is dropped, before the decision future; dropping it cancels
@@ -203,5 +220,72 @@ struct DecisionScope(OperationOwner);
 impl Drop for DecisionScope {
     fn drop(&mut self) {
         self.0.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn start_decision_refuses_stopped_child_without_invoking_factory() {
+        let owner = OperationOwner::new(Duration::from_secs(10)).unwrap();
+        let exchange_deadline = Instant::now() + Duration::from_secs(5);
+        owner.cancel();
+        let invoked = AtomicBool::new(false);
+        let result = start_decision(owner.context(), exchange_deadline, |_| {
+            invoked.store(true, Ordering::SeqCst);
+            async { Verdict::<(), ()>::Refuse(()) }
+        });
+        assert_eq!(result.err(), Some(StartRefusal::Cancelled));
+        assert!(
+            !invoked.load(Ordering::SeqCst),
+            "factory ran on cancelled child"
+        );
+
+        let live = OperationOwner::new(Duration::from_secs(10)).unwrap();
+        let expired_deadline = Instant::now();
+        let invoked = AtomicBool::new(false);
+        let result = start_decision(live.context(), expired_deadline, |_| {
+            invoked.store(true, Ordering::SeqCst);
+            async { Verdict::<(), ()>::Refuse(()) }
+        });
+        assert_eq!(result.err(), Some(StartRefusal::DeadlineTooClose));
+        assert!(
+            !invoked.load(Ordering::SeqCst),
+            "factory ran on expired child"
+        );
+
+        live.cancel();
+        let invoked = AtomicBool::new(false);
+        let result = start_decision(live.context(), expired_deadline, |_| {
+            invoked.store(true, Ordering::SeqCst);
+            async { Verdict::<(), ()>::Refuse(()) }
+        });
+        assert_eq!(result.err(), Some(StartRefusal::Cancelled));
+        assert!(
+            !invoked.load(Ordering::SeqCst),
+            "factory ran on cancelled+expired child"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn start_decision_invokes_factory_with_live_child_at_exchange_deadline() {
+        let owner = OperationOwner::new(Duration::from_secs(10)).unwrap();
+        let exchange_deadline = Instant::now() + Duration::from_secs(5);
+        let (scope, decision) = start_decision(
+            owner.context(),
+            exchange_deadline,
+            |child: OperationContext| async move {
+                assert_eq!(child.deadline(), exchange_deadline);
+                assert!(child.check().is_ok());
+                Verdict::<(), ()>::Allow(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(decision.await, Verdict::Allow(())));
+        drop(scope);
     }
 }

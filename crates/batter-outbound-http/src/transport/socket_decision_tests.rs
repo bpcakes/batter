@@ -200,7 +200,7 @@ async fn allowed_after(ending: Ending) -> (Decided, Vec<u8>) {
             limit(),
             timer,
             cancelled,
-            |_| ((), decision),
+            |_| Ok(((), decision)),
         )
         .await
     };

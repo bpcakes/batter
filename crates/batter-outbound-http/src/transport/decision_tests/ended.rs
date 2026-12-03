@@ -163,7 +163,7 @@ async fn an_end_arriving_during_the_verdicts_poll_is_not_read_before_the_handoff
         limit(),
         timer,
         cancelled,
-        move |_| ((), EndsThePeerThenAllows(peer)),
+        move |_| Ok(((), EndsThePeerThenAllows(peer))),
     )
     .await;
     assert!(matches!(outcome, Decided::Handed(GRANT, _)), "{outcome:?}");
@@ -248,7 +248,7 @@ async fn a_connection_whose_idle_flush_fails_while_deciding_is_unsent() {
         limit(),
         timer,
         cancelled,
-        move |deadline| ((), invoke(decide, deadline)),
+        move |deadline| Ok(((), invoke(decide, deadline))),
     );
     tokio::pin!(exchange);
     assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");

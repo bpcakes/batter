@@ -33,7 +33,7 @@ async fn a_decision_that_spends_the_budget_is_still_stopped_at_the_deadline() {
         limit(),
         timer,
         cancelled,
-        |_| ((), spend_every_budget()),
+        |_| Ok(((), spend_every_budget())),
     );
     tokio::pin!(exchange);
     assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
@@ -69,7 +69,7 @@ async fn an_exchange_polled_without_budget_still_stops_at_the_deadline() {
         limit(),
         timer,
         cancelled,
-        |_| ((), pending::<Choice>()),
+        |_| Ok(((), pending::<Choice>())),
     );
     tokio::pin!(exchange);
     assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
@@ -112,7 +112,7 @@ async fn ready_at_a_stop_without_budget(verdict: Choice, stop: Stop) -> Decided 
             tokio::task::yield_now().await;
             verdict
         };
-        ((), decision)
+        Ok(((), decision))
     };
     let exchange = decide_on(
         connection,
@@ -180,7 +180,7 @@ async fn allowed_after_the_peer_ended(budget: Budget) -> (Decided, Vec<u8>) {
             tokio::task::yield_now().await;
             Verdict::Allow(GRANT)
         };
-        ((), decision)
+        Ok(((), decision))
     };
     let exchange = decide_on(
         connection,
@@ -261,7 +261,7 @@ async fn stalled_setup_without_budget(stop: SetupStop) -> (Poll<Decided>, usize)
         let established = setup_or_stop(setup, gate, connect_deadline).await;
         let start = |_| {
             invocations.fetch_add(1, Ordering::SeqCst);
-            ((), ready(Verdict::Refuse(REFUSAL)))
+            Ok(((), ready(Verdict::Refuse(REFUSAL))))
         };
         after_setup(
             established,
@@ -332,7 +332,7 @@ async fn a_deadline_passing_while_the_stops_are_polled_ends_that_poll() {
         limit(),
         timer,
         cancelled,
-        |_| ((), spend_every_budget()),
+        |_| Ok(((), spend_every_budget())),
     );
     tokio::pin!(exchange);
     let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
@@ -427,7 +427,7 @@ async fn a_read_that_spends_the_budget_defers_the_decision_until_the_close_is_re
         cancelled,
         |_| {
             invoked.store(true, Ordering::SeqCst);
-            ((), ready(Verdict::Allow(GRANT)))
+            Ok(((), ready(Verdict::Allow(GRANT))))
         },
     );
     tokio::pin!(exchange);
@@ -467,7 +467,7 @@ async fn after_the_end_is_read_a_poll_without_budget_still_takes_the_verdict() {
             tokio::task::yield_now().await;
             Verdict::Allow(GRANT)
         };
-        ((), decision)
+        Ok(((), decision))
     };
     let exchange = decide_on(
         connection,

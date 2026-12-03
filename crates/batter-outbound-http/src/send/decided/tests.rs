@@ -117,7 +117,7 @@ where
     let established = setup_or_stop(setup, &gate, connect_deadline).await;
     let start = |_| {
         invoked.fetch_add(1, Ordering::SeqCst);
-        ((), ready(Verdict::Refuse(REFUSAL)))
+        Ok(((), ready(Verdict::Refuse(REFUSAL))))
     };
     after_setup(
         established,
@@ -240,7 +240,7 @@ async fn a_cancellation_arriving_while_the_stops_are_polled_ends_that_poll() {
         limit(),
         timer,
         cancelled,
-        |_| ((), pending::<Choice>()),
+        |_| Ok(((), pending::<Choice>())),
     );
     tokio::pin!(exchange);
     let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
@@ -271,7 +271,7 @@ async fn the_deadline_wakes_an_exchange_parked_on_a_silent_decision() {
         limit(),
         timer,
         cancelled,
-        |_| ((), pending::<Choice>()),
+        |_| Ok(((), pending::<Choice>())),
     );
     tokio::pin!(exchange);
     let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
@@ -333,7 +333,7 @@ async fn cancellation_wakes_an_exchange_parked_on_a_silent_decision() {
     let (connection, peer) = idle().await;
     let timer = sleep_until(gate.deadline);
     tokio::pin!(timer, cancelled);
-    let silent = |_| ((), pending::<Choice>());
+    let silent = |_| Ok(((), pending::<Choice>()));
     let exchange = decide_on(
         connection,
         request(),
