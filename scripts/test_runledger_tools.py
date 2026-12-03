@@ -232,6 +232,7 @@ class RefreshTests(unittest.TestCase):
 
         # Verify Cargo actually neutralizes table-form and rejects string-form
         # `[env] PGHOSTADDR` entries from Cargo config before invoking rustc.
+        cargo = selected_cargo(Path(__file__).resolve().parent.parent)
         for form, config, expected_rc in (
             ('table', '[env]\nPGHOSTADDR = { value = "192.0.2.1", force = true }\n', 0),
             ('short', '[env]\nPGHOSTADDR = "192.0.2.1"\n', 101),
@@ -250,7 +251,7 @@ class RefreshTests(unittest.TestCase):
                 )
                 env = {k: v for k, v in os.environ.items() if k != 'PGHOSTADDR'}
                 result = subprocess.run(
-                    ['cargo', 'check', *CARGO_DISABLE_PGHOSTADDR_ARGS],
+                    [*cargo, 'check', *CARGO_DISABLE_PGHOSTADDR_ARGS],
                     cwd=probe,
                     env=env,
                     capture_output=True,

@@ -5,7 +5,9 @@ use postgres_test_harness::{DatabaseLease, DatabaseTemplate, PostgresHarness, Te
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 
-use super::acquisition::{Registered, Resources, join_producers, produce};
+use super::acquisition::{
+    Registered, Resources, join_producers, produce, record_configuration_failure,
+};
 use super::plan::{PoolKey, check, construct, lookup};
 use super::report::{BodyFailure, FixtureReport, FixtureReportRef};
 use super::{ConnectionPlan, DatabaseFixture, FixtureError, FixtureSuite};
@@ -92,8 +94,9 @@ impl FixtureScope {
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
     {
-        super::plan::reject_ambient_hostaddr()
-            .map_err(|source| FixtureError::PoolAcquire(Arc::new(source)))?;
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let harness = self.harness.clone();
         let resources = self.resources.clone();
         produce(&self.resources, async move {
@@ -159,8 +162,9 @@ impl FixtureScope {
         F: Future<Output = Result<DatabaseLease, postgres_test_harness::Error>> + Send + 'static,
     {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
-        super::plan::reject_ambient_hostaddr()
-            .map_err(|source| FixtureError::PoolAcquire(Arc::new(source)))?;
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let capacity = self
             .capacity
             .clone()

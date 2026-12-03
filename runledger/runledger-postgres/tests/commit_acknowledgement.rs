@@ -36,6 +36,10 @@ impl CommitAcknowledgementDropProxy {
         let target_options = PgConnectOptions::from_str(database_url)
             .expect("parse ephemeral PostgreSQL connection options")
             .ssl_mode(PgSslMode::Disable);
+        assert!(
+            target_options.get_socket().is_none() && !target_options.get_host().starts_with('/'),
+            "TCP protocol relay tests require a TCP PostgreSQL fixture URL, not a Unix-domain socket"
+        );
         let target_host = target_options
             .to_url_lossy()
             .query_pairs()

@@ -113,13 +113,15 @@ pub enum FixtureError {
     /// Producer stopped before delivery. Its native join failure is in the report.
     AcquisitionStopped,
     /// Pool configuration or its connectivity check failed with resources still
-    /// registered for driver cleanup. The same SQLx-typed cause is retained in the
-    /// database report, even if handled. Besides native connection and URL errors
-    /// it can carry the adapter's pre-construction [`LeaseDatabaseMismatch`] inside
-    /// `sqlx::Error::Configuration`. SQLx discards a connection whose
-    /// `after_connect` fails and retries until `sqlx::Error::PoolTimedOut`; the
-    /// hook's own error is never carried here. The final report, not this error,
-    /// establishes their cleanup outcome.
+    /// registered for driver cleanup. The same SQLx-typed cause is retained in
+    /// the run report (`AcquisitionFailure::Configuration` for pre-allocation
+    /// refusals, or `DatabaseCleanup::pool_failures` for acquired databases),
+    /// even if handled. Besides native connection and URL errors it can carry
+    /// the adapter's pre-construction [`AmbientHostAddress`] or
+    /// [`LeaseDatabaseMismatch`] inside `sqlx::Error::Configuration`. SQLx
+    /// discards a connection whose `after_connect` fails and retries until
+    /// `sqlx::Error::PoolTimedOut`; the hook's own error is never carried here.
+    /// The final report, not this error, establishes their cleanup outcome.
     PoolAcquire(Arc<sqlx::Error>),
     /// Low-level pool configuration or connectivity failure after all opened pools
     /// closed and lease cleanup was awaited. `None` means that cleanup succeeded.

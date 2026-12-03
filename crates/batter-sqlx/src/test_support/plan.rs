@@ -352,10 +352,11 @@ impl std::error::Error for LeaseDatabaseMismatch {}
 /// initializers away from the harness-provisioned host.
 ///
 /// Carried as the source of `sqlx::Error::Configuration` in
-/// `FixtureError::PoolAcquire`, `FixtureError::Connect` and
-/// `DatabaseCleanup::pool_failures`. It is raised before template creation,
-/// initializer invocation, lease creation or pool construction. Unset
-/// `PGHOSTADDR` before running PostgreSQL fixture suites.
+/// `FixtureError::PoolAcquire`, `FixtureError::Connect`,
+/// `AcquisitionFailure::Configuration` and `DatabaseCleanup::pool_failures`.
+/// It is raised before template creation, initializer invocation, lease
+/// creation or pool construction. Unset `PGHOSTADDR` before running PostgreSQL
+/// fixture suites.
 ///
 /// ```
 /// # fn example(error: &sqlx::Error) -> bool {

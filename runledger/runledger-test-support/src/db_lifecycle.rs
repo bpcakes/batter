@@ -154,10 +154,17 @@ pub struct EphemeralDatabase {
     permit: Option<OwnedSemaphorePermit>,
 }
 
-#[derive(Debug)]
 struct EphemeralDatabaseIdentity {
     name: String,
     url: String,
+}
+
+impl std::fmt::Debug for EphemeralDatabaseIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralDatabaseIdentity")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EphemeralDatabase {
@@ -212,6 +219,7 @@ async fn create_ephemeral_database_with_permit(
 ) -> Result<EphemeralDatabase, sqlx::Error> {
     let admin_url = admin_database_url().await;
     let name = build_database_name(prefix);
+    let url = derive_lease_url(admin_url, &name)?;
     let admin_pool = connect_admin_pool(admin_url).await?;
 
     // Both names come from build_database_name or the fixed default template.
@@ -222,10 +230,7 @@ async fn create_ephemeral_database_with_permit(
     admin_pool.close().await;
 
     Ok(EphemeralDatabase {
-        identity: EphemeralDatabaseIdentity {
-            url: with_database_name(admin_url, &name),
-            name,
-        },
+        identity: EphemeralDatabaseIdentity { url, name },
         permit: Some(permit),
     })
 }
@@ -313,15 +318,22 @@ pub(crate) fn validate_external_admin_url(admin_url: &str) {
     let _: PgConnectOptions = admin_url
         .parse()
         .expect("RUNLEDGER_TEST_ADMIN_DATABASE_URL must be a valid PostgreSQL URL");
-    let derived = with_database_name(admin_url, "runledger_probe");
-    let parsed: PgConnectOptions = derived
-        .parse()
-        .expect("derived ephemeral database URL must parse cleanly");
-    assert_eq!(
-        parsed.get_database(),
-        Some("runledger_probe"),
-        "RUNLEDGER_TEST_ADMIN_DATABASE_URL must not override the derived database name via query parameters"
-    );
+    for probe in ["runledger_probe_a", "runledger_probe_b"] {
+        derive_lease_url(admin_url, probe).expect(
+            "RUNLEDGER_TEST_ADMIN_DATABASE_URL must not override the derived database name via query parameters",
+        );
+    }
+}
+
+fn derive_lease_url(admin_url: &str, database_name: &str) -> Result<String, sqlx::Error> {
+    let derived = with_database_name(admin_url, database_name);
+    let parsed: PgConnectOptions = derived.parse()?;
+    if parsed.get_database() != Some(database_name) {
+        return Err(sqlx::Error::Configuration(
+            "derived ephemeral database URL does not select the generated database".into(),
+        ));
+    }
+    Ok(derived)
 }
 
 fn with_database_name(admin_url: &str, database_name: &str) -> String {
@@ -654,11 +666,42 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "must not override the derived database name")]
-    fn validate_external_admin_url_rejects_encoded_dbname_override() {
-        validate_external_admin_url(
+    fn validate_external_admin_url_and_derive_lease_reject_encoded_dbname_overrides() {
+        for bad in [
             "postgres://u:p@db.example:5432/postgres?%64bname=other&hostaddr=192.0.2.1",
-        );
+            "postgres://u:p@db.example:5432/postgres?%64bname=runledger_probe&hostaddr=192.0.2.1",
+            "postgres://u:p@db.example:5432/postgres?%64bname=runledger_probe_a&hostaddr=192.0.2.1",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| validate_external_admin_url(bad)).is_err(),
+                "expected external admin validation to reject {bad}"
+            );
+            assert!(
+                derive_lease_url(bad, "generated_ephemeral_42").is_err(),
+                "expected lease derivation to reject {bad} for generated database name"
+            );
+        }
+    }
+
+    #[test]
+    fn ephemeral_database_debug_omits_url_and_query_password() {
+        let identity = EphemeralDatabaseIdentity {
+            name: "ephemeral_42".to_owned(),
+            url: "postgres://user:authority-secret@db.example:5432/ephemeral_42?password=query-secret&hostaddr=192.0.2.1".to_owned(),
+        };
+        let formatted = format!("{identity:?}");
+        assert!(formatted.contains("ephemeral_42"));
+        for secret in [
+            "authority-secret",
+            "query-secret",
+            "192.0.2.1",
+            "db.example",
+        ] {
+            assert!(
+                !formatted.contains(secret),
+                "Debug exposed {secret}: {formatted}"
+            );
+        }
     }
 
     async fn relation_exists(pool: &PgPool, name: &str) -> bool {

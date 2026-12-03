@@ -54,6 +54,10 @@ pub struct Relay {
 }
 
 fn upstream_target(options: &PgConnectOptions) -> (String, u16) {
+    assert!(
+        options.get_socket().is_none() && !options.get_host().starts_with('/'),
+        "TCP protocol relay tests require a TCP PostgreSQL fixture URL, not a Unix-domain socket"
+    );
     let host = options
         .to_url_lossy()
         .query_pairs()
@@ -67,11 +71,11 @@ fn upstream_target(options: &PgConnectOptions) -> (String, u16) {
 
 impl Relay {
     pub async fn start(options: &PgConnectOptions, fault: Fault) -> Self {
+        let upstream = upstream_target(options);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("relay listener");
         let address = listener.local_addr().expect("relay address");
-        let upstream = upstream_target(options);
         let reached = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let delivered = Arc::new(Notify::new());

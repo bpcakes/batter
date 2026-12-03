@@ -21,10 +21,10 @@ use tokio::{
 async fn unconfirmed_commit_recovers_the_same_intent_without_duplicate_submission() {
     let f = Fixture::new("reconcile_commit").await;
     let source = f.service.pool().connect_options();
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("complete fixture database operation");
-    let address = listener.local_addr().expect("proxy listener address");
+    assert!(
+        source.get_socket().is_none() && !source.get_host().starts_with('/'),
+        "TCP protocol relay tests require a TCP PostgreSQL fixture URL, not a Unix-domain socket"
+    );
     let upstream_host = source
         .to_url_lossy()
         .query_pairs()
@@ -34,6 +34,10 @@ async fn unconfirmed_commit_recovers_the_same_intent_without_duplicate_submissio
             |(_, value)| value.into_owned(),
         );
     let upstream = (upstream_host, source.get_port());
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("complete fixture database operation");
+    let address = listener.local_addr().expect("proxy listener address");
     let armed = Arc::new(AtomicBool::new(false));
     let guard = Arc::clone(&armed);
     // One lazy pool connection; no preflight connection or detached proxy tasks.
