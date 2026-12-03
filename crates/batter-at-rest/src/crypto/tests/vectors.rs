@@ -1,0 +1,107 @@
+use super::*;
+
+#[test]
+fn aes_256_gcm_matches_the_nist_known_answer() {
+    let encrypted = encrypt_bytes(&[0_u8; 32], &[0_u8; 12], &[], &[0_u8; 16]).unwrap();
+    assert_eq!(
+        encrypted,
+        hex("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919")
+    );
+    assert_eq!(
+        decrypt_bytes(&[0_u8; 32], &[0_u8; 12], &[], &encrypted)
+            .unwrap()
+            .as_slice(),
+        &[0_u8; 16]
+    );
+}
+
+#[test]
+fn hkdf_sha256_matches_rfc_5869_appendix_a_one() {
+    let ikm = vec![0x0b; 22];
+    let salt = hex("000102030405060708090a0b0c");
+    let info = hex("f0f1f2f3f4f5f6f7f8f9");
+    let mut output = [0_u8; 42];
+    Hkdf::<Sha256>::new(Some(&salt), &ikm)
+        .expand(&info, &mut output)
+        .unwrap();
+
+    assert_eq!(
+        output.as_slice(),
+        hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+    );
+}
+
+#[test]
+fn deterministic_envelope_matches_the_independent_node_fixture() {
+    let fixture = fixture();
+    let master_key: [u8; SECRET_KEY_BYTES] = fixture["master_key"].as_slice().try_into().unwrap();
+    let key_id = std::str::from_utf8(&fixture["key_id"]).unwrap();
+    let keyring = Keyring::new(
+        KeyId::new(key_id).unwrap(),
+        [(
+            KeyId::new(key_id).unwrap(),
+            SecretKey::from_bytes(master_key),
+        )],
+    )
+    .unwrap();
+    let context = row_context();
+    assert_eq!(context.encoded(), fixture["context"]);
+    let mut random = FixedRandom::new(
+        [
+            fixture["data_key"].as_slice(),
+            fixture["payload_nonce"].as_slice(),
+            fixture["wrapping_nonce"].as_slice(),
+        ]
+        .concat(),
+    );
+
+    let sealed = keyring
+        .seal_with_random(&context, &fixture["plaintext"], &mut random)
+        .unwrap();
+    assert!(random.is_exhausted());
+    assert_eq!(
+        sealed.envelope().content_descriptor().encode().as_slice(),
+        fixture["descriptor"]
+    );
+    assert_eq!(
+        sealed.envelope().wrapped_key().encode(),
+        fixture["wrapped_key"]
+    );
+    assert_eq!(sealed.envelope().encode(), fixture["envelope"]);
+    assert_eq!(sealed.ciphertext(), fixture["body"]);
+    assert_eq!(sealed.encode(), fixture["sealed_payload"]);
+
+    let stored_descriptor = ContentDescriptor::decode(&fixture["descriptor"]).unwrap();
+    let stored_wrapper =
+        WrappedKey::decode_for(&stored_descriptor, &fixture["wrapped_key"]).unwrap();
+    let stored_envelope = Envelope::from_parts(stored_descriptor, stored_wrapper);
+    assert_eq!(
+        keyring
+            .open(
+                &context,
+                SealedPayloadRef::new(&stored_envelope, &fixture["body"]).unwrap(),
+            )
+            .unwrap()
+            .as_slice(),
+        fixture["plaintext"]
+    );
+
+    let stored_composite = SealedPayload::decode(&fixture["sealed_payload"]).unwrap();
+    assert_eq!(
+        keyring
+            .open(&context, stored_composite.as_ref())
+            .unwrap()
+            .as_slice(),
+        fixture["plaintext"]
+    );
+    let borrowed_composite = BorrowedSealedPayload::decode(&fixture["sealed_payload"]).unwrap();
+    assert_eq!(borrowed_composite.envelope(), stored_composite.envelope());
+    assert_eq!(borrowed_composite.ciphertext(), fixture["body"]);
+    assert_eq!(
+        keyring
+            .open(&context, borrowed_composite.as_ref())
+            .unwrap()
+            .as_slice(),
+        fixture["plaintext"]
+    );
+}

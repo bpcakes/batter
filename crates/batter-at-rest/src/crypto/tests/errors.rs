@@ -1,0 +1,170 @@
+use std::error::Error as StdError;
+
+use super::*;
+use crate::MacKey;
+
+const ERROR_VARIANT_COUNT: usize = 14;
+
+const fn error_metadata(error: Error) -> (usize, &'static str, &'static str) {
+    match error {
+        Error::InvalidSecretKey => (0, "invalid secret-key length", "InvalidSecretKey"),
+        Error::InvalidMacKey => (1, "invalid MAC key or derivation input", "InvalidMacKey"),
+        Error::InvalidKeyId => (2, "invalid key identifier", "InvalidKeyId"),
+        Error::DuplicateKeyId => (3, "duplicate key identifier", "DuplicateKeyId"),
+        Error::CurrentKeyUnavailable => (4, "current key is unavailable", "CurrentKeyUnavailable"),
+        Error::KeyUnavailable => (5, "required key is unavailable", "KeyUnavailable"),
+        Error::InvalidContext => (6, "invalid encryption context", "InvalidContext"),
+        Error::PlaintextTooLarge => (
+            7,
+            "plaintext exceeds the supported limit",
+            "PlaintextTooLarge",
+        ),
+        Error::MalformedEncoding => (8, "malformed at-rest encoding", "MalformedEncoding"),
+        Error::UnsupportedVersion => (
+            9,
+            "unsupported at-rest format version",
+            "UnsupportedVersion",
+        ),
+        Error::TrailingData => (10, "trailing data after at-rest encoding", "TrailingData"),
+        Error::AuthenticationFailed => {
+            (11, "at-rest authentication failed", "AuthenticationFailed")
+        }
+        Error::RandomnessUnavailable => (
+            12,
+            "operating-system randomness is unavailable",
+            "RandomnessUnavailable",
+        ),
+        Error::CryptographicFailure => (
+            13,
+            "at-rest cryptographic operation failed",
+            "CryptographicFailure",
+        ),
+    }
+}
+
+fn assert_redacted_error(
+    error: Error,
+    sensitive_values: &[&str],
+    seen: &mut [bool; ERROR_VARIANT_COUNT],
+) {
+    let (index, expected_display, expected_debug) = error_metadata(error);
+    seen[index] = true;
+
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+    let pretty_debug = format!("{error:#?}");
+    assert_eq!(display, expected_display);
+    assert_eq!(debug, expected_debug);
+    assert_eq!(pretty_debug, expected_debug);
+    assert!(error.source().is_none());
+
+    for sensitive in sensitive_values {
+        assert!(
+            !display.contains(sensitive),
+            "Display leaked {sensitive}: {display}"
+        );
+        assert!(
+            !debug.contains(sensitive),
+            "Debug leaked {sensitive}: {debug}"
+        );
+    }
+}
+
+fn collect_real_errors() -> Vec<Error> {
+    let source = keyring("sensitive-key-id", &[("sensitive-key-id", 7)]);
+    let context = row_context();
+    let sealed = source.seal(&context, b"sensitive-plaintext").unwrap();
+    let wrong_context = Context::for_row(
+        "example-service",
+        "private-record",
+        b"sensitive-owner",
+        b"sensitive-resource",
+        "record-bytes-v1",
+    )
+    .unwrap();
+    let duplicate_id = key_id("sensitive-key-id");
+    let mut unsupported_descriptor = sealed.envelope().content_descriptor().encode();
+    unsupported_descriptor[0] = FORMAT_VERSION + 1;
+    let trailing_envelope = [
+        sealed.envelope().encode().as_slice(),
+        b"sensitive-trailing-bytes",
+    ]
+    .concat();
+    let oversized_plaintext = vec![b's'; MAX_PLAINTEXT_BYTES + 1];
+    let mac_key = MacKey::from_bytes([0x5a_u8; crate::MAC_BYTES]);
+
+    vec![
+        SecretKey::try_from_slice(b"sensitive-secret-key").unwrap_err(),
+        MacKey::try_from_slice(b"sensitive-mac-key").unwrap_err(),
+        MacKey::derive_hkdf(b"", Some(b"sensitive-salt"), b"sensitive-info").unwrap_err(),
+        KeyId::new("sensitive/key/id").unwrap_err(),
+        KeyId::try_from("sensitive/key/id").unwrap_err(),
+        Keyring::new(
+            duplicate_id.clone(),
+            [
+                (duplicate_id.clone(), SecretKey::from_bytes([1; 32])),
+                (duplicate_id, SecretKey::from_bytes([2; 32])),
+            ],
+        )
+        .unwrap_err(),
+        Keyring::new(
+            key_id("sensitive-current-id"),
+            [(key_id("other-id"), SecretKey::from_bytes([1; 32]))],
+        )
+        .unwrap_err(),
+        keyring("another", &[("another", 8)])
+            .open(&context, sealed.as_ref())
+            .unwrap_err(),
+        Context::for_row(
+            "Sensitive-Namespace",
+            "purpose",
+            b"sensitive-owner",
+            b"sensitive-resource",
+            "schema",
+        )
+        .unwrap_err(),
+        source.seal(&context, &oversized_plaintext).unwrap_err(),
+        Envelope::decode(b"sensitive-malformed-encoding").unwrap_err(),
+        ContentDescriptor::decode(&unsupported_descriptor).unwrap_err(),
+        Envelope::decode(&trailing_envelope).unwrap_err(),
+        source.open(&wrong_context, sealed.as_ref()).unwrap_err(),
+        mac_key
+            .verify(b"sensitive-mac-message", b"sensitive-mac-tag")
+            .unwrap_err(),
+        source
+            .seal_with_random(&context, b"sensitive-plaintext", &mut FailingRandom)
+            .unwrap_err(),
+        Error::CryptographicFailure,
+    ]
+}
+
+#[test]
+fn all_error_variants_and_real_error_paths_are_exhaustive_and_redacted() {
+    let sensitive_values = [
+        "sensitive-secret-key",
+        "sensitive-mac-key",
+        "sensitive-salt",
+        "sensitive-info",
+        "sensitive/key/id",
+        "sensitive-key-id",
+        "sensitive-current-id",
+        "Sensitive-Namespace",
+        "sensitive-owner",
+        "sensitive-resource",
+        "sensitive-plaintext",
+        "sensitive-malformed-encoding",
+        "sensitive-trailing-bytes",
+        "sensitive-mac-message",
+        "sensitive-mac-tag",
+    ];
+    let mut seen = [false; ERROR_VARIANT_COUNT];
+
+    for error in collect_real_errors() {
+        assert_redacted_error(error, &sensitive_values, &mut seen);
+    }
+
+    assert!(
+        seen.iter().all(|&covered| covered),
+        "every Error variant must be exercised by the exhaustive redaction test: {seen:?}"
+    );
+}

@@ -113,3 +113,90 @@ fn debug_redacts_every_context_component() {
         assert!(!rendered.contains(value));
     }
 }
+
+#[test]
+fn binary_and_nul_binding_components_are_preserved_and_framed() {
+    let owner = b"\x00\xffowner\x80\x00";
+    let resource = b"\xfe\x00resource\x00\xff";
+    let row = Context::for_row(
+        "example-service",
+        "binary-record",
+        owner,
+        resource,
+        "record-v1",
+    )
+    .unwrap();
+
+    let mut expected_row = vec![CONTEXT_CODEC_VERSION, ROW_BINDING];
+    for component in [
+        b"example-service".as_slice(),
+        b"binary-record",
+        owner.as_slice(),
+        resource.as_slice(),
+        b"record-v1",
+    ] {
+        expected_row.extend_from_slice(&(component.len() as u16).to_be_bytes());
+        expected_row.extend_from_slice(component);
+    }
+    assert_eq!(row.encoded(), expected_row);
+    assert_eq!(row.encoded.capacity(), expected_row.len());
+
+    let nul_left = Context::for_row(
+        "example-service",
+        "binary-record",
+        b"a\x00",
+        b"b",
+        "record-v1",
+    )
+    .unwrap();
+    let nul_right = Context::for_row(
+        "example-service",
+        "binary-record",
+        b"a",
+        b"\x00b",
+        "record-v1",
+    )
+    .unwrap();
+    assert_ne!(nul_left.encoded(), nul_right.encoded());
+
+    let tenant = b"\x00\xfftenant\x80\x00";
+    let token =
+        Context::for_tenant_token("example-service", "binary-token", tenant, "token-v1").unwrap();
+    let mut expected_token = vec![CONTEXT_CODEC_VERSION, TENANT_TOKEN_BINDING];
+    for component in [
+        b"example-service".as_slice(),
+        b"binary-token",
+        tenant.as_slice(),
+        b"token-v1",
+    ] {
+        expected_token.extend_from_slice(&(component.len() as u16).to_be_bytes());
+        expected_token.extend_from_slice(component);
+    }
+    assert_eq!(token.encoded(), expected_token);
+    assert_eq!(token.encoded.capacity(), expected_token.len());
+
+    let max_binary: Vec<u8> = (0..MAX_BINDING_COMPONENT_BYTES)
+        .map(|index| if index % 2 == 0 { 0x00 } else { 0xff })
+        .collect();
+    assert!(
+        Context::for_row(
+            "example-service",
+            "binary-record",
+            &max_binary,
+            &max_binary,
+            "record-v1"
+        )
+        .is_ok()
+    );
+    assert!(
+        Context::for_tenant_token("example-service", "binary-token", &max_binary, "token-v1")
+            .is_ok()
+    );
+
+    for rendered in [format!("{row:?}"), format!("{token:?}")] {
+        assert_eq!(rendered, "Context(<redacted>)");
+        for sensitive in ["owner", "resource", "tenant", "255", "128"] {
+            assert!(!rendered.contains(sensitive));
+        }
+    }
+}
