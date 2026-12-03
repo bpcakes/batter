@@ -65,39 +65,9 @@ policy; the returned value does not prove those remote effects.
 Stable keyed identities use final key material explicitly. Imported bytes are
 never silently derived again, and segmented input is authenticated as exact
 concatenation so the consuming application must supply canonical framing
-(such as big-endian length prefixes) when authenticating multiple fields:
-
-```rust
-use batter_at_rest::{Error, MacKey};
-
-let key = MacKey::from_bytes([9_u8; 32]);
-let purpose = b"purpose";
-let message = b"message";
-let purpose_len = u32::try_from(purpose.len())?.to_be_bytes();
-let message_len = u32::try_from(message.len())?.to_be_bytes();
-let framed = [
-    purpose_len.as_slice(),
-    purpose.as_slice(),
-    message_len.as_slice(),
-    message.as_slice(),
-];
-
-let tag = key.sign_segments(framed);
-key.verify_segments(framed, &tag)?;
-assert_eq!(
-    key.verify_segments(
-        [
-            3_u32.to_be_bytes().as_slice(),
-            b"pur",
-            11_u32.to_be_bytes().as_slice(),
-            b"posemessage",
-        ],
-        &tag,
-    ),
-    Err(Error::AuthenticationFailed)
-);
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
+(such as big-endian length prefixes) when authenticating multiple fields; see
+[`MacKey::sign_segments`] for an executable length-prefixed framing example and
+[`MacKey::derive_hkdf`] for explicit HKDF-SHA256 key derivation.
 
 For unkeyed, domain-separated fixed-length digests, `constant_time_eq` compares
 two byte slices without an HMAC key; see its rustdoc for the target-dependent
