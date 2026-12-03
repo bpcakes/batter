@@ -9,7 +9,8 @@ use std::{
 
 use batter::sqlx::test_support::{
     BodyFailure, ConnectionPlan, FixtureDatabase, FixtureError, FixtureScope, FixtureSuite,
-    MigrationBundle, MigrationInput, observe_blocked, template_spec,
+    FixtureTemplate, MigrationBundle, MigrationInput, TemplateTarget, observe_blocked,
+    template_spec,
 };
 use sqlx::{
     PgPool,
@@ -41,12 +42,12 @@ fn spec(sql: &str) -> postgres_test_harness::TemplateSpec {
     )
 }
 
-async fn initialize(url: String, sql: &'static str, count: Arc<AtomicUsize>) -> ProbeResult {
+async fn initialize(
+    target: &TemplateTarget,
+    sql: &'static str,
+    count: Arc<AtomicUsize>,
+) -> ProbeResult {
     count.fetch_add(1, Ordering::SeqCst);
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
     let migrator = Migrator {
         migrations: Cow::Owned(vec![Migration::new(
             1,
@@ -57,9 +58,7 @@ async fn initialize(url: String, sql: &'static str, count: Arc<AtomicUsize>) -> 
         )]),
         ..Migrator::DEFAULT
     };
-    let result = migrator.run(&pool).await;
-    pool.close().await;
-    result?;
+    target.migrate(&migrator).await?;
     Ok(())
 }
 
@@ -88,13 +87,15 @@ pub async fn templates() -> ProbeResult {
     fixture_run::run(move |scope, _observer| {
         Box::pin(async move {
             let template = scope
-                .template(spec(SQL), |_| async {
-                    Err("persisted template unexpectedly initialized".into())
+                .template(spec(SQL), |_| {
+                    Box::pin(async { Err("persisted template unexpectedly initialized".into()) })
                 })
                 .await?;
             let changed = scope
-                .template(spec(CHANGED_SQL), |_| async {
-                    Err("persisted changed template unexpectedly initialized".into())
+                .template(spec(CHANGED_SQL), |_| {
+                    Box::pin(async {
+                        Err("persisted changed template unexpectedly initialized".into())
+                    })
                 })
                 .await?;
             assert_eq!(
@@ -125,30 +126,25 @@ pub async fn templates() -> ProbeResult {
 
 async fn retained_templates(
     scope: &mut FixtureScope,
-) -> Result<
-    (
-        postgres_test_harness::DatabaseTemplate,
-        postgres_test_harness::DatabaseTemplate,
-        postgres_test_harness::DatabaseTemplate,
-    ),
-    FixtureError,
-> {
+) -> Result<(FixtureTemplate, FixtureTemplate, FixtureTemplate), FixtureError> {
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
     let template = scope
-        .template(spec(SQL), |url| initialize(url, SQL, calls))
+        .template(spec(SQL), |target| Box::pin(initialize(target, SQL, calls)))
         .await?;
     let first_calls = count.load(Ordering::SeqCst);
     assert!(first_calls <= 1); // Zero is a persisted cache hit, one is cold initialization.
     let calls = count.clone();
     let reused = scope
-        .template(spec(SQL), |url| initialize(url, SQL, calls))
+        .template(spec(SQL), |target| Box::pin(initialize(target, SQL, calls)))
         .await?;
     assert_eq!(template.database_name(), reused.database_name());
     assert_eq!(count.load(Ordering::SeqCst), first_calls);
     let calls = count.clone();
     let changed = scope
-        .template(spec(CHANGED_SQL), |url| initialize(url, CHANGED_SQL, calls))
+        .template(spec(CHANGED_SQL), |target| {
+            Box::pin(initialize(target, CHANGED_SQL, calls))
+        })
         .await?;
     assert_ne!(template.database_name(), changed.database_name());
     assert!(count.load(Ordering::SeqCst) - first_calls <= 1);

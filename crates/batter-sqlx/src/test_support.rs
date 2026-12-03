@@ -32,10 +32,19 @@ mod plan;
 mod report;
 mod runner;
 mod sessions;
+mod template;
 mod verification;
 
 pub use plan::{ConnectionPlan, LeaseDatabaseMismatch, PlanDeclaration, PlannedPool, PoolKey};
 pub use sessions::{CleanupPhase, DatabaseProgress, SessionObserver};
+pub use template::{FixtureTemplate, TemplateTarget};
+
+/// Low-level fixture escape hatches for custom template clients. Prefer
+/// [`TemplateTarget::executor`] and [`TemplateTarget::migrate`] on the
+/// canonical path.
+pub mod low_level {
+    pub use super::template::template_connect_options;
+}
 
 pub use report::{
     AcquisitionFailure, BodyFailure, DatabaseCleanup, FixtureReport, FixtureReportRef,
@@ -46,11 +55,11 @@ pub use verification::{
     pause_next_verification_ledger_lock,
 };
 
-use std::{fmt, future::Future, sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use batter_test_support::{TestFailure, finish};
 use postgres_test_harness::{
-    DatabaseLease, DatabaseTemplate, FingerprintBuilder, PostgresHarness, TemplateSpec,
+    BoxError, DatabaseLease, FingerprintBuilder, PostgresHarness, TemplateSpec,
 };
 use sqlx::{PgConnection, PgPool};
 pub(crate) use verification::{
@@ -178,7 +187,7 @@ impl std::error::Error for FixtureError {
 /// native admission; other owners must release leases for waiting runs to progress.
 pub struct FixtureSuite {
     harness: PostgresHarness,
-    templates: Vec<DatabaseTemplate>,
+    templates: template::TemplateRegistry,
     observer: Option<SessionObserver>,
 }
 
@@ -187,7 +196,7 @@ impl FixtureSuite {
     pub fn new(harness: PostgresHarness) -> Self {
         Self {
             harness,
-            templates: Vec::new(),
+            templates: template::TemplateRegistry::default(),
             observer: None,
         }
     }
@@ -203,35 +212,49 @@ impl FixtureSuite {
 
     /// Retain a template so unchanged inputs reuse upstream initialization.
     ///
-    /// The initializer owns and must close its native pools on returned success
-    /// and failure. Its capacity is a separately bounded suite resource.
-    /// This manual path does not catch initializer panic or retain preparation
-    /// after cancellation; upstream can retain an initializing template outside
-    /// deferred drain. Use [`FixtureScope::template`] inside [`Self::start`] for
-    /// owned preparation and panic-to-abort handling. Neither path joins detached
-    /// initializer operations or promises cleanup of initializer-owned live pools.
-    pub async fn template<F, Fut>(
+    /// The adapter owns the target's one-slot pool and awaits closure before
+    /// returning an initializer result or propagating its panic.
+    /// This manual path propagates initializer panics and does not retain
+    /// preparation after cancellation; upstream can retain an initializing
+    /// template outside deferred drain. Use [`FixtureScope::template`] inside
+    /// [`Self::start`] for owned preparation and panic-to-abort handling.
+    /// Neither path joins detached initializer operations or promises cleanup of
+    /// caller-opened pools from [`low_level::template_connect_options`].
+    ///
+    /// Migration: 0.0.1 took `FnOnce(String)` and returned
+    /// `postgres_test_harness::DatabaseTemplate`. Pass an
+    /// `async |target| { ... }` borrowing [`TemplateTarget`] and retain the
+    /// returned [`FixtureTemplate`].
+    pub async fn template(
         &mut self,
         spec: TemplateSpec,
-        initializer: F,
-    ) -> Result<DatabaseTemplate, FixtureError>
-    where
-        F: FnOnce(String) -> Fut,
-        Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>,
-    {
+        initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
+    ) -> Result<FixtureTemplate, FixtureError> {
         let template = self
             .harness
-            .template(spec, initializer)
+            .template(spec, move |url| template::initialize(url, initializer))
             .await
             .map_err(FixtureError::Harness)?;
-        if !self
-            .templates
-            .iter()
-            .any(|retained| retained.database_name() == template.database_name())
-        {
-            self.templates.push(template.clone());
-        }
-        Ok(template)
+        Ok(self.templates.retain(template))
+    }
+
+    /// Derive a child template from a template retained by this suite.
+    ///
+    /// The parent handle must belong to this suite. Prefer
+    /// [`FixtureScope::derive`] inside [`Self::start`] for owned preparation
+    /// and panic-to-abort handling.
+    pub async fn derive(
+        &mut self,
+        parent: &FixtureTemplate,
+        spec: TemplateSpec,
+        initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
+    ) -> Result<FixtureTemplate, FixtureError> {
+        let parent = self.templates.get(parent)?.clone();
+        let template = parent
+            .derive(spec, move |url| template::initialize(url, initializer))
+            .await
+            .map_err(FixtureError::Harness)?;
+        Ok(self.templates.retain(template))
     }
 
     /// Low-level acquisition: the caller owns finish and suite drain on every path.
@@ -250,17 +273,16 @@ impl FixtureSuite {
 
     /// Low-level clone acquisition, validating capacity and retained template identity.
     /// Prefer `start` when cleanup must survive a body error or panic.
+    ///
+    /// Migration: replace `&postgres_test_harness::DatabaseTemplate` with a
+    /// [`FixtureTemplate`] obtained from this suite's `template` or `derive`.
     pub async fn from_template(
         &self,
-        template: &DatabaseTemplate,
+        template: &FixtureTemplate,
         plan: &ConnectionPlan,
     ) -> Result<DatabaseFixture, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
-        let template = self
-            .templates
-            .iter()
-            .find(|retained| retained.database_name() == template.database_name())
-            .ok_or(FixtureError::UnknownTemplate)?;
+        let template = self.templates.get(template)?;
         let lease = template.database().await.map_err(FixtureError::Harness)?;
         DatabaseFixture::connect(lease, plan).await
     }
