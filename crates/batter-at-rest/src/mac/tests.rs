@@ -149,6 +149,55 @@ fn empty_stream_and_zero_tail_tag_verify_and_reject_truncation() {
 }
 
 #[test]
+fn multi_block_mac_authenticates_segments_across_sha256_block_boundary() {
+    let key = MacKey::try_from_slice(&fixture_bytes("mac_key")).expect("fixture key imports");
+    let message = fixture_bytes("mac_multiblock_message");
+    let expected_tag: [u8; MAC_BYTES] = fixture_bytes("mac_multiblock_tag")
+        .try_into()
+        .expect("fixture multi-block MAC tag is 32 bytes");
+    assert!(
+        message.len() > 64,
+        "multi-block fixture message must exceed one 64-byte SHA-256 block"
+    );
+
+    // Split across the 64-byte SHA-256 block boundary: the middle segment
+    // straddles byte 64 and the final segment starts past byte 64.
+    let segments = [
+        &message[..40],
+        b"".as_slice(),
+        &message[40..72],
+        &message[72..],
+    ];
+    assert_eq!(key.sign(&message), expected_tag);
+    assert_eq!(key.sign_segments(segments), expected_tag);
+    key.verify(&message, &expected_tag)
+        .expect("multi-block message must verify against independent tag");
+    key.verify_segments(segments, &expected_tag)
+        .expect("multi-block segmented message must verify against independent tag");
+
+    for index in [64, message.len() - 1] {
+        let mut tampered = message.clone();
+        tampered[index] ^= 0x01;
+        assert_eq!(
+            key.verify(&tampered, &expected_tag),
+            Err(Error::AuthenticationFailed)
+        );
+        assert_eq!(
+            key.verify_segments(
+                [
+                    &tampered[..40],
+                    b"".as_slice(),
+                    &tampered[40..72],
+                    &tampered[72..],
+                ],
+                &expected_tag,
+            ),
+            Err(Error::AuthenticationFailed)
+        );
+    }
+}
+
+#[test]
 fn verify_and_verify_segments_reject_wrong_keys_bit_flips_and_bad_tag_lengths() {
     let key_array: [u8; MAC_BYTES] = fixture_bytes("mac_key")
         .try_into()

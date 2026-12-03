@@ -87,6 +87,13 @@ const macZeroTailTag = createHmac("sha256", macKey).update(macZeroTailMessage).d
 if (macZeroTailTag[macZeroTailTag.length - 1] !== 0) {
   throw new Error("macZeroTailTag must end in 0x00");
 }
+const macMultiblockMessage = text(
+  "Portable multi-block HMAC-SHA256 fixture spanning past the 64-byte SHA-256 compression block boundary so trailing bytes are authenticated.\n",
+);
+if (macMultiblockMessage.length <= 64) {
+  throw new Error("macMultiblockMessage must exceed one 64-byte SHA-256 block");
+}
+const macMultiblockTag = createHmac("sha256", macKey).update(macMultiblockMessage).digest();
 const macHkdfIkm = sequence(0x80, 32);
 const macHkdfSalt = text("example-mac-salt");
 const macHkdfInfo = text("example:identity-mac:v1");
@@ -117,6 +124,8 @@ const values = Object.entries({
   mac_empty_tag: macEmptyTag,
   mac_zero_tail_message: macZeroTailMessage,
   mac_zero_tail_tag: macZeroTailTag,
+  mac_multiblock_message: macMultiblockMessage,
+  mac_multiblock_tag: macMultiblockTag,
   mac_hkdf_ikm: macHkdfIkm,
   mac_hkdf_salt: macHkdfSalt,
   mac_hkdf_info: macHkdfInfo,
