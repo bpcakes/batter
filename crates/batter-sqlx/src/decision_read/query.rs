@@ -2,7 +2,7 @@
 
 use super::{PgDecisionBind, try_get_unique};
 use sqlx::{
-    Arguments, Column, Decode, Postgres, Row, SqlSafeStr, SqlStr, Type,
+    Column, Decode, Postgres, Row, SqlSafeStr, SqlStr, Type,
     error::BoxDynError,
     postgres::{PgArguments, PgRow},
 };
@@ -341,20 +341,13 @@ impl<D> PgDecisionQuery<D> {
     /// Borrowed slices and strings are encoded immediately into the owned
     /// parameter buffer without tying the query's type to the borrow lifetime.
     /// If an earlier or current parameter exceeds PostgreSQL's extended-protocol
-    /// parameter count limit (`u16::MAX`, `65,535` parameters) or binary
-    /// wire-size limit (`i32::MAX` bytes), the first encode failure is retained
-    /// and reported as [`super::PgDecisionError::Arguments`] before any
-    /// connection is acquired.
+    /// parameter count limit (`u16::MAX`, `65,535` parameters), binary
+    /// wire-size limit (`i32::MAX` bytes), or `jsonb` nesting limit (`127`
+    /// enclosing arrays/objects), the first encode failure is retained and
+    /// reported as [`super::PgDecisionError::Arguments`] before any connection
+    /// is acquired.
     pub fn bind<T: PgDecisionBind>(mut self, value: T) -> Self {
-        if let ArgumentsState::Encoded(arguments) = &mut self.arguments {
-            if arguments.len() >= usize::from(u16::MAX) {
-                self.arguments = ArgumentsState::Failed(
-                    "PostgreSQL prepared statements support at most 65535 parameters".into(),
-                );
-            } else if let Err(error) = value.encode_oid_bound(arguments) {
-                self.arguments = ArgumentsState::Failed(error);
-            }
-        }
+        super::bind::bind_parameter(&mut self.arguments, value);
         self
     }
 
@@ -403,6 +396,7 @@ mod tests {
     use super::*;
     use crate::{PgDecisionError, PgDecisionRead, PgSessionProfile, PgSessionTimeouts, low_level};
     use batter_core::operation::OperationOwner;
+    use sqlx::Arguments;
     use std::{error::Error, time::Duration};
 
     struct FailingBind(&'static str);
