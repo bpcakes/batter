@@ -13,6 +13,14 @@ from runledger_source import copy_source, run
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATION_PACKAGES = ("runledger-postgres", "runledger-test-support")
 CACHE_PACKAGES = ("runledger-postgres", "runledger-runtime")
+# Cargo CLI `--config` overrides table-form `[env] PGHOSTADDR` entries from
+# user/project Cargo config to `""` (which SQLx 0.9.1 ignores as `None`) and
+# fails closed on short-form `[env] PGHOSTADDR = "..."` before invoking rustc.
+CARGO_DISABLE_PGHOSTADDR_ARGS = (
+    "--config", 'env.PGHOSTADDR.value=""',
+    "--config", "env.PGHOSTADDR.force=true",
+    "--config", "env.PGHOSTADDR.relative=false",
+)
 
 
 def migrations_current(output):
@@ -90,7 +98,8 @@ def refresh(root):
         for package in MIGRATION_PACKAGES:
             sync_files(native / "migrations", native / package / "migrations", ".sql")
         run(["env", "CARGO_TARGET_DIR=" + str(target), "cargo", "sqlx", "prepare",
-             "--workspace", "--no-dotenv", "--", "-p", "runledger-postgres", "-p", "runledger-runtime",
+             "--workspace", "--no-dotenv", "--", *CARGO_DISABLE_PGHOSTADDR_ARGS,
+             "-p", "runledger-postgres", "-p", "runledger-runtime",
              "--all-targets", "--all-features", "--locked"], candidate)
         generated = candidate / ".sqlx"
         for destination in (native / ".sqlx", *(native / p / ".sqlx" for p in CACHE_PACKAGES)):

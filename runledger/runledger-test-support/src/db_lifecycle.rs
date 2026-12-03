@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::postgres_container::{admin_database_url, migrated_template_cell};
@@ -306,11 +309,49 @@ fn build_database_name(prefix: &str) -> String {
     format!("{}_{}_{}", compact_prefix, std::process::id(), index)
 }
 
+pub(crate) fn validate_external_admin_url(admin_url: &str) {
+    let _: PgConnectOptions = admin_url
+        .parse()
+        .expect("RUNLEDGER_TEST_ADMIN_DATABASE_URL must be a valid PostgreSQL URL");
+    let derived = with_database_name(admin_url, "runledger_probe");
+    let parsed: PgConnectOptions = derived
+        .parse()
+        .expect("derived ephemeral database URL must parse cleanly");
+    assert_eq!(
+        parsed.get_database(),
+        Some("runledger_probe"),
+        "RUNLEDGER_TEST_ADMIN_DATABASE_URL must not override the derived database name via query parameters"
+    );
+}
+
 fn with_database_name(admin_url: &str, database_name: &str) -> String {
-    let (base, _) = admin_url
-        .rsplit_once('/')
-        .expect("DATABASE_URL must include database name");
-    format!("{base}/{database_name}")
+    let without_fragment = admin_url.split_once('#').map_or(admin_url, |(url, _)| url);
+    let (without_query, query) = without_fragment
+        .split_once('?')
+        .map_or((without_fragment, None), |(path, query)| {
+            (path, Some(query))
+        });
+    let (scheme, rest) = without_query
+        .split_once("://")
+        .expect("DATABASE_URL must include scheme");
+    let authority = rest
+        .split_once('/')
+        .map_or(rest, |(authority, _)| authority);
+    let base = format!("{scheme}://{authority}/{database_name}");
+    let Some(query) = query else {
+        return base;
+    };
+    let preserved: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            !pair.is_empty() && pair.split_once('=').map_or(*pair, |(key, _)| key) != "dbname"
+        })
+        .collect();
+    if preserved.is_empty() {
+        base
+    } else {
+        format!("{base}?{}", preserved.join("&"))
+    }
 }
 
 fn sanitize_identifier(input: &str) -> String {
@@ -463,7 +504,8 @@ mod tests {
         );
         assert_eq!(database.name(), name);
         assert_eq!(database.url(), url);
-        assert!(url.ends_with(&format!("/{name}")));
+        let path_part = url.split_once('?').map_or(url.as_str(), |(path, _)| path);
+        assert!(path_part.ends_with(&format!("/{name}")));
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT current_database()")
                 .fetch_one(&pool)
@@ -579,6 +621,44 @@ mod tests {
         .expect("query database existence");
         admin_pool.close().await;
         exists
+    }
+
+    #[test]
+    fn with_database_name_preserves_hostaddr_and_strips_dbname_and_fragment() {
+        use sqlx::ConnectOptions as _;
+
+        let derived = with_database_name(
+            "postgres://u:p@db.example:5432/postgres?hostaddr=192.0.2.1&host=db.example&dbname=postgres#frag",
+            "ephemeral_1",
+        );
+        assert_eq!(
+            derived,
+            "postgres://u:p@db.example:5432/ephemeral_1?hostaddr=192.0.2.1&host=db.example"
+        );
+        let parsed: PgConnectOptions = derived.parse().expect("parse derived lease URL");
+        assert_eq!(parsed.get_host(), "db.example");
+        assert_eq!(parsed.get_database(), Some("ephemeral_1"));
+        assert!(
+            parsed
+                .to_url_lossy()
+                .query_pairs()
+                .any(|(k, v)| k == "hostaddr" && v == "192.0.2.1")
+        );
+        assert_eq!(
+            with_database_name("postgres://u:p@/postgres?host=/var/run/postgresql", "db_2"),
+            "postgres://u:p@/db_2?host=/var/run/postgresql"
+        );
+        validate_external_admin_url(
+            "postgres://u:p@db.example:5432/postgres?hostaddr=192.0.2.1&host=db.example",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must not override the derived database name")]
+    fn validate_external_admin_url_rejects_encoded_dbname_override() {
+        validate_external_admin_url(
+            "postgres://u:p@db.example:5432/postgres?%64bname=other&hostaddr=192.0.2.1",
+        );
     }
 
     async fn relation_exists(pool: &PgPool, name: &str) -> bool {

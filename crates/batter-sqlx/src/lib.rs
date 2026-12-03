@@ -69,6 +69,7 @@ mod atomic_policy;
 mod atomic_runner;
 mod decision_read;
 mod failure;
+mod migration;
 mod native_query;
 mod pooled_query;
 mod profile;
@@ -101,6 +102,8 @@ pub use decision_read::{
     PgDecisionQuery, PgDecisionRead, PgDecisionScalar, PgDecisionStage, try_get_unique,
 };
 pub use failure::{FailureClass, SqlxFailure};
+pub use migration::NonTransactionalMigration;
+use migration::{NoTxMigrationPolicy, validate_migrator};
 pub use native_query::PgNativeQuery;
 pub use pooled_query::PgQueryHandle;
 pub use profile::{PgProfileError, PgSessionProfile, PgSessionTimeouts};
@@ -302,10 +305,26 @@ impl PgLease {
     ///
     /// The original `MigrateError` is retained as `sqlx::Error::Migrate` inside
     /// the redacted [`SqlxFailure`]. Batter adds no replay or provisioning
-    /// policy. SQLx runs `no_tx` migrations outside a transaction, where its
-    /// 0.9.1 driver can itself send a statement again after a first-response
-    /// `26000` or stale-plan `0A000`, as described on [`PgLease`].
+    /// policy. Because SQLx 0.9.1 executes `no_tx` migrations outside a
+    /// transaction where the driver can itself send a statement again after a
+    /// first-response `26000` or stale-plan `0A000`, this protected path rejects
+    /// `no_tx` forward migrations before sending SQL with
+    /// [`NonTransactionalMigration`] inside `sqlx::Error::Configuration`.
+    ///
+    /// Migration: `PgLease::migrate` now refuses `no_tx` forward migrations;
+    /// callers that explicitly authorize SQLx 0.9.1's non-transactional driver
+    /// resend must use [`low_level::migrate_allowing_no_tx_replay`].
     pub async fn migrate(self, migrator: &sqlx::migrate::Migrator) -> Result<(), SqlxFailure> {
+        self.migrate_with_policy(migrator, NoTxMigrationPolicy::Reject)
+            .await
+    }
+
+    pub(crate) async fn migrate_with_policy(
+        self,
+        migrator: &sqlx::migrate::Migrator,
+        no_tx: NoTxMigrationPolicy,
+    ) -> Result<(), SqlxFailure> {
+        validate_migrator(migrator, no_tx)?;
         self.with_connection(async |session| {
             migrator
                 .run_direct(None, session.native_connection(), false)
@@ -390,8 +409,14 @@ impl PgLease {
     /// interruption nor retirement proves rollback or authorizes replay.
     /// Await inside the caller's operation budget. A retired
     /// session still waiting on a lock remains on the server until the lock is
-    /// granted. Batter adds no replay or provisioning policy; SQLx's own re-send
-    /// of `no_tx` migration statements is described on [`Self::migrate`].
+    /// granted. Batter adds no replay or provisioning policy, and rejects
+    /// `no_tx` forward migrations before locking or executing SQL with
+    /// [`NonTransactionalMigration`] inside [`managed::ManagedApplyError::Migration`].
+    ///
+    /// Migration: `PgLease::migrate_and_apply` now refuses `no_tx` forward
+    /// migrations; callers that explicitly authorize SQLx 0.9.1's
+    /// non-transactional driver resend must use
+    /// [`low_level::migrate_and_apply_allowing_no_tx_replay`].
     ///
     /// ```no_run
     /// use batter_core::operation::OperationContext;
@@ -451,6 +476,7 @@ impl PgLease {
             manifest,
             async |_, _| Ok(()),
             ConnectionDisposition::ReturnToPool,
+            NoTxMigrationPolicy::Reject,
         ));
         operation.await
     }
@@ -493,6 +519,12 @@ impl PgLease {
     /// # Errors
     /// [`managed::ManagedApplyWithError`] retains application refusals, native
     /// apply errors and continuity failures separately, with redacted formatting.
+    ///
+    /// Migration: `PgLease::migrate_and_apply_with` now refuses `no_tx` forward
+    /// migrations with [`NonTransactionalMigration`] inside
+    /// [`managed::ManagedApplyError::Migration`]; callers that explicitly
+    /// authorize SQLx 0.9.1's non-transactional driver resend must use
+    /// [`low_level::migrate_and_apply_with_allowing_no_tx_replay`].
     pub async fn migrate_and_apply_with<E>(
         self,
         migrator: &sqlx::migrate::Migrator,
@@ -500,7 +532,11 @@ impl PgLease {
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<(), E>,
     ) -> Result<managed::AppliedManagedObjects, managed::ManagedApplyWithError<E>> {
         Box::pin(managed::application::migrate_and_apply_with(
-            self, migrator, manifest, work,
+            self,
+            migrator,
+            manifest,
+            work,
+            NoTxMigrationPolicy::Reject,
         ))
         .await
     }

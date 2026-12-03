@@ -3,6 +3,7 @@ use super::fixture::*;
 use runledger_core::jobs::JobType;
 use runledger_postgres::jobs::{JobEnqueueIntent, JobEnqueueIntentDisposition, JobScope};
 use runledger_postgres::{PgAtomicError, PgAtomicUncertainty, run_atomic};
+use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
 use std::{
     sync::{
@@ -24,7 +25,15 @@ async fn unconfirmed_commit_recovers_the_same_intent_without_duplicate_submissio
         .await
         .expect("complete fixture database operation");
     let address = listener.local_addr().expect("proxy listener address");
-    let upstream = (source.get_host().to_owned(), source.get_port());
+    let upstream_host = source
+        .to_url_lossy()
+        .query_pairs()
+        .find(|(key, _)| key == "hostaddr")
+        .map_or_else(
+            || source.get_host().to_owned(),
+            |(_, value)| value.into_owned(),
+        );
+    let upstream = (upstream_host, source.get_port());
     let armed = Arc::new(AtomicBool::new(false));
     let guard = Arc::clone(&armed);
     // One lazy pool connection; no preflight connection or detached proxy tasks.

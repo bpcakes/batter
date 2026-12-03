@@ -105,6 +105,7 @@ async fn initialize_postgres(source: PostgresSource) -> SharedPostgres {
 }
 
 async fn initialize_external_postgres(admin_url: String) -> SharedPostgres {
+    crate::db_lifecycle::validate_external_admin_url(&admin_url);
     wait_for_postgres(&admin_url).await;
     SharedPostgres {
         admin_url,
@@ -182,7 +183,9 @@ pub(crate) fn parse_image_ref(image_ref: &str) -> (String, String) {
 }
 
 fn postgres_admin_url(port: u16) -> String {
-    format!("postgres://{POSTGRES_USER}:{POSTGRES_PASSWORD}@127.0.0.1:{port}/{POSTGRES_DB}")
+    format!(
+        "postgres://{POSTGRES_USER}:{POSTGRES_PASSWORD}@127.0.0.1:{port}/{POSTGRES_DB}?hostaddr=127.0.0.1"
+    )
 }
 
 async fn connect_postgres(admin_url: &str, timeout: Duration) -> Result<sqlx::PgPool, sqlx::Error> {
@@ -259,6 +262,22 @@ mod tests {
 
     use super::*;
     const CONCURRENT_CALLERS: usize = 8;
+
+    #[test]
+    fn owned_postgres_admin_url_pins_loopback_hostaddr() {
+        use sqlx::ConnectOptions as _;
+
+        let url = postgres_admin_url(55432);
+        let parsed: PgConnectOptions = url.parse().expect("parse owned admin URL");
+        assert_eq!(parsed.get_host(), "127.0.0.1");
+        assert_eq!(parsed.get_port(), 55432);
+        assert!(
+            parsed
+                .to_url_lossy()
+                .query_pairs()
+                .any(|(k, v)| k == "hostaddr" && v == "127.0.0.1")
+        );
+    }
 
     #[test]
     fn ambient_pghostaddr_is_refused_before_fixture_startup() {

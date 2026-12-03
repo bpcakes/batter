@@ -222,6 +222,10 @@ impl FixtureSuite {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>,
     {
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let template = self
             .harness
             .template(spec, initializer)
@@ -243,6 +247,10 @@ impl FixtureSuite {
     /// SQLx maintains minimum connections in the background.
     pub async fn empty(&self, plan: &ConnectionPlan) -> Result<DatabaseFixture, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let lease = self
             .harness
             .empty_database()
@@ -259,6 +267,10 @@ impl FixtureSuite {
         plan: &ConnectionPlan,
     ) -> Result<DatabaseFixture, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let template = self
             .templates
             .iter()

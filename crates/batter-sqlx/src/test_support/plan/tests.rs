@@ -121,6 +121,13 @@ fn a_lease_url_selecting_another_database_is_refused_before_construction() {
 
 #[test]
 fn ambient_pghostaddr_is_refused_before_construction() {
+    assert!(reject_ambient_hostaddr_with(HostAddressEnv::Absent).is_ok());
+    let direct = reject_ambient_hostaddr_with(HostAddressEnv::Present)
+        .expect_err("ambient PGHOSTADDR must be refused before template or lease creation");
+    assert!(matches!(
+        direct,
+        sqlx::Error::Configuration(source) if source.is::<AmbientHostAddress>()
+    ));
     for pool in [
         PlannedPool::lease_login(one()),
         PlannedPool::password_login(one(), "restricted", secret("loginsecret")),

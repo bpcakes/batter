@@ -276,6 +276,9 @@ def complete_execution(output, cases):
 
 
 def main():
+    if "PGHOSTADDR" in os.environ:
+        print("unset PGHOSTADDR before running live PostgreSQL suites", file=sys.stderr)
+        return 1
     missing = [name for name in ("DATABASE_URL", "BATTER_SQLX_AUTH_ACCEPT_URL",
                                  "BATTER_SQLX_ADMIN_URL")
                if not os.environ.get(name)]

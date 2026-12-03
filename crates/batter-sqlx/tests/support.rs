@@ -67,10 +67,17 @@ pub struct Fixture<T = i32> {
     pub retired: Vec<T>,
 }
 
+pub fn live_url(name: &str, missing_message: &str) -> Result<String> {
+    require!(
+        std::env::var_os("PGHOSTADDR").is_none(),
+        "unset PGHOSTADDR before running live PostgreSQL suites",
+    )?;
+    Ok(std::env::var(name).map_err(|_| std::io::Error::other(missing_message))?)
+}
+
 impl<T> Fixture<T> {
     pub async fn new() -> Result<Self> {
-        let url = std::env::var("DATABASE_URL")
-            .map_err(|_| std::io::Error::other("live checks require DATABASE_URL"))?;
+        let url = live_url("DATABASE_URL", "live checks require DATABASE_URL")?;
         let mut blocker = bounded(PgConnection::connect(&url)).await??;
         let observer = bounded(PgConnection::connect(&url)).await??;
         let pool = PgPoolOptions::new()

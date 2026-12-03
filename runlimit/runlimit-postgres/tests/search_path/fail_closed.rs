@@ -104,7 +104,7 @@ async fn a_role_without_usage_fails_closed() {
         ),
     )
     .await;
-    let url = std::env::var(TEST_DATABASE_URL).expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL");
+    let url = support::database_url();
     let set_role = format!("SET ROLE {role}");
     let pool = PgPoolOptions::new()
         .max_connections(1)

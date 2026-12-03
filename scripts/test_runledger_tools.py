@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from check_runledger_workspace import validate_readme
 from check_runledger_consumer import ROUND_TRIP, require_round_trip, selected_cargo
-from refresh_runledger_sqlx import migrations_current, query, refresh
+from refresh_runledger_sqlx import CARGO_DISABLE_PGHOSTADDR_ARGS, migrations_current, query, refresh
 from runledger_source import copy_source, run, validate_consumer
 
 
@@ -197,9 +197,72 @@ class RefreshTests(unittest.TestCase):
                         refresh(root)
                     self.assertEqual(command.call_count, 2)
 
+    def test_prepare_disables_cargo_config_pghostaddr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'original'
+            self.fixture(root)
+            prepare_calls = []
+
+            def command(args, cwd, **_kwargs):
+                if '--version' in args:
+                    return 'sqlx-cli-sqlx 0.9.1'
+                if 'info' in args:
+                    return '001/installed initial'
+                if 'prepare' in args:
+                    prepare_calls.append(args)
+                    cache = Path(cwd) / '.sqlx'
+                    cache.mkdir()
+                    (cache / 'query-new.json').write_text('{}')
+                return ''
+
+            with patch.dict(os.environ, {'DATABASE_URL': 'postgresql://fixture'}, clear=True), \
+                 patch('refresh_runledger_sqlx.run', side_effect=command), \
+                 patch('refresh_runledger_sqlx.query', side_effect=['180006', '1:true']):
+                refresh(root)
+            self.assertEqual(len(prepare_calls), 1)
+            separator = prepare_calls[0].index('--')
+            cargo_args = prepare_calls[0][separator + 1:]
+            for index in range(0, len(CARGO_DISABLE_PGHOSTADDR_ARGS), 2):
+                flag, value = CARGO_DISABLE_PGHOSTADDR_ARGS[index:index + 2]
+                matches = [
+                    i for i, token in enumerate(cargo_args[:-1])
+                    if token == flag and cargo_args[i + 1] == value
+                ]
+                self.assertTrue(matches, f"missing {flag} {value} in {cargo_args}")
+
+        # Verify Cargo actually neutralizes table-form and rejects string-form
+        # `[env] PGHOSTADDR` entries from Cargo config before invoking rustc.
+        for form, config, expected_rc in (
+            ('table', '[env]\nPGHOSTADDR = { value = "192.0.2.1", force = true }\n', 0),
+            ('short', '[env]\nPGHOSTADDR = "192.0.2.1"\n', 101),
+        ):
+            with self.subTest(form=form), tempfile.TemporaryDirectory() as directory:
+                probe = Path(directory)
+                (probe / '.cargo').mkdir()
+                (probe / '.cargo/config.toml').write_text(config)
+                (probe / 'Cargo.toml').write_text(
+                    '[package]\nname = "pghostaddr-probe"\nversion = "0.1.0"\nedition = "2024"\n'
+                )
+                (probe / 'src').mkdir()
+                (probe / 'src/lib.rs').write_text(
+                    'pub const V: Option<&str> = option_env!("PGHOSTADDR");\n'
+                    'const _: () = assert!(V.unwrap().is_empty());\n'
+                )
+                env = {k: v for k, v in os.environ.items() if k != 'PGHOSTADDR'}
+                result = subprocess.run(
+                    ['cargo', 'check', *CARGO_DISABLE_PGHOSTADDR_ARGS],
+                    cwd=probe,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, expected_rc, result.stderr)
+
     @unittest.skipUnless(os.environ.get('RUNLEDGER_REFRESH_LIVE') == '1',
                          'set RUNLEDGER_REFRESH_LIVE=1 with Docker, psql and SQLx CLI 0.9.1')
     def test_database_ahead_of_checkout_is_rejected_before_preparation(self):
+        if 'PGHOSTADDR' in os.environ:
+            self.fail('unset PGHOSTADDR before running live Runledger refresh tests')
         root = Path(__file__).resolve().parent.parent
         container = run(['docker', 'run', '-d', '--rm', '-e', 'POSTGRES_PASSWORD=fixture',
                          '-p', '127.0.0.1::5432', 'postgres:18'], root).strip()
@@ -212,7 +275,7 @@ class RefreshTests(unittest.TestCase):
                 time.sleep(0.25)
             port = run(['docker', 'port', container, '5432/tcp'], root).strip().rsplit(':', 1)[1]
             with tempfile.TemporaryDirectory() as directory, \
-                 patch.dict(os.environ, DATABASE_URL=f'postgresql://postgres:fixture@127.0.0.1:{port}/postgres'):
+                 patch.dict(os.environ, DATABASE_URL=f'postgresql://postgres:fixture@127.0.0.1:{port}/postgres?hostaddr=127.0.0.1'):
                 source = Path(directory)
                 migrations = source / 'runledger/migrations'
                 shutil.copytree(root / 'runledger/migrations', migrations)

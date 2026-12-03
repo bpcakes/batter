@@ -48,7 +48,15 @@ fn options() -> PgPoolOptions {
         .acquire_timeout(Duration::from_secs(2))
 }
 
+fn require_no_ambient_hostaddr() {
+    assert!(
+        std::env::var_os("PGHOSTADDR").is_none(),
+        "unset PGHOSTADDR before running live PostgreSQL suites"
+    );
+}
+
 fn connection() -> PgConnectOptions {
+    require_no_ambient_hostaddr();
     PgConnectOptions::from_str(
         &std::env::var("DATABASE_URL").expect("explicit live runner requires DATABASE_URL"),
     )
@@ -56,6 +64,7 @@ fn connection() -> PgConnectOptions {
 }
 
 fn authentication_connections() -> (PgConnectOptions, PgConnectOptions) {
+    require_no_ambient_hostaddr();
     let accepted = PgConnectOptions::from_str(
         &std::env::var("BATTER_SQLX_AUTH_ACCEPT_URL")
             .expect("live runner requires a password-authenticated PostgreSQL URL"),
