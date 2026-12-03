@@ -269,3 +269,64 @@ fn independent_consumer_can_compare_fixed_length_digests_without_a_key() {
     assert!(constant_time_eq(b"", b""));
     assert!(!constant_time_eq(b"", &expected));
 }
+
+#[test]
+fn independent_consumer_derives_mac_key_and_frames_segments() -> Result<(), Error> {
+    assert_eq!(
+        MacKey::derive_hkdf(b"", None, b"").err(),
+        Some(Error::InvalidMacKey)
+    );
+    assert_eq!(
+        MacKey::derive_hkdf(b"", Some(b"salt"), b"info").err(),
+        Some(Error::InvalidMacKey)
+    );
+
+    let ikm = [0x3c_u8; 32];
+    let identity_key = MacKey::derive_hkdf(&ikm, Some(b"example-salt"), b"identity:v1")?;
+    let other_purpose_key = MacKey::derive_hkdf(&ikm, Some(b"example-salt"), b"identity:v2")?;
+    let unsalted_key = MacKey::derive_hkdf(&ikm, None, b"")?;
+
+    let owner = b"account-42";
+    let resource = b"record-17";
+    let owner_len = u32::try_from(owner.len())
+        .expect("owner length fits u32")
+        .to_be_bytes();
+    let resource_len = u32::try_from(resource.len())
+        .expect("resource length fits u32")
+        .to_be_bytes();
+    let framed = [
+        owner_len.as_slice(),
+        owner.as_slice(),
+        resource_len.as_slice(),
+        resource.as_slice(),
+    ];
+
+    let tag = identity_key.sign_segments(framed);
+    assert_eq!(
+        tag,
+        identity_key.sign(b"\x00\x00\x00\x0aaccount-42\x00\x00\x00\x09record-17"),
+        "length-prefixed segments must match the canonical concatenated bytes"
+    );
+    identity_key.verify_segments(framed, &tag)?;
+    assert_eq!(
+        identity_key.verify_segments(
+            [
+                9_u32.to_be_bytes().as_slice(),
+                b"account-4",
+                10_u32.to_be_bytes().as_slice(),
+                b"2record-17",
+            ],
+            &tag,
+        ),
+        Err(Error::AuthenticationFailed)
+    );
+    assert_eq!(
+        other_purpose_key.verify_segments(framed, &tag),
+        Err(Error::AuthenticationFailed)
+    );
+    assert_eq!(
+        unsalted_key.verify_segments(framed, &tag),
+        Err(Error::AuthenticationFailed)
+    );
+    Ok(())
+}

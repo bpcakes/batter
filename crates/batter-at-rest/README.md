@@ -64,16 +64,39 @@ policy; the returned value does not prove those remote effects.
 
 Stable keyed identities use final key material explicitly. Imported bytes are
 never silently derived again, and segmented input is authenticated as exact
-concatenation so the consuming application remains responsible for canonical
-framing:
+concatenation so the consuming application must supply canonical framing
+(such as big-endian length prefixes) when authenticating multiple fields:
 
 ```rust
-use batter_at_rest::MacKey;
+use batter_at_rest::{Error, MacKey};
 
 let key = MacKey::from_bytes([9_u8; 32]);
-let tag = key.sign_segments([b"purpose".as_slice(), b"message".as_slice()]);
-key.verify_segments([b"purpose".as_slice(), b"message".as_slice()], &tag)?;
-# Ok::<(), batter_at_rest::Error>(())
+let purpose = b"purpose";
+let message = b"message";
+let purpose_len = u32::try_from(purpose.len())?.to_be_bytes();
+let message_len = u32::try_from(message.len())?.to_be_bytes();
+let framed = [
+    purpose_len.as_slice(),
+    purpose.as_slice(),
+    message_len.as_slice(),
+    message.as_slice(),
+];
+
+let tag = key.sign_segments(framed);
+key.verify_segments(framed, &tag)?;
+assert_eq!(
+    key.verify_segments(
+        [
+            3_u32.to_be_bytes().as_slice(),
+            b"pur",
+            11_u32.to_be_bytes().as_slice(),
+            b"posemessage",
+        ],
+        &tag,
+    ),
+    Err(Error::AuthenticationFailed)
+);
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 For unkeyed, domain-separated fixed-length digests, `constant_time_eq` compares
