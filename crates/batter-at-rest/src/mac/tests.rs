@@ -38,11 +38,88 @@ fn explicit_hkdf_matches_rfc_5869_case_one_prefix() {
     let expected =
         decode_hex::<MAC_BYTES>("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf");
 
-    let key = MacKey::derive_hkdf(&input_key_material, Some(&salt), &info);
+    let key = MacKey::derive_hkdf(&input_key_material, Some(&salt), &info)
+        .expect("non-empty RFC 5869 IKM must derive");
 
     // The RFC vector publishes 42 output bytes. MacKey deliberately owns the
     // first 32 bytes because HMAC-SHA256 keys in this crate are fixed-size.
     assert_eq!(key.bytes.as_ref().as_ref(), &expected);
+}
+
+#[test]
+fn explicit_hkdf_matches_rfc_5869_case_three_without_salt_or_info() {
+    let input_key_material = [0x0b_u8; 22];
+    let expected =
+        decode_hex::<MAC_BYTES>("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d");
+
+    let without_salt = MacKey::derive_hkdf(&input_key_material, None, b"")
+        .expect("non-empty IKM with absent salt and empty info must derive");
+    let empty_salt = MacKey::derive_hkdf(&input_key_material, Some(b""), b"")
+        .expect("non-empty IKM with empty salt and empty info must derive");
+
+    assert_eq!(without_salt.bytes.as_ref().as_ref(), &expected);
+    assert_eq!(empty_salt.bytes.as_ref().as_ref(), &expected);
+}
+
+#[test]
+fn derive_hkdf_rejects_empty_input_key_material() {
+    assert_eq!(
+        MacKey::derive_hkdf(b"", None, b"").err(),
+        Some(Error::InvalidMacKey)
+    );
+    assert_eq!(
+        MacKey::derive_hkdf(b"", Some(b""), b"").err(),
+        Some(Error::InvalidMacKey)
+    );
+    assert_eq!(
+        MacKey::derive_hkdf(b"", Some(b"salt"), b"info").err(),
+        Some(Error::InvalidMacKey)
+    );
+    let rendered = format!("{} {:?}", Error::InvalidMacKey, Error::InvalidMacKey);
+    assert_eq!(
+        rendered,
+        "invalid MAC key or derivation input InvalidMacKey"
+    );
+}
+
+#[test]
+fn length_prefixed_segments_prevent_boundary_collisions() {
+    let key = MacKey::from_bytes([9_u8; MAC_BYTES]);
+    let unframed_tag = key.sign_segments([b"purpose".as_slice(), b"message".as_slice()]);
+    assert_eq!(
+        unframed_tag,
+        key.sign_segments([b"pur".as_slice(), b"posemessage".as_slice()])
+    );
+
+    let purpose = b"purpose";
+    let message = b"message";
+    let purpose_len = u32::try_from(purpose.len())
+        .expect("purpose length fits u32")
+        .to_be_bytes();
+    let message_len = u32::try_from(message.len())
+        .expect("message length fits u32")
+        .to_be_bytes();
+    let framed = [
+        purpose_len.as_slice(),
+        purpose.as_slice(),
+        message_len.as_slice(),
+        message.as_slice(),
+    ];
+    let framed_tag = key.sign_segments(framed);
+    key.verify_segments(framed, &framed_tag)
+        .expect("exact length-prefixed segments must verify");
+    assert_eq!(
+        key.verify_segments(
+            [
+                3_u32.to_be_bytes().as_slice(),
+                b"pur",
+                11_u32.to_be_bytes().as_slice(),
+                b"posemessage",
+            ],
+            &framed_tag,
+        ),
+        Err(Error::AuthenticationFailed)
+    );
 }
 
 #[test]
@@ -65,6 +142,10 @@ fn segments_are_exact_concatenation_and_verification_rejects_changes() {
 
 #[test]
 fn import_rejects_wrong_lengths_and_clone_shares_redacted_secret() {
+    assert!(matches!(
+        MacKey::try_from_slice(b""),
+        Err(Error::InvalidMacKey)
+    ));
     assert!(matches!(
         MacKey::try_from_slice(&[1_u8; MAC_BYTES - 1]),
         Err(Error::InvalidMacKey)

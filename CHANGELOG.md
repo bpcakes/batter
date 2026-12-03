@@ -14,6 +14,12 @@ decision inside the outbound exchange after connection setup and before
 handoff, returning exhaustive `DecidedExchange` evidence (`batter-0naj.1`).
 See [ADR-015](docs/adr/015-outbound-transport-evidence.md#decision-gate-placement-2026-11-30).
 
+**Breaking:** `batter_at_rest::MacKey::derive_hkdf` (re-exported as
+`batter::at_rest::MacKey::derive_hkdf` under feature `at-rest`) now returns
+`Result<Self, Error>` instead of `Self` and rejects empty `input_key_material`
+with `Error::InvalidMacKey`. See the `Migration:` note in
+[mac.rs](crates/batter-at-rest/src/mac.rs).
+
 **Added:** `batter_at_rest::constant_time_eq` (re-exported as
 `batter::at_rest::constant_time_eq` under feature `at-rest`) compares two byte
 slices without an HMAC key via `ctutils::CtEq`, returning `false` when lengths

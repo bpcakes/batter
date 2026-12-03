@@ -323,8 +323,17 @@ def check_sqlx_consumer_tree(tree: str, selected: tuple[str, ...]) -> None:
             raise RuntimeError(f"{selected}: consumer tree enabled forbidden sqlx features {bad}")
     for driver_pkg in ("sqlx-core", "sqlx-postgres"):
         driver_sets = tree_features(tree, driver_pkg)
-        if not driver_sets or any("offline" in features for features in driver_sets.values()):
-            raise RuntimeError(f"{selected}: consumer tree enabled {driver_pkg}/offline")
+        if not driver_sets:
+            raise RuntimeError(f"{selected}: expected {driver_pkg} in consumer tree")
+        for forbidden_driver in ("offline", "json"):
+            if any(forbidden_driver in features for features in driver_sets.values()):
+                raise RuntimeError(f"{selected}: consumer tree enabled {driver_pkg}/{forbidden_driver}")
+    # Axum's own default `json` feature enables `serde_json/raw_value`; non-Axum
+    # SQLx consumers must retain default `serde_json` behavior.
+    if not (set(selected) & {"axum", "runlimit-axum", "runlimit-native-axum"}):
+        serde_json_sets = tree_features(tree, "serde_json")
+        if not serde_json_sets or any("raw_value" in features for features in serde_json_sets.values()):
+            raise RuntimeError(f"{selected}: consumer tree enabled serde_json/raw_value")
 
 
 # `cargo tree` flags that list each package with its features, one per line,
@@ -695,6 +704,84 @@ def run_composed_handler_case(cargo: list[str], host: str, root_lock: bytes,
           "recursion limit and test-thread stack, unoptimized and optimized", flush=True)
 
 
+def run_sqlx_serde_json_isolation_case(cargo: list[str], host: str, root_lock: bytes,
+                                       known: set[tuple[str, str, str | None]], parent: Path,
+                                       target: Path) -> None:
+    """Verify non-Axum SQLx consumers preserve default serde_json deserialization."""
+    selected = ("sqlx",)
+    case = parent / "sqlx-serde-json-isolation"
+    (case / "src").mkdir(parents=True)
+    (case / "tests").mkdir()
+    dependencies = [facade_dependency(selected), 'serde_json = "1"']
+    (case / "Cargo.toml").write_text(
+        manifest("facade-sqlx-serde-json-consumer", dependencies, selected))
+    (case / "Cargo.lock").write_bytes(root_lock)
+    (case / "src/main.rs").write_text("fn main() {}\n")
+    (case / "tests/serde_json_isolation.rs").write_text(
+        "#[test]\n"
+        "fn persisted_raw_value_marker_remains_ordinary_object_without_sqlx_json() {\n"
+        "    let _ = batter::sqlx::PgDecisionQuery::new(\"SELECT $1\")\n"
+        "        .bind(serde_json::json!({\"ok\": true}));\n"
+        "    let value: serde_json::Value =\n"
+        "        serde_json::from_str(r#\"{\"$serde_json::private::RawValue\":\"42\"}\"#).unwrap();\n"
+        "    assert!(value.is_object(), \"expected JSON object, got {value:?}\");\n"
+        "    assert_eq!(value[\"$serde_json::private::RawValue\"], \"42\");\n"
+        "}\n"
+    )
+    check_graph(run_metadata(cargo, host, case), selected, known)
+    isolation = execute(
+        [*cargo, "test", "--locked", "--offline", "--test", "serde_json_isolation",
+         "--target-dir", str(target)], case, timeout=600,
+    )
+    if not re.search(r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;", isolation):
+        raise RuntimeError("serde_json raw_value isolation check did not pass")
+    if (ROOT / "Cargo.lock").read_bytes() != root_lock:
+        raise RuntimeError("repository Cargo.lock changed during serde_json isolation check")
+    print("facade sqlx serde_json isolation: default RawValue marker remains an object", flush=True)
+
+    # Consumer that explicitly opts into sqlx/json: verify sqlx::types::Json is
+    # genuinely available, then verify PgDecisionQuery::bind rejects it with E0277.
+    optin = parent / "sqlx-json-optin-negative"
+    (optin / "src").mkdir(parents=True)
+    optin_deps = [
+        facade_dependency(selected),
+        'serde_json = "1"',
+        'sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "json"] }',
+    ]
+    (optin / "Cargo.toml").write_text(
+        manifest("facade-sqlx-json-optin-consumer", optin_deps, selected))
+    (optin / "Cargo.lock").write_bytes(root_lock)
+    (optin / "src/main.rs").write_text(
+        "fn main() {\n"
+        "    let _wrapper = sqlx::types::Json(serde_json::json!({\"state\": \"ready\"}));\n"
+        "}\n"
+    )
+    optin_drift = source_tuples(run_metadata(cargo, host, optin)) - known
+    if optin_drift:
+        raise RuntimeError(f"sqlx-json-optin-negative dependency drift: {sorted(optin_drift)}")
+    execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], optin)
+    (optin / "src/main.rs").write_text(
+        "fn main() {\n"
+        "    let _ = batter::sqlx::PgDecisionQuery::new(\"SELECT $1\")\n"
+        "        .bind(sqlx::types::Json(serde_json::json!({\"state\": \"ready\"})));\n"
+        "}\n"
+    )
+    outcome = execute_outcome(
+        cargo + ["check", "--locked", "--offline", "--target-dir", str(target)],
+        optin, timeout=600, output_limit=2 * 1024 * 1024,
+    )
+    diagnostics = (outcome.stdout + outcome.stderr).decode(errors="replace")
+    if (outcome.status != 101 or outcome.watchdog or outcome.overflow or outcome.errors
+            or not outcome.reaped or not outcome.output_eof
+            or "error[E0277]" not in diagnostics
+            or "PgDecisionBind" not in diagnostics):
+        render_outcomes(["sqlx-json-wrapper-rejection"], [outcome])
+        raise RuntimeError("sqlx::types::Json opt-in negative control did not fail with E0277 on PgDecisionBind")
+    if (ROOT / "Cargo.lock").read_bytes() != root_lock:
+        raise RuntimeError("repository Cargo.lock changed during sqlx::types::Json negative control")
+    print("facade sqlx opt-in json negative: sqlx::types::Json rejected with E0277", flush=True)
+
+
 def negative_cases() -> list[tuple[tuple[str, ...], str, str]]:
     return [
         ((), "at-rest", "batter::at_rest"),
@@ -782,7 +869,7 @@ def declared_features(metadata: dict) -> None:
 # matching `sqlx-core` and `sqlx-postgres` crates by exact version.
 SQLX_INTERNAL_CRATES = {"sqlx-core", "sqlx-macros", "sqlx-macros-core", "sqlx-mysql",
                         "sqlx-postgres", "sqlx-sqlite"}
-SQLX_FORBIDDEN_FEATURES = {"default", "derive", "macros", "offline"}
+SQLX_FORBIDDEN_FEATURES = {"default", "derive", "json", "macros", "offline"}
 EXACT_SEMVER_PIN = re.compile(r"^=\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 
@@ -959,6 +1046,7 @@ def main() -> int:
         print("facade identity all-features: compatibility passed", flush=True)
         run_checked_completion_case(cargo, host, root_lock, known, parent, target)
         run_composed_handler_case(cargo, host, root_lock, known, parent, target)
+        run_sqlx_serde_json_isolation_case(cargo, host, root_lock, known, parent, target)
     if (ROOT / "Cargo.lock").read_bytes() != root_lock:
         raise RuntimeError("repository Cargo.lock changed during facade feature checks")
     print("facade feature isolation, negative gating, and identity checks passed", flush=True)

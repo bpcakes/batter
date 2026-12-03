@@ -64,17 +64,12 @@ policy; the returned value does not prove those remote effects.
 
 Stable keyed identities use final key material explicitly. Imported bytes are
 never silently derived again, and segmented input is authenticated as exact
-concatenation so the consuming application remains responsible for canonical
-framing:
-
-```rust
-use batter_at_rest::MacKey;
-
-let key = MacKey::from_bytes([9_u8; 32]);
-let tag = key.sign_segments([b"purpose".as_slice(), b"message".as_slice()]);
-key.verify_segments([b"purpose".as_slice(), b"message".as_slice()], &tag)?;
-# Ok::<(), batter_at_rest::Error>(())
-```
+concatenation so the consuming application must supply canonical framing
+(such as big-endian length prefixes) when authenticating multiple fields; see
+[`MacKey::sign_segments`](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/src/mac.rs)
+for an executable length-prefixed framing example and
+[`MacKey::derive_hkdf`](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/src/mac.rs)
+for explicit HKDF-SHA256 key derivation.
 
 For unkeyed, domain-separated fixed-length digests, `constant_time_eq` compares
 two byte slices without an HMAC key; see its rustdoc for the target-dependent

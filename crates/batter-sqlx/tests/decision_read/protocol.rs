@@ -195,11 +195,13 @@ impl Conversation {
                     self.fail(out, "42P05");
                     return Flush::Later;
                 }
-                let prepared = Prepared {
-                    kind: Kind::of(sql),
-                    parameters: described_parameters(sql, parameters),
+                let kind = Kind::of(sql);
+                let parameters = match (kind, self.script) {
+                    (Kind::Decision, Script::TruncatedDescribe) => Vec::new(),
+                    _ => described_parameters(sql, parameters),
                 };
-                self.statements.insert(name.clone(), prepared);
+                self.statements
+                    .insert(name.clone(), Prepared { kind, parameters });
                 message(out, b'1', &[]);
             }
             Wire::Describe(name) => match self.statements.get(name) {
@@ -325,6 +327,7 @@ impl Conversation {
                     return Flush::Now;
                 }
                 Script::Empty => message(out, b'I', &[]), // EmptyQueryResponse
+                Script::TruncatedDescribe => row(out, 1),
                 Script::StalePlan(_) => self.fail(out, "34000"), // decision portal never bound
                 Script::Error => self.fail(out, "22012"),
                 Script::SilentExecution

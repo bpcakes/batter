@@ -46,6 +46,9 @@ pub enum Script {
     /// Answer the decision as a text with no command: NoData at Describe and
     /// EmptyQueryResponse at Execute.
     Empty,
+    /// Describe the decision with zero parameter OIDs regardless of Parse, so
+    /// post-Describe parameter patching sees an empty slice before Bind refuses.
+    TruncatedDescribe,
     /// Refuse the first decision Bind. A subsequent Bind succeeds with a row.
     StalePlan(StalePlan),
     /// Answer every decision execution with SQLSTATE 22012 and [`MARKER`].
@@ -72,7 +75,7 @@ pub const MARKER: &str = "secret-decision-marker";
 /// Bound for every wait on the peer; exceeding it fails the test.
 pub const OBSERVE: Duration = Duration::from_secs(5);
 const SSL_REQUEST: [u8; 4] = 80_877_103_i32.to_be_bytes();
-const MAX_FRAME_BYTES: usize = 64 * 1024;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// How a recorded connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +98,7 @@ pub enum End {
 #[derive(Clone, Debug)]
 pub struct Transcript {
     pub messages: Vec<Frontend>,
+    pub parsed: Vec<(String, Vec<u32>)>,
     pub end: End,
 }
 
@@ -246,6 +250,7 @@ impl Connection {
         let mut all = transcripts.lock().unwrap();
         all.push(Transcript {
             messages: Vec::new(),
+            parsed: Vec::new(),
             end: End::Open,
         });
         Self {
@@ -256,10 +261,16 @@ impl Connection {
         }
     }
 
-    fn record(&self, message: Frontend) {
-        self.transcripts.lock().unwrap()[self.index]
-            .messages
-            .push(message);
+    fn record(&self, wire: &Wire) {
+        let mut transcripts = self.transcripts.lock().unwrap();
+        let entry = &mut transcripts[self.index];
+        if let Wire::Parse {
+            sql, parameters, ..
+        } = wire
+        {
+            entry.parsed.push((sql.clone(), parameters.clone()));
+        }
+        entry.messages.push(wire.recorded());
     }
 
     async fn serve(self, mut socket: impl AsyncRead + AsyncWrite + Unpin) {
@@ -271,7 +282,9 @@ impl Connection {
         if let Err(end) = read_startup(socket).await {
             return end;
         }
-        self.record(Frontend::Startup);
+        self.transcripts.lock().unwrap()[self.index]
+            .messages
+            .push(Frontend::Startup);
         let (mut conversation, greeting) = Conversation::start(self.script);
         if socket.write_all(&greeting).await.is_err() {
             return End::IoError;
@@ -282,7 +295,7 @@ impl Connection {
                 Ok(wire) => wire,
                 Err(end) => return end,
             };
-            self.record(wire.recorded());
+            self.record(&wire);
             if matches!(wire, Wire::Terminate) {
                 return End::Terminated;
             }

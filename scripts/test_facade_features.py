@@ -187,11 +187,11 @@ class SqlxOfflineTests(unittest.TestCase):
     def test_default_macros_derive_or_offline_features_are_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "must not enable"):
             facade.declared_sqlx_offline(self.metadata(dict(self.SQLX, uses_default_features=True)))
-        for feature in ("macros", "derive", "offline"):
+        for feature in ("macros", "derive", "offline", "json"):
             bad = dict(self.SQLX, features=["runtime-tokio", "postgres", feature])
             with self.subTest(feature=feature), self.assertRaisesRegex(RuntimeError, "must not enable"):
                 facade.declared_sqlx_offline(self.metadata(bad))
-        for action in ("sqlx/macros", "sqlx?/offline", "sqlx/derive", "sqlx/default"):
+        for action in ("sqlx/macros", "sqlx?/offline", "sqlx/derive", "sqlx/default", "sqlx/json"):
             with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, "must not forward forbidden sqlx features"):
                 facade.declared_sqlx_offline(self.metadata(self.SQLX, features={"test-support": [action]}))
 
@@ -297,7 +297,7 @@ class SqlxResolvedShapeTests(unittest.TestCase):
         facade.check_graph(consumer_graph(("sqlx",)), ("sqlx",), set())
         facade.check_graph(consumer_graph(("sqlx-test-support",)), ("sqlx-test-support",), set())
         for selected in (("sqlx",), ("sqlx-test-support",)):
-            for feature in ("macros", "offline", "derive", "default", "sqlx-macros"):
+            for feature in ("macros", "offline", "derive", "default", "json", "sqlx-macros"):
                 with self.subTest(selected=selected, feature=feature), self.assertRaisesRegex(
                     RuntimeError, "SQLx-only consumer graph enabled forbidden SQLx features"
                 ):
@@ -312,18 +312,26 @@ class SqlxResolvedShapeTests(unittest.TestCase):
 
         def build_tree(sqlx_f="migrate,postgres,runtime-tokio,sqlx-postgres,uuid",
                        core_f="_rt-tokio,crc,default,migrate,sha2,tokio,tokio-stream,uuid",
-                       pg_f="migrate,uuid", extra=""):
-            lines = [f"sqlx v0.9.0|{sqlx_f}", f"sqlx-core v0.9.0|{core_f}", f"sqlx-postgres v0.9.0|{pg_f}"]
+                       pg_f="migrate,uuid", serde_f="alloc,default,std", extra=""):
+            lines = [f"sqlx v0.9.0|{sqlx_f}", f"sqlx-core v0.9.0|{core_f}",
+                     f"sqlx-postgres v0.9.0|{pg_f}", f"serde_json v1.0.154|{serde_f}"]
             if extra:
                 lines.append(extra)
             return "\n".join(lines)
 
         facade.check_sqlx_consumer_tree(build_tree(), ("sqlx-test-support",))
+        facade.check_sqlx_consumer_tree(
+            build_tree(serde_f="alloc,default,raw_value,std"), ("axum", "sqlx"),
+        )
         for bad_tree, pattern in (
             (build_tree(extra="sqlx-macros v0.9.0|macros,postgres"), "compiled sqlx-macros"),
             (build_tree(sqlx_f="macros,postgres"), "forbidden sqlx features"),
+            (build_tree(sqlx_f="json,postgres"), "forbidden sqlx features"),
             (build_tree(core_f="migrate,offline"), "sqlx-core/offline"),
+            (build_tree(core_f="json,migrate"), "sqlx-core/json"),
             (build_tree(pg_f="migrate,offline"), "sqlx-postgres/offline"),
+            (build_tree(pg_f="json,migrate"), "sqlx-postgres/json"),
+            (build_tree(serde_f="alloc,default,raw_value,std"), "serde_json/raw_value"),
         ):
             with self.subTest(pattern=pattern), self.assertRaisesRegex(RuntimeError, pattern):
                 facade.check_sqlx_consumer_tree(bad_tree, ("sqlx-test-support",))
