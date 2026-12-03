@@ -16,9 +16,14 @@ as `batter::outbound_http` ([ADR-015](../../docs/adr/015-outbound-transport-evid
   spawned), gating before `send_request` and on every write/flush above and
   below TLS. Returns exhaustive `NotStarted`, `NotDispatched`, `Unknown`, or
   `Responded` transport evidence.
+- **Pre-handoff decision gate (`send_decided`, `DecidedExchange`)**: asks an
+  `AsyncFnOnce` application decision after connection setup and before
+  `send_request` inside the same exchange future, returning exhaustive
+  `NotAsked`, `Undecided`, `Refused`, `AllowedUnsent`, or `Handed` evidence.
 - **Zeroized response-body buffers**: zeroes owned body allocations on growth,
   early drop, and final `Bytes` release.
-- **Opt-in `operation` feature**: adds `PreparedRequest::send_in` over
+- **Opt-in `operation` feature**: adds `PreparedRequest::send_in` and
+  `PreparedRequest::send_decided_in` over
   `batter_core::operation::OperationContext` (selected automatically by
   `batter/outbound-http`); default features have zero Batter dependencies.
 

@@ -204,9 +204,10 @@ def facade_source(selected: tuple[str, ...]) -> str:
     if "at-rest" in chosen:
         lines.insert(1, "use batter::at_rest::{BorrowedSealedPayload, Context, Keyring, MacKey};")
     if "outbound-http" in chosen:
-        lines.insert(1, "use batter::outbound_http::{Client, Exchange, Origin, PreparedRequest};")
+        lines.insert(1, "use batter::outbound_http::{Client, DecidedExchange, Exchange, Origin, PreparedRequest, Verdict};")
         # The feature alone must select the operation bridge on the facade's context.
         lines.append("#[allow(dead_code)]\nasync fn send_once(request: PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> Exchange { request.send_in(context, limit).await }")
+        lines.append("#[allow(dead_code)]\nasync fn send_decided(request: PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> DecidedExchange<(), ()> { request.send_decided_in(context, limit, async |_: OperationContext| Verdict::Allow(())).await }")
     if "axum" in chosen or "runlimit-axum" in chosen:
         # Supported paths only: assembly is sealed into protected serving or
         # an opaque request client, and the raw helpers live in low_level.
@@ -470,6 +471,9 @@ def identity_source(selected: tuple[str, ...]) -> str:
             "const _: fn(batter::outbound_http::http::StatusCode) = |_: batter_outbound_http::http::StatusCode| {};",
             # The bridge takes the facade's context and returns the direct package's outcome.
             "async fn outbound_send_in(request: batter::outbound_http::PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> batter_outbound_http::Exchange { request.send_in(context, limit).await }",
+            "const _: fn(batter::outbound_http::DecidedExchange<(), ()>) = |_: batter_outbound_http::DecidedExchange<(), ()>| {};",
+            # The decided bridge hands the decision a context of the facade's type.
+            "async fn outbound_send_decided_in(request: batter::outbound_http::PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> batter_outbound_http::DecidedExchange<(), ()> { request.send_decided_in(context, limit, async |decision: OperationContext| batter_outbound_http::Verdict::Allow(drop(decision))).await }",
         ]
     if "axum" in chosen or "runlimit-axum" in chosen:
         lines += [
