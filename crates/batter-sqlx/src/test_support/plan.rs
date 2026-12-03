@@ -117,6 +117,26 @@ impl ConnectionPlan {
         lease_url: &str,
         lease_name: &str,
     ) -> Result<Vec<(PgPoolOptions, PgConnectOptions)>, sqlx::Error> {
+        let hostaddr_env =
+            if std::env::vars_os().any(|(name, _)| name.as_encoded_bytes() == b"PGHOSTADDR") {
+                HostAddressEnv::Present
+            } else {
+                HostAddressEnv::Absent
+            };
+        self.resolve_with(lease_url, lease_name, hostaddr_env)
+    }
+
+    fn resolve_with(
+        &self,
+        lease_url: &str,
+        lease_name: &str,
+        hostaddr_env: HostAddressEnv,
+    ) -> Result<Vec<(PgPoolOptions, PgConnectOptions)>, sqlx::Error> {
+        // SQLx 0.9.1 reads ambient `PGHOSTADDR` into `hostaddr` and prefers it
+        // over the lease URL host, whereas postgres-test-harness ignores it.
+        if matches!(hostaddr_env, HostAddressEnv::Present) {
+            return Err(sqlx::Error::Configuration(Box::new(AmbientHostAddress)));
+        }
         let lease: PgConnectOptions = lease_url.parse()?;
         // SQLx lets a `dbname` query parameter override the URL path, and the
         // harness keeps the admin URL's query when it builds the lease URL.
@@ -129,6 +149,12 @@ impl ConnectionPlan {
             .map(|pool| (pool.options.clone(), pool.login.apply(lease.clone())))
             .collect())
     }
+}
+
+#[derive(Clone, Copy)]
+enum HostAddressEnv {
+    Absent,
+    Present,
 }
 
 /// An unfinished [`ConnectionPlan`] that hands out a [`PoolKey`] per pool.
@@ -307,6 +333,32 @@ impl fmt::Display for LeaseDatabaseMismatch {
 }
 
 impl std::error::Error for LeaseDatabaseMismatch {}
+
+/// Ambient `PGHOSTADDR` would redirect SQLx fixture pools away from the
+/// harness-provisioned lease host.
+///
+/// Carried as the source of `sqlx::Error::Configuration` in
+/// `FixtureError::PoolAcquire`, `FixtureError::Connect` and
+/// `DatabaseCleanup::pool_failures`. It is raised before any pool is
+/// constructed. Unset `PGHOSTADDR` before running PostgreSQL fixture suites.
+///
+/// ```
+/// # fn example(error: &sqlx::Error) -> bool {
+/// use batter_sqlx::test_support::AmbientHostAddress;
+/// matches!(error, sqlx::Error::Configuration(source) if source.is::<AmbientHostAddress>())
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AmbientHostAddress;
+
+impl fmt::Display for AmbientHostAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unset PGHOSTADDR before running PostgreSQL fixtures")
+    }
+}
+
+impl std::error::Error for AmbientHostAddress {}
 
 /// Construct each resolved pool and register it before constructing the next,
 /// so a construction panic never leaves an earlier pool unregistered.

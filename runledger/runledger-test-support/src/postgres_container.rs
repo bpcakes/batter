@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use crate::container_lifecycle::ProcessContainer;
 use crate::container_start::start_postgres;
@@ -46,10 +46,32 @@ pub(super) async fn migrated_template_cell() -> Option<&'static tokio::sync::Onc
         .map(|owned| &owned.migrated_template)
 }
 
+#[derive(Clone, Copy)]
+enum HostAddressEnv {
+    Absent,
+    Present,
+}
+
 async fn shared_postgres() -> &'static SharedPostgres {
+    let env = if std::env::var_os("PGHOSTADDR").is_some() {
+        HostAddressEnv::Present
+    } else {
+        HostAddressEnv::Absent
+    };
+    reject_ambient_hostaddr(env);
     SHARED_POSTGRES
         .get_or_init(initialize_shared_postgres)
         .await
+}
+
+/// SQLx 0.9.1 fills unset `hostaddr` from ambient `PGHOSTADDR` and prefers it
+/// over the URL host, which would silently redirect fixture pools away from
+/// the provisioned server or local test proxies.
+fn reject_ambient_hostaddr(env: HostAddressEnv) {
+    assert!(
+        matches!(env, HostAddressEnv::Absent),
+        "unset PGHOSTADDR for Runledger PostgreSQL fixtures"
+    );
 }
 
 async fn initialize_shared_postgres() -> SharedPostgres {
@@ -164,13 +186,21 @@ fn postgres_admin_url(port: u16) -> String {
 }
 
 async fn connect_postgres(admin_url: &str, timeout: Duration) -> Result<sqlx::PgPool, sqlx::Error> {
+    let options: PgConnectOptions = admin_url.parse()?;
+    connect_postgres_with(&options, timeout).await
+}
+
+async fn connect_postgres_with(
+    options: &PgConnectOptions,
+    timeout: Duration,
+) -> Result<sqlx::PgPool, sqlx::Error> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(remaining.min(POSTGRES_CONNECT_TIMEOUT))
-            .connect(admin_url)
+            .connect_with(options.clone())
             .await
         {
             Ok(pool) => return Ok(pool),
@@ -230,18 +260,33 @@ mod tests {
     use super::*;
     const CONCURRENT_CALLERS: usize = 8;
 
+    #[test]
+    fn ambient_pghostaddr_is_refused_before_fixture_startup() {
+        reject_ambient_hostaddr(HostAddressEnv::Absent);
+    }
+
+    #[test]
+    #[should_panic(expected = "unset PGHOSTADDR for Runledger PostgreSQL fixtures")]
+    fn present_pghostaddr_panics_before_fixture_startup() {
+        reject_ambient_hostaddr(HostAddressEnv::Present);
+    }
+
     #[tokio::test]
     async fn bootstrap_deadline_bounds_a_stalled_handshake() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind stalled PostgreSQL listener");
-        let admin_url = postgres_admin_url(listener.local_addr().expect("listener address").port());
+        let address = listener.local_addr().expect("listener address");
+        let options = postgres_admin_url(address.port())
+            .parse::<PgConnectOptions>()
+            .expect("parse listener URL")
+            .hostaddr(address.ip());
         let (result, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
             // Keep the accepted socket open without replying to SQLx. A
             // connection attempt must respect the shorter bootstrap budget,
             // rather than SQLx's default 30-second acquisition timeout.
             tokio::join!(
-                connect_postgres(&admin_url, Duration::from_millis(100)),
+                connect_postgres_with(&options, Duration::from_millis(100)),
                 listener.accept(),
             )
         })

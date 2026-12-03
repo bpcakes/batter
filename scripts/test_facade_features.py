@@ -168,13 +168,13 @@ class SqlxOfflineTests(unittest.TestCase):
                               "dependencies": list(dependencies),
                               "features": features or {}}]}
 
-    SQLX = {"name": "sqlx", "kind": None, "req": "=0.9.0",
+    SQLX = {"name": "sqlx", "kind": None, "req": "=0.9.1",
             "features": ["runtime-tokio", "postgres", "migrate", "uuid"],
             "uses_default_features": False}
 
     @staticmethod
     def internal(name, kind=None):
-        return {"name": name, "kind": kind, "req": "=0.9.0", "features": [], "uses_default_features": False}
+        return {"name": name, "kind": kind, "req": "=0.9.1", "features": [], "uses_default_features": False}
 
     def test_exact_pinned_minimal_sqlx_passes_and_ignores_dev_edges(self):
         facade.declared_sqlx_offline(self.metadata(self.SQLX, self.internal("sqlx-core", kind="dev")))
@@ -196,7 +196,7 @@ class SqlxOfflineTests(unittest.TestCase):
                 facade.declared_sqlx_offline(self.metadata(self.SQLX, features={"test-support": [action]}))
 
     def test_unpinned_or_partial_sqlx_version_requirement_is_rejected(self):
-        for req in ("^0.9.0", "0.9.0", ">=0.9.0", "=0.9", "=0", "=0.9.*"):
+        for req in ("^0.9.1", "0.9.1", ">=0.9.1", "=0.9", "=0", "=0.9.*"):
             with self.subTest(req=req), self.assertRaisesRegex(RuntimeError, "pin sqlx by exact version"):
                 facade.declared_sqlx_offline(self.metadata(dict(self.SQLX, req=req)))
 
@@ -208,7 +208,7 @@ class SqlxOfflineTests(unittest.TestCase):
 
 class SqlxResolvedShapeTests(unittest.TestCase):
     @staticmethod
-    def graph(*, direct_pg=False, driver_core="core", pg_version="0.9.0", req="=0.9.0", driver_pg_req="=0.9.0"):
+    def graph(*, direct_pg=False, driver_core="core", pg_version="0.9.1", req="=0.9.1", driver_pg_req="=0.9.1"):
         names = {"adapter": "batter-sqlx", "tool": "other-tool", "driver": "sqlx", "pg": "sqlx-postgres",
                  "core": "sqlx-core", "old-core": "sqlx-core",
                  "old-driver": "sqlx", "old-pg": "sqlx-postgres", "old-adapter": "batter-sqlx"}
@@ -223,12 +223,12 @@ class SqlxResolvedShapeTests(unittest.TestCase):
             deps["adapter"].append(edge("pg"))
         if driver_core:
             deps["driver"].append(edge(driver_core))
-        versions = {pkg: ("0.8.0" if pkg.startswith("old-") else (pg_version if pkg == "pg" else "0.9.0"))
+        versions = {pkg: ("0.8.0" if pkg.startswith("old-") else (pg_version if pkg == "pg" else "0.9.1"))
                     for pkg in names}
         pkg_deps = {
             "adapter": [{"name": "sqlx", "kind": None, "req": req}],
             "driver": [
-                {"name": "sqlx-core", "kind": None, "req": "=0.9.0"},
+                {"name": "sqlx-core", "kind": None, "req": "=0.9.1"},
                 {"name": "sqlx-postgres", "kind": None, "req": driver_pg_req},
             ],
         }
@@ -242,10 +242,10 @@ class SqlxResolvedShapeTests(unittest.TestCase):
         facade.resolved_sqlx_shape(self.graph())
 
     def test_partial_or_mismatched_declared_pin_is_rejected(self):
-        for req in ("=0.9", "=0", "^0.9.0", "=0.9.1"):
+        for req in ("=0.9", "=0", "^0.9.1", "=0.9.2"):
             with self.subTest(req=req), self.assertRaisesRegex(RuntimeError, "pin sqlx to '=' \\+ resolved version"):
                 facade.resolved_sqlx_shape(self.graph(req=req))
-        for driver_pg_req in ("^0.9.0", "=0.9", "=0.9.1"):
+        for driver_pg_req in ("^0.9.1", "=0.9", "=0.9.2"):
             with self.subTest(driver_pg_req=driver_pg_req), self.assertRaisesRegex(
                 RuntimeError, "must pin sqlx-postgres to '=' \\+ resolved version"
             ):
@@ -259,7 +259,7 @@ class SqlxResolvedShapeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "sqlx-core package count mismatch"):
             facade.resolved_sqlx_shape(self.graph(driver_core=None))
         with self.assertRaisesRegex(RuntimeError, "sqlx-postgres version differs"):
-            facade.resolved_sqlx_shape(self.graph(pg_version="0.9.1"))
+            facade.resolved_sqlx_shape(self.graph(pg_version="0.9.2"))
 
     def test_consumer_driver_requirement_is_exactly_the_wire_tested_version(self):
         metadata = json.loads(facade.execute(
@@ -285,7 +285,7 @@ class SqlxResolvedShapeTests(unittest.TestCase):
                 pkgs += ["batter-test-support", "postgres-test-harness"]
             if "runlimit-postgres" in selected:
                 pkgs += ["batter-runlimit", "runlimit-core", "runlimit-postgres"]
-            packages = [{"id": p, "name": p, "version": "0.9.0", "source": None} for p in pkgs]
+            packages = [{"id": p, "name": p, "version": "0.9.1", "source": None} for p in pkgs]
             nodes = []
             for p in pkgs:
                 features = list(sqlx_features) if p == "sqlx" else []
@@ -313,14 +313,14 @@ class SqlxResolvedShapeTests(unittest.TestCase):
         def build_tree(sqlx_f="migrate,postgres,runtime-tokio,sqlx-postgres,uuid",
                        core_f="_rt-tokio,crc,default,migrate,sha2,tokio,tokio-stream,uuid",
                        pg_f="migrate,uuid", extra=""):
-            lines = [f"sqlx v0.9.0|{sqlx_f}", f"sqlx-core v0.9.0|{core_f}", f"sqlx-postgres v0.9.0|{pg_f}"]
+            lines = [f"sqlx v0.9.1|{sqlx_f}", f"sqlx-core v0.9.1|{core_f}", f"sqlx-postgres v0.9.1|{pg_f}"]
             if extra:
                 lines.append(extra)
             return "\n".join(lines)
 
         facade.check_sqlx_consumer_tree(build_tree(), ("sqlx-test-support",))
         for bad_tree, pattern in (
-            (build_tree(extra="sqlx-macros v0.9.0|macros,postgres"), "compiled sqlx-macros"),
+            (build_tree(extra="sqlx-macros v0.9.1|macros,postgres"), "compiled sqlx-macros"),
             (build_tree(sqlx_f="macros,postgres"), "forbidden sqlx features"),
             (build_tree(core_f="migrate,offline"), "sqlx-core/offline"),
             (build_tree(pg_f="migrate,offline"), "sqlx-postgres/offline"),

@@ -42,14 +42,15 @@ impl CommitAcknowledgementDropProxy {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind commit acknowledgement proxy");
-        let proxy_port = listener.local_addr().expect("proxy address").port();
+        let address = listener.local_addr().expect("proxy address");
         let task = tokio::spawn(proxy_one_connection(listener, target));
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .connect_with(
                 target_options
                     .host("127.0.0.1")
-                    .port(proxy_port)
+                    .hostaddr(address.ip())
+                    .port(address.port())
                     .ssl_mode(PgSslMode::Disable),
             )
             .await

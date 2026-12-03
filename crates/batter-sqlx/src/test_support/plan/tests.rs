@@ -120,6 +120,26 @@ fn a_lease_url_selecting_another_database_is_refused_before_construction() {
 }
 
 #[test]
+fn ambient_pghostaddr_is_refused_before_construction() {
+    for pool in [
+        PlannedPool::lease_login(one()),
+        PlannedPool::password_login(one(), "restricted", secret("loginsecret")),
+    ] {
+        let error = plan(vec![pool])
+            .resolve_with(LEASE, "pgh_probe_1", HostAddressEnv::Present)
+            .expect_err("ambient PGHOSTADDR must be refused");
+        let sqlx::Error::Configuration(source) = &error else {
+            panic!("configuration error required");
+        };
+        assert!(source.is::<AmbientHostAddress>());
+        let formatted = format!("{error} {error:?} {source} {source:?}");
+        for value in ["pgh_probe_1", "owner", "ownersecret", "127.0.0.1"] {
+            assert!(!formatted.contains(value), "formatting exposed {value}");
+        }
+    }
+}
+
+#[test]
 fn an_unparseable_lease_url_keeps_its_native_parse_error() {
     let error = plan(vec![PlannedPool::lease_login(one())])
         .resolve("not a lease url", "pgh_probe_4")

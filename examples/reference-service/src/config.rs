@@ -14,6 +14,10 @@
 //! maintenance into serving. Loading and preparation perform no acquisition,
 //! binding, migration, or task spawning.
 //!
+//! Both settings loaders report `DATABASE_URL: explicit TCP host required`
+//! for encoded brackets in a DNS name. Change `%5Blocalhost%5D` to `localhost`
+//! or use a literal bracketed IPv6 authority such as `[::1]:5432`.
+//!
 //! ```no_run
 //! use batter::settings::SettingsSource;
 //! use batter_example_reference_service::{config::ServingSettings, runtime};
