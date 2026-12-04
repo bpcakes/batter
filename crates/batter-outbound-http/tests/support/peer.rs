@@ -1,10 +1,12 @@
 //! Scripted loopback HTTP/1.1 fault peer.
 //!
 //! Every accepted connection runs the same [`Step`] script and then closes
-//! normally. The peer counts accepted connections and keeps the raw bytes of
-//! every complete request, so a test can assert that exactly one request, or
-//! none, reached it. It parses only what this package sends: a request head
-//! and an optional `Content-Length` body.
+//! normally. The peer keeps every byte it reads from each accepted connection
+//! and the raw bytes of every complete request, so a test can assert that
+//! exactly one request, or not one byte, reached it, or that a stalled TLS
+//! connection carried nothing but its ClientHello, and a failed one nothing
+//! but its ClientHello and TLS alerts. It parses only what this
+//! package sends: a request head and an optional `Content-Length` body.
 //!
 //! Each peer and each [`RefusingPort`] holds its port for the whole test, so
 //! a client can reach only the peer it was built for, even when many test
@@ -18,6 +20,16 @@ use tokio::{
     sync::watch,
     task::{JoinHandle, JoinSet},
     time::Instant,
+};
+
+#[path = "tls_records.rs"]
+mod tls_records;
+#[allow(
+    unused_imports,
+    reason = "shared support; each test crate uses part of it"
+)]
+pub use tls_records::{
+    assert_client_hello_only, assert_client_hello_then_alerts, assert_no_request_markers,
 };
 
 /// How long a test waits for the peer to observe a connection event.
@@ -37,6 +49,8 @@ pub enum Step {
     Pause(Duration),
     /// Keep the connection open until the client closes it.
     Hold,
+    /// End the sending side (FIN) and keep reading in the next steps.
+    Shutdown,
     /// Close abortively: a zero linger turns the close into a TCP reset.
     Reset,
 }
@@ -48,8 +62,14 @@ pub fn write(bytes: impl AsRef<[u8]>) -> Step {
 
 #[derive(Default)]
 struct State {
-    connections: usize,
+    /// Every byte read from each accepted connection, in accept order, kept
+    /// as each read returns.
+    streams: Vec<Vec<u8>>,
+    /// Connections whose script ended and whose stream the peer has dropped.
+    closed: usize,
     requests: Vec<Recorded>,
+    /// Bytes of a request the client began and then abandoned by closing.
+    partial: Vec<Vec<u8>>,
     sniffed: Vec<Vec<u8>>,
     writes: usize,
 }
@@ -90,15 +110,33 @@ impl Peer {
     }
 
     pub fn connections(&self) -> usize {
-        self.state.borrow().connections
+        self.state.borrow().streams.len()
     }
 
     pub fn requests(&self) -> Vec<Recorded> {
         self.state.borrow().requests.clone()
     }
 
+    /// Request bytes that arrived without completing a request before the
+    /// client closed.
+    pub fn partial(&self) -> Vec<Vec<u8>> {
+        self.state.borrow().partial.clone()
+    }
+
     pub fn sniffed(&self) -> Vec<Vec<u8>> {
         self.state.borrow().sniffed.clone()
+    }
+
+    /// How many bytes the peer has read so far, from every connection,
+    /// whether or not they completed a request.
+    pub fn received(&self) -> usize {
+        self.state.borrow().streams.iter().map(Vec::len).sum()
+    }
+
+    /// Every byte the peer has read from its `connection`-th accepted
+    /// connection, counting from zero.
+    pub fn stream(&self, connection: usize) -> Vec<u8> {
+        self.state.borrow().streams[connection].clone()
     }
 
     /// The only request this peer received. It waits for the first request,
@@ -121,9 +159,21 @@ impl Peer {
         self.wait(|state| state.sniffed.len() >= count).await;
     }
 
-    /// Wait until at least `count` write steps completed.
+    /// Wait until at least `count` write steps completed. A `Shutdown` step,
+    /// which sends a FIN, counts as one.
     pub async fn wait_writes(&self, count: usize) {
         self.wait(|state| state.writes >= count).await;
+    }
+
+    /// Wait until at least `count` connections were accepted.
+    pub async fn wait_connections(&self, count: usize) {
+        self.wait(|state| state.streams.len() >= count).await;
+    }
+
+    /// Wait until the peer has closed at least `count` connections at the end
+    /// of their scripts.
+    pub async fn wait_closed(&self, count: usize) {
+        self.wait(|state| state.closed >= count).await;
     }
 
     /// Give a wrongly started background request time to connect, then
@@ -152,23 +202,63 @@ async fn accept(listener: TcpListener, script: Vec<Step>, state: watch::Sender<S
     // Dropping the set when the accept task is aborted aborts every connection.
     let mut connections = JoinSet::new();
     while let Ok((stream, _)) = listener.accept().await {
-        state.send_modify(|state| state.connections += 1);
-        connections.spawn(serve(stream, script.clone(), state.clone()));
+        let connection = state.borrow().streams.len();
+        state.send_modify(|state| state.streams.push(Vec::new()));
+        let reads = Reads {
+            state: state.clone(),
+            connection,
+        };
+        connections.spawn(serve(stream, script.clone(), reads));
     }
 }
 
-async fn serve(mut stream: TcpStream, script: Vec<Step>, state: watch::Sender<State>) {
+/// Where one connection keeps the bytes it reads.
+struct Reads {
+    state: watch::Sender<State>,
+    connection: usize,
+}
+
+impl Reads {
+    fn keep(&self, bytes: &[u8]) {
+        self.state
+            .send_modify(|state| state.streams[self.connection].extend_from_slice(bytes));
+    }
+}
+
+async fn serve(stream: TcpStream, script: Vec<Step>, reads: Reads) {
+    // The script owns the stream, so it is closed before this is counted.
+    run_script(stream, script, &reads).await;
+    reads.state.send_modify(|state| state.closed += 1);
+}
+
+async fn run_script(mut stream: TcpStream, script: Vec<Step>, reads: &Reads) {
+    let state = &reads.state;
     let mut received = Vec::new();
     for step in script {
         match step {
-            Step::Read => match read_request(&mut stream, &mut received).await {
+            Step::Read => match read_request(&mut stream, &mut received, reads).await {
                 Some(request) => state.send_modify(|state| state.requests.push(request)),
-                None => return,
+                None => {
+                    if !received.is_empty() {
+                        state.send_modify(|state| state.partial.push(received.clone()));
+                    }
+                    return;
+                }
             },
             Step::Sniff => {
-                let mut first = vec![0; 16 * 1024];
-                let read = stream.read(&mut first).await.unwrap_or(0);
-                first.truncate(read);
+                let mut first = Vec::new();
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    let read = stream.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    first.extend_from_slice(&chunk[..read]);
+                    reads.keep(&chunk[..read]);
+                    if tls_records::has_complete_client_hello(&first) {
+                        break;
+                    }
+                }
                 state.send_modify(|state| state.sniffed.push(first));
             }
             Step::Write(bytes) => {
@@ -180,8 +270,16 @@ async fn serve(mut stream: TcpStream, script: Vec<Step>, state: watch::Sender<St
             Step::Pause(duration) => tokio::time::sleep(duration).await,
             Step::Hold => {
                 let mut sink = [0; 1024];
-                while matches!(stream.read(&mut sink).await, Ok(read) if read > 0) {}
+                while let Ok(read @ 1..) = stream.read(&mut sink).await {
+                    reads.keep(&sink[..read]);
+                }
                 return;
+            }
+            Step::Shutdown => {
+                if stream.shutdown().await.is_err() {
+                    return;
+                }
+                state.send_modify(|state| state.writes += 1);
             }
             Step::Reset => {
                 stream.set_zero_linger().expect("zero linger");
@@ -192,8 +290,13 @@ async fn serve(mut stream: TcpStream, script: Vec<Step>, state: watch::Sender<St
 }
 
 /// Read one request: its head and its `Content-Length` body. `None` when the
-/// client closed or failed before the request was complete.
-async fn read_request(stream: &mut TcpStream, received: &mut Vec<u8>) -> Option<Recorded> {
+/// client closed or failed before the request was complete. Every read is
+/// kept in `reads` as it returns.
+async fn read_request(
+    stream: &mut TcpStream,
+    received: &mut Vec<u8>,
+    reads: &Reads,
+) -> Option<Recorded> {
     let mut chunk = [0; 4096];
     loop {
         if let Some(head) = find(received, b"\r\n\r\n") {
@@ -205,7 +308,10 @@ async fn read_request(stream: &mut TcpStream, received: &mut Vec<u8>) -> Option<
         }
         match stream.read(&mut chunk).await {
             Ok(0) | Err(_) => return None,
-            Ok(read) => received.extend_from_slice(&chunk[..read]),
+            Ok(read) => {
+                received.extend_from_slice(&chunk[..read]);
+                reads.keep(&chunk[..read]);
+            }
         }
     }
 }

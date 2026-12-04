@@ -8,6 +8,12 @@ use std::sync::Arc;
 
 /// A pool with one immutable declared session profile and mandatory reset hooks.
 /// No arbitrary-pool constructor or replaceable setup callback is supported.
+///
+/// The endpoint must keep each SQLx connection on one PostgreSQL backend
+/// session for its lifetime. Use a direct connection or session pooling.
+/// With transaction or statement pooling, setup, verification and subsequent
+/// work can run on different backends. Pool hooks cannot establish affinity.
+///
 /// All three hooks are owned here. A session is reset and verified when it
 /// connects and again before idle admission, which also covers native
 /// `try_acquire`/`try_begin` paths that skip acquisition hooks; acquisition

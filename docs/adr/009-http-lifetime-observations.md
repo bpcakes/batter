@@ -6,7 +6,7 @@ Status: accepted, 2026-09-10. Owning Bead: `batter-u0m`.
 
 A returned Axum `Response`, a finished HTTP message, a destroyed body, a closed
 socket, and a joined serving wrapper are different observations. Router-only
-tests cannot establish their relationship. `low_level::register_http` supervises the native
+tests cannot establish their relationship. `low_level::register_http_in` supervises the native
 `axum::serve(...).with_graceful_shutdown(...)` wrapper. Axum itself spawns
 connection tasks; Batter does not receive their join handles or individual errors.
 
@@ -27,7 +27,7 @@ This verifies the admission rejection independently of transport closure.
 ## Measured behavior
 
 The local resolved graph is Axum 0.8.9, Hyper 1.11.1, hyper-util 0.1.20 and Tokio
-1.53.1. See [primary source inspection](../references.md#http11-lifetimes-reviewed-2026-09-10).
+1.53.1.
 
 | Scenario | Required observations |
 | --- | --- |

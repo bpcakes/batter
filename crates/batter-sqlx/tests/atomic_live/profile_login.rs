@@ -9,7 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profiles_reject_declared_login_mismatch_before_application_work() -> Result {
-    let options = std::env::var("BATTER_SQLX_ADMIN_URL")?.parse()?;
+    let options = super::support::live_url(
+        "BATTER_SQLX_ADMIN_URL",
+        "live checks require BATTER_SQLX_ADMIN_URL",
+    )?
+    .parse()?;
     let mut admin = bounded(PgConnection::connect_with(&options)).await??;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let login = format!("profile_login_{suffix}");

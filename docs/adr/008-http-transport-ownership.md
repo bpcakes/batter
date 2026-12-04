@@ -15,7 +15,7 @@ completion or socket closure.
 Resolved Axum 0.8.9 spawns connection tasks. Its graceful serving future waits
 for connection-completion receivers to drop, but aborting that future does not
 join those connections. Its returned `io::Result` is not a connection-error
-aggregate. See [versioned primary sources](../references.md#http11-transport-ownership-reviewed-2026-09-10).
+aggregate.
 
 ## Decision
 
@@ -34,8 +34,7 @@ closure could otherwise satisfy every admission test.
 Cooperative handler/body release follows a native connection-task graceful
 milestone and a bounded held-work checkpoint. The shared observation helper
 requires a current-thread runtime and the resolved Axum 0.8.9 trace/call ordering;
-producer and accept-loop events cannot substitute. See [testing](../testing.md)
-and follow-up `batter-mhp` for the repaired synchronization and mutation evidence.
+producer and accept-loop events cannot substitute.
 
 The measured HTTP/1.1 behaviors are:
 
@@ -91,3 +90,21 @@ after exercise and teardown, and reject ordinary zero-test exits. The private
 EventLog owns locking and returns snapshots so failed assertions preserve Drop
 recording. HTTP fixture policy lives with these suites, outside generic process
 mechanics and the public test-support crate.
+
+## Registered connection shutdown and streaming bodies
+
+The lifetime observations above exercise native Axum graceful shutdown. Batter
+registration additionally fails connection I/O halfway between forced
+cancellation and the wrapper's abort deadline. This leaves time to render
+handler cancellation and to destroy stalled connections before cleanup.
+Registration waits for release of every connection's service and response
+body. If that destruction outlasts the abort deadline, supervision retains
+its conservative cleanup decision.
+
+An owned streaming body starts a separate lifetime from the request's single
+admission proof. Its outcome describes the source and the length declared by
+the built response. The body cannot observe what the transport wrote or the
+peer received. The adapter settles application-owned frame storage before
+handing values to the transport so their later release needs no application
+dispatcher. The caller contract is on
+`AdmittedRequest::into_streaming_response`.

@@ -151,14 +151,7 @@ impl Keyring {
             &payload_aad(context, &descriptor),
             plaintext,
         )?;
-        let wrapped_key = self.wrap_data_key(
-            context,
-            &descriptor,
-            &self.current_id,
-            self.current_key()?,
-            wrapping_nonce,
-            &data_key,
-        )?;
+        let wrapped_key = self.wrap_data_key(context, &descriptor, wrapping_nonce, &data_key)?;
         SealedPayload::from_parts(Envelope::from_parts(descriptor, wrapped_key), body)
     }
 
@@ -177,8 +170,6 @@ impl Keyring {
         self.wrap_data_key(
             context,
             envelope.content_descriptor(),
-            &self.current_id,
-            self.current_key()?,
             wrapping_nonce,
             &data_key,
         )
@@ -188,16 +179,14 @@ impl Keyring {
         &self,
         context: &Context,
         descriptor: &ContentDescriptor,
-        key_id: &KeyId,
-        master_key: &SecretKey,
         wrapping_nonce: [u8; NONCE_BYTES],
         data_key: &[u8; SECRET_KEY_BYTES],
     ) -> Result<WrappedKey, Error> {
-        let wrapping_key = derive_wrapping_key(master_key, context)?;
-        let aad = wrapping_aad(context, descriptor, key_id);
+        let wrapping_key = derive_wrapping_key(self.current_key()?, context)?;
+        let aad = wrapping_aad(context, descriptor, &self.current_id);
         let encrypted_data_key = encrypt_data_key(&wrapping_key, &wrapping_nonce, &aad, data_key)?;
         Ok(WrappedKey::new(
-            key_id.clone(),
+            self.current_id.clone(),
             wrapping_nonce,
             encrypted_data_key,
         ))

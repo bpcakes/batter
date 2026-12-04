@@ -95,9 +95,9 @@ where
     Ok(Guarded { inner: tls, gate })
 }
 
-struct Guarded<'a, I, F> {
-    inner: I,
-    gate: &'a Gate<F>,
+pub(crate) struct Guarded<'a, I, F> {
+    pub(crate) inner: I,
+    pub(crate) gate: &'a Gate<F>,
 }
 
 impl<I: AsyncRead + Unpin, F> AsyncRead for Guarded<'_, I, F> {
@@ -160,7 +160,16 @@ impl<I: AsyncWrite + Unpin, F: Fn() -> bool> AsyncWrite for Guarded<'_, I, F> {
 mod tests;
 
 #[cfg(test)]
+mod decision_tests;
+
+#[cfg(test)]
 mod tls_tests;
+
+#[cfg(test)]
+mod socket_decision_tests;
+
+#[cfg(test)]
+mod tls_decision_tests;
 
 #[cfg(test)]
 mod tls_write_tests;

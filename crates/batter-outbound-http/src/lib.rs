@@ -15,6 +15,10 @@
 //! - [`PreparedRequest::send`] consumes the request. It refuses to start when the
 //!   caller's deadline is too close, reads the response body under a
 //!   [`ResponseLimit`] within the same deadline, and returns one [`Exchange`].
+//! - [`PreparedRequest::send_decided`] consumes the request too, and asks the
+//!   application's last decision inside the exchange, after connection setup
+//!   and immediately before handoff. It returns one [`DecidedExchange`]; see
+//!   [Asking a decision before handoff](#asking-a-decision-before-handoff).
 //!
 //! | Outcome | What this attempt established |
 //! | --- | --- |
@@ -129,6 +133,66 @@
 //! `select!` can still discard a ready exchange according to its own precedence.
 //! Sending requires a Tokio runtime with its time driver enabled.
 //!
+//! # Asking a decision before handoff
+//!
+//! An application that must check something last before an irreversible
+//! request, such as whether the actor is still authorized or a key lease is
+//! still live, passes that check to [`PreparedRequest::send_decided`], or
+//! `send_decided_in` with `operation`. Run before `send`, the same check would
+//! be followed by connection setup of up to the connect timeout. The exchange
+//! owns the placement:
+//!
+//! 1. Entry checks and connection setup are those of `send`, except that the
+//!    setup wait also reads cancellation and both deadlines directly before
+//!    every poll. The decision is invoked only after setup succeeds, with the
+//!    exchange deadline.
+//! 2. Its future is polled inside the exchange future, never spawned. Each poll
+//!    drives the idle connection first, then the decision, so an end the idle
+//!    read returns is recorded before a verdict in that poll. While the
+//!    connection runs, no stop is ready and the task has no cooperative budget
+//!    left, the exchange yields instead of asking the decision. A completed
+//!    decision is always reported, even when a stop is ready in the same poll;
+//!    a decision still pending at a stop is dropped. While it is pending,
+//!    cancellation and then the clock are read directly, so a decision that
+//!    spends the budget cannot hide an elapsed timer.
+//! 3. After an allow verdict only synchronous checks precede `send_request`:
+//!    the clock and cancellation gate, then whether the connection was seen to
+//!    end. No await and no application code separate the verdict from the
+//!    handoff: the exchange keeps the decision's scope (with `operation`) and
+//!    the completed decision future until right after the handoff or until it
+//!    returns without one, then ends the scope before destroying the future.
+//! 4. After handoff the exchange behaves exactly as `send`.
+//!
+//! | Outcome | The decision | What this attempt established |
+//! | --- | --- | --- |
+//! | [`DecidedExchange::NotAsked`] | Never invoked | The exchange stopped before invocation, or setup failed or timed out. Nothing was handed off. |
+//! | [`DecidedExchange::Undecided`] | Pending at cancellation or the exchange deadline, then dropped | Nothing was handed off. |
+//! | [`DecidedExchange::Refused`] | Refused | Nothing was handed off. |
+//! | [`DecidedExchange::AllowedUnsent`] | Allowed | The exchange had stopped or the connection had ended, so nothing was handed off. |
+//! | [`DecidedExchange::Handed`] | Allowed | Handed off: [`Handed::Unknown`] or [`Handed::Responded`], as for `send`. |
+//!
+//! [`DecidedExchange::proves_unsent`] holds for every outcome except
+//! `Handed`. Unsent evidence rests on the owned fact that `send_request` was
+//! never called, not on any hyper error, and each of those outcomes carries
+//! evidence that only this package constructs, so a wrapper cannot create
+//! one, not even [`DecidedExchange::Refused`]. That evidence is not tied to its
+//! exchange or to the application value beside it; see [`DecidedExchange`].
+//! The gate owns only where the decision runs: what it checks, anything it
+//! changes before an `Undecided`, dispatch fences and reconciliation stay with
+//! the application. The decision has no budget of its own, so setup, the
+//! decision and the response share the exchange deadline.
+//!
+//! An end that the exchange's own idle read returned before the verdict (a
+//! peer close, a TLS `close_notify` included, bytes sent before any request,
+//! or a connection failure) yields `AllowedUnsent(ConnectionEnded)` with no
+//! request bytes at the peer; a refusal in the same situation is `Refused`. A
+//! stop that is ready when an allow verdict arrives outranks the end: the
+//! outcome is then `AllowedUnsent` with the stop's reason. An allow verdict
+//! that arrives with no stop ready while the connection is still running is
+//! handed off: `Handed` with `Unknown`, or `Responded` when bytes the peer sent early
+//! are read as the response. Which ends Tokio's read returns is upstream runtime
+//! behaviour.
+//!
 //! # Response-body storage
 //!
 //! A response body can hold credentials or personal data, so this package
@@ -178,7 +242,18 @@
 //! - No formatted value from this package includes URLs, queries, header values or
 //!   bodies. Response accessors retain the actual headers and body; header values
 //!   are sensitive. A query still reaches the provider and intermediaries.
-//! - The package adds no instrumentation. `label()` provides twelve fixed labels.
+//! - A decision poll that blocks delays the exchange like any other poll; the
+//!   exchange can drop a pending decision but cannot stop work it spawned or a
+//!   remote effect it started. An allow verdict returned after the deadline is
+//!   `AllowedUnsent`; a late refusal is `Refused`.
+//! - Without cooperative budget, the pending setup wait of `send` and `send_in`
+//!   and every exchange's waits after its handoff observe their stops only in
+//!   polls that have budget, because those waits are `tokio::select!` and Tokio
+//!   timers; a task that never leaves the exchange budget delays those outcomes.
+//!   Entry refusals return before any such wait. The decided path reads its
+//!   stops directly before the handoff, during setup and while it decides.
+//! - The package adds no instrumentation. `Exchange::label()` provides twelve
+//!   fixed labels and `DecidedExchange::label()` eighteen.
 //!   rustls-platform-verifier can log certificate failures and names; rustls can
 //!   log names and certificates when another dependency enables `logging`.
 //!   Application logger configuration owns filtering. The outbound transport no
@@ -192,6 +267,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod decided;
 mod exchange;
 mod limits;
 #[cfg(feature = "operation")]
@@ -206,6 +282,9 @@ pub use bytes::Bytes;
 pub use http;
 
 pub use client::{Client, ClientError};
+pub use decided::{
+    AllowedUnsent, DecidedExchange, Handed, NotAsked, Refused, Undecided, UnsentReason, Verdict,
+};
 pub use exchange::{
     Body, BodyFailure, ConnectFailure, Exchange, NotDispatched, NotStarted, Response, StartRefusal,
     UnknownReason,

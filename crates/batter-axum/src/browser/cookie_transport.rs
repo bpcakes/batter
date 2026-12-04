@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use super::BrowserOrigin;
 use axum::http::{HeaderMap, HeaderValue, header};
 use cookie::{Cookie as NativeCookie, CookieBuilder, SameSite as NativeSameSite};
@@ -106,9 +109,9 @@ pub enum CookieHeaderPolicy {
 
 /// Read one exact named cookie across the given Cookie fields.
 ///
-/// [`BrowserCredentials::cookie`](super::BrowserCredentials::cookie) and
-/// [`crate::low_level::read_unchecked_cookie`] share this parser.
-pub(crate) fn read_fields<'a>(
+/// [`BrowserCredentials::cookie`](super::BrowserCredentials::cookie) reads
+/// through this parser.
+pub(super) fn read_fields<'a>(
     fields: impl Iterator<Item = &'a HeaderValue>,
     name: &CookieName,
     policy: CookieHeaderPolicy,

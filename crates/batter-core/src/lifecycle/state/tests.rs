@@ -14,8 +14,14 @@ use std::{
     thread,
 };
 
+const TEST_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn driven() -> Shared {
+    Shared::new(Supervision::Driven(TEST_ALLOWANCE))
+}
+
 fn ready() -> Shared {
-    let state = Shared::new(Supervision::Driven);
+    let state = driven();
     state.start_driver();
     assert!(state.mark_ready());
     state
@@ -24,7 +30,7 @@ fn ready() -> Shared {
 #[tokio::test(start_paused = true)]
 async fn earlier_native_stop_wakes_each_active_process_phase() {
     for seconds in [1, 2, 3] {
-        let state = Arc::new(Shared::new(Supervision::Driven));
+        let state = Arc::new(driven());
         let earlier = Instant::now();
         tokio::time::advance(std::time::Duration::from_secs(5)).await;
         state.request();
@@ -55,7 +61,7 @@ fn all_startup_orders_require_the_driver_approval_and_acknowledgement() {
         [2, 0, 1],
         [2, 1, 0],
     ] {
-        let state = Arc::new(Shared::new(Supervision::Driven));
+        let state = Arc::new(driven());
         let mut startup = Some(state.register_component());
         for (index, event) in order.into_iter().enumerate() {
             match event {
@@ -90,7 +96,7 @@ fn transition_table_keeps_drain_and_stop_irreversible() {
     ];
     for (initial, outcomes) in table {
         for (event, expected) in outcomes.into_iter().enumerate() {
-            let state = Shared::new(Supervision::Driven);
+            let state = driven();
             match initial {
                 Starting => {}
                 Ready => {
@@ -121,7 +127,7 @@ fn transition_table_keeps_drain_and_stop_irreversible() {
 #[test]
 fn late_component_acknowledgement_cannot_revive_shutdown() {
     for stopped in [false, true] {
-        let state = Arc::new(Shared::new(Supervision::Driven));
+        let state = Arc::new(driven());
         let startup = state.register_component();
         state.mark_ready();
         state.start_driver();
@@ -207,7 +213,7 @@ fn admission_table_preserves_closure_and_the_active_descendant_exception() {
         ),
     ];
     for (transition, root, descendant) in cases {
-        let state = Shared::new(Supervision::Driven);
+        let state = driven();
         transition(&state);
         let active = AtomicBool::new(true);
         let expired = AtomicBool::new(false);
@@ -248,9 +254,40 @@ impl Wake for LockProbe {
     }
 }
 
+#[tokio::test]
+async fn finite_enqueue_wakes_a_driver_outside_the_admission_lock() {
+    use crate::lifecycle::{LifecycleCoordinator, ProcessCapacity, ProcessHandle};
+
+    let (coordinator, approval) = LifecycleCoordinator::new(Supervision::Driven(TEST_ALLOWANCE));
+    coordinator.shared.start_driver();
+    approval.approve();
+    let probe = Arc::new(LockProbe {
+        state: coordinator.shared.clone(),
+        wakes: AtomicUsize::new(0),
+    });
+    let (handle, mut queue) = ProcessHandle::new(coordinator, ProcessCapacity::new(1).unwrap());
+    let waker = Waker::from(probe.clone());
+    let mut queued = std::pin::pin!(queue.recv());
+    assert!(
+        queued
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    let receipt = handle
+        .try_spawn("work", |_| async {
+            Ok::<_, crate::lifecycle::Fatal<std::io::Error>>(())
+        })
+        .unwrap();
+    assert!(probe.wakes.load(Ordering::SeqCst) > 0);
+    let task = queued.await.unwrap();
+    task.future.await;
+    receipt.wait().await.unwrap();
+}
+
 #[test]
 fn cancellation_and_readiness_wakers_run_outside_the_transition_lock() {
-    let state = Arc::new(Shared::new(Supervision::Driven));
+    let state = Arc::new(driven());
     let probes: [Arc<LockProbe>; 3] = std::array::from_fn(|_| {
         Arc::new(LockProbe {
             state: state.clone(),
@@ -350,4 +387,71 @@ async fn closing_support_rejects_later_support_runs() {
         state.admit_periodic(PeriodicRole::Support, graceful),
         PeriodicAdmission::Stopped,
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_deadline_follows_the_stop_clock_and_only_moves_earlier() {
+    let allowance = std::time::Duration::from_secs(3);
+    // A standalone coordinator has no phases, before or after drain.
+    let standalone = Shared::new(Supervision::Standalone);
+    standalone.request();
+    assert_eq!(standalone.abort_deadline(), None);
+
+    let state = Shared::new(Supervision::Driven(allowance));
+    assert_eq!(state.abort_deadline(), None, "no stop time before drain");
+
+    let earlier = Instant::now();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    let requested = Instant::now();
+    state.request();
+    assert_eq!(state.abort_deadline(), Some(requested + allowance));
+    // Forced cancellation and later requests cannot extend the clock.
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    state.force_cancel();
+    state.request();
+    assert_eq!(state.abort_deadline(), Some(requested + allowance));
+    // An earlier native stop time tightens it.
+    state.request_since(earlier);
+    assert_eq!(state.abort_deadline(), Some(earlier + allowance));
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_before_resolves_only_when_the_deadline_moves_earlier() {
+    let allowance = std::time::Duration::from_secs(3);
+    let state = std::sync::Arc::new(Shared::new(Supervision::Driven(allowance)));
+    let earliest = Instant::now();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    let requested = Instant::now();
+    let first = requested + allowance;
+    // Before drain, and while the deadline stays put, nothing resolves.
+    let waiting = tokio::spawn({
+        let state = state.clone();
+        async move { state.abort_before(first).await }
+    });
+    tokio::task::yield_now().await;
+    state.request();
+    state.force_cancel();
+    state.request_since(requested + std::time::Duration::from_secs(1));
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "no earlier deadline was published");
+    // A deadline already earlier than the caller's resolves at once.
+    assert_eq!(state.abort_before(first + allowance).await, first);
+    // An earlier stop wakes the waiter with the new deadline.
+    state.request_since(earliest);
+    assert_eq!(waiting.await.unwrap(), earliest + allowance);
+}
+
+/// Forced cancellation records when it began before its token fires, and a
+/// later request keeps the first instant.
+#[tokio::test(start_paused = true)]
+async fn forced_cancellation_records_its_first_instant() {
+    let state = ready();
+    assert_eq!(state.cancelled_at(), None);
+    let forced = Instant::now();
+    state.force_cancel();
+    assert!(state.is_cancelled());
+    assert_eq!(state.cancelled_at(), Some(forced));
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    state.force_cancel();
+    assert_eq!(state.cancelled_at(), Some(forced));
 }
