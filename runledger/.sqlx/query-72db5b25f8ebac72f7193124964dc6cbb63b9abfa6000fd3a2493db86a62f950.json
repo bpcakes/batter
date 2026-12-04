@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO job_events (\n            job_id,\n            run_number,\n            attempt,\n            event_type,\n            stage,\n            payload\n         )\n         SELECT id,\n                run_number,\n                attempt,\n                'LEASED',\n                stage,\n                jsonb_build_object('worker_id', $2::text, 'lease_duration_seconds', $3::int4)\n         FROM job_queue\n         WHERE id = ANY($1::uuid[])\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "job_events",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "72db5b25f8ebac72f7193124964dc6cbb63b9abfa6000fd3a2493db86a62f950"
+}

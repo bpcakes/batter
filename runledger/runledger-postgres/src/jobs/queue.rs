@@ -56,3 +56,15 @@ pub(crate) use self::enqueue::{
     enqueue_job_with_execution_resource_in_transaction, enqueue_job_with_outcome_in_transaction,
 };
 pub(crate) use self::intents::record_job_enqueue_intent_in_transaction;
+
+// These queue operations own their transaction. Drain deferred constraint
+// triggers after the last write so none can change the rows after readback.
+async fn finish_deferred_writes_tx(tx: &mut crate::DbTx<'_>) -> crate::Result<()> {
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| {
+            crate::Error::from_query_sqlx_with_context("finish deferred queue writes", error)
+        })?;
+    Ok(())
+}

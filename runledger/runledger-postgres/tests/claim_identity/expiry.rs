@@ -128,7 +128,7 @@ async fn expiry_after_failure_lookup_refuses_retry_and_dead_letter_without_write
                     holder.rollback().await.expect("release blocker before retry");
                     continue;
                 }
-                observed = tokio::time::timeout(Duration::from_secs(40), wait_for_failure_update(&pool)) => {
+                observed = tokio::time::timeout(Duration::from_secs(40), wait_for_queue_update(&pool)) => {
                     observed.expect("wait for the failure UPDATE");
                 }
             }
@@ -154,7 +154,7 @@ async fn expiry_after_failure_lookup_refuses_retry_and_dead_letter_without_write
     teardown_ephemeral_pool(pool, database).await;
 }
 
-async fn wait_for_failure_update(pool: &DbPool) {
+async fn wait_for_queue_update(pool: &DbPool) {
     loop {
         let waiting: bool = sqlx::query_scalar(
             "SELECT EXISTS (
@@ -172,4 +172,75 @@ async fn wait_for_failure_update(pool: &DbPool) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn release_qualifies_live_then_waits_through_expiry_on_an_unchanged_tuple() {
+    let (pool, database) = setup_ephemeral_pool("release_lock_only", 5).await;
+    support::register_test_job_definition(&pool, JOB_TYPE).await;
+    let id = support::enqueue_test_job(&pool, JOB_TYPE, None, &json!({})).await;
+    let claimed = claim(&pool).await;
+    for lease_seconds in [1, 2, 3] {
+        let mut row_lock = pool.begin().await.expect("begin row blocker");
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *row_lock)
+            .await
+            .expect("row blocker PID");
+        sqlx::query("UPDATE job_queue SET lease_expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = $1")
+            .bind(id).bind(f64::from(lease_seconds)).execute(&pool).await.expect("arm release window");
+        sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(id)
+            .fetch_one(&mut *row_lock)
+            .await
+            .expect("lock without updating the tuple");
+        let mut write_lock = pool.begin().await.expect("begin write blocker");
+        sqlx::query("LOCK TABLE job_queue IN SHARE MODE")
+            .execute(&mut *write_lock)
+            .await
+            .expect("allow lookup but block final update");
+        let writer = pool.clone();
+        let lease = claimed.clone();
+        let mut task = tokio::spawn(async move {
+            release_unstarted_job_claim(&writer, lease.identity(), "RELEASE", 0).await
+        });
+        tokio::select! {
+            result = &mut task => {
+                assert_refused(result.expect("join early release"), RELEASE_NOT_APPLICABLE, "early expiry");
+                assert!(lease_seconds < 3, "release never reached the held row");
+                write_lock.rollback().await.expect("release write blocker");
+                row_lock.rollback().await.expect("release row blocker");
+                continue;
+            }
+            () = async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))"
+                    ).bind(blocker).fetch_one(&pool).await.expect("observe release wait");
+                    if waiting { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        let before = durable_state(&pool, id).await;
+        sqlx::query("SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp()))::float8)
+                     FROM job_queue WHERE id = $1")
+            .bind(id).execute(&pool).await.expect("wait for expiry");
+        row_lock.commit().await.expect("unlock the unchanged tuple");
+        tokio::select! {
+            early = &mut task => panic!("release never reached the fenced UPDATE: {early:?}"),
+            () = wait_for_queue_update(&pool) => {}
+        }
+        write_lock
+            .rollback()
+            .await
+            .expect("allow the expired UPDATE");
+        assert_refused(
+            task.await.expect("join release"),
+            RELEASE_NOT_APPLICABLE,
+            "expiry after row lock wait",
+        );
+        assert_eq!(durable_state(&pool, id).await, before);
+        break;
+    }
+    teardown_ephemeral_pool(pool, database).await;
 }

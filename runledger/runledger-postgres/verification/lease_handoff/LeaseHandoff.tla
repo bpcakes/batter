@@ -37,7 +37,7 @@ CONSTANTS
     DeferColumn,            \* column updated when the reaper reports a deferral
     ReaperOrder,            \* ordering key for a bounded reaper batch
     ReaperSelectsNonFinite, \* whether the schedule-based selector admits non-finite schedules
-    ReleaseLookupFenced,    \* worker release locks only an exact identity with a decodable future expiry
+    ReleaseLookupFenced,    \* worker release qualifies only an exact identity with a decodable future expiry
     ReleaseWriteFenced,     \* worker release UPDATE rechecks expiry against its wall clock
     FailureRetryFenced,     \* failure_transition.rs handler retry UPDATE rechecks expiry
     FailureDeadLetterFence, \* "none", "predicate" (zero rows accepted), or "checked" (abort on zero rows)
@@ -305,11 +305,20 @@ ReleaseLookupMatches(h, r) ==
     /\ Matches(h, r)
     /\ ReleaseLookupFenced => Live(r, now)
 
+\* READ COMMITTED qualifies a tuple before waiting for its lock. An
+\* unchanged tuple needs no recheck when a lock-only blocker releases it.
+ReleaseQualify(h) ==
+    LET r == row[h.job] IN
+    /\ h.phase[1] = "release_wait"
+    /\ IF ReleaseLookupMatches(h, r)
+       THEN handles' = (handles \ {h}) \cup {[h EXCEPT !.phase = <<"qualified", h.phase[2], r>>]}
+       ELSE EndTaskCall(h)
+    /\ UNCHANGED <<row, now, nextClaim, dead, staleWrite, reaperNextAt, passes, waitPasses, retryDue, silentPasses>>
+
 ReleaseLock(h) ==
     LET j == h.job IN
-    /\ h.phase[1] = "release_wait"
-    /\ (Unlocked(j) \/ ~ReleaseLookupMatches(h, row[j]))
-    /\ IF ReleaseLookupMatches(h, row[j]) /\ ReleaseAttemptIsUnstarted(j, row[j])
+    /\ h.phase[1] = "qualified" /\ Unlocked(j)
+    /\ IF (row[j] = h.phase[3] \/ ReleaseLookupMatches(h, row[j])) /\ ReleaseAttemptIsUnstarted(j, row[j])
        THEN handles' = (handles \ {h}) \cup {[h EXCEPT !.phase = <<"releasing", h.phase[2]>>]}
        ELSE EndTaskCall(h)     \* NotApplicable / OwnerMismatch: rollback
     /\ Book(row, now, nextClaim)
@@ -434,6 +443,7 @@ FinishStep == \E h \in handles : Finish(h)
 \* BEGIN fixes the retry base before lock timeout setup and lock acquisition. Shutdown releases immediately;
 \* the running-progress failure caller requests a one-second delay (one model tick).
 ReleaseBeginStep == \E h \in handles, delay \in {0, 1} : ReleaseBegin(h, delay)
+ReleaseQualifyStep == \E h \in handles : ReleaseQualify(h)
 ReleaseLockStep == \E h \in handles : ReleaseLock(h)
 ReleaseUpdateStep == \E h \in handles : ReleaseUpdate(h)
 DropHandleStep == \E h \in handles : DropHandle(h)
@@ -455,7 +465,7 @@ Next ==
     \/ MarkRunningStep
     \/ FinishStep
     \/ ReleaseBeginStep
-    \/ ReleaseLockStep
+    \/ ReleaseQualifyStep \/ ReleaseLockStep
     \/ ReleaseUpdateStep
     \/ FailureLookupStep
     \/ FailureRetryStep
@@ -481,7 +491,15 @@ DeferredWorkerSpec == DeferredWorkerInit /\ [][Next \/ ObserveDeferralStep]_vars
 \* Isolate the worker's two release statements. The clock can advance while
 \* the release holds the row, and no unrelated lifecycle write can mask it.
 ReleaseExpirySpec == Init /\ [][BoundReached \/ Tick \/ ClaimStep \/ ReleaseBeginStep
-                                   \/ ReleaseLockStep \/ ReleaseUpdateStep]_vars
+                                   \/ ReleaseQualifyStep \/ ReleaseLockStep \/ ReleaseUpdateStep]_vars
+
+\* Isolate the two expiry windows. In the lock-only case the blocker
+\* leaves the tuple unchanged, and the clock cannot tick after acquisition.
+ReleaseWindowNext(phase) == UNCHANGED vars \/ ClaimStep \/ ReleaseBeginStep
+    \/ ReleaseQualifyStep \/ ReleaseLockStep \/ ReleaseUpdateStep
+    \/ (Tick /\ \E h \in handles : h.phase[1] = phase)
+ReleaseLockOnlySpec == Init /\ [][ReleaseWindowNext("qualified")]_vars
+ReleaseAfterLockSpec == Init /\ [][ReleaseWindowNext("releasing")]_vars
 
 \* Exercise each way of returning a prestart lease independently. In the
 \* worker scenario the clock is fixed and no reaper can run.
@@ -489,7 +507,7 @@ ReaperReclaimSpec == Init /\ [][BoundReached \/ Tick \/ ReaperPass \/ ClaimStep
                                    \/ HeartbeatBeginStep \/ HeartbeatStep]_vars
 ImmediateReleaseStep == \E h \in handles : ReleaseBegin(h, 0)
 WorkerReclaimSpec == Init /\ [][BoundReached \/ ClaimStep \/ ImmediateReleaseStep
-                                    \/ ReleaseLockStep \/ ReleaseUpdateStep
+                                    \/ ReleaseQualifyStep \/ ReleaseLockStep \/ ReleaseUpdateStep
                                     \/ HeartbeatBeginStep \/ HeartbeatStep]_vars
 
 \* Isolate the audit write from a stale repeat. Allow the live task to start;
@@ -517,11 +535,10 @@ TypeOK ==
 \* that worker sends under that claim changes the row.
 ExpiredWorkerFenced == ~staleWrite
 
-\* Check only the transition that acquires the release lock. The clock may
-\* legitimately reach expiry while the same handle continues to hold it.
-ReleaseLocksLiveClaims == [][
-    \A h \in (handles' \ handles) : h.phase[1] = "releasing" =>
-        row[h.job].expires # Inf /\ Live(row[h.job], now)
+\* Qualification authorizes waiting. Only the UPDATE authorizes mutation.
+ReleaseQualifiesLiveClaims == [][
+    \A h \in (handles' \ handles) : h.phase[1] = "qualified" =>
+        Matches(h, row[h.job]) /\ Live(row[h.job], now)
 ]_vars
 
 \* A claim never leases an attempt beyond max_attempts.

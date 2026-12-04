@@ -51,8 +51,8 @@ async fn lock_and_classify_unstarted_claim_tx(
     tx: &mut DbTx<'_>,
     identity: UnstartedClaimIdentity<'_>,
 ) -> Result<()> {
-    // Only the exact live claim may acquire a lock. A miss can still have
-    // diagnostic evidence, but no subsequent read can grant the missing lock.
+    // Qualify the exact live claim before waiting. A lock-only blocker can
+    // hold the unchanged tuple through expiry, so the UPDATE checks time again.
     let locked_job = sqlx::query_scalar!(
         "SELECT id FROM job_queue
          WHERE id = $1 AND run_number = $2 AND status = 'LEASED'

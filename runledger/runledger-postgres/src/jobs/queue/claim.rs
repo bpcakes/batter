@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use runledger_core::jobs::{JobStatus, JobType};
 use sqlx::types::Uuid;
@@ -170,17 +170,6 @@ async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Ve
         Ok(claimed) => claimed,
         Err(error) => return Err(rollback_claim(tx, error).await),
     };
-    if claimed.is_empty() {
-        tx.commit()
-            .await
-            .map_err(|error| Error::commit_unconfirmed("commit job claim", error))?;
-        return Ok(claimed);
-    }
-
-    if let Err(error) = record_claim_side_effects_tx(&mut tx, &claimed, &request).await {
-        return Err(rollback_claim(tx, error).await);
-    }
-
     tx.commit()
         .await
         .map_err(|error| Error::commit_unconfirmed("commit job claim", error))?;
@@ -203,11 +192,9 @@ async fn lease_claimed_rows_tx(
 
     // Validate every locked PENDING candidate through the canonical lease
     // decoder before mutating `status`, `worker_id`, `attempt`, or timestamps.
-    validate_locked_pending_candidates_tx(tx, &claim_ids).await?;
+    let mut expected = locked_pending_claims_tx(tx, &claim_ids).await?;
 
-    // Only a claim returns `claim_generation` to callers. `JobQueueRow` feeds
-    // every read API, which must not expose it.
-    let rows = sqlx::query!(
+    let updated = sqlx::query!(
         "UPDATE job_queue
          SET status = 'LEASED',
              attempt = attempt + 1,
@@ -217,8 +204,25 @@ async fn lease_claimed_rows_tx(
              last_heartbeat_at = now(),
              started_at = COALESCE(started_at, now()),
              updated_at = now()
-         WHERE id = ANY($3::uuid[])
-         RETURNING
+         WHERE id = ANY($3::uuid[])",
+        request.worker_id,
+        request.lease_duration_seconds,
+        &claim_ids,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| Error::from_query_sqlx_with_context("claim jobs update", error))?;
+    if updated.rows_affected() != claim_ids.len() as u64 {
+        return Err(claim_batch_mismatch("claim update skipped a selected job"));
+    }
+
+    let event_ids = record_claim_side_effects_tx(tx, &claim_ids, &expected, request).await?;
+    super::finish_deferred_writes_tx(tx).await?;
+    // A separate statement sees writes made by AFTER triggers on the lease and
+    // audit statements. The candidate locks are still held. Restrict events
+    // to this batch: a prestart release can reuse the same run and attempt.
+    let rows = sqlx::query!(
+        "SELECT
             id,
             job_type,
             organization_id,
@@ -248,28 +252,42 @@ async fn lease_claimed_rows_tx(
             last_error_message,
             created_at,
             updated_at,
-            old.claim_generation AS \"prior_generation!\",
-            new.claim_generation AS \"claim_generation!\"",
-        request.worker_id,
-        request.lease_duration_seconds,
+            claim_generation
+         FROM job_queue jq
+         WHERE id = ANY($1::uuid[])
+           AND EXISTS (SELECT FROM job_attempts a
+               WHERE (a.job_id, a.run_number, a.attempt) = (jq.id, jq.run_number, jq.attempt)
+                 AND a.claim_origin = $3)
+           AND EXISTS (SELECT FROM job_events e
+               WHERE e.id = ANY($2::bigint[]) AND e.event_type = 'LEASED'
+                 AND (e.job_id, e.run_number, e.attempt) = (jq.id, jq.run_number, jq.attempt))",
         &claim_ids,
+        &event_ids,
+        request.claim_origin.as_db_value(),
     )
     .fetch_all(&mut **tx)
     .await
-    .map_err(|error| Error::from_query_sqlx_with_context("claim jobs update", error))?;
+    .map_err(|error| Error::from_query_sqlx_with_context("read persisted job claims", error))?;
 
-    // Selection may already have reserved execution resources. A BEFORE UPDATE
-    // trigger can skip a row without an SQL error, and RETURNING has no order.
-    let mut outstanding: HashSet<_> = claim_ids.into_iter().collect();
-    if !rows.iter().all(|row| outstanding.remove(&row.id)) || !outstanding.is_empty() {
+    if rows.len() != claim_ids.len() {
         return Err(claim_batch_mismatch(
-            "claim update did not return every selected job ID exactly once",
+            "missing persisted claim or lease audit row",
         ));
     }
-
     rows.into_iter()
         .map(|row| {
-            if row.prior_generation.checked_add(1) != Some(row.claim_generation) {
+            let prior = expected
+                .remove(&row.id)
+                .ok_or_else(|| claim_batch_mismatch("unexpected persisted claim ID"))?;
+            if row.worker_id.as_deref() != Some(request.worker_id)
+                || row.run_number != prior.run_number
+                || prior.attempt.checked_add(1) != Some(row.attempt)
+            {
+                return Err(claim_batch_mismatch(
+                    "persisted lease differs from requested claim",
+                ));
+            }
+            if prior.generation.checked_add(1) != Some(row.claim_generation) {
                 return Err(Error::QueryError(QueryError::from_classified(
                     QueryErrorCategory::Internal,
                     "job.claim_generation_not_advanced",
@@ -314,13 +332,18 @@ async fn lease_claimed_rows_tx(
         .collect()
 }
 
-async fn validate_locked_pending_candidates_tx(
+struct PendingClaim {
+    run_number: i32,
+    attempt: i32,
+    generation: i64,
+}
+
+async fn locked_pending_claims_tx(
     tx: &mut DbTx<'_>,
     claim_ids: &[Uuid],
-) -> Result<()> {
-    let rows = sqlx::query_as!(
-        JobLeaseStateRow,
-        "SELECT
+) -> Result<HashMap<Uuid, PendingClaim>> {
+    let rows = sqlx::query!(
+        "SELECT id, run_number, claim_generation,
             status::text AS \"status!\",
             attempt,
             next_run_at AS \"next_run_at: RawPgTimestamp\",
@@ -340,8 +363,20 @@ async fn validate_locked_pending_candidates_tx(
         Error::from_query_sqlx_with_context("validate pending claim candidates", error)
     })?;
 
+    let mut expected = HashMap::with_capacity(rows.len());
     for row in rows {
-        match row.into_state()? {
+        let state = JobLeaseStateRow {
+            status: row.status,
+            attempt: row.attempt,
+            next_run_at: row.next_run_at,
+            reap_deferred_until: row.reap_deferred_until,
+            lease_expires_at: row.lease_expires_at,
+            last_heartbeat_at: row.last_heartbeat_at,
+            worker_id: row.worker_id,
+            started_at: row.started_at,
+            finished_at: row.finished_at,
+        };
+        match state.into_state()? {
             JobLeaseState::Pending { .. } => {}
             other => {
                 return Err(Error::QueryError(QueryError::from_lease_decode_error(
@@ -352,9 +387,17 @@ async fn validate_locked_pending_candidates_tx(
                 )));
             }
         }
+        expected.insert(
+            row.id,
+            PendingClaim {
+                run_number: row.run_number,
+                attempt: row.attempt,
+                generation: row.claim_generation,
+            },
+        );
     }
 
-    Ok(())
+    Ok(expected)
 }
 
 #[allow(
@@ -519,11 +562,11 @@ fn malformed_head_window_limit(claim_limit: i64) -> i64 {
 
 async fn record_claim_side_effects_tx(
     tx: &mut DbTx<'_>,
-    claimed: &[ClaimedJob],
+    job_ids: &[Uuid],
+    expected: &HashMap<Uuid, PendingClaim>,
     request: &ClaimRequest<'_>,
-) -> Result<()> {
-    let job_ids = claimed.iter().map(|job| job.id).collect::<Vec<_>>();
-    on_claimed(tx, &job_ids).await?;
+) -> Result<Vec<i64>> {
+    on_claimed(tx, job_ids).await?;
 
     // Candidate selection and leasing hold these job-row locks until commit.
     // Read each row's run, attempt and stage directly, without parallel arrays
@@ -541,21 +584,30 @@ async fn record_claim_side_effects_tx(
          )
          SELECT id, run_number, attempt, $2, now(), now(), $3, NULL
          FROM job_queue
-         WHERE id = ANY($1::uuid[])",
-        &job_ids,
+         WHERE id = ANY($1::uuid[])
+         RETURNING job_id, run_number, attempt",
+        job_ids,
         request.worker_id,
         request.claim_origin.as_db_value(),
     )
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("claim jobs attempt insert", error))?;
-    if attempts.rows_affected() != job_ids.len() as u64 {
+    // The unique (job_id, run_number, attempt) constraint rules out duplicates.
+    if attempts.len() != job_ids.len()
+        || !attempts.iter().all(|row| {
+            expected.get(&row.job_id).is_some_and(|prior| {
+                prior.run_number == row.run_number
+                    && prior.attempt.checked_add(1) == Some(row.attempt)
+            })
+        })
+    {
         return Err(claim_batch_mismatch(
-            "job_attempts insert skipped a claimed job",
+            "job_attempts insert differs from selected claims",
         ));
     }
 
-    let events = sqlx::query!(
+    sqlx::query_scalar!(
         "INSERT INTO job_events (
             job_id,
             run_number,
@@ -571,21 +623,15 @@ async fn record_claim_side_effects_tx(
                 stage,
                 jsonb_build_object('worker_id', $2::text, 'lease_duration_seconds', $3::int4)
          FROM job_queue
-         WHERE id = ANY($1::uuid[])",
-        &job_ids,
+         WHERE id = ANY($1::uuid[])
+         RETURNING id",
+        job_ids,
         request.worker_id,
         request.lease_duration_seconds,
     )
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
-    .map_err(|error| Error::from_query_sqlx_with_context("claim jobs event insert", error))?;
-    if events.rows_affected() != job_ids.len() as u64 {
-        return Err(claim_batch_mismatch(
-            "job_events insert skipped a claimed job",
-        ));
-    }
-
-    Ok(())
+    .map_err(|error| Error::from_query_sqlx_with_context("claim jobs event insert", error))
 }
 
 #[allow(

@@ -344,15 +344,32 @@ async fn reaper_only_reports_the_retry_deadline_that_was_persisted() {
     )
     .await;
 
-    for body in [
-        "RETURN NULL",
-        "NEW.reap_deferred_until := statement_timestamp(); RETURN NEW",
+    for (trigger, timing, deferrability, body) in [
+        ("TRIGGER", "BEFORE", "", "RETURN NULL"),
+        (
+            "TRIGGER",
+            "BEFORE",
+            "",
+            "NEW.reap_deferred_until := statement_timestamp(); RETURN NEW",
+        ),
+        (
+            "TRIGGER",
+            "AFTER",
+            "",
+            "UPDATE job_queue SET reap_deferred_until = NULL WHERE id = NEW.id; RETURN NULL",
+        ),
+        (
+            "CONSTRAINT TRIGGER",
+            "AFTER",
+            "DEFERRABLE INITIALLY DEFERRED",
+            "UPDATE job_queue SET reap_deferred_until = NULL WHERE id = NEW.id; RETURN NULL",
+        ),
     ] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE OR REPLACE FUNCTION disrupt_retry() RETURNS trigger LANGUAGE plpgsql
              AS $$ BEGIN {body}; END $$;
-             CREATE TRIGGER disrupt_retry BEFORE UPDATE OF reap_deferred_until ON job_queue
-             FOR EACH ROW EXECUTE FUNCTION disrupt_retry()"
+             CREATE {trigger} disrupt_retry {timing} UPDATE OF reap_deferred_until ON job_queue {deferrability}
+             FOR EACH ROW WHEN (NEW.reap_deferred_until IS NOT NULL) EXECUTE FUNCTION disrupt_retry()"
         )))
         .execute(&pool)
         .await

@@ -8,14 +8,15 @@ use super::{JobAttemptNumber, JobLeaseIdentity, JobLeaseOwner, JobLeaseState, Jo
 
 /// A job returned by a claim, together with the identity of that claim.
 ///
-/// Every selected job must be returned by the lease update and receive its
-/// attempt and lease event. Each linked ENQUEUED or RUNNING workflow step
-/// must also be updated to RUNNING. If a trigger suppresses a required write, the
+/// Each selected job must persist a lease for the requested worker with the
+/// next attempt in its original run, and receive the corresponding attempt
+/// and lease event. Each linked ENQUEUED or RUNNING workflow step
+/// must also be updated to RUNNING. If a required write is missing or names a different claim, the
 /// transaction rolls back the batch, including any execution-resource
 /// reservations, and reports `job.claim_batch_mismatch`.
 ///
 /// Before returning a batch, the claim transaction verifies that the status
-/// trigger advanced each returned row’s generation by one. A mismatch rolls
+/// trigger advanced each locked job’s persisted generation by one. A mismatch rolls
 /// back the batch and reports `job.claim_generation_not_advanced`. A pending
 /// row at the maximum generation is skipped before reserving a resource or
 /// counting it toward the batch. Bounded queue-head inspection reports

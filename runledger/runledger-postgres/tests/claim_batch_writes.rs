@@ -356,3 +356,72 @@ async fn suppressed_claim_writes_roll_back_the_entire_selected_batch() {
     assert_audit(&pool, &jobs, "WORKER_PRESTART").await;
     teardown_ephemeral_pool(pool, database).await;
 }
+
+#[tokio::test]
+async fn claim_checks_the_requested_identity_and_audit_after_triggers() {
+    let (pool, database) = setup_ephemeral_pool("claim_batch_rewrites", 1).await;
+    seed_batch(&pool).await;
+    let before = durable_snapshot(&pool).await;
+    for (trigger, table, body, code) in [
+        (
+            "TRIGGER rewrite_claim BEFORE UPDATE OF status ON job_queue",
+            "job_queue",
+            "IF NEW.execution_resource_key IS NULL THEN NEW.worker_id := 'other-worker'; END IF; RETURN NEW",
+            "job.claim_batch_mismatch",
+        ),
+        (
+            "TRIGGER rewrite_claim AFTER UPDATE OF status ON job_queue",
+            "job_queue",
+            "UPDATE job_queue SET claim_generation = OLD.claim_generation WHERE id = NEW.id; RETURN NULL",
+            "job.claim_generation_not_advanced",
+        ),
+        (
+            "TRIGGER rewrite_claim BEFORE INSERT ON job_attempts",
+            "job_attempts",
+            "NEW.attempt := NEW.attempt + 1; RETURN NEW",
+            "job.claim_batch_mismatch",
+        ),
+        (
+            "TRIGGER rewrite_claim BEFORE INSERT ON job_events",
+            "job_events",
+            "SELECT id, run_number, attempt INTO NEW.job_id, NEW.run_number, NEW.attempt
+          FROM job_queue WHERE status = 'LEASED' ORDER BY id LIMIT 1; RETURN NEW",
+            "job.claim_batch_mismatch",
+        ),
+        (
+            "CONSTRAINT TRIGGER rewrite_claim AFTER INSERT ON job_events DEFERRABLE INITIALLY DEFERRED",
+            "job_events",
+            "UPDATE job_queue SET worker_id = 'other-worker' WHERE id = NEW.job_id
+          AND execution_resource_key IS NULL; RETURN NULL",
+            "job.claim_batch_mismatch",
+        ),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION rewrite_claim() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN {body}; END $$;
+             CREATE {trigger}
+             FOR EACH ROW EXECUTE FUNCTION rewrite_claim()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("install claim rewrite");
+        let failure = claim_prestart_jobs(&pool, WORKER, 30, 16).await;
+        assert!(
+            matches!(failure, Err(Error::QueryError(ref e)) if e.code() == code),
+            "{trigger}: {failure:?}"
+        );
+        assert_eq!(durable_snapshot(&pool).await, before, "{trigger}");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER rewrite_claim ON {table}"
+        )))
+        .execute(&pool)
+        .await
+        .expect("remove claim rewrite");
+    }
+    let jobs = claim_prestart_jobs(&pool, WORKER, 30, 16)
+        .await
+        .expect("claim after repair");
+    assert_eq!(jobs.len(), 16);
+    assert_audit(&pool, &jobs, "WORKER_PRESTART").await;
+    teardown_ephemeral_pool(pool, database).await;
+}

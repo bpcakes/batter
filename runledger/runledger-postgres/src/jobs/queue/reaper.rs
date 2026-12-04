@@ -242,14 +242,14 @@ async fn defer_failed_row(
     // Each deferral statement starts after lock preparation or row rollback.
     // Grant the retry interval from that point, preserving worker expiry and
     // the job schedule. The queue trigger owns updated_at (transaction time).
-    let verified = sqlx::query_scalar!(
+    let deadline = sqlx::query_scalar!(
         "UPDATE job_queue
          SET reap_deferred_until = retry.deadline
          FROM (VALUES (statement_timestamp() + ($3::bigint * interval '1 millisecond'))) AS retry(deadline)
          WHERE id = $1
            AND run_number = $2
            AND status = 'LEASED'
-         RETURNING reap_deferred_until IS NOT DISTINCT FROM retry.deadline AS \"verified!\"",
+         RETURNING retry.deadline AS \"deadline!\"",
         identity.job_id,
         identity.run_number,
         i64::from(default_retry_delay_ms),
@@ -257,19 +257,18 @@ async fn defer_failed_row(
     .fetch_optional(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("reap defer failed row", error))?;
-    if verified != Some(true) {
-        return Err(Error::QueryError(crate::QueryError::from_classified(
-            crate::QueryErrorCategory::Internal,
-            "reaper.deferral_not_persisted",
-            "The database did not persist the reaper retry deadline.",
-            format!(
-                "reap defer failed row: job_id={}, run_number={}",
-                identity.job_id, identity.run_number
-            ),
-        )));
-    }
-    outcome.record_deferred_row_error(identity, error);
+    let deadline = deadline.ok_or_else(|| deferral_not_persisted(identity.job_id))?;
+    outcome.record_deferred_row_error(identity, deadline, error);
     Ok(())
+}
+
+fn deferral_not_persisted(job_id: Uuid) -> Error {
+    Error::QueryError(crate::QueryError::from_classified(
+        crate::QueryErrorCategory::Internal,
+        "reaper.deferral_not_persisted",
+        "The database did not persist the reaper retry deadline.",
+        format!("reap defer failed row: job_id={job_id}"),
+    ))
 }
 
 async fn cleanup_reaped_lease_coordination(
@@ -314,7 +313,7 @@ async fn cleanup_expired_execution_resource_claims(pool: &DbPool, limit: i64) ->
 struct ReapExpiredLeaseBatchOutcome {
     processed: i64,
     reaped_leases: Vec<ReapedLeaseRecord>,
-    deferred_row_error_count: usize,
+    promised_retries: Vec<(ReapRowIdentity, DateTime<Utc>)>,
     deferred_row_errors: Vec<ReapExpiredLeaseDeferredError>,
 }
 
@@ -329,8 +328,13 @@ impl ReapExpiredLeaseBatchOutcome {
             .push(reaped_lease_record(row, disposition));
     }
 
-    fn record_deferred_row_error(&mut self, identity: ReapRowIdentity, error: &Error) {
-        self.deferred_row_error_count += 1;
+    fn record_deferred_row_error(
+        &mut self,
+        identity: ReapRowIdentity,
+        deadline: DateTime<Utc>,
+        error: &Error,
+    ) {
+        self.promised_retries.push((identity, deadline));
 
         if self.deferred_row_errors.len() >= MAX_DEFERRED_ROW_ERRORS {
             return;
@@ -356,7 +360,7 @@ impl ReapExpiredLeaseBatchOutcome {
         let Self {
             processed,
             reaped_leases,
-            deferred_row_error_count,
+            promised_retries,
             deferred_row_errors,
         } = self;
         let ReapExpiredLeaseCleanupOutcome {
@@ -371,7 +375,7 @@ impl ReapExpiredLeaseBatchOutcome {
                 terminal_dead_lettered: terminal_dead_lettered_from(&reaped_leases),
             },
             reaped_leases,
-            deferred_row_error_count,
+            deferred_row_error_count: promised_retries.len(),
             deferred_row_errors,
             workflow_active_claims_released,
             execution_resource_claims_released,
