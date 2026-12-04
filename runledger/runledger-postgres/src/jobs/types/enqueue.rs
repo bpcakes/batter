@@ -7,6 +7,7 @@ use serde_json::Value;
 use sqlx::types::Uuid;
 
 use super::admin::JobReadScope;
+use super::lease::JobQueueRecord;
 
 #[derive(Clone, Debug)]
 pub struct JobEnqueue<'a> {
@@ -767,38 +768,6 @@ impl JobRequeueStatePolicy {
 }
 
 #[derive(Clone, Debug)]
-pub struct JobQueueRecord {
-    pub id: Uuid,
-    pub job_type: JobTypeName,
-    pub organization_id: Option<Uuid>,
-    pub payload: Value,
-    pub status: JobStatus,
-    pub priority: i32,
-    pub run_number: i32,
-    pub attempt: i32,
-    pub max_attempts: i32,
-    pub timeout_seconds: i32,
-    pub next_run_at: DateTime<Utc>,
-    pub lease_expires_at: Option<DateTime<Utc>>,
-    pub last_heartbeat_at: Option<DateTime<Utc>>,
-    pub worker_id: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
-    pub stage: JobStage,
-    pub progress_done: Option<i64>,
-    pub progress_total: Option<i64>,
-    pub progress_pct: Option<f64>,
-    pub checkpoint: Option<Value>,
-    pub output: Option<Value>,
-    pub idempotency_key: Option<String>,
-    pub status_reason: Option<String>,
-    pub last_error_code: Option<String>,
-    pub last_error_message: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
 pub struct CompareAndRequeueJob<'a> {
     pub scope: JobScope,
     pub job_id: Uuid,
@@ -824,7 +793,7 @@ impl<'a> CompareAndRequeueJob<'a> {
         state_policy: JobRequeueStatePolicy,
         reason: &'a str,
     ) -> Result<Self, NonRequeueableJobStatusError> {
-        let expected_status = RequeueableJobStatus::try_from(observed.status)?;
+        let expected_status = RequeueableJobStatus::try_from(observed.status())?;
         let scope = observed
             .organization_id
             .map_or(JobScope::Global, JobScope::Organization);

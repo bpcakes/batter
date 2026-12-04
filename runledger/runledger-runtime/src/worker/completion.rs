@@ -194,7 +194,7 @@ async fn notify_dead_letter_after_handler_failure(
         job_id = %completion.job.id,
         job_type = %completion.job.job_type,
         run_number = completion.job.run_number,
-        attempt = completion.job.attempt,
+        attempt = completion.job.attempt(),
         max_attempts = completion.job.max_attempts,
         organization_id = ?completion.job.organization_id,
         worker_id = %completion.context.worker_id,
@@ -300,7 +300,7 @@ async fn complete_job_success_after_handler(
             {
                 warn!(
                     job_id = %completion_context.job.id,
-                    attempt = completion_context.job.attempt,
+                    attempt = completion_context.job.attempt(),
                     failure_code = failure.code,
                     failure_message = %failure.message,
                     "handler returned invalid success completion progress; marking job terminal"
@@ -588,7 +588,7 @@ fn policy_retry_delay_ms_for_failure(
 ) -> i32 {
     registry
         .retry_delay_override(job.job_type.as_borrowed(), failure.code)
-        .unwrap_or_else(|| compute_retry_delay_ms(job.attempt, job.id))
+        .unwrap_or_else(|| compute_retry_delay_ms(job.attempt(), job.id))
 }
 
 fn log_completion_success_persist_error(
@@ -599,7 +599,7 @@ fn log_completion_success_persist_error(
 ) {
     let error = WorkerError::CompleteSuccess {
         job_id: job.id,
-        attempt: job.attempt,
+        attempt: job.attempt(),
         source: error,
     };
     if lease_owner_mismatch {
@@ -639,7 +639,7 @@ fn log_completion_failure_persist_error(
 ) {
     let error = WorkerError::CompleteFailure {
         job_id: job.id,
-        attempt: job.attempt,
+        attempt: job.attempt(),
         source: error,
     };
     if lease_owner_mismatch {
@@ -674,7 +674,7 @@ fn log_failure_persist_failure(job: &jobs::JobQueueRecord, error: &WorkerError) 
 fn log_invalid_continuation(job: &jobs::JobQueueRecord, failure: &JobFailure) {
     warn!(
         job_id = %job.id,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         failure_code = failure.code,
         failure_message = %failure.message,
         "handler returned an invalid continuation; marking job terminal"
@@ -688,7 +688,7 @@ fn log_continuation_persist_error(
 ) {
     let error = WorkerError::CompleteContinuation {
         job_id: job.id,
-        attempt: job.attempt,
+        attempt: job.attempt(),
         source: error,
     };
     if lease_owner_mismatch {
@@ -703,7 +703,7 @@ fn log_continuation_persist_lease_lost(job: &jobs::JobQueueRecord, error: &Worke
         %error,
         job_id = %job.id,
         run_number = job.run_number,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         "successful handler continuation lost lease ownership before persistence"
     );
 }
@@ -713,7 +713,7 @@ fn log_continuation_persist_failure(job: &jobs::JobQueueRecord, error: &WorkerEr
         %error,
         job_id = %job.id,
         run_number = job.run_number,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         "failed to persist successful handler continuation; leaving job leased for recovery"
     );
 }
@@ -736,7 +736,7 @@ fn log_invalid_retry_timing_rewrite(
 ) {
     warn!(
         job_id = %job.id,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         original_failure_code = failure.code,
         invalid_retry_timing = ?failure.retry_timing(),
         replacement_failure_code = invalid_failure.code,
@@ -750,7 +750,7 @@ fn log_unknown_failure_disposition(job: &jobs::JobQueueRecord) {
         job_id = %job.id,
         job_type = %job.job_type,
         run_number = job.run_number,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         "postgres returned an unknown job failure completion disposition; reporting unknown observer disposition"
     );
 }

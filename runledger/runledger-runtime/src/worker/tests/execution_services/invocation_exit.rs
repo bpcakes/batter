@@ -201,7 +201,7 @@ async fn status(pool: &PgPool, job_id: uuid::Uuid) -> JobStatus {
         .await
         .expect("read job")
         .expect("job")
-        .status
+        .status()
 }
 
 /// Blocks every transition out of LEASED while the test holds the advisory gate.
@@ -291,7 +291,7 @@ async fn returned_results_panics_and_deadlines_end_the_invocation_before_the_out
             .await
             .expect("read outcome")
             .expect("job");
-        assert_eq!(saved.status, expected, "{exit:?}");
+        assert_eq!(saved.status(), expected, "{exit:?}");
         if timeout_seconds.is_some() {
             assert_eq!(
                 saved.last_error_code.as_deref(),

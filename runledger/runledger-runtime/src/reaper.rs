@@ -257,11 +257,11 @@ mod tests {
     use runledger_core::jobs::{
         JobCompletion, JobContext, JobDeadLetterInfo, JobDeadLetterReason, JobFailure, JobType,
     };
-    use runledger_postgres::jobs::ReapedLeaseDisposition;
     use runledger_postgres::jobs::test_support::{
         reaped_lease_record as postgres_reaped_lease_record,
         reaped_lease_record_with_checkpoint as postgres_reaped_lease_record_with_checkpoint,
     };
+    use runledger_postgres::jobs::{JobLeaseOwner, ReapedLeaseDisposition};
     use serde_json::{Value, json};
     use sqlx::types::Uuid;
     use tokio::sync::{Notify, watch};
@@ -512,6 +512,10 @@ mod tests {
         .expect("timed out waiting for reaped observer event count");
     }
 
+    fn test_owner(value: &'static str) -> JobLeaseOwner {
+        JobLeaseOwner::new(value).expect("valid test lease owner")
+    }
+
     fn reaped_lease_record(job_type: &'static str) -> runledger_postgres::jobs::ReapedLeaseRecord {
         postgres_reaped_lease_record(
             Uuid::now_v7(),
@@ -520,7 +524,7 @@ mod tests {
             1,
             1,
             3,
-            Some("worker-reaped-observer".to_owned()),
+            test_owner("worker-reaped-observer"),
             false,
             ReapedLeaseDisposition::ReleasedToPending,
         )
@@ -538,7 +542,7 @@ mod tests {
             1,
             1,
             1,
-            Some("worker-reaped-terminal".to_owned()),
+            test_owner("worker-reaped-terminal"),
             false,
             ReapedLeaseDisposition::DeadLetteredTerminal { payload },
         )
@@ -558,7 +562,7 @@ mod tests {
             1,
             1,
             Some(checkpoint),
-            Some("worker-reaped-terminal".to_owned()),
+            test_owner("worker-reaped-terminal"),
             false,
             ReapedLeaseDisposition::DeadLetteredTerminal { payload },
         )
@@ -578,7 +582,7 @@ mod tests {
             1,
             2,
             3,
-            Some("worker-lost-lease".to_owned()),
+            test_owner("worker-lost-lease"),
             true,
             ReapedLeaseDisposition::RetryScheduled {
                 retry_delay_ms: 1_000,

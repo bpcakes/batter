@@ -127,7 +127,7 @@ async fn awaited_progress_commits_before_return_and_continuation_resumes_checkpo
         .await
         .expect("read durable job")
         .expect("job");
-    assert_eq!(saved.status, JobStatus::Leased);
+    assert_eq!(saved.status(), JobStatus::Leased);
     assert_eq!(saved.checkpoint, Some(json!(1)));
     assert_eq!(
         (saved.progress_done, saved.progress_total),
@@ -160,7 +160,7 @@ async fn awaited_progress_commits_before_return_and_continuation_resumes_checkpo
         .await
         .expect("read result")
         .expect("job");
-    assert_eq!(done.status, JobStatus::Succeeded);
+    assert_eq!(done.status(), JobStatus::Succeeded);
     assert_eq!(done.checkpoint, Some(json!(1)));
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -204,7 +204,7 @@ async fn runtime_deadline_cancels_handler_and_dead_letter_gets_committed_checkpo
         .await
         .expect("read timed-out job")
         .expect("job");
-    assert_eq!(saved.status, JobStatus::DeadLettered);
+    assert_eq!(saved.status(), JobStatus::DeadLettered);
     assert_eq!(
         saved.last_error_code.as_deref(),
         Some("job.timeout_exceeded")
@@ -313,8 +313,8 @@ async fn progress_detects_expired_and_replaced_leases_and_aborts_even_if_error_i
             .expect("read abandoned job")
             .expect("job");
         assert_eq!(saved.checkpoint, None);
-        assert_eq!(saved.status, JobStatus::Leased);
-        assert!(saved.finished_at.is_none());
+        assert_eq!(saved.status(), JobStatus::Leased);
+        assert!(saved.finished_at().is_none());
     }
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -495,7 +495,7 @@ async fn a_handler_returning_success_or_continuation_after_the_cutoff_is_timed_o
             .await
             .expect("read")
             .expect("job");
-        assert_eq!(saved.status, JobStatus::DeadLettered);
+        assert_eq!(saved.status(), JobStatus::DeadLettered);
         assert_eq!(
             saved.run_number, 1,
             "late continuation must not schedule a run"

@@ -1,10 +1,12 @@
-use runledger_core::jobs::{JobStatus, JobType};
+use runledger_core::jobs::JobType;
 use serde_json::Value;
 use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, Result};
 
+use super::super::rows::JobLeaseStateRow;
 use super::super::transaction_settings::{cap_local_lock_timeout_tx, set_local_lock_timeout_tx};
+use super::super::types::JobLeaseState;
 
 const JOB_PAYLOAD_UUID_ARRAY_FIELD_UPDATE_LOCK_TIMEOUT: &str = "1s";
 const JOB_PAYLOAD_UUID_ARRAY_FIELD_UPDATE_LOCK_TIMEOUT_MS: i64 = 1_000;
@@ -29,13 +31,30 @@ pub enum JobPayloadUuidArrayFieldUpdateRejection {
 }
 
 #[derive(sqlx::FromRow)]
-struct JobPayloadUuidArrayFieldUpdateCandidate {
-    status: String,
-    worker_id: Option<String>,
-    lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+struct JobPayloadUuidArrayFieldUpdateCandidateRow {
+    #[sqlx(flatten)]
+    lease: JobLeaseStateRow,
     workflow_managed: bool,
     idempotency_key: Option<String>,
     enqueue_request: Option<Value>,
+}
+
+struct JobPayloadUuidArrayFieldUpdateCandidate {
+    lease: JobLeaseState,
+    workflow_managed: bool,
+    idempotency_key: Option<String>,
+    enqueue_request: Option<Value>,
+}
+
+impl JobPayloadUuidArrayFieldUpdateCandidate {
+    fn try_from_row(row: JobPayloadUuidArrayFieldUpdateCandidateRow) -> Result<Self> {
+        Ok(Self {
+            lease: row.lease.into_state()?,
+            workflow_managed: row.workflow_managed,
+            idempotency_key: row.idempotency_key,
+            enqueue_request: row.enqueue_request,
+        })
+    }
 }
 
 /// Updates one UUID-array payload field on a direct, unclaimed pending job.
@@ -118,11 +137,16 @@ async fn lock_job_payload_uuid_array_field_update_candidate_tx(
     job_type: JobType<'_>,
 ) -> Result<Option<JobPayloadUuidArrayFieldUpdateCandidate>> {
     let previous_lock_timeout = cap_job_payload_uuid_array_field_update_lock_timeout_tx(tx).await?;
-    let row = sqlx::query_as::<_, JobPayloadUuidArrayFieldUpdateCandidate>(
+    let row = sqlx::query_as::<_, JobPayloadUuidArrayFieldUpdateCandidateRow>(
         "SELECT
              status::text AS status,
-             worker_id,
+             attempt,
+             next_run_at,
              lease_expires_at,
+             last_heartbeat_at,
+             worker_id,
+             started_at,
+             finished_at,
              EXISTS (
                  SELECT 1
                  FROM workflow_steps ws
@@ -150,7 +174,8 @@ async fn lock_job_payload_uuid_array_field_update_candidate_tx(
                 "restore job payload uuid array update lock timeout",
             )
             .await?;
-            Ok(row)
+            row.map(JobPayloadUuidArrayFieldUpdateCandidate::try_from_row)
+                .transpose()
         }
         Err(error) => Err(Error::from_query_sqlx_with_context(
             "classify job payload uuid array update",
@@ -168,10 +193,7 @@ fn job_payload_uuid_array_field_update_rejection(
         Some(JobPayloadUuidArrayFieldUpdateRejection::WorkflowManaged)
     } else if row.idempotency_key.is_some() || row.enqueue_request.is_some() {
         Some(JobPayloadUuidArrayFieldUpdateRejection::IdempotentRequestSnapshot)
-    } else if row.status != JobStatus::Pending.as_db_value()
-        || row.worker_id.is_some()
-        || row.lease_expires_at.is_some()
-    {
+    } else if !matches!(row.lease, JobLeaseState::Pending { .. }) {
         Some(JobPayloadUuidArrayFieldUpdateRejection::NotPendingOrClaimed)
     } else {
         None

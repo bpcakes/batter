@@ -607,11 +607,11 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use runledger_core::jobs::{
-        JobEventType, JobStage, JobStatus, JobTypeName, StepKeyName, WorkflowRunStatus,
+        JobEventType, JobStage, JobTypeName, StepKeyName, WorkflowRunStatus,
         WorkflowStepExecutionKind, WorkflowStepStatus, WorkflowTypeName,
     };
     use runledger_postgres::jobs::{
-        JobEventRecord, JobQueueRecord, WorkflowRunDbRecord, WorkflowStepDbRecord,
+        JobEventRecord, JobLeaseState, JobQueueRecord, WorkflowRunDbRecord, WorkflowStepDbRecord,
     };
 
     use crate::data::DashboardContinuationMetrics;
@@ -633,18 +633,14 @@ mod tests {
             job_type: JobTypeName::new("jobs.test").expect("valid job type"),
             organization_id: None,
             payload,
-            status: JobStatus::Pending,
             priority: 0,
             run_number: 1,
-            attempt: 0,
             max_attempts: 3,
             timeout_seconds: 300,
-            next_run_at: now,
-            lease_expires_at: None,
-            last_heartbeat_at: None,
-            worker_id: None,
-            started_at: None,
-            finished_at: None,
+            lease: JobLeaseState::Pending {
+                next_run_at: now,
+                prior_attempt: None,
+            },
             stage: JobStage::Queued,
             progress_done: None,
             progress_total: None,

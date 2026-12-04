@@ -123,7 +123,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             worker,
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             "grants-worker",
             &JobRunningUpdate {
                 progress_done: Some(0),
@@ -132,13 +132,13 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             },
         )
         .await?;
-        jobs::heartbeat_job(worker, claim.id, claim.run_number, claim.attempt, "grants-worker", 60)
+        jobs::heartbeat_job(worker, claim.id, claim.run_number, claim.attempt(), "grants-worker", 60)
             .await?;
         jobs::update_job_ordinary_progress(
             worker,
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             "grants-worker",
             &JobOrdinaryProgressUpdate {
                 progress_done: Some(1),
@@ -151,7 +151,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             worker,
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             "grants-worker",
             Some(&JobCompletionUpdate {
                 progress_done: Some(2),
@@ -173,7 +173,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             worker,
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             "grants-worker",
             &JobContinuationUpdate {
                 delay: Duration::ZERO,
@@ -194,7 +194,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             worker,
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             "grants-worker",
             None,
         )
@@ -211,7 +211,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
                 worker,
                 claim.id,
                 claim.run_number,
-                claim.attempt,
+                claim.attempt(),
                 "grants-worker",
                 &JobFailureUpdate::new(
                     JobFailureKind::Retryable,
@@ -242,7 +242,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             claim_job(worker, ClaimKind::Prestart, released_id, 60, "grants-worker").await?;
         jobs::release_unstarted_job_claim(
             worker,
-            JobLeaseIdentity::new(claim.id, claim.run_number, claim.attempt, "grants-worker"),
+            JobLeaseIdentity::new(claim.id, claim.run_number, claim.attempt(), "grants-worker"),
             "grants.release",
             1,
         )
@@ -280,7 +280,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
             worker,
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             "grants-worker",
             None,
         )

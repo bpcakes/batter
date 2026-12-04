@@ -18,7 +18,9 @@ use tokio::time::timeout;
 
 mod support;
 
-use support::{claim_one_job, enqueue_test_job, register_test_job_definition};
+use support::{
+    claim_one_job, enqueue_test_job, register_test_job_definition, test_lease_for_status,
+};
 
 const JOB_TYPE: &str = "jobs.test.compare_and_requeue";
 const KEYED_RECOVERY_IDEMPOTENCY_KEY: &str = "keyed-enqueue-recovery";
@@ -140,9 +142,9 @@ fn spawn_keyed_recovery_transaction(
             ));
         };
         if before.organization_id.is_some()
-            || before.status != JobStatus::Canceled
+            || before.status() != JobStatus::Canceled
             || before.run_number != 1
-            || after.status != JobStatus::Pending
+            || after.status() != JobStatus::Pending
             || after.run_number != 2
         {
             return Err(format!(
@@ -169,7 +171,7 @@ async fn observed_request_preserves_exact_identity_and_rejects_nonrequeueable_st
         .expect("load pending job")
         .expect("pending job exists");
     for status in [JobStatus::Pending, JobStatus::Leased, JobStatus::Succeeded] {
-        unsupported_observation.status = status;
+        unsupported_observation.lease = test_lease_for_status(status);
         let error = CompareAndRequeueJob::from_observed_job(
             &unsupported_observation,
             JobRequeueStatePolicy::ResetProgressAndCheckpoint,
@@ -203,7 +205,7 @@ async fn observed_request_preserves_exact_identity_and_rejects_nonrequeueable_st
     assert_eq!(global_request.reason, "recover global observation");
 
     let mut dead_lettered_observation = global.clone();
-    dead_lettered_observation.status = JobStatus::DeadLettered;
+    dead_lettered_observation.lease = test_lease_for_status(JobStatus::DeadLettered);
     let dead_lettered_request = CompareAndRequeueJob::from_observed_job(
         &dead_lettered_observation,
         JobRequeueStatePolicy::PreserveProgressAndCheckpoint,
@@ -302,9 +304,9 @@ async fn pool_owned_compare_and_requeue_sets_read_committed_and_commits_job_and_
     else {
         panic!("expected requeued outcome");
     };
-    assert_eq!(before.status, JobStatus::Canceled);
+    assert_eq!(before.status(), JobStatus::Canceled);
     assert_eq!(before.run_number, 1);
-    assert_eq!(after.status, JobStatus::Pending);
+    assert_eq!(after.status(), JobStatus::Pending);
     assert_eq!(after.run_number, 2);
     assert_eq!(after.organization_id, Some(organization_id));
 
@@ -312,7 +314,7 @@ async fn pool_owned_compare_and_requeue_sets_read_committed_and_commits_job_and_
         .await
         .expect("load recovered job")
         .expect("recovered job exists");
-    assert_eq!(persisted.status, JobStatus::Pending);
+    assert_eq!(persisted.status(), JobStatus::Pending);
     assert_eq!(persisted.run_number, 2);
     assert_eq!(persisted.status_reason.as_deref(), Some("owned recovery"));
 
@@ -400,7 +402,7 @@ async fn compare_and_requeue_uses_exact_scope_expectations_and_caller_transactio
         let CompareAndRequeueJobOutcome::ExpectationMismatch { actual } = outcome else {
             panic!("expected mismatch outcome");
         };
-        assert_eq!(actual.status, JobStatus::Canceled);
+        assert_eq!(actual.status(), JobStatus::Canceled);
         assert_eq!(actual.run_number, 1);
         tx.commit().await.expect("commit mismatch transaction");
     }
@@ -432,7 +434,7 @@ async fn compare_and_requeue_uses_exact_scope_expectations_and_caller_transactio
         .await
         .expect("load rolled-back job")
         .expect("job exists");
-    assert_eq!(still_canceled.status, JobStatus::Canceled);
+    assert_eq!(still_canceled.status(), JobStatus::Canceled);
     assert_eq!(still_canceled.run_number, 1);
     assert_eq!(event_count(&pool, job_id).await, initial_event_count);
 
@@ -458,11 +460,11 @@ async fn compare_and_requeue_uses_exact_scope_expectations_and_caller_transactio
     else {
         panic!("expected requeued outcome");
     };
-    assert_eq!(before.status, JobStatus::Canceled);
+    assert_eq!(before.status(), JobStatus::Canceled);
     assert_eq!(before.run_number, 1);
-    assert_eq!(after.status, JobStatus::Pending);
+    assert_eq!(after.status(), JobStatus::Pending);
     assert_eq!(after.run_number, 2);
-    assert_eq!(after.attempt, 0);
+    assert_eq!(after.attempt(), 0);
     assert_eq!(after.organization_id, Some(organization_id));
     assert_eq!(after.status_reason.as_deref(), Some("operator recovery"));
     commit_tx.commit().await.expect("commit recovery");
@@ -544,10 +546,10 @@ async fn keyed_enqueue_composes_with_compare_and_requeue_without_lock_upgrade_de
     let canceled = cancel_job(&pool, None, seeded.job_id, Some("prepare recovery race"))
         .await
         .expect("cancel pending keyed job");
-    assert_eq!(canceled.status, JobStatus::Canceled);
+    assert_eq!(canceled.status(), JobStatus::Canceled);
     assert_eq!(canceled.run_number, 1);
     assert!(
-        canceled.lease_expires_at.is_none(),
+        canceled.quiescence_until().is_none(),
         "a pending cancellation must not retain a live lease marker"
     );
     let canceled_event = list_job_events(&pool, None, seeded.job_id, 20, None)
@@ -646,7 +648,7 @@ async fn keyed_enqueue_composes_with_compare_and_requeue_without_lock_upgrade_de
         .await
         .expect("load final keyed job")
         .expect("final keyed job exists");
-    assert_eq!(final_job.status, JobStatus::Pending);
+    assert_eq!(final_job.status(), JobStatus::Pending);
     assert_eq!(final_job.run_number, 2);
 
     let requeued_events = list_job_events(&pool, None, seeded.job_id, 20, None)
@@ -681,7 +683,7 @@ async fn live_expectation_mismatch_does_not_block_worker_heartbeat() {
     register_test_job_definition(&pool, JOB_TYPE).await;
     let job_id = enqueue_scoped_job(&pool, None, "live-mismatch").await;
     let claim = claim_one_job(&pool, "worker-live-mismatch").await;
-    let worker_id = claim.worker_id.as_deref().expect("claimed worker id");
+    let worker_id = claim.owner().expect("claimed worker id");
 
     let mut recovery_tx = pool.begin().await.expect("begin mismatch transaction");
     let outcome = compare_and_requeue_job_tx(
@@ -708,7 +710,7 @@ async fn live_expectation_mismatch_does_not_block_worker_heartbeat() {
             &pool,
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             worker_id,
             30,
         ),
@@ -772,14 +774,14 @@ async fn canceled_live_job_waits_for_its_original_lease_window_before_requeue() 
     let job_id = enqueue_scoped_job(&pool, None, "cancel-quiescence").await;
     let claim = claim_one_job(&pool, "worker-cancel-quiescence").await;
     let original_lease_expiry = claim
-        .lease_expires_at
+        .lease_expiry()
         .expect("claimed job should have a lease expiry");
     let canceled = cancel_job(&pool, None, job_id, Some("cancel live handler"))
         .await
         .expect("cancel live job");
-    assert_eq!(canceled.status, JobStatus::Canceled);
-    assert_eq!(canceled.lease_expires_at, Some(original_lease_expiry));
-    assert!(canceled.worker_id.is_none());
+    assert_eq!(canceled.status(), JobStatus::Canceled);
+    assert_eq!(canceled.quiescence_until(), Some(original_lease_expiry));
+    assert!(canceled.owner().is_none());
     let canceled_event = list_job_events(&pool, None, job_id, 20, None)
         .await
         .expect("list leased cancellation events")
@@ -822,7 +824,7 @@ async fn canceled_live_job_waits_for_its_original_lease_window_before_requeue() 
     else {
         panic!("expected cancellation quiescence outcome");
     };
-    assert_eq!(actual.status, JobStatus::Canceled);
+    assert_eq!(actual.status(), JobStatus::Canceled);
     assert_eq!(retry_after, original_lease_expiry);
     assert_job_row_is_not_locked(&pool, job_id, "cancellation quiescence no-mutation outcome")
         .await;
@@ -858,9 +860,9 @@ async fn canceled_live_job_waits_for_its_original_lease_window_before_requeue() 
     let CompareAndRequeueJobOutcome::Requeued { after, .. } = outcome else {
         panic!("expected quiesced canceled job to requeue");
     };
-    assert_eq!(after.status, JobStatus::Pending);
+    assert_eq!(after.status(), JobStatus::Pending);
     assert_eq!(after.run_number, claim.run_number + 1);
-    assert!(after.lease_expires_at.is_none());
+    assert!(after.lease_expiry().is_none());
     recovery_tx
         .commit()
         .await
@@ -934,7 +936,7 @@ async fn workflow_managed_job_is_rejected_from_the_locked_candidate() {
         .await
         .expect("reload workflow job")
         .expect("workflow job exists");
-    assert_eq!(after.status, before.status);
+    assert_eq!(after.status(), before.status());
     assert_eq!(after.run_number, before.run_number);
     assert_eq!(event_count(&pool, job_id).await, initial_event_count);
 
@@ -947,13 +949,13 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
     register_test_job_definition(&pool, JOB_TYPE).await;
     let job_id = enqueue_scoped_job(&pool, None, "dead-lettered-job").await;
     let claim = claim_one_job(&pool, "worker-dead-letter").await;
-    let worker_id = claim.worker_id.as_deref().expect("claimed worker id");
+    let worker_id = claim.owner().expect("claimed worker id");
     let checkpoint = json!({"cursor": 900});
     update_job_ordinary_progress(
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         worker_id,
         &JobOrdinaryProgressUpdate {
             progress_done: Some(900),
@@ -967,7 +969,7 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         worker_id,
         &JobFailureUpdate::new(
             JobFailureKind::Terminal,
@@ -996,8 +998,8 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
     let CompareAndRequeueJobOutcome::Requeued { before, after, .. } = outcome else {
         panic!("expected dead letter to be requeued");
     };
-    assert_eq!(before.status, JobStatus::DeadLettered);
-    assert_eq!(after.status, JobStatus::Pending);
+    assert_eq!(before.status(), JobStatus::DeadLettered);
+    assert_eq!(after.status(), JobStatus::Pending);
     assert_eq!(after.run_number, 2);
     assert_eq!(after.progress_done, Some(900));
     assert_eq!(after.progress_total, Some(1_000));
@@ -1012,11 +1014,8 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
         &pool,
         second_claim.id,
         second_claim.run_number,
-        second_claim.attempt,
-        second_claim
-            .worker_id
-            .as_deref()
-            .expect("second claimed worker id"),
+        second_claim.attempt(),
+        second_claim.owner().expect("second claimed worker id"),
         &JobFailureUpdate::new(
             JobFailureKind::Terminal,
             "job.test.dead_letter_again",

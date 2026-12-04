@@ -191,9 +191,9 @@ fn assert_failure_metadata_parity(
 
 async fn assert_terminal_lease_expiry(pool: &DbPool, job_id: Uuid, claim: &JobQueueRecord) {
     let queue = load_job(pool, job_id).await;
-    assert_eq!(queue.status, JobStatus::DeadLettered);
+    assert_eq!(queue.status(), JobStatus::DeadLettered);
     let attempt =
-        load_attempt_failure_metadata(pool, job_id, claim.run_number, claim.attempt).await;
+        load_attempt_failure_metadata(pool, job_id, claim.run_number, claim.attempt()).await;
     assert_eq!(attempt.3, None);
     let failed_event = event_payload(pool, job_id, JobEventType::Failed).await;
     assert_failure_metadata_parity(&queue, &attempt, &failed_event);
@@ -230,10 +230,13 @@ async fn assert_retryable_lease_expiry(
     next_run_at: DateTime<Utc>,
 ) {
     let queue = load_job(pool, job_id).await;
-    assert_eq!(queue.status, JobStatus::Pending);
-    assert_eq!(next_run_at, queue.next_run_at);
+    assert_eq!(queue.status(), JobStatus::Pending);
+    assert_eq!(
+        next_run_at,
+        queue.next_run_at().expect("pending next_run_at")
+    );
     let attempt =
-        load_attempt_failure_metadata(pool, job_id, claim.run_number, claim.attempt).await;
+        load_attempt_failure_metadata(pool, job_id, claim.run_number, claim.attempt()).await;
     assert_eq!(attempt.3, Some(RETRY_DELAY_MS));
     let failed_event = event_payload(pool, job_id, JobEventType::Failed).await;
     assert_failure_metadata_parity(&queue, &attempt, &failed_event);
@@ -262,13 +265,16 @@ async fn assert_retryable_lease_expiry(
         .and_then(Value::as_str)
         .and_then(|value| value.parse::<DateTime<Utc>>().ok())
         .expect("retry-scheduled event should include a PostgreSQL timestamp");
-    assert_eq!(event_next_run_at, queue.next_run_at);
+    assert_eq!(
+        event_next_run_at,
+        queue.next_run_at().expect("pending next_run_at")
+    );
 }
 
 async fn assert_prestart_lease_expiry(pool: &DbPool, job_id: Uuid, claim: &JobQueueRecord) {
     let queue = load_job(pool, job_id).await;
-    assert_eq!(queue.status, JobStatus::Pending);
-    assert_eq!(queue.attempt, 0);
+    assert_eq!(queue.status(), JobStatus::Pending);
+    assert_eq!(queue.attempt(), 0);
     assert!(queue.status_reason.is_none());
     assert!(queue.last_error_code.is_none());
     assert!(queue.last_error_message.is_none());
@@ -281,7 +287,7 @@ async fn assert_prestart_lease_expiry(pool: &DbPool, job_id: Uuid, claim: &JobQu
     )
     .bind(job_id)
     .bind(claim.run_number)
-    .bind(claim.attempt)
+    .bind(claim.attempt())
     .fetch_one(pool)
     .await
     .expect("count released prestart attempts");

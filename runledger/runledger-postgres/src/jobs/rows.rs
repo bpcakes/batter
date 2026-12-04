@@ -1,13 +1,17 @@
+mod lease;
+mod timestamp;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
 use crate::Result;
 
+pub(in crate::jobs) use self::lease::JobLeaseStateRow;
+pub(in crate::jobs) use self::timestamp::RawPgTimestamp;
 use super::row_decode::{
-    parse_job_stage, parse_job_status, parse_job_type_name, parse_step_key_name,
-    parse_workflow_run_status, parse_workflow_step_execution_kind, parse_workflow_step_status,
-    parse_workflow_type_name,
+    parse_job_stage, parse_job_type_name, parse_step_key_name, parse_workflow_run_status,
+    parse_workflow_step_execution_kind, parse_workflow_step_status, parse_workflow_type_name,
 };
 use super::types::{
     JobEnqueueIntentPromotionError, JobEnqueueIntentRecord, JobEnqueueIntentState, JobQueueRecord,
@@ -26,12 +30,12 @@ pub(in crate::jobs) struct JobQueueRow {
     pub(in crate::jobs) attempt: i32,
     pub(in crate::jobs) max_attempts: i32,
     pub(in crate::jobs) timeout_seconds: i32,
-    pub(in crate::jobs) next_run_at: DateTime<Utc>,
-    pub(in crate::jobs) lease_expires_at: Option<DateTime<Utc>>,
-    pub(in crate::jobs) last_heartbeat_at: Option<DateTime<Utc>>,
+    pub(in crate::jobs) next_run_at: RawPgTimestamp,
+    pub(in crate::jobs) lease_expires_at: Option<RawPgTimestamp>,
+    pub(in crate::jobs) last_heartbeat_at: Option<RawPgTimestamp>,
     pub(in crate::jobs) worker_id: Option<String>,
-    pub(in crate::jobs) started_at: Option<DateTime<Utc>>,
-    pub(in crate::jobs) finished_at: Option<DateTime<Utc>>,
+    pub(in crate::jobs) started_at: Option<RawPgTimestamp>,
+    pub(in crate::jobs) finished_at: Option<RawPgTimestamp>,
     pub(in crate::jobs) stage: String,
     pub(in crate::jobs) progress_done: Option<i64>,
     pub(in crate::jobs) progress_total: Option<i64>,
@@ -56,23 +60,28 @@ impl TryFrom<JobQueueRow> for JobQueueRecord {
     type Error = crate::Error;
 
     fn try_from(row: JobQueueRow) -> Result<Self> {
-        Ok(Self {
-            id: row.id,
-            job_type: parse_job_type_name(row.job_type)?,
-            organization_id: row.organization_id,
-            payload: row.payload,
-            status: parse_job_status(row.status)?,
-            priority: row.priority,
-            run_number: row.run_number,
+        let lease = JobLeaseStateRow {
+            status: row.status,
             attempt: row.attempt,
-            max_attempts: row.max_attempts,
-            timeout_seconds: row.timeout_seconds,
             next_run_at: row.next_run_at,
             lease_expires_at: row.lease_expires_at,
             last_heartbeat_at: row.last_heartbeat_at,
             worker_id: row.worker_id,
             started_at: row.started_at,
             finished_at: row.finished_at,
+        }
+        .into_state()?;
+
+        Ok(Self {
+            id: row.id,
+            job_type: parse_job_type_name(row.job_type)?,
+            organization_id: row.organization_id,
+            payload: row.payload,
+            priority: row.priority,
+            run_number: row.run_number,
+            max_attempts: row.max_attempts,
+            timeout_seconds: row.timeout_seconds,
+            lease,
             stage: parse_job_stage(row.stage)?,
             progress_done: row.progress_done,
             progress_total: row.progress_total,

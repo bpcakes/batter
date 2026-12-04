@@ -606,11 +606,14 @@ async fn promotion_creates_ordinary_job_event_metrics_and_cleanup_state() {
         .await
         .expect("load promoted job")
         .expect("promoted job exists");
-    assert_eq!(job.status, JobStatus::Pending);
+    assert_eq!(job.status(), JobStatus::Pending);
     assert_eq!(job.priority, 250);
     assert_eq!(job.max_attempts, 5);
     assert_eq!(job.timeout_seconds, 45);
-    assert_eq!(job.next_run_at, persisted_next_run_at);
+    assert_eq!(
+        job.next_run_at().expect("pending next_run_at"),
+        persisted_next_run_at
+    );
     assert_eq!(job.stage, JobStage::Scheduled);
     assert_eq!(
         sqlx::query_scalar::<_, Option<String>>(

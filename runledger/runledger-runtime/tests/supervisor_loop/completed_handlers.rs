@@ -172,9 +172,9 @@ async fn exercise(outcome: Outcome, during_shutdown: bool) {
 
 fn assert_durable_outcome(outcome: Outcome, record: &runledger_postgres::jobs::JobQueueRecord) {
     if matches!(outcome, Outcome::LeaseLost) {
-        assert_eq!(record.worker_id.as_deref(), Some("replacement-worker"));
+        assert_eq!(record.owner(), Some("replacement-worker"));
         assert_eq!(
-            record.status,
+            record.status(),
             JobStatus::Leased,
             "stale completion must remain fenced"
         );
@@ -183,7 +183,7 @@ fn assert_durable_outcome(outcome: Outcome, record: &runledger_postgres::jobs::J
             record.last_error_code.as_deref(),
             Some("job.timeout_exceeded")
         );
-        assert_eq!(record.status, JobStatus::DeadLettered);
+        assert_eq!(record.status(), JobStatus::DeadLettered);
     }
 }
 

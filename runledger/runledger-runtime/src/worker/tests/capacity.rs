@@ -296,7 +296,7 @@ async fn worker_refills_exhausted_capacity_on_job_exit_without_poll_delay() {
             .await
             .expect("load refill job")
             .expect("refill job exists");
-        assert_eq!(persisted.status, JobStatus::Succeeded);
+        assert_eq!(persisted.status(), JobStatus::Succeeded);
     }
 
     teardown_ephemeral_pool(pool, database).await;

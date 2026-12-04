@@ -141,7 +141,7 @@ async fn pending_heartbeat_keeps_polling_handler_that_owns_the_job_row_lock() {
         .await
         .expect("load job after heartbeat/progress race")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::Succeeded);
+    assert_eq!(persisted.status(), JobStatus::Succeeded);
     assert_eq!(persisted.progress_done, Some(1));
     assert_eq!(persisted.progress_total, Some(2));
 
@@ -259,7 +259,7 @@ async fn transient_heartbeat_lock_timeouts_retry_within_one_maintenance_budget()
         .await
         .expect("load job after heartbeat retry")
         .expect("job exists after heartbeat retry");
-    assert_eq!(persisted.status, JobStatus::Succeeded);
+    assert_eq!(persisted.status(), JobStatus::Succeeded);
     assert!(
         list_job_events(&pool, None, job_id, 20, None)
             .await
@@ -359,10 +359,10 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
         .await
         .expect("load job after heartbeat timeout")
         .expect("job exists after heartbeat timeout");
-    assert_eq!(abandoned.status, JobStatus::Leased);
-    assert_eq!(abandoned.attempt, 1);
+    assert_eq!(abandoned.status(), JobStatus::Leased);
+    assert_eq!(abandoned.attempt(), 1);
     assert!(
-        abandoned.lease_expires_at.expect("abandoned lease expiry") > Utc::now(),
+        abandoned.lease_expiry().expect("abandoned lease expiry") > Utc::now(),
         "handler must stop before durable lease ownership expires"
     );
 
@@ -390,8 +390,12 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
         .await
         .expect("load reaped heartbeat-timeout job")
         .expect("reaped job exists");
-    assert_eq!(recovered.status, JobStatus::Pending);
-    assert_eq!(recovered.attempt, 1, "the expired attempt remains recorded");
+    assert_eq!(recovered.status(), JobStatus::Pending);
+    assert_eq!(
+        recovered.attempt(),
+        1,
+        "the expired attempt remains recorded"
+    );
     let (attempt_finished, attempt_outcome, attempt_error_code) =
         sqlx::query_as::<_, (bool, Option<String>, Option<String>)>(
             "SELECT finished_at IS NOT NULL, outcome::text, error_code
@@ -402,7 +406,7 @@ async fn heartbeat_budget_aborts_handler_before_short_lease_expires() {
         )
         .bind(job_id)
         .bind(recovered.run_number)
-        .bind(recovered.attempt)
+        .bind(recovered.attempt())
         .fetch_one(&pool)
         .await
         .expect("load reaped attempt outcome");

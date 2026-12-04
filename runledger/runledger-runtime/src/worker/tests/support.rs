@@ -121,14 +121,14 @@ pub(super) async fn wait_for_status(
             .await
             .expect("load job")
             .expect("job exists");
-        if job.status == expected {
+        if job.status() == expected {
             return job;
         }
 
         assert!(
             Instant::now() < deadline,
             "timed out waiting for {expected:?}; last observed status was {:?}",
-            job.status
+            job.status()
         );
         sleep(Duration::from_millis(25)).await;
     }
@@ -218,7 +218,7 @@ where
     )
     .await;
 
-    let default_retry_delay_ms = compute_retry_delay_ms(claimed_job.attempt, claimed_job.id);
+    let default_retry_delay_ms = compute_retry_delay_ms(claimed_job.attempt(), claimed_job.id);
     let db_now_before = database_now(&pool).await;
     let runs = Arc::new(AtomicUsize::new(0));
     let mut registry = JobRegistry::new();
@@ -273,8 +273,8 @@ where
     .expect("fetch attempt retry delay");
 
     let observation = RetryDelayOverrideObservation {
-        status: persisted.status,
-        next_run_at: persisted.next_run_at,
+        status: persisted.status(),
+        next_run_at: persisted.next_run_at(),
         retry_event_delay_ms,
         retry_event_requested_retry_at,
         retry_event_count: retry_events.len(),

@@ -6,14 +6,15 @@ use sqlx::types::Uuid;
 use crate::{DbPool, DbTx, Error, Result};
 
 use super::super::errors::validate_positive_retry_delay;
-use super::super::row_decode::parse_job_type_name;
+use super::super::row_decode::{parse_job_stage, parse_job_type_name};
+use super::super::rows::{JobLeaseStateRow, RawPgTimestamp};
 use super::super::types::{
-    ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
-    ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult, ReapedLeaseDisposition,
-    ReapedLeaseRecord, ReapedTerminalLeaseRecord,
+    JobLeaseOwner, ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation,
+    ReapExpiredLeaseDeferredError, ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult,
+    ReapedLeaseDisposition, ReapedLeaseRecord, ReapedTerminalLeaseRecord,
 };
 use super::super::workflows::release_quiesced_workflow_active_claims_tx;
-use super::attempts::ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART;
+use super::attempts::AttemptExecution;
 use super::claim::release_expired_execution_resource_claims_tx;
 use super::failure_transition::{
     DeadLetterSnapshot, ExpiredLeaseTransition, FailureIdentity, LEASE_EXPIRED_FAILURE,
@@ -71,17 +72,22 @@ async fn reap_expired_lease_batch(
         "SELECT
             jq.id,
             jq.run_number,
+            jq.status::text AS \"status!\",
             jq.attempt,
             jq.max_attempts,
+            jq.next_run_at AS \"next_run_at: RawPgTimestamp\",
+            jq.lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            jq.last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
+            jq.started_at AS \"started_at: RawPgTimestamp\",
+            jq.finished_at AS \"finished_at: RawPgTimestamp\",
             jq.job_type,
             jq.organization_id,
             jq.payload,
             jq.checkpoint,
             jq.stage,
             jq.worker_id,
-            jq.last_heartbeat_at AS \"last_heartbeat_at?\",
             ja.claim_origin AS \"attempt_claim_origin?\",
-            ja.execution_started_persisted_at AS \"execution_started_persisted_at?\",
+            ja.execution_started_persisted_at AS \"execution_started_persisted_at?: RawPgTimestamp\",
             (
                 SELECT je.occurred_at
                 FROM job_events je
@@ -92,7 +98,7 @@ async fn reap_expired_lease_batch(
                   AND je.stage = 'running'
                 ORDER BY je.id ASC
                 LIMIT 1
-            ) AS \"legacy_execution_started_persisted_at?\"
+            ) AS \"legacy_execution_started_persisted_at?: RawPgTimestamp\"
          FROM job_queue jq
          LEFT JOIN job_attempts ja
            ON ja.job_id = jq.id
@@ -101,6 +107,7 @@ async fn reap_expired_lease_batch(
          WHERE jq.status = 'LEASED'
            AND jq.lease_expires_at IS NOT NULL
            AND jq.lease_expires_at < now()
+           AND jq.next_run_at <= now()
          ORDER BY jq.lease_expires_at ASC
          FOR UPDATE OF jq SKIP LOCKED
          LIMIT $1",
@@ -110,27 +117,54 @@ async fn reap_expired_lease_batch(
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("reap expired lease lookup", error))?;
 
-    let mut batch_rows = Vec::with_capacity(rows.len());
-    for db_row in rows {
-        let row = ReapExpiredLeaseRow {
-            job_id: db_row.id,
-            run_number: db_row.run_number,
-            attempt: db_row.attempt,
-            max_attempts: db_row.max_attempts,
-            job_type: parse_job_type_name(db_row.job_type)?,
-            organization_id: db_row.organization_id,
-            payload_snapshot: db_row.payload,
-            checkpoint_snapshot: db_row.checkpoint,
-            stage: db_row.stage,
-            worker_id: db_row.worker_id,
-            last_heartbeat_at: db_row.last_heartbeat_at,
-            attempt_claim_origin: db_row.attempt_claim_origin,
-            execution_started_persisted_at: db_row.execution_started_persisted_at,
-            legacy_execution_started_persisted_at: db_row.legacy_execution_started_persisted_at,
-        };
-        batch_rows.push(row);
-    }
-    let outcome = batch::reap_rows(&mut tx, batch_rows, default_retry_delay_ms).await?;
+    let entries = rows
+        .into_iter()
+        .map(|db_row| {
+            let identity = ReapRowIdentity {
+                job_id: db_row.id,
+                run_number: db_row.run_number,
+                attempt: db_row.attempt,
+            };
+            let decoded = (|| -> Result<ReapExpiredLeaseRow> {
+                let lease = JobLeaseStateRow {
+                    status: db_row.status,
+                    attempt: db_row.attempt,
+                    next_run_at: db_row.next_run_at,
+                    lease_expires_at: db_row.lease_expires_at,
+                    last_heartbeat_at: db_row.last_heartbeat_at,
+                    worker_id: db_row.worker_id,
+                    started_at: db_row.started_at,
+                    finished_at: db_row.finished_at,
+                }
+                .into_leased()?;
+                let stage = parse_job_stage(db_row.stage)?;
+                let attempt_execution = AttemptExecution::decode(
+                    stage,
+                    db_row.attempt_claim_origin,
+                    db_row.execution_started_persisted_at,
+                    db_row.legacy_execution_started_persisted_at,
+                    lease.heartbeat,
+                )?;
+                Ok(ReapExpiredLeaseRow {
+                    job_id: db_row.id,
+                    run_number: db_row.run_number,
+                    attempt: lease.attempt.get(),
+                    max_attempts: db_row.max_attempts,
+                    job_type: parse_job_type_name(db_row.job_type)?,
+                    organization_id: db_row.organization_id,
+                    payload_snapshot: db_row.payload,
+                    checkpoint_snapshot: db_row.checkpoint,
+                    lease_owner: lease.owner,
+                    attempt_execution,
+                })
+            })();
+            match decoded {
+                Ok(row) => ReapBatchEntry::Ready(row),
+                Err(error) => ReapBatchEntry::Malformed { identity, error },
+            }
+        })
+        .collect();
+    let outcome = batch::reap_rows(&mut tx, entries, default_retry_delay_ms).await?;
 
     tx.commit()
         .await
@@ -169,7 +203,8 @@ async fn reap_expired_lease_row_with_savepoint_tx(
                     rollback,
                 })));
             }
-            return defer_failed_row(tx, row, default_retry_delay_ms, outcome, &error).await;
+            return defer_failed_row(tx, row.identity(), default_retry_delay_ms, outcome, &error)
+                .await;
         }
     };
 
@@ -186,29 +221,33 @@ async fn reap_expired_lease_row_with_savepoint_tx(
 
 async fn defer_failed_row(
     tx: &mut DbTx<'_>,
-    row: &ReapExpiredLeaseRow,
+    identity: ReapRowIdentity,
     default_retry_delay_ms: i32,
     outcome: &mut ReapExpiredLeaseBatchOutcome,
     error: &Error,
 ) -> Result<()> {
-    log_sanitized_deferred_row_error(row, error);
-    // No workflow-step writes occur for a failed preparation. Keep the same
-    // per-row postponement and evidence as a rolled-back processing failure.
+    log_sanitized_deferred_row_error(identity, error);
+    // Defer the reaper's own retry schedule on `next_run_at` without touching
+    // `lease_expires_at`. Extending `lease_expires_at` would restore the
+    // expired worker's write authority on live-lease checks (heartbeat,
+    // progress, completion) and extend any execution resource claim. Keeping
+    // `lease_expires_at` unchanged preserves fencing while preventing malformed
+    // or lock-contended rows from starving healthy leases or cleanup.
     sqlx::query!(
         "UPDATE job_queue
-                     SET lease_expires_at = now() + ($3::bigint * interval '1 millisecond'),
-                         updated_at = now()
-                     WHERE id = $1
-                       AND run_number = $2
-                       AND status = 'LEASED'",
-        row.job_id,
-        row.run_number,
+         SET next_run_at = now() + ($3::bigint * interval '1 millisecond'),
+             updated_at = now()
+         WHERE id = $1
+           AND run_number = $2
+           AND status = 'LEASED'",
+        identity.job_id,
+        identity.run_number,
         i64::from(default_retry_delay_ms),
     )
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("reap defer failed row", error))?;
-    outcome.record_deferred_row_error(row, error);
+    outcome.record_deferred_row_error(identity, error);
     Ok(())
 }
 
@@ -269,22 +308,23 @@ impl ReapExpiredLeaseBatchOutcome {
             .push(reaped_lease_record(row, disposition));
     }
 
-    fn record_deferred_row_error(&mut self, row: &ReapExpiredLeaseRow, error: &Error) {
+    fn record_deferred_row_error(&mut self, identity: ReapRowIdentity, error: &Error) {
         self.deferred_row_error_count += 1;
 
         if self.deferred_row_errors.len() >= MAX_DEFERRED_ROW_ERRORS {
             return;
         }
 
-        let (error_code, error_message, sqlstate) = sanitized_deferred_row_error(error);
+        let sanitized = sanitized_deferred_row_error(error);
         self.deferred_row_errors
             .push(ReapExpiredLeaseDeferredError {
-                job_id: row.job_id,
-                run_number: row.run_number,
-                attempt: row.attempt,
-                error_code,
-                error_message,
-                sqlstate,
+                job_id: identity.job_id,
+                run_number: identity.run_number,
+                attempt: identity.attempt,
+                error_code: sanitized.error_code,
+                error_message: sanitized.error_message,
+                sqlstate: sanitized.sqlstate,
+                lease_decode_error: sanitized.lease_decode_error,
             });
     }
 
@@ -361,6 +401,21 @@ impl ReapExpiredLeaseCleanupOutcome {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReapRowIdentity {
+    job_id: Uuid,
+    run_number: i32,
+    attempt: i32,
+}
+
+enum ReapBatchEntry {
+    Ready(ReapExpiredLeaseRow),
+    Malformed {
+        identity: ReapRowIdentity,
+        error: Error,
+    },
+}
+
 struct ReapExpiredLeaseRow {
     job_id: Uuid,
     run_number: i32,
@@ -370,12 +425,25 @@ struct ReapExpiredLeaseRow {
     organization_id: Option<Uuid>,
     payload_snapshot: Value,
     checkpoint_snapshot: Option<Value>,
-    stage: String,
-    worker_id: Option<String>,
-    last_heartbeat_at: Option<DateTime<Utc>>,
-    attempt_claim_origin: Option<String>,
-    execution_started_persisted_at: Option<DateTime<Utc>>,
-    legacy_execution_started_persisted_at: Option<DateTime<Utc>>,
+    lease_owner: JobLeaseOwner,
+    attempt_execution: AttemptExecution,
+}
+
+impl ReapExpiredLeaseRow {
+    const fn identity(&self) -> ReapRowIdentity {
+        ReapRowIdentity {
+            job_id: self.job_id,
+            run_number: self.run_number,
+            attempt: self.attempt,
+        }
+    }
+}
+
+struct SanitizedDeferredRowError {
+    error_code: String,
+    error_message: String,
+    sqlstate: Option<String>,
+    lease_decode_error: Option<crate::JobLeaseDecodeError>,
 }
 
 const MAX_DEFERRED_ROW_ERRORS: usize = 16;
@@ -417,8 +485,10 @@ fn reaped_lease_record(
         attempt: row.attempt,
         max_attempts: row.max_attempts,
         checkpoint: row.checkpoint_snapshot.clone(),
-        worker_id: row.worker_id.clone(),
-        started_without_renewal_heartbeat: started_without_renewal_heartbeat(row),
+        worker_id: row.lease_owner.clone(),
+        started_without_renewal_heartbeat: row
+            .attempt_execution
+            .started_without_renewal_heartbeat(),
         failure: lease_expired_failure(),
         disposition,
     }
@@ -462,20 +532,20 @@ fn failure_transition_for(row: &ReapExpiredLeaseRow) -> ExpiredLeaseTransition<'
             &row.payload_snapshot,
             row.checkpoint_snapshot.as_ref(),
         ),
-        started_without_renewal_heartbeat(row),
+        row.attempt_execution.started_without_renewal_heartbeat(),
     )
 }
 
-fn log_sanitized_deferred_row_error(row: &ReapExpiredLeaseRow, error: &Error) {
+fn log_sanitized_deferred_row_error(identity: ReapRowIdentity, error: &Error) {
     match error {
         Error::RollbackFailure(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "RollbackFailure",
             "db.rollback_failed",
             "reaper row operation and rollback both failed",
         ),
         Error::CommitUnconfirmed(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "CommitUnconfirmed",
             crate::CommitUnconfirmed::CODE,
             "reaper row processing observed an unconfirmed transaction commit",
@@ -483,29 +553,30 @@ fn log_sanitized_deferred_row_error(row: &ReapExpiredLeaseRow, error: &Error) {
         Error::QueryError(query_error) => {
             let diagnostics = query_error.sanitized_diagnostics();
             tracing::warn!(
-                job_id = %row.job_id,
-                run_number = row.run_number,
-                attempt = row.attempt,
+                job_id = %identity.job_id,
+                run_number = identity.run_number,
+                attempt = identity.attempt,
                 error_code = diagnostics.code(),
                 error_sqlstate = diagnostics.sqlstate().unwrap_or(""),
                 error_constraint = diagnostics.constraint().unwrap_or(""),
+                lease_decode_error = ?query_error.lease_decode_error(),
                 "reaper deferred expired leased job after row-level query error"
             );
         }
         Error::ConfigError(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "ConfigError",
             "reaper.config_error",
             "reaper row processing failed with a configuration error",
         ),
         Error::ConnectionError(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "ConnectionError",
             "db.connection_failed",
             "reaper row processing failed with a database connection error",
         ),
         Error::MigrationError(_) => log_sanitized_deferred_row_non_query_error(
-            row,
+            identity,
             "MigrationError",
             "db.migration_failed",
             "reaper row processing failed with a database migration error",
@@ -514,15 +585,15 @@ fn log_sanitized_deferred_row_error(row: &ReapExpiredLeaseRow, error: &Error) {
 }
 
 fn log_sanitized_deferred_row_non_query_error(
-    row: &ReapExpiredLeaseRow,
+    identity: ReapRowIdentity,
     variant: &'static str,
     error_code: &'static str,
     message: &'static str,
 ) {
     tracing::warn!(
-        job_id = %row.job_id,
-        run_number = row.run_number,
-        attempt = row.attempt,
+        job_id = %identity.job_id,
+        run_number = identity.run_number,
+        attempt = identity.attempt,
         error_code,
         error_sqlstate = "",
         error_variant = variant,
@@ -531,38 +602,44 @@ fn log_sanitized_deferred_row_non_query_error(
     );
 }
 
-fn sanitized_deferred_row_error(error: &Error) -> (String, String, Option<String>) {
+fn sanitized_deferred_row_error(error: &Error) -> SanitizedDeferredRowError {
     match error {
-        Error::RollbackFailure(_) => (
-            "db.rollback_failed".to_owned(),
-            "Database operation and rollback failed.".to_owned(),
-            None,
-        ),
-        Error::CommitUnconfirmed(unconfirmed) => (
-            crate::CommitUnconfirmed::CODE.to_owned(),
-            crate::CommitUnconfirmed::CLIENT_MESSAGE.to_owned(),
-            unconfirmed.sqlstate(),
-        ),
-        Error::QueryError(query_error) => (
-            query_error.code().to_owned(),
-            query_error.client_message().to_owned(),
-            query_error.sqlstate().map(ToOwned::to_owned),
-        ),
-        Error::ConfigError(_) => (
-            "reaper.config_error".to_owned(),
-            "Reaper configuration is invalid.".to_owned(),
-            None,
-        ),
-        Error::ConnectionError(_) => (
-            "db.connection_failed".to_owned(),
-            "Database connection failed.".to_owned(),
-            None,
-        ),
-        Error::MigrationError(_) => (
-            "db.migration_failed".to_owned(),
-            "Database migration failed.".to_owned(),
-            None,
-        ),
+        Error::RollbackFailure(_) => SanitizedDeferredRowError {
+            error_code: "db.rollback_failed".to_owned(),
+            error_message: "Database operation and rollback failed.".to_owned(),
+            sqlstate: None,
+            lease_decode_error: None,
+        },
+        Error::CommitUnconfirmed(unconfirmed) => SanitizedDeferredRowError {
+            error_code: crate::CommitUnconfirmed::CODE.to_owned(),
+            error_message: crate::CommitUnconfirmed::CLIENT_MESSAGE.to_owned(),
+            sqlstate: unconfirmed.sqlstate(),
+            lease_decode_error: None,
+        },
+        Error::QueryError(query_error) => SanitizedDeferredRowError {
+            error_code: query_error.code().to_owned(),
+            error_message: query_error.client_message().to_owned(),
+            sqlstate: query_error.sqlstate().map(ToOwned::to_owned),
+            lease_decode_error: query_error.lease_decode_error(),
+        },
+        Error::ConfigError(_) => SanitizedDeferredRowError {
+            error_code: "reaper.config_error".to_owned(),
+            error_message: "Reaper configuration is invalid.".to_owned(),
+            sqlstate: None,
+            lease_decode_error: None,
+        },
+        Error::ConnectionError(_) => SanitizedDeferredRowError {
+            error_code: "db.connection_failed".to_owned(),
+            error_message: "Database connection failed.".to_owned(),
+            sqlstate: None,
+            lease_decode_error: None,
+        },
+        Error::MigrationError(_) => SanitizedDeferredRowError {
+            error_code: "db.migration_failed".to_owned(),
+            error_message: "Database migration failed.".to_owned(),
+            sqlstate: None,
+            lease_decode_error: None,
+        },
     }
 }
 
@@ -570,60 +647,38 @@ fn is_exhausted(row: &ReapExpiredLeaseRow) -> bool {
     row.attempt >= row.max_attempts
 }
 
-fn is_worker_prestart_unstarted(row: &ReapExpiredLeaseRow) -> bool {
-    row.attempt_claim_origin.as_deref() == Some(ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART)
-        && row.execution_started_persisted_at.is_none()
-}
-
-fn started_without_renewal_heartbeat(row: &ReapExpiredLeaseRow) -> bool {
-    if row.stage != runledger_core::jobs::JobStage::Running.as_db_value() {
-        return false;
-    }
-
-    // Older direct-claim workers persisted the RUNNING event but did not fill
-    // the attempt marker. The event occurred in the same transaction as the
-    // stage update, so its first timestamp is an exact rolling-deploy fallback.
-    let Some(execution_started_persisted_at) = row
-        .execution_started_persisted_at
-        .or(row.legacy_execution_started_persisted_at)
-    else {
-        return false;
-    };
-
-    row.last_heartbeat_at
-        .is_none_or(|last_heartbeat_at| last_heartbeat_at <= execution_started_persisted_at)
-}
-
 async fn reap_expired_lease_row_tx(
     tx: &mut DbTx<'_>,
     row: &ReapExpiredLeaseRow,
     default_retry_delay_ms: i32,
 ) -> Result<ReapExpiredLeaseDisposition> {
-    if is_worker_prestart_unstarted(row) {
-        // This is an optimistic read of the joined attempt row. A worker can
-        // persist RUNNING after the reaper SELECT but before this branch runs;
-        // try_release_unstarted_job_claim_tx re-checks
-        // execution_started_persisted_at IS NULL in its UPDATE and returns
-        // NotApplicable on that race, which falls through to normal reaper
-        // retry/dead-letter handling.
-        match try_release_unstarted_job_claim_tx(
-            tx,
-            UnstartedClaimIdentity {
-                job_id: row.job_id,
-                run_number: row.run_number,
-                attempt: row.attempt,
-                worker_id: row.worker_id.as_deref(),
-            },
-            "LEASE_EXPIRED_BEFORE_RUNNING_PERSISTED",
-            0,
-        )
-        .await?
-        {
-            TryReleaseUnstartedClaimResult::Released => {
-                return Ok(ReapExpiredLeaseDisposition::ReleasedToPending);
+    match row.attempt_execution {
+        AttemptExecution::PrestartUnstarted => {
+            // Re-checks `execution_started_persisted_at IS NULL` in SQL and
+            // falls through to normal reaper retry/dead-letter handling if the
+            // attempt row transitioned concurrently.
+            match try_release_unstarted_job_claim_tx(
+                tx,
+                UnstartedClaimIdentity {
+                    job_id: row.job_id,
+                    run_number: row.run_number,
+                    attempt: row.attempt,
+                    worker_id: row.lease_owner.as_str(),
+                },
+                "LEASE_EXPIRED_BEFORE_RUNNING_PERSISTED",
+                0,
+            )
+            .await?
+            {
+                TryReleaseUnstartedClaimResult::Released => {
+                    return Ok(ReapExpiredLeaseDisposition::ReleasedToPending);
+                }
+                TryReleaseUnstartedClaimResult::NotApplicable => {}
             }
-            TryReleaseUnstartedClaimResult::NotApplicable => {}
         }
+        AttemptExecution::UnstartedOrNonRunning
+        | AttemptExecution::StartedWithoutRenewalHeartbeat { .. }
+        | AttemptExecution::StartedWithRenewalHeartbeat { .. } => {}
     }
 
     let transition = failure_transition_for(row);

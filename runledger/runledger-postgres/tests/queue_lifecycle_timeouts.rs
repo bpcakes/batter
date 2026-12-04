@@ -100,8 +100,8 @@ async fn unstarted_claim_release_row_lock_wait_preserves_stricter_database_timeo
             runledger_postgres::jobs::JobLeaseIdentity::new(
                 claimed.id,
                 claimed.run_number,
-                claimed.attempt,
-                claimed.worker_id.as_deref().expect("claimed worker id"),
+                claimed.attempt(),
+                claimed.owner().expect("claimed worker id"),
             ),
             "TEST_RELEASE_LOCK_TIMEOUT",
             0,
@@ -160,8 +160,8 @@ async fn completion_row_lock_wait_uses_default_five_second_cap() {
             &completion_pool,
             claimed.id,
             claimed.run_number,
-            claimed.attempt,
-            claimed.worker_id.as_deref().expect("claimed worker id"),
+            claimed.attempt(),
+            claimed.owner().expect("claimed worker id"),
             None,
         ),
     )
@@ -219,7 +219,7 @@ async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
         .await
         .expect("set strict completion lock timeout");
 
-    let success_worker_id = success.worker_id.as_deref().expect("success worker id");
+    let success_worker_id = success.owner().expect("success worker id");
     let success_blocker = lock_job_row(&pool, success.id).await;
     let success_error = timeout(
         Duration::from_secs(2),
@@ -227,7 +227,7 @@ async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
             &completion_pool,
             success.id,
             success.run_number,
-            success.attempt,
+            success.attempt(),
             success_worker_id,
             None,
         ),
@@ -241,7 +241,7 @@ async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
         .await
         .expect("release success blocker");
 
-    let failure_worker_id = failure.worker_id.as_deref().expect("failure worker id");
+    let failure_worker_id = failure.owner().expect("failure worker id");
     let failure_blocker = lock_job_row(&pool, failure.id).await;
     let failure_update = JobFailureUpdate::new(
         JobFailureKind::Retryable,
@@ -255,7 +255,7 @@ async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
             &completion_pool,
             failure.id,
             failure.run_number,
-            failure.attempt,
+            failure.attempt(),
             failure_worker_id,
             &failure_update,
         ),
@@ -269,10 +269,7 @@ async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
         .await
         .expect("release failure blocker");
 
-    let continuation_worker_id = continuation
-        .worker_id
-        .as_deref()
-        .expect("continuation worker id");
+    let continuation_worker_id = continuation.owner().expect("continuation worker id");
     let continuation_blocker = lock_job_row(&pool, continuation.id).await;
     let continuation_error = timeout(
         Duration::from_secs(2),
@@ -280,7 +277,7 @@ async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
             &completion_pool,
             continuation.id,
             continuation.run_number,
-            continuation.attempt,
+            continuation.attempt(),
             continuation_worker_id,
             &JobContinuationUpdate {
                 delay: Duration::ZERO,
@@ -376,8 +373,8 @@ async fn completion_restores_caller_timeouts_after_job_row_acquisition() {
         &completion_pool,
         success.id,
         success.run_number,
-        success.attempt,
-        success.worker_id.as_deref().expect("success worker id"),
+        success.attempt(),
+        success.owner().expect("success worker id"),
         None,
     )
     .await
@@ -393,8 +390,8 @@ async fn completion_restores_caller_timeouts_after_job_row_acquisition() {
         &completion_pool,
         failure.id,
         failure.run_number,
-        failure.attempt,
-        failure.worker_id.as_deref().expect("failure worker id"),
+        failure.attempt(),
+        failure.owner().expect("failure worker id"),
         &failure_update,
     )
     .await
@@ -404,11 +401,8 @@ async fn completion_restores_caller_timeouts_after_job_row_acquisition() {
         &completion_pool,
         continuation.id,
         continuation.run_number,
-        continuation.attempt,
-        continuation
-            .worker_id
-            .as_deref()
-            .expect("continuation worker id"),
+        continuation.attempt(),
+        continuation.owner().expect("continuation worker id"),
         &JobContinuationUpdate {
             delay: Duration::ZERO,
             progress_done: None,

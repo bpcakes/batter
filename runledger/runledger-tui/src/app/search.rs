@@ -48,9 +48,9 @@ impl App {
                 vec![
                     job.id.to_string(),
                     job.job_type.as_str().to_owned(),
-                    job_status_label(job.status).to_owned(),
+                    job_status_label(job.status()).to_owned(),
                     job.stage.as_db_value().to_owned(),
-                    job.worker_id.as_deref().unwrap_or("").to_owned(),
+                    job.owner().unwrap_or("").to_owned(),
                 ]
             })
         })

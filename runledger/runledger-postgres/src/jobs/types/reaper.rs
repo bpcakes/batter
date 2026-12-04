@@ -3,6 +3,10 @@ use runledger_core::jobs::{JobFailure, JobTypeName};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
+use crate::JobLeaseDecodeError;
+
+use super::JobLeaseOwner;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReapedTerminalLeaseRecord {
     pub job_id: Uuid,
@@ -26,6 +30,24 @@ pub enum ReapedLeaseDisposition {
     },
 }
 
+/// Record describing one expired `LEASED` job processed by the reaper.
+///
+/// Migration: `ReapedLeaseRecord::worker_id` previously had type
+/// `Option<String>` (defaulting missing owners to `"unknown-worker"` in the
+/// runtime). Every `LEASED` row now decodes a validated non-blank
+/// [`JobLeaseOwner`] via [`crate::jobs::JobLeaseState::Leased`] (or fails with
+/// [`crate::JobLeaseDecodeError`]), and `worker_id` preserves that validated
+/// type instead of downgrading to a mutable `String`. Use
+/// `record.worker_id.as_str()` or `record.worker_id.to_string()` where a string
+/// is needed.
+///
+/// ```compile_fail,E0599
+/// use runledger_postgres::jobs::ReapedLeaseRecord;
+///
+/// fn clear_owner(record: &mut ReapedLeaseRecord) {
+///     record.worker_id.clear();
+/// }
+/// ```
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ReapedLeaseRecord {
@@ -37,7 +59,8 @@ pub struct ReapedLeaseRecord {
     pub max_attempts: i32,
     /// Checkpoint committed on the leased run before it was reaped.
     pub checkpoint: Option<Value>,
-    pub worker_id: Option<String>,
+    /// Validated non-blank worker identifier that owned the expired lease.
+    pub worker_id: JobLeaseOwner,
     pub started_without_renewal_heartbeat: bool,
     pub failure: JobFailure,
     pub disposition: ReapedLeaseDisposition,
@@ -52,6 +75,9 @@ pub struct ReapExpiredLeaseDeferredError {
     pub error_code: String,
     pub error_message: String,
     pub sqlstate: Option<String>,
+    /// Typed lease or attempt decode error retained when deferral was caused
+    /// by a malformed persisted `job_queue` or `job_attempts` row.
+    pub lease_decode_error: Option<JobLeaseDecodeError>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

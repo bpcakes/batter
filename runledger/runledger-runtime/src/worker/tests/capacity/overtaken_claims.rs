@@ -102,9 +102,9 @@ async fn stop_overtaking_an_in_flight_claim_releases_unstarted_jobs() {
             .await
             .expect("load released job")
             .expect("released job exists");
-        assert_eq!(job.status, JobStatus::Pending);
-        assert_eq!(job.attempt, 0, "release restores the attempt budget");
-        assert!(job.worker_id.is_none());
+        assert_eq!(job.status(), JobStatus::Pending);
+        assert_eq!(job.attempt(), 0, "release restores the attempt budget");
+        assert!(job.owner().is_none());
     }
     let attempts = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM job_attempts")
         .fetch_one(&pool)
@@ -157,7 +157,7 @@ async fn failed_overtaken_claim_release_does_not_stop_later_releases_or_drain() 
             .await
             .expect("load overtaken job")
             .expect("overtaken job exists");
-        match job.status {
+        match job.status() {
             JobStatus::Leased => left_leased.push(job),
             JobStatus::Pending => released.push(job),
             other => panic!("overtaken job reached {other:?} without starting"),
@@ -169,9 +169,9 @@ async fn failed_overtaken_claim_release_does_not_stop_later_releases_or_drain() 
         "the failed release must not stop the releases after it"
     );
     let failed = &left_leased[0];
-    assert_eq!(failed.attempt, 1);
-    assert_eq!(failed.worker_id.as_deref(), Some("worker-capacity-test"));
-    assert!(released.iter().all(|job| job.attempt == 0));
+    assert_eq!(failed.attempt(), 1);
+    assert_eq!(failed.owner(), Some("worker-capacity-test"));
+    assert!(released.iter().all(|job| job.attempt() == 0));
     assert_eq!(
         count_stopped_before_start_requeues(&pool).await,
         JOBS as i64 - 1
@@ -196,14 +196,14 @@ async fn assert_release_misses_are_classified_apart_from_failures(
     let requeued = release(released, 1, "worker-capacity-test")
         .await
         .expect_err("a requeued attempt no longer holds its lease");
-    let reassigned = release(failed, failed.attempt, "worker-other")
+    let reassigned = release(failed, failed.attempt(), "worker-other")
         .await
         .expect_err("another worker's lease is not releasable");
     sqlx::query("SELECT setval('overtaken_release_attempts', 1, false)")
         .execute(pool)
         .await
         .expect("rearm release failure");
-    let injected = release(failed, failed.attempt, "worker-capacity-test")
+    let injected = release(failed, failed.attempt(), "worker-capacity-test")
         .await
         .expect_err("the rearmed release fails");
 

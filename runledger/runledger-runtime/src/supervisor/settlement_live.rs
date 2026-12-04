@@ -132,6 +132,6 @@ async fn native_report_retains_terminal_callback_after_aborted_worker() {
         .await
         .expect("read durable outcome")
         .expect("job exists");
-    assert_eq!(stored.status, JobStatus::Succeeded);
+    assert_eq!(stored.status(), JobStatus::Succeeded);
     teardown_ephemeral_pool(pool, database).await;
 }

@@ -180,8 +180,8 @@ async fn database_rejects_a_resource_lease_without_its_durable_claim() {
         .await
         .expect("load fenced resource job")
         .expect("resource job exists");
-    assert_eq!(job.status, JobStatus::Pending);
-    assert_eq!(job.attempt, 0);
+    assert_eq!(job.status(), JobStatus::Pending);
+    assert_eq!(job.attempt(), 0);
 
     let claim = claim_jobs(&pool, "current-worker", 30, 1)
         .await
@@ -224,8 +224,8 @@ async fn one_of_one_hundred_concurrent_claimers_owns_the_resource() {
         &pool,
         owner.id,
         owner.run_number,
-        owner.attempt,
-        owner.worker_id.as_deref().expect("worker id"),
+        owner.attempt(),
+        owner.owner().expect("worker id"),
         60,
     )
     .await
@@ -249,9 +249,9 @@ async fn one_of_one_hundred_concurrent_claimers_owns_the_resource() {
         (
             owner.id,
             owner.run_number,
-            owner.attempt,
-            owner.worker_id.clone().expect("worker id"),
-            extended.lease_expires_at.expect("extended lease")
+            owner.attempt(),
+            owner.owner().map(str::to_owned).expect("worker id"),
+            extended.lease_expiry().expect("extended lease")
         )
     );
 
@@ -290,8 +290,8 @@ async fn one_of_one_hundred_concurrent_claimers_owns_the_resource() {
         &pool,
         owner.id,
         owner.run_number,
-        owner.attempt,
-        owner.worker_id.as_deref().expect("owner worker"),
+        owner.attempt(),
+        owner.owner().expect("owner worker"),
         Some(&JobCompletionUpdate {
             progress_done: None,
             progress_total: None,
@@ -502,8 +502,8 @@ async fn identical_resource_keys_coordinate_globally_across_organizations() {
         &pool,
         first.id,
         first.run_number,
-        first.attempt,
-        first.worker_id.as_deref().expect("worker id"),
+        first.attempt(),
+        first.owner().expect("worker id"),
         None,
     )
     .await
@@ -661,8 +661,8 @@ async fn every_non_cancellation_lease_exit_releases_the_exact_resource_owner() {
         JobLeaseIdentity::new(
             released.id,
             released.run_number,
-            released.attempt,
-            released.worker_id.as_deref().expect("worker"),
+            released.attempt(),
+            released.owner().expect("worker"),
         ),
         "worker shutdown",
         1,
@@ -680,8 +680,8 @@ async fn every_non_cancellation_lease_exit_releases_the_exact_resource_owner() {
         &pool,
         continued.id,
         continued.run_number,
-        continued.attempt,
-        continued.worker_id.as_deref().expect("worker"),
+        continued.attempt(),
+        continued.owner().expect("worker"),
         &JobContinuationUpdate {
             delay: Duration::ZERO,
             progress_done: None,
@@ -702,8 +702,8 @@ async fn every_non_cancellation_lease_exit_releases_the_exact_resource_owner() {
         &pool,
         failed.id,
         failed.run_number,
-        failed.attempt,
-        failed.worker_id.as_deref().expect("worker"),
+        failed.attempt(),
+        failed.owner().expect("worker"),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "provider.retryable",
@@ -732,7 +732,7 @@ async fn every_non_cancellation_lease_exit_releases_the_exact_resource_owner() {
     )
     .bind(reaped.id)
     .bind(reaped.run_number)
-    .bind(reaped.attempt)
+    .bind(reaped.attempt())
     .execute(&pool)
     .await
     .expect("mark execution started");
@@ -766,7 +766,7 @@ async fn live_cancellation_holds_resource_until_the_lease_is_quiescent() {
     let canceled = cancel_job(&pool, None, claim.id, Some("operator cancellation"))
         .await
         .expect("cancel live job");
-    assert_eq!(canceled.status, JobStatus::Canceled);
+    assert_eq!(canceled.status(), JobStatus::Canceled);
     assert_eq!(claim_count(&pool).await, 1);
     let release_after = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
         "SELECT release_after
@@ -777,7 +777,7 @@ async fn live_cancellation_holds_resource_until_the_lease_is_quiescent() {
     .fetch_one(&pool)
     .await
     .expect("load delayed release");
-    assert_eq!(release_after, claim.lease_expires_at);
+    assert_eq!(release_after, claim.lease_expiry());
 
     let _ = enqueue_resource_job(&pool, 2).await;
     assert!(
@@ -814,7 +814,7 @@ async fn live_cancellation_holds_resource_until_the_lease_is_quiescent() {
         .await
         .expect("load canceled job")
         .expect("canceled job exists");
-    assert_eq!(pending.status, JobStatus::Canceled);
+    assert_eq!(pending.status(), JobStatus::Canceled);
 
     teardown_ephemeral_pool(pool, database).await;
 }

@@ -18,11 +18,8 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
         &pool,
         heartbeat_claim.id,
         heartbeat_claim.run_number,
-        heartbeat_claim.attempt,
-        heartbeat_claim
-            .worker_id
-            .as_deref()
-            .expect("claimed job has worker id"),
+        heartbeat_claim.attempt(),
+        heartbeat_claim.owner().expect("claimed job has worker id"),
         30,
     )
     .await
@@ -45,11 +42,8 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
         &pool,
         progress_claim.id,
         progress_claim.run_number,
-        progress_claim.attempt,
-        progress_claim
-            .worker_id
-            .as_deref()
-            .expect("claimed job has worker id"),
+        progress_claim.attempt(),
+        progress_claim.owner().expect("claimed job has worker id"),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -76,11 +70,8 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
         &pool,
         success_claim.id,
         success_claim.run_number,
-        success_claim.attempt,
-        success_claim
-            .worker_id
-            .as_deref()
-            .expect("claimed job has worker id"),
+        success_claim.attempt(),
+        success_claim.owner().expect("claimed job has worker id"),
         None,
     )
     .await
@@ -103,11 +94,8 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
         &pool,
         failure_claim.id,
         failure_claim.run_number,
-        failure_claim.attempt,
-        failure_claim
-            .worker_id
-            .as_deref()
-            .expect("claimed job has worker id"),
+        failure_claim.attempt(),
+        failure_claim.owner().expect("claimed job has worker id"),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "job.test.expired_failure",
@@ -133,7 +121,7 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
             .await
             .expect("load job")
             .expect("job exists");
-        assert_eq!(job.status, JobStatus::Leased);
+        assert_eq!(job.status(), JobStatus::Leased);
     }
 
     teardown_ephemeral_pool(pool, database).await;
@@ -151,7 +139,10 @@ async fn heartbeat_rejects_lease_that_expires_while_waiting_for_job_lock() {
         "worker-heartbeat-clock-expiry",
     )
     .await;
-    let worker_id = claim.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = claim
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job has worker id");
 
     sqlx::query(
         "UPDATE job_queue
@@ -176,7 +167,7 @@ async fn heartbeat_rejects_lease_that_expires_while_waiting_for_job_lock() {
             &heartbeat_pool,
             claim.id,
             claim.run_number,
-            claim.attempt,
+            claim.attempt(),
             &worker_id,
             30,
         )
@@ -219,11 +210,8 @@ async fn successful_completion_persists_completion_update() {
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim
-            .worker_id
-            .as_deref()
-            .expect("claimed job has worker id"),
+        claim.attempt(),
+        claim.owner().expect("claimed job has worker id"),
         Some(&JobCompletionUpdate {
             progress_done: Some(2),
             progress_total: Some(3),
@@ -238,7 +226,7 @@ async fn successful_completion_persists_completion_update() {
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(job.status, JobStatus::Succeeded);
+    assert_eq!(job.status(), JobStatus::Succeeded);
     assert_eq!(job.stage, runledger_core::jobs::JobStage::Completed);
     assert_eq!(job.progress_done, Some(2));
     assert_eq!(job.progress_total, Some(3));
@@ -262,7 +250,10 @@ async fn standalone_success_completion_allows_non_read_committed_session() {
         "worker-standalone-repeatable-read",
     )
     .await;
-    let worker_id = claim.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = claim
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job has worker id");
 
     sqlx::query("SET default_transaction_isolation = 'repeatable read'")
         .execute(&pool)
@@ -272,7 +263,7 @@ async fn standalone_success_completion_allows_non_read_committed_session() {
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
+        claim.attempt(),
         &worker_id,
         None,
     )
@@ -287,7 +278,7 @@ async fn standalone_success_completion_allows_non_read_committed_session() {
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(job.status, JobStatus::Succeeded);
+    assert_eq!(job.status(), JobStatus::Succeeded);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -331,14 +322,14 @@ async fn process_claimed_job_terminally_fails_invalid_continuation_delay_without
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
     assert_eq!(persisted.status_reason.as_deref(), Some("TERMINAL"));
     assert_eq!(
         persisted.last_error_code.as_deref(),
         Some("job.invalid_continuation_delay")
     );
-    assert!(persisted.worker_id.is_none());
-    assert!(persisted.lease_expires_at.is_none());
+    assert!(persisted.owner().is_none());
+    assert!(persisted.lease_expiry().is_none());
 
     let events = list_job_events(&pool, None, job_id, 50, None)
         .await
@@ -418,14 +409,14 @@ async fn handler_validation_terminally_fails_invalid_success_progress_without_re
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
     assert_eq!(persisted.status_reason.as_deref(), Some("TERMINAL"));
     assert_eq!(
         persisted.last_error_code.as_deref(),
         Some("job.invalid_completion_progress")
     );
-    assert!(persisted.worker_id.is_none());
-    assert!(persisted.lease_expires_at.is_none());
+    assert!(persisted.owner().is_none());
+    assert!(persisted.lease_expiry().is_none());
 
     let events = list_job_events(&pool, None, job_id, 50, None)
         .await
@@ -478,16 +469,13 @@ async fn handler_validation_terminally_fails_progress_exceeding_stored_total_wit
     )
     .await;
 
-    let worker_id = claimed_job
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
+    let worker_id = claimed_job.owner().expect("claimed job has worker id");
     update_job_ordinary_progress(
         &pool,
         claimed_job.id,
         claimed_job.run_number,
-        claimed_job.attempt,
-        &worker_id,
+        claimed_job.attempt(),
+        worker_id,
         &JobOrdinaryProgressUpdate {
             progress_done: Some(5),
             progress_total: Some(10),
@@ -522,13 +510,13 @@ async fn handler_validation_terminally_fails_progress_exceeding_stored_total_wit
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
     assert_eq!(
         persisted.last_error_code.as_deref(),
         Some("job.invalid_completion_progress")
     );
-    assert!(persisted.worker_id.is_none());
-    assert!(persisted.lease_expires_at.is_none());
+    assert!(persisted.owner().is_none());
+    assert!(persisted.lease_expiry().is_none());
 
     let events = list_job_events(&pool, None, job_id, 50, None)
         .await
@@ -570,16 +558,13 @@ async fn handler_validation_reports_the_continuation_path() {
         "worker-stale-partial-continuation-progress",
     )
     .await;
-    let worker_id = claimed_job
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
+    let worker_id = claimed_job.owner().expect("claimed job has worker id");
     update_job_ordinary_progress(
         &pool,
         claimed_job.id,
         claimed_job.run_number,
-        claimed_job.attempt,
-        &worker_id,
+        claimed_job.attempt(),
+        worker_id,
         &JobOrdinaryProgressUpdate {
             progress_done: Some(5),
             progress_total: Some(10),
@@ -617,7 +602,7 @@ async fn handler_validation_reports_the_continuation_path() {
         .await
         .expect("load stale continuation progress job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::DeadLettered);
+    assert_eq!(persisted.status(), JobStatus::DeadLettered);
     assert!(
         list_job_events(&pool, None, job_id, 20, None)
             .await
@@ -694,8 +679,8 @@ async fn process_claimed_job_aborts_before_handler_when_lease_owner_changes_pre_
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::Leased);
-    assert_eq!(persisted.worker_id.as_deref(), Some("worker-2"));
+    assert_eq!(persisted.status(), JobStatus::Leased);
+    assert_eq!(persisted.owner(), Some("worker-2"));
 
     teardown_ephemeral_pool(pool, database).await;
 }

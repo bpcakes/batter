@@ -13,7 +13,7 @@ async fn competing_partial_progress_updates_validate_against_the_locked_row() {
     let id =
         support::enqueue_test_job(&pool, "jobs.test.progress_validation", None, &json!({})).await;
     let job = support::claim_one_job(&pool, "progress-worker").await;
-    let identity = JobLeaseIdentity::new(id, job.run_number, job.attempt, "progress-worker");
+    let identity = JobLeaseIdentity::new(id, job.run_number, job.attempt(), "progress-worker");
     update_job_ordinary_progress_for_lease(
         &pool,
         identity,
@@ -120,7 +120,12 @@ async fn progress_cannot_write_after_its_lease_expires_while_waiting_for_the_row
     let writer = tokio::spawn(async move {
         update_job_ordinary_progress_for_lease(
             &writer_pool,
-            JobLeaseIdentity::new(id, job.run_number, job.attempt, "expiring-progress-worker"),
+            JobLeaseIdentity::new(
+                id,
+                job.run_number,
+                job.attempt(),
+                "expiring-progress-worker",
+            ),
             &JobOrdinaryProgressUpdate {
                 progress_done: Some(1),
                 progress_total: Some(2),

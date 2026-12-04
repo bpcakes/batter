@@ -16,7 +16,7 @@ async fn assert_pending(pool: &DbPool, organization_id: Uuid, job_id: Uuid) {
         .await
         .expect("load tenant job")
         .expect("tenant job exists");
-    assert_eq!(job.status, JobStatus::Pending);
+    assert_eq!(job.status(), JobStatus::Pending);
 }
 
 fn assert_error_code(error: Error, expected: &str) {
@@ -57,7 +57,7 @@ async fn cancellation_scope_distinguishes_exact_tenants_from_admin() {
     .await
     .expect("admin scope cancels a tenant job");
     assert_eq!(admin_canceled.organization_id, Some(organization_id));
-    assert_eq!(admin_canceled.status, JobStatus::Canceled);
+    assert_eq!(admin_canceled.status(), JobStatus::Canceled);
 
     let exact_job_id = enqueue_test_job(&pool, JOB_TYPE, Some(organization_id), &payload).await;
     let exact_global_error = cancel_job_with_scope(
@@ -80,7 +80,7 @@ async fn cancellation_scope_distinguishes_exact_tenants_from_admin() {
     .await
     .expect("correct tenant scope cancels its job");
     assert_eq!(exact_canceled.organization_id, Some(organization_id));
-    assert_eq!(exact_canceled.status, JobStatus::Canceled);
+    assert_eq!(exact_canceled.status(), JobStatus::Canceled);
 
     let wrong_tenant_job_id =
         enqueue_test_job(&pool, JOB_TYPE, Some(organization_id), &payload).await;
@@ -105,7 +105,7 @@ async fn cancellation_scope_distinguishes_exact_tenants_from_admin() {
     .await
     .expect("exact global scope cancels a global job");
     assert_eq!(global_canceled.organization_id, None);
-    assert_eq!(global_canceled.status, JobStatus::Canceled);
+    assert_eq!(global_canceled.status(), JobStatus::Canceled);
 
     teardown_ephemeral_pool(pool, database).await;
 }

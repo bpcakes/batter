@@ -238,7 +238,7 @@ async fn worker_promotes_registered_intents_and_leaves_unregistered_types_pendin
     .await
     .expect("load promoted job")
     .expect("promoted job exists");
-    assert_eq!(job.status, JobStatus::Succeeded);
+    assert_eq!(job.status(), JobStatus::Succeeded);
 
     let unregistered = inspect_intent(&pool, None, unregistered_intent.intent_id)
         .await
@@ -434,7 +434,7 @@ async fn contended_intent_promotion_does_not_delay_existing_job_claims() {
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(job.status, JobStatus::Succeeded);
+    assert_eq!(job.status(), JobStatus::Succeeded);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -650,7 +650,7 @@ async fn intent_promoter_runs_while_worker_is_saturated_and_shutdown_interrupts_
         .await
         .expect("load job queued while saturated")
         .expect("job queued while saturated exists")
-        .status,
+        .status(),
         JobStatus::Pending,
         "the ordinary queue, not execution permits, provides promotion backpressure"
     );
@@ -680,7 +680,7 @@ async fn intent_promoter_runs_while_worker_is_saturated_and_shutdown_interrupts_
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::Succeeded);
+    assert_eq!(persisted.status(), JobStatus::Succeeded);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -775,7 +775,7 @@ async fn worker_shutdown_delivers_terminal_success_when_running_observer_hangs()
             .await
             .expect("load job")
             .expect("job exists");
-        if persisted.status == JobStatus::Succeeded {
+        if persisted.status() == JobStatus::Succeeded {
             break;
         }
         assert!(
@@ -805,7 +805,7 @@ async fn worker_shutdown_delivers_terminal_success_when_running_observer_hangs()
         .await
         .expect("load job after shutdown")
         .expect("job exists");
-    assert_eq!(persisted.status, JobStatus::Succeeded);
+    assert_eq!(persisted.status(), JobStatus::Succeeded);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(running_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -940,13 +940,13 @@ async fn worker_fills_but_does_not_exceed_exact_capacity_without_poll_delay() {
             .await
             .expect("load job")
             .expect("job exists");
-        assert_eq!(persisted.status, JobStatus::Succeeded);
+        assert_eq!(persisted.status(), JobStatus::Succeeded);
     }
     let third = get_job_by_id(&pool, None, third_job_id)
         .await
         .expect("load third job")
         .expect("third job exists");
-    assert_eq!(third.status, JobStatus::Pending);
+    assert_eq!(third.status(), JobStatus::Pending);
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -1065,13 +1065,13 @@ async fn worker_does_not_starve_other_jobs_when_running_progress_persist_keeps_f
         .await
         .expect("load poison job")
         .expect("poison job exists");
-    assert_eq!(poison.status, JobStatus::Pending);
+    assert_eq!(poison.status(), JobStatus::Pending);
 
     let healthy = get_job_by_id(&pool, None, healthy_job_id)
         .await
         .expect("load healthy job")
         .expect("healthy job exists");
-    assert_eq!(healthy.status, JobStatus::Succeeded);
+    assert_eq!(healthy.status(), JobStatus::Succeeded);
 
     teardown_ephemeral_pool(pool, database).await;
 }

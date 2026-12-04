@@ -2,6 +2,7 @@ mod metrics;
 mod payload;
 mod read;
 mod recovery;
+mod requeue_candidate;
 mod summary;
 
 pub use metrics::{

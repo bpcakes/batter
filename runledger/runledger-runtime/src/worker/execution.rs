@@ -60,15 +60,17 @@ impl ClaimedJobExecution {
         observers: JobLifecycleObservers,
         terminal_observer_tasks: TerminalObserverTasks,
     ) -> Option<Self> {
-        let Some(worker_id) = job.worker_id.clone() else {
+        let jobs::JobLeaseState::Leased { owner, .. } = &job.lease else {
             warn!(
                 job_id = %job.id,
                 run_number = job.run_number,
-                attempt = job.attempt,
-                "rejecting claimed job without a lease owner; leaving claim for reaper recovery"
+                attempt = job.attempt(),
+                status = job.status().as_db_value(),
+                "rejecting job passed to worker execution without an active lease"
             );
             return None;
         };
+        let worker_id = owner.as_str().to_owned();
 
         Some(Self {
             pool,
@@ -89,7 +91,7 @@ impl ClaimedJobExecution {
             job_id = %self.job.id,
             job_type = %self.job.job_type,
             run_number = self.job.run_number,
-            attempt = self.job.attempt,
+            attempt = self.job.attempt(),
             organization_id = ?self.job.organization_id,
             worker_id = %self.worker_id,
         );
@@ -154,7 +156,7 @@ impl ClaimedJobExecution {
 
             info!(
                 job_id = %self.job.id,
-                attempt = self.job.attempt,
+                attempt = self.job.attempt(),
                 run_number = self.job.run_number,
                 elapsed_ms = start.elapsed().as_millis(),
                 "job processed"
@@ -168,7 +170,7 @@ impl ClaimedJobExecution {
         JobContext {
             job_id: self.job.id,
             run_number: self.job.run_number,
-            attempt: self.job.attempt,
+            attempt: self.job.attempt(),
             organization_id: self.job.organization_id,
             worker_id: self.worker_id.clone(),
             checkpoint: self.job.checkpoint.clone(),
@@ -181,7 +183,7 @@ impl ClaimedJobExecution {
             job_type: self.job.job_type.clone(),
             organization_id: self.job.organization_id,
             run_number: self.job.run_number,
-            attempt: self.job.attempt,
+            attempt: self.job.attempt(),
             max_attempts: self.job.max_attempts,
             worker_id: self.worker_id.to_owned(),
         }
@@ -191,7 +193,7 @@ impl ClaimedJobExecution {
         JobLeaseIdentity::new(
             self.job.id,
             self.job.run_number,
-            self.job.attempt,
+            self.job.attempt(),
             &self.worker_id,
         )
     }
@@ -212,7 +214,7 @@ impl ClaimedJobExecution {
     fn log_lease_maintenance_abort(&self, failure: &JobFailure) {
         warn!(
             job_id = %self.job.id,
-            attempt = self.job.attempt,
+            attempt = self.job.attempt(),
             failure_code = failure.code,
             "job processing aborted because durable lease maintenance was lost"
         );
@@ -240,7 +242,7 @@ impl ClaimedJobExecution {
         let lease_owner_mismatch = is_lease_owner_mismatch_error(&source);
         let error = WorkerError::SetRunningProgress {
             job_id: self.job.id,
-            attempt: self.job.attempt,
+            attempt: self.job.attempt(),
             source,
         };
 
@@ -275,7 +277,7 @@ impl ClaimedJobExecution {
         let no_longer_releasable = is_unstarted_claim_release_not_applicable_error(&release_error);
         let release_error = WorkerError::ReleaseUnstartedClaim {
             job_id: self.job.id,
-            attempt: self.job.attempt,
+            attempt: self.job.attempt(),
             source: release_error,
         };
         if no_longer_releasable {
@@ -413,7 +415,7 @@ impl ClaimedJobExecution {
         let lease_owner_mismatch = is_lease_owner_mismatch_error(&error);
         let error = WorkerError::Heartbeat {
             job_id: self.job.id,
-            attempt: self.job.attempt,
+            attempt: self.job.attempt(),
             source: error,
         };
 
@@ -457,7 +459,7 @@ fn log_running_progress_lease_lost(error: &WorkerError, job: &jobs::JobQueueReco
     warn!(
         %error,
         job_id = %job.id,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         "aborting job before execution because lease ownership was already lost"
     );
 }
@@ -466,7 +468,7 @@ fn log_unstarted_claim_released(error: &WorkerError, job: &jobs::JobQueueRecord)
     warn!(
         %error,
         job_id = %job.id,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         "running progress could not be persisted; released unstarted claim back to pending"
     );
 }
@@ -480,7 +482,7 @@ fn log_unstarted_claim_release_not_applicable(
         %error,
         %release_error,
         job_id = %job.id,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         "running progress could not be persisted; unstarted release no longer applies and the job will continue under the current lease owner"
     );
 }
@@ -494,7 +496,7 @@ fn log_unstarted_claim_left_for_reaper(
         %error,
         %release_error,
         job_id = %job.id,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         "running progress could not be persisted; leaving claim for reaper recovery"
     );
 }
@@ -502,7 +504,7 @@ fn log_unstarted_claim_left_for_reaper(
 fn log_heartbeat_budget_exceeded(job: &jobs::JobQueueRecord, heartbeat_budget: Duration) {
     warn!(
         job_id = %job.id,
-        attempt = job.attempt,
+        attempt = job.attempt(),
         heartbeat_budget_ms = heartbeat_budget.as_millis(),
         "aborting job because lease heartbeat exceeded its maintenance budget"
     );

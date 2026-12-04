@@ -96,7 +96,7 @@ async fn shared_contract_transaction_and_worker_round_trip() {
                 .await
                 .expect("read job")
                 .expect("committed job");
-            if job.status == JobStatus::Succeeded {
+            if job.status() == JobStatus::Succeeded {
                 break job;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

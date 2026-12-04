@@ -85,6 +85,19 @@ pub(super) fn validate_positive_lease_duration(lease_duration_seconds: i32) -> R
     )))
 }
 
+pub(super) fn validate_worker_id(worker_id: &str) -> Result<()> {
+    if !worker_id.trim().is_empty() {
+        return Ok(());
+    }
+
+    Err(Error::QueryError(QueryError::from_classified(
+        QueryErrorCategory::Validation,
+        "job.invalid_worker_id",
+        "Worker ID must not be blank.",
+        "worker_id must not be blank",
+    )))
+}
+
 fn invalid_retry_delay_error(detail: String) -> Error {
     Error::QueryError(QueryError::from_classified(
         QueryErrorCategory::Validation,
@@ -223,6 +236,33 @@ pub(super) fn job_replay_missing_existing_error() -> Error {
         "job.replay_idempotency_conflict_missing_existing",
         "Job replay retry could not be resolved.",
         "job replay lineage referenced an existing replay job that could not be loaded",
+    ))
+}
+
+pub(super) fn compare_and_requeue_retry_exhausted_error() -> Error {
+    Error::QueryError(QueryError::from_classified(
+        QueryErrorCategory::Conflict,
+        "job.compare_and_requeue_retry_exhausted",
+        "Job compare-and-requeue could not lock a stable row after concurrent updates.",
+        "compare-and-requeue exceeded the bounded lock-and-classification retry limit",
+    ))
+}
+
+pub(super) fn compare_and_replay_retry_exhausted_error() -> Error {
+    Error::QueryError(QueryError::from_classified(
+        QueryErrorCategory::Conflict,
+        "job.compare_and_replay_retry_exhausted",
+        "Job compare-and-replay could not lock a stable source row after concurrent updates.",
+        "compare-and-replay exceeded the bounded lock-and-classification retry limit",
+    ))
+}
+
+pub(super) fn invalid_candidate_classification_error(detail: &'static str) -> Error {
+    Error::QueryError(QueryError::from_classified(
+        QueryErrorCategory::Internal,
+        "job.invalid_candidate_classification",
+        "Job candidate classification was inconsistent.",
+        detail,
     ))
 }
 

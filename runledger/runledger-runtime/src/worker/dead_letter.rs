@@ -50,7 +50,7 @@ pub(super) async fn notify_handler_of_dead_letter(
                 job_id = %job.id,
                 job_type = %job.job_type,
                 run_number = job.run_number,
-                attempt = job.attempt,
+                attempt = job.attempt(),
                 "dead-letter hook panicked; continuing worker job task"
             );
         }
@@ -59,7 +59,7 @@ pub(super) async fn notify_handler_of_dead_letter(
                 job_id = %job.id,
                 job_type = %job.job_type,
                 run_number = job.run_number,
-                attempt = job.attempt,
+                attempt = job.attempt(),
                 timeout_ms = DEAD_LETTER_HOOK_TIMEOUT.as_millis(),
                 "dead-letter hook timed out; continuing worker job task"
             );

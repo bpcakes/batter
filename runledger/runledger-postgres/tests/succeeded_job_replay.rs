@@ -58,8 +58,8 @@ async fn complete_source_with_result(
         pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim.worker_id.as_deref().expect("claim has worker id"),
+        claim.attempt(),
+        claim.owner().expect("claim has worker id"),
         Some(&JobCompletionUpdate {
             progress_done: Some(8),
             progress_total: Some(8),
@@ -97,7 +97,7 @@ async fn assert_source_preserved(
         .await
         .expect("load successful source")
         .expect("source exists");
-    assert_eq!(source.status, JobStatus::Succeeded);
+    assert_eq!(source.status(), JobStatus::Succeeded);
     assert_eq!(source.run_number, 1);
     assert_eq!(source.progress_done, Some(8));
     assert_eq!(source.progress_total, Some(8));
@@ -146,9 +146,9 @@ async fn assert_replay_is_fresh(
         .await
         .expect("load replay job")
         .expect("replay exists");
-    assert_eq!(replay.status, JobStatus::Pending);
+    assert_eq!(replay.status(), JobStatus::Pending);
     assert_eq!(replay.run_number, 1);
-    assert_eq!(replay.attempt, 0);
+    assert_eq!(replay.attempt(), 0);
     assert_eq!(replay.stage, JobStage::Queued);
     assert_eq!(&replay.payload, payload);
     assert_eq!(replay.priority, 77);
@@ -414,8 +414,8 @@ async fn successful_replay_preserves_the_source_execution_resource() {
         &pool,
         owner.id,
         owner.run_number,
-        owner.attempt,
-        owner.worker_id.as_deref().expect("owner worker id"),
+        owner.attempt(),
+        owner.owner().expect("owner worker id"),
         None,
     )
     .await
@@ -463,11 +463,8 @@ async fn replay_retention_preserves_idempotency_until_the_source_is_deleted() {
         &pool,
         replay_claim.id,
         replay_claim.run_number,
-        replay_claim.attempt,
-        replay_claim
-            .worker_id
-            .as_deref()
-            .expect("replay claim has worker id"),
+        replay_claim.attempt(),
+        replay_claim.owner().expect("replay claim has worker id"),
         None,
     )
     .await
@@ -590,7 +587,7 @@ async fn transactional_replay_rolls_back_and_exact_observations_do_not_mutate() 
     let CompareAndReplaySucceededJobOutcome::ExpectationMismatch { actual } = stale else {
         panic!("expected replay expectation mismatch");
     };
-    assert_eq!(actual.status, JobStatus::Succeeded);
+    assert_eq!(actual.status(), JobStatus::Succeeded);
     assert_eq!(actual.run_number, 1);
 
     let mut incompatible_tx = pool.begin().await.expect("begin incompatible replay tx");
@@ -752,7 +749,7 @@ async fn idempotent_existing_replay_holds_its_status_and_run_lock_until_commit()
         .expect("claim replay after existing transaction commits");
     assert_eq!(claims_after_commit.len(), 1);
     assert_eq!(claims_after_commit[0].id, existing_replay.job_id);
-    assert_eq!(claims_after_commit[0].status, JobStatus::Leased);
+    assert_eq!(claims_after_commit[0].status(), JobStatus::Leased);
     assert_eq!(claims_after_commit[0].run_number, 1);
 
     teardown_ephemeral_pool(pool, database).await;
@@ -852,8 +849,8 @@ async fn workflow_managed_success_cannot_be_replayed_as_a_direct_job() {
         &pool,
         claim.id,
         claim.run_number,
-        claim.attempt,
-        claim.worker_id.as_deref().expect("claim has worker id"),
+        claim.attempt(),
+        claim.owner().expect("claim has worker id"),
         None,
     )
     .await

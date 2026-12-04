@@ -290,15 +290,12 @@ async fn admin_payload_update_rejects_leased_and_terminal_jobs() {
         .pop()
         .expect("succeeded job claimed");
     assert_eq!(succeeded_job.id, succeeded_job_id);
-    let succeeded_worker = succeeded_job
-        .worker_id
-        .as_deref()
-        .expect("claimed job worker id");
+    let succeeded_worker = succeeded_job.owner().expect("claimed job worker id");
     complete_job_success(
         &pool,
         succeeded_job.id,
         succeeded_job.run_number,
-        succeeded_job.attempt,
+        succeeded_job.attempt(),
         succeeded_worker,
         None,
     )
@@ -342,15 +339,12 @@ async fn admin_payload_update_rejects_leased_and_terminal_jobs() {
         .pop()
         .expect("dead-lettered job claimed");
     assert_eq!(dead_lettered_job.id, dead_lettered_job_id);
-    let dead_lettered_worker = dead_lettered_job
-        .worker_id
-        .as_deref()
-        .expect("claimed job worker id");
+    let dead_lettered_worker = dead_lettered_job.owner().expect("claimed job worker id");
     complete_job_failure(
         &pool,
         dead_lettered_job.id,
         dead_lettered_job.run_number,
-        dead_lettered_job.attempt,
+        dead_lettered_job.attempt(),
         dead_lettered_worker,
         &JobFailureUpdate::new(
             JobFailureKind::Terminal,

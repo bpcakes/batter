@@ -5,7 +5,7 @@ use crate::{DbPool, Error, Result};
 
 use super::super::errors::{validate_page_limit, validate_pagination};
 use super::super::row_decode::{parse_job_event_type, parse_job_stage};
-use super::super::rows::JobQueueRow;
+use super::super::rows::{JobQueueRow, RawPgTimestamp};
 use super::super::types::{
     JobEventRecord, JobListFilter, JobQueueRecord, JobReadListFilter, JobReadScope, JobScope,
 };
@@ -55,12 +55,12 @@ pub async fn list_jobs_with_scope(
             attempt,
             max_attempts,
             timeout_seconds,
-            next_run_at,
-            lease_expires_at,
-            last_heartbeat_at,
+            next_run_at AS \"next_run_at: RawPgTimestamp\",
+            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
-            started_at,
-            finished_at,
+            started_at AS \"started_at: RawPgTimestamp\",
+            finished_at AS \"finished_at: RawPgTimestamp\",
             stage,
             progress_done,
             progress_total,
@@ -120,12 +120,12 @@ pub async fn get_job_by_id_with_scope(
             attempt,
             max_attempts,
             timeout_seconds,
-            next_run_at,
-            lease_expires_at,
-            last_heartbeat_at,
+            next_run_at AS \"next_run_at: RawPgTimestamp\",
+            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
-            started_at,
-            finished_at,
+            started_at AS \"started_at: RawPgTimestamp\",
+            finished_at AS \"finished_at: RawPgTimestamp\",
             stage,
             progress_done,
             progress_total,

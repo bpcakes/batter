@@ -8,6 +8,20 @@ WITH eligible_resource_jobs AS MATERIALIZED (
     FROM job_queue jq
     WHERE jq.status = 'PENDING'
       AND jq.next_run_at <= now()
+      AND isfinite(jq.next_run_at)
+      AND jq.worker_id IS NULL
+      AND jq.lease_expires_at IS NULL
+      AND jq.last_heartbeat_at IS NULL
+      AND jq.finished_at IS NULL
+      AND (
+          (jq.attempt = 0 AND jq.started_at IS NULL)
+          OR (
+              jq.attempt > 0
+              AND jq.started_at IS NOT NULL
+              AND isfinite(jq.started_at)
+              AND jq.started_at <= '262142-12-31T23:59:59.999999Z'::timestamptz
+          )
+      )
       AND ($4::text[] IS NULL OR jq.job_type = ANY($4::text[]))
       AND jq.execution_resource_key IS NOT NULL
       AND NOT EXISTS (
@@ -45,6 +59,20 @@ candidates AS MATERIALIZED (
     FROM job_queue jq
     WHERE jq.status = 'PENDING'
       AND jq.next_run_at <= now()
+      AND isfinite(jq.next_run_at)
+      AND jq.worker_id IS NULL
+      AND jq.lease_expires_at IS NULL
+      AND jq.last_heartbeat_at IS NULL
+      AND jq.finished_at IS NULL
+      AND (
+          (jq.attempt = 0 AND jq.started_at IS NULL)
+          OR (
+              jq.attempt > 0
+              AND jq.started_at IS NOT NULL
+              AND isfinite(jq.started_at)
+              AND jq.started_at <= '262142-12-31T23:59:59.999999Z'::timestamptz
+          )
+      )
       AND ($4::text[] IS NULL OR jq.job_type = ANY($4::text[]))
       AND (
           jq.execution_resource_key IS NULL

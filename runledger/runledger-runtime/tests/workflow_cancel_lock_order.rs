@@ -155,15 +155,25 @@ async fn workflow_job_completion_rejects_non_read_committed_transaction() {
         .await
         .expect("claim workflow job");
     let job = claimed.pop().expect("workflow job should be claimable");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job has worker id");
 
     sqlx::query("SET default_transaction_isolation = 'repeatable read'")
         .execute(&pool)
         .await
         .expect("set default isolation to repeatable read");
-    let error = complete_job_success(&pool, job.id, job.run_number, job.attempt, &worker_id, None)
-        .await
-        .expect_err("workflow terminal completion should reject non-read-committed isolation");
+    let error = complete_job_success(
+        &pool,
+        job.id,
+        job.run_number,
+        job.attempt(),
+        &worker_id,
+        None,
+    )
+    .await
+    .expect_err("workflow terminal completion should reject non-read-committed isolation");
     assert_eq!(
         query_error_code(&error),
         Some("workflow.terminal_completion_unsupported_isolation")
@@ -177,8 +187,8 @@ async fn workflow_job_completion_rejects_non_read_committed_transaction() {
         .await
         .expect("load workflow job")
         .expect("workflow job exists");
-    assert_eq!(persisted.status, JobStatus::Leased);
-    assert_eq!(persisted.worker_id.as_deref(), Some(worker_id.as_str()));
+    assert_eq!(persisted.status(), JobStatus::Leased);
+    assert_eq!(persisted.owner(), Some(worker_id.as_str()));
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -313,7 +323,10 @@ async fn cancel_workflow_run_locks_job_rows_before_workflow_steps() {
 async fn handler_continuation_wins_job_lock_before_workflow_cancellation() {
     let (pool, database, run, step, job) =
         setup_claimed_continuation_workflow("workflow_continuation_then_cancel").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job has worker id");
     let mut held_step_tx = pool.begin().await.expect("begin held step tx");
     sqlx::query!(
         "SELECT id FROM workflow_steps WHERE id = $1 FOR UPDATE",
@@ -330,7 +343,7 @@ async fn handler_continuation_wins_job_lock_before_workflow_cancellation() {
             &continuation_pool,
             job.id,
             job.run_number,
-            job.attempt,
+            job.attempt(),
             &worker_id,
             &JobContinuationUpdate {
                 delay: Duration::ZERO,
@@ -382,7 +395,7 @@ async fn handler_continuation_wins_job_lock_before_workflow_cancellation() {
         .await
         .expect("load canceled continued job")
         .expect("continued job exists");
-    assert_eq!(canceled_job.status, JobStatus::Canceled);
+    assert_eq!(canceled_job.status(), JobStatus::Canceled);
     assert_eq!(canceled_job.run_number, 2);
     let canceled_steps = list_workflow_steps(&pool, None, step.workflow_run_id)
         .await
@@ -396,7 +409,10 @@ async fn handler_continuation_wins_job_lock_before_workflow_cancellation() {
 async fn workflow_cancellation_wins_job_lock_before_handler_continuation() {
     let (pool, database, run, step, job) =
         setup_claimed_continuation_workflow("workflow_cancel_then_continuation").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job has worker id");
     let mut held_step_tx = pool.begin().await.expect("begin held step tx");
     sqlx::query!(
         "SELECT id FROM workflow_steps WHERE id = $1 FOR UPDATE",
@@ -426,7 +442,7 @@ async fn workflow_cancellation_wins_job_lock_before_handler_continuation() {
             &continuation_pool,
             job.id,
             job.run_number,
-            job.attempt,
+            job.attempt(),
             &worker_id,
             &JobContinuationUpdate {
                 delay: Duration::ZERO,
@@ -473,7 +489,7 @@ async fn workflow_cancellation_wins_job_lock_before_handler_continuation() {
         .await
         .expect("load canceled job")
         .expect("job exists");
-    assert_eq!(canceled_job.status, JobStatus::Canceled);
+    assert_eq!(canceled_job.status(), JobStatus::Canceled);
     assert_eq!(canceled_job.run_number, 1);
     let canceled_steps = list_workflow_steps(&pool, None, step.workflow_run_id)
         .await
@@ -730,15 +746,16 @@ async fn job_completion_waits_for_release_lock_and_releases_after_rollback() {
 
     let completion_pool = pool.clone();
     let parent_worker_id = parent_job
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
+        .owner()
+        .expect("claimed job has worker id")
+        .to_owned();
+    let parent_attempt = parent_job.attempt();
     let mut completion_task = tokio::spawn(async move {
         complete_job_success(
             &completion_pool,
             parent_job.id,
             parent_job.run_number,
-            parent_job.attempt,
+            parent_attempt,
             &parent_worker_id,
             None,
         )
@@ -764,7 +781,7 @@ async fn job_completion_waits_for_release_lock_and_releases_after_rollback() {
         .await
         .expect("load parent job")
         .expect("parent job exists");
-    assert_eq!(completed_parent.status, JobStatus::Succeeded);
+    assert_eq!(completed_parent.status(), JobStatus::Succeeded);
 
     let steps = list_workflow_steps(&pool, None, run.id)
         .await
@@ -816,10 +833,7 @@ async fn job_completion_release_lock_timeout_returns_release_conflict() {
         .await
         .expect("claim root job");
     let root_job = claimed.pop().expect("root job should be claimable");
-    let worker_id = root_job
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
+    let worker_id = root_job.owner().expect("claimed job has worker id");
 
     let mut cancel_lock_tx = pool.begin().await.expect("begin cancel lock tx");
     sqlx::query!(
@@ -836,8 +850,8 @@ async fn job_completion_release_lock_timeout_returns_release_conflict() {
             &pool,
             root_job.id,
             root_job.run_number,
-            root_job.attempt,
-            &worker_id,
+            root_job.attempt(),
+            worker_id,
             None,
         ),
     )
@@ -872,8 +886,8 @@ async fn job_completion_release_lock_timeout_returns_release_conflict() {
         .await
         .expect("load root job")
         .expect("root job exists");
-    assert_eq!(persisted.status, JobStatus::Leased);
-    assert_eq!(persisted.worker_id.as_deref(), Some(worker_id.as_str()));
+    assert_eq!(persisted.status(), JobStatus::Leased);
+    assert_eq!(persisted.owner(), Some(worker_id));
 
     teardown_ephemeral_pool(pool, database).await;
 }
@@ -1025,15 +1039,16 @@ async fn job_completion_after_cancel_commit_does_not_reenqueue_dependents() {
 
     let completion_pool = pool.clone();
     let parent_worker_id = parent_job
-        .worker_id
-        .clone()
-        .expect("claimed job has worker id");
+        .owner()
+        .expect("claimed job has worker id")
+        .to_owned();
+    let parent_attempt = parent_job.attempt();
     let mut completion_task = tokio::spawn(async move {
         complete_job_success(
             &completion_pool,
             parent_job.id,
             parent_job.run_number,
-            parent_job.attempt,
+            parent_attempt,
             &parent_worker_id,
             None,
         )
@@ -1095,7 +1110,7 @@ async fn job_completion_after_cancel_commit_does_not_reenqueue_dependents() {
         .await
         .expect("load parent job")
         .expect("parent job exists");
-    assert_eq!(completed_parent.status, JobStatus::Succeeded);
+    assert_eq!(completed_parent.status(), JobStatus::Succeeded);
 
     let steps = list_workflow_steps(&pool, None, run.id)
         .await
@@ -1306,15 +1321,16 @@ async fn queue_success_waits_for_release_lock_and_releases_dependents() {
 
     let completion_pool = pool.clone();
     let root_worker_id = root_job
-        .worker_id
-        .clone()
-        .expect("claimed job should have worker id");
+        .owner()
+        .expect("claimed job should have worker id")
+        .to_owned();
+    let root_attempt = root_job.attempt();
     let mut completion_task = tokio::spawn(async move {
         complete_job_success(
             &completion_pool,
             root_job.id,
             root_job.run_number,
-            root_job.attempt,
+            root_attempt,
             &root_worker_id,
             None,
         )
@@ -1340,7 +1356,7 @@ async fn queue_success_waits_for_release_lock_and_releases_dependents() {
         .await
         .expect("load root job")
         .expect("root job exists");
-    assert_eq!(persisted_root.status, JobStatus::Succeeded);
+    assert_eq!(persisted_root.status(), JobStatus::Succeeded);
 
     let released_steps = list_workflow_steps(&pool, None, run.id)
         .await
@@ -1403,8 +1419,8 @@ async fn retryable_workflow_job_failure_returns_step_to_enqueued() {
         &pool,
         job.id,
         job.run_number,
-        job.attempt,
-        job.worker_id.as_deref().expect("claimed job has worker id"),
+        job.attempt(),
+        job.owner().expect("claimed job has worker id"),
         &JobFailureUpdate::new(
             JobFailureKind::Retryable,
             "test.retryable",
@@ -1420,7 +1436,7 @@ async fn retryable_workflow_job_failure_returns_step_to_enqueued() {
         .await
         .expect("load job")
         .expect("job exists");
-    assert_eq!(persisted_job.status, JobStatus::Pending);
+    assert_eq!(persisted_job.status(), JobStatus::Pending);
 
     let retried_step = list_workflow_steps(&pool, None, run.id)
         .await

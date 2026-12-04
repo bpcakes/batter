@@ -33,12 +33,12 @@ async fn load_job(pool: &DbPool, job_id: Uuid) -> JobQueueRecord {
 
 async fn assert_job_unchanged(pool: &DbPool, job_id: Uuid, before: &JobQueueRecord) {
     let after = load_job(pool, job_id).await;
-    assert_eq!(after.status, before.status);
-    assert_eq!(after.attempt, before.attempt);
-    assert_eq!(after.worker_id, before.worker_id);
-    assert_eq!(after.lease_expires_at, before.lease_expires_at);
-    assert_eq!(after.last_heartbeat_at, before.last_heartbeat_at);
-    assert_eq!(after.started_at, before.started_at);
+    assert_eq!(after.status(), before.status());
+    assert_eq!(after.attempt(), before.attempt());
+    assert_eq!(after.owner(), before.owner());
+    assert_eq!(after.lease_expiry(), before.lease_expiry());
+    assert_eq!(after.last_heartbeat_at(), before.last_heartbeat_at());
+    assert_eq!(after.started_at(), before.started_at());
     assert_eq!(after.updated_at, before.updated_at);
 }
 
@@ -75,12 +75,12 @@ fn assert_invalid_lease_duration_error(error: Error) {
 
 async fn assert_pending_unclaimed(pool: &DbPool, job_id: Uuid) -> JobQueueRecord {
     let job = load_job(pool, job_id).await;
-    assert_eq!(job.status, JobStatus::Pending);
-    assert_eq!(job.attempt, 0);
-    assert!(job.worker_id.is_none());
-    assert!(job.lease_expires_at.is_none());
-    assert!(job.last_heartbeat_at.is_none());
-    assert!(job.started_at.is_none());
+    assert_eq!(job.status(), JobStatus::Pending);
+    assert_eq!(job.attempt(), 0);
+    assert!(job.owner().is_none());
+    assert!(job.lease_expiry().is_none());
+    assert!(job.last_heartbeat_at().is_none());
+    assert!(job.started_at().is_none());
     assert_event_types(pool, job_id, &[JobEventType::Enqueued]).await;
     job
 }
@@ -257,12 +257,12 @@ async fn claim_rolls_back_all_phase_writes_when_event_recording_fails() {
     );
 
     let job = load_job(&pool, job_id).await;
-    assert_eq!(job.status, JobStatus::Pending);
-    assert_eq!(job.attempt, 0);
-    assert!(job.worker_id.is_none());
-    assert!(job.lease_expires_at.is_none());
-    assert!(job.last_heartbeat_at.is_none());
-    assert!(job.started_at.is_none());
+    assert_eq!(job.status(), JobStatus::Pending);
+    assert_eq!(job.attempt(), 0);
+    assert!(job.owner().is_none());
+    assert!(job.lease_expiry().is_none());
+    assert!(job.last_heartbeat_at().is_none());
+    assert!(job.started_at().is_none());
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*)
@@ -300,6 +300,85 @@ async fn claim_rolls_back_all_phase_writes_when_event_recording_fails() {
     teardown_ephemeral_pool(pool, database).await;
 }
 
+fn assert_invalid_worker_id_error(error: Error) {
+    match error {
+        Error::QueryError(query_error) => {
+            assert_eq!(query_error.category(), QueryErrorCategory::Validation);
+            assert_eq!(query_error.code(), "job.invalid_worker_id");
+            assert_eq!(query_error.client_message(), "Worker ID must not be blank.");
+            assert_eq!(query_error.lease_decode_error(), None);
+        }
+        other => panic!("expected validation query error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn claim_entrypoints_reject_blank_worker_id_before_selecting_jobs() {
+    let (pool, database) = setup_ephemeral_pool("postgres_claim_worker_id_validation", 4).await;
+    register_test_job_definition(&pool, JOB_TYPE).await;
+
+    let blank_ids = ["", "   ", "\t", "\n\r"];
+    let job_types = [JobType::new(JOB_TYPE)];
+
+    // Even when the queue is empty (or allowed_job_types is empty), blank
+    // worker IDs must fail upfront with a validation error.
+    for worker_id in blank_ids {
+        assert_invalid_worker_id_error(
+            claim_jobs(&pool, worker_id, 30, 1)
+                .await
+                .expect_err("blank worker_id must be rejected on empty queue"),
+        );
+        assert_invalid_worker_id_error(
+            claim_jobs_for_types(&pool, worker_id, 30, 1, &[])
+                .await
+                .expect_err("blank worker_id must be rejected before empty-types short-circuit"),
+        );
+        assert_invalid_worker_id_error(
+            claim_prestart_jobs(&pool, worker_id, 30, 1)
+                .await
+                .expect_err("blank worker_id must be rejected on empty prestart queue"),
+        );
+        assert_invalid_worker_id_error(
+            claim_prestart_jobs_for_types(&pool, worker_id, 30, 1, &[])
+                .await
+                .expect_err("blank worker_id must be rejected on empty prestart types"),
+        );
+    }
+
+    // With pending work available, a tab-only worker ID (which would pass
+    // PostgreSQL's space-only trim check) must still fail upfront with a
+    // validation error instead of mutating the row or surfacing LeasedBlankOwner.
+    let job_id = enqueue_test_job(&pool, "claim_blank_worker_id").await;
+    let before = assert_pending_unclaimed(&pool, job_id).await;
+    let pending_jobs = vec![(job_id, before)];
+
+    for worker_id in blank_ids {
+        assert_invalid_worker_id_error(
+            claim_jobs(&pool, worker_id, 30, 1)
+                .await
+                .expect_err("claim_jobs must reject blank worker_id"),
+        );
+        assert_invalid_worker_id_error(
+            claim_jobs_for_types(&pool, worker_id, 30, 1, &job_types)
+                .await
+                .expect_err("claim_jobs_for_types must reject blank worker_id"),
+        );
+        assert_invalid_worker_id_error(
+            claim_prestart_jobs(&pool, worker_id, 30, 1)
+                .await
+                .expect_err("claim_prestart_jobs must reject blank worker_id"),
+        );
+        assert_invalid_worker_id_error(
+            claim_prestart_jobs_for_types(&pool, worker_id, 30, 1, &job_types)
+                .await
+                .expect_err("claim_prestart_jobs_for_types must reject blank worker_id"),
+        );
+        assert_jobs_unchanged(&pool, &pending_jobs).await;
+    }
+
+    teardown_ephemeral_pool(pool, database).await;
+}
+
 #[tokio::test]
 async fn heartbeat_rejects_non_positive_lease_duration_without_mutating_lease() {
     let (pool, database) = setup_ephemeral_pool("postgres_heartbeat_lease_validation", 4).await;
@@ -309,14 +388,17 @@ async fn heartbeat_rejects_non_positive_lease_duration_without_mutating_lease() 
         .await
         .expect("claim job");
     let job = claimed.pop().expect("job should be claimed");
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let worker_id = job
+        .owner()
+        .map(str::to_owned)
+        .expect("claimed job has worker id");
 
     let before = load_job(&pool, job_id).await;
-    assert_eq!(before.status, JobStatus::Leased);
-    assert_eq!(before.attempt, 1);
-    assert_eq!(before.worker_id.as_deref(), Some(worker_id.as_str()));
-    assert!(before.lease_expires_at.is_some());
-    assert!(before.last_heartbeat_at.is_some());
+    assert_eq!(before.status(), JobStatus::Leased);
+    assert_eq!(before.attempt(), 1);
+    assert_eq!(before.owner(), Some(worker_id.as_str()));
+    assert!(before.lease_expiry().is_some());
+    assert!(before.last_heartbeat_at().is_some());
     assert_event_types(
         &pool,
         job_id,
@@ -330,7 +412,7 @@ async fn heartbeat_rejects_non_positive_lease_duration_without_mutating_lease() 
                 &pool,
                 job.id,
                 job.run_number,
-                job.attempt,
+                job.attempt(),
                 &worker_id,
                 lease_duration_seconds,
             )

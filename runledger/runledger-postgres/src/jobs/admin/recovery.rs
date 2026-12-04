@@ -1,28 +1,33 @@
 use std::future::Future;
 
-use runledger_core::jobs::WorkflowStepStatus;
+use runledger_core::jobs::{JobStatus, WorkflowStepStatus};
 use sqlx::types::Uuid;
 
-use crate::{DbPool, DbTx, Error, QueryError, QueryErrorKind, Result};
+use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, QueryErrorKind, Result};
 
 use super::super::errors::{
-    invalid_job_state_error, job_not_found_error, workflow_requeue_not_supported_error,
+    compare_and_requeue_retry_exhausted_error, invalid_job_state_error, job_not_found_error,
+    workflow_requeue_not_supported_error,
 };
-use super::super::queue::advance::{
-    AdvanceJobToNextRun, JOB_QUEUE_COLUMNS_SQL, advance_locked_job_to_next_run_tx,
-};
+use super::super::queue::advance::{AdvanceJobToNextRun, advance_locked_job_to_next_run_tx};
 use super::super::queue::events::{
     RequeuedEventPayload, RequeuedJobEvent, insert_requeued_event_tx,
 };
-use super::super::rows::JobQueueRow;
+use super::super::rows::{JobLeaseStateRow, JobQueueRow, RawPgTimestamp};
 use super::super::transaction_isolation::{
     ReadCommittedTx, begin_owned_read_committed_tx, ensure_read_committed_tx,
     finish_owned_transaction,
 };
 use super::super::types::{
-    CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobCancellationScope, JobQueueRecord,
+    CanceledJobLease, CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobCancellationScope,
+    JobLeaseState, JobPriorAttempt, JobQueueRecord,
 };
 use super::super::workflows::on_terminal;
+use super::requeue_candidate::{
+    LockedEligibleRequeueCandidate, MAX_REQUEUE_LOCK_CLASSIFICATION_ATTEMPTS,
+    UnlockedRequeueClassification, classify_unlocked_requeue_candidate_tx,
+    lock_compare_and_requeue_candidate_tx,
+};
 
 async fn rollback_cancellation(tx: DbTx<'_>, operation: Error) -> Error {
     match tx.rollback().await {
@@ -130,15 +135,110 @@ pub async fn cancel_job(
     cancel_job_with_scope(pool, scope, job_id, reason).await
 }
 
+async fn lock_cancel_source_lease_tx(
+    tx: &mut DbTx<'_>,
+    scope: JobCancellationScope,
+    job_id: Uuid,
+) -> Result<Option<CanceledJobLease>> {
+    let (is_admin, organization_id) = cancellation_scope_predicate(scope);
+    // Lock and validate the pre-update lease row before cancellation clears
+    // status, worker_id, and last_heartbeat_at so contradictory LEASED/PENDING
+    // rows (such as a LEASED row missing lease_expires_at) cannot be erased
+    // into a valid-looking CanceledJobLease::PendingAfterAttempt.
+    let row = sqlx::query_as!(
+        JobLeaseStateRow,
+        "SELECT
+            status::text AS \"status!\",
+            attempt,
+            next_run_at AS \"next_run_at: RawPgTimestamp\",
+            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
+            worker_id,
+            started_at AS \"started_at: RawPgTimestamp\",
+            finished_at AS \"finished_at: RawPgTimestamp\"
+         FROM job_queue
+         WHERE id = $1
+           AND ($2 OR organization_id IS NOT DISTINCT FROM $3)
+           AND status IN ('PENDING', 'LEASED')
+         FOR NO KEY UPDATE",
+        job_id,
+        is_admin,
+        organization_id,
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| Error::from_query_sqlx_with_context("lock job for cancellation", error))?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let expected_canceled_lease = match row.into_state()? {
+        JobLeaseState::Pending {
+            prior_attempt: None,
+            ..
+        } => CanceledJobLease::PendingUnstarted,
+        JobLeaseState::Pending {
+            prior_attempt: Some(prior_attempt),
+            ..
+        } => CanceledJobLease::PendingAfterAttempt(prior_attempt),
+        JobLeaseState::Leased {
+            expiry,
+            started_at,
+            attempt,
+            ..
+        } => {
+            let prior_attempt = JobPriorAttempt::new(attempt.get(), started_at)
+                .expect("validated JobAttemptNumber is positive");
+            CanceledJobLease::Leased {
+                prior_attempt,
+                quiescence_until: expiry,
+            }
+        }
+        other => {
+            return Err(Error::QueryError(QueryError::from_lease_decode_error(
+                JobLeaseDecodeError::UnexpectedStatus {
+                    expected: JobStatus::Pending,
+                    actual: other.status(),
+                },
+            )));
+        }
+    };
+
+    Ok(Some(expected_canceled_lease))
+}
+
 pub(crate) async fn cancel_job_with_scope_tx(
     tx: &mut DbTx<'_>,
     scope: JobCancellationScope,
     job_id: Uuid,
     reason: Option<&str>,
 ) -> Result<Option<JobQueueRecord>> {
+    let Some(expected_canceled_lease) = lock_cancel_source_lease_tx(tx, scope, job_id).await?
+    else {
+        return Ok(None);
+    };
     let Some(record) = update_canceled_job_tx(tx, scope, job_id, reason).await? else {
         return Ok(None);
     };
+    let JobLeaseState::Canceled { canceled_lease, .. } = record.lease else {
+        return Err(Error::QueryError(QueryError::from_lease_decode_error(
+            JobLeaseDecodeError::UnexpectedStatus {
+                expected: JobStatus::Canceled,
+                actual: record.status(),
+            },
+        )));
+    };
+    if canceled_lease != expected_canceled_lease {
+        return Err(Error::QueryError(QueryError::from_classified(
+            crate::QueryErrorCategory::Internal,
+            "job.cancel_lease_transition_mismatch",
+            "Job cancellation observed an unexpected lease state transition.",
+            "post-update CANCELED lease provenance did not match locked source lease",
+        )));
+    }
+    let attempt = canceled_lease.attempt();
+    let quiescence_until = canceled_lease.quiescence_until();
 
     sqlx::query!(
         "UPDATE job_attempts
@@ -149,13 +249,13 @@ pub(crate) async fn cancel_job_with_scope_tx(
            AND finished_at IS NULL",
         record.id,
         record.run_number,
-        record.attempt,
+        attempt,
     )
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("close canceled attempt", error))?;
 
-    let event_attempt = (record.attempt > 0).then_some(record.attempt);
+    let event_attempt = (attempt > 0).then_some(attempt);
     sqlx::query!(
         "INSERT INTO job_events (
             job_id,
@@ -178,7 +278,7 @@ pub(crate) async fn cancel_job_with_scope_tx(
         record.run_number,
         event_attempt,
         record.status_reason.as_deref(),
-        record.lease_expires_at,
+        quiescence_until,
     )
     .execute(&mut **tx)
     .await
@@ -233,12 +333,12 @@ async fn update_canceled_job_tx(
             attempt,
             max_attempts,
             timeout_seconds,
-            next_run_at,
-            lease_expires_at,
-            last_heartbeat_at,
+            next_run_at AS \"next_run_at: RawPgTimestamp\",
+            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
+            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
-            started_at,
-            finished_at,
+            started_at AS \"started_at: RawPgTimestamp\",
+            finished_at AS \"finished_at: RawPgTimestamp\",
             stage,
             progress_done,
             progress_total,
@@ -263,135 +363,15 @@ async fn update_canceled_job_tx(
     row.map(JobQueueRow::into_record).transpose()
 }
 
-#[derive(sqlx::FromRow)]
-struct CompareAndRequeueCandidateRow {
-    #[sqlx(flatten)]
-    job: JobQueueRow,
-    workflow_managed: bool,
-    canceled_lease_still_active: bool,
-}
-
-struct CompareAndRequeueCandidate {
-    job: JobQueueRecord,
-    workflow_managed: bool,
-    canceled_lease_still_active: bool,
-}
-
-fn compare_and_requeue_candidate_from_row(
-    row: CompareAndRequeueCandidateRow,
-) -> Result<CompareAndRequeueCandidate> {
-    let job = row.job.into_record()?;
-    Ok(CompareAndRequeueCandidate {
-        job,
-        workflow_managed: row.workflow_managed,
-        canceled_lease_still_active: row.canceled_lease_still_active,
-    })
-}
-
-async fn lock_compare_and_requeue_candidate_tx(
-    tx: &mut DbTx<'_>,
-    request: &CompareAndRequeueJob<'_>,
-) -> Result<Option<JobQueueRecord>> {
-    // Requeue never changes the job's identity, so NO KEY UPDATE is sufficient
-    // and composes with the legacy keyed-enqueue path's KEY SHARE lock.
-    let sql = format!(
-        "SELECT
-            {JOB_QUEUE_COLUMNS_SQL},
-            EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-            ) AS workflow_managed,
-            (
-                status = 'CANCELED'
-                AND lease_expires_at IS NOT NULL
-                AND lease_expires_at > clock_timestamp()
-            ) AS canceled_lease_still_active
-         FROM job_queue
-         WHERE id = $1
-           AND organization_id IS NOT DISTINCT FROM $2::uuid
-           AND status::text = $3::text
-           AND run_number = $4::int4
-           AND NOT EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-           )
-           AND NOT (
-                status = 'CANCELED'
-                AND lease_expires_at IS NOT NULL
-                AND lease_expires_at > clock_timestamp()
-           )
-         FOR NO KEY UPDATE"
-    );
-    // Only the fixed column projection is interpolated; request values are bound.
-    let row = sqlx::query_as::<_, CompareAndRequeueCandidateRow>(sqlx::AssertSqlSafe(sql))
-        .bind(request.job_id)
-        .bind(request.scope.organization_id())
-        .bind(request.expected_status.as_db_value())
-        .bind(request.expected_run_number)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| {
-            Error::from_query_sqlx_with_context("lock compare-and-requeue job", error)
-        })?;
-
-    let Some(candidate) = row
-        .map(compare_and_requeue_candidate_from_row)
-        .transpose()?
-    else {
-        return Ok(None);
-    };
-    debug_assert!(!candidate.workflow_managed);
-    debug_assert!(!candidate.canceled_lease_still_active);
-    Ok(Some(candidate.job))
-}
-
-async fn load_compare_and_requeue_candidate_for_classification_tx(
-    tx: &mut DbTx<'_>,
-    request: &CompareAndRequeueJob<'_>,
-) -> Result<Option<CompareAndRequeueCandidate>> {
-    // A mismatch/no-mutation read deliberately omits row locking so a
-    // caller-owned transaction cannot stall a live worker or an operator
-    // acting on a rejected row.
-    let sql = format!(
-        "SELECT
-            {JOB_QUEUE_COLUMNS_SQL},
-            EXISTS (
-                SELECT 1
-                FROM workflow_steps ws
-                WHERE ws.job_id = job_queue.id
-            ) AS workflow_managed,
-            (
-                status = 'CANCELED'
-                AND lease_expires_at IS NOT NULL
-                AND lease_expires_at > clock_timestamp()
-            ) AS canceled_lease_still_active
-         FROM job_queue
-         WHERE id = $1
-           AND organization_id IS NOT DISTINCT FROM $2::uuid"
-    );
-    // Only the fixed column projection is interpolated; request values are bound.
-    let row = sqlx::query_as::<_, CompareAndRequeueCandidateRow>(sqlx::AssertSqlSafe(sql))
-        .bind(request.job_id)
-        .bind(request.scope.organization_id())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| {
-            Error::from_query_sqlx_with_context("read compare-and-requeue mismatch", error)
-        })?;
-
-    row.map(compare_and_requeue_candidate_from_row).transpose()
-}
-
 async fn update_compare_and_requeue_candidate_tx(
     tx: &mut DbTx<'_>,
+    locked: &LockedEligibleRequeueCandidate,
     request: &CompareAndRequeueJob<'_>,
 ) -> Result<JobQueueRecord> {
     advance_locked_job_to_next_run_tx(
         tx,
         &AdvanceJobToNextRun {
-            job_id: request.job_id,
+            job_id: locked.job_id(),
             preserve_missing_resume_state: request.state_policy.preserves_progress_and_checkpoint(),
             progress_done: None,
             progress_total: None,
@@ -461,64 +441,80 @@ async fn compare_and_requeue_job_read_committed_tx(
     tx: &mut ReadCommittedTx<'_, '_>,
     request: CompareAndRequeueJob<'_>,
 ) -> Result<CompareAndRequeueJobOutcome> {
-    compare_and_requeue_job_read_committed_tx_inner(tx, request, || {
-        std::future::ready(Ok::<(), Error>(()))
-    })
+    compare_and_requeue_job_read_committed_tx_inner(
+        tx,
+        request,
+        || std::future::ready(Ok::<(), Error>(())),
+        || std::future::ready(Ok::<(), Error>(())),
+    )
     .await
 }
 
-async fn compare_and_requeue_job_read_committed_tx_inner<AfterLockMiss, AfterLockMissFuture>(
+async fn compare_and_requeue_job_read_committed_tx_inner<
+    BeforeLockAttempt,
+    BeforeLockAttemptFuture,
+    AfterLockMiss,
+    AfterLockMissFuture,
+>(
     tx: &mut ReadCommittedTx<'_, '_>,
     request: CompareAndRequeueJob<'_>,
+    mut before_lock_attempt: BeforeLockAttempt,
     mut after_lock_miss: AfterLockMiss,
 ) -> Result<CompareAndRequeueJobOutcome>
 where
+    BeforeLockAttempt: FnMut() -> BeforeLockAttemptFuture,
+    BeforeLockAttemptFuture: Future<Output = Result<()>>,
     AfterLockMiss: FnMut() -> AfterLockMissFuture,
     AfterLockMissFuture: Future<Output = Result<()>>,
 {
     let tx = tx.as_tx();
-    let before = loop {
-        if let Some(before) = lock_compare_and_requeue_candidate_tx(tx, &request).await? {
-            break before;
-        }
-
-        after_lock_miss().await?;
-        let Some(actual) =
-            load_compare_and_requeue_candidate_for_classification_tx(tx, &request).await?
-        else {
-            return Ok(CompareAndRequeueJobOutcome::NotFound);
-        };
-        if actual.job.status == request.expected_status.as_job_status()
-            && actual.job.run_number == request.expected_run_number
-        {
-            if actual.workflow_managed {
-                return Err(workflow_requeue_not_supported_error());
+    let locked = {
+        let mut locked = None;
+        for _ in 0..MAX_REQUEUE_LOCK_CLASSIFICATION_ATTEMPTS {
+            before_lock_attempt().await?;
+            if let Some(candidate) = lock_compare_and_requeue_candidate_tx(tx, &request).await? {
+                locked = Some(candidate);
+                break;
             }
 
-            if let (true, Some(retry_after)) = (
-                actual.canceled_lease_still_active,
-                actual.job.lease_expires_at,
-            ) {
-                return Ok(CompareAndRequeueJobOutcome::CancellationNotQuiesced {
-                    actual: Box::new(actual.job),
+            after_lock_miss().await?;
+            let Some(classification) = classify_unlocked_requeue_candidate_tx(tx, &request).await?
+            else {
+                return Ok(CompareAndRequeueJobOutcome::NotFound);
+            };
+            match classification {
+                UnlockedRequeueClassification::BecameEligible => {
+                    // READ COMMITTED gives each statement a fresh snapshot. The
+                    // row became eligible after the locking read missed it, so
+                    // retry within the bounded attempt limit.
+                    continue;
+                }
+                UnlockedRequeueClassification::WorkflowManaged => {
+                    return Err(workflow_requeue_not_supported_error());
+                }
+                UnlockedRequeueClassification::NotQuiesced {
+                    actual,
                     retry_after,
-                });
+                } => {
+                    return Ok(CompareAndRequeueJobOutcome::CancellationNotQuiesced {
+                        actual: Box::new(actual),
+                        retry_after,
+                    });
+                }
+                UnlockedRequeueClassification::Mismatch { actual } => {
+                    return Ok(CompareAndRequeueJobOutcome::ExpectationMismatch {
+                        actual: Box::new(actual),
+                    });
+                }
             }
-
-            // READ COMMITTED gives each statement a fresh snapshot. The row may
-            // have become mutation-eligible after the locking read missed it,
-            // so retry instead of returning a contradictory mismatch whose
-            // actual state equals the caller's expectation.
-            continue;
         }
-
-        return Ok(CompareAndRequeueJobOutcome::ExpectationMismatch {
-            actual: Box::new(actual.job),
-        });
+        locked.ok_or_else(compare_and_requeue_retry_exhausted_error)?
     };
-    let after = update_compare_and_requeue_candidate_tx(tx, &request).await?;
+    let after = update_compare_and_requeue_candidate_tx(tx, &locked, &request).await?;
+    let before = locked.into_job();
 
-    let event_attempt = (before.attempt > 0).then_some(before.attempt);
+    let attempt = before.attempt();
+    let event_attempt = (attempt > 0).then_some(attempt);
     let event_id = insert_requeued_event_tx(
         tx,
         RequeuedJobEvent {
@@ -545,170 +541,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use runledger_core::jobs::{JobFailureKind, JobStatus, JobType};
-    use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
-    use serde_json::json;
-
-    use super::compare_and_requeue_job_read_committed_tx_inner;
-    use crate::jobs::transaction_isolation::ensure_read_committed_tx;
-    use crate::jobs::{
-        CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobDefinitionUpsert, JobEnqueue,
-        JobFailureUpdate, JobRequeueStatePolicy, JobScope, RequeueableJobStatus, claim_jobs,
-        complete_job_failure, enqueue_job, upsert_job_definition_tx,
-    };
-
-    #[tokio::test]
-    async fn rollback_failure_keeps_successful_missing_job_classification() {
-        let (pool, database) = setup_ephemeral_pool("cancellation_missing_rollback", 2).await;
-        let mut tx = pool
-            .begin()
-            .await
-            .expect("begin cancellation classification");
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *tx)
-            .await
-            .expect("identify exact transaction backend");
-        let operation = super::classify_missing_job_cancellation(
-            &mut tx,
-            crate::jobs::JobCancellationScope::Global,
-            sqlx::types::Uuid::nil(),
-        )
-        .await
-        .expect("missing-job classification succeeds");
-        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
-            .bind(pid)
-            .fetch_one(&pool)
-            .await
-            .expect("terminate exact classified transaction");
-        let error = super::rollback_cancellation(tx, operation).await;
-        teardown_ephemeral_pool(pool, database).await;
-        assert!(terminated);
-        let crate::Error::RollbackFailure(pair) = error else {
-            panic!("failed rollback must retain the classified operation");
-        };
-        let crate::Error::QueryError(operation) = pair.operation else {
-            panic!("original missing-job classification must remain concrete");
-        };
-        assert_eq!(operation.code(), "job.not_found");
-        assert!(matches!(
-            pair.rollback,
-            sqlx::Error::Io(_) | sqlx::Error::Protocol(_) | sqlx::Error::Database(_)
-        ));
-    }
-
-    async fn upsert_snapshot_race_job_definition(pool: &crate::DbPool, job_type: &str) {
-        let mut definition_tx = pool.begin().await.expect("begin definition transaction");
-        upsert_job_definition_tx(
-            &mut definition_tx,
-            &JobDefinitionUpsert {
-                job_type: JobType::new(job_type),
-                version: 1,
-                max_attempts: 3,
-                default_timeout_seconds: 60,
-                default_priority: 100,
-                is_enabled: true,
-            },
-        )
-        .await
-        .expect("upsert job definition");
-        definition_tx.commit().await.expect("commit job definition");
-    }
-
-    #[tokio::test]
-    async fn compare_and_requeue_retries_lock_when_later_snapshot_matches_expectation() {
-        const JOB_TYPE: &str = "jobs.test.compare_requeue_snapshot_race";
-
-        let (pool, database) =
-            setup_ephemeral_pool("postgres_compare_requeue_snapshot_race", 4).await;
-        upsert_snapshot_race_job_definition(&pool, JOB_TYPE).await;
-
-        let payload = json!({ "case": "snapshot-race" });
-        let job_id = enqueue_job(
-            &pool,
-            &JobEnqueue {
-                job_type: JobType::new(JOB_TYPE),
-                organization_id: None,
-                payload: &payload,
-                priority: None,
-                max_attempts: None,
-                timeout_seconds: None,
-                next_run_at: None,
-                idempotency_key: None,
-                stage: None,
-            },
-        )
-        .await
-        .expect("enqueue job");
-        let claim = claim_jobs(&pool, "worker-snapshot-race", 30, 1)
-            .await
-            .expect("claim job")
-            .pop()
-            .expect("one job should be claimed");
-        let worker_id = claim
-            .worker_id
-            .clone()
-            .expect("claimed job should have a worker id");
-
-        let mut transition = Some((claim.id, claim.run_number, claim.attempt, worker_id));
-        let transition_pool = pool.clone();
-        let mut recovery_tx = pool.begin().await.expect("begin recovery transaction");
-        let outcome = {
-            let mut read_committed_tx = ensure_read_committed_tx(
-                &mut recovery_tx,
-                "compare-and-requeue snapshot race test",
-                "test.compare_and_requeue_unsupported_isolation",
-                "Test requires READ COMMITTED transaction isolation.",
-            )
-            .await
-            .expect("validate recovery transaction isolation");
-            compare_and_requeue_job_read_committed_tx_inner(
-                &mut read_committed_tx,
-                CompareAndRequeueJob {
-                    scope: JobScope::Global,
-                    job_id,
-                    expected_status: RequeueableJobStatus::DeadLettered,
-                    expected_run_number: claim.run_number,
-                    state_policy: JobRequeueStatePolicy::PreserveProgressAndCheckpoint,
-                    reason: "recover terminal transition observed by later snapshot",
-                },
-                || {
-                    let transition = transition.take();
-                    let transition_pool = transition_pool.clone();
-                    async move {
-                        if let Some((job_id, run_number, attempt, worker_id)) = transition {
-                            complete_job_failure(
-                                &transition_pool,
-                                job_id,
-                                run_number,
-                                attempt,
-                                &worker_id,
-                                &JobFailureUpdate::new(
-                                    JobFailureKind::Terminal,
-                                    "job.test.snapshot_race",
-                                    "terminal transition between recovery reads",
-                                    None,
-                                ),
-                            )
-                            .await?;
-                        }
-                        Ok(())
-                    }
-                },
-            )
-            .await
-            .expect("recovery should retry the exact lock")
-        };
-
-        let CompareAndRequeueJobOutcome::Requeued { before, after, .. } = outcome else {
-            panic!("later exact snapshot must requeue instead of returning mismatch");
-        };
-        assert_eq!(before.status, JobStatus::DeadLettered);
-        assert_eq!(before.run_number, claim.run_number);
-        assert_eq!(after.status, JobStatus::Pending);
-        assert_eq!(after.run_number, claim.run_number + 1);
-        recovery_tx.commit().await.expect("commit recovery");
-
-        teardown_ephemeral_pool(pool, database).await;
-    }
-}
+mod tests;
