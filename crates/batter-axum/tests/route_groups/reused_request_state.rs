@@ -94,27 +94,18 @@ where
 #[tokio::test]
 async fn a_map_captured_behind_a_low_level_wrapper_is_refused() {
     let fixture = Fixture::new().await;
-    let policy = request_policy(&ready_handle(), SECOND);
 
-    // The observer alone leaves only its observation record.
-    let observed = captured_behind(|service| from_fn(low_level::observe_http).layer(service)).await;
-    assert!(observed.get::<CorrelationId>().is_none());
-    // The operational wrappers add their marker beside the observer's
-    // record, and the quota wrapper its quota record. `request_scope`
-    // records its own observation even outside a supported composition.
+    // The operational wrappers leave their observation record and marker,
+    // and the quota wrapper its quota record.
     let captured = [
         captured_behind(|service| from_fn(low_level::operational_http).layer(service)).await,
         captured_behind(|service| from_fn(low_level::operational_http_with_quota).layer(service))
             .await,
-        captured_behind(|service| {
-            from_fn_with_state(policy, low_level::request_scope).layer(service)
-        })
-        .await,
     ];
     assert!(captured[0].get::<CorrelationId>().is_some());
     assert!(captured[1].get::<CorrelationId>().is_some());
 
-    for map in [observed].into_iter().chain(captured) {
+    for map in captured {
         fixture.assert_refused(reusing("/view/9", map)).await;
     }
     assert_eq!(count(&fixture.views), 0);
@@ -255,16 +246,11 @@ async fn a_live_request_forwarded_from_inside_a_low_level_wrapper_is_refused() {
         let client = client.clone();
         async move { Ok::<_, Infallible>(client.request(request).await) }
     });
-    let policy = request_policy(&ready_handle(), SECOND);
     let entered = fixture.entered();
 
     // No router ran, so each wrapper's own record is what refuses it. The
-    // plain observer passes the refusal through untouched.
-    let observed = from_fn(low_level::observe_http).layer(forward.clone());
-    assert_refusal(through(observed, get_request("/view/9")).await).await;
-
-    // The other wrappers rewrite the refused response on the way out, but
-    // the marker survives each of them.
+    // wrappers rewrite the refused response on the way out, but the marker
+    // survives each of them.
     let refused = [
         through(
             from_fn(low_level::operational_http).layer(forward.clone()),
@@ -273,11 +259,6 @@ async fn a_live_request_forwarded_from_inside_a_low_level_wrapper_is_refused() {
         .await,
         through(
             from_fn(low_level::operational_http_with_quota).layer(forward.clone()),
-            get_request("/view/9"),
-        )
-        .await,
-        through(
-            from_fn_with_state(policy, low_level::request_scope).layer(forward.clone()),
             get_request("/view/9"),
         )
         .await,
@@ -297,7 +278,7 @@ async fn a_live_request_forwarded_from_inside_a_low_level_wrapper_is_refused() {
     assert_eq!(count(&fixture.views), 0);
 
     // A rebuilt request passes the same wrapper.
-    let observed = from_fn(low_level::observe_http).layer(tower::service_fn({
+    let observed = from_fn(low_level::operational_http).layer(tower::service_fn({
         let client = fixture.client.clone();
         move |request: Request| {
             let client = client.clone();

@@ -25,7 +25,15 @@ pub const TEST_DATABASE_URL: &str = "RUNLIMIT_POSTGRES_TEST_DATABASE_URL";
 
 static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
-fn database_url() -> String {
+/// Reads the live test database URL after refusing ambient `PGHOSTADDR`.
+///
+/// Under `SQLx` 0.9.1, an inherited `PGHOSTADDR` overrides an explicit URL host
+/// and can direct destructive test migrations and triggers to another server.
+pub fn database_url() -> String {
+    assert!(
+        std::env::var_os("PGHOSTADDR").is_none(),
+        "unset PGHOSTADDR before running runlimit-postgres live tests"
+    );
     std::env::var(TEST_DATABASE_URL)
         .expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL is required for ignored integration tests")
 }

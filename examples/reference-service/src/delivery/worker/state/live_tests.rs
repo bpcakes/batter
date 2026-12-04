@@ -150,6 +150,12 @@ async fn provider_state_lock_and_retry_boundaries() -> Result<(), Failure> {
 }
 
 async fn run_boundaries() -> Result<(), BoxError> {
+    if std::env::var_os("PGHOSTADDR").is_some() {
+        return Err(std::io::Error::other(
+            "unset PGHOSTADDR before running reference-service live tests",
+        )
+        .into());
+    }
     let url = std::env::var("POSTGRES_TEST_ADMIN_URL")?;
     let config = postgres_test_harness::HarnessConfig::new("batter_state")?
         .with_admin_database_url(&url)

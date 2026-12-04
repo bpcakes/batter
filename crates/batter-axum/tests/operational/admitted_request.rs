@@ -15,7 +15,7 @@ use axum::{
 use batter_axum::{
     AdmittedRequest, AdmittedRequestRejection, CorrelationId, GuardedRouter, HttpBoundary,
     RequestPolicy, ResponseConstructionBudget, RouteGroup,
-    low_level::{operational_http, request_admission, request_scope},
+    low_level::{operational_http, request_admission},
 };
 use batter_core::{
     lifecycle::ShutdownHandle,
@@ -274,12 +274,6 @@ async fn lower_level_admission_records_the_request_only_inside_server_correlatio
     let supported = [
         identity_route()
             .route_layer(admission())
-            .layer(middleware::from_fn(operational_http)),
-        identity_route()
-            .route_layer(middleware::from_fn_with_state(
-                policy(&handle, SECOND),
-                request_scope,
-            ))
             .layer(middleware::from_fn(operational_http)),
         identity_route()
             .route_layer(admission())
