@@ -49,24 +49,22 @@ pub use logs::{insert_job_log, list_job_logs, list_job_logs_with_scope};
 pub use queue::{
     JobDefinitionCatalogSyncError, JobDefinitionCatalogSyncMode, JobDefinitionCatalogSyncReport,
     claim_jobs, claim_jobs_for_types, claim_prestart_jobs, claim_prestart_jobs_for_types,
-    complete_job_continuation, complete_job_continuation_for_lease,
-    complete_job_continuation_with_outcome, complete_job_continuation_with_outcome_for_lease,
-    complete_job_failure, complete_job_failure_for_lease, complete_job_failure_with_outcome,
-    complete_job_failure_with_outcome_for_lease, complete_job_success,
-    complete_job_success_for_lease, complete_job_success_with_outcome,
-    complete_job_success_with_outcome_for_lease, delete_promoted_job_enqueue_intents_before,
-    delete_promoted_job_enqueue_intents_for_jobs_tx, enqueue_job, enqueue_job_tx,
-    enqueue_job_with_execution_resource, enqueue_job_with_execution_resource_tx,
-    enqueue_job_with_outcome, enqueue_job_with_outcome_tx, get_job_definition_by_type,
-    get_job_enqueue_intent_metrics, get_job_enqueue_intent_metrics_with_scope, heartbeat_job,
-    heartbeat_job_for_lease, insert_job_definition_if_missing_tx, list_job_definitions,
-    list_job_enqueue_intents, list_job_enqueue_intents_with_scope, mark_job_running,
-    mark_job_running_for_lease, promote_job_enqueue_intents_for_types, reap_expired_leases,
+    complete_job_continuation_for_lease, complete_job_continuation_with_outcome_for_lease,
+    complete_job_failure_for_lease, complete_job_failure_with_outcome_for_lease,
+    complete_job_success_for_lease, complete_job_success_with_outcome_for_lease,
+    delete_promoted_job_enqueue_intents_before, delete_promoted_job_enqueue_intents_for_jobs_tx,
+    enqueue_job, enqueue_job_tx, enqueue_job_with_execution_resource,
+    enqueue_job_with_execution_resource_tx, enqueue_job_with_outcome, enqueue_job_with_outcome_tx,
+    get_job_definition_by_type, get_job_enqueue_intent_metrics,
+    get_job_enqueue_intent_metrics_with_scope, heartbeat_job_for_lease,
+    insert_job_definition_if_missing_tx, list_job_definitions, list_job_enqueue_intents,
+    list_job_enqueue_intents_with_scope, mark_job_running_for_lease,
+    promote_job_enqueue_intents_for_types, reap_expired_leases,
     reap_expired_leases_with_diagnostics, reap_expired_leases_with_terminal_records,
     record_job_enqueue_intent, record_job_enqueue_intent_tx, release_unstarted_job_claim,
     sync_catalog_job_definitions_exact_tx, sync_catalog_job_definitions_tx, update_job_definition,
-    update_job_ordinary_progress, update_job_ordinary_progress_for_lease, update_job_progress,
-    update_job_progress_for_lease, upsert_job_definition_tx,
+    update_job_ordinary_progress_for_lease, update_job_progress_for_lease,
+    upsert_job_definition_tx,
 };
 pub use replay::{
     CompareAndReplaySucceededJob, CompareAndReplaySucceededJobOutcome,
@@ -89,25 +87,26 @@ pub use schedules::{
     reason = "the deprecated stage-bearing progress input remains re-exported during migration"
 )]
 pub use types::{
-    CanceledJobLease, CompareAndRequeueJob, CompareAndRequeueJobOutcome, DecodedJobEventPayload,
-    DecodedRequeuedEventPayload, JOB_LIST_PAGE_LIMIT_MAX, JOB_SCHEDULE_MAX_JITTER_SECONDS,
-    JobAttemptNumber, JobCancellationScope, JobCompletionUpdate, JobContinuationMetricsRecord,
-    JobContinuationOutcome, JobContinuationUpdate, JobDefinitionListFilter, JobDefinitionRecord,
-    JobDefinitionUpdate, JobDefinitionUpsert, JobEnqueue, JobEnqueueDisposition, JobEnqueueIntent,
-    JobEnqueueIntentDisposition, JobEnqueueIntentListFilter, JobEnqueueIntentMetricsFilter,
-    JobEnqueueIntentMetricsRecord, JobEnqueueIntentOutcome, JobEnqueueIntentOutcomeState,
-    JobEnqueueIntentPromotionError, JobEnqueueIntentPromotionReport,
-    JobEnqueueIntentReadListFilter, JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord,
-    JobEnqueueIntentState, JobEnqueueIntentStatus, JobEnqueueOutcome, JobEventRecord,
-    JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureUpdate,
-    JobLeaseIdentity, JobLeaseOwner, JobLeaseState, JobListFilter, JobLogRecord, JobLogRecordInput,
-    JobMetricsRecord, JobOrdinaryProgressUpdate, JobPriorAttempt, JobProgressUpdate,
-    JobQueueRecord, JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
-    JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,
-    JobScheduleCatalogSyncEntry, JobScheduleCatalogSyncReport, JobScheduleJobTypeReference,
-    JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord, JobSuccessCompletionOutcome,
-    JobSummary, JobSummaryCursor, JobSummaryFilter, NonRequeueableJobStatusError,
-    ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
+    CanceledJobLease, ClaimedJob, CompareAndRequeueJob, CompareAndRequeueJobOutcome,
+    DecodedJobEventPayload, DecodedRequeuedEventPayload, JOB_LIST_PAGE_LIMIT_MAX,
+    JOB_SCHEDULE_MAX_JITTER_SECONDS, JobAttemptNumber, JobCancellationScope, JobCompletionUpdate,
+    JobContinuationMetricsRecord, JobContinuationOutcome, JobContinuationUpdate,
+    JobDefinitionListFilter, JobDefinitionRecord, JobDefinitionUpdate, JobDefinitionUpsert,
+    JobEnqueue, JobEnqueueDisposition, JobEnqueueIntent, JobEnqueueIntentDisposition,
+    JobEnqueueIntentListFilter, JobEnqueueIntentMetricsFilter, JobEnqueueIntentMetricsRecord,
+    JobEnqueueIntentOutcome, JobEnqueueIntentOutcomeState, JobEnqueueIntentPromotionError,
+    JobEnqueueIntentPromotionReport, JobEnqueueIntentReadListFilter,
+    JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord, JobEnqueueIntentState,
+    JobEnqueueIntentStatus, JobEnqueueOutcome, JobEventRecord, JobFailureCompletionDisposition,
+    JobFailureCompletionOutcome, JobFailureUpdate, JobLeaseIdentity, JobLeaseOwner, JobLeaseState,
+    JobListFilter, JobLogRecord, JobLogRecordInput, JobMetricsRecord, JobOrdinaryProgressUpdate,
+    JobPriorAttempt, JobProgressUpdate, JobQueueRecord, JobReadListFilter, JobReadScope,
+    JobRequeueStatePolicy, JobRunningUpdate, JobRuntimeConfigListFilter, JobRuntimeConfigRecord,
+    JobRuntimeConfigUpsert, JobScheduleCatalogSyncEntry, JobScheduleCatalogSyncReport,
+    JobScheduleJobTypeReference, JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord,
+    JobSuccessCompletionOutcome, JobSummary, JobSummaryCursor, JobSummaryFilter,
+    NonRequeueableJobStatusError, ReapEligibility, ReapExpiredLeaseCleanupError,
+    ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,
     ReapExpiredLeasesDetailedResult, ReapExpiredLeasesResult, ReapedLeaseDisposition,
     ReapedLeaseRecord, ReapedTerminalLeaseRecord, RequeueableJobStatus,
     SuccessfulReplayEnqueuedEventPayload,
@@ -148,10 +147,59 @@ pub mod test_support {
     use sqlx::types::Uuid;
 
     use super::types::{
-        JobLeaseOwner, ReapedLeaseDisposition, ReapedLeaseRecord, ReapedTerminalLeaseRecord,
+        ClaimedJob, JobLeaseIdentity, JobLeaseOwner, JobQueueRecord, ReapedLeaseDisposition,
+        ReapedLeaseRecord, ReapedTerminalLeaseRecord,
     };
 
     pub use super::workflows::test_support::workflow_run_release_lock_key;
+
+    /// Constructs a [`JobLeaseIdentity`] that no claim produced.
+    ///
+    /// Use it only for persisted shapes that a claim cannot leave behind.
+    /// Other tests use [`ClaimedJob::identity`](super::types::ClaimedJob::identity).
+    #[must_use]
+    pub const fn job_lease_identity(
+        job_id: Uuid,
+        run_number: i32,
+        attempt: i32,
+        worker_id: &str,
+        claim_generation: i64,
+    ) -> JobLeaseIdentity<'_> {
+        JobLeaseIdentity::from_claim(job_id, run_number, attempt, worker_id, claim_generation)
+    }
+
+    /// Pairs a leased fixture record with a generation for testing claim consumers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a lease decode error if the record is outside the leased state.
+    ///
+    /// ```
+    /// # use runledger_postgres::jobs::{JobQueueRecord, test_support::claimed_job};
+    /// # fn example(record: JobQueueRecord) -> runledger_postgres::Result<()> {
+    /// let claim = claimed_job(record, 8)?;
+    /// assert_eq!(claim.identity().job_id(), claim.id);
+    /// # Ok(()) }
+    /// ```
+    pub fn claimed_job(record: JobQueueRecord, generation: i64) -> crate::Result<ClaimedJob> {
+        ClaimedJob::from_claim(record, generation)
+    }
+
+    /// Changes a claimed job's in-memory record, for tests where it must differ
+    /// from the stored row. The database row and claim generation are untouched.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the edited record is no longer `LEASED`.
+    #[must_use]
+    pub fn edit_claimed_job(
+        claimed: ClaimedJob,
+        edit: impl FnOnce(&mut JobQueueRecord),
+    ) -> ClaimedJob {
+        claimed
+            .edited(edit)
+            .expect("an edited claimed job must still be leased")
+    }
 
     /// Constructs a [`ReapedLeaseRecord`] test fixture.
     ///

@@ -6,6 +6,7 @@ use crate::{DbTx, Error, Result};
 
 use super::super::rows::JobQueueRow;
 use super::super::types::JobQueueRecord;
+use super::MAX_LEASE_EXPIRY;
 
 const ADVANCE_JOB_TO_NEXT_RUN_SQL: &str = "UPDATE job_queue
      SET status = 'PENDING',
@@ -40,9 +41,10 @@ const ADVANCE_JOB_TO_NEXT_RUN_SQL: &str = "UPDATE job_queue
 const LIVE_LEASE_GUARD_SQL: &str = " AND run_number = $8
       AND attempt = $9
       AND worker_id = $10
+      AND claim_generation = $11
       AND status = 'LEASED'
-      AND lease_expires_at IS NOT NULL
-      AND lease_expires_at > clock_timestamp()";
+      AND lease_expires_at > clock_timestamp()
+      AND lease_expires_at <= $12";
 
 pub(crate) const JOB_QUEUE_COLUMNS_SQL: &str = "id,
         job_type,
@@ -55,7 +57,7 @@ pub(crate) const JOB_QUEUE_COLUMNS_SQL: &str = "id,
         max_attempts,
         timeout_seconds,
         next_run_at,
-        lease_expires_at,
+        reap_deferred_until, lease_expires_at,
         last_heartbeat_at,
         worker_id,
         started_at,
@@ -89,6 +91,7 @@ pub(crate) struct LiveLeaseGuard<'a> {
     pub(crate) run_number: i32,
     pub(crate) attempt: i32,
     pub(crate) worker_id: &'a str,
+    pub(crate) claim_generation: i64,
 }
 
 macro_rules! bound_advance_query {
@@ -141,6 +144,8 @@ pub(crate) async fn advance_live_lease_to_next_run_tx(
         .bind(guard.run_number)
         .bind(guard.attempt)
         .bind(guard.worker_id)
+        .bind(guard.claim_generation)
+        .bind(MAX_LEASE_EXPIRY)
         .fetch_optional(&mut **tx)
         .await
         .map_err(|error| Error::from_query_sqlx_with_context(error_context, error))?;

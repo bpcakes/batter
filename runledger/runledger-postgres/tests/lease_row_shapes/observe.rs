@@ -4,7 +4,9 @@ pub use super::diagnostic::{ObservedError, error_detail};
 use chrono::{DateTime, TimeDelta, Utc};
 use runledger_core::jobs::{JobStage, JobStatus};
 use runledger_postgres::DbPool;
-use runledger_postgres::jobs::{JobQueueRecord, get_job_by_id};
+use runledger_postgres::jobs::{
+    ClaimedJob, JobQueueRecord, get_job_by_id, test_support::job_lease_identity,
+};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
@@ -16,6 +18,7 @@ pub enum Snapshot {
         attempts: Vec<Value>,
         events: Vec<Value>,
         dead_letter: Option<Value>,
+        deferral_statement_at: Option<DateTime<Utc>>,
         sampled_at: DateTime<Utc>,
     },
     Missing,
@@ -27,6 +30,7 @@ struct PersistedRows {
     attempts: sqlx::types::Json<Vec<Value>>,
     events: sqlx::types::Json<Vec<Value>>,
     dead_letter: Option<Value>,
+    deferral_statement_at: Option<DateTime<Utc>>,
     sampled_at: DateTime<Utc>,
 }
 
@@ -40,6 +44,28 @@ pub struct Observer<'a> {
 
 impl<'a> Observer<'a> {
     pub async fn new(pool: &'a DbPool) -> Self {
+        // Capture the clock of the actual deferral statement independently of
+        // the computed deadline. The production trigger timestamps updated_at
+        // at BEGIN, which may precede a lock wait.
+        sqlx::raw_sql(
+            "CREATE TABLE observed_deferrals (
+                 job_id uuid PRIMARY KEY REFERENCES job_queue ON DELETE CASCADE,
+                 statement_at timestamptz NOT NULL
+             );
+             CREATE FUNCTION observe_deferral() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO observed_deferrals VALUES (NEW.id, statement_timestamp())
+                 ON CONFLICT (job_id) DO UPDATE SET statement_at = EXCLUDED.statement_at;
+                 RETURN NULL;
+             END $$;
+             CREATE TRIGGER observe_deferral AFTER UPDATE ON job_queue
+                 FOR EACH ROW WHEN (NEW.reap_deferred_until IS DISTINCT FROM OLD.reap_deferred_until
+                                    AND NEW.reap_deferred_until IS NOT NULL)
+                 EXECUTE FUNCTION observe_deferral()",
+        )
+        .execute(pool)
+        .await
+        .expect("install deferral clock probe");
         let columns = sqlx::query_as::<_, (String, String)>(
             "SELECT c.relname::text, format('CASE WHEN %I IS NULL THEN %L END', a.attname, a.attname)
              FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
@@ -72,7 +98,8 @@ impl<'a> Observer<'a> {
             (SELECT COALESCE(jsonb_agg({event} ORDER BY je.id), '[]'::jsonb)
              FROM job_events je WHERE je.job_id = jq.id) AS events,
             (SELECT {letter} FROM job_dead_letters dl WHERE dl.job_id = jq.id) AS dead_letter,
-            clock_timestamp() AS sampled_at FROM job_queue jq WHERE jq.id = $1");
+            d.statement_at AS deferral_statement_at, clock_timestamp() AS sampled_at
+            FROM job_queue jq LEFT JOIN observed_deferrals d ON d.job_id = jq.id WHERE jq.id = $1");
         Self { pool, query }
     }
 
@@ -90,6 +117,7 @@ impl<'a> Observer<'a> {
                 attempts: raw.attempts.0,
                 events: raw.events.0,
                 dead_letter: raw.dead_letter,
+                deferral_statement_at: raw.deferral_statement_at,
                 sampled_at: raw.sampled_at,
             },
             None => Snapshot::Missing,
@@ -104,6 +132,35 @@ impl<'a> Observer<'a> {
 }
 
 impl Snapshot {
+    pub fn queue_timestamp(&self, column: &str) -> Option<DateTime<Utc>> {
+        let Self::Present { queue, .. } = self else {
+            return None;
+        };
+        queue[column].as_str()?.parse().ok()
+    }
+
+    pub fn matches_claim(&self, claim: &ClaimedJob) -> bool {
+        let Self::Present { queue, .. } = self else {
+            return false;
+        };
+        let (Some(generation), Some(worker)) = (
+            queue["claim_generation"].as_i64(),
+            queue["worker_id"].as_str(),
+        ) else {
+            return false;
+        };
+        // matches_record checks the job, run and attempt against the raw row.
+        self.matches_record(claim.record())
+            && claim.identity()
+                == job_lease_identity(
+                    claim.id,
+                    claim.run_number,
+                    claim.attempt(),
+                    worker,
+                    generation,
+                )
+    }
+
     /// Compare the public lease value against PostgreSQL's independent text representation.
     pub fn matches_record(&self, record: &JobQueueRecord) -> bool {
         let Self::Present { queue, .. } = self else {
@@ -117,6 +174,13 @@ impl Snapshot {
                     .and_then(|raw| raw.parse::<DateTime<Utc>>().ok())
                     == Some(time)
             }
+        };
+        let retry = match &record.lease {
+            runledger_postgres::jobs::JobLeaseState::Leased {
+                reap_eligibility: runledger_postgres::jobs::ReapEligibility::DeferredUntil(deadline),
+                ..
+            } => Some(*deadline),
+            _ => None,
         };
         let fields = serde_json::json!({
             "job_type": record.job_type.as_str(), "organization_id": record.organization_id,
@@ -133,6 +197,7 @@ impl Snapshot {
             && queue.get("output") == record.output.as_ref()
             && queue.get("checkpoint") == record.checkpoint.as_ref()
             && queue["progress_pct"].as_f64() == record.progress_pct
+            && timestamp("reap_deferred_until", retry)
             && timestamp("created_at", Some(record.created_at))
             && timestamp("updated_at", Some(record.updated_at))
             && queue["id"] == record.id.to_string()
@@ -167,13 +232,17 @@ impl Snapshot {
     }
 }
 
+pub enum Deadline {
+    FromTransaction(&'static str),
+    ReaperDeferral,
+}
+
 /// Check the exact interval in the persisted row, with its base time bracketed
 /// by samples from the same database clock before and after the invocation.
 pub fn persisted_deadline(
     before: &Snapshot,
     after: &Snapshot,
-    base: &str,
-    deadline: &str,
+    deadline: Deadline,
     delay: TimeDelta,
 ) -> Option<DateTime<Utc>> {
     let (
@@ -181,7 +250,7 @@ pub fn persisted_deadline(
             sampled_at: lower, ..
         },
         Snapshot::Present {
-            queue,
+            deferral_statement_at,
             sampled_at: upper,
             ..
         },
@@ -189,10 +258,17 @@ pub fn persisted_deadline(
     else {
         return None;
     };
-    let finite = |column: &str| queue[column].as_str()?.parse::<DateTime<Utc>>().ok();
-    let base = finite(base)?;
-    let end = finite(deadline)?;
-    ((*lower..=*upper).contains(&base) && base.checked_add_signed(delay)? == end).then_some(end)
+    let selected_at = after.queue_timestamp("updated_at")?;
+    let (base, column) = match deadline {
+        Deadline::FromTransaction(column) => (selected_at, column),
+        Deadline::ReaperDeferral => ((*deferral_statement_at)?, "reap_deferred_until"),
+    };
+    let end = after.queue_timestamp(column)?;
+    (*lower <= selected_at
+        && selected_at <= base
+        && base <= *upper
+        && base.checked_add_signed(delay)? == end)
+        .then_some(end)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,7 +293,7 @@ impl RowDelta {
         match self {
             Self::Changed(parts) => parts.iter().all(|part| {
                 matches!(part, ChangedPart::QueueColumn(column)
-                    if column == "next_run_at" || column == "updated_at")
+                    if column == "reap_deferred_until" || column == "updated_at")
             }),
             Self::Unchanged | Self::Vanished | Self::Appeared => false,
         }
@@ -365,6 +441,7 @@ fn a_missing_row_is_observable_at_later_call_boundaries() {
         attempts: vec![],
         events: vec![],
         dead_letter: None,
+        deferral_statement_at: None,
         sampled_at: DateTime::UNIX_EPOCH,
     };
     assert_eq!(delta(&row, &Snapshot::Missing), RowDelta::Vanished);

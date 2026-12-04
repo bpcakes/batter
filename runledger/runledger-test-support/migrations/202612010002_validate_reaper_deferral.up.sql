@@ -1,0 +1,1 @@
+ALTER TABLE job_queue VALIDATE CONSTRAINT chk_job_queue_reap_deferral;

@@ -8,6 +8,8 @@ use runledger_core::jobs::JobStatus;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobLeaseTimestampField {
     NextRunAt,
+    /// Migration: exhaustive matches on `JobLeaseTimestampField` must handle this reaper retry deadline.
+    ReapDeferredUntil,
     LeaseExpiresAt,
     LastHeartbeatAt,
     StartedAt,
@@ -19,6 +21,7 @@ impl JobLeaseTimestampField {
     #[must_use]
     pub const fn as_column_name(self) -> &'static str {
         match self {
+            Self::ReapDeferredUntil => "reap_deferred_until",
             Self::NextRunAt => "next_run_at",
             Self::LeaseExpiresAt => "lease_expires_at",
             Self::LastHeartbeatAt => "last_heartbeat_at",

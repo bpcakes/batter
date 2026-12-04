@@ -6,8 +6,9 @@ use runledger_postgres::jobs::{
     CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobEnqueue, JobEnqueueDisposition,
     JobFailureUpdate, JobOrdinaryProgressUpdate, JobRequeueStatePolicy, JobScope,
     RequeueableJobStatus, cancel_job, compare_and_requeue_job, compare_and_requeue_job_tx,
-    complete_job_failure, enqueue_job_with_outcome_tx, enqueue_workflow_run, get_job_by_id,
-    heartbeat_job, list_job_events, list_workflow_steps, update_job_ordinary_progress,
+    complete_job_failure_for_lease, enqueue_job_with_outcome_tx, enqueue_workflow_run,
+    get_job_by_id, heartbeat_job_for_lease, list_job_events, list_workflow_steps,
+    update_job_ordinary_progress_for_lease,
 };
 use runledger_postgres::{DbPool, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -683,7 +684,6 @@ async fn live_expectation_mismatch_does_not_block_worker_heartbeat() {
     register_test_job_definition(&pool, JOB_TYPE).await;
     let job_id = enqueue_scoped_job(&pool, None, "live-mismatch").await;
     let claim = claim_one_job(&pool, "worker-live-mismatch").await;
-    let worker_id = claim.owner().expect("claimed worker id");
 
     let mut recovery_tx = pool.begin().await.expect("begin mismatch transaction");
     let outcome = compare_and_requeue_job_tx(
@@ -706,14 +706,7 @@ async fn live_expectation_mismatch_does_not_block_worker_heartbeat() {
 
     timeout(
         Duration::from_secs(1),
-        heartbeat_job(
-            &pool,
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            worker_id,
-            30,
-        ),
+        heartbeat_job_for_lease(&pool, claim.identity(), 30),
     )
     .await
     .expect("mismatch transaction must not block the healthy worker heartbeat")
@@ -949,14 +942,10 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
     register_test_job_definition(&pool, JOB_TYPE).await;
     let job_id = enqueue_scoped_job(&pool, None, "dead-lettered-job").await;
     let claim = claim_one_job(&pool, "worker-dead-letter").await;
-    let worker_id = claim.owner().expect("claimed worker id");
     let checkpoint = json!({"cursor": 900});
-    update_job_ordinary_progress(
+    update_job_ordinary_progress_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
+        claim.identity(),
         &JobOrdinaryProgressUpdate {
             progress_done: Some(900),
             progress_total: Some(1_000),
@@ -965,12 +954,9 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
     )
     .await
     .expect("persist resumable progress before dead letter");
-    complete_job_failure(
+    complete_job_failure_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt(),
-        worker_id,
+        claim.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Terminal,
             "job.test.dead_letter",
@@ -1010,12 +996,9 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
     assert_eq!(second_claim.run_number, 2);
     assert_eq!(second_claim.progress_done, Some(900));
     assert_eq!(second_claim.checkpoint, Some(checkpoint));
-    complete_job_failure(
+    complete_job_failure_for_lease(
         &pool,
-        second_claim.id,
-        second_claim.run_number,
-        second_claim.attempt(),
-        second_claim.owner().expect("second claimed worker id"),
+        second_claim.identity(),
         &JobFailureUpdate::new(
             JobFailureKind::Terminal,
             "job.test.dead_letter_again",

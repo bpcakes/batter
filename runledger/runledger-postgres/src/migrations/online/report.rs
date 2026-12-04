@@ -136,14 +136,10 @@ impl OnlineIndexPreparation {
         &self.already_valid
     }
 
-    /// Pending indexes not built by this call: an adoptable index whose
-    /// migration cannot run yet because an earlier bundled migration is
-    /// unapplied, or any index whose table does not exist. On a fresh database
-    /// the pending migrations build these on empty tables. On a populated
-    /// database, apply the migrations through the version preceding the
-    /// adoptable index's own migration, then call
-    /// [`crate::prepare_online_indexes_for_external_migrator`] again; otherwise
-    /// the external migrator builds the index with a blocking statement.
+    /// Indexes whose table or declared preparation prerequisites are missing.
+    /// On a populated database, apply the prerequisites for the intended index
+    /// and repeat preparation before applying its canonical migration. An
+    /// unrelated pending migration may remain pending during a staged rollout.
     #[must_use]
     pub fn deferred(&self) -> &[&'static str] {
         &self.deferred

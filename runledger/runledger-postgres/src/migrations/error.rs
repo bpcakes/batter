@@ -2,7 +2,7 @@ use std::fmt;
 
 use sqlx::migrate::MigrateError;
 
-use super::{OnlineIndexProblem, WorkflowJobLinkTriggerDiagnostic};
+use super::{JobStatusTriggerProblem, OnlineIndexProblem, WorkflowJobLinkTriggerDiagnostic};
 
 mod cleanup;
 mod online;
@@ -32,6 +32,21 @@ pub enum SchemaCompatibilityError {
     WorkflowJobLinkExpandTriggersInvalid {
         trigger_diagnostics: Vec<WorkflowJobLinkTriggerDiagnostic>,
         inconsistent_link_count: i64,
+    },
+    /// The `job_queue` status-transition trigger is missing, disabled or miswired.
+    /// Startup checks the wiring. The function also advances each new claim's
+    /// generation and clears the reaper deadline on status changes.
+    ///
+    /// To recover both objects, use the schema owner and the Runledger schema
+    /// in one transaction. Restore `record_job_queue_status_transition()` with
+    /// the `CREATE OR REPLACE FUNCTION` and `REVOKE EXECUTE ... FROM PUBLIC`
+    /// statements from migration `202612010001`, or their successors for the
+    /// installed schema. Then recreate the trigger using the `CREATE TRIGGER`
+    /// statement from `202611300001`. If only its wiring is damaged, repair
+    /// that wiring in place or drop and recreate the trigger. Enable an
+    /// otherwise correct disabled trigger with `ALTER TABLE ... ENABLE TRIGGER`.
+    JobStatusTriggerInvalid {
+        problems: Vec<JobStatusTriggerProblem>,
     },
     Incompatible(MigrateError),
     MigrationUnlock(MigrateError),
@@ -137,6 +152,9 @@ impl fmt::Display for SchemaCompatibilityError {
                     "; found {inconsistent_link_count} inconsistent relationships"
                 )
             }
+            Self::JobStatusTriggerInvalid { problems } => {
+                super::status_trigger::write_problems(f, problems)
+            }
             Self::OnlineIndex { index, problem } => {
                 write!(f, "Runledger online index {index} {problem}")
             }
@@ -164,7 +182,8 @@ impl std::error::Error for SchemaCompatibilityError {
             Self::MissingMigrationHistory { .. } | Self::OnlineIndex { .. } => None,
             Self::LegacyIdempotencySnapshotsMissing { .. } => None,
             Self::WorkflowJobLinkExpandInvalid { .. }
-            | Self::WorkflowJobLinkExpandTriggersInvalid { .. } => None,
+            | Self::WorkflowJobLinkExpandTriggersInvalid { .. }
+            | Self::JobStatusTriggerInvalid { .. } => None,
             Self::Incompatible(error) | Self::MigrationUnlock(error) => Some(error),
         }
     }

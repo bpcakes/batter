@@ -1,6 +1,5 @@
 use runledger_core::jobs::{JobStage, WorkflowStepStatus};
 use serde_json::Value;
-use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, Result};
 
@@ -12,6 +11,7 @@ use super::super::super::types::{
     JobCompletionUpdate, JobLeaseIdentity, JobSuccessCompletionOutcome,
 };
 use super::super::super::workflows::on_terminal;
+use super::super::MAX_LEASE_EXPIRY;
 use super::common::{
     COMPLETE_SUCCESS_LEASE_MISMATCH_CONTEXT, coalesce_completion_progress,
     finish_successful_attempt_tx, lock_live_job_lease_tx, rollback_and_return_lease_mismatch,
@@ -66,19 +66,22 @@ async fn mark_job_succeeded_tx(
            AND run_number = $2
            AND attempt = $3
            AND worker_id = $4
+           AND claim_generation = $10
            AND status = 'LEASED'
-           AND lease_expires_at IS NOT NULL
-           AND job_queue.lease_expires_at > clock_timestamp()",
+           AND job_queue.lease_expires_at > clock_timestamp()
+           AND job_queue.lease_expires_at <= $11",
     )
-    .bind(identity.job_id)
-    .bind(identity.run_number)
-    .bind(identity.attempt)
-    .bind(identity.worker_id)
+    .bind(identity.job_id())
+    .bind(identity.run_number())
+    .bind(identity.attempt())
+    .bind(identity.worker_id())
     .bind(progress.stage.as_db_value())
     .bind(progress.progress_done)
     .bind(progress.progress_total)
     .bind(progress.checkpoint)
     .bind(progress.output)
+    .bind(identity.claim_generation())
+    .bind(MAX_LEASE_EXPIRY)
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("complete job success", error))?
@@ -104,9 +107,9 @@ async fn insert_job_succeeded_event_tx(
             payload
          )
          VALUES ($1, $2, $3, 'SUCCEEDED', $4, $5, $6, '{}'::jsonb)",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
         progress.stage.as_db_value(),
         progress.progress_done,
         progress.progress_total,
@@ -118,27 +121,12 @@ async fn insert_job_succeeded_event_tx(
     Ok(())
 }
 
-/// Completes a leased job successfully.
-///
-/// Successful completion always persists `JobStage::Completed`. The optional
-/// completion update carries final progress, checkpoint, and output values.
-pub async fn complete_job_success(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    progress: Option<&JobCompletionUpdate<'_>>,
-) -> Result<()> {
-    complete_job_success_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        progress,
-    )
-    .await
-}
-
 /// Completes an exact live job lease successfully.
+///
+/// Migration: `complete_job_success` was removed. It took the job, run, attempt and worker
+/// separately, which cannot tell a claim from a later reclaim with the same
+/// values. Pass [`ClaimedJob::identity`](crate::jobs::ClaimedJob::identity)
+/// instead.
 pub async fn complete_job_success_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -149,23 +137,12 @@ pub async fn complete_job_success_for_lease(
         .map(|_| ())
 }
 
-pub async fn complete_job_success_with_outcome(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    progress: Option<&JobCompletionUpdate<'_>>,
-) -> Result<JobSuccessCompletionOutcome> {
-    complete_job_success_with_outcome_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        progress,
-    )
-    .await
-}
-
 /// Completes an exact live job lease successfully and returns its durable outcome.
+///
+/// Migration: `complete_job_success_with_outcome` was removed. It took the job, run, attempt and worker
+/// separately, which cannot tell a claim from a later reclaim with the same
+/// values. Pass [`ClaimedJob::identity`](crate::jobs::ClaimedJob::identity)
+/// instead.
 pub async fn complete_job_success_with_outcome_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -204,7 +181,7 @@ pub async fn complete_job_success_with_outcome_for_lease(
 
     on_terminal(
         &mut tx,
-        identity.job_id,
+        identity.job_id(),
         WorkflowStepStatus::Succeeded,
         Some("SUCCEEDED"),
         None,
@@ -218,11 +195,11 @@ pub async fn complete_job_success_with_outcome_for_lease(
     })?;
 
     Ok(JobSuccessCompletionOutcome {
-        job_id: identity.job_id,
+        job_id: identity.job_id(),
         job_type,
         organization_id: lookup.organization_id,
-        run_number: identity.run_number,
-        attempt: identity.attempt,
+        run_number: identity.run_number(),
+        attempt: identity.attempt(),
         max_attempts: lookup.max_attempts,
         progress_done: progress.progress_done,
         progress_total: progress.progress_total,

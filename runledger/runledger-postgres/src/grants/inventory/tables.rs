@@ -203,6 +203,7 @@ pub(super) const DIRECT_JOB_EXECUTION: &[Requirement] = &[
         select: &[
             "attempt",
             "checkpoint",
+            "claim_generation",
             "created_at",
             "execution_resource_key",
             "finished_at",
@@ -222,6 +223,7 @@ pub(super) const DIRECT_JOB_EXECUTION: &[Requirement] = &[
             "progress_done",
             "progress_pct",
             "progress_total",
+            "reap_deferred_until",
             "run_number",
             "stage",
             "started_at",
@@ -248,6 +250,7 @@ pub(super) const DIRECT_JOB_EXECUTION: &[Requirement] = &[
             "output",
             "progress_done",
             "progress_total",
+            "reap_deferred_until",
             "run_number",
             "stage",
             "started_at",

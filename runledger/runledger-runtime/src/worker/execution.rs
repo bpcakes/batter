@@ -44,7 +44,7 @@ enum HeartbeatMaintenanceError {
 pub(super) struct ClaimedJobExecution {
     pool: runledger_postgres::DbPool,
     registry: Arc<JobRegistry>,
-    job: jobs::JobQueueRecord,
+    job: jobs::ClaimedJob,
     lease_ttl_seconds: i32,
     observers: JobLifecycleObservers,
     terminal_observer_tasks: TerminalObserverTasks,
@@ -55,24 +55,14 @@ impl ClaimedJobExecution {
     pub(super) fn new(
         pool: runledger_postgres::DbPool,
         registry: Arc<JobRegistry>,
-        job: jobs::JobQueueRecord,
+        job: jobs::ClaimedJob,
         lease_ttl_seconds: i32,
         observers: JobLifecycleObservers,
         terminal_observer_tasks: TerminalObserverTasks,
-    ) -> Option<Self> {
-        let jobs::JobLeaseState::Leased { owner, .. } = &job.lease else {
-            warn!(
-                job_id = %job.id,
-                run_number = job.run_number,
-                attempt = job.attempt(),
-                status = job.status().as_db_value(),
-                "rejecting job passed to worker execution without an active lease"
-            );
-            return None;
-        };
-        let worker_id = owner.as_str().to_owned();
+    ) -> Self {
+        let worker_id = job.identity().worker_id().to_owned();
 
-        Some(Self {
+        Self {
             pool,
             registry,
             job,
@@ -80,7 +70,7 @@ impl ClaimedJobExecution {
             observers,
             terminal_observer_tasks,
             worker_id,
-        })
+        }
     }
 
     pub(super) async fn execute(self) {
@@ -190,12 +180,7 @@ impl ClaimedJobExecution {
     }
 
     fn lease_identity(&self) -> JobLeaseIdentity<'_> {
-        JobLeaseIdentity::new(
-            self.job.id,
-            self.job.run_number,
-            self.job.attempt(),
-            &self.worker_id,
-        )
+        self.job.identity()
     }
 
     fn completion_context<'execution, 'context>(
@@ -274,7 +259,7 @@ impl ClaimedJobExecution {
         error: &WorkerError,
         release_error: runledger_postgres::Error,
     ) {
-        let no_longer_releasable = is_unstarted_claim_release_not_applicable_error(&release_error);
+        let no_longer_releasable = is_unstarted_claim_release_refusal(&release_error);
         let release_error = WorkerError::ReleaseUnstartedClaim {
             job_id: self.job.id,
             attempt: self.job.attempt(),
@@ -483,7 +468,7 @@ fn log_unstarted_claim_release_not_applicable(
         %release_error,
         job_id = %job.id,
         attempt = job.attempt(),
-        "running progress could not be persisted; unstarted release no longer applies and the job will continue under the current lease owner"
+        "Running progress could not be persisted. Unstarted claim release did not apply."
     );
 }
 
@@ -607,10 +592,9 @@ fn is_postgres_lock_not_available_error(error: &runledger_postgres::Error) -> bo
     has_query_error_kind(error, QueryErrorKind::PostgresLockNotAvailable)
 }
 
-pub(super) fn is_unstarted_claim_release_not_applicable_error(
-    error: &runledger_postgres::Error,
-) -> bool {
-    has_query_error_kind(error, QueryErrorKind::JobUnstartedClaimReleaseNotApplicable)
+pub(super) fn is_unstarted_claim_release_refusal(error: &runledger_postgres::Error) -> bool {
+    is_lease_owner_mismatch_error(error)
+        || has_query_error_kind(error, QueryErrorKind::JobUnstartedClaimReleaseNotApplicable)
 }
 
 fn heartbeat_maintenance_budget(lease_ttl_seconds: i32) -> Duration {

@@ -16,6 +16,51 @@ use batter::sqlx::PgScopeError;
 /// The native stable code for a differing request under an existing key.
 const INTENT_CONFLICT_CODE: &str = "job.intent_idempotency_conflict";
 
+#[tokio::test]
+#[ignore = "requires a dedicated disposable PostgreSQL 18 cluster through BATTER_SQLX_ADMIN_URL"]
+async fn existing_exact_role_survives_the_staged_claim_trigger_upgrade() -> Result {
+    use batter::runledger::native::postgres::{MIGRATOR, migrate_after_idempotency_cutover};
+
+    Fixture::run(async |fixture| {
+        let jobs = fixture.names.jobs.clone();
+        let owner = fixture.names.owner.clone();
+        let database = schema::runledger_database(fixture, &owner, &jobs, 2)?;
+        fixture.track(database.pool().clone());
+        MIGRATOR.run_to(202609050001, database.pool()).await?;
+        super::support::exec(
+            &mut fixture.admin,
+            format!(
+                "REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA {} FROM PUBLIC",
+                quote(&jobs)
+            ),
+        )
+        .await?;
+        let existing_role = Composition::new(PublicPolicy::Deny)
+            .with_jobs(&jobs, &[RunledgerOperation::IntentSubmission])
+            .compile()?;
+        let login = fixture.login("existing", &existing_role).await?;
+        let existing = fixture.pool(&login, &[&jobs]).await?;
+        require_within_policy(&existing, &existing_role).await?;
+
+        // The migration owner sets global function defaults before the first
+        // trigger migration. Existing logins may restart between versions.
+        sqlx::query("ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC")
+            .execute(database.pool())
+            .await?;
+        MIGRATOR.run_to(202611300001, database.pool()).await?;
+        require_within_policy(&existing, &existing_role).await?;
+        migrate_after_idempotency_cutover(&database).await?;
+        let worker_role = Composition::new(PublicPolicy::Deny)
+            .with_jobs(&jobs, &[RunledgerOperation::DirectJobExecution])
+            .compile()?;
+        let worker_login = fixture.login("worker", &worker_role).await?;
+        let worker = fixture.pool(&worker_login, &[&jobs]).await?;
+        require_within_policy(&worker, &worker_role).await?;
+        require_within_policy(&existing, &existing_role).await
+    })
+    .await
+}
+
 /// The classified code a rejected required-intent recording carries, if any.
 ///
 /// Matching the stable code rather than the message keeps the assertion

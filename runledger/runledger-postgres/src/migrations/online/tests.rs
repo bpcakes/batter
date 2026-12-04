@@ -58,10 +58,20 @@ fn residual_sql_builds_no_index() {
 }
 
 #[test]
-fn only_the_cutover_pair_is_adoptable_by_canonical_sql() {
+fn cutover_and_reaper_due_indexes_are_adoptable_by_canonical_sql() {
+    for index in &ONLINE_INDEXES {
+        assert_eq!(
+            matches!(index.external_build, ExternalBuild::PrepareAfter(_)),
+            index
+                .canonical_statement
+                .starts_with("CREATE INDEX IF NOT EXISTS "),
+            "external build policy must match the canonical SQL for {}",
+            index.name
+        );
+    }
     let adoptable: Vec<&str> = ONLINE_INDEXES
         .iter()
-        .filter(|index| index.adoptable_by_canonical_sql())
+        .filter(|index| matches!(index.external_build, ExternalBuild::PrepareAfter(_)))
         .map(|index| index.name)
         .collect();
     assert_eq!(
@@ -69,6 +79,7 @@ fn only_the_cutover_pair_is_adoptable_by_canonical_sql() {
         [
             "idx_job_queue_missing_enqueue_request_snapshot",
             "idx_workflow_runs_missing_enqueue_request_snapshot",
+            "idx_job_queue_reap_due",
         ]
     );
 }

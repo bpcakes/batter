@@ -372,15 +372,8 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
             .iter()
             .find(|record| record.id == job)
             .ok_or_else(|| super::support::fail("shape B could not claim the enqueued job"))?;
-        jobs::complete_job_success(
-            shape_b_database.pool(),
-            claim.id,
-            claim.run_number,
-            claim.attempt(),
-            "shape-b",
-            None,
-        )
-        .await?;
+        jobs::complete_job_success_for_lease(shape_b_database.pool(), claim.identity(), None)
+            .await?;
         require!(
             PostgresGcraLimiter::new(pool_b.clone(), limiter_schema(&quotas))
                 .check(&Check::new(

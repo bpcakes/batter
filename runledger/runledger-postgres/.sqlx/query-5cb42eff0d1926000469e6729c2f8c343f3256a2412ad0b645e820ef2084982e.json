@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM job_queue\n         WHERE id = $1 AND run_number = $2 AND status = 'LEASED'\n           AND attempt = $3 AND worker_id = $4 AND claim_generation = $5\n           AND lease_expires_at > clock_timestamp()\n           AND lease_expires_at <= $6\n         FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Text",
+        "Int8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5cb42eff0d1926000469e6729c2f8c343f3256a2412ad0b645e820ef2084982e"
+}

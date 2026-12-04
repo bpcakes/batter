@@ -80,7 +80,14 @@ async fn all_preludes_can_be_glob_imported_together() {
     let pool: DbPool = PgPoolOptions::new()
         .connect_lazy(UNUSED_LAZY_POOL_URL)
         .expect("construct lazy pool");
-    let lease_identity = JobLeaseIdentity::new(Uuid::nil(), 1, 1, "prelude-smoke");
+    let lease_identity: JobLeaseIdentity<'_> =
+        runledger_postgres::jobs::test_support::job_lease_identity(
+            Uuid::nil(),
+            1,
+            1,
+            "prelude-smoke",
+            1,
+        );
     heartbeat_job_for_lease(&pool, lease_identity, 0)
         .await
         .expect_err("zero lease duration must be rejected before using the lazy pool");

@@ -1,11 +1,15 @@
+use std::collections::HashSet;
+
 use runledger_core::jobs::{JobStatus, JobType};
 use sqlx::types::Uuid;
 
-use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, Result};
+use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, QueryErrorCategory, Result};
 
-use super::super::errors::{validate_positive_lease_duration, validate_worker_id};
+use super::super::errors::{
+    claim_batch_mismatch, validate_positive_lease_duration, validate_worker_id,
+};
 use super::super::rows::{JobLeaseStateRow, JobQueueRow, RawPgTimestamp};
-use super::super::types::{JobLeaseState, JobQueueRecord};
+use super::super::types::{ClaimedJob, JobLeaseState};
 use super::super::workflows::on_claimed;
 use super::attempts::AttemptClaimOrigin;
 
@@ -24,12 +28,17 @@ struct ClaimRequest<'a> {
     claim_origin: AttemptClaimOrigin,
 }
 
+/// Claims due jobs for direct execution.
+///
+/// Migration: `claim_jobs` previously returned `Vec<JobQueueRecord>`. Use
+/// [`ClaimedJob::identity`] for lifecycle writes or [`ClaimedJob::into_record`]
+/// when only the owned record is needed.
 pub async fn claim_jobs(
     pool: &DbPool,
     worker_id: &str,
     lease_duration_seconds: i32,
     limit: i64,
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
@@ -46,13 +55,18 @@ pub async fn claim_jobs(
     .await
 }
 
+/// Claims due jobs of the allowed types for direct execution.
+///
+/// Migration: `claim_jobs_for_types` previously returned `Vec<JobQueueRecord>`. Use
+/// [`ClaimedJob::identity`] for lifecycle writes or [`ClaimedJob::into_record`]
+/// when only the owned record is needed.
 pub async fn claim_jobs_for_types(
     pool: &DbPool,
     worker_id: &str,
     lease_duration_seconds: i32,
     limit: i64,
     allowed_job_types: &[JobType<'_>],
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
@@ -73,12 +87,17 @@ pub async fn claim_jobs_for_types(
     .await
 }
 
+/// Claims due jobs for a worker that will persist the start of execution.
+///
+/// Migration: `claim_prestart_jobs` previously returned `Vec<JobQueueRecord>`. Use
+/// [`ClaimedJob::identity`] for lifecycle writes or [`ClaimedJob::into_record`]
+/// when only the owned record is needed.
 pub async fn claim_prestart_jobs(
     pool: &DbPool,
     worker_id: &str,
     lease_duration_seconds: i32,
     limit: i64,
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
@@ -95,13 +114,18 @@ pub async fn claim_prestart_jobs(
     .await
 }
 
+/// Claims due jobs of the allowed types for a worker that will persist the start of execution.
+///
+/// Migration: `claim_prestart_jobs_for_types` previously returned `Vec<JobQueueRecord>`. Use
+/// [`ClaimedJob::identity`] for lifecycle writes or [`ClaimedJob::into_record`]
+/// when only the owned record is needed.
 pub async fn claim_prestart_jobs_for_types(
     pool: &DbPool,
     worker_id: &str,
     lease_duration_seconds: i32,
     limit: i64,
     allowed_job_types: &[JobType<'_>],
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     validate_worker_id(worker_id)?;
     validate_positive_lease_duration(lease_duration_seconds)?;
 
@@ -132,7 +156,7 @@ async fn rollback_claim(tx: DbTx<'_>, operation: Error) -> Error {
     }
 }
 
-async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Vec<JobQueueRecord>> {
+async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Vec<ClaimedJob>> {
     if request.limit <= 0 {
         return Ok(Vec::new());
     }
@@ -167,7 +191,7 @@ async fn claim_jobs_inner(pool: &DbPool, request: ClaimRequest<'_>) -> Result<Ve
 async fn lease_claimed_rows_tx(
     tx: &mut DbTx<'_>,
     request: &ClaimRequest<'_>,
-) -> Result<Vec<JobQueueRecord>> {
+) -> Result<Vec<ClaimedJob>> {
     let claim_ids = fetch_claim_ids(tx, request).await?;
     let malformed_head_error = inspect_malformed_pending_head_tx(tx, request).await?;
     if claim_ids.is_empty() {
@@ -181,8 +205,9 @@ async fn lease_claimed_rows_tx(
     // decoder before mutating `status`, `worker_id`, `attempt`, or timestamps.
     validate_locked_pending_candidates_tx(tx, &claim_ids).await?;
 
-    let rows = sqlx::query_as!(
-        JobQueueRow,
+    // Only a claim returns `claim_generation` to callers. `JobQueueRow` feeds
+    // every read API, which must not expose it.
+    let rows = sqlx::query!(
         "UPDATE job_queue
          SET status = 'LEASED',
              attempt = attempt + 1,
@@ -205,6 +230,7 @@ async fn lease_claimed_rows_tx(
             max_attempts,
             timeout_seconds,
             next_run_at AS \"next_run_at: RawPgTimestamp\",
+            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
@@ -221,7 +247,9 @@ async fn lease_claimed_rows_tx(
             last_error_code,
             last_error_message,
             created_at,
-            updated_at",
+            updated_at,
+            old.claim_generation AS \"prior_generation!\",
+            new.claim_generation AS \"claim_generation!\"",
         request.worker_id,
         request.lease_duration_seconds,
         &claim_ids,
@@ -230,12 +258,60 @@ async fn lease_claimed_rows_tx(
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("claim jobs update", error))?;
 
-    let claimed: Vec<JobQueueRecord> = rows
-        .into_iter()
-        .map(JobQueueRow::into_record)
-        .collect::<Result<_>>()?;
+    // Selection may already have reserved execution resources. A BEFORE UPDATE
+    // trigger can skip a row without an SQL error, and RETURNING has no order.
+    let mut outstanding: HashSet<_> = claim_ids.into_iter().collect();
+    if !rows.iter().all(|row| outstanding.remove(&row.id)) || !outstanding.is_empty() {
+        return Err(claim_batch_mismatch(
+            "claim update did not return every selected job ID exactly once",
+        ));
+    }
 
-    Ok(claimed)
+    rows.into_iter()
+        .map(|row| {
+            if row.prior_generation.checked_add(1) != Some(row.claim_generation) {
+                return Err(Error::QueryError(QueryError::from_classified(
+                    QueryErrorCategory::Internal,
+                    "job.claim_generation_not_advanced",
+                    "The database did not advance the job claim generation.",
+                    "check the job_queue status transition trigger",
+                )));
+            }
+            let record = JobQueueRow {
+                id: row.id,
+                job_type: row.job_type,
+                organization_id: row.organization_id,
+                payload: row.payload,
+                status: row.status,
+                priority: row.priority,
+                run_number: row.run_number,
+                attempt: row.attempt,
+                max_attempts: row.max_attempts,
+                timeout_seconds: row.timeout_seconds,
+                next_run_at: row.next_run_at,
+                reap_deferred_until: row.reap_deferred_until,
+                lease_expires_at: row.lease_expires_at,
+                last_heartbeat_at: row.last_heartbeat_at,
+                worker_id: row.worker_id,
+                started_at: row.started_at,
+                finished_at: row.finished_at,
+                stage: row.stage,
+                progress_done: row.progress_done,
+                progress_total: row.progress_total,
+                progress_pct: row.progress_pct,
+                checkpoint: row.checkpoint,
+                output: row.output,
+                idempotency_key: row.idempotency_key,
+                status_reason: row.status_reason,
+                last_error_code: row.last_error_code,
+                last_error_message: row.last_error_message,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            }
+            .into_record()?;
+            ClaimedJob::from_claim(record, row.claim_generation)
+        })
+        .collect()
 }
 
 async fn validate_locked_pending_candidates_tx(
@@ -248,6 +324,7 @@ async fn validate_locked_pending_candidates_tx(
             status::text AS \"status!\",
             attempt,
             next_run_at AS \"next_run_at: RawPgTimestamp\",
+            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
@@ -306,7 +383,9 @@ async fn inspect_malformed_pending_head_tx(
                 jq.run_number,
                 jq.status::text AS status,
                 jq.attempt,
+                jq.claim_generation,
                 jq.next_run_at,
+                jq.reap_deferred_until,
                 jq.lease_expires_at,
                 jq.last_heartbeat_at,
                 jq.worker_id,
@@ -325,10 +404,12 @@ async fn inspect_malformed_pending_head_tx(
          )
          SELECT
             id AS \"id!\",
+            claim_generation AS \"claim_generation!\",
             run_number AS \"run_number!\",
             status AS \"status!\",
             attempt AS \"attempt!\",
             next_run_at AS \"next_run_at!: RawPgTimestamp\",
+            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             worker_id,
@@ -336,7 +417,8 @@ async fn inspect_malformed_pending_head_tx(
             finished_at AS \"finished_at: RawPgTimestamp\"
          FROM head
          WHERE NOT (
-             isfinite(next_run_at)
+             claim_generation < $3
+             AND isfinite(next_run_at)
              AND worker_id IS NULL
              AND lease_expires_at IS NULL
              AND last_heartbeat_at IS NULL
@@ -353,6 +435,7 @@ async fn inspect_malformed_pending_head_tx(
          )",
         allowed_job_types.as_deref(),
         head_window,
+        i64::MAX,
     )
     .fetch_all(&mut **tx)
     .await
@@ -371,6 +454,7 @@ async fn inspect_malformed_pending_head_tx(
             status: row.status,
             attempt,
             next_run_at: row.next_run_at,
+            reap_deferred_until: row.reap_deferred_until,
             lease_expires_at: row.lease_expires_at,
             last_heartbeat_at: row.last_heartbeat_at,
             worker_id: row.worker_id,
@@ -378,16 +462,26 @@ async fn inspect_malformed_pending_head_tx(
             finished_at: row.finished_at,
         }
         .into_state();
-        if let Err(error) = decoded {
-            if logged_count < MAX_MALFORMED_CLAIM_WARNINGS {
-                log_sanitized_malformed_claim_candidate(job_id, run_number, attempt, &error);
-                logged_count += 1;
-            } else {
-                omitted_count += 1;
+        let error = match decoded {
+            Err(error) => error,
+            Ok(_) if row.claim_generation == i64::MAX => {
+                Error::QueryError(QueryError::from_classified(
+                    QueryErrorCategory::Internal,
+                    "job.claim_generation_exhausted",
+                    "The job cannot issue another claim generation.",
+                    "pending job_queue row has reached the maximum claim_generation",
+                ))
             }
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+            Ok(_) => continue,
+        };
+        if logged_count < MAX_MALFORMED_CLAIM_WARNINGS {
+            log_sanitized_malformed_claim_candidate(job_id, run_number, attempt, &error);
+            logged_count += 1;
+        } else {
+            omitted_count += 1;
+        }
+        if first_error.is_none() {
+            first_error = Some(error);
         }
     }
     if omitted_count > 0 {
@@ -425,7 +519,7 @@ fn malformed_head_window_limit(claim_limit: i64) -> i64 {
 
 async fn record_claim_side_effects_tx(
     tx: &mut DbTx<'_>,
-    claimed: &[JobQueueRecord],
+    claimed: &[ClaimedJob],
     request: &ClaimRequest<'_>,
 ) -> Result<()> {
     let job_ids = claimed.iter().map(|job| job.id).collect::<Vec<_>>();
@@ -434,7 +528,7 @@ async fn record_claim_side_effects_tx(
     // Candidate selection and leasing hold these job-row locks until commit.
     // Read each row's run, attempt and stage directly, without parallel arrays
     // or a round trip per job. Any side-effect failure rolls back the whole claim.
-    sqlx::query!(
+    let attempts = sqlx::query!(
         "INSERT INTO job_attempts (
             job_id,
             run_number,
@@ -455,8 +549,13 @@ async fn record_claim_side_effects_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("claim jobs attempt insert", error))?;
+    if attempts.rows_affected() != job_ids.len() as u64 {
+        return Err(claim_batch_mismatch(
+            "job_attempts insert skipped a claimed job",
+        ));
+    }
 
-    sqlx::query!(
+    let events = sqlx::query!(
         "INSERT INTO job_events (
             job_id,
             run_number,
@@ -480,6 +579,11 @@ async fn record_claim_side_effects_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| Error::from_query_sqlx_with_context("claim jobs event insert", error))?;
+    if events.rows_affected() != job_ids.len() as u64 {
+        return Err(claim_batch_mismatch(
+            "job_events insert skipped a claimed job",
+        ));
+    }
 
     Ok(())
 }
@@ -503,6 +607,7 @@ async fn fetch_claim_ids(tx: &mut DbTx<'_>, request: &ClaimRequest<'_>) -> Resul
         request.lease_duration_seconds,
         allowed_job_types.as_deref(),
         resource_head_window,
+        i64::MAX,
     )
     .fetch_all(&mut **tx)
     .await;
@@ -522,36 +627,30 @@ pub(super) async fn release_expired_execution_resource_claims_tx(
     limit: i64,
 ) -> Result<u64> {
     let released = sqlx::query(
-        "WITH expired AS MATERIALIZED (
-            SELECT resource_key
-            FROM job_execution_resource_claims
-            WHERE (
-                release_after IS NOT NULL
-                AND release_after <= clock_timestamp()
-            )
-            OR (
-                release_after IS NULL
-                AND lease_expires_at <= clock_timestamp()
-            )
-            ORDER BY COALESCE(release_after, lease_expires_at) ASC, resource_key ASC
-            FOR UPDATE SKIP LOCKED
+        "WITH releasable AS MATERIALIZED (
+            SELECT claim.resource_key
+            FROM job_execution_resource_claims claim
+            WHERE claim.release_after <= clock_timestamp()
+               OR (
+                   claim.release_after IS NULL
+                   AND claim.lease_expires_at <= clock_timestamp()
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM job_queue jq
+                       WHERE jq.id = claim.job_id
+                         AND jq.run_number = claim.run_number
+                         AND jq.attempt = claim.attempt
+                         AND jq.worker_id = claim.worker_id
+                         AND jq.status = 'LEASED'
+                   )
+               )
+            ORDER BY COALESCE(claim.release_after, claim.lease_expires_at), claim.resource_key
+            FOR UPDATE OF claim SKIP LOCKED
             LIMIT $1
          )
          DELETE FROM job_execution_resource_claims claim
-         USING expired
-         WHERE claim.resource_key = expired.resource_key
-           AND (
-               claim.release_after IS NOT NULL
-               OR NOT EXISTS (
-                   SELECT 1
-                   FROM job_queue jq
-                   WHERE jq.id = claim.job_id
-                     AND jq.run_number = claim.run_number
-                     AND jq.attempt = claim.attempt
-                     AND jq.worker_id = claim.worker_id
-                     AND jq.status = 'LEASED'
-               )
-           )",
+         USING releasable
+         WHERE claim.resource_key = releasable.resource_key",
     )
     .bind(limit)
     .execute(&mut **tx)

@@ -2,7 +2,7 @@
 //! limit-one calls. The same observations support per-call and whole-cell checks.
 use sqlx::types::Uuid;
 
-use super::cells::{BatchLimit, EntryPoint, RowSpec, base_spec};
+use super::cells::{BatchLimit, EntryPoint, RowSpec, companion_spec};
 use super::describe::{describe_invocation, describe_reporting};
 use super::invoke::{self, AttemptKey, CallOutcome, ClaimRejection, Invocation};
 use super::observe::{Observation, Observer, RowDelta, delta};
@@ -120,7 +120,7 @@ impl Cell {
             unreachable!("batch fixture")
         };
         Self {
-            spec: base_spec(self.entry),
+            spec: companion_spec(self.entry),
             rows: CellRows::Batch {
                 odd: healthy,
                 healthy: odd,

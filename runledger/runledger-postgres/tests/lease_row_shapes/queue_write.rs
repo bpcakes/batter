@@ -2,7 +2,7 @@
 use chrono::TimeDelta;
 use serde_json::Value;
 
-use super::observe::{ChangedPart, RowDelta, Snapshot, persisted_deadline};
+use super::observe::{ChangedPart, Deadline, RowDelta, Snapshot, persisted_deadline};
 use super::oracle::Evidence;
 
 #[derive(Clone, Copy)]
@@ -30,12 +30,14 @@ impl QueueWrite {
             Self::Claim => (
                 "lease_expires_at",
                 &[
+                    "reap_deferred_until",
                     "status",
                     "attempt",
                     "worker_id",
                     "started_at",
                     "lease_expires_at",
                     "last_heartbeat_at",
+                    "claim_generation",
                 ],
             ),
             Self::Heartbeat => (
@@ -45,6 +47,7 @@ impl QueueWrite {
             Self::Release => (
                 "next_run_at",
                 &[
+                    "reap_deferred_until",
                     "status",
                     "attempt",
                     "started_at",
@@ -61,6 +64,7 @@ impl QueueWrite {
             Self::Retry => (
                 "next_run_at",
                 &[
+                    "reap_deferred_until",
                     "status",
                     "lease_expires_at",
                     "last_heartbeat_at",
@@ -75,6 +79,7 @@ impl QueueWrite {
             Self::DeadLetter => (
                 "finished_at",
                 &[
+                    "reap_deferred_until",
                     "status",
                     "lease_expires_at",
                     "last_heartbeat_at",
@@ -87,9 +92,10 @@ impl QueueWrite {
                 ],
             ),
         };
-        if (!matches!(self, Self::DeadLetter) && parts.contains(&ChangedPart::DeadLetter))
+        if (!matches!(self, Self::Heartbeat) && !new["reap_deferred_until"].is_null())
+            || (!matches!(self, Self::DeadLetter) && parts.contains(&ChangedPart::DeadLetter))
             || parts.iter().any(|part| matches!(part, ChangedPart::QueueColumn(c) if c != "updated_at" && !columns.contains(&c.as_str())))
-            || persisted_deadline(evidence.before, evidence.after, "updated_at", deadline, delay).is_none()
+            || persisted_deadline(evidence.before, evidence.after, Deadline::FromTransaction(deadline), delay).is_none()
         {
             return false;
         }
@@ -100,7 +106,14 @@ impl QueueWrite {
                 } else {
                     &old["started_at"]
                 };
-                new["last_heartbeat_at"] == new["updated_at"] && new["started_at"] == *first_start
+                // Every other write omits this column above, so it must not change.
+                let next_generation = old["claim_generation"]
+                    .as_i64()
+                    .and_then(|generation| generation.checked_add(1));
+                next_generation.is_some()
+                    && new["claim_generation"].as_i64() == next_generation
+                    && new["last_heartbeat_at"] == new["updated_at"]
+                    && new["started_at"] == *first_start
             }
             Self::Heartbeat => new["last_heartbeat_at"] == new["updated_at"],
             Self::Release => {

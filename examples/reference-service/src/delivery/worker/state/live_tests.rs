@@ -211,6 +211,7 @@ async fn probes(pool: &PgPool) -> Result<(), BoxError> {
         )
         .await?;
     }
+    unreadable_expiry(&worker).await?;
     durable_eligibility(&worker).await?;
     stale_terminal_sources(&worker).await?;
     final_state_reserve_outlives_provider_work(&worker).await?;
@@ -392,29 +393,47 @@ async fn claimed(pool: &PgPool) -> Result<(JobContext, DeliveryJobPayload), BoxE
     ))
 }
 
+/// Return the actual blocked backend, not a timing-only inference.
+async fn wait_for_blocked_backend(pool: &PgPool, blocker: i32) -> Result<i32, BoxError> {
+    Ok(tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                    AND pid <> pg_backend_pid() AND $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(pid) = waiting {
+                return Ok::<_, sqlx::Error>(pid);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??)
+}
+
 async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: LockedRow) -> Result<(), BoxError> {
     let effect_lock = effect_lock == LockedRow::Effect;
     let (context, payload) = claimed(&worker.pool).await?;
     sqlx::query("UPDATE job_queue SET lease_expires_at = clock_timestamp() + interval '2 seconds' WHERE id = $1")
         .bind(context.job_id).execute(&worker.pool).await?;
     let mut blocker = worker.pool.begin().await?;
-    let (query, id, waiting_query) = if effect_lock {
+    let (query, id) = if effect_lock {
         (
-            "SELECT delivery_id FROM reference_delivery_effects WHERE delivery_id = $1 FOR UPDATE",
+            "SELECT pg_backend_pid() FROM reference_delivery_effects WHERE delivery_id = $1 FOR UPDATE",
             payload.delivery_id,
-            "%UPDATE reference_delivery_effects%",
         )
     } else {
         (
-            "SELECT id FROM job_queue WHERE id = $1 FOR UPDATE",
+            "SELECT pg_backend_pid() FROM job_queue WHERE id = $1 FOR UPDATE",
             context.job_id,
-            "%SELECT id FROM job_queue WHERE id = $1 FOR UPDATE%",
         )
     };
     // Both query alternatives above are static, controlled test SQL.
-    sqlx::query(sqlx::AssertSqlSafe(query))
+    let blocker_pid: i32 = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(id)
-        .execute(&mut *blocker)
+        .fetch_one(&mut *blocker)
         .await?;
     let mutation = in_invocation(PROBE_BUDGET, context.clone(), {
         let (worker, payload) = (worker.clone(), payload.clone());
@@ -432,26 +451,30 @@ async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: LockedRow) -> Re
         }
     });
     let release = async {
+        wait_for_blocked_backend(&worker.pool, blocker_pid).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
-                        AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND query LIKE $1)",
-                ).bind(waiting_query).fetch_one(&worker.pool).await?;
-                if waiting { break; }
-                tokio::task::yield_now().await;
-            }
-            let live: bool = sqlx::query_scalar("SELECT lease_expires_at > clock_timestamp() FROM job_queue WHERE id = $1")
-                .bind(context.job_id).fetch_one(&worker.pool).await?;
+            let live: bool = sqlx::query_scalar(
+                "SELECT lease_expires_at > clock_timestamp() FROM job_queue WHERE id = $1",
+            )
+            .bind(context.job_id)
+            .fetch_one(&worker.pool)
+            .await?;
             assert!(live, "must witness the blocked mutation before expiry");
             loop {
-                let expired: bool = sqlx::query_scalar("SELECT lease_expires_at <= clock_timestamp() FROM job_queue WHERE id = $1")
-                    .bind(context.job_id).fetch_one(&worker.pool).await?;
-                if expired { break; }
+                let expired: bool = sqlx::query_scalar(
+                    "SELECT lease_expires_at <= clock_timestamp() FROM job_queue WHERE id = $1",
+                )
+                .bind(context.job_id)
+                .fetch_one(&worker.pool)
+                .await?;
+                if expired {
+                    break;
+                }
                 tokio::task::yield_now().await;
             }
             Ok::<_, BoxError>(())
-        }).await??;
+        })
+        .await??;
         blocker.commit().await?;
         Ok::<_, BoxError>(())
     };
@@ -470,6 +493,29 @@ async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: LockedRow) -> Re
         state, "AWAITING_ATTEMPT",
         "failed authority check must roll back effect writes"
     );
+    Ok(())
+}
+
+async fn unreadable_expiry(worker: &DeliveryWorker) -> Result<(), BoxError> {
+    let (context, _) = claimed(&worker.pool).await?;
+    for expiry in ["infinity", "270000-01-01 UTC"] {
+        sqlx::query("UPDATE job_queue SET lease_expires_at = $2::text::timestamptz WHERE id = $1")
+            .bind(context.job_id)
+            .bind(expiry)
+            .execute(&worker.pool)
+            .await?;
+        let worker = worker.clone();
+        let refused = in_invocation(PROBE_BUDGET, context.clone(), move |execution| {
+            Box::pin(async move {
+                matches!(
+                    worker.begin_live_effect(execution).await,
+                    Err(StateError::LeaseLost)
+                )
+            })
+        })
+        .await;
+        assert!(refused, "effect transaction accepted {expiry}");
+    }
     Ok(())
 }
 

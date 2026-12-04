@@ -10,6 +10,8 @@ use runledger_core::jobs::{
 use runledger_postgres::jobs::{enqueue_workflow_run, list_workflow_steps};
 use runledger_postgres::{MIGRATOR, SchemaCompatibilityError, WorkflowJobLinkTriggerProblem};
 mod support;
+#[path = "migrations/versions.rs"]
+mod versions;
 use runledger_test_support::{
     EphemeralDatabase, acquire_test_db_connection_budget, setup_unmigrated_ephemeral_pool,
     teardown_ephemeral_pool,
@@ -22,49 +24,8 @@ use support::{
     migrate_profiled as migrate_after_idempotency_cutover,
     verify_profiled as ensure_schema_compatible_after_idempotency_cutover,
 };
+use versions::*;
 
-const ENQUEUE_REQUEST_CUTOVER_VERSION: i64 = 202605220001;
-const V0_6_LATEST_MIGRATION_VERSION: i64 = 202606030001;
-const REPLAY_METRICS_MIGRATION_VERSION: i64 = 202607190001;
-const CONTINUATION_METRICS_VALIDATION_MIGRATION_VERSION: i64 = 202607250001;
-const WORKFLOW_CONTINUATION_MIGRATION_VERSION: i64 = 202607280001;
-const WORKFLOW_ACTIVE_CLAIMS_MIGRATION_VERSION: i64 = 202607280002;
-const HANDLER_RETRY_AUDIT_MIGRATION_VERSION: i64 = 202607280003;
-const JOB_EXECUTION_RESOURCES_MIGRATION_VERSION: i64 = 202607280004;
-const WORKFLOW_RECOVERIES_MIGRATION_VERSION: i64 = 202607280005;
-const JOB_ENQUEUE_INTENTS_MIGRATION_VERSION: i64 = 202608180001;
-const CONTINUATION_METRICS_CTE_MIGRATION_VERSION: i64 = 202608230001;
-const WORKFLOW_STEP_JOB_LINK_EXPAND_MIGRATION_VERSION: i64 = 202608240001;
-const WORKFLOW_STEP_JOB_LINK_CONTRACT_MIGRATION_VERSION: i64 = 202608240002;
-const JOB_SUMMARY_PAGINATION_MIGRATION_VERSION: i64 = 202609050001;
-const COMPATIBILITY_FENCE_EXEMPT_MIGRATION_VERSIONS: &[i64] = &[
-    // Adds replay lineage and a read-only metrics view without changing legacy writes.
-    REPLAY_METRICS_MIGRATION_VERSION,
-    // Replaces only the metrics view definition; queue storage is unchanged.
-    CONTINUATION_METRICS_VALIDATION_MIGRATION_VERSION,
-    // Adds opt-in columns and constraints whose defaults preserve legacy behavior.
-    WORKFLOW_CONTINUATION_MIGRATION_VERSION,
-    // Adds a claim table that is unused until the coordinated enqueue API is called.
-    WORKFLOW_ACTIVE_CLAIMS_MIGRATION_VERSION,
-    // Adds nullable retry-audit columns that legacy writers leave empty.
-    HANDLER_RETRY_AUDIT_MIGRATION_VERSION,
-    // Adds nullable resource columns; legacy leasing remains compatible until
-    // an application opts a row into resource coordination.
-    JOB_EXECUTION_RESOURCES_MIGRATION_VERSION,
-    // Adds recovery lineage and snapshots that legacy writers never invoke.
-    WORKFLOW_RECOVERIES_MIGRATION_VERSION,
-    // Adds an opt-in intent table that older workers and non-retention writers
-    // ignore. Promoted rows deliberately fence linked-job deletion, so rollout
-    // must order application retention as documented by the public API.
-    JOB_ENQUEUE_INTENTS_MIGRATION_VERSION,
-    // Refactors only the continuation metrics view query; its columns and
-    // result semantics are unchanged.
-    CONTINUATION_METRICS_CTE_MIGRATION_VERSION,
-    // Keeps the legacy reciprocal column as a trigger-maintained projection so
-    // old and new binaries can coexist before the fenced contract migration.
-    WORKFLOW_STEP_JOB_LINK_EXPAND_MIGRATION_VERSION,
-    JOB_SUMMARY_PAGINATION_MIGRATION_VERSION, // Additive pagination indexes.
-];
 const TEST_HARNESS_POOL_CONNECTIONS: u32 = 4;
 
 #[tokio::test]
@@ -222,42 +183,8 @@ async fn schema_snapshot_starts_after_authoritative_locks_settle() {
     harness.teardown().await;
 }
 
-#[tokio::test]
-async fn summary_indexes_are_required_by_startup_but_not_the_custom_compatibility_fence() {
-    let harness = TestHarness::fresh("summary_index_startup").await;
-    record_postgres_18_server_version(&harness.pool, "summary index startup guard").await;
-    apply_runledger_migrations_through(
-        &harness.pool,
-        WORKFLOW_STEP_JOB_LINK_CONTRACT_MIGRATION_VERSION,
-    )
-    .await;
-    let error = ensure_schema_compatible_after_idempotency_cutover(&harness.pool)
-        .await
-        .expect_err("current startup must require the additive index migration");
-    assert!(
-        matches!(
-            error,
-            SchemaCompatibilityError::Incompatible(sqlx::migrate::MigrateError::VersionTooNew(
-                JOB_SUMMARY_PAGINATION_MIGRATION_VERSION,
-                _
-            ))
-        ),
-        "unexpected startup error: {error}"
-    );
-    apply_runledger_migration(&harness.pool, JOB_SUMMARY_PAGINATION_MIGRATION_VERSION).await;
-    ensure_schema_compatible_after_idempotency_cutover(&harness.pool)
-        .await
-        .expect("startup accepts SQLx history without a custom fence entry");
-    let recorded: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM runledger_migration_history WHERE version = $1)",
-    )
-    .bind(JOB_SUMMARY_PAGINATION_MIGRATION_VERSION)
-    .fetch_one(&harness.pool)
-    .await
-    .expect("custom fence");
-    assert!(!recorded);
-    harness.teardown().await;
-}
+#[path = "migrations/additive.rs"]
+mod additive;
 
 struct TestHarness {
     pool: PgPool,
@@ -1129,9 +1056,11 @@ async fn workflow_step_job_link_rollout_backfills_and_supports_mixed_writers() {
         .await;
 
     let workflow_run_id = seed_and_expand_workflow_job_links(&harness.pool).await;
-    // Apply later additive indexes while deliberately retaining expand-schema
+    // Apply later additive migrations while deliberately retaining expand-schema
     // triggers and mixed writers; the contract migration remains unapplied.
     apply_runledger_migration(&harness.pool, JOB_SUMMARY_PAGINATION_MIGRATION_VERSION).await;
+    apply_runledger_migration(&harness.pool, JOB_CLAIM_GENERATION_MIGRATION_VERSION).await;
+    additive::prepare_and_adopt_reaper_index(&harness.pool).await;
     let new_job_id = assert_expand_mixed_writers(&harness.pool, workflow_run_id).await;
     assert_expand_trigger_guard_rejections(&harness.pool).await;
     assert_expand_trigger_modes(&harness.pool).await;

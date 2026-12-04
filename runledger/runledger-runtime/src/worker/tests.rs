@@ -11,12 +11,14 @@ use runledger_core::jobs::{
     JobFailureKind, JobRetryTiming, JobStatus, JobType, JobTypeName, StepKey,
     WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder, WorkflowStepStatus, WorkflowType,
 };
+use runledger_postgres::jobs::test_support::edit_claimed_job;
 use runledger_postgres::jobs::{
     JobCompletionUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureUpdate, JobLeaseIdentity,
-    JobOrdinaryProgressUpdate, JobRunningUpdate, claim_prestart_jobs, complete_job_failure,
-    complete_job_success, enqueue_job, enqueue_workflow_run, get_job_by_id, heartbeat_job,
-    list_job_events, list_workflow_steps, mark_job_running, reap_expired_leases,
-    release_unstarted_job_claim, update_job_ordinary_progress, upsert_job_definition_tx,
+    JobOrdinaryProgressUpdate, JobRunningUpdate, claim_prestart_jobs,
+    complete_job_failure_for_lease, complete_job_success_for_lease, enqueue_job,
+    enqueue_workflow_run, get_job_by_id, heartbeat_job_for_lease, list_job_events,
+    list_workflow_steps, mark_job_running_for_lease, reap_expired_leases,
+    release_unstarted_job_claim, update_job_ordinary_progress_for_lease, upsert_job_definition_tx,
 };
 use runledger_test_support::{
     setup_ephemeral_pool_with_untracked_migrations as setup_ephemeral_pool, teardown_ephemeral_pool,
@@ -648,12 +650,9 @@ impl JobHandler for CheckpointingDeadLetterHandler {
         _payload: Value,
     ) -> Result<JobCompletion, JobFailure> {
         let checkpoint = json!({"cursor": "persisted-during-handler"});
-        update_job_ordinary_progress(
+        update_job_ordinary_progress_for_lease(
             &self.pool,
-            context.job_id,
-            context.run_number,
-            context.attempt,
-            &context.worker_id,
+            running_claim_identity(&self.pool, &context).await,
             &JobOrdinaryProgressUpdate {
                 progress_done: Some(1),
                 progress_total: Some(2),
@@ -1003,7 +1002,7 @@ impl JobHandler for TerminalHookPanicHandler {
     }
 }
 
-async fn claim_one_job(pool: &PgPool, worker_id: &str) -> runledger_postgres::jobs::JobQueueRecord {
+async fn claim_one_job(pool: &PgPool, worker_id: &str) -> runledger_postgres::jobs::ClaimedJob {
     let mut claimed = claim_prestart_jobs(pool, worker_id, 30, 1)
         .await
         .expect("claim jobs");

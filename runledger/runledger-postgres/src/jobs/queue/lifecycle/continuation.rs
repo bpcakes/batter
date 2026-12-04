@@ -1,6 +1,5 @@
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobStage, JobStatus};
-use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, JobLeaseDecodeError, QueryError, Result};
 
@@ -51,31 +50,12 @@ fn continuation_next_run_at(base_at: DateTime<Utc>, delay_us: i64) -> Result<Dat
         })
 }
 
-/// Successfully closes the current attempt of a direct job and schedules the
-/// same logical job for another run.
-///
-/// The transition applies only while the exact `(job_id, run_number, attempt,
-/// worker_id)` lease is still live. Progress and checkpoint values are retained
-/// across the run boundary, while the failure-attempt budget resets.
-/// Workflow-managed steps that did not opt in are rejected with
-/// `job.workflow_handler_continuation_not_enabled`.
-pub async fn complete_job_continuation(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    continuation: &JobContinuationUpdate<'_>,
-) -> Result<()> {
-    complete_job_continuation_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        continuation,
-    )
-    .await
-}
-
 /// Closes an exact live lease and schedules the next run of the job.
+///
+/// Migration: `complete_job_continuation` was removed. It took the job, run, attempt and worker
+/// separately, which cannot tell a claim from a later reclaim with the same
+/// values. Pass [`ClaimedJob::identity`](crate::jobs::ClaimedJob::identity)
+/// instead.
 pub async fn complete_job_continuation_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -86,23 +66,12 @@ pub async fn complete_job_continuation_for_lease(
         .map(|_| ())
 }
 
-pub async fn complete_job_continuation_with_outcome(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    continuation: &JobContinuationUpdate<'_>,
-) -> Result<JobContinuationOutcome> {
-    complete_job_continuation_with_outcome_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        continuation,
-    )
-    .await
-}
-
 /// Closes an exact live lease, schedules the next run, and returns its outcome.
+///
+/// Migration: `complete_job_continuation_with_outcome` was removed. It took the job, run, attempt and worker
+/// separately, which cannot tell a claim from a later reclaim with the same
+/// values. Pass [`ClaimedJob::identity`](crate::jobs::ClaimedJob::identity)
+/// instead.
 pub async fn complete_job_continuation_with_outcome_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -127,7 +96,7 @@ pub async fn complete_job_continuation_with_outcome_for_lease(
         )
         .await;
     };
-    if let Err(error) = on_handler_continuation(&mut tx, identity.job_id).await {
+    if let Err(error) = on_handler_continuation(&mut tx, identity.job_id()).await {
         ensure_rejection_rollback_succeeded(tx.rollback().await)?;
         return Err(error);
     }
@@ -150,7 +119,7 @@ pub async fn complete_job_continuation_with_outcome_for_lease(
     let Some(next_run) = advance_live_lease_to_next_run_tx(
         &mut tx,
         &AdvanceJobToNextRun {
-            job_id: identity.job_id,
+            job_id: identity.job_id(),
             preserve_missing_resume_state: true,
             progress_done: progress.progress_done,
             progress_total: progress.progress_total,
@@ -159,9 +128,10 @@ pub async fn complete_job_continuation_with_outcome_for_lease(
             status_reason: Some(HANDLER_CONTINUATION_REASON),
         },
         LiveLeaseGuard {
-            run_number: identity.run_number,
-            attempt: identity.attempt,
-            worker_id: identity.worker_id,
+            run_number: identity.run_number(),
+            attempt: identity.attempt(),
+            worker_id: identity.worker_id(),
+            claim_generation: identity.claim_generation(),
         },
         "complete job continuation",
     )
@@ -202,12 +172,12 @@ pub async fn complete_job_continuation_with_outcome_for_lease(
     })?;
 
     Ok(JobContinuationOutcome {
-        job_id: identity.job_id,
+        job_id: identity.job_id(),
         job_type,
         organization_id: lookup.organization_id,
-        completed_run_number: identity.run_number,
+        completed_run_number: identity.run_number(),
         next_run_number: next_run.run_number,
-        attempt: identity.attempt,
+        attempt: identity.attempt(),
         max_attempts: lookup.max_attempts,
         next_run_at,
         progress_done: progress.progress_done,
@@ -227,9 +197,9 @@ async fn record_handler_continuation_tx(
     insert_requeued_event_tx(
         tx,
         RequeuedJobEvent {
-            job_id: identity.job_id,
-            completed_run_number: identity.run_number,
-            attempt: Some(identity.attempt),
+            job_id: identity.job_id(),
+            completed_run_number: identity.run_number(),
+            attempt: Some(identity.attempt()),
             stage: Some(JobStage::Queued.as_db_value()),
             progress_done: progress.progress_done,
             progress_total: progress.progress_total,

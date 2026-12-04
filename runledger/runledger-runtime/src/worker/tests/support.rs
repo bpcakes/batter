@@ -1,12 +1,32 @@
 use super::*;
 
+/// Rebuilds the running claim's identity for a handler that writes directly to
+/// the queue. A handler receives a `JobContext`, which carries no identity.
+pub(super) async fn running_claim_identity<'a>(
+    pool: &PgPool,
+    context: &'a JobContext,
+) -> JobLeaseIdentity<'a> {
+    let generation = sqlx::query_scalar("SELECT claim_generation FROM job_queue WHERE id = $1")
+        .bind(context.job_id)
+        .fetch_one(pool)
+        .await
+        .expect("read running claim generation");
+    runledger_postgres::jobs::test_support::job_lease_identity(
+        context.job_id,
+        context.run_number,
+        context.attempt,
+        &context.worker_id,
+        generation,
+    )
+}
+
 pub(super) async fn enqueue_and_claim_job(
     pool: &PgPool,
     job_type: JobType<'static>,
     max_attempts: i32,
     payload: Value,
     worker_id: &str,
-) -> (uuid::Uuid, runledger_postgres::jobs::JobQueueRecord) {
+) -> (uuid::Uuid, runledger_postgres::jobs::ClaimedJob) {
     enqueue_and_claim_job_with_lease_ttl(pool, job_type, max_attempts, payload, worker_id, 30).await
 }
 
@@ -17,7 +37,7 @@ pub(super) async fn enqueue_and_claim_job_with_lease_ttl(
     payload: Value,
     worker_id: &str,
     lease_ttl_seconds: i32,
-) -> (uuid::Uuid, runledger_postgres::jobs::JobQueueRecord) {
+) -> (uuid::Uuid, runledger_postgres::jobs::ClaimedJob) {
     let mut tx = pool.begin().await.expect("begin tx");
     upsert_job_definition_tx(
         &mut tx,

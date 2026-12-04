@@ -44,26 +44,6 @@ async fn confirm(
     .await
 }
 
-/// Return the actual blocked backend, not a timing-only inference.
-async fn waiter(pool: &PgPool, blocker: i32) -> Result<i32, BoxError> {
-    Ok(tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let waiting: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
-                    AND pid <> pg_backend_pid() AND $1 = ANY(pg_blocking_pids(pid))",
-            )
-            .bind(blocker)
-            .fetch_optional(pool)
-            .await?;
-            if let Some(pid) = waiting {
-                return Ok::<_, sqlx::Error>(pid);
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await??)
-}
-
 async fn replacement_first(worker: &DeliveryWorker, expire: Expiry) -> Result<(), BoxError> {
     let expire = expire == Expiry::Expired;
     let (context, payload) = prepared(worker).await?;
@@ -82,7 +62,7 @@ async fn replacement_first(worker: &DeliveryWorker, expire: Expiry) -> Result<()
     let confirmation =
         tokio::time::timeout(Duration::from_secs(8), confirm(worker, &context, &payload));
     let release = async {
-        waiter(&worker.pool, pid).await?;
+        wait_for_blocked_backend(&worker.pool, pid).await?;
         // The record wait must not starve native lease maintenance.
         let mut heartbeat = worker.pool.begin().await?;
         sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE NOWAIT")
@@ -145,7 +125,7 @@ async fn confirmation_first(worker: &DeliveryWorker) -> Result<(), BoxError> {
     let confirmation =
         tokio::time::timeout(Duration::from_secs(8), confirm(worker, &context, &payload));
     let replace = async {
-        let confirming_pid = waiter(&worker.pool, pid).await?;
+        let confirming_pid = wait_for_blocked_backend(&worker.pool, pid).await?;
         let replacement = tokio::time::timeout(Duration::from_secs(5), async {
             let mut transaction = worker.pool.begin().await?;
             sqlx::query("UPDATE reference_records SET generation = 2 WHERE id = $1")
@@ -165,7 +145,7 @@ async fn confirmation_first(worker: &DeliveryWorker) -> Result<(), BoxError> {
             Ok::<_, BoxError>(())
         });
         let release = async {
-            waiter(&worker.pool, confirming_pid).await?;
+            wait_for_blocked_backend(&worker.pool, confirming_pid).await?;
             effect_blocker.commit().await?;
             Ok::<_, BoxError>(())
         };

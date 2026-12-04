@@ -9,12 +9,13 @@ use super::super::row_decode::parse_job_stage;
 use super::super::rows::{JobLeaseStateRow, RawPgTimestamp};
 use super::super::types::{JobLeaseIdentity, JobLeaseState};
 use super::super::workflows::on_claim_released;
+use super::MAX_LEASE_EXPIRY;
 use super::attempts::{ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART, AttemptExecution};
 use super::events::{
     RequeuedEventPayload, RequeuedJobEvent,
     insert_requeued_event_tx as insert_job_requeued_event_tx,
 };
-use super::lifecycle_timeouts::{cap_job_row_lock_timeout_tx, restore_job_row_lock_timeout_tx};
+use super::lifecycle_timeouts::cap_job_row_lock_timeout_tx;
 
 #[derive(Clone, Copy)]
 pub(super) struct UnstartedClaimIdentity<'a> {
@@ -22,15 +23,17 @@ pub(super) struct UnstartedClaimIdentity<'a> {
     pub run_number: i32,
     pub attempt: i32,
     pub worker_id: &'a str,
+    pub claim_generation: i64,
 }
 
 impl<'a> UnstartedClaimIdentity<'a> {
     const fn from_live_lease(identity: JobLeaseIdentity<'a>) -> Self {
         Self {
-            job_id: identity.job_id,
-            run_number: identity.run_number,
-            attempt: identity.attempt,
-            worker_id: identity.worker_id,
+            job_id: identity.job_id(),
+            run_number: identity.run_number(),
+            attempt: identity.attempt(),
+            worker_id: identity.worker_id(),
+            claim_generation: identity.claim_generation(),
         }
     }
 
@@ -44,25 +47,40 @@ pub(super) enum TryReleaseUnstartedClaimResult {
     NotApplicable,
 }
 
-enum UnstartedClaimReleaseDecision {
-    Release,
-    OwnerMismatch,
-    NotApplicable,
-}
-
 async fn lock_and_classify_unstarted_claim_tx(
     tx: &mut DbTx<'_>,
     identity: UnstartedClaimIdentity<'_>,
-) -> Result<UnstartedClaimReleaseDecision> {
-    // Lock the job row before any mutation and apply the same canonical lease
-    // and attempt classification used by the reaper so malformed lease rows,
-    // missing attempt rows, and prestart attempts carrying a legacy running
-    // event fail with a typed JobLeaseDecodeError before erasing evidence.
+) -> Result<()> {
+    // Only the exact live claim may acquire a lock. A miss can still have
+    // diagnostic evidence, but no subsequent read can grant the missing lock.
+    let locked_job = sqlx::query_scalar!(
+        "SELECT id FROM job_queue
+         WHERE id = $1 AND run_number = $2 AND status = 'LEASED'
+           AND attempt = $3 AND worker_id = $4 AND claim_generation = $5
+           AND lease_expires_at > clock_timestamp()
+           AND lease_expires_at <= $6
+         FOR NO KEY UPDATE",
+        identity.job_id,
+        identity.run_number,
+        identity.attempt,
+        identity.worker_id,
+        identity.claim_generation,
+        MAX_LEASE_EXPIRY,
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| {
+        Error::from_query_sqlx_with_context("lock unstarted job claim for release", error)
+    })?;
+
+    // Read the queue, attempt and legacy start evidence in one snapshot for
+    // both paths. A reclaimed job's attempt belongs to its new identity.
     let row = sqlx::query!(
         "SELECT
             jq.status::text AS \"status!\",
             jq.attempt,
             jq.next_run_at AS \"next_run_at: RawPgTimestamp\",
+            jq.reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",
             jq.lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",
             jq.last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",
             jq.worker_id,
@@ -87,26 +105,23 @@ async fn lock_and_classify_unstarted_claim_tx(
            ON ja.job_id = jq.id
           AND ja.run_number = jq.run_number
           AND ja.attempt = jq.attempt
-         WHERE jq.id = $1
-           AND jq.run_number = $2
-         FOR NO KEY UPDATE OF jq",
+         WHERE jq.id = $1 AND jq.run_number = $2 AND jq.claim_generation = $3",
         identity.job_id,
         identity.run_number,
+        identity.claim_generation,
     )
     .fetch_optional(&mut **tx)
     .await
     .map_err(|error| {
-        Error::from_query_sqlx_with_context("lock unstarted job claim for release", error)
-    })?;
-
-    let Some(row) = row else {
-        return Ok(UnstartedClaimReleaseDecision::NotApplicable);
-    };
+        Error::from_query_sqlx_with_context("classify unstarted job claim for release", error)
+    })?
+    .ok_or_else(unstarted_claim_release_not_applicable_error)?;
 
     let lease = JobLeaseStateRow {
         status: row.status,
         attempt: row.attempt,
         next_run_at: row.next_run_at,
+        reap_deferred_until: row.reap_deferred_until,
         lease_expires_at: row.lease_expires_at,
         last_heartbeat_at: row.last_heartbeat_at,
         worker_id: row.worker_id,
@@ -114,22 +129,20 @@ async fn lock_and_classify_unstarted_claim_tx(
         finished_at: row.finished_at,
     }
     .into_state()?;
-
     let JobLeaseState::Leased {
         owner,
-        heartbeat,
         attempt,
+        heartbeat,
         ..
     } = lease
     else {
-        return Ok(UnstartedClaimReleaseDecision::NotApplicable);
+        return Err(unstarted_claim_release_not_applicable_error());
     };
-
     if owner.as_str() != identity.worker_id {
-        return Ok(UnstartedClaimReleaseDecision::OwnerMismatch);
+        return Err(lease_owner_mismatch_error());
     }
     if attempt.get() != identity.attempt {
-        return Ok(UnstartedClaimReleaseDecision::NotApplicable);
+        return Err(unstarted_claim_release_not_applicable_error());
     }
 
     let stage = parse_job_stage(row.stage)?;
@@ -142,19 +155,28 @@ async fn lock_and_classify_unstarted_claim_tx(
     )?;
 
     match execution {
-        AttemptExecution::PrestartUnstarted => Ok(UnstartedClaimReleaseDecision::Release),
+        AttemptExecution::PrestartUnstarted => locked_job
+            .map(|_| ())
+            .ok_or_else(unstarted_claim_release_not_applicable_error),
         AttemptExecution::UnstartedOrNonRunning
         | AttemptExecution::StartedWithoutRenewalHeartbeat { .. }
         | AttemptExecution::StartedWithRenewalHeartbeat { .. } => {
-            Ok(UnstartedClaimReleaseDecision::NotApplicable)
+            Err(unstarted_claim_release_not_applicable_error())
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ReleaseAuthority {
+    LiveWorker,
+    ExpiredLeaseReaper,
 }
 
 async fn release_unstarted_job_queue_row_tx(
     tx: &mut DbTx<'_>,
     identity: UnstartedClaimIdentity<'_>,
     retry_delay_ms: i32,
+    authority: ReleaseAuthority,
 ) -> Result<u64> {
     let rows_affected = sqlx::query!(
         "UPDATE job_queue
@@ -178,6 +200,8 @@ async fn release_unstarted_job_queue_row_tx(
            AND attempt = $3
            AND status = 'LEASED'
            AND worker_id = $4
+           AND claim_generation = $8
+           AND ($9 OR (lease_expires_at > clock_timestamp() AND lease_expires_at <= $10))
            AND EXISTS (
                 SELECT 1
                 FROM job_attempts ja
@@ -203,6 +227,9 @@ async fn release_unstarted_job_queue_row_tx(
         identity.should_reset_started_at(),
         i64::from(retry_delay_ms.max(0)),
         ATTEMPT_CLAIM_ORIGIN_WORKER_PRESTART,
+        identity.claim_generation,
+        matches!(authority, ReleaseAuthority::ExpiredLeaseReaper),
+        MAX_LEASE_EXPIRY,
     )
     .execute(&mut **tx)
     .await
@@ -241,7 +268,13 @@ pub(super) async fn try_release_unstarted_job_claim_tx(
     reason: &str,
     retry_delay_ms: i32,
 ) -> Result<TryReleaseUnstartedClaimResult> {
-    let updated = release_unstarted_job_queue_row_tx(tx, identity, retry_delay_ms).await?;
+    let updated = release_unstarted_job_queue_row_tx(
+        tx,
+        identity,
+        retry_delay_ms,
+        ReleaseAuthority::ExpiredLeaseReaper,
+    )
+    .await?;
     if updated == 0 {
         return Ok(TryReleaseUnstartedClaimResult::NotApplicable);
     }
@@ -283,30 +316,16 @@ async fn release_unstarted_job_claim_tx(
     retry_delay_ms: i32,
 ) -> Result<()> {
     let identity = UnstartedClaimIdentity::from_live_lease(identity);
-    let previous_lock_timeout = cap_job_row_lock_timeout_tx(
+    cap_job_row_lock_timeout_tx(tx, "cap unstarted job claim release lock timeout").await?;
+    lock_and_classify_unstarted_claim_tx(tx, identity).await?;
+    // The queue UPDATE also locks the execution-resource claim in its trigger.
+    let updated = release_unstarted_job_queue_row_tx(
         tx,
-        "cap unstarted job claim release row-lock acquisition timeout",
+        identity,
+        retry_delay_ms,
+        ReleaseAuthority::LiveWorker,
     )
     .await?;
-    let decision = lock_and_classify_unstarted_claim_tx(tx, identity).await?;
-    restore_job_row_lock_timeout_tx(
-        tx,
-        &previous_lock_timeout,
-        "restore unstarted job claim release row-lock timeout",
-    )
-    .await?;
-
-    match decision {
-        UnstartedClaimReleaseDecision::Release => {}
-        UnstartedClaimReleaseDecision::OwnerMismatch => {
-            return Err(lease_owner_mismatch_error());
-        }
-        UnstartedClaimReleaseDecision::NotApplicable => {
-            return Err(unstarted_claim_release_not_applicable_error());
-        }
-    }
-
-    let updated = release_unstarted_job_queue_row_tx(tx, identity, retry_delay_ms).await?;
     if updated == 0 {
         return Err(unstarted_claim_release_not_applicable_error());
     }
@@ -325,6 +344,19 @@ async fn rollback_release(tx: DbTx<'_>, operation: Error) -> Error {
 }
 
 /// Releases an exact live worker lease before execution has started.
+///
+/// A replaced generation returns the unstarted-release refusal before decoding
+/// the replacement. An unreadable expiry on the caller's generation is diagnosed
+/// without locking the job row. An expired
+/// exact claim can still report a malformed attempt through
+/// [`QueryError::lease_decode_error`](crate::QueryError::lease_decode_error).
+///
+/// Each lock wait through commit, including resource and workflow updates,
+/// is capped at five seconds or the caller’s shorter lock timeout. On lock
+/// contention and acknowledged rollback, the query error retains
+/// [`PostgresLockNotAvailable`](crate::QueryErrorKind::PostgresLockNotAvailable)
+/// and SQLSTATE `55P03`. A later call with the same identity checks the live
+/// lease again.
 pub async fn release_unstarted_job_claim(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,

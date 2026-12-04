@@ -1,0 +1,157 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH head AS MATERIALIZED (\n            SELECT\n                jq.id,\n                jq.run_number,\n                jq.status::text AS status,\n                jq.attempt,\n                jq.claim_generation,\n                jq.next_run_at,\n                jq.reap_deferred_until,\n                jq.lease_expires_at,\n                jq.last_heartbeat_at,\n                jq.worker_id,\n                jq.started_at,\n                jq.finished_at\n            FROM job_queue jq\n            WHERE jq.status = 'PENDING'\n              AND jq.next_run_at <= now()\n              AND ($1::text[] IS NULL OR jq.job_type = ANY($1::text[]))\n            ORDER BY\n                jq.priority DESC,\n                jq.next_run_at ASC,\n                jq.created_at ASC,\n                jq.id ASC\n            LIMIT $2\n         )\n         SELECT\n            id AS \"id!\",\n            claim_generation AS \"claim_generation!\",\n            run_number AS \"run_number!\",\n            status AS \"status!\",\n            attempt AS \"attempt!\",\n            next_run_at AS \"next_run_at!: RawPgTimestamp\",\n            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",\n            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",\n            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",\n            worker_id,\n            started_at AS \"started_at: RawPgTimestamp\",\n            finished_at AS \"finished_at: RawPgTimestamp\"\n         FROM head\n         WHERE NOT (\n             claim_generation < $3\n             AND isfinite(next_run_at)\n             AND worker_id IS NULL\n             AND lease_expires_at IS NULL\n             AND last_heartbeat_at IS NULL\n             AND finished_at IS NULL\n             AND (\n                 (attempt = 0 AND started_at IS NULL)\n                 OR (\n                     attempt > 0\n                     AND started_at IS NOT NULL\n                     AND isfinite(started_at)\n                     AND started_at <= '262142-12-31T23:59:59.999999Z'::timestamptz\n                 )\n             )\n         )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "claim_generation!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "claim_generation"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "run_number!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "run_number"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "attempt!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "next_run_at!: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "next_run_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "reap_deferred_until: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "reap_deferred_until"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "lease_expires_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "lease_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "last_heartbeat_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "last_heartbeat_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "worker_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "worker_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "started_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "finished_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "9a1d139b5c188990ddc36d30980d09377c748fd2025c0406a0762fb15e602c0b"
+}

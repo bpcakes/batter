@@ -13,10 +13,16 @@ pub(super) async fn probe(
     fixture.set_lookup(super::super::provider::LookupBehavior::Stored);
     let before = fixture.counts();
     let submitted = submit(pool, 0x41d, "stale-lease-fence", 15).await?;
-    sqlx::query("UPDATE job_queue SET attempt = max_attempts - 1 WHERE id = $1")
-        .bind(submitted.job_id)
-        .execute(pool)
-        .await?;
+    // A `PENDING` job with attempts must also have a start time. Claim skips one
+    // without it as malformed, and the worker would never reach the fence.
+    sqlx::query(
+        "UPDATE job_queue
+            SET attempt = max_attempts - 1, started_at = clock_timestamp()
+          WHERE id = $1",
+    )
+    .bind(submitted.job_id)
+    .execute(pool)
+    .await?;
     let worker =
         ExecutableChild::start_provider_worker(endpoint, provider_url, "provider-lease-fence")?;
 
@@ -35,18 +41,16 @@ pub(super) async fn probe(
         }
 
         let mut transaction = pool.begin().await?;
-        let locked: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM job_queue WHERE id = $1 AND status::text = 'LEASED' FOR UPDATE",
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM job_queue WHERE id = $1 AND status = 'LEASED' FOR UPDATE",
         )
         .bind(submitted.job_id)
         .fetch_optional(&mut *transaction)
-        .await?;
-        if locked != Some(submitted.job_id) {
-            return Err("lease-fence probe could not lock the active native lease".into());
-        }
+        .await?
+        .ok_or("lease-fence probe could not lock the active native lease")?;
 
         fixture.release_response();
-        wait_for_effect_fence_wait(pool).await?;
+        wait_for_effect_fence_wait(pool, blocker).await?;
         let revoked = sqlx::query(
             "UPDATE job_queue
                 SET status = 'DEAD_LETTERED',
@@ -124,19 +128,23 @@ async fn assert_terminal_projection(pool: &PgPool, delivery_id: Uuid) -> ProbeRe
     .await
 }
 
-async fn wait_for_effect_fence_wait(pool: &PgPool) -> ProbeResult {
+async fn wait_for_effect_fence_wait(pool: &PgPool, blocker: i32) -> ProbeResult {
     tokio::time::timeout(EXTERNAL_EFFECT_ALLOWANCE, async {
         loop {
+            // Confirmation already holds its record FOR SHARE. A heartbeat can
+            // queue on the same job first, so follow indirect blockers as well.
             let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT 1
-                      FROM pg_stat_activity
-                     WHERE pid <> pg_backend_pid()
-                       AND datname = current_database()
-                       AND wait_event_type = 'Lock'
-                       AND query LIKE '%SELECT id FROM job_queue WHERE id = $1 FOR UPDATE%'
-                )",
+                "WITH RECURSIVE blockers(pid) AS (
+                    SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+                     WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+                       AND l.relation = 'reference_records'::regclass
+                       AND l.mode = 'RowShareLock' AND l.granted
+                    UNION
+                    SELECT unnest(pg_blocking_pids(pid)) FROM blockers
+                 )
+                 SELECT EXISTS (SELECT FROM blockers WHERE pid = $1)",
             )
+            .bind(blocker)
             .fetch_one(pool)
             .await?;
             if waiting {

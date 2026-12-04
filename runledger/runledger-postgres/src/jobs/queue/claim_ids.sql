@@ -7,6 +7,7 @@ WITH eligible_resource_jobs AS MATERIALIZED (
         jq.created_at
     FROM job_queue jq
     WHERE jq.status = 'PENDING'
+      AND jq.claim_generation < $6
       AND jq.next_run_at <= now()
       AND isfinite(jq.next_run_at)
       AND jq.worker_id IS NULL
@@ -58,6 +59,7 @@ candidates AS MATERIALIZED (
         jq.created_at
     FROM job_queue jq
     WHERE jq.status = 'PENDING'
+      AND jq.claim_generation < $6
       AND jq.next_run_at <= now()
       AND isfinite(jq.next_run_at)
       AND jq.worker_id IS NULL

@@ -1,0 +1,121 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n            status::text AS \"status!\",\n            attempt,\n            next_run_at AS \"next_run_at: RawPgTimestamp\",\n            reap_deferred_until AS \"reap_deferred_until: RawPgTimestamp\",\n            lease_expires_at AS \"lease_expires_at: RawPgTimestamp\",\n            last_heartbeat_at AS \"last_heartbeat_at: RawPgTimestamp\",\n            worker_id,\n            started_at AS \"started_at: RawPgTimestamp\",\n            finished_at AS \"finished_at: RawPgTimestamp\"\n         FROM job_queue\n         WHERE id = $1\n           AND ($2 OR organization_id IS NOT DISTINCT FROM $3)\n           AND status IN ('PENDING', 'LEASED')\n         FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "next_run_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "next_run_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "reap_deferred_until: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "reap_deferred_until"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "lease_expires_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "lease_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "last_heartbeat_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "last_heartbeat_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "worker_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "worker_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "started_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "finished_at: RawPgTimestamp",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "job_queue",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "7ae12859cb4ad4cce8a2c6176a79dc5f084c9511ec5418fec8a5a19def449a90"
+}

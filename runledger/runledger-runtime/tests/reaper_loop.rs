@@ -9,7 +9,7 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::jobs::{
     JobDefinitionUpsert, JobEnqueue, JobRunningUpdate, claim_jobs_for_types, enqueue_job,
-    get_job_by_id, mark_job_running, upsert_job_definition_tx,
+    get_job_by_id, mark_job_running_for_lease, upsert_job_definition_tx,
 };
 use runledger_runtime::config::JobsConfig;
 use runledger_runtime::observer::{
@@ -307,12 +307,9 @@ async fn run_reaper_loop_shutdown_waits_for_inflight_terminal_hook_delivery() {
     assert_eq!(claimed.len(), 1);
     let claimed_job = claimed.first().expect("claimed job exists");
 
-    mark_job_running(
+    mark_job_running_for_lease(
         &pool,
-        claimed_job.id,
-        claimed_job.run_number,
-        claimed_job.attempt(),
-        claimed_job.owner().expect("worker id is set"),
+        claimed_job.identity(),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,
@@ -475,12 +472,9 @@ async fn run_reaper_loop_dead_letter_hook_carries_the_durable_attempts_worker_id
     let claimed_job = claimed.first().expect("claimed job exists");
     assert_eq!(claimed_job.owner(), Some(lease_owner));
 
-    mark_job_running(
+    mark_job_running_for_lease(
         &pool,
-        claimed_job.id,
-        claimed_job.run_number,
-        claimed_job.attempt(),
-        lease_owner,
+        claimed_job.identity(),
         &JobRunningUpdate {
             progress_done: None,
             progress_total: None,

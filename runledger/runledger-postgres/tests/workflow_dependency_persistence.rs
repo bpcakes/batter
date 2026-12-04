@@ -10,7 +10,7 @@ use runledger_postgres::jobs::{
     AppendWorkflowStepsInput, CompleteExternalWorkflowStepInput,
     ExternalWorkflowStepTerminalOutcome, JobDefinitionUpsert, append_workflow_steps,
     claim_jobs_for_types, complete_external_workflow_step, complete_external_workflow_step_tx,
-    complete_job_success, enqueue_or_get_active_workflow, enqueue_workflow_run,
+    complete_job_success_for_lease, enqueue_or_get_active_workflow, enqueue_workflow_run,
     list_workflow_step_dependencies, list_workflow_steps, upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory};
@@ -688,17 +688,8 @@ async fn concurrent_terminal_completions_update_shared_dependents_once_without_d
         let pool = pool.clone();
         let barrier = Arc::clone(&barrier);
         completions.push(tokio::spawn(async move {
-            let worker_id = job.owner().expect("claimed root has worker id");
             barrier.wait().await;
-            complete_job_success(
-                &pool,
-                job.id,
-                job.run_number,
-                job.attempt(),
-                worker_id,
-                None,
-            )
-            .await
+            complete_job_success_for_lease(&pool, job.identity(), None).await
         }));
     }
 

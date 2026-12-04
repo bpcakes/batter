@@ -101,9 +101,9 @@ impl JobExecutionServices for LeaseExecutionServices<'_> {
                     return Err(JobExecutionError::InvalidProgress(progress_error));
                 }
                 tracing::warn!(
-                    job_id = %self.identity.job_id,
-                    run_number = self.identity.run_number,
-                    attempt = self.identity.attempt,
+                    job_id = %self.identity.job_id(),
+                    run_number = self.identity.run_number(),
+                    attempt = self.identity.attempt(),
                     %error,
                     "handler progress persistence failed"
                 );

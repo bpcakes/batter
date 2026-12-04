@@ -1,7 +1,8 @@
 use runledger_core::jobs::{JobStage, validate_job_progress};
-use sqlx::types::Uuid;
 
 use crate::{DbPool, DbTx, Error, QueryError, Result};
+
+use super::super::MAX_LEASE_EXPIRY;
 
 #[allow(
     deprecated,
@@ -74,16 +75,20 @@ async fn update_job_progress_row_tx(
            AND run_number = $2
            AND attempt = $3
            AND worker_id = $4
+           AND claim_generation = $9
            AND status = 'LEASED'
-           AND lease_expires_at > clock_timestamp()",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
-        identity.worker_id,
+           AND lease_expires_at > clock_timestamp()
+           AND lease_expires_at <= $10",
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
+        identity.worker_id(),
         progress.stage.map(|s| s.as_db_value()),
         progress.progress_done,
         progress.progress_total,
         progress.checkpoint,
+        identity.claim_generation(),
+        MAX_LEASE_EXPIRY,
     )
     .execute(&mut **tx)
     .await
@@ -108,9 +113,9 @@ async fn insert_stage_changed_event_tx(
             payload
          )
          VALUES ($1, $2, $3, 'STAGE_CHANGED', $4, '{}'::jsonb)",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
         stage,
     )
     .execute(&mut **tx)
@@ -137,9 +142,9 @@ async fn insert_progress_event_tx(
             payload
          )
          VALUES ($1, $2, $3, 'PROGRESS', $4, $5, '{}'::jsonb)",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
         progress_done,
         progress_total,
     )
@@ -161,9 +166,9 @@ async fn mark_execution_started_persisted_tx(
            AND run_number = $2
            AND attempt = $3
            AND execution_started_persisted_at IS NULL",
-        identity.job_id,
-        identity.run_number,
-        identity.attempt,
+        identity.job_id(),
+        identity.run_number(),
+        identity.attempt(),
     )
     .execute(&mut **tx)
     .await
@@ -236,33 +241,17 @@ async fn persist_progress_mutation_for_lease(
     Ok(())
 }
 
-/// Marks a positional live lease as running and atomically persists its
-/// checkpoint and progress.
-///
-/// Prefer [`mark_job_running_for_lease`] in custom runtimes that already hold
-/// a [`JobLeaseIdentity`].
-pub async fn mark_job_running(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    update: &JobRunningUpdate<'_>,
-) -> Result<()> {
-    mark_job_running_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        update,
-    )
-    .await
-}
-
 /// Marks an exact live lease as running and atomically persists its checkpoint
 /// and progress.
 ///
 /// This is intentionally an update-taking transition rather than a zero-input
 /// `mark_running` operation: a caller must commit the initial durable resume
 /// state in the same transaction as `RUNNING`.
+///
+/// Migration: `mark_job_running` was removed. It took the job, run, attempt and worker
+/// separately, which cannot tell a claim from a later reclaim with the same
+/// values. Pass [`ClaimedJob::identity`](crate::jobs::ClaimedJob::identity)
+/// instead.
 pub async fn mark_job_running_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -271,29 +260,17 @@ pub async fn mark_job_running_for_lease(
     persist_progress_mutation_for_lease(pool, identity, ProgressMutation::running(update)).await
 }
 
-/// Updates ordinary progress for a positional live lease without changing its
-/// stage.
-///
-/// Prefer [`update_job_ordinary_progress_for_lease`] in custom runtimes that
-/// already hold a [`JobLeaseIdentity`].
-pub async fn update_job_ordinary_progress(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    update: &JobOrdinaryProgressUpdate<'_>,
-) -> Result<()> {
-    update_job_ordinary_progress_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        update,
-    )
-    .await
-}
-
 /// Updates ordinary progress for an exact live job lease without changing its
 /// stage.
+///
+/// Migration: `update_job_ordinary_progress` was removed. It took the job, run, attempt and worker
+/// separately, which cannot tell a claim from a later reclaim with the same
+/// values. Pass [`ClaimedJob::identity`](crate::jobs::ClaimedJob::identity)
+/// instead.
+///
+/// A job handler has no [`ClaimedJob`](crate::jobs::ClaimedJob). It should
+/// implement `runledger_core::jobs::JobExecutionHandler` and call
+/// `JobExecution::persist_progress`, which uses the running claim's lease.
 pub async fn update_job_ordinary_progress_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -302,39 +279,18 @@ pub async fn update_job_ordinary_progress_for_lease(
     persist_progress_mutation_for_lease(pool, identity, ProgressMutation::ordinary(update)).await
 }
 
-/// Deprecated compatibility entrypoint for callers whose progress input still
-/// carries a stage.
-///
-/// New callers must use [`mark_job_running`] for a `RUNNING` transition and
-/// [`update_job_ordinary_progress`] for ordinary progress. This entrypoint
-/// preserves the historical arbitrary-stage behavior until downstream callers
-/// have migrated.
-#[deprecated(
-    since = "0.11.0",
-    note = "use mark_job_running for RUNNING, or update_job_ordinary_progress for ordinary progress"
-)]
-#[allow(
-    deprecated,
-    reason = "the compatibility function accepts the deprecated input intentionally"
-)]
-pub async fn update_job_progress(
-    pool: &DbPool,
-    job_id: Uuid,
-    run_number: i32,
-    attempt: i32,
-    worker_id: &str,
-    update: &JobProgressUpdate<'_>,
-) -> Result<()> {
-    update_job_progress_for_lease(
-        pool,
-        JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
-        update,
-    )
-    .await
-}
-
 /// Deprecated compatibility entrypoint for an exact live lease whose progress
 /// input still carries a stage.
+///
+/// Migration: `update_job_progress` was removed. It took the job, run, attempt and worker
+/// separately, which cannot tell a claim from a later reclaim with the same
+/// values. Pass [`ClaimedJob::identity`](crate::jobs::ClaimedJob::identity)
+/// instead, or
+/// use the typed replacements named in the deprecation note.
+///
+/// A job handler has no [`ClaimedJob`](crate::jobs::ClaimedJob). It should
+/// implement `runledger_core::jobs::JobExecutionHandler` and call
+/// `JobExecution::persist_progress`, which uses the running claim's lease.
 #[deprecated(
     since = "0.11.0",
     note = "use mark_job_running_for_lease for RUNNING, or update_job_ordinary_progress_for_lease for ordinary progress"

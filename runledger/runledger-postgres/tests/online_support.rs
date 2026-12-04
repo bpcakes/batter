@@ -20,12 +20,13 @@ pub const LAST_VERSION_BEFORE_SNAPSHOT_COLUMNS: i64 = 202604100001;
 pub const LAST_VERSION_BEFORE_CUTOVER: i64 = 202605180001;
 pub const LAST_VERSION_BEFORE_SUMMARY_PAGINATION: i64 = 202608240002;
 pub const SUMMARY_PAGINATION_VERSION: i64 = 202609050001;
-pub const DECLARED_INDEXES: [&str; 5] = [
+pub const DECLARED_INDEXES: [&str; 6] = [
     "idx_job_queue_missing_enqueue_request_snapshot",
     "idx_workflow_runs_missing_enqueue_request_snapshot",
     "idx_job_queue_execution_resource_claim_order",
     "idx_job_queue_scope_created_id",
     "idx_job_queue_created_id",
+    "idx_job_queue_reap_due",
 ];
 
 pub struct Harness {
