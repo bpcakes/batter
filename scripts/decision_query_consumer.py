@@ -292,6 +292,7 @@ use batter::sqlx::{
     decision_query_scalar, low_level,
 };
 use serde_json::Value;
+use std::net::TcpListener;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -303,7 +304,7 @@ fn nested_arrays(depth: usize) -> Value {
     value
 }
 
-fn lazy_database() -> batter::sqlx::PgProfiledPool {
+fn lazy_database(listener: &TcpListener) -> batter::sqlx::PgProfiledPool {
     let profile = PgSessionProfile::new(
         "login",
         "login",
@@ -312,7 +313,7 @@ fn lazy_database() -> batter::sqlx::PgProfiledPool {
     )
     .unwrap();
     low_level::connect_profiled_pool_lazy(
-        "postgres://login@127.0.0.1:1/unused".parse().unwrap(),
+        format!("postgres://login@{}/unused", listener.local_addr().unwrap()).parse().unwrap(),
         profile,
         sqlx::postgres::PgPoolOptions::new()
             .min_connections(0)
@@ -323,7 +324,9 @@ fn lazy_database() -> batter::sqlx::PgProfiledPool {
 
 #[tokio::test]
 async fn checked_macro_enforces_jsonb_depth_boundary_with_sqlx_json_enabled() {
-    let database = lazy_database();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let database = lazy_database(&listener);
     let owner = OperationOwner::new(Duration::from_secs(5)).unwrap();
 
     // Depth 128 exceeds the 127-container cap and fails before acquisition with the exact cause.
@@ -352,7 +355,8 @@ async fn checked_macro_enforces_jsonb_depth_boundary_with_sqlx_json_enabled() {
         cause.to_string().contains("maximum nesting depth of 127"),
         "unexpected encode cause: {cause}"
     );
-    assert_eq!(database.pool().size(), 0, "must never acquire on depth overflow");
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock,
+               "depth 128 must fail before opening a socket");
 
     // Depth 127 is at the accepted boundary and must pass encoding into acquisition.
     let ok_query = decision_query_scalar!(
@@ -374,6 +378,7 @@ async fn checked_macro_enforces_jsonb_depth_boundary_with_sqlx_json_enabled() {
         matches!(ok_err, PgDecisionError::Acquisition(_)),
         "depth 127 must pass encoding and fail only at acquisition, got {ok_err:?}"
     );
+    drop(listener.accept().expect("depth 127 reaches the listener"));
 }
 
 #[test]

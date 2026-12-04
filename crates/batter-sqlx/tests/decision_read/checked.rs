@@ -1,10 +1,12 @@
 //! Protocol and runtime-guard tests for compile-time-checked decision query
 //! macros (`decision_query_execute!`, `decision_query_scalar!`,
 //! `decision_query_as!`).
-use super::{
-    End, Frontend, OperationOwner, Peer, PgDecisionError, PgProfiledPool, Script, VALIDATION, read,
+use super::{End, OperationOwner, Peer, PgDecisionError, PgProfiledPool, Script, read};
+use crate::{
+    encode,
+    frontend::{Argument, Format},
+    peer::{RowShape, assert_exact_decision_transcript, baseline_acquisition},
 };
-use crate::{encode, peer::RowShape};
 use batter_sqlx::{
     PgCheckedExecute, PgCheckedRow, PgCheckedScalar, PgDecisionQuery, decision_query_as,
     decision_query_execute, decision_query_scalar,
@@ -38,42 +40,23 @@ pub(super) async fn assert_checked_wire(
     assert_eq!(database.pool().size(), 0, "connection retired immediately");
     let transcript = peer.ended(index).await;
     assert_eq!(transcript.end, End::BoundaryEof);
-    let parsed = Frontend::NamedParse(expected_sql.into());
-    let start = transcript
-        .messages
+    assert_eq!(peer.accepted(), index + 1, "one session per decision read");
+    let expected_bind = expected_args
         .iter()
-        .position(|message| *message == parsed)
-        .expect("statement sent via named Parse");
-    let setup = &transcript.messages[..start];
-    assert!(
-        setup.contains(&Frontend::NamedParse(VALIDATION.into())),
-        "profile verified first"
+        .map(|value| Argument {
+            format: Format::Binary,
+            value: value.map(<[u8]>::to_vec),
+        })
+        .collect();
+    assert_exact_decision_transcript(
+        &transcript.messages,
+        &baseline_acquisition().await,
+        expected_sql,
+        expected_bind,
     );
-    let tail = &transcript.messages[start..];
-    assert_eq!(tail.len(), 7, "extended protocol batch only: {tail:?}");
-    assert_eq!(tail[0], parsed);
-    assert_eq!(tail[1], Frontend::Describe);
-    assert_eq!(tail[2], Frontend::Sync);
-    match &tail[3] {
-        Frontend::Bind(args) => {
-            let actual: Vec<Option<&[u8]>> = args.iter().map(|arg| arg.value.as_deref()).collect();
-            assert_eq!(
-                actual.as_slice(),
-                expected_args,
-                "bound wire parameter payloads and order"
-            );
-        }
-        other => panic!("expected Bind, got {other:?}"),
-    }
-    assert_eq!(tail[4], Frontend::Execute);
-    assert_eq!(tail[5], Frontend::Close);
-    assert_eq!(tail[6], Frontend::Sync);
-    let (_, oids) = transcript
-        .parsed
-        .iter()
-        .find(|(sql, _)| sql == expected_sql)
-        .expect("parsed decision entry");
-    assert_eq!(oids.as_slice(), expected_oids);
+    let (sql, oids) = transcript.parsed.last().expect("decision Parse");
+    assert_eq!(sql, expected_sql);
+    assert_eq!(oids, expected_oids);
 }
 
 #[tokio::test]
@@ -290,6 +273,7 @@ async fn checked_macros_preserve_multiple_rows_and_no_command_guards() {
         .await
         .unwrap_err();
     assert!(matches!(no_cmd, PgDecisionError::NoCommand));
+    assert_checked_wire(&empty, &database, 0, "DO $$ BEGIN NULL; END $$", &[], &[]).await;
     database.pool().close().await;
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::peer::{assert_exact_decision_transcript, baseline_acquisition};
 
 /// Drive decoded frontend bodies through the same reply machine as the socket.
 fn send(peer: &mut Conversation, tag: u8, body: &[u8]) -> Vec<u8> {
@@ -217,35 +218,6 @@ fn jsonb_wire(value: &serde_json::Value) -> Vec<u8> {
     let mut out = vec![1_u8];
     out.extend_from_slice(&serde_json::to_vec(value).unwrap());
     out
-}
-
-async fn baseline_acquisition() -> Vec<crate::Frontend> {
-    let peer = crate::Peer::start(Script::Row(1)).await;
-    let database = peer.database();
-    drop(database.pool().acquire().await.unwrap().detach());
-    let messages = peer.ended(0).await.messages;
-    database.pool().close().await;
-    messages
-}
-
-fn assert_exact_decision_transcript(
-    messages: &[crate::Frontend],
-    acquisition: &[crate::Frontend],
-    sql: &str,
-    expected_bind: Vec<crate::frontend::Argument>,
-) {
-    use crate::Frontend;
-    let mut expected = acquisition.to_vec();
-    expected.extend([
-        Frontend::NamedParse(sql.into()),
-        Frontend::Describe,
-        Frontend::Sync,
-        Frontend::Bind(expected_bind),
-        Frontend::Execute,
-        Frontend::Close,
-        Frontend::Sync,
-    ]);
-    assert_eq!(messages, expected.as_slice());
 }
 
 #[tokio::test]
