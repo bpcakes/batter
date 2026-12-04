@@ -39,6 +39,7 @@ LEGACY_JSON_SQL = 'SELECT json_typeof($1::json) AS "kind!"'
 CUSTOM_OVERRIDE_SQL = 'SELECT $1::text AS "status!: RedactedStatus"'
 NON_DEBUG_OVERRIDE_SQL = 'SELECT $1::text AS "status!: OpaqueStatus"'
 JSON_FIRST_SQL = 'SELECT jsonb_typeof($1) = $2 AS "matched!"'
+ARRAY_SQL = 'SELECT cardinality($1::bigint[]) + cardinality($2::text[]) + cardinality($3::bytea[]) + cardinality($4::jsonb[]) AS "n!"'
 MANY_BINDS_COUNT = 130
 MANY_BINDS_SQL = (
     "SELECT ("
@@ -105,6 +106,7 @@ def baseline_entries() -> list[tuple[str, dict]]:
             [col(0, "total!", "Int8")],
             [None],
         ),
+        query_entry(ARRAY_SQL, ["Int8Array", "TextArray", "ByteaArray", "JsonbArray"], [col(0, "n!", "Int4")], [None]),
     ]
 
 
@@ -112,8 +114,9 @@ def positive_source() -> str:
     many_args = ", ".join(f"{i}_i64" for i in range(1, MANY_BINDS_COUNT + 1))
     return f'''use batter::sqlx::{{
     PgCheckedExecute, PgCheckedRow, PgCheckedScalar, PgDecisionBindable, PgDecisionQuery,
-    PgDecisionRead, decision_query_as, decision_query_execute, decision_query_scalar,
+    PgDecisionRead,
 }};
+use batter::sqlx;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -140,20 +143,20 @@ impl std::fmt::Debug for RedactedStatus {{
     }}
 }}
 
-impl sqlx::Type<sqlx::Postgres> for RedactedStatus {{
-    fn type_info() -> sqlx::postgres::PgTypeInfo {{
-        <String as sqlx::Type<sqlx::Postgres>>::type_info()
+impl ::sqlx::Type<::sqlx::Postgres> for RedactedStatus {{
+    fn type_info() -> ::sqlx::postgres::PgTypeInfo {{
+        <String as ::sqlx::Type<::sqlx::Postgres>>::type_info()
     }}
-    fn compatible(ty: &sqlx::postgres::PgTypeInfo) -> bool {{
-        <String as sqlx::Type<sqlx::Postgres>>::compatible(ty)
+    fn compatible(ty: &::sqlx::postgres::PgTypeInfo) -> bool {{
+        <String as ::sqlx::Type<::sqlx::Postgres>>::compatible(ty)
     }}
 }}
 
-impl<'r> sqlx::Decode<'r, sqlx::Postgres> for RedactedStatus {{
+impl<'r> ::sqlx::Decode<'r, ::sqlx::Postgres> for RedactedStatus {{
     fn decode(
-        value: sqlx::postgres::PgValueRef<'r>,
-    ) -> Result<Self, sqlx::error::BoxDynError> {{
-        <String as sqlx::Decode<'r, sqlx::Postgres>>::decode(value).map(Self)
+        value: ::sqlx::postgres::PgValueRef<'r>,
+    ) -> Result<Self, ::sqlx::error::BoxDynError> {{
+        <String as ::sqlx::Decode<'r, ::sqlx::Postgres>>::decode(value).map(Self)
     }}
 }}
 
@@ -173,7 +176,7 @@ async fn decide_scalar(
     id: Uuid,
     ctx: &Value,
 ) -> Result<bool, batter::sqlx::PgDecisionError> {{
-    let query: PgDecisionQuery<PgCheckedScalar<bool>> = decision_query_scalar!(
+    let query: PgDecisionQuery<PgCheckedScalar<bool>> = sqlx::decision_query_scalar!(
         r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,
         id,
         ctx,
@@ -187,7 +190,7 @@ async fn decide_from_file(
     id: Uuid,
     ctx: Value,
 ) -> Result<bool, batter::sqlx::PgDecisionError> {{
-    let query: PgDecisionQuery<PgCheckedScalar<bool>> = decision_query_scalar!(
+    let query: PgDecisionQuery<PgCheckedScalar<bool>> = sqlx::decision_query_scalar!(
         file = "queries/decide_handoff.sql",
         id,
         ctx,
@@ -201,7 +204,7 @@ async fn decide_detail(
     id: Uuid,
     ctx: &Value,
 ) -> Result<HandoffDecision, batter::sqlx::PgDecisionError> {{
-    let query: PgDecisionQuery<PgCheckedRow<HandoffDecision>> = decision_query_as!(
+    let query: PgDecisionQuery<PgCheckedRow<HandoffDecision>> = sqlx::decision_query_as!(
         HandoffDecision {{ allowed, reason, r#type, attempt }},
         r#"SELECT allowed AS "allowed!", reason, kind AS "type!", attempt AS "attempt!" "#
             + "FROM app.decide_handoff_detail($1, $2)",
@@ -216,7 +219,7 @@ async fn decide_status(
     read: PgDecisionRead<'_>,
     id: Uuid,
 ) -> Result<HandoffStatus, batter::sqlx::PgDecisionError> {{
-    let query: PgDecisionQuery<PgCheckedRow<HandoffStatus>> = decision_query_as!(
+    let query: PgDecisionQuery<PgCheckedRow<HandoffStatus>> = sqlx::decision_query_as!(
         HandoffStatus {{ allowed, reason }},
         "SELECT * FROM app.decide_handoff_status($1)",
         id,
@@ -230,7 +233,7 @@ async fn claim_void(
     id: Uuid,
 ) -> Result<u64, batter::sqlx::PgDecisionError> {{
     let query: PgDecisionQuery<PgCheckedExecute> =
-        decision_query_execute!("SELECT app.claim_handoff($1)", id);
+        sqlx::decision_query_execute!("SELECT app.claim_handoff($1)", id);
     Ok(read.execute(query).await?.rows_affected())
 }}
 
@@ -239,13 +242,13 @@ async fn legacy_json_cast(
     read: PgDecisionRead<'_>,
     doc: &Value,
 ) -> Result<String, batter::sqlx::PgDecisionError> {{
-    let query = decision_query_scalar!(r#"SELECT json_typeof($1::json) AS "kind!""#, doc);
+    let query = sqlx::decision_query_scalar!(r#"SELECT json_typeof($1::json) AS "kind!""#, doc);
     read.fetch_one(query).await
 }}
 
 #[allow(dead_code)]
 fn custom_redacted_debug_override(label: String) -> PgDecisionQuery<PgCheckedRow<CustomStatusRow>> {{
-    decision_query_as!(
+    sqlx::decision_query_as!(
         CustomStatusRow {{ status }},
         r#"SELECT $1::text AS "status!: RedactedStatus""#,
         label.as_str(),
@@ -262,12 +265,12 @@ fn borrow_then_move_and_hygiene() -> PgDecisionQuery<PgCheckedScalar<bool>> {{
     const w1: () = ();
     let doc = serde_json::json!({{"ok": true}});
     let tag = String::from("object");
-    let _ = decision_query_scalar!(
+    let _ = sqlx::decision_query_scalar!(
         r#"SELECT jsonb_typeof($1) = $2 AS "matched!""#,
         &doc,
         tag.as_str(),
     );
-    decision_query_scalar!(
+    sqlx::decision_query_scalar!(
         r#"SELECT jsonb_typeof($1) = $2 AS "matched!""#,
         doc,
         tag,
@@ -276,10 +279,24 @@ fn borrow_then_move_and_hygiene() -> PgDecisionQuery<PgCheckedScalar<bool>> {{
 
 #[allow(dead_code)]
 fn many_binds_within_default_recursion_limit() -> PgDecisionQuery<PgCheckedScalar<i64>> {{
-    decision_query_scalar!(
+    sqlx::decision_query_scalar!(
         r#"{MANY_BINDS_SQL}"#,
         {many_args}
     )
+}}
+
+#[allow(dead_code)]
+fn checked_arrays_and_file_forms(id: Uuid, doc: &Value) {{
+    let _ = sqlx::decision_query_as!(HandoffDecision {{ attempt, r#type, reason, allowed }},
+        file = "queries/detail.sql", id, doc);
+    let _ = sqlx::decision_query_execute!(file = "queries/claim.sql", id);
+    #[repr(C, packed)]
+    struct Count {{ n: i32 }}
+    let _ = sqlx::decision_query_as!(Count {{ n }}, r#"{ARRAY_SQL}"#,
+        vec![1_i64], &["ready", "waiting"], [Some(&b"id"[..]), None], [Some(doc), None]);
+    let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#,
+        &[Some(1_i64), None][..], None::<Vec<Option<String>>>,
+        vec![b"id".to_vec()], vec![serde_json::Value::Null]);
 }}
 
 fn main() {{}}
@@ -431,6 +448,8 @@ def run_checked_decision_query_case(
     (case / "queries").mkdir()
     (case / "tests").mkdir()
     (case / "queries/decide_handoff.sql").write_text(DECIDE_SQL)
+    (case / "queries/detail.sql").write_text(DETAIL_SQL)
+    (case / "queries/claim.sql").write_text(CLAIM_SQL)
     dependencies = [
         facade.facade_dependency(selected),
         'serde_json = "1"',
@@ -549,6 +568,13 @@ def run_checked_decision_query_case(
     # Restore valid metadata and verify API misuse still fails at compile time.
     write_sqlx_cache(case, base)
     api_negatives = [
+        (
+            "wrong-array-element-type",
+            'use batter::sqlx;\n'
+            f'fn main() {{ let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#, '
+            'vec![Some(1_i32)], ["ok"], [*b"id"], [serde_json::Value::Null]); }\n',
+            ("error[E0308]", "i64"),
+        ),
         (
             "json-wrapper-rejected",
             'use batter::sqlx::decision_query_scalar;\n'

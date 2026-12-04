@@ -516,6 +516,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
+ "syn 2.0.119",
  "tokio",
  "tracing",
  "tracing-subscriber",

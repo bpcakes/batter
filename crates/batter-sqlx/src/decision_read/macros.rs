@@ -26,8 +26,8 @@ mod expand;
 /// evaluated once, left to right, immediately encoded via
 /// [`crate::PgDecisionBind`] (static built-in OIDs, stack-safe iterative
 /// `jsonb` encoding and disposal before later arguments evaluate, no catalog
-/// type-name lookups), and checked against PostgreSQL's described parameter
-/// type. Cast custom parameter types from built-in OIDs in SQL (for example
+/// type-name lookups), and checked against the Rust type SQLx assigns to PostgreSQL's
+/// described parameter. Cast custom parameter types from built-in OIDs in SQL (for example
 /// `$1::text::app_state`); SQLx's `as _` parameter override is not supported.
 ///
 /// **Shared Rust parameter types:** SQLx maps some distinct PostgreSQL types
@@ -35,10 +35,11 @@ mod expand;
 /// `3802` both map to `serde_json::Value` under `sqlx/json`, and `citext`
 /// shares `&str`/`String` with `text`). Because [`crate::PgDecisionBind`]
 /// always sends a fixed built-in OID (`jsonb` `3802`, `text` `25`) in `Parse`,
-/// calling a routine whose parameter is legacy `json` or `citext` (whose casts
-/// from `jsonb`/`text` are assignment-only, not implicit) requires an explicit
-/// SQL cast such as `$1::json` or `$1::citext`. (`varchar`, `bpchar`, and
-/// `name` have implicit casts from `text` in PostgreSQL 18.)
+/// cast parameters to the intended SQL type wherever it determines semantics.
+/// This includes routine overloads and comparison operators. For example,
+/// write `account <> $1::citext` for a case-insensitive decision. A bare text
+/// parameter can select case-sensitive text inequality and reverse the result
+/// for `ABC` and `abc`. Use `$1::json` for a routine that takes legacy JSON.
 ///
 /// Returns `PgDecisionQuery<PgCheckedExecute>`, which rejects non-`VOID` rows
 /// returned under runtime schema drift with [`crate::PgDecisionError::Statement`]
@@ -132,11 +133,11 @@ macro_rules! decision_query_execute {
 /// evaluated once, left to right, immediately encoded via
 /// [`crate::PgDecisionBind`] (static built-in OIDs, stack-safe iterative
 /// `jsonb` encoding and disposal before later arguments evaluate, no catalog
-/// type-name lookups), and checked against PostgreSQL's described parameter
-/// type. Where SQLx maps a non-implicit PostgreSQL parameter type to the same
-/// Rust type as a built-in OID (such as legacy `json` sharing
-/// `serde_json::Value` with `jsonb`, or `citext` sharing `&str` with `text`),
-/// cast explicitly in SQL (`$1::json`, `$1::citext`) for routine calls.
+/// type-name lookups), and checked against the Rust type SQLx assigns to PostgreSQL's
+/// described parameter. When two SQL types share a Rust type, cast to the intended SQL type
+/// in comparisons and routine calls. For example, `account <> $1::citext`
+/// preserves case-insensitive inequality and `$1::json` selects legacy JSON.
+/// See [shared Rust parameter types](crate::decision_query_execute!) for why.
 ///
 /// Returns `PgDecisionQuery<PgCheckedScalar<T>>`, which preserves the same
 /// runtime single-column arity, `Type::compatible` (including `NULL`), and
@@ -250,9 +251,9 @@ macro_rules! decision_query_scalar {
 /// a redacted `Debug` for sensitive domain types). Every argument is evaluated
 /// once, left to right, immediately encoded via [`crate::PgDecisionBind`] with
 /// its temporaries and source borrows released before subsequent arguments
-/// evaluate (casting legacy `json` or `citext` routine parameters explicitly
-/// via `$n::json` / `$n::citext` when their SQLx Rust type matches
-/// `jsonb`/`text`).
+/// evaluate. Cast shared Rust parameter types explicitly in operators and
+/// routine calls, e.g. `account <> $1::citext` for case-insensitive inequality
+/// and `$1::json` for legacy JSON. See [parameter types](crate::decision_query_execute!).
 ///
 /// At runtime, [`crate::PgCheckedRow`] enforces exact column count, unique
 /// column matching (allowing SQLx's `!`, `?`, and valid `: Type` override

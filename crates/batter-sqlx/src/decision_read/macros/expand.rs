@@ -167,10 +167,10 @@ macro_rules! __decision_query_expand {
     ) => {{
         let __batter_sql @ _: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
         $crate::low_level::__decision_query::execute(
-            || ::sqlx::query!(
+            $crate::__decision_query_expand!(@witness query(
                 $sql $(+ $more)*
                 $(, $crate::low_level::__decision_query::phantom($arg))*
-            ),
+            )),
             __batter_sql,
             $args,
         )
@@ -191,10 +191,10 @@ macro_rules! __decision_query_expand {
             $path
         ));
         $crate::low_level::__decision_query::execute(
-            || ::sqlx::query_file!(
+            $crate::__decision_query_expand!(@witness query_file(
                 $path
                 $(, $crate::low_level::__decision_query::phantom($arg))*
-            ),
+            )),
             __batter_sql,
             $args,
         )
@@ -211,10 +211,10 @@ macro_rules! __decision_query_expand {
     ) => {{
         let __batter_sql @ _: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
         $crate::low_level::__decision_query::scalar(
-            || ::sqlx::query_scalar!(
+            $crate::__decision_query_expand!(@witness query_scalar(
                 $sql $(+ $more)*
                 $(, $crate::low_level::__decision_query::phantom($arg))*
-            ),
+            )),
             __batter_sql,
             $args,
         )
@@ -235,10 +235,10 @@ macro_rules! __decision_query_expand {
             $path
         ));
         $crate::low_level::__decision_query::scalar(
-            || ::sqlx::query_file_scalar!(
+            $crate::__decision_query_expand!(@witness query_file_scalar(
                 $path
                 $(, $crate::low_level::__decision_query::phantom($arg))*
-            ),
+            )),
             __batter_sql,
             $args,
         )
@@ -254,38 +254,9 @@ macro_rules! __decision_query_expand {
         rest = [],
     ) => {{
         let __batter_sql @ _: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
-        $crate::low_level::__decision_query::record_witness(|| ::sqlx::query!(
-            $sql $(+ $more)*
-            $(, $crate::low_level::__decision_query::phantom($arg))*
-        ))
-        .check_fields(|__batter_row @ _| $($lead)* $($seg)::+ {
-            $($field: __batter_row.$field),*
-        });
-        $crate::low_level::__decision_query::row(
-            || ::sqlx::query_as!(
-                $($lead)* $($seg)::+,
-                $sql $(+ $more)*
-                $(, $crate::low_level::__decision_query::phantom($arg))*
-            ),
-            __batter_sql,
-            $args,
-            |__batter_row @ _: $crate::low_level::__decision_query::PgRow|
-                -> ::core::result::Result<
-                    $($lead)* $($seg)::+,
-                    $crate::low_level::__decision_query::SqlxError,
-                >
-            {
-                $crate::low_level::__decision_query::require_column_count(
-                    &__batter_row,
-                    [$(::core::stringify!($field)),*].len(),
-                )?;
-                ::core::result::Result::Ok($($lead)* $($seg)::+ {
-                    $($field: $crate::low_level::__decision_query::try_get_field(
-                        &__batter_row,
-                        ::core::stringify!($field),
-                    )?),*
-                })
-            },
+        $crate::__decision_query_expand!(
+            @row [$($lead)*] [$($seg)::+] { $($field),+ }
+            query query_as [$sql $(+ $more)*] [ $($arg)* ] __batter_sql $args
         )
     }};
 
@@ -303,38 +274,47 @@ macro_rules! __decision_query_expand {
             "/",
             $path
         ));
-        $crate::low_level::__decision_query::record_witness(|| ::sqlx::query_file!(
-            $path
-            $(, $crate::low_level::__decision_query::phantom($arg))*
-        ))
-        .check_fields(|__batter_row @ _| $($lead)* $($seg)::+ {
+        $crate::__decision_query_expand!(
+            @row [$($lead)*] [$($seg)::+] { $($field),+ }
+            query_file query_file_as [$path] [ $($arg)* ] __batter_sql $args
+        )
+    }};
+
+    (@row [$($lead:tt)*] [$($seg:ident)::+] { $($field:ident),+ }
+        $record:ident $as:ident [$($sql:tt)*] [$($arg:ident)*] $text:ident $args:ident
+    ) => {{
+        $crate::low_level::__decision_query::record_witness(
+            $crate::__decision_query_expand!(@witness $record(
+                $($sql)* $(, $crate::low_level::__decision_query::phantom($arg))*
+            ))
+        ).check_fields(|__batter_row @ _| $($lead)* $($seg)::+ {
             $($field: __batter_row.$field),*
         });
         $crate::low_level::__decision_query::row(
-            || ::sqlx::query_file_as!(
-                $($lead)* $($seg)::+,
-                $path
+            $crate::__decision_query_expand!(@witness $as(
+                $($lead)* $($seg)::+, $($sql)*
                 $(, $crate::low_level::__decision_query::phantom($arg))*
-            ),
-            __batter_sql,
-            $args,
-            |__batter_row @ _: $crate::low_level::__decision_query::PgRow|
-                -> ::core::result::Result<
-                    $($lead)* $($seg)::+,
-                    $crate::low_level::__decision_query::SqlxError,
-                >
-            {
-                $crate::low_level::__decision_query::require_column_count(
-                    &__batter_row,
-                    [$(::core::stringify!($field)),*].len(),
-                )?;
-                ::core::result::Result::Ok($($lead)* $($seg)::+ {
-                    $($field: $crate::low_level::__decision_query::try_get_field(
-                        &__batter_row,
-                        ::core::stringify!($field),
-                    )?),*
-                })
-            },
+            )),
+            $text, $args,
+            $crate::__decision_query_expand!(@fields [$($lead)* $($seg)::+] $($field),+),
+            |mut __batter_fields @ _| ::core::result::Result::Ok($($lead)* $($seg)::+ {
+                $($field: __batter_fields.decode()?),*
+            }),
         )
     }};
+
+    (@fields [$out:ty] $($field:ident),+) => {
+        const { &[$($crate::low_level::__decision_query::Field::new(
+            ::core::stringify!($field), |__batter_record @ _: &$out| &raw const __batter_record.$field
+        )),+] }
+    };
+
+    // SQLx also emits relative paths such as sqlx::types::Uuid. Give those
+    // paths the native crate inside the witness, after caller binds evaluate.
+    (@witness $query:ident($($tokens:tt)*)) => {
+        || {
+            use ::sqlx;
+            sqlx::$query!($($tokens)*)
+        }
+    };
 }

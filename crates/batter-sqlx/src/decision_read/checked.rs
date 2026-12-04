@@ -7,13 +7,14 @@
 //! parameters are encoded solely through [`PgDecisionBind`].
 
 mod column_name;
+mod layout;
 
 use super::{
     PgDecisionBind, PgDecisionDecode, PgDecisionQuery,
     bind::{ArgumentsState, bind_parameter},
     query::{self, decode_scalar},
 };
-use column_name::matches_field_column;
+use layout::{Field, RowFields, resolve};
 use sqlx::{
     Column, Decode, Postgres, Row, Type,
     postgres::{PgRow, types::Oid},
@@ -157,7 +158,8 @@ where
 /// (`#[doc(hidden)]`) because bypassing the macro skips compile-time metadata
 /// verification.
 pub struct PgCheckedRow<O> {
-    decode: fn(PgRow) -> Result<O, sqlx::Error>,
+    fields: &'static [Field],
+    decode: fn(RowFields<'_>) -> Result<O, sqlx::Error>,
 }
 
 impl<O> fmt::Debug for PgCheckedRow<O> {
@@ -168,7 +170,28 @@ impl<O> fmt::Debug for PgCheckedRow<O> {
 
 impl<O: Send> query::private::Sealed<O> for PgCheckedRow<O> {
     fn decode_row(&mut self, row: PgRow) -> Result<O, sqlx::Error> {
-        (self.decode)(row)
+        let ordinals = resolve(self.fields, row.columns())?;
+        (self.decode)(RowFields::new(&row, &ordinals))
+    }
+
+    fn decode_rows(&mut self, rows: Vec<PgRow>) -> Result<Vec<O>, sqlx::Error> {
+        let mut output = Vec::with_capacity(rows.len());
+        let mut rows = rows.into_iter();
+        while let Some(first) = rows.as_slice().first() {
+            let columns = first.columns();
+            let ordinals = resolve(self.fields, columns)?;
+            // SQLx shares the statement metadata across its DataRows. Compare
+            // live slices here so a different description always gets a new plan.
+            let count = rows
+                .as_slice()
+                .iter()
+                .take_while(|row| std::ptr::eq(row.columns(), columns))
+                .count();
+            for row in rows.by_ref().take(count) {
+                output.push((self.decode)(RowFields::new(&row, &ordinals))?);
+            }
+        }
+        Ok(output)
     }
 }
 
@@ -193,12 +216,7 @@ pub mod macro_support {
     /// Internal lifetime-erased SQLx witness trait implemented for every
     /// [`PgDecisionBind`] type.
     pub use super::super::bind::CheckedBind;
-
-    /// Alias for [`sqlx::postgres::PgRow`] used in macro-generated decoders.
-    pub type PgRow = sqlx::postgres::PgRow;
-
-    /// Alias for [`sqlx::Error`] used in macro-generated decoders.
-    pub type SqlxError = sqlx::Error;
+    pub use super::layout::{Field, RowFields};
 
     /// Zero-sized `'static` type witness carrying an already-encoded argument's
     /// SQLx check shape without borrowing caller locals or temporaries.
@@ -320,57 +338,13 @@ pub mod macro_support {
         _witness: impl FnOnce() -> Map<'q, Postgres, F, A>,
         sql: &'static str,
         args: CheckedArgs,
-        decode: fn(PgRow) -> Result<O, sqlx::Error>,
+        fields: &'static [Field],
+        decode: fn(RowFields<'_>) -> Result<O, sqlx::Error>,
     ) -> PgDecisionQuery<PgCheckedRow<O>>
     where
         F: FnMut(PgRow) -> Result<O, sqlx::Error> + Send,
         O: Send,
     {
-        PgDecisionQuery::from_checked(sql, args.arguments, PgCheckedRow { decode })
-    }
-
-    /// Fail closed if runtime schema drift changed the returned column count.
-    pub fn require_column_count(row: &PgRow, expected: usize) -> Result<(), sqlx::Error> {
-        let actual = row.columns().len();
-        if actual != expected {
-            return Err(sqlx::Error::ColumnDecode {
-                index: "0".into(),
-                source: format!(
-                    "expected exactly {expected} columns for checked decision query, got {actual}"
-                )
-                .into(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Decode one struct field from a unique PostgreSQL output column,
-    /// checking SQL type compatibility even when the value is `NULL`.
-    pub fn try_get_field<'r, T>(row: &'r PgRow, field: &str) -> Result<T, sqlx::Error>
-    where
-        T: Decode<'r, Postgres> + Type<Postgres>,
-    {
-        let expected = field.strip_prefix("r#").unwrap_or(field);
-        let mut matching = row
-            .columns()
-            .iter()
-            .filter(|column| matches_field_column(column.name(), expected));
-        let column = matching
-            .next()
-            .ok_or_else(|| sqlx::Error::ColumnNotFound(expected.into()))?;
-        if matching.next().is_some() {
-            return Err(sqlx::Error::ColumnDecode {
-                index: expected.into(),
-                source: "ambiguous output column name".into(),
-            });
-        }
-        let ty = column.type_info();
-        if !T::compatible(ty) {
-            return Err(sqlx::Error::ColumnDecode {
-                index: expected.into(),
-                source: sqlx::error::mismatched_types::<Postgres, T>(ty),
-            });
-        }
-        row.try_get_unchecked(column.ordinal())
+        PgDecisionQuery::from_checked(sql, args.arguments, PgCheckedRow { fields, decode })
     }
 }

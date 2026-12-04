@@ -12,6 +12,10 @@ pub(super) mod private {
 
     pub trait Sealed<O> {
         fn decode_row(&mut self, row: PgRow) -> Result<O, sqlx::Error>;
+
+        fn decode_rows(&mut self, rows: Vec<PgRow>) -> Result<Vec<O>, sqlx::Error> {
+            rows.into_iter().map(|row| self.decode_row(row)).collect()
+        }
     }
 
     pub trait Bindable {}

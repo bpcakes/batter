@@ -332,6 +332,7 @@ async fn decision_read_checked_macros_run_live_and_preserve_retirement_and_cardi
         )?;
         require!(database.pool().size() == 0, "retired after checked row")?;
 
+        super::checked_types::check_arrays_and_projection(database, &owner).await?;
         verify_checked_execute_and_cardinality(database, &owner, &acquired).await
     })
     .await

@@ -283,9 +283,9 @@ async fn checked_row_decodes_override_and_raw_ident_columns_and_rejects_runtime_
         let local_note = String::from("ok");
         decision_query_as!(
             MultiRow {
+                r#type,
                 value,
                 note,
-                r#type,
             },
             r#"SELECT $1::bigint AS "value!", $2::text AS "note", $3::text AS "type!""#,
             42_i64,

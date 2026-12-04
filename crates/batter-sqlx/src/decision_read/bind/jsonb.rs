@@ -237,7 +237,7 @@ impl Sealed for &Value {
 }
 impl PgDecisionBind for &Value {}
 impl CheckedBind for &Value {
-    type StaticWitness = &'static Value;
+    type StaticWitness = Value;
 }
 impl NonOptional for &Value {
     fn encode_opt_ref(v: Option<&Self>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
@@ -274,7 +274,7 @@ impl ScalarElement for Value {
 }
 
 impl ScalarElement for &Value {
-    type StaticElem = &'static Value;
+    type StaticElem = Value;
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         encode_jsonb_slice(s.map(JsonbSlice::Borrowed), args)
     }
