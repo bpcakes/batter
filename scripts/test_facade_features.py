@@ -141,6 +141,11 @@ class ShippedOutboundSelectionTests(unittest.TestCase):
                         self.assertRaisesRegex(RuntimeError, "must (not depend|use)"):
                     facade.check_shipped_outbound_selection(["cargo"])
 
+    def test_standalone_outbound_default_cannot_activate_the_operation_bridge(self):
+        with patch.object(facade, "execute", return_value="batter-core v0.0.1|"), \
+                self.assertRaisesRegex(RuntimeError, "must not depend on batter-core by default"):
+            facade.check_shipped_outbound_selection(["cargo"])
+
     def test_the_real_example_build_matches_and_the_package_test_build_does_not(self):
         toolchain = os.environ.get("RUSTUP_TOOLCHAIN") or facade.execute(
             ["rustup", "show", "active-toolchain"], facade.ROOT).split()[0]

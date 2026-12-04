@@ -2,12 +2,6 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
-While unpublished, public API hard cuts ship without compatibility shims and
-record upgrade instructions directly on the replacement item's rustdoc in a
-sentence beginning with `Migration:` (see [AGENTS.md](AGENTS.md#changes-and-hard-cuts)).
-Git history retains pre-release commit records; release entries will start at
-the first crates.io publication.
-
 **Added:** `PreparedRequest::send_decided` (and `send_decided_in` behind
 feature `operation`, also via `batter::outbound_http`) runs an application
 decision inside the outbound exchange after connection setup and before
