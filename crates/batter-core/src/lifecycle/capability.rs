@@ -5,6 +5,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 mod stop_clock;
+pub use stop_clock::AbortDeadline;
 
 /// Process admission state, not an automatic dependency-health assessment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +102,9 @@ impl ShutdownHandle {
 
     /// Atomically withdraw readiness and signal drain. Does not immediately
     /// cancel admitted operation contexts.
+    /// A prelaunch request takes its timestamp from the requesting thread.
+    /// Launch carries elapsed time into the driver’s clock. Later ordinary
+    /// requests preserve the recorded start.
     pub fn request(&self) {
         self.shared.request();
     }
@@ -586,6 +590,11 @@ impl RunningComponent {
     /// When the owning supervisor requests abort of unfinished direct tasks;
     /// see [`ShutdownSignal::abort_deadline`] for its limits.
     ///
+    /// Migration: returns `Option<AbortDeadline>` instead of
+    /// `Option<tokio::time::Instant>`; read
+    /// [`AbortDeadline::instant_on_current_clock`] or
+    /// [`AbortDeadline::remaining`].
+    ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};
     /// # #[tokio::main(flavor = "current_thread")]
@@ -598,7 +607,12 @@ impl RunningComponent {
     ///     assert!(running.abort_deadline().is_none());
     ///     running.draining().await;
     ///     // Descendants ended before this instant leave the component joined.
-    ///     assert!(running.abort_deadline().expect("drained") > tokio::time::Instant::now());
+    ///     let abort = running
+    ///         .abort_deadline()
+    ///         .expect("drained")
+    ///         .instant_on_current_clock()
+    ///         .expect("same clock");
+    ///     assert!(abort > tokio::time::Instant::now());
     ///     Ok(running.stopped())
     /// })?;
     /// let (handle, process) = (supervisor.handle(), supervisor.start());
@@ -607,7 +621,7 @@ impl RunningComponent {
     /// assert!(process.wait().await.expect("the report is published").is_success());
     /// # Ok(()) }
     /// ```
-    pub fn abort_deadline(&self) -> Option<tokio::time::Instant> {
+    pub fn abort_deadline(&self) -> Option<AbortDeadline> {
         self.shutdown.abort_deadline()
     }
 

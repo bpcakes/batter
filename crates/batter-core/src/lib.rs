@@ -59,5 +59,5 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 // Private shared test machinery; excluded from the library API and production build.
 #[cfg(test)]
-#[path = "../../../test-support/dispatch.rs"]
+#[path = "../tests/support/dispatch.rs"]
 mod test_dispatch;

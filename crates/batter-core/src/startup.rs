@@ -358,8 +358,8 @@ pub struct ScopedStartup<F> {
 }
 
 impl<F> ScopedStartup<F> {
-    pub(crate) fn shutdown_handle(&self) -> crate::lifecycle::ShutdownHandle {
-        self.supervisor.handle()
+    pub(crate) fn owned_shutdown_handle(&self) -> crate::lifecycle::ShutdownHandle {
+        self.supervisor.owned_shutdown_handle()
     }
 
     /// Keep readiness application-controlled after successful initialization.

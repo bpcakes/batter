@@ -4,7 +4,7 @@
 #[path = "telemetry/filtered.rs"]
 mod filtered;
 
-#[path = "../../../test-support/dispatch.rs"]
+#[path = "support/dispatch.rs"]
 mod test_dispatch;
 
 use batter_core::lifecycle::Fatal;

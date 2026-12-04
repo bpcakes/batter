@@ -616,18 +616,63 @@ async fn successful_initialization_can_withhold_application_readiness_approval()
     assert!(running.shutdown().await.unwrap().is_success());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_projection_retains_coordinator_failure_without_formatting_it() {
-    let error = Arc::new(
-        tokio::spawn(async { panic!("private-coordinator-marker") })
-            .await
-            .unwrap_err(),
+    struct PanickingDrop;
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            panic!("private-coordinator-marker");
+        }
+    }
+
+    let mut supervisor = Supervisor::new(
+        ShutdownBudget::new(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            cleanup_budget(),
+        )
+        .unwrap(),
     );
-    let failure = batter_core::lifecycle::check_shutdown(Err(error.clone())).unwrap_err();
+    supervisor
+        .register("worker", |_| {
+            std::future::pending::<
+                Result<batter_core::lifecycle::ComponentExit, batter_core::BoxError>,
+            >()
+        })
+        .unwrap();
+    let capture = PanickingDrop;
+    supervisor
+        .on_cleanup("dependency", move || async move {
+            drop(capture);
+            Ok(())
+        })
+        .unwrap();
+    let running = supervisor.start();
+    let observer = running.observer();
+    drop(running);
+
+    let raw_outcome = observer.wait_report().await;
+    let raw_error = raw_outcome.clone().unwrap_err();
+    assert!(!format!("{raw_error:?} {raw_error}").contains("private-coordinator-marker"));
+    let failure = batter_core::lifecycle::check_shutdown(raw_outcome.clone()).unwrap_err();
     assert!(!format!("{failure:?} {failure}").contains("private-coordinator-marker"));
     let batter_core::lifecycle::ShutdownFailure::Coordinator(retained) = failure else {
         panic!("expected coordinator failure")
     };
-    assert!(Arc::ptr_eq(&error, &retained));
+    assert!(Arc::ptr_eq(raw_error.as_arc(), retained.as_arc()));
     assert!(retained.is_panic());
+
+    let batter_core::lifecycle::ShutdownOutcome::Failed(classified) =
+        batter_core::lifecycle::classify_shutdown(raw_outcome)
+    else {
+        panic!("coordinator failure must classify as ShutdownOutcome::Failed")
+    };
+    assert!(!format!("{classified:?} {classified}").contains("private-coordinator-marker"));
+    let batter_core::lifecycle::ShutdownFailure::Coordinator(classified_error) =
+        classified.failure()
+    else {
+        panic!("classified failure must preserve coordinator provenance")
+    };
+    assert!(Arc::ptr_eq(raw_error.as_arc(), classified_error.as_arc()));
 }

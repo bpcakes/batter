@@ -317,11 +317,8 @@ async fn owner_dropped_before_first_poll_still_retains_cleanup_and_diagnostics()
 async fn uncertain_native_settlement_remains_incomplete_after_service_completion() {
     struct NativeReport;
     impl ManagedSettlement for NativeReport {
-        fn is_success(&self) -> bool {
-            false
-        }
-        fn allows_dependency_cleanup(&self) -> bool {
-            false
+        fn disposition(&self) -> batter_core::lifecycle::ManagedDisposition {
+            batter_core::lifecycle::ManagedDisposition::Unsettled
         }
     }
 

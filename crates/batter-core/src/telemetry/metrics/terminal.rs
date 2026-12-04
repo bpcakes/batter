@@ -6,7 +6,7 @@ use crate::telemetry::metrics::vocabulary::ThreadState;
 use super::{AdmissionKind, End, vocabulary};
 use crate::telemetry::Outcome;
 use crate::{admission::AdmissionError, lifecycle::ShutdownCause, retry::RetryExecutionError};
-use tokio::time::Instant;
+use std::time::Duration;
 
 /// How a guarded boundary without a result ended: destroyed while its thread
 /// unwinds (`panicked`) or otherwise abandoned (`dropped`).
@@ -143,7 +143,7 @@ impl AttemptTerminal {
 
 struct Shutdown {
     cause: Option<ShutdownCause>,
-    drain_started: Option<Instant>,
+    elapsed: Option<Duration>,
 }
 
 impl Series for Shutdown {
@@ -152,13 +152,10 @@ impl Series for Shutdown {
     }
 
     fn record(&mut self, label: &'static str, finished: BoundaryCompletion) {
-        let finished = finished == BoundaryCompletion::Finished;
-        // Duration is canonical stop instant to final report; abandoned drivers
-        // produce no report and therefore no duration sample.
-        let elapsed = self
-            .drain_started
-            .filter(|_| finished)
-            .map(|started| started.elapsed());
+        let elapsed = match finished {
+            BoundaryCompletion::Finished => self.elapsed,
+            BoundaryCompletion::Abandoned => None,
+        };
         super::shutdown(self.cause, label, elapsed);
     }
 }
@@ -170,7 +167,7 @@ impl ShutdownTerminal {
     pub(crate) fn new() -> Self {
         Self(Terminal::new(Shutdown {
             cause: None,
-            drain_started: None,
+            elapsed: None,
         }))
     }
 
@@ -179,14 +176,14 @@ impl ShutdownTerminal {
         self.0.series.cause = Some(cause);
     }
 
-    /// Record the completed report using the final canonical stop instant.
+    /// Record the completed report using elapsed time from the bound driver clock.
     pub(crate) fn finish(
         &mut self,
         report: &crate::lifecycle::ShutdownReport,
-        started: impl FnOnce() -> Instant,
+        duration: impl FnOnce() -> Option<Duration>,
     ) {
         let success = report.is_success();
-        self.0.series.drain_started = Some(started());
+        self.0.series.elapsed = duration();
         self.0
             .finish(vocabulary::shutdown_result(End::Finished(success)));
     }

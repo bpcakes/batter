@@ -138,11 +138,12 @@ pub struct NativeReport {
 }
 
 impl ManagedSettlement for NativeReport {
-    fn is_success(&self) -> bool {
-        self.joined
-    }
-    fn allows_dependency_cleanup(&self) -> bool {
-        self.joined
+    fn disposition(&self) -> batter_core::lifecycle::ManagedDisposition {
+        if self.joined {
+            batter_core::lifecycle::ManagedDisposition::Clean
+        } else {
+            batter_core::lifecycle::ManagedDisposition::Unsettled
+        }
     }
 }
 

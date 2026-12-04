@@ -11,12 +11,96 @@ use std::{
 use tokio::{sync::watch, task::JoinError};
 use tracing::Instrument;
 
+/// Evidence that an owned supervisor coordinator task terminated without
+/// publishing a [`ShutdownReport`].
+///
+/// Only the owned-driver completion monitor constructs this value when joining
+/// the coordinator task, so an unrelated Tokio [`JoinError`] cannot mint a
+/// [`ShutdownFailure::Coordinator`] or [`super::FailedShutdown`] witness via
+/// [`check_shutdown`], [`super::classify_shutdown`], or
+/// [`super::ShutdownOutcome::from_checked`].
+///
+/// Direct `Debug` and `Display` formatting omits panic payloads. The native
+/// [`JoinError`] remains reachable via [`Deref`], [`Self::join_error`],
+/// [`Self::as_arc`], [`Self::into_join_error`], and
+/// [`std::error::Error::source`].
+///
+/// Migration: [`DriverOutcome`] and [`ShutdownFailure::Coordinator`] now carry
+/// [`CoordinatorFailure`] instead of raw `Arc<JoinError>`; inspect `JoinError`
+/// methods directly through [`Deref`] or [`Self::join_error`], or call
+/// [`Self::as_arc`] / [`Self::into_join_error`] when an `Arc<JoinError>` is
+/// needed.
+///
+/// ```compile_fail,E0451
+/// use std::sync::Arc;
+/// fn forge(error: Arc<tokio::task::JoinError>) -> batter_core::lifecycle::CoordinatorFailure {
+///     batter_core::lifecycle::CoordinatorFailure(error)
+/// }
+/// ```
+#[derive(Clone)]
+pub struct CoordinatorFailure(Arc<JoinError>);
+
+impl CoordinatorFailure {
+    fn new(error: JoinError) -> Self {
+        Self(Arc::new(error))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(error: Arc<JoinError>) -> Self {
+        Self(error)
+    }
+
+    /// Borrow the underlying coordinator [`JoinError`].
+    #[must_use]
+    pub fn join_error(&self) -> &JoinError {
+        &self.0
+    }
+
+    /// Borrow the shared [`Arc<JoinError>`] retained across observers.
+    #[must_use]
+    pub fn as_arc(&self) -> &Arc<JoinError> {
+        &self.0
+    }
+
+    /// Consume this witness into its shared [`JoinError`].
+    pub fn into_join_error(self) -> Arc<JoinError> {
+        self.0
+    }
+}
+
+impl Deref for CoordinatorFailure {
+    type Target = JoinError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CoordinatorFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shutdown coordinator terminated without a report")
+    }
+}
+
+impl std::fmt::Debug for CoordinatorFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for CoordinatorFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
 /// An owned driver's retained result, including a coordinator panic/abort.
-/// A JoinError does not establish that asynchronous cleanup completed.
-/// An Ok report must still be inspected for task and cleanup failures. Prefer
-/// [`RunningSupervisor::wait_checked`] or
-/// [`RunningSupervisor::shutdown_checked`] for ordinary application completion.
-pub type DriverOutcome = Result<SharedShutdownReport, Arc<JoinError>>;
+/// A [`CoordinatorFailure`] does not establish that asynchronous cleanup
+/// completed. An `Ok` report must still be inspected for task and cleanup
+/// failures. Prefer [`RunningSupervisor::wait_outcome`] or
+/// [`RunningSupervisor::shutdown_outcome`] (or `wait_checked` /
+/// `shutdown_checked`) for ordinary application completion.
+pub type DriverOutcome = Result<SharedShutdownReport, CoordinatorFailure>;
 
 /// Evidence that the published process report passed [`ShutdownReport::is_success`].
 ///
@@ -42,7 +126,7 @@ pub type DriverOutcome = Result<SharedShutdownReport, Arc<JoinError>>;
 /// ```
 #[derive(Debug, Clone)]
 pub struct ShutdownSuccess {
-    report: SharedShutdownReport,
+    pub(super) report: SharedShutdownReport,
 }
 
 impl ShutdownSuccess {
@@ -66,7 +150,7 @@ pub enum ShutdownFailure {
     /// The driver completed, but its report contains unsuccessful outcomes.
     Report(SharedShutdownReport),
     /// The coordinator terminated without producing a shutdown report.
-    Coordinator(Arc<JoinError>),
+    Coordinator(CoordinatorFailure),
 }
 
 impl std::fmt::Display for ShutdownFailure {
@@ -100,10 +184,10 @@ impl std::error::Error for ShutdownFailure {
 /// # }
 /// ```
 pub fn check_shutdown(outcome: DriverOutcome) -> Result<(), ShutdownFailure> {
-    classify_shutdown(outcome).map(|_| ())
+    into_checked(outcome).map(|_| ())
 }
 
-fn classify_shutdown(outcome: DriverOutcome) -> Result<ShutdownSuccess, ShutdownFailure> {
+fn into_checked(outcome: DriverOutcome) -> Result<ShutdownSuccess, ShutdownFailure> {
     match outcome {
         Ok(report) if report.is_success() => Ok(ShutdownSuccess { report }),
         Ok(report) => Err(ShutdownFailure::Report(report)),
@@ -182,7 +266,7 @@ fn classify_shutdown(outcome: DriverOutcome) -> Result<ShutdownSuccess, Shutdown
 /// ```
 #[derive(Debug, Clone)]
 #[must_use = "inspect the report for failures and incomplete cleanup"]
-pub struct SharedShutdownReport(Arc<ShutdownReport>);
+pub struct SharedShutdownReport(pub(super) Arc<ShutdownReport>);
 
 impl Deref for SharedShutdownReport {
     type Target = ShutdownReport;
@@ -224,7 +308,7 @@ impl SupervisorObserver {
     /// Panics if the completion monitor is dropped before publication; see
     /// [`Self::wait_report`].
     pub async fn wait_checked(&self) -> Result<ShutdownSuccess, ShutdownFailure> {
-        classify_shutdown(self.wait_report().await)
+        into_checked(self.wait_report().await)
     }
 
     /// Wait for the raw result when an application deliberately classifies it.
@@ -303,7 +387,7 @@ impl SupervisorObserver {
 /// ```
 #[must_use = "retain the process owner and decide whether to approve readiness"]
 pub struct UnapprovedSupervisor {
-    running: RunningSupervisor,
+    pub(super) running: RunningSupervisor,
     approval: ReadinessApproval,
 }
 
@@ -426,12 +510,12 @@ impl UnapprovedSupervisor {
 #[derive(Clone)]
 #[must_use = "retain the running owner; dropping the last owner requests shutdown"]
 pub struct RunningSupervisor {
-    owner: Arc<DriverOwner>,
-    observer: SupervisorObserver,
+    pub(super) owner: Arc<DriverOwner>,
+    pub(super) observer: SupervisorObserver,
 }
 
-struct DriverOwner {
-    handle: ShutdownHandle,
+pub(super) struct DriverOwner {
+    pub(super) handle: ShutdownHandle,
 }
 
 impl Drop for DriverOwner {
@@ -529,6 +613,12 @@ impl RunningSupervisor {
 }
 
 impl Supervisor {
+    /// Bind the owner clock at synchronous launch, before exposing shutdown control.
+    pub(crate) fn owned_shutdown_handle(&self) -> ShutdownHandle {
+        self.coordinator.shared.bind_driver_timer();
+        self.handle()
+    }
+
     /// Start an owned driver on the current Tokio runtime. Calling this method
     /// is the explicit execution boundary; registration itself remains inert.
     ///
@@ -541,8 +631,9 @@ impl Supervisor {
     /// A bounded pair of tasks drives and observes the coordinator. The monitor
     /// intentionally survives handle drop so it can retain coordinator panic and
     /// successful cleanup reports. Runtime/process termination cannot be shielded.
+    /// The coordinator requires the launch runtime’s time driver before opening admission.
     pub fn start(self) -> RunningSupervisor {
-        let handle = self.handle();
+        let handle = self.owned_shutdown_handle();
         let (approval, driver) = self.into_unapproved_driver(pending());
         // Ordinary start approves before the coordinator can poll. Otherwise a
         // fast component can acknowledge initialization and still observe the
@@ -557,8 +648,9 @@ impl Supervisor {
     /// Consume [`UnapprovedSupervisor::approve_readiness`] after the additional
     /// checks pass. Dropping the owner requests shutdown; a late approval cannot
     /// reverse drain.
+    /// The coordinator requires the launch runtime’s time driver before opening admission.
     pub fn start_unapproved(self) -> UnapprovedSupervisor {
-        let handle = self.handle();
+        let handle = self.owned_shutdown_handle();
         let (approval, driver) = self.into_unapproved_driver(pending());
         UnapprovedSupervisor {
             running: spawn_owned_driver(handle, driver),
@@ -578,7 +670,7 @@ where
         let outcome = coordinator
             .await
             .map(|report| SharedShutdownReport(Arc::new(report)))
-            .map_err(Arc::new);
+            .map_err(CoordinatorFailure::new);
         let failed = outcome.is_err();
         // Publish before diagnostics: an application subscriber that panics
         // cannot prevent observers from receiving the coordinator failure.

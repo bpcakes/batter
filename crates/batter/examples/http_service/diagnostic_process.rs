@@ -17,18 +17,10 @@ mod watchdog {
     include!("../../../../test-support/process/watchdog.rs");
 
     pub fn check(env: &[(&str, std::ffi::OsString)], expected: &str) {
-        let (input, parent_pipe) = io::pipe().unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
-        command.args(launch::CHILD_ARGS).stdin(input).env_clear();
+        command.args(launch::CHILD_ARGS).env_clear();
         command.envs(env.iter().map(|(key, value)| (key, value)));
-        let mut child =
-            FixtureChild::spawn_command("invalid-settings", command, Some(parent_pipe)).unwrap();
-        writeln!(
-            child.parent_pipe.as_mut().unwrap(),
-            "batter-fixture-v1 {} invalid-settings",
-            child.child.id()
-        )
-        .unwrap();
+        let mut child = FixtureChild::spawn_authorized("invalid-settings", command).unwrap();
         let run = child.wait(Duration::from_secs(5)).unwrap();
         run.validate(ExpectedExit::Code(42), &[], &[]).unwrap();
         let text = run.output.text();

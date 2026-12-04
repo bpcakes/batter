@@ -7,8 +7,8 @@ use crate::lifecycle::{
 use std::{convert::Infallible, future::poll_fn, io, task::Poll};
 use tokio::sync::oneshot;
 
-#[test]
-fn registered_startup_pairs_acknowledgement_and_shutdown_observation() {
+#[tokio::test]
+async fn registered_startup_pairs_acknowledgement_and_shutdown_observation() {
     let (coordinator, approval) = LifecycleCoordinator::new(Supervision::Standalone);
     let handle = coordinator.shutdown_handle();
     let startup = ComponentStartup::registered(&coordinator);

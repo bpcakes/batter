@@ -7,7 +7,9 @@ use batter::{
     BoxError,
     cleanup::{CleanupBudget, CleanupOutcome},
     lifecycle::{
-        Readiness, RunningSupervisor, ShutdownBudget, ShutdownFailure, ShutdownSuccess, Supervisor,
+        CleanedUpAfterEarlierInterruptions, CleanupSkippedAfterEarlierInterruptions,
+        ManagedComponent, ManagedDisposition, ManagedSettlement, Readiness, RunningSupervisor,
+        ShutdownBudget, ShutdownFailure, ShutdownOutcome, ShutdownSuccess, Supervisor,
         SupervisorObserver,
     },
 };
@@ -27,6 +29,24 @@ use std::{
 )]
 fn direct_success(_: batter_core::lifecycle::ShutdownSuccess) {}
 const _: fn(ShutdownSuccess) = direct_success;
+#[allow(
+    dead_code,
+    reason = "typechecked through the constants below; shared with the temporary facade consumer"
+)]
+fn direct_outcome(_: batter_core::lifecycle::ShutdownOutcome) {}
+const _: fn(ShutdownOutcome) = direct_outcome;
+#[allow(
+    dead_code,
+    reason = "typechecked through the constants below; shared with the temporary facade consumer"
+)]
+fn direct_cleaned(_: batter_core::lifecycle::CleanedUpAfterEarlierInterruptions) {}
+const _: fn(CleanedUpAfterEarlierInterruptions) = direct_cleaned;
+#[allow(
+    dead_code,
+    reason = "typechecked through the constants below; shared with the temporary facade consumer"
+)]
+fn direct_skipped(_: batter_core::lifecycle::CleanupSkippedAfterEarlierInterruptions) {}
+const _: fn(CleanupSkippedAfterEarlierInterruptions) = direct_skipped;
 
 fn budget() -> ShutdownBudget {
     let second = Duration::from_secs(1);
@@ -164,7 +184,7 @@ async fn coordinator_failure_reaches_anyhow_with_original_join_error() {
     let ShutdownFailure::Coordinator(repeated) = observer.wait_checked().await.unwrap_err() else {
         panic!("repeat observation must retain coordinator failure")
     };
-    assert!(Arc::ptr_eq(join, &repeated));
+    assert!(Arc::ptr_eq(join.as_arc(), repeated.as_arc()));
     assert_eq!(process_exit(Err(error)), ExitCode::FAILURE);
 }
 
@@ -459,6 +479,87 @@ async fn worker_ready_path_preserves_failed_cleanup() {
         panic!("ready worker must propagate failed cleanup")
     };
     assert_eq!(report.cleanup.records[0].outcome, CleanupOutcome::Failed);
+}
+
+#[tokio::test]
+async fn shutdown_outcome_distinguishes_clean_earlier_interruptions_and_failure() {
+    struct DispositionReport(ManagedDisposition);
+    impl ManagedSettlement for DispositionReport {
+        fn disposition(&self) -> ManagedDisposition {
+            self.0
+        }
+    }
+
+    let count = std::num::NonZeroU64::new(2).unwrap();
+    let latest_at = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    for disposition in [
+        ManagedDisposition::Clean,
+        ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count, latest_at },
+        ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count, latest_at },
+        ManagedDisposition::Unsettled,
+    ] {
+        let mut supervisor = Supervisor::new(budget());
+        supervisor
+            .register_managed(
+                "worker",
+                batter::operation::OperationOwner::new(Duration::from_secs(2))
+                    .unwrap()
+                    .into_context(),
+                move |_| {
+                    let (stop, stopped) = tokio::sync::oneshot::channel();
+                    let mut stop = Some(stop);
+                    Ok(ManagedComponent::new(
+                        async { Ok(()) },
+                        pending(),
+                        move |started| {
+                            if let Some(stop) = stop.take() {
+                                let _ = stop.send(());
+                            }
+                            started
+                        },
+                        async move {
+                            let _ = stopped.await;
+                            DispositionReport(disposition)
+                        },
+                    ))
+                },
+            )
+            .unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let closing = closed.clone();
+        supervisor
+            .on_cleanup("resource", move || async move {
+                closing.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        let running = supervisor.start();
+        running.status().wait_ready().await.unwrap();
+        match (disposition, running.shutdown_outcome().await) {
+            (ManagedDisposition::Clean, ShutdownOutcome::Clean(_)) => {
+                assert!(closed.load(Ordering::SeqCst));
+            }
+            (
+                ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { .. },
+                ShutdownOutcome::CleanedUpAfterEarlierInterruptions(settled),
+            ) => {
+                assert_eq!(settled.count(), count);
+                assert!(closed.load(Ordering::SeqCst));
+            }
+            (
+                ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { .. },
+                ShutdownOutcome::CleanupSkippedAfterEarlierInterruptions(skipped),
+            ) => {
+                assert_eq!(skipped.count(), count);
+                assert!(!closed.load(Ordering::SeqCst));
+            }
+            (ManagedDisposition::Unsettled, ShutdownOutcome::Failed(_)) => {
+                assert!(!closed.load(Ordering::SeqCst));
+            }
+            other => panic!("unexpected classification: {other:?}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

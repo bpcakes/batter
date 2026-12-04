@@ -12,7 +12,7 @@
 use crate::lock;
 use atomic_waker::AtomicWaker;
 use axum::serve::Listener;
-use batter_core::lifecycle::ShutdownSignal;
+use batter_core::lifecycle::{AbortDeadline, ShutdownSignal};
 use std::{
     collections::HashMap,
     fmt,
@@ -122,14 +122,22 @@ fn closed() -> io::Error {
 /// passes the component's [`ShutdownSignal`]; a unit test drives the same
 /// computation on a paused clock.
 pub(super) trait StopClock {
+    type Deadline: Send;
+
     fn cancelled(&self) -> impl Future<Output = ()> + Send;
-    fn abort_deadline(&self) -> Option<Instant>;
-    fn abort_deadline_before(&self, known: Instant) -> impl Future<Output = Instant> + Send;
+    fn abort_deadline(&self) -> Option<Self::Deadline>;
+    fn deadline_instant(deadline: &Self::Deadline) -> Option<Instant>;
+    fn abort_deadline_changed(
+        &self,
+        known: &Self::Deadline,
+    ) -> impl Future<Output = Self::Deadline> + Send;
     /// When forced cancellation began, which can precede its observation.
     fn cancelled_at(&self) -> Option<Instant>;
 }
 
 impl StopClock for ShutdownSignal {
+    type Deadline = AbortDeadline;
+
     fn cancelled(&self) -> impl Future<Output = ()> + Send {
         ShutdownSignal::cancelled(self)
     }
@@ -138,12 +146,20 @@ impl StopClock for ShutdownSignal {
         ShutdownSignal::forced_cancellation_at(self)
     }
 
-    fn abort_deadline(&self) -> Option<Instant> {
+    fn abort_deadline(&self) -> Option<Self::Deadline> {
         ShutdownSignal::abort_deadline(self)
     }
 
-    fn abort_deadline_before(&self, known: Instant) -> impl Future<Output = Instant> + Send {
-        ShutdownSignal::abort_deadline_before(self, known)
+    fn deadline_instant(deadline: &Self::Deadline) -> Option<Instant> {
+        deadline.instant_on_current_clock()
+    }
+
+    fn abort_deadline_changed(
+        &self,
+        known: &Self::Deadline,
+    ) -> impl Future<Output = Self::Deadline> + Send {
+        let known = known.clone();
+        async move { known.changed().await }
     }
 }
 
@@ -178,14 +194,17 @@ where
         // from when cancellation began.
         let cancelled = signal.cancelled_at().unwrap_or_else(Instant::now);
         while let Some(abort) = signal.abort_deadline() {
-            let close = cancelled + abort.saturating_duration_since(cancelled) / 2;
+            let Some(abort_at) = C::deadline_instant(&abort) else {
+                break;
+            };
+            let close = cancelled + abort_at.saturating_duration_since(cancelled) / 2;
             if close <= Instant::now() {
                 break;
             }
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(close) => break,
-                _ = signal.abort_deadline_before(abort) => {}
+                _ = signal.abort_deadline_changed(&abort) => {}
             }
         }
         // No interval left, at cancellation or because the deadline moved into
@@ -194,6 +213,7 @@ where
         // interval without a deadline, so cancelled handlers keep their share.
         if signal
             .abort_deadline()
+            .and_then(|abort| C::deadline_instant(&abort))
             .is_none_or(|abort| abort <= Instant::now())
         {
             std::future::pending::<()>().await;

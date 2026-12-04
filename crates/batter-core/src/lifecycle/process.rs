@@ -203,6 +203,8 @@ impl ProcessScope {
 
     /// Submit a bounded descendant under this active ancestor. It has its own
     /// process lifetime; dropping the parent task's receipt cannot cancel it.
+    /// Publishing an uncooperative managed exit closes descendant admission,
+    /// including before its direct wrapper join is collected.
     pub fn try_spawn<F, Fut, T, E>(
         &self,
         name: &'static str,

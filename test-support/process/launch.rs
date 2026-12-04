@@ -6,21 +6,24 @@ use std::{
     time::Duration,
 };
 
-pub const CHILD_ARGS: &[&str] = &[
-    "--exact",
-    "child_fixture",
-    "--nocapture",
-    "--test-threads=1",
-];
+pub const fn child_args(test: &str) -> [&str; 4] {
+    ["--exact", test, "--nocapture", "--test-threads=1"]
+}
+pub const CHILD_FIXTURE: &str = "child_fixture";
+pub const CHILD_ARGS: &[&str] = &child_args(CHILD_FIXTURE);
 pub const PARENT_GONE: i32 = 74;
 pub const EMERGENCY_DEADLINE: i32 = 75;
 pub const INVALID_LAUNCH: i32 = 76;
 pub const EMERGENCY_LIMIT: Duration = Duration::from_secs(10);
 
 pub fn scenario() -> Option<String> {
+    scenario_for(CHILD_ARGS)
+}
+
+pub fn scenario_for(expected_args: &[&str]) -> Option<String> {
     // Ambient environment variables are never launch authority. Ordinary
     // Cargo discovery leaves this entry inert, even with a scenario exported.
-    if !std::env::args().skip(1).eq(CHILD_ARGS.iter().copied()) {
+    if !std::env::args().skip(1).eq(expected_args.iter().copied()) {
         return None;
     }
     // Arm before any blocking input or application work. This is deliberately

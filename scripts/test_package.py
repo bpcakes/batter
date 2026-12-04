@@ -15,7 +15,8 @@ class ArchiveTests(unittest.TestCase):
     def test_static_package_checks_active_docs_but_not_agent_history(self):
         with tempfile.TemporaryDirectory(prefix="batter-package-check-") as directory:
             root = Path(directory)
-            for relative in [".agent/plans/old.md", ".agent/reviews/old.md"]:
+            for relative in [".agent/plans/old.md", ".agent/reviews/old.md",
+                             ".claude/worktrees/agent-1/README.md"]:
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("[historical evidence](/tmp/removed-evidence.json)\n")
@@ -61,6 +62,7 @@ class ArchiveTests(unittest.TestCase):
             excluded = [".agent/state/receipts.jsonl", ".agent/plans/old.md", ".agent/.cache/runtime.json", ".agent/.cache/adopt/backup.md",
                         ".agent/runtime/session.json", ".agent/tmp/note.md",
                         ".agent/state/adopt-last.json", ".agent/plans/example.md.lock",
+                        ".claude/worktrees/agent-1/Cargo.toml",
                         ".env", "target/cache.rs", "validation/local/check.json",
                         "crates/batter/target/cache.rs", "examples/postgres-lifecycle/target/cache.rs",
                         "examples/postgres-lifecycle/.env", "runledger/runledger-postgres/.env",
@@ -69,6 +71,14 @@ class ArchiveTests(unittest.TestCase):
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fixture sentinel\n")
+            skill = ".claude/skills/verify-shutdown-cleanup-authority"
+            for asset in ("anchors.tsv", "model/CleanupAuthority.tla", "model/CleanupAuthority.cfg",
+                          "model/view.mjs", "model/view.test.mjs"):
+                name = f"{skill}/{asset}"
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, repo / name)
+                included.append(name)
+
             output = Path(directory) / "source.zip"
             subprocess.run([sys.executable, str(repo / "scripts/package.py"), "--output", str(output)],
                            check=True, capture_output=True, text=True, timeout=30)
@@ -99,6 +109,7 @@ class ArchiveTests(unittest.TestCase):
                     )
                 for name in included:
                     self.assertIn("batter/" + name, names)
+                    self.assertEqual(archive.read("batter/" + name), (repo / name).read_bytes())
                 for name in excluded:
                     self.assertNotIn("batter/" + name, names)
                 self.assertTrue(archive.getinfo("batter/scripts/jig").external_attr >> 16 & 0o111)

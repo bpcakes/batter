@@ -1,6 +1,6 @@
 use batter_core::{
     cleanup::CleanupBudget,
-    lifecycle::{ManagedSettlement, ShutdownBudget, Supervisor},
+    lifecycle::{ManagedDisposition, ManagedSettlement, ShutdownBudget, Supervisor},
     operation::OperationContext,
 };
 use std::{
@@ -17,11 +17,12 @@ pub struct NativeReport {
 }
 
 impl ManagedSettlement for NativeReport {
-    fn is_success(&self) -> bool {
-        self.joined
-    }
-    fn allows_dependency_cleanup(&self) -> bool {
-        self.joined
+    fn disposition(&self) -> ManagedDisposition {
+        if self.joined {
+            ManagedDisposition::Clean
+        } else {
+            ManagedDisposition::Unsettled
+        }
     }
 }
 

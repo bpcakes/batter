@@ -6,12 +6,10 @@ use batter_core::{
     BoxError,
     cleanup::{CleanupBudget, CleanupOutcome, CleanupStack},
     lifecycle::{
-        RunningSupervisor, ShutdownFailure, ShutdownReport, Supervisor, SupervisorObserver,
-        TaskOutcome,
+        CoordinatorFailure, RunningSupervisor, ShutdownFailure, ShutdownReport, Supervisor,
+        SupervisorObserver, TaskOutcome,
     },
 };
-use std::sync::Arc;
-use tokio::task::JoinError;
 
 // These functions are typechecked, not executed: waiting is irrelevant to the
 // lint contract. A missing must_use attribute leaves an unfulfilled expectation.
@@ -52,7 +50,7 @@ async fn ignored_after_unwrap(running: RunningSupervisor, observer: SupervisorOb
 async fn ignored_after_question_mark(
     running: RunningSupervisor,
     observer: SupervisorObserver,
-) -> Result<(), Arc<JoinError>> {
+) -> Result<(), CoordinatorFailure> {
     #[expect(
         unused_must_use,
         reason = "discarding this result is the must_use control"

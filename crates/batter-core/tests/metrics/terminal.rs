@@ -346,14 +346,11 @@ fn skipped_cleanup_is_counted_once_when_capture_destruction_panics() {
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_duration_uses_native_clock_tightened_after_drain_starts() {
-    use batter_core::lifecycle::{ManagedComponent, ManagedSettlement};
+    use batter_core::lifecycle::{ManagedComponent, ManagedDisposition, ManagedSettlement};
     struct Settled;
     impl ManagedSettlement for Settled {
-        fn is_success(&self) -> bool {
-            true
-        }
-        fn allows_dependency_cleanup(&self) -> bool {
-            true
+        fn disposition(&self) -> ManagedDisposition {
+            ManagedDisposition::Clean
         }
     }
 
@@ -393,4 +390,46 @@ async fn shutdown_duration_uses_native_clock_tightened_after_drain_starts() {
     assert_eq!(capture.count(SHUTDOWN_DURATION, &[]), 5.0);
     assert_eq!(capture.count(SHUTDOWNS, &[]), 1.0);
     assert_catalog(&capture);
+}
+
+#[test]
+fn shutdown_duration_uses_the_bound_clock_after_the_driver_moves() {
+    use batter_core::lifecycle::{ProcessCapacity, ShutdownBudget};
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    let paused = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    };
+    let owner = paused();
+    let caller = paused();
+    let capture = Capture::unbounded();
+    let _recorder = facade::set_default_local_recorder(&capture);
+    let second = Duration::from_secs(1);
+    let cleanup = CleanupBudget::new(second, second, second).unwrap();
+    let budget = ShutdownBudget::new(second, second, second, cleanup).unwrap();
+    let process = Supervisor::with_process_capacity(budget, ProcessCapacity::new(1).unwrap());
+    let control = process.handle();
+    let mut driver = std::pin::pin!(process.run_until(std::future::pending()));
+    owner.block_on(async {
+        assert!(
+            driver
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        control.request();
+        tokio::time::advance(second * 3).await;
+    });
+    caller.block_on(async {
+        tokio::time::advance(second * 60).await;
+        assert!(driver.await.is_success());
+    });
+    assert_eq!(capture.samples(SHUTDOWN_DURATION).len(), 1);
+    assert_eq!(capture.count(SHUTDOWN_DURATION, &[]), 3.0);
 }

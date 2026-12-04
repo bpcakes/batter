@@ -30,11 +30,13 @@ with open("calls.jsonl", "a") as output:
 if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([name, *sys.argv[1:]]):
     sys.exit(9)
 '''
-        for name in ["cargo", "rustc", "rustfmt", "python3", "budget"]:
+        for name in ["cargo", "rustc", "rustfmt", "python3", "budget", "shutdown_packages"]:
             path = self.repo / "bin" / name
             path.write_text(stub)
             path.chmod(0o755)
         (self.repo / "scripts/check_file_budget.sh").write_text("#!/bin/sh\nexec budget\n")
+        (self.repo / "scripts/check_shutdown_packages.sh").write_text(
+            "#!/bin/sh\nexec shutdown_packages\n")
         self.env = dict(os.environ, PATH=str(self.repo / "bin") + os.pathsep + os.environ["PATH"])
 
     def run_verify(self, *args, **env):
@@ -61,6 +63,7 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
              "--locked", "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
             ["python3", "scripts/test_matrix.py", "workspace"],
             ["python3", "scripts/test_matrix.py", "no-default-features"],
+            ["shutdown_packages"],
             ["python3", "scripts/test_matrix.py", "doctests", "consumers", "runlimit"],
             ["python3", "scripts/test_matrix.py", "scripts"],
             ["cargo", "doc", "--workspace", "--all-features", "--no-deps", "--locked"],
@@ -71,7 +74,8 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
 
     def test_check_failure_is_not_reported_as_success(self):
         for command in ["budget", "clippy", "clippy -p batter-runlimit", "test_matrix.py workspace",
-                        "test_matrix.py doctests consumers runlimit", "cargo doc", "check_http_smokes.py"]:
+                        "shutdown_packages", "test_matrix.py doctests consumers runlimit",
+                        "cargo doc", "check_http_smokes.py"]:
             with self.subTest(command=command):
                 result, calls = self.run_verify(FAIL_COMMAND=command)
                 self.assertEqual(result.returncode, 9, result.stdout + result.stderr)

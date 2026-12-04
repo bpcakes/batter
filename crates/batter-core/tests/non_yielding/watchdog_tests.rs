@@ -1,11 +1,16 @@
 use super::*;
 use std::process::Stdio;
 
+impl FixtureChild {
+    fn spawn(scenario: &str) -> io::Result<Self> {
+        Self::spawn_with_args(scenario, launch::CHILD_ARGS)
+    }
+}
+
 fn unlaunched_child() -> FixtureChild {
-    let (input, parent_pipe) = io::pipe().unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(launch::CHILD_ARGS).stdin(input);
-    FixtureChild::spawn_command("unlaunched", command, Some(parent_pipe)).unwrap()
+    command.args(launch::CHILD_ARGS).stdin(Stdio::piped());
+    FixtureChild::spawn_command("unlaunched", command).unwrap()
 }
 
 #[test]
@@ -204,7 +209,7 @@ fn exported_scenario_cannot_activate_an_ordinary_test_entry() {
         .args(["--exact", "child_fixture", "--test-threads=1"])
         .env("BATTER_NON_YIELDING_SCENARIO", "stuck-before-runtime")
         .stdin(Stdio::null());
-    FixtureChild::spawn_command("ambient-scenario", command, None)
+    FixtureChild::spawn_command("ambient-scenario", command)
         .unwrap()
         .wait(EXIT_LIMIT)
         .unwrap()
@@ -447,7 +452,7 @@ fn reject_missing_final_event(expired: DeadlineState) {
 #[test]
 fn spawn_failure_releases_the_capture_reader() {
     let command = Command::new(std::env::current_exe().unwrap().join("not-a-directory"));
-    assert!(FixtureChild::spawn_command("spawn-failure", command, None).is_err());
+    assert!(FixtureChild::spawn_command("spawn-failure", command).is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -468,7 +473,7 @@ fn parent_death_probe() -> Command {
 fn abrupt_parent_death_stops_and_reaps_the_orphaned_fixture() {
     let mut command = parent_death_probe();
     command.arg(std::env::current_exe().unwrap());
-    FixtureChild::spawn_command("parent-death-probe", command, None)
+    FixtureChild::spawn_command("parent-death-probe", command)
         .expect("Linux parent-death regression requires Python 3")
         .wait(launch::EMERGENCY_LIMIT + EXIT_LIMIT)
         .unwrap()
@@ -497,7 +502,7 @@ fn optimized_parent_death_probe_rejects_invalid_child_evidence() {
         );
         let mut command = parent_death_probe();
         command.args(["python3", "-c", &script]);
-        let run = FixtureChild::spawn_command("invalid-parent-death-evidence", command, None)
+        let run = FixtureChild::spawn_command("invalid-parent-death-evidence", command)
             .unwrap()
             .wait(launch::EMERGENCY_LIMIT + EXIT_LIMIT)
             .unwrap();

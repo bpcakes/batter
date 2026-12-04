@@ -1,18 +1,22 @@
 //! Adapter-owned native runtimes with settlement retained outside their waiter.
 
 mod drive;
+#[cfg(test)]
+mod freeze_tests;
 mod report;
 
 pub use report::{
-    ManagedFailure, ManagedInitialization, ManagedObserver, ManagedOutcome, ManagedRecord,
-    SettlementEvidence,
+    ManagedDisposition, ManagedFailure, ManagedInitialization, ManagedObserver, ManagedOutcome,
+    ManagedRecord, SettlementEvidence,
 };
 
 use super::{Component, ComponentExit, ComponentFuture, RegisteredComponent, ShutdownBudget};
 use crate::{BoxError, operation::OperationContext};
 use std::{
+    any::Any,
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -23,18 +27,40 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub(super) async fn freeze(
     observers: Vec<(&'static str, ManagedObserver)>,
     coordinator: &super::LifecycleCoordinator,
+    timer: &mut super::state::PhaseTimer,
     allowance: Duration,
 ) -> Vec<ManagedRecord> {
-    let mut records = Vec::with_capacity(observers.len());
-    for (name, observer) in observers {
+    for (_, observer) in &observers {
         observer
-            .until(coordinator.shared.phase_elapsed(allowance))
+            .until(timer.elapsed(&coordinator.shared, allowance))
             .await;
-        records.push(ManagedRecord {
-            name,
-            outcome: observer.snapshot(),
-            observer,
-        });
+    }
+    freeze_records(observers, coordinator)
+}
+
+fn freeze_records(
+    observers: impl IntoIterator<Item = (&'static str, ManagedObserver)>,
+    coordinator: &super::LifecycleCoordinator,
+) -> Vec<ManagedRecord> {
+    let mut records: Vec<_> = observers
+        .into_iter()
+        .map(|(name, observer)| {
+            let outcome = observer.completion.borrow().clone();
+            ManagedRecord {
+                name,
+                outcome,
+                observer,
+            }
+        })
+        .collect();
+    // A native owner may publish an earlier clock and finish even after reap
+    // expires. Include the clock of every outcome captured above.
+    let started = coordinator
+        .shared
+        .stop_started()
+        .expect("freeze follows drain");
+    for record in &mut records {
+        record.outcome.reconcile_stop_clock(started);
     }
     records
 }
@@ -42,14 +68,35 @@ pub(super) async fn freeze(
 /// Native adapter evidence about all work owned by its runtime, including its
 /// descendants. Implement on an adapter report wrapping the original native
 /// report. Business failures need not prohibit releasing dependencies, whereas
-/// unknown termination, aborted work and interrupted callbacks must do so.
+/// unknown termination, aborted work and interrupted callbacks must do so unless
+/// an explicit root obligation covers historical callback interruptions.
+///
+/// Migration: replace separate `ManagedSettlement::is_success` and
+/// `ManagedSettlement::allows_dependency_cleanup` methods with one exhaustive
+/// [`Self::disposition`] returning [`ManagedDisposition`]; map any report that
+/// did not establish dependency cleanup (`!allows_dependency_cleanup`) to
+/// [`ManagedDisposition::Unsettled`], and return [`ManagedDisposition::Clean`]
+/// only when both `is_success` and `allows_dependency_cleanup` held.
 pub trait ManagedSettlement: Send + Sync + 'static {
-    /// Whether the complete native shutdown succeeded.
-    fn is_success(&self) -> bool;
+    /// Classify termination and cleanup using the process clock for every
+    /// interruption timestamp, as required by [`ManagedDisposition`].
+    fn disposition(&self) -> ManagedDisposition;
 
-    /// Whether all native dependency users stopped cooperatively. Returning true
-    /// is an adapter contract, not something Batter can infer from a wrapper join.
-    fn allows_dependency_cleanup(&self) -> bool;
+    /// Convert this settlement into the diagnostic payload retained for
+    /// [`SettlementEvidence::downcast_ref`].
+    ///
+    /// Defaults to retaining `self`. Adapters whose raw native classification
+    /// can diverge from the coordinator's reconciled
+    /// [`SettlementEvidence::disposition`] should implement
+    /// [`ManagedSettlement`] on a private wrapper and override this method to
+    /// expose only a diagnostic view that cannot report an unreconciled
+    /// disposition.
+    fn into_diagnostic(self) -> Arc<dyn Any + Send + Sync>
+    where
+        Self: Sized,
+    {
+        Arc::new(self)
+    }
 }
 
 /// The portion of the supervisor's shutdown budget available to a native runtime.
@@ -100,17 +147,23 @@ impl<R: ManagedSettlement> ManagedComponent<R> {
     /// native driver together, before returning from a registration factory.
     /// Do not spawn native work before that validated factory runs.
     ///
+    /// The stop callback may tighten the supplied instant only with a timestamp
+    /// from a comparable clock. If the native clock cannot be compared, return
+    /// the supplied instant and report [`ManagedDisposition::Unsettled`] whenever
+    /// the missing timing evidence could change the settlement decision.
+    ///
     /// This adapter-level example owns one actual native child. A multi-task
     /// runtime must supply its complete descendant report in the same place.
     ///
     /// ```
     /// use batter_core::{BoxError, cleanup::CleanupBudget, operation::OperationContext,
-    ///     lifecycle::{ManagedComponent, ManagedSettlement, ShutdownBudget, Supervisor}};
+    ///     lifecycle::{ManagedComponent, ManagedDisposition, ManagedSettlement, ShutdownBudget, Supervisor}};
     /// use std::{future::pending, time::Duration};
     /// struct NativeReport(Result<(), tokio::task::JoinError>);
     /// impl ManagedSettlement for NativeReport {
-    ///     fn is_success(&self) -> bool { self.0.is_ok() }
-    ///     fn allows_dependency_cleanup(&self) -> bool { self.0.is_ok() }
+    ///     fn disposition(&self) -> ManagedDisposition {
+    ///         if self.0.is_ok() { ManagedDisposition::Clean } else { ManagedDisposition::Unsettled }
+    ///     }
     /// }
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), BoxError> {
@@ -216,7 +269,10 @@ impl Registration {
         let registration = PreparedRegistration { context, factory };
         // Completion observation exists only once the supervisor driver starts.
         let (publication, completion) = tokio::sync::watch::channel(ManagedOutcome::default());
-        let observer = ManagedObserver { completion };
+        let observer = ManagedObserver {
+            completion,
+            shared: lifecycle.coordinator.shared.clone(),
+        };
         let waiter = observer.clone();
         let component = Component {
             name,
@@ -226,7 +282,7 @@ impl Registration {
                 Box::pin(async move {
                     drive::start(registration, budget, startup, coordinator, publication);
                     let outcome = waiter.wait().await;
-                    if outcome.is_success() {
+                    if outcome.clean_stop_disposition().is_some() {
                         Ok(ComponentExit::managed())
                     } else {
                         Err(Box::new(ManagedTaskFailed) as BoxError)

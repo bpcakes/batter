@@ -4,7 +4,7 @@ use batter_core as bulkhead_foundation;
 mod bulkhead_testing;
 #[path = "async_bulkhead/dispatch.rs"]
 mod dispatch;
-#[path = "../../../test-support/dispatch.rs"]
+#[path = "support/dispatch.rs"]
 mod test_dispatch;
 use batter_core::{
     admission::{Admission, AdmissionError, Bulkhead, BulkheadCapacity, BulkheadError},

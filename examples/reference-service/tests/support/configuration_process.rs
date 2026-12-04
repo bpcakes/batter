@@ -35,17 +35,10 @@ mod watchdog {
     }
 
     pub fn run(scenario: &str, env: &[(&str, std::ffi::OsString)]) -> ChildRun {
-        let (input, parent_pipe) = io::pipe().unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
-        command.args(launch::CHILD_ARGS).stdin(input).env_clear();
+        command.args(launch::CHILD_ARGS).env_clear();
         command.envs(env.iter().map(|(key, value)| (key, value)));
-        let mut child = FixtureChild::spawn_command(scenario, command, Some(parent_pipe)).unwrap();
-        writeln!(
-            child.parent_pipe.as_mut().unwrap(),
-            "batter-fixture-v1 {} {scenario}",
-            child.child.id()
-        )
-        .unwrap();
+        let mut child = FixtureChild::spawn_authorized(scenario, command).unwrap();
         child.wait(Duration::from_secs(5)).unwrap()
     }
 }

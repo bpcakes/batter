@@ -36,6 +36,7 @@ pub(super) fn start(
 ) {
     let (signal, pending_start) = startup.into_parts();
     let updates = publication.clone();
+    let shared = coordinator.shared.clone();
     let coordinator = tokio::spawn(scoped_dispatch::scope(
         drive(
             registration,
@@ -59,6 +60,7 @@ pub(super) fn start(
                         .push(ManagedFailure::Coordinator(Arc::new(error)));
                 }
                 outcome.finished = true;
+                shared.record_managed_exit(outcome);
             });
         }
         .in_current_span(),
@@ -239,9 +241,9 @@ fn record_settlement(
 ) {
     match result {
         Ok(report) => {
-            if let Some(failure) = &report.classification_failure {
-                outcome.failures.push(failure.clone());
-            }
+            outcome
+                .failures
+                .extend(report.classification_failures.iter().cloned());
             outcome.settlement = Some(report);
         }
         Err(error) => outcome.failures.push(error),

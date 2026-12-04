@@ -67,8 +67,8 @@ mod tests {
     use super::*;
     use crate::shutdown::ShutdownSignal;
 
-    #[test]
-    fn contained_exit_hook_panics_are_retained_as_callback_evidence() {
+    #[tokio::test]
+    async fn contained_exit_hook_panics_are_retained_as_callback_evidence() {
         let (shutdown, _stop) = ShutdownSignal::channel();
         let registry = TaskRegistry::supervised(shutdown.clone());
         let exit = InvocationExit::new(registry.clone());
@@ -107,8 +107,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn contained_waiter_panics_are_retained_as_callback_evidence() {
+    #[tokio::test]
+    async fn contained_waiter_panics_are_retained_as_callback_evidence() {
         let (shutdown, _stop) = ShutdownSignal::channel();
         let registry = TaskRegistry::supervised(shutdown.clone());
         shutdown.request();
@@ -158,8 +158,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn opaque_payloads_cannot_escape_or_skip_later_diagnostics() {
+    #[tokio::test]
+    async fn opaque_payloads_cannot_escape_or_skip_later_diagnostics() {
         let (shutdown, _stop) = ShutdownSignal::channel();
         let registry = TaskRegistry::supervised(shutdown.clone());
         shutdown.request();
