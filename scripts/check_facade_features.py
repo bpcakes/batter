@@ -370,11 +370,11 @@ def check_shipped_outbound_selection(cargo: list[str]) -> str:
     The package's dev-only reqwest enables HTTP/2 and gzip for feature-unification
     controls. The facade example exercises the transport without that test client.
     """
-    for command in (
-        cargo + ["tree", "-p", "batter-outbound-http", "-e", "normal", "--locked"] + TREE_FEATURES,
-        shipped_example_tree_command(cargo),
-    ):
+    standalone = cargo + ["tree", "-p", "batter-outbound-http", "-e", "normal", "--locked"] + TREE_FEATURES
+    for command in (standalone, shipped_example_tree_command(cargo)):
         tree = execute(command, ROOT)
+        if command == standalone and tree_features(tree, "batter-core"):
+            raise RuntimeError("standalone outbound transport must not depend on batter-core by default")
         if tree_features(tree, "reqwest"):
             raise RuntimeError("the shipped outbound transport must not depend on reqwest")
         util = tree_features(tree, "hyper-util")

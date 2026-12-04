@@ -19,7 +19,13 @@ use url::{Host, Url};
 #[must_use = "retain the validated origin"]
 pub struct BrowserOrigin {
     serialized: Box<str>,
-    secure: bool,
+    transport: Transport,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Transport {
+    Https { loopback: bool },
+    LoopbackHttp,
 }
 
 impl BrowserOrigin {
@@ -51,7 +57,30 @@ impl BrowserOrigin {
 
     /// Return whether this origin uses HTTPS.
     pub const fn is_secure(&self) -> bool {
-        self.secure
+        match self.transport {
+            Transport::Https { .. } => true,
+            Transport::LoopbackHttp => false,
+        }
+    }
+
+    /// Return whether the canonical URL host is an IPv4 loopback address
+    /// (`127.0.0.0/8`), IPv6 `::1`, `localhost`, or a subdomain of `localhost`.
+    /// The parser classifies the host before storing the origin. A DNS name
+    /// such as `app.example` keeps its classification even if DNS resolves it
+    /// to a loopback socket address.
+    ///
+    /// ```
+    /// use batter_axum::browser::BrowserOrigin;
+    ///
+    /// assert!(BrowserOrigin::https("https://dashboard.localhost")?.is_loopback());
+    /// assert!(!BrowserOrigin::https("https://example.test")?.is_loopback());
+    /// # Ok::<(), batter_axum::browser::BrowserOriginError>(())
+    /// ```
+    pub const fn is_loopback(&self) -> bool {
+        match self.transport {
+            Transport::Https { loopback } => loopback,
+            Transport::LoopbackHttp => true,
+        }
     }
 
     fn parse(value: &str, kind: OriginKind) -> Result<Self, BrowserOriginError> {
@@ -92,12 +121,16 @@ impl BrowserOrigin {
         if url.fragment().is_some() {
             return Err(BrowserOriginError::FragmentNotAllowed);
         }
-        if kind == OriginKind::LoopbackHttp && !is_loopback_host(&url) {
-            return Err(BrowserOriginError::InsecureNonLoopback);
-        }
+        let transport = match (kind, is_loopback_host(&url)) {
+            (OriginKind::Https, loopback) => Transport::Https { loopback },
+            (OriginKind::LoopbackHttp, true) => Transport::LoopbackHttp,
+            (OriginKind::LoopbackHttp, false) => {
+                return Err(BrowserOriginError::InsecureNonLoopback);
+            }
+        };
         Ok(Self {
             serialized: url.origin().ascii_serialization().into_boxed_str(),
-            secure: kind == OriginKind::Https,
+            transport,
         })
     }
 }
@@ -183,3 +216,28 @@ impl fmt::Display for BrowserOriginError {
 }
 
 impl Error for BrowserOriginError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validated_storage_has_exactly_three_transport_states() {
+        for (scheme, address, secure, local) in [
+            (OriginKind::Https, "https://example.test", true, false),
+            (OriginKind::Https, "https://127.0.0.1", true, true),
+            (OriginKind::LoopbackHttp, "http://localhost", false, true),
+        ] {
+            let origin = BrowserOrigin::parse(address, scheme).expect("valid origin");
+            let BrowserOrigin {
+                serialized: _,
+                transport,
+            } = origin;
+            let stored = match transport {
+                Transport::Https { loopback } => (true, loopback),
+                Transport::LoopbackHttp => (false, true),
+            };
+            assert_eq!(stored, (secure, local), "{address}");
+        }
+    }
+}

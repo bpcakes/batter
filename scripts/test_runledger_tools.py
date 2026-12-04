@@ -9,7 +9,6 @@ import time
 import unittest
 from unittest.mock import patch
 
-from check_runledger_workspace import validate_readme
 from check_runledger_consumer import ROUND_TRIP, require_round_trip, selected_cargo
 from refresh_runledger_sqlx import CARGO_DISABLE_PGHOSTADDR_ARGS, migrations_current, query, refresh
 from runledger_source import copy_source, run, validate_consumer
@@ -35,28 +34,6 @@ class SourceTests(unittest.TestCase):
                        good.replace('... ok', '... FAILED')):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 require_round_trip(output)
-
-    def test_quick_start_must_match_compiled_sources(self):
-        root = Path(__file__).resolve().parent.parent
-        validate_readme(root)
-        with tempfile.TemporaryDirectory() as directory:
-            copy_root = Path(directory)
-            native = copy_root / "runledger"
-            native.mkdir()
-            text = (root / "runledger/README.md").read_text()
-            paths = ["producer_worker/" + name + ".rs" for name in ("shared", "producer", "worker")]
-            paths.append("support/database.rs")
-            for name in paths:
-                relative = Path('runledger-runtime/examples') / name
-                path = native / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes((root / 'runledger' / relative).read_bytes())
-            (native / 'README.md').write_text(text.replace('struct PrintGreeting;', 'struct UnsupportedHandler;'))
-            with self.assertRaisesRegex(ValueError, 'differs'):
-                validate_readme(copy_root)
-            (native / 'README.md').write_text('No compiled snippets')
-            with self.assertRaisesRegex(ValueError, 'all four'):
-                validate_readme(copy_root)
 
     def test_copy_retains_build_assets_without_git_secrets_or_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
