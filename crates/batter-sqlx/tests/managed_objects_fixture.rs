@@ -63,8 +63,10 @@ impl Fixture {
     }
 
     async fn create() -> Result<Self> {
-        let url = std::env::var("BATTER_SQLX_ADMIN_URL")
-            .map_err(|_| std::io::Error::other("live checks require BATTER_SQLX_ADMIN_URL"))?;
+        let url = support::live_url(
+            "BATTER_SQLX_ADMIN_URL",
+            "live checks require BATTER_SQLX_ADMIN_URL",
+        )?;
         let mut admin = bounded(PgConnection::connect(&url)).await??;
         let superuser: bool = bounded(
             sqlx::query_scalar(

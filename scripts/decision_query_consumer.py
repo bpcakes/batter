@@ -305,6 +305,14 @@ fn nested_arrays(depth: usize) -> Value {
 }
 
 fn lazy_database(listener: &TcpListener) -> batter::sqlx::PgProfiledPool {
+    let address = listener.local_addr().unwrap();
+    let options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
+        .host("127.0.0.1")
+        .hostaddr(address.ip())
+        .port(address.port())
+        .username("login")
+        .database("unused")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
     let profile = PgSessionProfile::new(
         "login",
         "login",
@@ -313,7 +321,7 @@ fn lazy_database(listener: &TcpListener) -> batter::sqlx::PgProfiledPool {
     )
     .unwrap();
     low_level::connect_profiled_pool_lazy(
-        format!("postgres://login@{}/unused", listener.local_addr().unwrap()).parse().unwrap(),
+        options,
         profile,
         sqlx::postgres::PgPoolOptions::new()
             .min_connections(0)
@@ -355,8 +363,11 @@ async fn checked_macro_enforces_jsonb_depth_boundary_with_sqlx_json_enabled() {
         cause.to_string().contains("maximum nesting depth of 127"),
         "unexpected encode cause: {cause}"
     );
-    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock,
-               "depth 128 must fail before opening a socket");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "depth 128 must fail before opening a socket"
+    );
 
     // Depth 127 is at the accepted boundary and must pass encoding into acquisition.
     let ok_query = decision_query_scalar!(
@@ -425,7 +436,7 @@ def run_checked_decision_query_case(
         'serde_json = "1"',
         'tokio = { version = "1.53.1", features = ["macros", "rt", "time"] }',
         'uuid = "1"',
-        'sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "macros", "json", "uuid"] }',
+        'sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "json", "uuid"] }',
     ]
     (case / "Cargo.toml").write_text(
         facade.manifest("facade-checked-decision-consumer", dependencies, selected)

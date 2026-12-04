@@ -53,8 +53,12 @@ pub enum Script {
     /// Describe the decision with zero parameter OIDs regardless of Parse, so
     /// post-Describe parameter patching sees an empty slice before Bind refuses.
     TruncatedDescribe,
-    /// Refuse the first decision Bind. A subsequent Bind succeeds with a row.
-    StalePlan(StalePlan),
+    /// Refuse decision Bind with a stale-plan error, either once (then answer
+    /// with a row) or on every Bind attempt.
+    StalePlanBind(StalePlan, StaleBindFailures),
+    /// Succeed at Bind (`BindComplete`), then fail Execute with a stale-plan
+    /// error (`0A000` or `26000`).
+    StalePlanExecute(StalePlan),
     /// Answer the decision with a scripted multi-column row shape to test
     /// runtime schema-drift guards on checked row decoders.
     RowShape(RowShape),
@@ -68,6 +72,12 @@ pub enum Script {
     SilentVerification,
     /// Answer startup and the profile, never a decision execution.
     SilentExecution,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaleBindFailures {
+    Once,
+    Always,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +221,7 @@ impl Peer {
     pub fn database(&self) -> PgProfiledPool {
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
+            .hostaddr(self.address.ip())
             .port(self.address.port())
             .username(LOGIN)
             .database(LOGIN)

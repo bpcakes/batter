@@ -10,7 +10,7 @@ use crate::encode::{
     message, parameter_description, row, verification_row,
 };
 use crate::frontend::{Target, Wire};
-use crate::peer::{RowShape, Script, StalePlan};
+use crate::peer::{RowShape, Script, StaleBindFailures, StalePlan};
 use std::collections::HashMap;
 
 /// Login and effective role of the profile every peer session satisfies: one
@@ -268,7 +268,7 @@ impl Conversation {
     }
 
     fn bind(&mut self, kind: Kind, statement: &str, out: &mut Vec<u8>) {
-        if let (Kind::Decision, Script::StalePlan(reason)) = (kind, self.script) {
+        if let (Kind::Decision, Script::StalePlanBind(reason, failures)) = (kind, self.script) {
             match reason {
                 StalePlan::ChangedResultType => {
                     error_with_routine(out, "ERROR", "0A000", Some("RevalidateCachedQuery"));
@@ -279,9 +279,10 @@ impl Conversation {
                 }
             }
             // ErrorResponse precedes BindComplete. Skip the rest of the batch.
-            // A driver that sends the decision again would now receive a row.
             self.session = Session::Failed;
-            self.script = Script::Row(42);
+            if matches!(failures, StaleBindFailures::Once) {
+                self.script = Script::Row(42);
+            }
         } else {
             self.portal = Portal::Bound(kind);
             message(out, b'2', &[]);
@@ -334,10 +335,26 @@ impl Conversation {
                 Script::CommandDone => message(out, b'C', b"DO\0"),
                 Script::Empty => message(out, b'I', &[]), // EmptyQueryResponse
                 Script::TruncatedDescribe => row(out, 1),
-                Script::StalePlan(_) => self.fail(out, "34000"), // decision portal never bound
                 Script::RowShape(shape) => {
                     row_shape_data(out, shape);
                     message(out, b'C', b"SELECT 1\0");
+                }
+                Script::StalePlanBind(..) => self.fail(out, "34000"), // decision portal never bound
+                Script::StalePlanExecute(reason) => {
+                    match reason {
+                        StalePlan::ChangedResultType => {
+                            error_with_routine(
+                                out,
+                                "ERROR",
+                                "0A000",
+                                Some("RevalidateCachedQuery"),
+                            );
+                        }
+                        StalePlan::MissingStatement => {
+                            error(out, "ERROR", "26000");
+                        }
+                    }
+                    self.session = Session::Failed;
                 }
                 Script::Error => self.fail(out, "22012"),
                 Script::SilentExecution

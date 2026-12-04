@@ -43,12 +43,42 @@ const fn histories_of(statement: Statement) -> &'static [BundledHistory] {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HostAddressEnv {
+    Absent,
+    Present,
+}
+
+fn reject_ambient_hostaddr(env: HostAddressEnv) {
+    assert!(
+        matches!(env, HostAddressEnv::Absent),
+        "unset PGHOSTADDR before running runlimit-postgres live tests"
+    );
+}
+
+#[test]
+fn ambient_pghostaddr_is_refused_before_live_statement_check() {
+    reject_ambient_hostaddr(HostAddressEnv::Absent);
+}
+
+#[test]
+#[should_panic(expected = "unset PGHOSTADDR before running runlimit-postgres live tests")]
+fn present_pghostaddr_panics_before_live_statement_check() {
+    reject_ambient_hostaddr(HostAddressEnv::Present);
+}
+
 // The live suites' `tests/support` fixture is an integration-test module,
 // out of a unit test's reach, so this check provisions its own empty schema
 // and connects with the path a limiter pins, verified on connect.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn postgres_resolves_every_statement_in_its_familys_schema() {
+    let hostaddr_env = if std::env::var_os("PGHOSTADDR").is_some() {
+        HostAddressEnv::Present
+    } else {
+        HostAddressEnv::Absent
+    };
+    reject_ambient_hostaddr(hostaddr_env);
     let url = std::env::var("RUNLIMIT_POSTGRES_TEST_DATABASE_URL")
         .expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL is required for ignored tests");
     let admin = PgPool::connect(&url)

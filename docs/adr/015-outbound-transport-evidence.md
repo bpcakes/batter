@@ -21,6 +21,11 @@ Public-destination amendment, 2026-11-05 (`batter-321j`): add opt-in
 a separate caller DNS check cannot constrain a later lookup. Existing origin
 constructors and the exchange evidence vocabulary remain compatible.
 
+Decision-gate amendment, 2026-11-30 (`batter-0naj.1`): add `send_decided` and
+`send_decided_in`, which ask an application decision inside the exchange after
+setup and before handoff. The gate owns only the decision's placement; see
+[the addendum](#decision-gate-placement-2026-11-30).
+
 ## Context
 
 A provider call can fail in a way that leaves the caller unsure whether the
@@ -206,3 +211,18 @@ promise to try all addresses: a stalled candidate can consume a shorter family
 budget. The other-family race and maximum of two active TCP candidates remain.
 There is no public signature change or hard cut. The library owns scheduling;
 consumers have no new ordering or cleanup obligation (ADR-010 review).
+
+### Decision gate placement (2026-11-30)
+
+A consumer needed a final authorization check before sending a request.
+Checking before `send` left time for authorization to expire during DNS, TCP,
+TLS or HTTP/1 setup. The consumer also had to track which step an interruption
+belonged to. Only the exchange controls both setup and the
+synchronous request handoff. Placing the application's decision there lets
+the transport enforce the ordering and report where the exchange stopped.
+The application still decides what authorizes the request.
+
+The public contract is in the rustdoc for
+[`PreparedRequest::send_decided`](../../crates/batter-outbound-http/src/request.rs#L297)
+and, with the `operation` feature,
+[`PreparedRequest::send_decided_in`](../../crates/batter-outbound-http/src/operation.rs#L79).

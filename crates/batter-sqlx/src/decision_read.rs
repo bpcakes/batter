@@ -105,9 +105,16 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///   outbound send. When exclusive claim ownership across the external call is
 ///   required, atomically transition state in the decision command itself (see
 ///   [`Self::execute`]) instead of treating a `SELECT` observation as a claim.
-/// - **SQLx 0.9.0's protocol and local retirement.** `batter-sqlx` pins
-///   `sqlx = "=0.9.0"` so stale-plan `Bind` errors (`0A000`, `26000`) return on
-///   the first dispatch instead of resending outside an explicit transaction.
+/// - **SQLx 0.9.1's protocol and local retirement.** `batter-sqlx` pins
+///   `sqlx = "=0.9.1"`. Because the read runs outside an explicit transaction,
+///   SQLx 0.9.1 automatically invalidates the statement and reprepares/resends
+///   once if the first backend response to the `Bind`/`Execute` batch is a
+///   `Bind`-phase `ErrorResponse` with SQLSTATE `0A000` from
+///   `RevalidateCachedQuery` or SQLSTATE `26000` (before `BindComplete`, so
+///   before PostgreSQL starts `Execute`). A second consecutive stale-plan
+///   `Bind` failure, or any `0A000`/`26000` error raised during `Execute`
+///   after `BindComplete`, is returned without resending. Batter cannot
+///   disable that upstream `Bind`-phase retry.
 ///   Retirement detaches and drops the local socket without `Terminate`; it
 ///   neither cancels an in-flight server statement nor authorizes replay. For
 ///   reusable hot read paths, use [`crate::PgQueryHandle`].

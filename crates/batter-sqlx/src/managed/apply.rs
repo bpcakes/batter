@@ -1,6 +1,7 @@
 //! Library-ordered migrate-then-apply on one leased connection.
 
 use crate::CompletionStatus;
+use crate::migration::{NoTxMigrationPolicy, validate_migrator};
 
 mod drops;
 mod release;
@@ -213,7 +214,9 @@ pub(crate) async fn migrate_and_apply<E: From<ManagedApplyError>>(
     manifest: &ManagedObjectManifest,
     application: impl AsyncFnOnce(&mut PgConnection, &ManagedObjectManifest) -> Result<(), E>,
     return_to_pool: ConnectionDisposition,
+    no_tx: NoTxMigrationPolicy,
 ) -> Result<AppliedManagedObjects, E> {
+    validate_migrator(migrator, no_tx).map_err(ManagedApplyError::Migration)?;
     let return_to_pool = return_to_pool == ConnectionDisposition::ReturnToPool;
     // One session lock spans both phases, so a concurrent apply of the same
     // ledger cannot land between this connection's migrations and objects.

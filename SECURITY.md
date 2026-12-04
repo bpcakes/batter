@@ -35,7 +35,10 @@ owns filtering `rustls_platform_verifier` and `rustls`. This transport no longer
 calls reqwest or hyper-util's legacy client. Each exchange owns its TCP/TLS
 connection and driver, with deadline/cancellation gates at handoff and each
 write/flush, including below TLS. No background writer can outlive its future;
-bytes already accepted by the kernel remain remotely uncertain.
+bytes already accepted by the kernel remain remotely uncertain. An optional
+application decision (`send_decided` / `send_decided_in`) runs inside the same
+future before the handoff gate; no request byte is written while it decides, and
+no formatted outcome includes its values.
 
 The outbound exchange zeroes the response-body storage it allocates before
 releasing it, including partial bodies, replaced allocations and a returned

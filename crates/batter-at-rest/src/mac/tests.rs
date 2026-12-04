@@ -2,6 +2,11 @@ use std::sync::Arc;
 
 use super::*;
 
+mod constant_time;
+mod hkdf;
+
+const FIXTURE: &str = include_str!("../../tests/fixtures/envelope-v1.txt");
+
 fn decode_hex<const N: usize>(value: &str) -> [u8; N] {
     assert_eq!(value.len(), N * 2);
     let mut output = [0_u8; N];
@@ -9,6 +14,24 @@ fn decode_hex<const N: usize>(value: &str) -> [u8; N] {
         *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).expect("valid hex");
     }
     output
+}
+
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    let hex = FIXTURE
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value))
+        .expect("fixture field is present");
+    assert_eq!(hex.len() % 2, 0);
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).expect("fixture hex digits are ASCII");
+            u8::from_str_radix(digits, 16).expect("valid fixture hex byte")
+        })
+        .collect()
 }
 
 #[test]
@@ -31,55 +54,252 @@ fn imported_key_matches_known_hmac_sha256_answer() {
 }
 
 #[test]
-fn explicit_hkdf_matches_rfc_5869_case_one_prefix() {
-    let input_key_material = [0x0b_u8; 22];
-    let salt = decode_hex::<13>("000102030405060708090a0b0c");
-    let info = decode_hex::<10>("f0f1f2f3f4f5f6f7f8f9");
-    let expected =
-        decode_hex::<MAC_BYTES>("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf");
+fn full_32_byte_key_matches_independent_node_hmac_sha256_fixture() {
+    let key_bytes = fixture_bytes("mac_key");
+    let message = fixture_bytes("mac_message");
+    let expected_tag: [u8; MAC_BYTES] = fixture_bytes("mac_tag")
+        .try_into()
+        .expect("fixture MAC tag is 32 bytes");
+    let key_array: [u8; MAC_BYTES] = key_bytes
+        .clone()
+        .try_into()
+        .expect("fixture MAC key is 32 bytes");
+    assert_ne!(
+        key_array[MAC_BYTES - 1],
+        0,
+        "independent 32-byte key fixture must have a non-zero tail byte"
+    );
 
-    let key = MacKey::derive_hkdf(&input_key_material, Some(&salt), &info)
-        .expect("non-empty RFC 5869 IKM must derive");
+    let from_array = MacKey::from_bytes(key_array);
+    let from_slice = MacKey::try_from_slice(&key_bytes).expect("32-byte MAC key slice must import");
+    let split = message.len() / 2;
+    let segments = [b"".as_slice(), &message[..split], b"", &message[split..]];
+    let mut tampered_tail = message[split..].to_vec();
+    tampered_tail[0] ^= 0x01;
 
-    // The RFC vector publishes 42 output bytes. MacKey deliberately owns the
-    // first 32 bytes because HMAC-SHA256 keys in this crate are fixed-size.
-    assert_eq!(key.bytes.as_ref().as_ref(), &expected);
+    for key in [&from_array, &from_slice] {
+        assert_eq!(key.sign(&message), expected_tag);
+        assert_eq!(key.sign_segments(segments), expected_tag);
+        key.verify(&message, &expected_tag)
+            .expect("independent 32-byte HMAC-SHA256 tag must verify");
+        key.verify_segments(segments, &expected_tag)
+            .expect("independent 32-byte segmented HMAC-SHA256 tag must verify");
+        assert_eq!(
+            key.verify_segments(
+                [b"".as_slice(), &message[..split], b"", &tampered_tail],
+                &expected_tag,
+            ),
+            Err(Error::AuthenticationFailed)
+        );
+    }
 }
 
 #[test]
-fn explicit_hkdf_matches_rfc_5869_case_three_without_salt_or_info() {
-    let input_key_material = [0x0b_u8; 22];
-    let expected =
-        decode_hex::<MAC_BYTES>("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d");
+fn empty_stream_and_zero_tail_tag_verify_and_reject_truncation() {
+    let key = MacKey::try_from_slice(&fixture_bytes("mac_key")).expect("fixture key imports");
+    let empty_tag: [u8; MAC_BYTES] = fixture_bytes("mac_empty_tag")
+        .try_into()
+        .expect("fixture empty-message MAC tag is 32 bytes");
+    let zero_tail_message = fixture_bytes("mac_zero_tail_message");
+    let zero_tail_tag: [u8; MAC_BYTES] = fixture_bytes("mac_zero_tail_tag")
+        .try_into()
+        .expect("fixture zero-tail MAC tag is 32 bytes");
+    assert_eq!(
+        zero_tail_tag[MAC_BYTES - 1],
+        0,
+        "zero-tail fixture tag must end in 0x00"
+    );
 
-    let without_salt = MacKey::derive_hkdf(&input_key_material, None, b"")
-        .expect("non-empty IKM with absent salt and empty info must derive");
-    let empty_salt = MacKey::derive_hkdf(&input_key_material, Some(b""), b"")
-        .expect("non-empty IKM with empty salt and empty info must derive");
+    assert_eq!(key.sign(b""), empty_tag);
+    assert_eq!(key.sign_segments(std::iter::empty::<&[u8]>()), empty_tag);
+    assert_eq!(key.sign_segments([b"".as_slice(), b""]), empty_tag);
+    key.verify(b"", &empty_tag)
+        .expect("empty message must verify against independent tag");
+    key.verify_segments(std::iter::empty::<&[u8]>(), &empty_tag)
+        .expect("zero-segment stream must verify against independent tag");
+    key.verify_segments([b"".as_slice(), b""], &empty_tag)
+        .expect("all-empty segments must verify against independent tag");
+    let mut mutated_empty_tag = empty_tag;
+    mutated_empty_tag[0] ^= 0x01;
+    assert_eq!(
+        key.verify(b"", &mutated_empty_tag),
+        Err(Error::AuthenticationFailed)
+    );
+    assert_eq!(
+        key.verify_segments(std::iter::empty::<&[u8]>(), &mutated_empty_tag),
+        Err(Error::AuthenticationFailed)
+    );
 
-    assert_eq!(without_salt.bytes.as_ref().as_ref(), &expected);
-    assert_eq!(empty_salt.bytes.as_ref().as_ref(), &expected);
+    assert_eq!(key.sign(&zero_tail_message), zero_tail_tag);
+    key.verify(&zero_tail_message, &zero_tail_tag)
+        .expect("zero-tail tag must verify");
+    key.verify_segments([zero_tail_message.as_slice()], &zero_tail_tag)
+        .expect("segmented zero-tail tag must verify");
+    assert_eq!(
+        key.verify(&zero_tail_message, &zero_tail_tag[..MAC_BYTES - 1]),
+        Err(Error::AuthenticationFailed)
+    );
+    assert_eq!(
+        key.verify_segments(
+            [zero_tail_message.as_slice()],
+            &zero_tail_tag[..MAC_BYTES - 1],
+        ),
+        Err(Error::AuthenticationFailed)
+    );
 }
 
 #[test]
-fn derive_hkdf_rejects_empty_input_key_material() {
+fn multi_block_mac_authenticates_segments_across_sha256_block_boundary() {
+    let key = MacKey::try_from_slice(&fixture_bytes("mac_key")).expect("fixture key imports");
+    let message = fixture_bytes("mac_multiblock_message");
+    let expected_tag: [u8; MAC_BYTES] = fixture_bytes("mac_multiblock_tag")
+        .try_into()
+        .expect("fixture multi-block MAC tag is 32 bytes");
+    assert!(
+        message.len() > 72,
+        "multi-block fixture message must exceed 72 bytes to leave a nonempty trailing segment"
+    );
+
+    // Split across the 64-byte SHA-256 block boundary: the middle segment
+    // straddles byte 64 and the final segment starts past byte 64.
+    let segments = [
+        &message[..40],
+        b"".as_slice(),
+        &message[40..72],
+        &message[72..],
+    ];
+    assert!(!segments[3].is_empty());
+    assert_eq!(key.sign(&message), expected_tag);
+    assert_eq!(key.sign_segments(segments), expected_tag);
+    key.verify(&message, &expected_tag)
+        .expect("multi-block message must verify against independent tag");
+    key.verify_segments(segments, &expected_tag)
+        .expect("multi-block segmented message must verify against independent tag");
+
+    for index in [64, message.len() - 1] {
+        let mut tampered = message.clone();
+        tampered[index] ^= 0x01;
+        assert_eq!(
+            key.verify(&tampered, &expected_tag),
+            Err(Error::AuthenticationFailed)
+        );
+        assert_eq!(
+            key.verify_segments(
+                [
+                    &tampered[..40],
+                    b"".as_slice(),
+                    &tampered[40..72],
+                    &tampered[72..],
+                ],
+                &expected_tag,
+            ),
+            Err(Error::AuthenticationFailed)
+        );
+    }
+}
+
+#[test]
+fn binary_non_utf8_mac_message_matches_independent_node_fixture() {
+    let key = MacKey::try_from_slice(&fixture_bytes("mac_key")).expect("fixture key imports");
+    let message = fixture_bytes("mac_binary_message");
+    let expected_tag: [u8; MAC_BYTES] = fixture_bytes("mac_binary_tag")
+        .try_into()
+        .expect("fixture binary MAC tag is 32 bytes");
+    assert!(
+        std::str::from_utf8(&message).is_err(),
+        "binary MAC fixture message must contain invalid UTF-8 bytes"
+    );
+
+    let segments = [
+        &message[..3],
+        &message[3..message.len() - 3],
+        &message[message.len() - 3..],
+    ];
+    assert_eq!(key.sign(&message), expected_tag);
+    assert_eq!(key.sign_segments(segments), expected_tag);
+    key.verify(&message, &expected_tag)
+        .expect("binary MAC message must verify against independent tag");
+    key.verify_segments(segments, &expected_tag)
+        .expect("segmented binary MAC message must verify against independent tag");
+
+    let mut tampered = message.clone();
+    tampered[1] ^= 0x01;
     assert_eq!(
-        MacKey::derive_hkdf(b"", None, b"").err(),
-        Some(Error::InvalidMacKey)
+        key.verify(&tampered, &expected_tag),
+        Err(Error::AuthenticationFailed)
     );
     assert_eq!(
-        MacKey::derive_hkdf(b"", Some(b""), b"").err(),
-        Some(Error::InvalidMacKey)
+        key.verify_segments(
+            [
+                &tampered[..3],
+                &tampered[3..tampered.len() - 3],
+                &tampered[tampered.len() - 3..],
+            ],
+            &expected_tag,
+        ),
+        Err(Error::AuthenticationFailed)
     );
-    assert_eq!(
-        MacKey::derive_hkdf(b"", Some(b"salt"), b"info").err(),
-        Some(Error::InvalidMacKey)
-    );
-    let rendered = format!("{} {:?}", Error::InvalidMacKey, Error::InvalidMacKey);
-    assert_eq!(
-        rendered,
-        "invalid MAC key or derivation input InvalidMacKey"
-    );
+}
+
+#[test]
+fn verify_and_verify_segments_reject_wrong_keys_bit_flips_and_bad_tag_lengths() {
+    let key_array: [u8; MAC_BYTES] = fixture_bytes("mac_key")
+        .try_into()
+        .expect("fixture MAC key is 32 bytes");
+    let key = MacKey::from_bytes(key_array);
+    let message = fixture_bytes("mac_message");
+    let split = message.len() / 2;
+    let segments = [&message[..split], &message[split..]];
+    let tag = key.sign(&message);
+
+    for changed_index in [0, MAC_BYTES / 2, MAC_BYTES - 1] {
+        let mut wrong_key_bytes = key_array;
+        wrong_key_bytes[changed_index] ^= 0x01;
+        let wrong_key = MacKey::from_bytes(wrong_key_bytes);
+        assert_eq!(
+            wrong_key.verify(&message, &tag),
+            Err(Error::AuthenticationFailed)
+        );
+        assert_eq!(
+            wrong_key.verify_segments(segments, &tag),
+            Err(Error::AuthenticationFailed)
+        );
+    }
+
+    for byte_index in 0..MAC_BYTES {
+        for bit in 0_u8..8 {
+            let mut flipped = tag;
+            flipped[byte_index] ^= 1_u8 << bit;
+            assert_eq!(
+                key.verify(&message, &flipped),
+                Err(Error::AuthenticationFailed)
+            );
+            assert_eq!(
+                key.verify_segments(segments, &flipped),
+                Err(Error::AuthenticationFailed)
+            );
+        }
+    }
+
+    let mut oversized_zero = tag.to_vec();
+    oversized_zero.push(0x00);
+    let mut oversized_ff = tag.to_vec();
+    oversized_ff.push(0xff);
+    for malformed_tag in [
+        b"".as_slice(),
+        &tag[..MAC_BYTES - 1],
+        &oversized_zero,
+        &oversized_ff,
+    ] {
+        assert_eq!(
+            key.verify(&message, malformed_tag),
+            Err(Error::AuthenticationFailed)
+        );
+        assert_eq!(
+            key.verify_segments(segments, malformed_tag),
+            Err(Error::AuthenticationFailed)
+        );
+    }
 }
 
 #[test]
@@ -155,55 +375,14 @@ fn import_rejects_wrong_lengths_and_clone_shares_redacted_secret() {
         Err(Error::InvalidMacKey)
     ));
 
-    let key = MacKey::from_bytes([0xa5_u8; MAC_BYTES]);
+    let key_bytes = [0xa5_u8; MAC_BYTES];
+    let key = MacKey::from_bytes(key_bytes);
+    let imported = MacKey::try_from_slice(&key_bytes).expect("32-byte slice must import");
+    assert_eq!(imported.sign(b"check"), key.sign(b"check"));
     let clone = key.clone();
     assert!(Arc::ptr_eq(&key.bytes, &clone.bytes));
     assert_eq!(format!("{key:?}"), "MacKey(<redacted>)");
+    assert_eq!(format!("{imported:?}"), "MacKey(<redacted>)");
     assert!(!format!("{key:?}").contains("165"));
-}
-
-#[test]
-fn constant_time_eq_compares_equal_mismatched_and_empty_slices() {
-    assert!(constant_time_eq(b"", b""));
-
-    for len in [1_usize, 7, 8, 15, 31, MAC_BYTES, 33, 64] {
-        let base: Vec<u8> = (0..len)
-            .map(|index| u8::try_from((index * 37 + 11) % 256).expect("byte value"))
-            .collect();
-        let copy = base.clone();
-        assert!(constant_time_eq(&base, &copy));
-
-        let mut first_diff = base.clone();
-        first_diff[0] ^= 0x01;
-        assert!(!constant_time_eq(&base, &first_diff));
-
-        let mut first_msb_diff = base.clone();
-        first_msb_diff[0] ^= 0x80;
-        assert!(!constant_time_eq(&base, &first_msb_diff));
-
-        let mut last_diff = base.clone();
-        last_diff[len - 1] ^= 0x01;
-        assert!(!constant_time_eq(&base, &last_diff));
-
-        let mut middle_diff = base.clone();
-        middle_diff[len / 2] ^= 0x40;
-        assert!(!constant_time_eq(&base, &middle_diff));
-    }
-}
-
-#[test]
-fn constant_time_eq_rejects_different_lengths_even_with_matching_prefix() {
-    let digest = [0x5c_u8; MAC_BYTES];
-
-    assert!(!constant_time_eq(&digest, b""));
-    assert!(!constant_time_eq(b"", &digest));
-    assert!(!constant_time_eq(&digest, &digest[..1]));
-    assert!(!constant_time_eq(&digest[..1], &digest));
-    assert!(!constant_time_eq(&digest, &digest[..MAC_BYTES - 1]));
-    assert!(!constant_time_eq(&digest[..MAC_BYTES - 1], &digest));
-
-    let mut extended = digest.to_vec();
-    extended.push(0x5c);
-    assert!(!constant_time_eq(&digest, &extended));
-    assert!(!constant_time_eq(&extended, &digest));
+    assert!(!format!("{imported:?}").contains("165"));
 }

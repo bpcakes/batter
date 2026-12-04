@@ -10,6 +10,7 @@ use runledger_postgres::jobs::{
 use runledger_postgres::{CommitUnconfirmed, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::json;
+use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::types::Uuid;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,21 +36,31 @@ impl CommitAcknowledgementDropProxy {
         let target_options = PgConnectOptions::from_str(database_url)
             .expect("parse ephemeral PostgreSQL connection options")
             .ssl_mode(PgSslMode::Disable);
-        let target = (
-            target_options.get_host().to_owned(),
-            target_options.get_port(),
+        assert!(
+            target_options.get_socket().is_none() && !target_options.get_host().starts_with('/'),
+            "TCP protocol relay tests require a TCP PostgreSQL fixture URL, not a Unix-domain socket"
         );
+        let target_host = target_options
+            .to_url_lossy()
+            .query_pairs()
+            .find(|(key, _)| key == "hostaddr")
+            .map_or_else(
+                || target_options.get_host().to_owned(),
+                |(_, value)| value.into_owned(),
+            );
+        let target = (target_host, target_options.get_port());
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind commit acknowledgement proxy");
-        let proxy_port = listener.local_addr().expect("proxy address").port();
+        let address = listener.local_addr().expect("proxy address");
         let task = tokio::spawn(proxy_one_connection(listener, target));
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .connect_with(
                 target_options
                     .host("127.0.0.1")
-                    .port(proxy_port)
+                    .hostaddr(address.ip())
+                    .port(address.port())
                     .ssl_mode(PgSslMode::Disable),
             )
             .await

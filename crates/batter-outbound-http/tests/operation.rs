@@ -18,7 +18,10 @@ use batter_outbound_http::{
     UnknownReason,
     http::{Method, StatusCode},
 };
-use peer::{Peer, Step, assert_within_reserve, limit, millis, write};
+use peer::{
+    Peer, Step, assert_client_hello_only, assert_no_request_markers, assert_within_reserve, limit,
+    millis, write,
+};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -295,5 +298,9 @@ async fn cancellation_during_tls_setup_is_not_started() {
     );
     assert!(outcome.proves_unsent());
     assert_eq!(peer.connections(), 1);
-    assert!(peer.requests().is_empty());
+    // The connection carried its ClientHello, nothing after it and no
+    // request marker anywhere.
+    peer.wait_closed(1).await;
+    assert_client_hello_only(&peer.stream(0));
+    assert_no_request_markers(&peer.stream(0), "/v1/effects");
 }

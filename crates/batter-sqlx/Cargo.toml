@@ -30,16 +30,17 @@ batter-test-support = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 batter-core.workspace = true
 # Pin the SQLx facade (which in turn pins sqlx-postgres and sqlx-core by exact
-# version) for the one-dispatch decision contract: sqlx-postgres 0.9.1 retries
-# selected stale-plan Bind errors outside an explicit transaction.
-sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "uuid"] }
+# version) to the wire-tested 0.9.1 driver so the decision read's wire contract
+# (at most one Bind-phase stale-plan reprepare, zero Execute-phase resends)
+# matches the driver actually compiled.
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "uuid"] }
 
 [dev-dependencies]
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util", "net", "io-util"] }
-sqlx = { version = "=0.9.0", default-features = false, features = ["tls-rustls-ring", "macros"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["tls-rustls-ring", "macros"] }
 batter-test-support.workspace = true
 
 [[test]]

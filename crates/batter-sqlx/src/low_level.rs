@@ -4,7 +4,14 @@
 //! own registration, cancellation and awaited pool closure.
 //! Manual transaction outputs remain provisional until caller-paired completion.
 //! Pool closure waits for checkouts; it does not prove detached server-session termination.
-use crate::{PgProfiledPool, PgSessionProfile};
+use crate::{
+    PgLease, PgProfiledPool, PgScopedSql, PgSessionProfile, SendFuture, SqlxFailure,
+    managed::{
+        AppliedManagedObjects, ConnectionDisposition, ManagedApplyError, ManagedApplyWithError,
+        ManagedObjectManifest,
+    },
+    migration::NoTxMigrationPolicy,
+};
 use batter_core::{RegistrationError, cleanup::CleanupSlot, lifecycle::Supervisor};
 use sqlx::{
     PgPool,
@@ -118,4 +125,69 @@ pub fn register_pool_close(
         pool.close().await;
         Ok(())
     })
+}
+
+/// Apply a SQLx migration bundle while explicitly authorizing SQLx 0.9.1's
+/// automatic driver-level resend for `no_tx` migrations.
+///
+/// Prefer [`PgLease::migrate`] for transactional migration bundles. Under
+/// SQLx 0.9.1, a `no_tx` statement runs outside a transaction where a
+/// first-response SQLSTATE `26000` or stale-plan `0A000` causes the driver to
+/// send the statement again automatically. Callers using this escape hatch
+/// are responsible for ensuring every `no_tx` migration in `migrator` is safe
+/// to repeat if resent.
+pub async fn migrate_allowing_no_tx_replay(
+    lease: PgLease,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<(), SqlxFailure> {
+    lease
+        .migrate_with_policy(migrator, NoTxMigrationPolicy::AllowDriverReplay)
+        .await
+}
+
+/// Run migrations and apply managed objects while explicitly authorizing
+/// SQLx 0.9.1's automatic driver-level resend for `no_tx` migrations.
+///
+/// Prefer [`PgLease::migrate_and_apply`] for transactional migration bundles.
+/// Caller obligations for `no_tx` migrations match
+/// [`migrate_allowing_no_tx_replay`]; all other lock, transaction and
+/// disposition guarantees match [`PgLease::migrate_and_apply`].
+pub async fn migrate_and_apply_allowing_no_tx_replay(
+    lease: PgLease,
+    migrator: &sqlx::migrate::Migrator,
+    manifest: &ManagedObjectManifest,
+) -> Result<AppliedManagedObjects, ManagedApplyError> {
+    let operation: SendFuture<'_, _> = Box::pin(crate::managed::migrate_and_apply(
+        lease,
+        migrator,
+        manifest,
+        async |_, _| Ok(()),
+        ConnectionDisposition::ReturnToPool,
+        NoTxMigrationPolicy::AllowDriverReplay,
+    ));
+    operation.await
+}
+
+/// Run migrations, apply managed objects, and execute scoped application SQL
+/// while explicitly authorizing SQLx 0.9.1's automatic driver-level resend for
+/// `no_tx` migrations.
+///
+/// Prefer [`PgLease::migrate_and_apply_with`] for transactional migration
+/// bundles. Caller obligations for `no_tx` migrations match
+/// [`migrate_allowing_no_tx_replay`]; all other lock, transaction and
+/// disposition guarantees match [`PgLease::migrate_and_apply_with`].
+pub async fn migrate_and_apply_with_allowing_no_tx_replay<E>(
+    lease: PgLease,
+    migrator: &sqlx::migrate::Migrator,
+    manifest: &ManagedObjectManifest,
+    work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<(), E>,
+) -> Result<AppliedManagedObjects, ManagedApplyWithError<E>> {
+    Box::pin(crate::managed::application::migrate_and_apply_with(
+        lease,
+        migrator,
+        manifest,
+        work,
+        NoTxMigrationPolicy::AllowDriverReplay,
+    ))
+    .await
 }
