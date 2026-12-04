@@ -106,56 +106,7 @@ The [version 1 format specification](https://github.com/bpcakes/batter/blob/mast
 
 ## Detached portability and packaging
 
-From the Batter checkout, run the complete standalone-package gate with:
-
-```console
-scripts/check-batter-at-rest-portability.sh
-```
-
-The command requires Rustup, `jq`, Node.js, and Python 3.11 or newer (for the
-standard library's TOML parser). It uses the repository's pinned toolchain,
-which is also the crate's minimum. Install it with Clippy using
-`rustup toolchain install 1.100.0 --profile minimal --component clippy`.
-
-The gate selects the exact Rust 1.100.0 minimum explicitly, copies the tracked
-and unignored `crates/batter-at-rest` commit candidate to a fresh directory under
-`TMPDIR` (defaulting to `/tmp`) outside the checkout and any Cargo project,
-checks the manifest, lint policy, and detached dependency metadata, runs the
-independent Node.js fixed-vector generator, and creates a standalone lockfile.
-It runs all-feature tests, then runs the doctests and an all-target check with
-default features. Clippy checks all targets, and both Clippy and rustdoc cover
-every feature and treat warnings as errors.
-It repeats these checks on the unpacked `.crate` after packaging.
-A separate consumer manifest then runs public-API tests against only
-the unpacked artifact, with default features and without package dev-dependencies.
-Negative probes also prove that workspace-inherited metadata, dependency
-source overrides, and a parent-relative dependency fail for their intended
-reasons, and that crate/caller Cargo configuration cannot enter the isolated
-build.
-
-The directory is therefore the complete package unit: copy it without the
-repository root manifest, lockfile, toolchain file, Cargo configuration, source,
-or fixtures. The gate launches Cargo from a neutral temporary directory with
-an isolated Cargo home, environment, and target directory, and refuses Cargo
-configuration on that launch directory's ancestor path. In the detached
-directory the corresponding manual commands are:
-
-```console
-cargo +1.100.0 generate-lockfile
-cargo +1.100.0 test --all-features --locked
-cargo +1.100.0 test --doc --locked
-cargo +1.100.0 check --all-targets --locked
-cargo +1.100.0 clippy --all-targets --all-features --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo +1.100.0 doc --all-features --no-deps --locked
-cargo +1.100.0 package --allow-dirty
-```
-
-Packageability is local validation, not evidence of a registry upload. Version
-0.0.1 targets crates.io and is licensed under the MIT license carried in its
-crate-local `LICENSE`. Consumers may store `Envelope::encode()` and
-the ciphertext body in separate row columns or store `SealedPayload::encode()`
-as one external object. Both layouts use the same authenticated format and
-must reconstruct only through the public decoders.
+The crate can be copied or packaged independently. From the repository root, run `bash scripts/check-batter-at-rest-portability.sh` to test the detached source, packaged crate and external consumer.
 
 ## Security and lifecycle boundary
 

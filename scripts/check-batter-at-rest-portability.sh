@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly REQUIRED_RUST_TOOLCHAIN="1.100.0"
-readonly EXPECTED_RUST_VERSION="1.100.0"
 readonly EXPECTED_PACKAGE="batter-at-rest"
 readonly EXPECTED_VERSION="0.0.1"
 readonly EXPECTED_LICENSE="MIT"
@@ -26,6 +24,8 @@ if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
     exit 1
 fi
 
+REQUIRED_RUST_TOOLCHAIN=$(python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["toolchain"]["channel"])' < "$repo_root/rust-toolchain.toml")
+readonly REQUIRED_RUST_TOOLCHAIN
 if ! rust_version=$(rustc "+$REQUIRED_RUST_TOOLCHAIN" --version 2>&1); then
     printf 'batter-at-rest portability: install Rust %s with `rustup toolchain install %s --profile minimal --component clippy`\n' \
         "$REQUIRED_RUST_TOOLCHAIN" "$REQUIRED_RUST_TOOLCHAIN" >&2
@@ -290,7 +290,7 @@ validate_detached_manifest() {
         --arg package "$EXPECTED_PACKAGE" \
         --arg version "$EXPECTED_VERSION" \
         --arg license "$EXPECTED_LICENSE" \
-        --arg rust "$EXPECTED_RUST_VERSION" '
+        --arg rust "$REQUIRED_RUST_TOOLCHAIN" '
             .workspace_root == $crate_dir
             and (.workspace_members | length == 1)
             and (.packages | length == 1)
@@ -326,7 +326,7 @@ validate_detached_manifest() {
             --arg package "$EXPECTED_PACKAGE" \
             --arg version "$EXPECTED_VERSION" \
             --arg license "$EXPECTED_LICENSE" \
-            --arg rust "$EXPECTED_RUST_VERSION" '
+            --arg rust "$REQUIRED_RUST_TOOLCHAIN" '
                 [
                     if .workspace_root != $crate_dir then
                         "workspace_root: expected \($crate_dir | tojson), got \(.workspace_root | tojson)"
