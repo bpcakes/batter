@@ -170,26 +170,19 @@ fn deterministic_binary_tenant_body_matches_independent_node_fixture() {
         fixture["plaintext"]
     );
 
-    let new_id = KeyId::new("rotated-2027").unwrap();
-    let rotating = Keyring::new(
-        new_id.clone(),
-        [
-            (
-                KeyId::new(key_id).unwrap(),
-                SecretKey::from_bytes(master_key),
-            ),
-            (new_id, SecretKey::from_bytes([0x99; SECRET_KEY_BYTES])),
-        ],
-    )
-    .unwrap();
+    let rotating = original.with_current_key_for_test(
+        KeyId::new("rotated-2027").unwrap(),
+        SecretKey::from_bytes([0x99; SECRET_KEY_BYTES]),
+    );
     let rotated = rotating.rewrap_envelope(&context, &node_envelope).unwrap();
+    let new_only = rotating.without_historical_key_for_test(original.current_key_id());
     assert_eq!(
-        rotating
+        new_only
             .open(
                 &context,
                 SealedPayloadRef::new(&rotated, &fixture["binary_tenant_body"]).unwrap(),
             )
-            .unwrap()
+            .expect("the rewrapped Node fixture should open after the original key is retired")
             .as_slice(),
         fixture["plaintext"]
     );
