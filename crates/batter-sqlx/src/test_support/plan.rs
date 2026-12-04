@@ -117,6 +117,16 @@ impl ConnectionPlan {
         lease_url: &str,
         lease_name: &str,
     ) -> Result<Vec<(PgPoolOptions, PgConnectOptions)>, sqlx::Error> {
+        self.resolve_with(lease_url, lease_name, ambient_hostaddr_env())
+    }
+
+    fn resolve_with(
+        &self,
+        lease_url: &str,
+        lease_name: &str,
+        hostaddr_env: HostAddressEnv,
+    ) -> Result<Vec<(PgPoolOptions, PgConnectOptions)>, sqlx::Error> {
+        reject_ambient_hostaddr_with(hostaddr_env)?;
         let lease: PgConnectOptions = lease_url.parse()?;
         // SQLx lets a `dbname` query parameter override the URL path, and the
         // harness keeps the admin URL's query when it builds the lease URL.
@@ -129,6 +139,36 @@ impl ConnectionPlan {
             .map(|pool| (pool.options.clone(), pool.login.apply(lease.clone())))
             .collect())
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HostAddressEnv {
+    Absent,
+    Present,
+}
+
+fn ambient_hostaddr_env() -> HostAddressEnv {
+    if std::env::vars_os().any(|(name, _)| name.as_encoded_bytes() == b"PGHOSTADDR") {
+        HostAddressEnv::Present
+    } else {
+        HostAddressEnv::Absent
+    }
+}
+
+/// Refuse ambient `PGHOSTADDR` before fixture template or lease connections.
+/// SQLx 0.9.1 reads ambient `PGHOSTADDR` into `hostaddr` and prefers it over
+/// the fixture URL host, whereas `postgres-test-harness` ignores it.
+pub(super) fn reject_ambient_hostaddr() -> Result<(), sqlx::Error> {
+    reject_ambient_hostaddr_with(ambient_hostaddr_env())
+}
+
+pub(super) fn reject_ambient_hostaddr_with(
+    hostaddr_env: HostAddressEnv,
+) -> Result<(), sqlx::Error> {
+    if matches!(hostaddr_env, HostAddressEnv::Present) {
+        return Err(sqlx::Error::Configuration(Box::new(AmbientHostAddress)));
+    }
+    Ok(())
 }
 
 /// An unfinished [`ConnectionPlan`] that hands out a [`PoolKey`] per pool.
@@ -307,6 +347,34 @@ impl fmt::Display for LeaseDatabaseMismatch {
 }
 
 impl std::error::Error for LeaseDatabaseMismatch {}
+
+/// Ambient `PGHOSTADDR` would redirect SQLx fixture pools or template
+/// initializers away from the harness-provisioned host.
+///
+/// Carried as the source of `sqlx::Error::Configuration` in
+/// `FixtureError::PoolAcquire`, `FixtureError::Connect`,
+/// `AcquisitionFailure::Configuration` and `DatabaseCleanup::pool_failures`.
+/// It is raised before template creation, initializer invocation, lease
+/// creation or pool construction. Unset `PGHOSTADDR` before running PostgreSQL
+/// fixture suites.
+///
+/// ```
+/// # fn example(error: &sqlx::Error) -> bool {
+/// use batter_sqlx::test_support::AmbientHostAddress;
+/// matches!(error, sqlx::Error::Configuration(source) if source.is::<AmbientHostAddress>())
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AmbientHostAddress;
+
+impl fmt::Display for AmbientHostAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unset PGHOSTADDR before running PostgreSQL fixtures")
+    }
+}
+
+impl std::error::Error for AmbientHostAddress {}
 
 /// Construct each resolved pool and register it before constructing the next,
 /// so a construction panic never leaves an earlier pool unregistered.

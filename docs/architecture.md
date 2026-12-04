@@ -120,10 +120,11 @@ last so drain always overrides earlier reads.
   ([ADR-013](adr/013-managed-database-objects.md)).
 - **Outbound HTTP (`batter-outbound-http`)**: one fresh TCP/TLS connection and
   non-spawned low-level HTTP/1.1 driver per exchange, gated before
-  `send_request` and on transport writes above and below TLS, with zeroized
-  response-body buffers and exhaustive `Exchange` evidence
-  ([ADR-015](adr/015-outbound-transport-evidence.md)). Provider semantics,
-  idempotency, fences, and replay stay in the application.
+  `send_request` and on transport writes above and below TLS, with an optional
+  pre-handoff application decision (`send_decided` / `send_decided_in`,
+  `DecidedExchange`), zeroized response-body buffers, and exhaustive `Exchange`
+  evidence ([ADR-015](adr/015-outbound-transport-evidence.md)). Provider
+  semantics, idempotency, fences, and replay stay in the application.
 - **Errors, telemetry, and panics ([ADR-005](adr/005-errors-and-telemetry.md), [ADR-014](adr/014-reuse-after-two-consumers.md), [SECURITY.md](../SECURITY.md))**:
   domain errors stay concrete; lifecycle/cleanup reports box heterogeneous
   causes behind explicit fields with redacted `Debug`/`Display`. `with_current_dispatch`

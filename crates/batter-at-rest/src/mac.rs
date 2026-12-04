@@ -113,15 +113,51 @@ impl MacKey {
 
     /// Derives a new 32-byte HMAC key with standard HKDF-SHA256.
     ///
-    /// The salt and info are used exactly as supplied; this crate adds no
-    /// prefix. The input key material remains the caller's responsibility.
-    #[must_use]
-    pub fn derive_hkdf(input_key_material: &[u8], salt: Option<&[u8]>, info: &[u8]) -> Self {
+    /// Returns [`Error::InvalidMacKey`] when `input_key_material` is empty,
+    /// preventing an unset or zero-length secret from silently deriving a
+    /// deterministic key. Callers remain responsible for provisioning
+    /// high-entropy `input_key_material`; non-empty low-entropy inputs cannot
+    /// be distinguished locally.
+    ///
+    /// The `salt` and `info` are used exactly as supplied; this crate adds no
+    /// prefix. When deriving multiple keys from the same input key material,
+    /// supply distinct domain-separating `info` values. The input key material
+    /// remains the caller's responsibility.
+    ///
+    /// Migration: `MacKey::derive_hkdf` now returns `Result<Self, Error>`
+    /// instead of `Self` and rejects empty `input_key_material` with
+    /// [`Error::InvalidMacKey`]; handle or propagate the `Result`.
+    ///
+    /// ```
+    /// use batter_at_rest::{Error, MacKey};
+    ///
+    /// let key = MacKey::derive_hkdf(
+    ///     b"example-high-entropy-ikm-bytes!!",
+    ///     Some(b"example-salt"),
+    ///     b"example:identity-mac:v1",
+    /// )?;
+    /// let tag = key.sign(b"message");
+    /// key.verify(b"message", &tag)?;
+    ///
+    /// assert_eq!(
+    ///     MacKey::derive_hkdf(b"", None, b"example:identity-mac:v1").err(),
+    ///     Some(Error::InvalidMacKey)
+    /// );
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn derive_hkdf(
+        input_key_material: &[u8],
+        salt: Option<&[u8]>,
+        info: &[u8],
+    ) -> Result<Self, Error> {
+        if input_key_material.is_empty() {
+            return Err(Error::InvalidMacKey);
+        }
         let hkdf = Hkdf::<Sha256>::new(salt, input_key_material);
         let mut bytes = Zeroizing::new([0_u8; MAC_BYTES]);
         hkdf.expand(info, &mut bytes[..])
-            .expect("a 32-byte HKDF-SHA256 output is always valid");
-        Self::from_zeroizing(bytes)
+            .map_err(|_| Error::CryptographicFailure)?;
+        Ok(Self::from_zeroizing(bytes))
     }
 
     /// Computes HMAC-SHA256 over one byte string.
@@ -132,8 +168,42 @@ impl MacKey {
 
     /// Computes HMAC-SHA256 over the exact concatenation of byte segments.
     ///
-    /// Segment boundaries are not encoded. A caller that needs canonical
-    /// framing must supply those framing bytes as segments.
+    /// Segment boundaries are not encoded. A caller authenticating multiple
+    /// variable-length fields must supply canonical framing bytes as segments
+    /// (for example, big-endian length prefixes) so distinct field boundaries
+    /// cannot collide.
+    ///
+    /// ```
+    /// use batter_at_rest::{Error, MacKey};
+    ///
+    /// let key = MacKey::from_bytes([9_u8; 32]);
+    /// let purpose = b"purpose";
+    /// let message = b"message";
+    /// let purpose_len = u32::try_from(purpose.len())?.to_be_bytes();
+    /// let message_len = u32::try_from(message.len())?.to_be_bytes();
+    /// let framed = [
+    ///     purpose_len.as_slice(),
+    ///     purpose.as_slice(),
+    ///     message_len.as_slice(),
+    ///     message.as_slice(),
+    /// ];
+    ///
+    /// let tag = key.sign_segments(framed);
+    /// key.verify_segments(framed, &tag)?;
+    /// assert_eq!(
+    ///     key.verify_segments(
+    ///         [
+    ///             3_u32.to_be_bytes().as_slice(),
+    ///             b"pur",
+    ///             11_u32.to_be_bytes().as_slice(),
+    ///             b"posemessage",
+    ///         ],
+    ///         &tag,
+    ///     ),
+    ///     Err(Error::AuthenticationFailed)
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn sign_segments<'a, I>(&self, segments: I) -> [u8; MAC_BYTES]
     where
@@ -156,7 +226,9 @@ impl MacKey {
 
     /// Verifies an HMAC-SHA256 tag over the exact concatenation of segments.
     ///
-    /// Verification uses the HMAC implementation's constant-time tag check.
+    /// Segment boundaries are not encoded; supply the exact same canonical
+    /// framing segments used with [`Self::sign_segments`]. Verification uses
+    /// the HMAC implementation's constant-time tag check.
     pub fn verify_segments<'a, I>(&self, segments: I, expected: &[u8]) -> Result<(), Error>
     where
         I: IntoIterator<Item = &'a [u8]>,

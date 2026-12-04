@@ -7,12 +7,18 @@ use sqlx::{Column, Decode, Postgres, Row, Type, postgres::PgRow};
 /// [`sqlx::Error::ColumnNotFound`]. A duplicate name or incompatible SQL type
 /// yields [`sqlx::Error::ColumnDecode`] before the value is decoded.
 ///
+/// For single-field named decisions, [`crate::PgDecisionQuery::column`] applies
+/// this check directly; use `try_get_unique` inside [`crate::PgDecisionQuery::try_map`]
+/// when decoding multiple named fields from one row.
+///
 /// ```no_run
 /// # async fn example(read: batter_sqlx::PgDecisionRead<'_>) -> Result<bool, batter_sqlx::PgDecisionError> {
-/// let query = sqlx::query("SELECT p.approved AS policy_approved, r.approved AS request_approved \
-///                          FROM policies p JOIN requests r ON r.policy_id = p.id WHERE r.id = $1")
-///     .bind(42_i64)
-///     .try_map(|row| batter_sqlx::try_get_unique::<bool>(&row, "request_approved"));
+/// let query = batter_sqlx::PgDecisionQuery::new(
+///     "SELECT p.approved AS policy_approved, r.approved AS request_approved \
+///      FROM policies p JOIN requests r ON r.policy_id = p.id WHERE r.id = $1",
+/// )
+/// .bind(42_i64)
+/// .try_map(|row| batter_sqlx::try_get_unique::<bool>(&row, "request_approved"));
 /// read.fetch_one(query).await
 /// # }
 /// ```

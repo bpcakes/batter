@@ -41,7 +41,11 @@ async fn idle_revocation(revocation: Revocation) -> Result {
     let login = format!("profile_login_{}", fixture.key);
     let role = format!("profile_role_{}", fixture.key);
     let schema = format!("profile_schema_{}", fixture.key);
-    let options: PgConnectOptions = std::env::var("BATTER_SQLX_ADMIN_URL")?.parse()?;
+    let options: PgConnectOptions = super::support::live_url(
+        "BATTER_SQLX_ADMIN_URL",
+        "live checks require BATTER_SQLX_ADMIN_URL",
+    )?
+    .parse()?;
     let mut admin = bounded(PgConnection::connect_with(&options)).await??;
     // Only the parameter case owns this cluster-wide ACL entry. The other
     // concurrent cases must not update the same pg_parameter_acl row.

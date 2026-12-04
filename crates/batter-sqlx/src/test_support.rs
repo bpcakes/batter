@@ -34,7 +34,10 @@ mod runner;
 mod sessions;
 mod verification;
 
-pub use plan::{ConnectionPlan, LeaseDatabaseMismatch, PlanDeclaration, PlannedPool, PoolKey};
+pub use plan::{
+    AmbientHostAddress, ConnectionPlan, LeaseDatabaseMismatch, PlanDeclaration, PlannedPool,
+    PoolKey,
+};
 pub use sessions::{CleanupPhase, DatabaseProgress, SessionObserver};
 
 pub use report::{
@@ -110,13 +113,15 @@ pub enum FixtureError {
     /// Producer stopped before delivery. Its native join failure is in the report.
     AcquisitionStopped,
     /// Pool configuration or its connectivity check failed with resources still
-    /// registered for driver cleanup. The same SQLx-typed cause is retained in the
-    /// database report, even if handled. Besides native connection and URL errors
-    /// it can carry the adapter's pre-construction [`LeaseDatabaseMismatch`] inside
-    /// `sqlx::Error::Configuration`. SQLx discards a connection whose
-    /// `after_connect` fails and retries until `sqlx::Error::PoolTimedOut`; the
-    /// hook's own error is never carried here. The final report, not this error,
-    /// establishes their cleanup outcome.
+    /// registered for driver cleanup. The same SQLx-typed cause is retained in
+    /// the run report (`AcquisitionFailure::Configuration` for pre-allocation
+    /// refusals, or `DatabaseCleanup::pool_failures` for acquired databases),
+    /// even if handled. Besides native connection and URL errors it can carry
+    /// the adapter's pre-construction [`AmbientHostAddress`] or
+    /// [`LeaseDatabaseMismatch`] inside `sqlx::Error::Configuration`. SQLx
+    /// discards a connection whose `after_connect` fails and retries until
+    /// `sqlx::Error::PoolTimedOut`; the hook's own error is never carried here.
+    /// The final report, not this error, establishes their cleanup outcome.
     PoolAcquire(Arc<sqlx::Error>),
     /// Low-level pool configuration or connectivity failure after all opened pools
     /// closed and lease cleanup was awaited. `None` means that cleanup succeeded.
@@ -219,6 +224,10 @@ impl FixtureSuite {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>,
     {
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let template = self
             .harness
             .template(spec, initializer)
@@ -240,6 +249,10 @@ impl FixtureSuite {
     /// SQLx maintains minimum connections in the background.
     pub async fn empty(&self, plan: &ConnectionPlan) -> Result<DatabaseFixture, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let lease = self
             .harness
             .empty_database()
@@ -256,6 +269,10 @@ impl FixtureSuite {
         plan: &ConnectionPlan,
     ) -> Result<DatabaseFixture, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let template = self
             .templates
             .iter()

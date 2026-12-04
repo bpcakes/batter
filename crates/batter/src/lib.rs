@@ -36,12 +36,12 @@
 //! | A PostgreSQL pool the service owns | `sqlx::pool_in` after `reserve_cleanup` with the pool's `sqlx::PgSessionProfile`, returning the `sqlx::PgProfiledPool` (feature `sqlx`); `runledger::RunledgerDatabase` when Runledger runs on the same pool (feature `runledger`) | a pool built outside startup with a manual close |
 //! | Routines, triggers and constraint triggers a release owns | one `sqlx::managed::ManagedObjectManifest` built from in-place source files: `sqlx::PgLease::migrate_and_apply` at setup, then the same manifest in `sqlx::verification::VerificationPlan::with_managed_objects` at readiness (feature `sqlx`) | whole routine bodies restated in new migrations, a constraint trigger created in a migration (it binds the previously installed body), or objects applied by hand before or after `PgLease::migrate` |
 //! | A transaction write | `sqlx::run_atomic_in`, or `sqlx::run_atomic_with_in` for an exhaustive failure policy; use their `run_atomic_profiled_in` / `run_atomic_profiled_with_in` counterparts with a profiled pool. For a durable job in the same transaction, wrap `runledger::run_atomic` in the caller's `context.run` | `sqlx::low_level::PgAtomicTransaction`, which leaves commit confirmation to the caller |
-//! | The last database read before an irreversible external effect, such as a provider request | `sqlx::PgDecisionRead::within` with the service's `sqlx::PgProfiledPool` and the caller's context, then one consuming `fetch_one`, `fetch_optional`, `fetch_all` or `execute` with one SQLx query value as built, an ordinary query or DML statement; it retires the connection with nothing awaited after the result. Treat `Interrupted` at `sqlx::PgDecisionStage::Statement` as an unknown outcome (feature `sqlx`) | `sqlx::PgLease::with_connection` or `sqlx::PgQueryHandle`, which await a pool-return handshake after the result; a `with_retiring_connection` closure, which can run several statements or open a transaction; a plain `PgPool`, which `within` rejects because a returned session may still hold a raw transaction; a value drained through `sqlx::Execute::take_arguments`, which the read refuses; `BEGIN`, `START TRANSACTION`, `CALL` or `DO`, whose transaction effects it cannot observe because SQLx 0.9 exposes no await-free server transaction status, and asking with another statement would await after the result |
+//! | The last database read before an irreversible external effect, such as a provider request | `sqlx::PgDecisionRead::within` with the service's `sqlx::PgProfiledPool` and the caller's context, then one consuming `fetch_one`, `fetch_optional`, `fetch_all` or `execute` with one OID-bound `sqlx::PgDecisionQuery` (`new`, `scalar`, `column`, `bind`, `map`, `try_map`); its child deadline starts on first poll, single-row fetches fail closed with `sqlx::PgDecisionError::MultipleRows` on `>1` row, and the connection retires with nothing awaited after the result. Treat `Interrupted` at `sqlx::PgDecisionStage::Statement` as an unknown outcome (feature `sqlx`) | `sqlx::PgLease::with_connection` or `sqlx::PgQueryHandle`, which await a pool-return handshake after the result; a `with_retiring_connection` closure, which can run several statements or open a transaction; a plain `PgPool`, which `within` rejects because a returned session may still hold a raw transaction; raw `sqlx::query*` (`PgNativeQuery`) or custom non-OID parameter types, which `PgDecisionRead` and `PgDecisionBind` reject at compile time; `BEGIN`, `START TRANSACTION`, `CALL` or `DO`, whose transaction effects it cannot observe because SQLx 0.9 exposes no await-free server transaction status, and asking with another statement would await after the result |
 //! | Quota admission | `runlimit::http::HttpQuota` when Batter orders deadline, authentication and quota before the body (feature `runlimit-axum`); `runlimit::Quota::run` inside your own work; `runlimit::native_transport` when the application owns subject derivation and rejection mapping (features `runlimit-native-http`, `runlimit-native-axum`) | the native Tower layer under `HttpBoundary`, which receives no deadline or ordering from it |
 //! | Async work under a concurrency bound | [`admission::Bulkhead::run`] owns admission, execution and permit release | `Bulkhead::enter` was removed because it left permit lifetime and context checks with the caller |
 //! | Synchronous CPU work or blocking I/O under a concurrency bound | [`admission::Bulkhead::run_blocking`] with the caller's context, matching its exhaustive [`admission::BlockingError`] in separate arms | the removed `Bulkhead::enter` with its permit moved into `tokio::task::spawn_blocking` by hand, a permit held by the awaiting future, or unbounded `spawn_blocking` |
 //! | PostgreSQL quota storage a service serves from | `runlimit::maintenance::register_in` with the native limiter, then serve the returned limiter through `runlimit::Quota` or `runlimit::http::HttpQuota`; its login needs the store's admission and expiry-cleanup `runlimit::grants` selections (feature `runlimit-postgres`) | a `runlimit::postgres` limiter served directly, whose expired rows nothing deletes |
-//! | A provider HTTP call | `outbound_http::Client::new` with a validated `outbound_http::Origin` and `outbound_http::ConnectTimeout`, built once and cloned; `client.request(method, path_segments)` with its headers and body, then `prepare()?`, which reports every construction error before anything is sent; `PreparedRequest::send_in` with the work phase of `reserve_finalization` after the application's dispatch fence is written, so the outcome can be recorded in the finalization phase unless the parent is cancelled; then an exhaustive `outbound_http::Exchange` match with no wildcard arm, where only `NotStarted` and `NotDispatched` (`proves_unsent`) show that this attempt wrote nothing and what a `Responded` status means is the application's reading of its provider (feature `outbound-http`) | a hand-built `reqwest` client, whose default redirects and replays make a connect error no proof that nothing was sent; retrying `Unknown` as though nothing was sent; reading `Responded` as processed, accepted or refused by the provider, when a load balancer or proxy may have answered; wrapping `send_in` in `run`, `retry`, `timeout` or `select!`, whose interruption drops the exchange and proves nothing |
+//! | A provider HTTP call | `outbound_http::Client::new` with a validated `outbound_http::Origin` and `outbound_http::ConnectTimeout`, built once and cloned; `client.request(method, path_segments)` with its headers and body, then `prepare()?`, which reports every construction error before anything is sent; `PreparedRequest::send_in` with the work phase of `reserve_finalization` after the application's dispatch fence is written, so the outcome can be recorded in the finalization phase unless the parent is cancelled, its `outbound_http::Exchange` matched exhaustively with no wildcard arm, where only `NotStarted` and `NotDispatched` (`proves_unsent`) show that this attempt wrote nothing; or, when the application's last check must follow connection setup, `PreparedRequest::send_decided_in` in the same phase, its `outbound_http::DecidedExchange` matched exhaustively with no wildcard arm, where only `NotAsked`, `Undecided`, `Refused` and `AllowedUnsent` (`proves_unsent`) show that this attempt wrote nothing and `Handed` carries the same `Unknown` or `Responded` evidence. What a `Responded` status means is the application's reading of its provider (feature `outbound-http`) | a hand-built `reqwest` client, whose default redirects and replays make a connect error no proof that nothing was sent; retrying `Unknown` as though nothing was sent; reading `Responded` as processed, accepted or refused by the provider, when a load balancer or proxy may have answered; wrapping `send_in` in `run`, `retry`, `timeout` or `select!`, whose interruption drops the exchange and proves nothing; running a last check before `send_in`, where connection setup follows it |
 //! | A job handler's budget | `runledger::PhasedJob::new(handler, reserve)?` derives both budgets from the native invocation, whose exit cancels both phases. `runledger::job_phases` has been removed; phase sequencing belongs to the handler adapter. Register the worker with `runledger::register_in` for conservative cleanup skipping after earlier callback interruptions, or `runledger::low_level::register_in_assuming_owned_callbacks` at the root only when every registered handler, dead-letter hook, observer and exit hook owns all its work without detaching tasks | a fresh root sized from the remaining budget, which never sees the invocation's exit; returning with `?` from manual work before finalization; assuming callback ownership when any callback spawns detached tasks |
 //! | A job handler test without a worker | Pass a `runledger::PhasedJob` directly to `runledger::test_support::HandlerInvocation::new(budget)?.execute(&handler, payload)`; use `HandlerInvocation::for_context(budget, context)?` for a handler that reads its job's organization, attempt or lease. Native `JobExecutionHandler` values need `into_job_handler()` first. Use a `[dev-dependencies]` graph (feature `runledger-test-support`), then match the exhaustive `HandlerExit` | custom `JobExecutionServices` owning a `JobInvocationOwner` the test must end itself |
 //!
@@ -134,6 +134,40 @@ pub mod at_rest {
 /// // Settle or hold the application's dispatch fence from `exchange` in
 /// // `phases.finalization()`; a cancelled parent runs no recording step.
 /// # let _ = exchange;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// When the application must check something last before an irreversible
+/// request, `PreparedRequest::send_decided_in` asks that decision inside the
+/// exchange, after connection setup and immediately before handoff, and
+/// returns a `DecidedExchange` naming where the attempt stopped.
+///
+/// ```no_run
+/// use batter::outbound_http::{
+///     Client, ConnectTimeout, DecidedExchange, Origin, ResponseLimit, Verdict, http::Method,
+/// };
+/// use std::time::Duration;
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let client = Client::new(
+///     Origin::https("https://provider.example")?,
+///     ConnectTimeout::new(Duration::from_secs(5))?,
+/// )?;
+/// let request = client.request(Method::POST, ["v1", "effects"]).prepare()?;
+/// let context = batter::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();
+/// let phases = context.reserve_finalization(Duration::from_millis(500))?;
+/// let limit = ResponseLimit::new(64 * 1024)?;
+/// let outcome = request
+///     .send_decided_in(phases.work(), limit, async |decision| {
+///         // The application's last check runs under `decision`, a child
+///         // context that ends at the exchange deadline.
+///         let _ = decision;
+///         Verdict::<(), &str>::Allow(())
+///     })
+///     .await;
+/// // Only an outcome whose `proves_unsent()` holds may release the fence.
+/// let _: &DecidedExchange<(), &str> = &outcome;
 /// # Ok(())
 /// # }
 /// ```

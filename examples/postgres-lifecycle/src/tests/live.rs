@@ -8,6 +8,10 @@ use batter::sqlx::verification::FindingKind;
 use tokio::sync::oneshot;
 
 fn connection() -> PgConnectOptions {
+    assert!(
+        std::env::var_os("PGHOSTADDR").is_none(),
+        "unset PGHOSTADDR before running postgres-lifecycle live tests"
+    );
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         panic!("live checks require DATABASE_URL for an externally provisioned test database")
     });
