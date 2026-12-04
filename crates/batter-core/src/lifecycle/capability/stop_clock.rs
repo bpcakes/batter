@@ -100,12 +100,8 @@ impl AbortDeadline {
     /// a stale or foreign instant into `tokio::time::sleep_until`.
     #[must_use]
     pub fn instant_on_current_clock(&self) -> Option<tokio::time::Instant> {
-        if !self.shared.is_current_deadline_epoch(self.epoch) {
-            return None;
-        }
-        self.clock
-            .shares_domain(&DriverClock::capture())
-            .then_some(self.instant)
+        let compatible = self.clock.shares_domain(&DriverClock::capture());
+        (compatible && self.is_current()).then_some(self.instant)
     }
 
     /// Remaining duration until this abort deadline, sampled on the clock
@@ -118,13 +114,20 @@ impl AbortDeadline {
     /// sampled.
     #[must_use]
     pub fn remaining(&self) -> Option<Duration> {
-        if !self.shared.is_current_deadline_epoch(self.epoch) {
+        // Sampling a foreign runtime waits for a helper thread, and launch can
+        // rebind the clock meanwhile. Validate afterwards so the sample was
+        // taken while this observation was still current.
+        let ClockSample::Current(now) = self.clock.sample() else {
             return None;
-        }
-        match self.clock.sample() {
-            ClockSample::Current(now) => Some(self.instant.saturating_duration_since(now)),
-            ClockSample::LowerBound(_) => None,
-        }
+        };
+        self.is_current()
+            .then(|| self.instant.saturating_duration_since(now))
+    }
+
+    /// The epoch moves at most once, from initial to rebound at launch, so an
+    /// epoch still current now was current for everything read before.
+    fn is_current(&self) -> bool {
+        self.shared.is_current_deadline_epoch(self.epoch)
     }
 
     /// Whether this observation was translated onto the owning driver's clock

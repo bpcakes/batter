@@ -114,34 +114,42 @@ impl ManagedDisposition {
 pub struct SettlementEvidence {
     report: Arc<dyn Any + Send + Sync>,
     disposition: ManagedDisposition,
-    pub(super) classification_failure: Option<ManagedFailure>,
+    /// Every panic caught from the adapter's hooks, in call order.
+    pub(super) classification_failures: Vec<ManagedFailure>,
 }
 
 impl SettlementEvidence {
     pub(super) fn new<R: ManagedSettlement>(report: R) -> Self {
         let classified = catch_unwind(AssertUnwindSafe(|| report.disposition()));
         let diagnostic = catch_unwind(AssertUnwindSafe(|| report.into_diagnostic()));
-        let (disposition, report, classification_failure) = match (classified, diagnostic) {
-            (Ok(disposition), Ok(report)) => (disposition, report, None),
-            (Err(payload), Ok(report)) => (
-                ManagedDisposition::Unsettled,
-                report,
-                Some(ManagedFailure::Panicked(Arc::new(PanicPayload::new(
-                    payload,
-                )))),
-            ),
-            (Ok(_), Err(payload)) | (Err(payload), Err(_)) => (
-                ManagedDisposition::Unsettled,
-                Arc::new(()) as Arc<dyn Any + Send + Sync>,
-                Some(ManagedFailure::Panicked(Arc::new(PanicPayload::new(
-                    payload,
-                )))),
-            ),
+        let mut classification_failures = Vec::new();
+        let mut retain = |payload| {
+            classification_failures.push(ManagedFailure::Panicked(Arc::new(PanicPayload::new(
+                payload,
+            ))));
+        };
+        // `into_diagnostic` consumes the report, so its panic leaves no evidence.
+        let lost = || Arc::new(()) as Arc<dyn Any + Send + Sync>;
+        let (disposition, report) = match (classified, diagnostic) {
+            (Ok(disposition), Ok(report)) => (disposition, report),
+            (Err(payload), Ok(report)) => {
+                retain(payload);
+                (ManagedDisposition::Unsettled, report)
+            }
+            (Ok(_), Err(payload)) => {
+                retain(payload);
+                (ManagedDisposition::Unsettled, lost())
+            }
+            (Err(classifying), Err(extracting)) => {
+                retain(classifying);
+                retain(extracting);
+                (ManagedDisposition::Unsettled, lost())
+            }
         };
         Self {
             disposition,
             report,
-            classification_failure,
+            classification_failures,
         }
     }
 

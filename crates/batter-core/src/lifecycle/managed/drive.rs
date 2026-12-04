@@ -241,9 +241,9 @@ fn record_settlement(
 ) {
     match result {
         Ok(report) => {
-            if let Some(failure) = &report.classification_failure {
-                outcome.failures.push(failure.clone());
-            }
+            outcome
+                .failures
+                .extend(report.classification_failures.iter().cloned());
             outcome.settlement = Some(report);
         }
         Err(error) => outcome.failures.push(error),
