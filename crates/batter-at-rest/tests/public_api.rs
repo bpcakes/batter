@@ -1,8 +1,9 @@
 //! Exercises the public API as a standalone consumer of the packaged crate.
 
 use batter_at_rest::{
-    BorrowedSealedPayload, ContentDescriptor, Context, Envelope, Error, KeyId, Keyring, MacKey,
-    SealedPayload, SealedPayloadRef, SecretKey, TAG_BYTES, WrappedKey, constant_time_eq,
+    BorrowedSealedPayload, ContentDescriptor, Context, Envelope, Error, FORMAT_VERSION, KeyId,
+    Keyring, MAC_BYTES, MacKey, SealedPayload, SealedPayloadRef, SecretKey, TAG_BYTES, WrappedKey,
+    constant_time_eq,
 };
 
 const FIXTURE: &str = include_str!("fixtures/envelope-v1.txt");
@@ -187,7 +188,8 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
     let encoded = fixture_bytes("sealed_payload");
     let expected_body = fixture_bytes("body");
     let expected_plaintext = fixture_bytes("plaintext");
-    let key_id = KeyId::new("primary-2026")?;
+    let key_id = KeyId::try_from("primary-2026")?;
+    assert_eq!(key_id.as_ref(), "primary-2026");
     let master_key = SecretKey::try_from_slice(&fixture_bytes("master_key"))?;
     let keyring = Keyring::new(key_id.clone(), [(key_id, master_key)])?;
     let context = Context::for_row(
@@ -200,6 +202,14 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
 
     let borrowed = BorrowedSealedPayload::decode(&encoded)?;
     let owned = SealedPayload::decode(&encoded)?;
+    assert_eq!(
+        borrowed.envelope().content_descriptor().format_version(),
+        FORMAT_VERSION
+    );
+    assert_eq!(
+        borrowed.envelope().content_descriptor().payload_nonce(),
+        fixture_bytes("payload_nonce").as_slice()
+    );
     let body_offset = encoded.len() - expected_body.len();
     assert!(expected_body.len() > TAG_BYTES);
     assert_eq!(borrowed.ciphertext(), expected_body);
@@ -324,8 +334,60 @@ fn independent_consumer_derives_mac_key_and_frames_segments() -> Result<(), Erro
         other_purpose_key.verify_segments(framed, &tag),
         Err(Error::AuthenticationFailed)
     );
+    let unsalted_tag = unsalted_key.sign_segments(framed);
+    unsalted_key.verify_segments(framed, &unsalted_tag)?;
     assert_eq!(
         unsalted_key.verify_segments(framed, &tag),
+        Err(Error::AuthenticationFailed)
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_consumer_verifies_node_mac_fixture_and_slice_import() -> Result<(), Error> {
+    let raw_key = fixture_bytes("mac_key");
+    let message = fixture_bytes("mac_message");
+    let expected_tag = fixture_bytes("mac_tag");
+    let key = MacKey::try_from_slice(&raw_key)?;
+    assert_eq!(key.sign(&message).as_slice(), expected_tag.as_slice());
+    key.verify(&message, &expected_tag)?;
+
+    let mut tail_mutated_key = raw_key;
+    tail_mutated_key[MAC_BYTES - 1] ^= 0x01;
+    assert_eq!(
+        MacKey::try_from_slice(&tail_mutated_key)?.verify(&message, &expected_tag),
+        Err(Error::AuthenticationFailed)
+    );
+    let mut flipped_tag = expected_tag.clone();
+    flipped_tag[MAC_BYTES - 1] ^= 0x01;
+    let mut oversized_tag = expected_tag;
+    oversized_tag.push(0);
+    for bad_tag in [b"".as_slice(), &flipped_tag, &oversized_tag] {
+        assert_eq!(
+            key.verify(&message, bad_tag),
+            Err(Error::AuthenticationFailed)
+        );
+    }
+
+    let ikm = fixture_bytes("mac_hkdf_ikm");
+    let salt = fixture_bytes("mac_hkdf_salt");
+    let info = fixture_bytes("mac_hkdf_info");
+    let salted = MacKey::derive_hkdf(&ikm, Some(&salt), &info)?;
+    let unsalted = MacKey::derive_hkdf(&ikm, None, &info)?;
+    let expected_salted_tag = fixture_bytes("mac_hkdf_tag");
+    let expected_unsalted_tag = fixture_bytes("mac_hkdf_unsalted_tag");
+    assert_eq!(
+        salted.sign(&message).as_slice(),
+        expected_salted_tag.as_slice()
+    );
+    assert_eq!(
+        unsalted.sign(&message).as_slice(),
+        expected_unsalted_tag.as_slice()
+    );
+    salted.verify(&message, &expected_salted_tag)?;
+    unsalted.verify(&message, &expected_unsalted_tag)?;
+    assert_eq!(
+        MacKey::derive_hkdf(&ikm, None, b"")?.verify(&message, &expected_unsalted_tag),
         Err(Error::AuthenticationFailed)
     );
     Ok(())
