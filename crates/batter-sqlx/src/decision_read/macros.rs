@@ -24,14 +24,27 @@ mod expand;
 /// A compiler cache such as sccache can reuse a previous result after Cargo
 /// detects a metadata change. For an offline verification job, start with an
 /// empty Cargo target directory or clean each package containing checked
-/// queries (e.g. `cargo clean -p my_consumer`), then run the offline check.
+/// queries (e.g. `cargo clean -p my_consumer`).
+///
+/// Select the packages, targets, and feature sets that contain the queries you ship
+/// or test. For a package-local `.sqlx/`, run these commands from the package
+/// directory, substituting your package name. The online check requires
+/// `DATABASE_URL` for the intended schema.
 ///
 /// ```sh
-/// RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= SQLX_OFFLINE=true cargo check --locked
+/// RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= SQLX_OFFLINE=true \
+///   cargo check --locked -p my_consumer --all-targets --all-features
+/// RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= \
+///   cargo sqlx prepare --check -- --locked -p my_consumer --all-targets --all-features
 /// ```
 ///
-/// For online verification use
-/// `RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= cargo sqlx prepare --check`.
+/// For a shared workspace cache, run from the workspace root. Replace
+/// `-p my_consumer` with Cargo's `--workspace` in both commands and add SQLx's
+/// `--workspace` before `--check` to select the root `.sqlx/`. If feature
+/// combinations compile different queries or are mutually exclusive, run both
+/// checks for each supported combination with the corresponding Cargo feature
+/// flags. SQLx can warn about unused metadata and still succeed when a target
+/// containing a query was skipped.
 ///
 /// For incremental offline builds on stable Rust, track the metadata sources in
 /// the consuming package's `build.rs`. This example uses a package-local
@@ -166,7 +179,7 @@ macro_rules! decision_query_execute {
 /// (or `DATABASE_URL` is unset), against a live PostgreSQL database when
 /// online, and participates natively in `cargo sqlx prepare` and
 /// `cargo sqlx prepare --check`. See [`crate::decision_query_execute!`] for
-/// compiler cache handling in online and offline checks, the consumer's
+/// package, target, feature, and compiler cache selection in schema checks, the consumer's
 /// `build.rs` for incremental builds, and supported text and vector mappings.
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
@@ -175,7 +188,11 @@ macro_rules! decision_query_execute {
 /// to `Cargo.toml`, use a path such as `file = "./decision.sql"`. Give an empty
 /// array bind its element type, e.g. `&[] as &[i64]` for `bigint[]`. SQLx's column
 /// nullability and type overrides (`"value!"`, `"value?"`, `"value!: T"`,
-/// `"value!: _"`) work as in `sqlx::query_scalar!`. Every argument is
+/// `"value!: _"`) use the native SQLx syntax. The macro reserves the relative
+/// path `sqlx::` for native SQLx during type checking. For a type in your own
+/// `sqlx` module, qualify it from the crate root, e.g.
+/// `AS "value!: crate::sqlx::AccountId"`, or import `AccountId` into scope
+/// and use `AS "value!: AccountId"`. Every argument is
 /// evaluated once, left to right, immediately encoded via
 /// [`crate::PgDecisionBind`] (static built-in OIDs, stack-safe iterative
 /// `jsonb` encoding and disposal before later arguments evaluate, no catalog

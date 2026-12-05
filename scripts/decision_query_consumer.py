@@ -20,6 +20,7 @@ JSON_FIRST_SQL = 'SELECT jsonb_typeof($1) = $2 AS "matched!"'
 ARRAY_SQL = 'SELECT cardinality($1::bigint[]) + cardinality($2::text[]) + cardinality($3::bytea[]) + cardinality($4::jsonb[]) AS "n!"'
 VECTOR_SQL = 'SELECT cardinality($1::bigint[]) + octet_length($2::bytea) AS "n!"'
 BORROWED_VECTOR_SQL = 'SELECT $2::text = ANY($1::text[]) AS "matched!: SliceParameter"'
+ACCOUNT_SQL = 'SELECT $1::bigint AS "value!: crate::sqlx::AccountId"'
 NUMERIC_SQL = 'SELECT $1::smallint + $2::integer + $3::bigint + $4::real + $5::double precision AS "n!"'
 MANY_BINDS_COUNT = 130
 MANY_BINDS_SQL = (
@@ -78,6 +79,7 @@ def baseline_entries() -> list[tuple[str, dict]]:
         query_entry(ARRAY_SQL, ["Int8Array", "TextArray", "ByteaArray", "JsonbArray"], [col(0, "n!", "Int4")], [None]),
         query_entry(VECTOR_SQL, ["Int8Array", "Bytea"], [col(0, "n!", "Int4")], [None]),
         query_entry(BORROWED_VECTOR_SQL, ["TextArray", "Text"], [col(0, "matched!: SliceParameter", "Bool")], [None]),
+        query_entry(ACCOUNT_SQL, ["Int8"], [col(0, "value!: crate::sqlx::AccountId", "Int8")], [None]),
     ]
 
 
@@ -371,6 +373,7 @@ def run_checked_decision_query_case(
     ]
     (case / "Cargo.toml").write_text(
         facade.manifest("facade-checked-decision-consumer", dependencies, selected)
+        + "\n[features]\nreporting = []\n"
     )
     (case / "Cargo.lock").write_bytes(root_lock)
     src = positive_source()
@@ -480,6 +483,7 @@ def run_checked_decision_query_case(
 
     check_text_overrides(facade, cargo, case, target)
     check_vector_overrides(facade, cargo, case, target)
+    check_query_targets(facade, cargo, case, target)
 
     api_negatives = [
         (
@@ -615,6 +619,36 @@ pub fn borrowed(text: String) -> sqlx::PgDecisionQuery<sqlx::PgCheckedScalar<boo
     facade.execute(check, case)
 
 
+def check_query_targets(facade, cargo: list[str], case: Path, target: Path) -> None:
+    integration = case / "tests/account.rs"
+    source = f'''#![cfg(feature = "reporting")]
+mod sqlx {{
+    pub use ::sqlx::*;
+    #[derive(Type)]
+    #[sqlx(transparent)]
+    pub struct AccountId(pub i64);
+}}
+
+#[test]
+fn checked_account() {{
+    use batter::sqlx::{{PgCheckedScalar, PgDecisionQuery, decision_query_scalar}};
+    let _: PgDecisionQuery<PgCheckedScalar<sqlx::AccountId>> =
+        decision_query_scalar!(r#"{ACCOUNT_SQL}"#, 42_i64);
+}}
+'''
+    package = ["-p", "facade-checked-decision-consumer"]
+    check = cargo + ["check", "--locked", "--offline", "--target-dir", str(target), *package]
+    integration.write_text(source.replace("42_i64", '"wrong"'))
+    # Either omission hides a bad bind in a feature-gated integration test.
+    facade.execute(check + ["--all-targets"], case)
+    facade.execute(check + ["--all-features"], case)
+    selection = ["--all-targets", "--all-features"]
+    assert_check_fails(facade, cargo, case, target, "feature-gated-integration",
+                       ("error[E0308]", "tests/account.rs", "i64"), *package, *selection)
+    integration.write_text(source)
+    facade.execute(check + selection, case)
+
+
 def assert_consumer_fresh(facade, check: list[str], case: Path) -> None:
     output = facade.execute(check + ["--message-format=json"], case)
     for line in output.splitlines():
@@ -631,9 +665,10 @@ def assert_check_fails(
     target: Path,
     label: str,
     expected: tuple[str, ...],
+    *cargo_args: str,
 ) -> None:
     outcome = facade.execute_outcome(
-        cargo + ["check", "--locked", "--offline", "--target-dir", str(target)],
+        cargo + ["check", "--locked", "--offline", "--target-dir", str(target), *cargo_args],
         case,
         timeout=600,
         output_limit=2 * 1024 * 1024,
