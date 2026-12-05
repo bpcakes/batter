@@ -3,10 +3,6 @@
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=.sqlx");
-    println!("cargo::rerun-if-env-changed=SQLX_OFFLINE_DIR");
-    if let Ok(dir) = std::env::var("SQLX_OFFLINE_DIR") {
-        println!("cargo::rerun-if-changed={dir}");
-    }
     println!(
         "cargo::metadata=source={}",
         std::env::var("CARGO_MANIFEST_DIR").expect("Cargo supplies the package directory")

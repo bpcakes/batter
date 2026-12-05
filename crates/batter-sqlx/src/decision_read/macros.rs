@@ -40,7 +40,10 @@ mod expand;
 /// }
 /// ```
 ///
-/// Include directives only for metadata directories your project uses.
+/// Include directives only for metadata directories your project uses. If
+/// SQLx loads the selector from a `.env` file, export the same value to Cargo
+/// before each build, or track that file and each cache directory it can
+/// select with `rerun-if-changed` in the consuming package.
 /// If the package uses a `sqlx.toml` for type overrides, also add
 /// `println!("cargo::rerun-if-changed=sqlx.toml");` for that file.
 ///
@@ -49,13 +52,15 @@ mod expand;
 /// by the exact bind expressions in `$1, $2, ...` order. For a SQL file next
 /// to `Cargo.toml`, include the directory component, e.g. `file = "./claim.sql"`.
 /// Give an empty array bind its element type, e.g. `&[] as &[i64]` for `bigint[]`.
-/// Every argument is
-/// evaluated once, left to right, immediately encoded via
+/// Every argument is evaluated once, left to right, immediately encoded via
 /// [`crate::PgDecisionBind`] (static built-in OIDs, stack-safe iterative
 /// `jsonb` encoding and disposal before later arguments evaluate, no catalog
 /// type-name lookups), and checked against the Rust type SQLx assigns to PostgreSQL's
 /// described parameter. Cast custom parameter types from built-in OIDs in SQL (for example
 /// `$1::text::app_state`); SQLx's `as _` parameter override is not supported.
+/// For scalar `TEXT` parameters, `String` and `&String` are checked as
+/// `String`, including inside `Option`. Other text containers are checked as
+/// `&str`. Choose a compatible SQLx input mapping when using type overrides.
 ///
 /// **Shared Rust parameter types:** SQLx maps some distinct PostgreSQL types
 /// to the same Rust type (notably legacy `json` OID `114` and `jsonb` OID
@@ -147,8 +152,8 @@ macro_rules! decision_query_execute {
 /// (or `DATABASE_URL` is unset), against a live PostgreSQL database when
 /// online, and participates natively in `cargo sqlx prepare` and
 /// `cargo sqlx prepare --check`. See [`crate::decision_query_execute!`] for
-/// compiler cache handling in online checks and the consumer's `build.rs` for
-/// incremental offline builds.
+/// compiler cache handling in online checks, the consumer's `build.rs` for
+/// incremental offline builds, and supported scalar `TEXT` input mappings.
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed

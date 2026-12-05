@@ -335,6 +335,9 @@ def run_checked_decision_query_case(
     (case / "decide_handoff.sql").write_text(DECIDE_SQL)
     (case / "claim.sql").write_text(CLAIM_SQL)
     (case / "sqlx.toml").write_text("")
+    (case / ".env").write_text("")
+    dotenv_cache = case / "schema-cache"
+    dotenv_cache.mkdir()
     (case / "build.rs").write_text('''fn main() {
     println!("cargo::rerun-if-changed=.sqlx");
     println!("cargo::rerun-if-env-changed=SQLX_OFFLINE_DIR");
@@ -342,11 +345,15 @@ def run_checked_decision_query_case(
         println!("cargo::rerun-if-changed={dir}");
     }
     println!("cargo::rerun-if-changed=sqlx.toml");
+    // This consumer also allows .env to select its schema-cache directory.
+    println!("cargo::rerun-if-changed=.env");
+    println!("cargo::rerun-if-changed=schema-cache");
 }
 ''')
     alternate = parent / "alternate-decision-cache"
     alternate.mkdir()
-    selected_cargo = ["env", f"SQLX_OFFLINE_DIR={alternate.resolve() / '.sqlx'}", *cargo]
+    # This standalone package is its workspace root. The dependency is elsewhere.
+    selected_cargo = ["env", f"SQLX_OFFLINE_DIR=../{alternate.name}/.sqlx", *cargo]
     cargo = ["env", "-u", "SQLX_OFFLINE_DIR", *cargo]
     dependencies = [
         facade.facade_dependency(selected),
@@ -452,8 +459,16 @@ def run_checked_decision_query_case(
     assert_check_fails(facade, selected_cargo, case, target, "switch-cache", ("error[E0308]", "String"))
     write_sqlx_cache(alternate, [next(entry for entry in base if entry[1]["query"] == DECIDE_SQL)])
     facade.execute(selected_cargo + check, case)
+    assert_consumer_fresh(facade, selected_cargo + check, case)
     write_sqlx_cache(alternate, [incompatible])
     assert_check_fails(facade, selected_cargo, case, target, "edit-selected-cache", ("error[E0308]", "String"))
+    facade.execute(cargo + check, case)
+
+    write_sqlx_cache(dotenv_cache, [incompatible])
+    facade.execute(cargo + check, case)
+    (case / ".env").write_text("SQLX_OFFLINE_DIR=schema-cache/.sqlx\n")
+    assert_check_fails(facade, cargo, case, target, "dotenv-cache-switch", ("error[E0308]", "String"))
+    (case / ".env").write_text("")
     facade.execute(cargo + check, case)
 
     check_text_overrides(facade, cargo, case, target)
@@ -555,11 +570,16 @@ fn main() {{
     assert_check_fails(facade, cargo, case, target, "edit-sqlx-toml", ("error[E0308]", "bool", "String"))
     config.write_text("")
     facade.execute(check, case)
+    assert_consumer_fresh(facade, check, case)
+
+
+def assert_consumer_fresh(facade, check: list[str], case: Path) -> None:
     output = facade.execute(check + ["--message-format=json"], case)
-    artifacts = [json.loads(line) for line in output.splitlines()]
-    if not any(record.get("fresh") and record.get("target", {}).get("name") == "facade-checked-decision-consumer"
-               for record in artifacts):
-        raise RuntimeError("unchanged checked consumer did not stay fresh")
+    for line in output.splitlines():
+        record = json.loads(line)
+        if record.get("fresh") and record.get("target", {}).get("name") == "facade-checked-decision-consumer":
+            return
+    raise RuntimeError("unchanged checked consumer did not stay fresh")
 
 
 def assert_check_fails(
