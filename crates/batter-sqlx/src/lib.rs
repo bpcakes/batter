@@ -98,8 +98,9 @@ pub use atomic_runner::{
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].
 pub mod low_level;
 pub use decision_read::{
-    PgDecisionBind, PgDecisionColumn, PgDecisionDecode, PgDecisionError, PgDecisionMap,
-    PgDecisionQuery, PgDecisionRead, PgDecisionScalar, PgDecisionStage, try_get_unique,
+    PgCheckedExecute, PgCheckedScalar, PgDecisionBind, PgDecisionBindable, PgDecisionColumn,
+    PgDecisionDecode, PgDecisionError, PgDecisionExecute, PgDecisionMap, PgDecisionQuery,
+    PgDecisionRead, PgDecisionScalar, PgDecisionStage, PgDecisionTryMap, try_get_unique,
 };
 pub use failure::{FailureClass, SqlxFailure};
 pub use migration::NonTransactionalMigration;

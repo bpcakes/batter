@@ -12,9 +12,10 @@
 
 use batter_core::operation::{OperationContext, OperationOwner};
 use batter_sqlx::{
-    PgDecisionDecode, PgDecisionQuery, PgDecisionRead, PgFailurePolicy, PgLease, PgProfiledPool,
-    PgQueryHandle, PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile,
-    PgTransactionError,
+    PgCheckedExecute, PgCheckedScalar, PgDecisionDecode, PgDecisionQuery, PgDecisionRead,
+    PgFailurePolicy, PgLease, PgProfiledPool, PgQueryHandle, PgScopeFailure, PgScopeLoss,
+    PgScopeRolledBack, PgSessionProfile, PgTransactionError, decision_query_execute,
+    decision_query_scalar,
 };
 use std::{future::Future, time::Duration};
 
@@ -50,6 +51,14 @@ fn decision_execute() -> PgDecisionQuery {
         PgDecisionQuery::new("SELECT $1::bigint + $2 + $3 + $4 + $5 + $6 + $7 + $8"),
         |query, value: i64| query.bind(value),
     )
+}
+
+fn checked_decision_scalar() -> PgDecisionQuery<PgCheckedScalar<i64>> {
+    decision_query_scalar!(r#"SELECT $1::bigint AS "value!""#, 1_i64)
+}
+
+fn checked_decision_execute() -> PgDecisionQuery<PgCheckedExecute> {
+    decision_query_execute!("SELECT pg_notify($1::text, $2::text)", "chan", "msg")
 }
 
 struct Rejected;
@@ -154,6 +163,22 @@ async fn lease_and_pooled_query_futures_hold_only_arguments_and_one_allocation()
     bounded(
         "PgDecisionRead::execute",
         read().execute(decision_execute()),
+    );
+    bounded(
+        "PgDecisionRead::fetch_one (checked scalar)",
+        read().fetch_one(checked_decision_scalar()),
+    );
+    bounded(
+        "PgDecisionRead::fetch_optional (checked scalar)",
+        read().fetch_optional(checked_decision_scalar()),
+    );
+    bounded(
+        "PgDecisionRead::fetch_all (checked scalar)",
+        read().fetch_all(checked_decision_scalar()),
+    );
+    bounded(
+        "PgDecisionRead::execute (checked execute)",
+        read().execute(checked_decision_execute()),
     );
     assert_eq!(
         pool.size() + database.pool().size(),

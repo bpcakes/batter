@@ -357,6 +357,40 @@ async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_conne
 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn mapped_decision_checks_the_requested_field_type_and_exact_database_label() -> Result {
+    struct Decision<T = i32> {
+        first: Option<T>,
+        second: i64,
+    }
+
+    decision_case(profiled_on, async |_, _, database| {
+        let owner = OperationOwner::new(Duration::from_secs(30))?;
+        let read = |sql: &'static str| {
+            let query = PgDecisionQuery::new(sql).try_map(|row| -> sqlx::Result<Decision<i64>> {
+                Ok(Decision {
+                    first: try_get_unique(&row, "first!: i64")?,
+                    second: try_get_unique(&row, "second")?,
+                })
+            });
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.mapped")
+                .map(|decision| decision.fetch_one(query))
+        };
+        let result = read(r#"SELECT 22::int8 AS second, 11::int8 AS "first!: i64""#)?.await?;
+        require!(
+            result.first == Some(11) && result.second == 22,
+            "map each database label to the requested field"
+        )?;
+        let drift = read(r#"SELECT 22::int8 AS second, NULL::int4 AS "first!: i64""#)?.await;
+        require!(
+            matches!(drift, Err(PgDecisionError::Statement(ref failure))
+                if matches!(failure.native(), sqlx::Error::ColumnDecode { index, .. } if index == "first!: i64")),
+            "reject a NULL with the default generic type when the caller requests i64"
+        )
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_requires_one_matching_field_for_a_named_decision() -> Result {
     decision_case(profiled_on, async |_, _, database| {
         let owner = OperationOwner::new(Duration::from_secs(30))?;

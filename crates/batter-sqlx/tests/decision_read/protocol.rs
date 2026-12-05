@@ -20,6 +20,7 @@ pub const LOGIN: &str = "decision";
 pub const VALIDATION: &str = include_str!("../../src/profile/validation.sql");
 const APPLY: &str = include_str!("../../src/profile/apply.sql");
 const REVALIDATE: &str = include_str!("../../src/profile/revalidate_settings.sql");
+const VOID: u32 = 2278;
 
 /// What a prepared statement is, recognized from its text.
 #[derive(Clone, Copy)]
@@ -327,6 +328,11 @@ impl Conversation {
                     };
                     return Flush::Now;
                 }
+                Script::VoidRow => {
+                    data_row(out, &[Some(Vec::new())]);
+                    message(out, b'C', b"SELECT 1\0");
+                }
+                Script::CommandDone => message(out, b'C', b"DO\0"),
                 Script::Empty => message(out, b'I', &[]), // EmptyQueryResponse
                 Script::TruncatedDescribe => row(out, 1),
                 Script::StalePlanBind(..) => self.fail(out, "34000"), // decision portal never bound
@@ -408,8 +414,11 @@ fn columns(kind: Kind, script: Script) -> &'static [(&'static str, u32, i16)] {
             ("isolation", TEXT, -1),
             ("read_only", TEXT, -1),
         ],
-        Kind::Decision if script == Script::Empty => &[],
-        Kind::Decision => &[("value", INT8, 8)],
+        Kind::Decision if matches!(script, Script::Empty | Script::CommandDone) => &[],
+        Kind::Decision => match script {
+            Script::VoidRow => &[("pg_notify", VOID, 4)],
+            _ => &[("value", INT8, 8)],
+        },
     }
 }
 

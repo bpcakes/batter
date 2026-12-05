@@ -15,7 +15,10 @@
 //!   and fails closed with [`WireFailure::MultipleRows`] when a completed
 //!   command yields more than one row.
 
-use super::PgDecisionDecode;
+use super::{
+    PgDecisionDecode, PgDecisionExecute,
+    checked::{ExecuteRows, validate_void_row},
+};
 use futures_util::TryStreamExt;
 use sqlx::{
     Connection, Either, Execute as SqlxExecute, Executor, PgConnection, Postgres, SqlStr,
@@ -43,6 +46,11 @@ enum SingleRow {
     Zero,
     One(PgRow),
     Multiple,
+}
+
+pub(super) struct ExecuteOutput {
+    result: PgQueryResult,
+    unexpected_row: Option<sqlx::Error>,
 }
 
 impl<'c> Prepared<'c> {
@@ -92,12 +100,29 @@ impl<'c> Prepared<'c> {
         self,
         sql: SqlStr,
         arguments: PgArguments,
-    ) -> Result<PgQueryResult, WireFailure> {
-        self.collect(sql, arguments, PgQueryResult::default(), |total, step| {
-            if let Either::Left(result) = step {
-                total.extend([result]);
-            }
-        })
+        rows: ExecuteRows,
+    ) -> Result<ExecuteOutput, WireFailure> {
+        self.collect(
+            sql,
+            arguments,
+            ExecuteOutput {
+                result: PgQueryResult::default(),
+                unexpected_row: None,
+            },
+            |output, step| match step {
+                Either::Left(result) => output.result.extend([result]),
+                Either::Right(row) => match rows {
+                    ExecuteRows::Ignore => {}
+                    ExecuteRows::VoidOnly => {
+                        if output.unexpected_row.is_none()
+                            && let Err(error) = validate_void_row(&row)
+                        {
+                            output.unexpected_row = Some(error);
+                        }
+                    }
+                },
+            },
+        )
         .await
     }
 
@@ -253,19 +278,22 @@ impl<D: PgDecisionDecode> Mode<D> for FetchAll {
     }
 }
 
-impl Mode<()> for Execute {
-    type Wire = PgQueryResult;
+impl<D: PgDecisionExecute> Mode<D> for Execute {
+    type Wire = ExecuteOutput;
     type Output = PgQueryResult;
 
     fn run<'c>(
         prepared: Prepared<'c>,
         sql: SqlStr,
         arguments: PgArguments,
-    ) -> impl Future<Output = Result<PgQueryResult, WireFailure>> + Send + 'c {
-        prepared.execute(sql, arguments)
+    ) -> impl Future<Output = Result<ExecuteOutput, WireFailure>> + Send + 'c {
+        prepared.execute(sql, arguments, D::ROWS)
     }
 
-    fn decode((): (), wire: PgQueryResult) -> Result<PgQueryResult, sqlx::Error> {
-        Ok(wire)
+    fn decode(_: D, wire: ExecuteOutput) -> Result<PgQueryResult, sqlx::Error> {
+        if let Some(error) = wire.unexpected_row {
+            return Err(error);
+        }
+        Ok(wire.result)
     }
 }

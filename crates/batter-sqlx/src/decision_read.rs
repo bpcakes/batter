@@ -1,16 +1,22 @@
 //! One prepared decision command on a connection retired for every outcome.
 mod bind;
+mod checked;
 mod column;
 mod error;
+mod macros;
 mod phases;
 mod prepared;
 mod query;
 
 pub use bind::PgDecisionBind;
+#[doc(hidden)]
+pub use checked::macro_support;
+pub use checked::{PgCheckedExecute, PgCheckedScalar, PgDecisionExecute};
 pub use column::try_get_unique;
 pub use error::{PgDecisionError, PgDecisionStage};
 pub use query::{
-    PgDecisionColumn, PgDecisionDecode, PgDecisionMap, PgDecisionQuery, PgDecisionScalar,
+    PgDecisionBindable, PgDecisionColumn, PgDecisionDecode, PgDecisionMap, PgDecisionQuery,
+    PgDecisionScalar, PgDecisionTryMap,
 };
 
 use crate::{PgLease, PgProfiledPool, SendFuture};
@@ -311,15 +317,19 @@ impl<'pool> PgDecisionRead<'pool> {
     /// Execute an unmapped statement and return affected-row information after
     /// `CommandComplete` and `ReadyForQuery`.
     ///
-    /// A conditional write decided by its row count commits in its own implicit
-    /// transaction; after an interruption at [`PgDecisionStage::Statement`] it
-    /// may have committed. Queries carrying a row decoder (`scalar`, `column`,
-    /// `map`, `try_map`) are rejected at compile time instead of discarding
-    /// their decoder.
+    /// Accepts runtime-built [`PgDecisionQuery::new`] (`D = ()`) and
+    /// compile-time-checked [`crate::decision_query_execute!`]
+    /// (`D = PgCheckedExecute`). A conditional write decided by its row count
+    /// commits in its own implicit transaction; after an interruption at
+    /// [`PgDecisionStage::Statement`] it may have committed. Queries carrying
+    /// a row decoder (`scalar`, `column`, `map`, `try_map`,
+    /// [`crate::decision_query_scalar!`]) are
+    /// rejected at compile time instead of discarding their decoder.
     ///
     /// Migration: For a final decision, replace `query.execute_on(connection)`,
     /// `query.execute_with(executor)`, or a `PgNativeQuery` argument with
-    /// `decision.execute(query)` taking an unmapped [`PgDecisionQuery::new`].
+    /// `decision.execute(query)` taking [`crate::decision_query_execute!`] or
+    /// an unmapped [`PgDecisionQuery::new`].
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -340,8 +350,11 @@ impl<'pool> PgDecisionRead<'pool> {
     ///     == 1;
     /// # Ok(claimed) }
     /// ```
-    pub async fn execute(self, query: PgDecisionQuery) -> Result<PgQueryResult, PgDecisionError> {
-        let read: SendFuture<'_, _> = Box::pin(decide::<(), Execute>(self, query));
+    pub async fn execute<D: PgDecisionExecute>(
+        self,
+        query: PgDecisionQuery<D>,
+    ) -> Result<PgQueryResult, PgDecisionError> {
+        let read: SendFuture<'_, _> = Box::pin(decide::<D, Execute>(self, query));
         read.await
     }
 }
@@ -357,7 +370,7 @@ async fn decide<D, M>(
     query: PgDecisionQuery<D>,
 ) -> Result<M::Output, PgDecisionError>
 where
-    D: PgDecisionDecode,
+    D: Send,
     M: Mode<D>,
 {
     let PgDecisionRead {

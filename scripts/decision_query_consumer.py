@@ -1,0 +1,535 @@
+"""External consumer controls for checked scalar and execute decision queries.
+
+Exercise facade and file paths, eager JSONB binding, PostgreSQL wire types,
+metadata-only rebuilds, and compile-time rejection of API misuse.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+
+DECIDE_SQL = 'SELECT app.decide_handoff($1, $2) AS "allowed!"'
+DECIDE_3ARG_SQL = 'SELECT app.decide_handoff($1, $2, $3) AS "allowed!"'
+CLAIM_SQL = "SELECT app.claim_handoff($1)"
+LEGACY_JSON_SQL = 'SELECT json_typeof($1::json) AS "kind!"'
+JSON_FIRST_SQL = 'SELECT jsonb_typeof($1) = $2 AS "matched!"'
+ARRAY_SQL = 'SELECT cardinality($1::bigint[]) + cardinality($2::text[]) + cardinality($3::bytea[]) + cardinality($4::jsonb[]) AS "n!"'
+NUMERIC_SQL = 'SELECT $1::smallint + $2::integer + $3::bigint + $4::real + $5::double precision AS "n!"'
+MANY_BINDS_COUNT = 130
+MANY_BINDS_SQL = (
+    "SELECT ("
+    + " + ".join(f"${i}::bigint" for i in range(1, MANY_BINDS_COUNT + 1))
+    + ') AS "total!"'
+)
+
+
+def query_entry(sql: str, parameters: list[str], columns: list[dict], nullable: list[bool | None]) -> tuple[str, dict]:
+    digest = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+    return f"query-{digest}.json", {
+        "db_name": "PostgreSQL",
+        "query": sql,
+        "describe": {
+            "columns": columns,
+            "parameters": {"Left": parameters},
+            "nullable": nullable,
+        },
+        "hash": digest,
+    }
+
+
+def col(ordinal: int, name: str, type_info: str) -> dict:
+    return {"ordinal": ordinal, "name": name, "type_info": type_info, "origin": "Expression"}
+
+
+def write_sqlx_cache(case: Path, entries: list[tuple[str, dict]]) -> None:
+    sqlx_dir = case / ".sqlx"
+    sqlx_dir.mkdir(exist_ok=True)
+    expected = dict(entries)
+    for path in sqlx_dir.glob("query-*.json"):
+        if path.name not in expected:
+            path.unlink()
+    for filename, payload in expected.items():
+        path = sqlx_dir / filename
+        content = json.dumps(payload, indent=2) + "\n"
+        if not path.exists() or path.read_text() != content:
+            path.write_text(content)
+
+
+def baseline_entries() -> list[tuple[str, dict]]:
+    return [
+        query_entry(DECIDE_SQL, ["Uuid", "Jsonb"], [col(0, "allowed!", "Bool")], [None]),
+        query_entry(CLAIM_SQL, ["Uuid"], [col(0, "claim_handoff", "Void")], [None]),
+        query_entry(LEGACY_JSON_SQL, ["Json"], [col(0, "kind!", "Text")], [None]),
+        query_entry(JSON_FIRST_SQL, ["Jsonb", "Text"], [col(0, "matched!", "Bool")], [None]),
+        query_entry(
+            MANY_BINDS_SQL,
+            ["Int8"] * MANY_BINDS_COUNT,
+            [col(0, "total!", "Int8")],
+            [None],
+        ),
+        query_entry(NUMERIC_SQL, ["Int2", "Int4", "Int8", "Float4", "Float8"], [col(0, "n!", "Float8")], [None]),
+        query_entry(ARRAY_SQL, ["Int8Array", "TextArray", "ByteaArray", "JsonbArray"], [col(0, "n!", "Int4")], [None]),
+    ]
+
+
+def positive_source() -> str:
+    many_args = ", ".join(f"{i}_i64" for i in range(1, MANY_BINDS_COUNT + 1))
+    return f'''use batter::sqlx::{{
+    PgCheckedExecute, PgCheckedScalar, PgDecisionBindable, PgDecisionQuery,
+    PgDecisionRead,
+}};
+use batter::sqlx;
+use serde_json::Value;
+use uuid::Uuid;
+
+#[allow(dead_code)]
+fn bind_tenant<D: PgDecisionBindable>(q: PgDecisionQuery<D>, tenant: Uuid) -> PgDecisionQuery<D> {{
+    q.bind(tenant)
+}}
+
+#[allow(dead_code)]
+async fn decide_scalar(
+    read: PgDecisionRead<'_>,
+    id: Uuid,
+    ctx: &Value,
+) -> Result<bool, batter::sqlx::PgDecisionError> {{
+    let query: PgDecisionQuery<PgCheckedScalar<bool>> = sqlx::decision_query_scalar!(
+        r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,
+        id,
+        ctx,
+    );
+    read.fetch_one(query).await
+}}
+
+#[allow(dead_code)]
+async fn decide_from_file(
+    read: PgDecisionRead<'_>,
+    id: Uuid,
+    ctx: Value,
+) -> Result<bool, batter::sqlx::PgDecisionError> {{
+    let query: PgDecisionQuery<PgCheckedScalar<bool>> = sqlx::decision_query_scalar!(
+        file = "queries/decide_handoff.sql",
+        id,
+        ctx,
+    );
+    read.fetch_one(query).await
+}}
+
+#[allow(dead_code)]
+async fn claim_void(
+    read: PgDecisionRead<'_>,
+    id: Uuid,
+) -> Result<u64, batter::sqlx::PgDecisionError> {{
+    let query: PgDecisionQuery<PgCheckedExecute> =
+        sqlx::decision_query_execute!("SELECT app.claim_handoff($1)", id);
+    Ok(read.execute(query).await?.rows_affected())
+}}
+
+#[allow(dead_code)]
+async fn legacy_json_cast(
+    read: PgDecisionRead<'_>,
+    doc: &Value,
+) -> Result<String, batter::sqlx::PgDecisionError> {{
+    let query = sqlx::decision_query_scalar!(r#"SELECT json_typeof($1::json) AS "kind!""#, doc);
+    read.fetch_one(query).await
+}}
+
+#[allow(dead_code)]
+fn borrow_then_move_and_hygiene() -> PgDecisionQuery<PgCheckedScalar<bool>> {{
+    #[allow(non_camel_case_types, dead_code)]
+    struct w;
+    #[allow(non_camel_case_types, dead_code)]
+    struct w0;
+    #[allow(non_upper_case_globals, dead_code)]
+    const w1: () = ();
+    let doc = serde_json::json!({{"ok": true}});
+    let tag = String::from("object");
+    let _ = sqlx::decision_query_scalar!(
+        r#"SELECT jsonb_typeof($1) = $2 AS "matched!""#,
+        &doc,
+        tag.as_str(),
+    );
+    sqlx::decision_query_scalar!(
+        r#"SELECT jsonb_typeof($1) = $2 AS "matched!""#,
+        doc,
+        tag,
+    )
+}}
+
+#[allow(dead_code)]
+fn many_binds_within_default_recursion_limit() -> PgDecisionQuery<PgCheckedScalar<i64>> {{
+    sqlx::decision_query_scalar!(
+        r#"{MANY_BINDS_SQL}"#,
+        {many_args}
+    )
+}}
+
+#[allow(dead_code)]
+fn checked_arrays_and_file_forms(id: Uuid, doc: &Value) {{
+    let _ = sqlx::decision_query_execute!(file = "queries/claim.sql", id);
+    let integer = 3;
+    let float = 1.5;
+    let _ = sqlx::decision_query_scalar!(r#"{NUMERIC_SQL}"#, 1, Some(2), &integer, float, 2.5);
+
+    let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#,
+        vec![1], &["ready", "waiting"], [Some(&b"id"[..]), None], [Some(doc), None]);
+    let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#,
+        &[Some(1_i64), None][..], None::<Vec<Option<String>>>,
+        vec![b"id".to_vec()], vec![serde_json::Value::Null]);
+}}
+
+fn main() {{}}
+'''
+
+
+RUNTIME_TEST_SOURCE = '''use batter::operation::OperationOwner;
+use batter::sqlx::{
+    PgDecisionError, PgDecisionRead, PgSessionProfile, PgSessionTimeouts,
+    decision_query_scalar, low_level,
+};
+use serde_json::Value;
+use std::net::TcpListener;
+use std::time::Duration;
+use uuid::Uuid;
+
+fn nested_arrays(depth: usize) -> Value {
+    let mut value = Value::Null;
+    for _ in 0..depth {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
+fn lazy_database(listener: &TcpListener) -> batter::sqlx::PgProfiledPool {
+    let address = listener.local_addr().unwrap();
+    let options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
+        .host("127.0.0.1")
+        .hostaddr(address.ip())
+        .port(address.port())
+        .username("login")
+        .database("unused")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let profile = PgSessionProfile::new(
+        "login",
+        "login",
+        vec!["public".into()],
+        PgSessionTimeouts::disabled(),
+    )
+    .unwrap();
+    low_level::connect_profiled_pool_lazy(
+        options,
+        profile,
+        sqlx::postgres::PgPoolOptions::new()
+            .min_connections(0)
+            .acquire_timeout(Duration::from_millis(200)),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn checked_macro_enforces_jsonb_depth_boundary_with_sqlx_json_enabled() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let database = lazy_database(&listener);
+    let owner = OperationOwner::new(Duration::from_secs(5)).unwrap();
+
+    // Depth 128 exceeds the 127-container cap and fails before acquisition with the exact cause.
+    let over_query = decision_query_scalar!(
+        r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,
+        Uuid::nil(),
+        nested_arrays(128),
+    );
+    let over_err = PgDecisionRead::within(
+        &database,
+        owner.context(),
+        Duration::from_secs(1),
+        "checked.jsonb_depth_128",
+    )
+    .unwrap()
+    .fetch_one(over_query)
+    .await
+    .unwrap_err();
+    let PgDecisionError::Arguments(failure) = over_err else {
+        panic!("expected Arguments for depth 128, got {over_err:?}");
+    };
+    let sqlx::Error::Encode(cause) = failure.native() else {
+        panic!("expected Encode cause, got {:?}", failure.native());
+    };
+    assert!(
+        cause.to_string().contains("maximum nesting depth of 127"),
+        "unexpected encode cause: {cause}"
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "depth 128 must fail before opening a socket"
+    );
+
+    // Depth 127 is at the accepted boundary and must pass encoding into acquisition.
+    let ok_query = decision_query_scalar!(
+        r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,
+        Uuid::nil(),
+        nested_arrays(127),
+    );
+    let ok_err = PgDecisionRead::within(
+        &database,
+        owner.context(),
+        Duration::from_secs(1),
+        "checked.jsonb_depth_127",
+    )
+    .unwrap()
+    .fetch_one(ok_query)
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(ok_err, PgDecisionError::Acquisition(_)),
+        "depth 127 must pass encoding and fail only at acquisition, got {ok_err:?}"
+    );
+    drop(listener.accept().expect("depth 127 reaches the listener"));
+}
+
+#[test]
+fn checked_macro_dismantles_owned_deep_json_before_later_question_mark_exit() {
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let deep = nested_arrays(100_000);
+            let fail = || -> Result<&'static str, &'static str> { Err("later arg failed") };
+            let outcome: Result<_, &'static str> = (|| {
+                let query = decision_query_scalar!(
+                    r#"SELECT jsonb_typeof($1) = $2 AS "matched!""#,
+                    deep,
+                    fail()?,
+                );
+                Ok(query)
+            })();
+            assert_eq!(outcome.unwrap_err(), "later arg failed");
+        })
+        .expect("spawn 256 KiB stack thread");
+    handle.join().expect("early exit must not stack-overflow owned JSON drop");
+}
+'''
+
+
+def run_checked_decision_query_case(
+    facade,
+    cargo: list[str],
+    host: str,
+    root_lock: bytes,
+    known: set[tuple[str, str, str | None]],
+    parent: Path,
+    target: Path,
+) -> None:
+    """Verify compile-time-checked decision queries and routine-drift rejection."""
+    selected = ("sqlx",)
+    case = parent / "checked-decision-query"
+    (case / "src").mkdir(parents=True)
+    (case / "queries").mkdir()
+    (case / "tests").mkdir()
+    (case / "queries/decide_handoff.sql").write_text(DECIDE_SQL)
+    (case / "build.rs").write_text('fn main() { println!("cargo::rerun-if-changed=.sqlx"); }\n')
+    (case / "queries/claim.sql").write_text(CLAIM_SQL)
+    dependencies = [
+        facade.facade_dependency(selected),
+        'serde_json = "1"',
+        'tokio = { version = "1.53.1", features = ["macros", "rt", "time"] }',
+        'uuid = "1"',
+        'sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "json", "uuid"] }',
+    ]
+    (case / "Cargo.toml").write_text(
+        facade.manifest("facade-checked-decision-consumer", dependencies, selected)
+    )
+    (case / "Cargo.lock").write_bytes(root_lock)
+    src = positive_source()
+    (case / "src/main.rs").write_text(src)
+    (case / "tests/checked_jsonb_runtime.rs").write_text(RUNTIME_TEST_SOURCE)
+    write_sqlx_cache(case, baseline_entries())
+
+    drift = facade.source_tuples(facade.run_metadata(cargo, host, case)) - known
+    if drift:
+        raise RuntimeError(f"checked-decision-query dependency drift: {sorted(drift)}")
+    facade.execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
+    runtime_out = facade.execute(
+        cargo
+        + [
+            "test",
+            "--locked",
+            "--offline",
+            "--test",
+            "checked_jsonb_runtime",
+            "--target-dir",
+            str(target),
+        ],
+        case,
+        timeout=600,
+    )
+    if "test result: ok. 2 passed; 0 failed; 0 ignored;" not in runtime_out:
+        raise RuntimeError("checked decision query runtime jsonb tests did not pass")
+
+    base = baseline_entries()
+    others = [entry for entry in base if entry[1]["query"] != DECIDE_SQL]
+    # Offline routine-drift, cache-miss, and bind-count controls (consumer source unchanged).
+    metadata_drifts = [
+        (
+            "offline-cache-miss",
+            [
+                query_entry(DECIDE_3ARG_SQL, ["Uuid", "Jsonb", "Text"], [col(0, "allowed!", "Bool")], [None]),
+                *others,
+            ],
+            ("no cached data for this query",),
+        ),
+        (
+            "bind-count-mismatch",
+            [
+                query_entry(DECIDE_SQL, ["Uuid", "Jsonb", "Text"], [col(0, "allowed!", "Bool")], [None]),
+                *others,
+            ],
+            ("expected 3 parameters, got 2",),
+        ),
+        (
+            "routine-changed-param-type",
+            [
+                query_entry(DECIDE_SQL, ["Uuid", "Int8"], [col(0, "allowed!", "Bool")], [None]),
+                *others,
+            ],
+            ("error[E0308]", "i64"),
+        ),
+        (
+            "routine-changed-return-type",
+            [
+                query_entry(DECIDE_SQL, ["Uuid", "Jsonb"], [col(0, "allowed!", "Text")], [None]),
+                *others,
+            ],
+            ("error[E0308]", "String"),
+        ),
+        (
+            "narrowed-numeric-return-type",
+            [
+                *(entry for entry in base if entry[1]["query"] != MANY_BINDS_SQL),
+                query_entry(MANY_BINDS_SQL, ["Int8"] * MANY_BINDS_COUNT, [col(0, "total!", "Int4")], [None]),
+            ],
+            ("error[E0308]", "i32", "i64"),
+        ),
+        (
+            "routine-void-changed-to-returning-row",
+            [
+                *(entry for entry in base if entry[1]["query"] != CLAIM_SQL),
+                query_entry(CLAIM_SQL, ["Uuid"], [col(0, "claim_handoff", "Bool")], [None]),
+            ],
+            ("error[E0308]", "Query"),
+        ),
+    ]
+    for label, entries, expected in metadata_drifts:
+        write_sqlx_cache(case, entries)
+        assert_check_fails(facade, cargo, case, target, label, expected)
+        # Start each control from a successful warm build with identical Rust source.
+        write_sqlx_cache(case, base)
+        facade.execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
+
+    api_negatives = [
+        (
+            "checked-row-constructor-deferred",
+            'use batter::sqlx::decision_query_as;\nfn main() {}\n',
+            ("error[E0432]", "decision_query_as"),
+        ),
+        (
+            "wrong-numeric-width",
+            'use batter::sqlx;\n'
+            f'fn main() {{ let fixed = 3_i32; let _ = sqlx::decision_query_scalar!(r#"{NUMERIC_SQL}"#, '
+            '1, 2, fixed, 4.0, 5.0); }\n',
+            ("error[E0308]", "i64", "i32"),
+        ),
+        (
+            "wrong-array-element-type",
+            'use batter::sqlx;\n'
+            f'fn main() {{ let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#, '
+            'vec![Some(1_i32)], ["ok"], [*b"id"], [serde_json::Value::Null]); }\n',
+            ("error[E0308]", "i64"),
+        ),
+        (
+            "json-wrapper-rejected",
+            'use batter::sqlx::decision_query_scalar;\n'
+            'fn main() {\n'
+            '    let _ = decision_query_scalar!(\n'
+            '        r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,\n'
+            '        uuid::Uuid::nil(),\n'
+            '        sqlx::types::Json(serde_json::json!({"ok": true})),\n'
+            '    );\n'
+            '}\n',
+            ("error[E0277]", "PgDecisionBind"),
+        ),
+        (
+            "checked-extra-bind-rejected",
+            'use batter::sqlx::decision_query_scalar;\n'
+            'fn main() {\n'
+            '    let ctx = serde_json::json!({"ok": true});\n'
+            '    let _ = decision_query_scalar!(\n'
+            '        r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,\n'
+            '        uuid::Uuid::nil(),\n'
+            '        &ctx,\n'
+            '    ).bind(1_i64);\n'
+            '}\n',
+            ("error[E0599]", "bind"),
+        ),
+        (
+            "checked-bindable-bound-rejected",
+            'use batter::sqlx::{PgDecisionBindable, PgDecisionQuery, decision_query_scalar};\n'
+            'fn helper<D: PgDecisionBindable>(q: PgDecisionQuery<D>) -> PgDecisionQuery<D> { q.bind(1_i64) }\n'
+            'fn main() {\n'
+            '    let ctx = serde_json::json!({"ok": true});\n'
+            '    let q = decision_query_scalar!(\n'
+            '        r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,\n'
+            '        uuid::Uuid::nil(),\n'
+            '        &ctx,\n'
+            '    );\n'
+            '    let _ = helper(q);\n'
+            '}\n',
+            ("error[E0277]", "PgDecisionBindable"),
+        ),
+        (
+            "raw-sqlx-macro-still-rejected",
+            'async fn raw(read: batter::sqlx::PgDecisionRead<\'_>, id: uuid::Uuid, ctx: &serde_json::Value) {\n'
+            '    let _ = read.fetch_one(sqlx::query_scalar!(\n'
+            '        r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,\n'
+            '        id,\n'
+            '        ctx,\n'
+            '    )).await;\n'
+            '}\n'
+            'fn main() {}\n',
+            ("error[E0308]", "PgDecisionQuery"),
+        ),
+    ]
+    for label, source, expected in api_negatives:
+        (case / "src/main.rs").write_text(source)
+        assert_check_fails(facade, cargo, case, target, label, expected)
+
+
+def assert_check_fails(
+    facade,
+    cargo: list[str],
+    case: Path,
+    target: Path,
+    label: str,
+    expected: tuple[str, ...],
+) -> None:
+    outcome = facade.execute_outcome(
+        cargo + ["check", "--locked", "--offline", "--target-dir", str(target)],
+        case,
+        timeout=600,
+        output_limit=2 * 1024 * 1024,
+    )
+    diagnostics = (outcome.stdout + outcome.stderr).decode(errors="replace")
+    if (
+        outcome.status != 101
+        or outcome.watchdog
+        or outcome.overflow
+        or outcome.errors
+        or not outcome.reaped
+        or not outcome.output_eof
+        or any(token not in diagnostics for token in expected)
+    ):
+        facade.render_outcomes([label], [outcome])
+        raise RuntimeError(f"checked decision query {label} did not fail as expected")
