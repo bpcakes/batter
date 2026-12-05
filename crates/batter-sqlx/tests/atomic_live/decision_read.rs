@@ -18,8 +18,8 @@ use batter_core::{
     operation::{Interruption, OperationOwner},
 };
 use batter_sqlx::{
-    PgDecisionError, PgDecisionRead, PgDecisionStage, PgProfiledPool, PgSessionProfile,
-    PgSessionTimeouts, pool_in,
+    PgDecisionError, PgDecisionQuery, PgDecisionRead, PgDecisionStage, PgProfiledPool,
+    PgSessionProfile, PgSessionTimeouts, pool_in,
 };
 use sqlx::{
     AssertSqlSafe, Connection, FromRow, PgPool, Row,
@@ -88,7 +88,7 @@ impl Visit for Sql {
 }
 
 /// Every statement SQLx executed while `future` ran, in order.
-async fn statements<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
+pub(super) async fn statements<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
     let statements = Statements::default();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(statements.clone()));
     let future = tracing::dispatcher::with_default(&dispatch, || {
@@ -173,7 +173,7 @@ pub(super) async fn close(cleanup: CleanupStack) -> Result {
 
 /// The statements SQLx logs while acquiring a new connection from `pool`; the
 /// connection is detached afterwards, so no release hook runs.
-async fn acquisition(pool: &PgPool) -> Result<Vec<String>> {
+pub(super) async fn acquisition(pool: &PgPool) -> Result<Vec<String>> {
     let (connection, executed) = statements(bounded(pool.acquire())).await;
     drop(connection??.detach());
     Ok(executed)
@@ -218,10 +218,9 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
             let owner = OperationOwner::new(Duration::from_secs(30))?;
             let read =
                 || PgDecisionRead::within(database, owner.context(), BUDGET, "decision.live");
-            let (first, executed) = statements(
-                read()?
-                    .fetch_one(sqlx::query(IDENTITY).try_map(|row: PgRow| Backend::from_row(&row))),
-            )
+            let (first, executed) = statements(read()?.fetch_one(
+                PgDecisionQuery::new(IDENTITY).try_map(|row: PgRow| Backend::from_row(&row)),
+            ))
             .await;
             let first = first?;
             require!(
@@ -238,9 +237,9 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
             require!(pooled != first, "a later acquisition gets a new backend")?;
             decision_backend::check_reused_pid(&mut fixture.observer, pooled).await?;
             let failing = format!("SELECT {function}()");
-            let (failed, executed) = statements(
-                read()?.fetch_one(sqlx::query_scalar::<_, i32>(AssertSqlSafe(failing.clone()))),
-            )
+            let (failed, executed) = statements(read()?.fetch_one(PgDecisionQuery::scalar::<i32>(
+                AssertSqlSafe(failing.clone()),
+            )))
             .await;
             let failed = failed.err().ok_or("a failing decision returned a result")?;
             require!(
@@ -272,7 +271,7 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
             last_statement_then_gone(&mut fixture.observer, failed_backend, &failing).await?;
             bounded(previous.close()).await??;
             let two = read()?
-                .execute(sqlx::query("SELECT 1; SELECT 2"))
+                .execute(PgDecisionQuery::new("SELECT 1; SELECT 2"))
                 .await
                 .err()
                 .ok_or("two commands returned a result")?;
@@ -283,7 +282,7 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
             let cancelled = OperationOwner::new(BUDGET)?;
             let retained =
                 PgDecisionRead::within(database, cancelled.context(), BUDGET, "decision.retain")?
-                    .fetch_one(sqlx::query(IDENTITY).try_map(|row: PgRow| {
+                    .fetch_one(PgDecisionQuery::new(IDENTITY).try_map(|row: PgRow| {
                         cancelled.cancel();
                         Backend::from_row(&row)
                     }))
@@ -322,7 +321,7 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
             current_setting('statement_timeout'), current_setting('app.decision') FROM ({IDENTITY}) AS own");
         let read = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.profile")?;
         let (observed, executed) =
-            statements(read.fetch_one(sqlx::query(AssertSqlSafe(observe.clone())).try_map(|row: PgRow| {
+            statements(read.fetch_one(PgDecisionQuery::new(AssertSqlSafe(observe.clone())).try_map(|row: PgRow| {
                 let text = |index: usize| row.try_get::<String, _>(index);
                 let settings = [text(2)?, text(3)?, text(4)?, text(5)?];
                 Ok((Backend::from_row(&row)?, settings))
@@ -344,7 +343,7 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
         )?;
         last_statement_then_gone(&mut fixture.observer, backend, &observe).await?;
         let read = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.profile")?;
-        let next = read.fetch_one(sqlx::query(IDENTITY).try_map(|row: PgRow| Backend::from_row(&row))).await?;
+        let next = read.fetch_one(PgDecisionQuery::new(IDENTITY).try_map(|row: PgRow| Backend::from_row(&row))).await?;
         require!(
             next != backend,
             "every decision read uses a new profiled session"
@@ -366,7 +365,7 @@ async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
         let owner = OperationOwner::new(Duration::from_secs(10))?;
         let mut waiting = Box::pin(
             PgDecisionRead::within(database, owner.context(), BUDGET, "decision.acquire")?
-                .fetch_one(sqlx::query_scalar::<_, i32>(PID)),
+                .fetch_one(PgDecisionQuery::scalar::<i32>(PID)),
         );
         require!(futures_util::poll!(&mut waiting).is_pending(), "acquisition waits")?;
         owner.cancel();
@@ -388,7 +387,7 @@ async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
             };
             let mut blocked = Box::pin(
                 PgDecisionRead::within(database, owner.context(), budget, "decision.blocked")?
-                    .execute(sqlx::query(LOCK).bind(fixture.key)),
+                    .execute(PgDecisionQuery::new(LOCK).bind(fixture.key)),
             );
             let waiting = tokio::select! {
                 _ = &mut blocked => None,

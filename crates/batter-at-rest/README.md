@@ -64,17 +64,12 @@ policy; the returned value does not prove those remote effects.
 
 Stable keyed identities use final key material explicitly. Imported bytes are
 never silently derived again, and segmented input is authenticated as exact
-concatenation so the consuming application remains responsible for canonical
-framing:
-
-```rust
-use batter_at_rest::MacKey;
-
-let key = MacKey::from_bytes([9_u8; 32]);
-let tag = key.sign_segments([b"purpose".as_slice(), b"message".as_slice()]);
-key.verify_segments([b"purpose".as_slice(), b"message".as_slice()], &tag)?;
-# Ok::<(), batter_at_rest::Error>(())
-```
+concatenation so the consuming application must supply canonical framing
+(such as big-endian length prefixes) when authenticating multiple fields; see
+[`MacKey::sign_segments`](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/src/mac.rs)
+for an executable length-prefixed framing example and
+[`MacKey::derive_hkdf`](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/src/mac.rs)
+for explicit HKDF-SHA256 key derivation.
 
 For unkeyed, domain-separated fixed-length digests, `constant_time_eq` compares
 two byte slices without an HMAC key; see its rustdoc for the target-dependent
@@ -107,54 +102,11 @@ fixed-size data key use zeroized stack scratch rather than heap buffers; the
 AAD and HKDF info buffers, the wrapper's key-ID copy and the owned outputs still
 allocate, so `seal`, `open` and rewrap are not allocation-free.
 
-See [`docs/format-v1.md`](docs/format-v1.md) for normative bytes and limits.
+The [version 1 format specification](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/docs/format-v1.md) defines the normative bytes and limits.
 
 ## Detached portability and packaging
 
-From the Batter checkout, run the complete standalone-package gate with:
-
-```console
-scripts/check-batter-at-rest-portability.sh
-```
-
-The command requires Rustup, `jq`, Node.js, and Python 3.11 or newer (for the
-standard library's TOML parser). It uses the repository's pinned toolchain,
-which is also the crate's minimum; install it with `rustup toolchain install
-1.100.0 --profile minimal` if needed. Rustup's minimal profile includes Cargo.
-
-The gate selects the exact Rust 1.100.0 minimum explicitly, copies the tracked
-and unignored `crates/batter-at-rest` commit candidate to a fresh directory under
-`TMPDIR` (defaulting to `/tmp`) outside the checkout and any Cargo project,
-checks source-manifest structure and detached dependency metadata, runs tests
-and the independent Node.js fixed-vector generator plus an all-target build,
-creates a standalone lockfile and verified local Cargo
-package, and repeats the tests and build against the unpacked `.crate`
-artifact. A separate consumer manifest then runs public-API tests against only
-the unpacked artifact, with default features and without package dev-dependencies.
-Negative probes also prove that workspace-inherited metadata, dependency
-source overrides, and a parent-relative dependency fail for their intended
-reasons, and that crate/caller Cargo configuration cannot enter the isolated
-build.
-
-The directory is therefore the complete package unit: copy it without the
-repository root manifest, lockfile, toolchain file, Cargo configuration, source,
-or fixtures. The gate launches Cargo from a neutral temporary directory with
-an isolated Cargo home, environment, and target directory, and refuses Cargo
-configuration on that launch directory's ancestor path. In the detached
-directory the corresponding manual commands are:
-
-```console
-cargo +1.100.0 test
-cargo +1.100.0 check --all-targets
-cargo +1.100.0 package --allow-dirty
-```
-
-Packageability is local validation, not evidence of a registry upload. Version
-0.0.1 targets crates.io and is licensed under the MIT license carried in its
-crate-local `LICENSE`. Consumers may store `Envelope::encode()` and
-the ciphertext body in separate row columns or store `SealedPayload::encode()`
-as one external object. Both layouts use the same authenticated format and
-must reconstruct only through the public decoders.
+The crate can be copied or packaged independently. From the repository root, run `bash scripts/check-batter-at-rest-portability.sh` to test the detached source, packaged crate and external consumer.
 
 ## Security and lifecycle boundary
 

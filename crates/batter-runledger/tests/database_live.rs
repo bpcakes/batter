@@ -11,10 +11,20 @@ use tokio::time::{Instant, timeout};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+fn live_database_url() -> Result<String> {
+    if std::env::var_os("PGHOSTADDR").is_some() {
+        return Err(std::io::Error::other(
+            "unset PGHOSTADDR before running batter-runledger live tests",
+        )
+        .into());
+    }
+    Ok(std::env::var("DATABASE_URL")?)
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated disposable PostgreSQL 18 database"]
 async fn opaque_session_composes_intents_and_native_schema_verification() -> Result {
-    let url = std::env::var("DATABASE_URL")?;
+    let url = live_database_url()?;
     // Retain an independent cleanup connection even if the body panics or closes its pool.
     let mut control = sqlx::PgConnection::connect(&url).await?;
     let suffix: String = sqlx::query_scalar("SELECT replace(uuidv7()::text, '-', '')")
@@ -152,7 +162,7 @@ async fn schema_cancellation_retires(
     _context: &OperationContext,
 ) -> Result {
     let pool = database.pool();
-    let url = std::env::var("DATABASE_URL")?;
+    let url = live_database_url()?;
     let mut blocker = sqlx::PgConnection::connect(&url).await?;
     let mut observer = sqlx::PgConnection::connect(&url).await?;
     let mut lock = blocker.begin().await?;

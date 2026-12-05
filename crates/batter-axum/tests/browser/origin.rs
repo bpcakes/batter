@@ -1,6 +1,39 @@
 use batter_axum::browser::{BrowserOrigin, BrowserOriginError};
 
 #[test]
+fn loopback_classification_agrees_across_schemes() {
+    let check = |host: &str, local| {
+        let secure = BrowserOrigin::https(&format!("https://{host}")).unwrap();
+        assert_eq!(secure.is_loopback(), local, "{host}");
+        let plain = BrowserOrigin::loopback_http(&format!("http://{host}"));
+        if local {
+            assert!(plain.unwrap().is_loopback(), "{host}");
+        } else {
+            assert_eq!(
+                plain,
+                Err(BrowserOriginError::InsecureNonLoopback),
+                "{host}"
+            );
+        }
+    };
+    for (host, local) in [
+        ("[0:0:0:0:0:0:0:1]", true),
+        ("[::2]", false),
+        ("LOCALHOST", true),
+        ("A.B.Localhost:9443", true),
+        ("notlocalhost", false),
+        ("localhost.example", false),
+        ("localhost.", false),
+    ] {
+        check(host, local);
+    }
+    for octet in 0..=255 {
+        check(&format!("127.{octet}.0.1"), true);
+        check(&format!("192.0.2.{octet}"), false);
+    }
+}
+
+#[test]
 fn https_origins_are_canonical_and_restricted_to_origin_structure() {
     for (input, expected) in [
         ("https://example.test", "https://example.test"),

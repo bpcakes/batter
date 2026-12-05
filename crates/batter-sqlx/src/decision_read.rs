@@ -1,22 +1,24 @@
 //! One prepared decision command on a connection retired for every outcome.
+mod bind;
 mod column;
 mod error;
 mod phases;
 mod prepared;
+mod query;
 
+pub use bind::PgDecisionBind;
 pub use column::try_get_unique;
 pub use error::{PgDecisionError, PgDecisionStage};
-
-use crate::{
-    PgLease, PgNativeQuery, PgProfiledPool, SendFuture,
-    native_query::Dispatch,
-    pooled_query::{Execute, FetchAll, FetchOne, FetchOptional, NativeCall},
+pub use query::{
+    PgDecisionColumn, PgDecisionDecode, PgDecisionMap, PgDecisionQuery, PgDecisionScalar,
 };
+
+use crate::{PgLease, PgProfiledPool, SendFuture};
 use batter_core::{
     ConfigurationError,
     operation::{Interruption, OperationContext, OperationError},
 };
-use prepared::{Completion, Prepared};
+use prepared::{Execute, FetchAll, FetchOne, FetchOptional, Mode, Prepared, WireFailure};
 use sqlx::postgres::PgQueryResult;
 use std::{fmt, sync::Mutex, time::Duration};
 
@@ -24,184 +26,104 @@ use std::{fmt, sync::Mutex, time::Duration};
 /// effect: exactly one prepared SQL command on a connection that is retired for
 /// every outcome, with nothing awaited after its result.
 ///
-/// [`Self::within`] takes a [`PgProfiledPool`] and derives one parent-clamped
-/// budget that bounds acquisition and the statement together. Each fetch
-/// method consumes the read and takes exactly one sealed [`PgNativeQuery`]
-/// value (SQLx `Query`, `Map` or `QueryScalar`).
+/// [`Self::within`] validates a positive decision allowance on a
+/// [`PgProfiledPool`] and starts that allowance on the first poll of the
+/// consuming decision future, clamped to the parent's deadline. Each consuming
+/// method accepts one [`PgDecisionQuery`], whose parameter bindings are sealed
+/// to built-in PostgreSQL OID types ([`PgDecisionBind`]).
 ///
 /// The read enforces:
 ///
-/// - **One command.** Before acquiring, it takes the value's bind arguments. A
-///   value whose arguments were already taken (through
-///   `sqlx::Execute::take_arguments`) would run through SQLx's simple query
-///   protocol, which executes every command in its text, so the read refuses it
-///   with [`PgDecisionError::ArgumentsTaken`] and sends nothing. Otherwise the
-///   value reaches the connection only through the read's own SQLx executor,
-///   which hands SQLx the statement with those arguments; SQLx can then only use
-///   the extended protocol, whose Parse admits one command (PostgreSQL refuses
-///   more with SQLSTATE 42601 before running any). The executor accepts a result
-///   only after PostgreSQL reported a completed command: a text with none, such
-///   as an empty one or only a comment, gets EmptyQueryResponse instead, and the
-///   read reports [`PgDecisionError::NoCommand`] rather than an empty result. It
-///   requires an enabled SQLx statement cache on the acquired connection.
-///   With a disabled cache the read returns [`PgDecisionError::StatementCacheDisabled`]
-///   before sending the decision. It always prepares a named statement
-///   and never reuses a value's prepared metadata: SQLx describes the statement
-///   on the decision connection, so SQLx's own column metadata (names, types
-///   and order, which access by column name uses) is that connection's, never
-///   another connection's. A mapper that reads columns by position is the
-///   caller's obligation below. This bound is about the decision statement;
-///   SQLx's own preparation statements, below, are separate.
+/// - **One command.** [`PgDecisionQuery`] owns its SQL text and encoded
+///   parameters privately without implementing [`sqlx::Execute`], so callers
+///   cannot strip its bind arguments to select SQLx's multi-command simple
+///   query protocol. The read hands the statement to `PgConnection` through the
+///   extended protocol (`Parse`, `Bind`, `Execute`), whose `Parse` admits one
+///   command (PostgreSQL refuses more with SQLSTATE `42601` before running any).
+///   It accepts a result only after `CommandComplete` and `ReadyForQuery`: a
+///   text with no command receives `EmptyQueryResponse` and fails closed with
+///   [`PgDecisionError::NoCommand`]. With a disabled SQLx statement cache on
+///   the acquired connection, the read fails closed with
+///   [`PgDecisionError::StatementCacheDisabled`] before sending the decision.
+///   It always prepares a named statement on the decision connection itself so
+///   described column metadata always matches that physical session.
+/// - **OID-bound parameters.** [`PgDecisionBind`] admits only built-in
+///   PostgreSQL scalar and one-dimensional array types with static OIDs, so
+///   parameter preparation never issues by-name `pg_type` catalog queries
+///   before `Parse` or between `Parse` and `Bind`. If the SQL query's described
+///   result or parameter OIDs reference custom schema types not yet cached on
+///   the connection, SQLx resolves those OIDs between `Parse` and `Bind`; the
+///   named statement survives that lookup.
+/// - **Strict single-row cardinality.** [`Self::fetch_one`] and
+///   [`Self::fetch_optional`] drain the complete response before decoding and
+///   fail closed with [`PgDecisionError::MultipleRows`] (without invoking any
+///   row decoder) when a completed command yields more than one row.
 /// - **A known start state on a session-affine endpoint.** As [`PgProfiledPool`]
 ///   requires, the deployment must keep the SQLx connection on one PostgreSQL
-///   backend across profile verification and the decision. On that endpoint
-///   the read acquires only through the profiled pool,
-///   whose library-owned SQLx hooks control every way a session reaches it (its
-///   constructors replace any caller hooks). A new connection runs
-///   `after_connect` (`ROLLBACK`, statement-cache clear, `DISCARD ALL`,
-///   `SET ROLE`, the declared settings, one verification) before acquisition
-///   returns it. An idle connection was admitted only after `after_release`
-///   ran that same reset and verification on the returned checkout, or after
-///   `after_connect` when SQLx opened it to keep `min_connections`; acquisition
-///   then runs `before_acquire`, which verifies the profile again. A failed hook
-///   discards the session. So a transaction that earlier work left open, raw
-///   `BEGIN` included, was rolled back before the session became idle. A plain
-///   [`sqlx::PgPool`] has no such owner (SQLx's release ping does not end a raw
-///   transaction), so the read does not accept one.
-/// - **Nothing of its own around the statement.** It adds no `BEGIN`,
-///   savepoint or validation statement. Acquisition (the pool's reset and
-///   profile checks, SQLx's idle-connection ping when enabled) and SQLx's own
-///   preparation of the statement precede it. That preparation runs catalog
-///   lookups of its own, as simple queries, for custom types missing from the
-///   connection's SQLx caches (`after_connect` and `after_release` clear
-///   SQLx's name-to-OID cache while keeping its OID-keyed caches):
-///   - before Parse, by name, for the arguments' own types;
-///   - between Parse and Bind, by OID, for the parameter and result types
-///     PostgreSQL describes;
-///   - between Parse and Bind, by name, for types nested in composite or array
-///     arguments, which SQLx checks on every execution, a statement it has
-///     prepared before included, and looks up only on a cache miss.
-///
-///   The lookups by name are built from the type metadata the arguments carry
-///   (what that metadata may contain is the caller's obligation below). A
-///   simple query between Parse and Bind would destroy an unnamed statement,
-///   so the read always names its statement.
-/// - **Retirement, with no await after the result.** In the poll that observes
-///   the statement's result, the connection is detached from the pool and
-///   dropped, and the result is returned. The connection never returns to the
-///   pool and no normalization handshake runs; failure and interruption
-///   retire it too.
-/// - **Precedence.** Acquisition and statement execution each check the exact
-///   clock and cancellation before every poll, including when acquisition
-///   completes and the statement would start in the same poll. An interruption present when a
-///   poll begins therefore wins over a result that poll has not read, even
-///   within the timer's millisecond rounding, and the read reports
-///   [`PgDecisionError::Interrupted`] with the stage reached. A result observed
-///   by a poll that began in time is returned even if cancellation or the
-///   deadline arrives during that poll, since no cleanup follows that could
-///   replace it.
+///   backend across profile verification and the decision. Every checkout has
+///   passed the profiled pool's reset and verification hooks; a plain
+///   [`sqlx::PgPool`] is rejected at compile time.
+/// - **First-poll budget and precedence.** [`Self::within`] validates `maximum`
+///   eagerly, while the child deadline (`first_poll + maximum`, clamped to the
+///   parent's deadline) starts when the consuming decision future is first
+///   polled, so constructing the read ahead of transport setup does not burn
+///   its allowance while unpolled. Acquisition and statement execution check
+///   cancellation and the exact clock before every poll. An interruption
+///   present when a poll begins wins over an unread reply and reports
+///   [`PgDecisionError::Interrupted`] with its [`PgDecisionStage`]; a result
+///   observed by a poll that began in time is returned with the connection
+///   already retired in that same poll.
 ///
 /// What rests on the caller, on PostgreSQL and on SQLx:
 ///
-/// - **Positional mappers.** A query macro (`query!`, `query_as!`) reads each
-///   field at its build-time ordinal, even after a fresh description. For a
-///   known type, `try_get_unchecked` skips the runtime SQL type check and
-///   still calls `Decode`. Incompatible bytes can yield an error or a wrong
-///   value. List columns in the expected order and use explicit SQL casts
-///   where needed to keep their types compatible. If the order can vary,
-///   give decision fields distinct SQL aliases and use [`try_get_unique`]
-///   to reject an absent or ambiguous name before decoding.
-/// - **Static schema type metadata.** SQLx 0.9 builds its lookups by name as
-///   simple-query SQL text (where PostgreSQL is not restricted to a single
-///   command): before Parse for an argument's own type, and between Parse and
-///   Bind for a type nested in a composite or array argument. A `PgTypeInfo`
-///   from `Encode::produces` or `offline` deserialization can hold a runtime
-///   string, and SQLx 0.9 formats declared array element names directly into
-///   those `E'...'` literals without quoting or escaping, so delimiter
-///   characters alter the lookup SQL text instead of being bound as data.
-///   `PgArguments` keeps its type list private to `sqlx-postgres`, so the read
-///   cannot validate it: argument type metadata must come only from fixed
-///   application schema definitions, never external strings. The one-command
-///   bound covers the decision statement; SQLx's lookups stay SQLx's own
-///   preparation statements.
-/// - **The command's own transaction semantics.** An ordinary query or DML
-///   statement runs in its own implicit transaction, which closes at the
-///   statement's `Sync` before the server waits for another message, so a
-///   server `idle_in_transaction_session_timeout` has nothing to end. The
-///   profile's `statement_timeout` and `transaction_timeout` bound it on the
-///   server only when they are nonzero; the read's budget bounds only the local
-///   wait.
-///   `BEGIN` or `START TRANSACTION` leaves a transaction open at Sync.
-///   `CALL` or `DO` can commit or roll back
-///   transactions of its own. The read cannot observe either: SQLx 0.9 does
-///   not expose the transaction status the server reports after the command,
-///   and asking with another statement would await after the result. Passing
-///   such a command is application misuse.
-/// - **Row visibility.** Under READ COMMITTED, an ordinary nonlocking `SELECT`
-///   reads table rows from its statement-start snapshot. Each query inside a
-///   `VOLATILE` function can take a fresh snapshot. An `UPDATE`, `DELETE` or
-///   locking read such as `SELECT … FOR UPDATE` can wait for a concurrent
-///   writer, then recheck its predicate on the newer target row while other
-///   rows still come from the original snapshot. A locking read can therefore
-///   return row versions that were never committed together.
-///   Use [`crate::PgReadOnlySnapshot`] for read-only inspection across queries.
-/// - **What the command does.** SQL text is checked by PostgreSQL, not by the
-///   read, and a write it performs commits with it.
-/// - **SQLx 0.9.0's protocol and pool.** The adapter pins the PostgreSQL
-///   driver so a stale-plan Bind error returns to the caller on the first
-///   dispatch. SQLx PostgreSQL 0.9.1 can automatically reprepare and resend
-///   the query outside an explicit transaction.
-///   The one-command rule relies on SQLx
-///   sending a value that carries arguments through Parse, Bind and Execute; the
-///   start state on SQLx running the profiled pool's hooks on every path to
-///   acquisition; an `Ok` that follows the server's acknowledgement on SQLx
-///   ending the statement's response stream at ReadyForQuery, which the read
-///   drains before it returns a row; the completed-command check on SQLx
-///   yielding a query result only for CommandComplete; and retirement on
-///   `PoolConnection::detach` releasing the connection at once and its drop
-///   closing the socket without a message. The crate's wire-transcript and live
-///   tests observe each on the locked SQLx version.
+/// - **Row decoding in custom mappers.** [`PgDecisionQuery::scalar`] checks
+///   single-column arity and SQL type compatibility (including `NULL`), and
+///   [`PgDecisionQuery::column`] checks column-name uniqueness and SQL type
+///   compatibility via [`try_get_unique`]. Inside custom [`PgDecisionQuery::try_map`]
+///   or [`PgDecisionQuery::map`] closures, prefer [`try_get_unique`] over
+///   positional indexing or `try_get_unchecked`.
+/// - **The command's own transaction and visibility semantics.** An ordinary
+///   query or DML statement runs in its own implicit transaction, which closes
+///   at `Sync`. Passing `BEGIN`, `START TRANSACTION`, `CALL`, or `DO` that
+///   alters transaction state is application misuse. Under `READ COMMITTED`,
+///   `UPDATE`, `DELETE`, or `SELECT … FOR UPDATE` can wait for a concurrent
+///   writer and recheck its target row while non-target rows come from the
+///   statement snapshot; use [`crate::PgReadOnlySnapshot`] for multi-query
+///   read-only inspection.
+/// - **No lock or state freeze after `Sync`.** Row locks taken by the statement
+///   (including `SELECT … FOR UPDATE`) end when its implicit transaction closes
+///   at `Sync` (while session-level locks belong to the backend until released
+///   or disconnected, which a session pooler can retain past local retirement).
+///   Another transaction can modify the observed state as soon as the statement
+///   ends, even when no `.await` sits between the decision read and the
+///   outbound send. When exclusive claim ownership across the external call is
+///   required, atomically transition state in the decision command itself (see
+///   [`Self::execute`]) instead of treating a `SELECT` observation as a claim.
+/// - **SQLx 0.9.1's protocol and local retirement.** `batter-sqlx` pins
+///   `sqlx = "=0.9.1"`. Because the read runs outside an explicit transaction,
+///   SQLx 0.9.1 automatically invalidates the statement and reprepares/resends
+///   once if the first backend response to the `Bind`/`Execute` batch is a
+///   `Bind`-phase `ErrorResponse` with SQLSTATE `0A000` from
+///   `RevalidateCachedQuery` or SQLSTATE `26000` (before `BindComplete`, so
+///   before PostgreSQL starts `Execute`). A second consecutive stale-plan
+///   `Bind` failure, or any `0A000`/`26000` error raised during `Execute`
+///   after `BindComplete`, is returned without resending. Batter cannot
+///   disable that upstream `Bind`-phase retry.
+///   Retirement detaches and drops the local socket without `Terminate`; it
+///   neither cancels an in-flight server statement nor authorizes replay. For
+///   reusable hot read paths, use [`crate::PgQueryHandle`].
 ///
-/// It does not give:
-///
-/// - a transaction beyond the command's implicit one. A write commits when the
-///   statement completes; an observed `Ok` follows the server's
-///   acknowledgement, and an interrupted write may still commit;
-/// - a snapshot shared with any later statement, including another decision
-///   read: each read is one statement on its own connection;
-/// - a lock held after the statement ends: its row locks end with its implicit
-///   transaction. A session-level lock belongs to the backend until released
-///   or disconnected. A session pooler can retain that backend after retirement;
-/// - any proof about what the caller awaits after it returns: the state it
-///   read can change as soon as the statement ends;
-/// - connection reuse: each call consumes one physical connection that the
-///   pool must replace, so it is not for hot read paths ([`crate::PgQueryHandle`]
-///   is).
-///
-/// Retirement releases local pool capacity only. It neither cancels a statement
-/// the server is still running nor proves that it stopped, and no outcome
-/// authorizes a retry.
-///
-/// [`PgLease::with_connection`] and [`crate::PgQueryHandle`] are not this read:
-/// after their result they await a `BEGIN`/`ROLLBACK` pool-return handshake,
-/// so another await, which can be interrupted or fail, sits between the
-/// decision and the effect. [`PgLease::with_retiring_connection`] retires
-/// without that await but runs a closure over a [`crate::PgSession`], so a
-/// decision can span several statements or open a transaction that a server
-/// `idle_in_transaction_session_timeout` ends.
-///
-/// The name states the purpose. The disposition is that of
-/// [`PgLease::with_retiring_connection`] and the fetch vocabulary that of
-/// [`crate::PgQueryHandle`].
-///
-/// Migration: Pass the intact query to this read, which performs the former
-/// `PgNativeQuery::take_bound_arguments` step during execution. For explicit
-/// argument extraction from a concrete native query, use
-/// `sqlx::Execute::take_arguments(&mut query)`.
+/// Migration: Pass a [`PgDecisionQuery`] instead of a raw SQLx query;
+/// `PgDecisionQuery` owns its encoded parameters directly (replacing the former
+/// `PgNativeQuery::take_bound_arguments` step, while explicit argument
+/// extraction from a concrete native query uses
+/// `sqlx::Execute::take_arguments(&mut query)`). `within` now starts `maximum`
+/// on first poll rather than at construction, and `fetch_one` / `fetch_optional`
+/// return [`PgDecisionError::MultipleRows`] when more than one row is returned.
 ///
 /// ```no_run
 /// use batter_core::operation::OperationContext;
-/// use batter_sqlx::{PgDecisionRead, PgProfiledPool};
+/// use batter_sqlx::{PgDecisionQuery, PgDecisionRead, PgProfiledPool};
 /// use std::time::Duration;
 /// # async fn send_request() {}
 /// # async fn example(database: &PgProfiledPool, context: &OperationContext, id: i64)
@@ -210,11 +132,14 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///     PgDecisionRead::within(database, context, Duration::from_millis(500), "request.decide")?;
 /// let pending: bool = decision
 ///     .fetch_one(
-///         sqlx::query_scalar("SELECT state = 'pending' FROM requests WHERE id = $1").bind(id),
+///         PgDecisionQuery::scalar("SELECT state = 'pending' FROM requests WHERE id = $1")
+///             .bind(id),
 ///     )
 ///     .await?;
 /// if pending {
-///     // Nothing was awaited between the observed result and this point.
+///     // Nothing was awaited between the observed result and this point, though
+///     // another writer can still change `requests` after Sync; use `execute`
+///     // with a conditional `UPDATE` when the caller must claim exclusive ownership.
 ///     send_request().await;
 /// }
 /// # Ok(()) }
@@ -231,9 +156,9 @@ use std::{fmt, sync::Mutex, time::Duration};
 /// }
 /// ```
 ///
-/// The read takes a query value, never a closure over a session:
+/// The read takes a [`PgDecisionQuery`], never a closure over a session:
 ///
-/// ```compile_fail,E0277
+/// ```compile_fail,E0308
 /// async fn closure(decision: batter_sqlx::PgDecisionRead<'_>) {
 ///     let _ = decision
 ///         .fetch_one(async |_: &mut batter_sqlx::PgSession<'_>| 1_i64)
@@ -243,7 +168,7 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///
 /// nor a session handle:
 ///
-/// ```compile_fail,E0277
+/// ```compile_fail,E0308
 /// async fn session(
 ///     decision: batter_sqlx::PgDecisionRead<'_>,
 ///     session: &mut batter_sqlx::PgSession<'_>,
@@ -264,8 +189,12 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///
 /// ```compile_fail,E0382
 /// async fn twice(decision: batter_sqlx::PgDecisionRead<'_>) {
-///     let _ = decision.fetch_one(sqlx::query_scalar::<_, i64>("SELECT 1")).await;
-///     let _ = decision.execute(sqlx::query("SELECT 2")).await;
+///     let _ = decision
+///         .fetch_one(batter_sqlx::PgDecisionQuery::scalar::<i64>("SELECT 1"))
+///         .await;
+///     let _ = decision
+///         .execute(batter_sqlx::PgDecisionQuery::new("SELECT 2"))
+///         .await;
 /// }
 /// ```
 ///
@@ -279,65 +208,80 @@ use std::{fmt, sync::Mutex, time::Duration};
 #[must_use = "a decision read sends nothing until one consuming fetch method is awaited"]
 pub struct PgDecisionRead<'pool> {
     database: &'pool PgProfiledPool,
-    context: OperationContext,
+    parent: OperationContext,
+    maximum: Duration,
     operation: &'static str,
 }
 
 impl<'pool> PgDecisionRead<'pool> {
-    /// Select a profiled pool and a positive budget, clamped to the parent's
-    /// deadline, for one decision.
+    /// Select a profiled pool and validate a positive budget for one decision.
     ///
-    /// Acquisition and the statement share that absolute deadline and the
-    /// parent's cancellation, as with [`crate::PgQueryHandle::within`]. A zero
-    /// `maximum`, or one longer than a year, is a [`ConfigurationError`].
-    /// Construction and an unpolled fetch acquire nothing; the budget starts
-    /// now, so derive the read just before the decision it bounds.
+    /// A zero `maximum`, or one longer than a year, is rejected immediately
+    /// with [`ConfigurationError`]. Construction and an unpolled fetch acquire
+    /// nothing; the child deadline (`first_poll + maximum`, clamped to
+    /// `parent.deadline()`) begins when the consuming fetch or execute future
+    /// is first polled and is then fixed across acquisition and statement
+    /// execution.
+    ///
+    /// Migration: `maximum` now starts on the first poll of the consuming
+    /// decision future rather than eagerly when `within` is called.
     pub fn within(
         database: &'pool PgProfiledPool,
         parent: &OperationContext,
         maximum: Duration,
         operation: &'static str,
     ) -> Result<Self, ConfigurationError> {
+        let _ = parent.child(maximum)?;
         Ok(Self {
             database,
-            context: parent.child(maximum)?.into_context(),
+            parent: parent.clone(),
+            maximum,
             operation,
         })
     }
 
-    /// Return the first row after the full response succeeds. Zero rows yield
-    /// [`PgDecisionError::Statement`] carrying SQLx's `RowNotFound`. Additional
-    /// rows are discarded. Enforce uniqueness in SQL or the schema when the
-    /// decision requires it, including for writes with `RETURNING`.
+    /// Return the single decoded row after the full response succeeds.
     ///
-    /// Migration: For a final decision, replace `query.fetch_one_on(connection)` or
-    /// `query.fetch_one_with(executor)` with `decision.fetch_one(query)`.
-    pub async fn fetch_one<Q: PgNativeQuery>(self, query: Q) -> Result<Q::Output, PgDecisionError> {
-        let read: SendFuture<'_, _> = Box::pin(decide(self, query, FetchOne));
-        read.await
-    }
-
-    /// Return the first row after the full response succeeds, or `None` for zero
-    /// rows. Additional rows are discarded.
+    /// Zero rows yield [`PgDecisionError::Statement`] carrying SQLx's
+    /// `RowNotFound`. More than one row fails closed with
+    /// [`PgDecisionError::MultipleRows`] without running the row decoder.
     ///
-    /// Migration: For a final decision, replace `query.fetch_optional_on(connection)` or
-    /// `query.fetch_optional_with(executor)` with `decision.fetch_optional(query)`.
-    pub async fn fetch_optional<Q: PgNativeQuery>(
+    /// Migration: For a final decision, replace `query.fetch_one_on(connection)`,
+    /// `query.fetch_one_with(executor)`, or a `PgNativeQuery` argument with
+    /// `decision.fetch_one(query)` taking a [`PgDecisionQuery`], and handle
+    /// [`PgDecisionError::MultipleRows`] when a query is not unique.
+    pub async fn fetch_one<D: PgDecisionDecode>(
         self,
-        query: Q,
-    ) -> Result<Option<Q::Output>, PgDecisionError> {
-        let read: SendFuture<'_, _> = Box::pin(decide(self, query, FetchOptional));
+        query: PgDecisionQuery<D>,
+    ) -> Result<D::Output, PgDecisionError> {
+        let read: SendFuture<'_, _> = Box::pin(decide::<D, FetchOne>(self, query));
         read.await
     }
 
-    /// Buffer the raw rows through successful completion of the response, then
-    /// decode or map them in order. A database or transport error drops the
-    /// buffer before any mapper runs. Bound the result set in SQL to limit
-    /// memory for the buffered rows and the output vector. This batch selects
-    /// the first 100 pending IDs in ID order, or fewer if fewer match.
+    /// Return the single decoded row after the full response succeeds, or
+    /// `None` for zero rows. More than one row fails closed with
+    /// [`PgDecisionError::MultipleRows`] without running the row decoder.
     ///
-    /// Migration: For a final decision, replace `query.fetch_all_on(connection)` or
-    /// `query.fetch_all_with(executor)` with `decision.fetch_all(query)`.
+    /// Migration: For a final decision, replace `query.fetch_optional_on(connection)`,
+    /// `query.fetch_optional_with(executor)`, or a `PgNativeQuery` argument with
+    /// `decision.fetch_optional(query)` taking a [`PgDecisionQuery`], and handle
+    /// [`PgDecisionError::MultipleRows`] when a query can match >1 row.
+    pub async fn fetch_optional<D: PgDecisionDecode>(
+        self,
+        query: PgDecisionQuery<D>,
+    ) -> Result<Option<D::Output>, PgDecisionError> {
+        let read: SendFuture<'_, _> = Box::pin(decide::<D, FetchOptional>(self, query));
+        read.await
+    }
+
+    /// Buffer all raw rows through successful completion of the response,
+    /// retire the connection, and decode them in order. A database or transport
+    /// error drops the buffer before any decoder runs. Bound the result set in
+    /// SQL to limit memory.
+    ///
+    /// Migration: For a final decision, replace `query.fetch_all_on(connection)`,
+    /// `query.fetch_all_with(executor)`, or a `PgNativeQuery` argument with
+    /// `decision.fetch_all(query)` taking a [`PgDecisionQuery`].
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -348,30 +292,34 @@ impl<'pool> PgDecisionRead<'pool> {
     /// )?;
     /// let pending_batch: Vec<i64> = decision
     ///     .fetch_all(
-    ///         sqlx::query_scalar(
+    ///         batter_sqlx::PgDecisionQuery::scalar(
     ///             "SELECT id FROM requests WHERE batch = $1 AND state = 'pending' ORDER BY id LIMIT 100",
-    ///         ).bind(batch),
+    ///         )
+    ///         .bind(batch),
     ///     )
     ///     .await?;
     /// # Ok(pending_batch) }
     /// ```
-    pub async fn fetch_all<Q: PgNativeQuery>(
+    pub async fn fetch_all<D: PgDecisionDecode>(
         self,
-        query: Q,
-    ) -> Result<Vec<Q::Output>, PgDecisionError> {
-        let read: SendFuture<'_, _> = Box::pin(decide(self, query, FetchAll));
+        query: PgDecisionQuery<D>,
+    ) -> Result<Vec<D::Output>, PgDecisionError> {
+        let read: SendFuture<'_, _> = Box::pin(decide::<D, FetchAll>(self, query));
         read.await
     }
 
-    /// Execute and return affected-row information, discarding rows and
-    /// mappers as native `Executor::execute` does. A conditional write decided
-    /// by its row count commits in its own implicit transaction; after an
-    /// interruption at [`PgDecisionStage::Statement`] it may have committed.
-    /// The example predicates on the target row alone. If PostgreSQL waits
-    /// for another writer, it rechecks that row's state before updating it.
+    /// Execute an unmapped statement and return affected-row information after
+    /// `CommandComplete` and `ReadyForQuery`.
     ///
-    /// Migration: For a final decision, replace `query.execute_on(connection)` or
-    /// `query.execute_with(executor)` with `decision.execute(query)`.
+    /// A conditional write decided by its row count commits in its own implicit
+    /// transaction; after an interruption at [`PgDecisionStage::Statement`] it
+    /// may have committed. Queries carrying a row decoder (`scalar`, `column`,
+    /// `map`, `try_map`) are rejected at compile time instead of discarding
+    /// their decoder.
+    ///
+    /// Migration: For a final decision, replace `query.execute_on(connection)`,
+    /// `query.execute_with(executor)`, or a `PgNativeQuery` argument with
+    /// `decision.execute(query)` taking an unmapped [`PgDecisionQuery::new`].
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -382,19 +330,18 @@ impl<'pool> PgDecisionRead<'pool> {
     /// )?;
     /// let claimed = decision
     ///     .execute(
-    ///         sqlx::query("UPDATE requests SET state = 'sending' WHERE id = $1 AND state = 'pending'")
-    ///             .bind(id),
+    ///         batter_sqlx::PgDecisionQuery::new(
+    ///             "UPDATE requests SET state = 'sending' WHERE id = $1 AND state = 'pending'",
+    ///         )
+    ///         .bind(id),
     ///     )
     ///     .await?
     ///     .rows_affected()
     ///     == 1;
     /// # Ok(claimed) }
     /// ```
-    pub async fn execute<Q: PgNativeQuery>(
-        self,
-        query: Q,
-    ) -> Result<PgQueryResult, PgDecisionError> {
-        let read: SendFuture<'_, _> = Box::pin(decide(self, query, Execute));
+    pub async fn execute(self, query: PgDecisionQuery) -> Result<PgQueryResult, PgDecisionError> {
+        let read: SendFuture<'_, _> = Box::pin(decide::<(), Execute>(self, query));
         read.await
     }
 }
@@ -405,35 +352,33 @@ impl fmt::Debug for PgDecisionRead<'_> {
     }
 }
 
-// The one acquisition, statement and retirement path behind every fetch shape.
-async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
+async fn decide<D, M>(
     read: PgDecisionRead<'_>,
-    mut query: Q,
-    call: C,
-) -> Result<C::Output, PgDecisionError> {
+    query: PgDecisionQuery<D>,
+) -> Result<M::Output, PgDecisionError>
+where
+    D: PgDecisionDecode,
+    M: Mode<D>,
+{
     let PgDecisionRead {
         database,
-        context,
+        parent,
+        maximum,
         operation,
     } = read;
-    // The progress an interruption reports: Acquisition until SQLx receives
-    // the statement, then Statement. No other transition exists.
+    // Start the validated child allowance on first poll, clamped to parent.
+    let context = parent
+        .child(maximum)
+        .unwrap_or_else(|_| parent.child_until(parent.deadline()))
+        .into_context();
+    let (sql, arguments, decode) = query.into_parts();
     let reached = Mutex::new(PgDecisionStage::Acquisition);
     let progress = &reached;
     let boundary = context
         .run_resolved(
             operation,
             move |scope| async move {
-                // Without bind arguments SQLx would take the simple query
-                // protocol, which runs every command in the text.
-                let arguments = match Q::Driver::take_arguments(&mut query) {
-                    Ok(Some(arguments)) => arguments,
-                    Ok(None) => return Err(Stop::Failed(Native::ArgumentsTaken)),
-                    Err(error) => {
-                        let error = sqlx::Error::Encode(error);
-                        return Err(Stop::Failed(Native::Arguments(error)));
-                    }
-                };
+                let arguments = arguments.map_err(|e| Stop::Failed(Native::Arguments(e)))?;
                 phases::run(
                     &scope,
                     async {
@@ -445,20 +390,18 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
                         })
                     },
                     async move |mut lease: PgLease| {
-                        let mut completion = Completion::AwaitingCommand;
-                        let executor =
-                            Prepared::new(lease.connection_mut(), arguments, &mut completion)
-                                .ok_or(Native::StatementCacheDisabled)?;
+                        let prepared = Prepared::new(lease.connection_mut())
+                            .ok_or(Native::StatementCacheDisabled)?;
                         *progress.lock().expect("private decision stage") =
                             PgDecisionStage::Statement;
-                        let result = call.call(query, executor).await;
+                        let wire = M::run(prepared, sql, arguments).await;
                         drop(lease);
-                        result.map_err(|error| match completion {
-                            Completion::NoCommand => Native::NoCommand,
-                            Completion::AwaitingCommand | Completion::CommandComplete => {
-                                Native::Statement(error)
-                            }
-                        })
+                        let wire = wire.map_err(|failure| match failure {
+                            WireFailure::NoCommand => Native::NoCommand,
+                            WireFailure::MultipleRows => Native::MultipleRows,
+                            WireFailure::Sqlx(error) => Native::Statement(error),
+                        })?;
+                        M::decode(decode, wire).map_err(Native::Statement)
                     },
                 )
                 .await
@@ -476,7 +419,6 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
         )
         .await;
     boundary.map_err(|error| match error {
-        OperationError::Failed(Native::ArgumentsTaken) => PgDecisionError::ArgumentsTaken,
         OperationError::Failed(Native::Arguments(error)) => {
             PgDecisionError::Arguments(error.into())
         }
@@ -484,6 +426,7 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
             PgDecisionError::StatementCacheDisabled
         }
         OperationError::Failed(Native::NoCommand) => PgDecisionError::NoCommand,
+        OperationError::Failed(Native::MultipleRows) => PgDecisionError::MultipleRows,
         OperationError::Failed(Native::Acquisition(error)) => {
             PgDecisionError::Acquisition(error.into())
         }
@@ -497,19 +440,15 @@ async fn decide<Q: PgNativeQuery, C: NativeCall<Q>>(
     })
 }
 
-// A native outcome without a result: refused or unencodable before acquiring,
-// a response without a command, or a SQLx error.
 enum Native {
-    ArgumentsTaken,
     Arguments(sqlx::Error),
     Acquisition(sqlx::Error),
     NoCommand,
+    MultipleRows,
     StatementCacheDisabled,
     Statement(sqlx::Error),
 }
 
-// How the work stopped without a result. Interruptions the exact check finds
-// join the boundary's own before telemetry records the operation.
 enum Stop {
     Failed(Native),
     Interrupted(Interruption),

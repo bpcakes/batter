@@ -12,8 +12,9 @@
 
 use batter_core::operation::{OperationContext, OperationOwner};
 use batter_sqlx::{
-    PgDecisionRead, PgFailurePolicy, PgLease, PgProfiledPool, PgQueryHandle, PgScopeFailure,
-    PgScopeLoss, PgScopeRolledBack, PgSessionProfile, PgTransactionError,
+    PgDecisionDecode, PgDecisionQuery, PgDecisionRead, PgFailurePolicy, PgLease, PgProfiledPool,
+    PgQueryHandle, PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile,
+    PgTransactionError,
 };
 use std::{future::Future, time::Duration};
 
@@ -33,6 +34,20 @@ fn bounded(name: &str, future: impl Future + Send) {
 fn query() -> sqlx::query::QueryScalar<'static, sqlx::Postgres, i64, sqlx::postgres::PgArguments> {
     (1..=8).fold(
         sqlx::query_scalar("SELECT $1::bigint + $2 + $3 + $4 + $5 + $6 + $7 + $8"),
+        |query, value: i64| query.bind(value),
+    )
+}
+
+fn decision_scalar() -> PgDecisionQuery<impl PgDecisionDecode<Output = i64>> {
+    (1..=8).fold(
+        PgDecisionQuery::scalar("SELECT $1::bigint + $2 + $3 + $4 + $5 + $6 + $7 + $8"),
+        |query, value: i64| query.bind(value),
+    )
+}
+
+fn decision_execute() -> PgDecisionQuery {
+    (1..=8).fold(
+        PgDecisionQuery::new("SELECT $1::bigint + $2 + $3 + $4 + $5 + $6 + $7 + $8"),
         |query, value: i64| query.bind(value),
     )
 }
@@ -124,13 +139,22 @@ async fn lease_and_pooled_query_futures_hold_only_arguments_and_one_allocation()
     let read = || {
         PgDecisionRead::within(database, context, Duration::from_secs(1), "size.decide").unwrap()
     };
-    bounded("PgDecisionRead::fetch_one", read().fetch_one(query()));
+    bounded(
+        "PgDecisionRead::fetch_one",
+        read().fetch_one(decision_scalar()),
+    );
     bounded(
         "PgDecisionRead::fetch_optional",
-        read().fetch_optional(query()),
+        read().fetch_optional(decision_scalar()),
     );
-    bounded("PgDecisionRead::fetch_all", read().fetch_all(query()));
-    bounded("PgDecisionRead::execute", read().execute(query()));
+    bounded(
+        "PgDecisionRead::fetch_all",
+        read().fetch_all(decision_scalar()),
+    );
+    bounded(
+        "PgDecisionRead::execute",
+        read().execute(decision_execute()),
+    );
     assert_eq!(
         pool.size() + database.pool().size(),
         0,

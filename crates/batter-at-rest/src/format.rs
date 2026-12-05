@@ -10,7 +10,10 @@ pub(crate) const WRAPPED_DATA_KEY_BYTES: usize = SECRET_KEY_BYTES + TAG_BYTES;
 const MAX_WRAPPED_KEY_BYTES: usize =
     1 + MAX_KEY_ID_BYTES + 1 + NONCE_BYTES + 2 + WRAPPED_DATA_KEY_BYTES;
 const MAX_CANONICAL_ENVELOPE_BYTES: usize = 4 + 2 + DESCRIPTOR_BYTES + 2 + MAX_WRAPPED_KEY_BYTES;
-const _: () = assert!(MAX_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES);
+const _: () = assert!(
+    MAX_CANONICAL_ENVELOPE_BYTES <= MAX_ENVELOPE_BYTES,
+    "the largest canonical header must fit the envelope limit"
+);
 const ENVELOPE_MAGIC: &[u8; 4] = b"ATRE";
 const SEALED_MAGIC: &[u8; 4] = b"ATRS";
 
@@ -204,10 +207,9 @@ impl Envelope {
         }
         let mut decoder = Decoder::new(bytes);
         decoder.magic(ENVELOPE_MAGIC)?;
-        let descriptor_bytes = decoder.length_prefixed_u16()?;
-        let descriptor = ContentDescriptor::decode(descriptor_bytes)?;
-        let wrapped_bytes = decoder.length_prefixed_u16()?;
-        let wrapped_key = WrappedKey::decode_for(&descriptor, wrapped_bytes)?;
+        let descriptor = decoder.decode_length_prefixed_u16(ContentDescriptor::decode)?;
+        let wrapped_key = decoder
+            .decode_length_prefixed_u16(|bytes| WrappedKey::decode_for(&descriptor, bytes))?;
         decoder.finish()?;
         Ok(Self {
             descriptor,
@@ -224,7 +226,10 @@ impl Envelope {
         encoded.extend_from_slice(ENVELOPE_MAGIC);
         push_u16_length(&mut encoded, &descriptor);
         push_u16_length(&mut encoded, &wrapped_key);
-        debug_assert!(encoded.len() <= MAX_ENVELOPE_BYTES);
+        debug_assert!(
+            encoded.len() <= MAX_ENVELOPE_BYTES,
+            "encoded header exceeds the envelope limit"
+        );
         encoded
     }
 
@@ -417,7 +422,7 @@ impl<'a> BorrowedSealedPayload<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
         let mut decoder = Decoder::new(bytes);
         decoder.magic(SEALED_MAGIC)?;
-        let envelope = Envelope::decode(decoder.length_prefixed_u16()?)?;
+        let envelope = decoder.decode_length_prefixed_u16(Envelope::decode)?;
         let body_length = usize::try_from(decoder.u32()?).map_err(|_| Error::MalformedEncoding)?;
         validate_body_length(body_length)?;
         let ciphertext = decoder.take(body_length)?;
@@ -563,9 +568,16 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    fn length_prefixed_u16(&mut self) -> Result<&'a [u8], Error> {
+    fn decode_length_prefixed_u16<T>(
+        &mut self,
+        decode: impl FnOnce(&'a [u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let length = usize::from(self.u16()?);
-        self.take(length)
+        let bytes = self.take(length)?;
+        decode(bytes).map_err(|error| match error {
+            Error::TrailingData => Error::MalformedEncoding,
+            other => other,
+        })
     }
 
     fn finish(self) -> Result<(), Error> {
