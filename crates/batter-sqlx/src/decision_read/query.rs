@@ -12,10 +12,6 @@ pub(super) mod private {
 
     pub trait Sealed<O> {
         fn decode_row(&mut self, row: PgRow) -> Result<O, sqlx::Error>;
-
-        fn decode_rows(&mut self, rows: Vec<PgRow>) -> Result<Vec<O>, sqlx::Error> {
-            rows.into_iter().map(|row| self.decode_row(row)).collect()
-        }
     }
 
     pub trait Bindable {}
@@ -26,8 +22,7 @@ pub(super) mod private {
 ///
 /// Implemented for `()`, [`PgDecisionScalar`], [`PgDecisionColumn`],
 /// [`PgDecisionMap`], and [`PgDecisionTryMap`]. Compile-time-checked queries
-/// ([`super::PgCheckedExecute`], [`super::PgCheckedScalar`],
-/// [`super::PgCheckedRow`]) intentionally omit this trait so unchecked
+/// ([`super::PgCheckedExecute`] and [`super::PgCheckedScalar`]) intentionally omit this trait so unchecked
 /// parameters cannot be appended after macro checking.
 ///
 /// ```no_run
@@ -52,12 +47,12 @@ pub trait PgDecisionBindable: private::Bindable {}
 ///
 /// Implemented for `()` (returning the raw [`PgRow`]), [`PgDecisionScalar`],
 /// [`PgDecisionColumn`], [`PgDecisionMap`], [`PgDecisionTryMap`],
-/// [`super::PgCheckedScalar`], and [`super::PgCheckedRow`].
+/// and [`super::PgCheckedScalar`].
 ///
 /// Migration: [`PgDecisionQuery::try_map`] now returns
 /// `PgDecisionQuery<PgDecisionTryMap<F, O>>` instead of `PgDecisionQuery<F>`
 /// (matching [`PgDecisionMap`]), and compile-time-checked queries return
-/// [`super::PgCheckedScalar`] or [`super::PgCheckedRow`].
+/// [`super::PgCheckedScalar`].
 ///
 /// ```compile_fail,E0277
 /// struct Forged;
@@ -221,9 +216,9 @@ impl PgDecisionBindable for () {}
 /// Migration: `PgDecisionRead` no longer accepts `PgNativeQuery` (`sqlx::query`,
 /// `sqlx::query_scalar`, `sqlx::query!`, `sqlx::query_as!`, `sqlx::query_scalar!`).
 /// For compile-time-checked statements over SQLx offline `.sqlx/` metadata or a
-/// live PostgreSQL database, use [`crate::decision_query_execute!`],
-/// [`crate::decision_query_scalar!`], or [`crate::decision_query_as!`]. For
-/// runtime-built text statements, use [`Self::new`], [`Self::scalar`],
+/// live PostgreSQL database, use [`crate::decision_query_execute!`]
+/// or [`crate::decision_query_scalar!`]. For runtime-built text statements,
+/// use [`Self::new`], [`Self::scalar`],
 /// [`Self::column`], [`Self::try_map`], or [`Self::map`].
 ///
 /// Native SQLx queries are rejected on `PgDecisionRead`:
@@ -363,8 +358,23 @@ impl PgDecisionQuery<()> {
 
     /// Decode each acknowledged row with a fallible mapper.
     ///
-    /// Prefer [`try_get_unique`] inside multi-column mappers so column
-    /// reordering or duplicate aliases fail closed.
+    /// Use [`try_get_unique`] with each database column's exact name. It
+    /// resolves reordered columns and verifies uniqueness and SQL type even for
+    /// a NULL value.
+    ///
+    /// Migration: replace the preview `decision_query_as!` and `PgCheckedRow`
+    /// with `PgDecisionQuery::new(sql).try_map(...)` for multi-column decisions.
+    /// The mapper checks the deployed row at runtime.
+    ///
+    /// ```
+    /// use batter_sqlx::{PgDecisionQuery, try_get_unique};
+    /// struct Decision { allowed: bool, reason: Option<String> }
+    /// let query = PgDecisionQuery::new("SELECT allowed, reason FROM decision_view")
+    ///     .try_map(|row| Ok(Decision {
+    ///         allowed: try_get_unique(&row, "allowed")?,
+    ///         reason: try_get_unique(&row, "reason")?,
+    ///     }));
+    /// ```
     ///
     /// Migration: now returns `PgDecisionQuery<PgDecisionTryMap<F, O>>`
     /// instead of `PgDecisionQuery<F>`.
@@ -405,8 +415,7 @@ impl<D: PgDecisionBindable> PgDecisionQuery<D> {
     ///
     /// Available only on runtime-built text queries ([`PgDecisionBindable`]);
     /// compile-time-checked queries constructed via
-    /// [`crate::decision_query_execute!`], [`crate::decision_query_scalar!`],
-    /// or [`crate::decision_query_as!`] fix their parameters at macro
+    /// [`crate::decision_query_execute!`] or [`crate::decision_query_scalar!`] fix their parameters at macro
     /// expansion time so unchecked parameters cannot be appended afterward.
     ///
     /// Migration: `PgDecisionQuery::bind` now requires `D: PgDecisionBindable`

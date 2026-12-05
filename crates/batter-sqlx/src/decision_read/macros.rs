@@ -2,7 +2,7 @@
 //!
 //! Each macro delegates SQL, parameter, and output checking to SQLx's native
 //! compile-time macros (`sqlx::query!`, `sqlx::query_scalar!`,
-//! `sqlx::query_as!`, and their `_file` counterparts) inside uncalled witness
+//! and their `_file` counterparts) inside uncalled witness
 //! closures, then builds a genuine [`crate::PgDecisionQuery`] whose parameters
 //! are encoded strictly through [`crate::PgDecisionBind`].
 
@@ -19,6 +19,14 @@ mod expand;
 /// metadata when `SQLX_OFFLINE=true` (or `DATABASE_URL` is unset), against a
 /// live PostgreSQL database when online, and participates natively in
 /// `cargo sqlx prepare` and `cargo sqlx prepare --check`.
+///
+/// For incremental offline builds on stable Rust, add the following line to
+/// the consuming package's `build.rs` main function (use the actual metadata directory if it
+/// lives at the workspace root or under `SQLX_OFFLINE_DIR`).
+///
+/// ```no_run
+/// println!("cargo::rerun-if-changed=.sqlx");
+/// ```
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed
@@ -80,7 +88,6 @@ macro_rules! decision_query_execute {
         $crate::__decision_query_expand!(
             @start
             mode = execute,
-            out = [],
             src = [file ($path)],
             rest = [],
         )
@@ -89,7 +96,6 @@ macro_rules! decision_query_execute {
         $crate::__decision_query_expand!(
             @start
             mode = execute,
-            out = [],
             src = [file ($path)],
             rest = [$($arg),+],
         )
@@ -98,7 +104,6 @@ macro_rules! decision_query_execute {
         $crate::__decision_query_expand!(
             @start
             mode = execute,
-            out = [],
             src = [inline ($sql $(+ $more)*)],
             rest = [],
         )
@@ -107,7 +112,6 @@ macro_rules! decision_query_execute {
         $crate::__decision_query_expand!(
             @start
             mode = execute,
-            out = [],
             src = [inline ($sql $(+ $more)*)],
             rest = [$($arg),+],
         )
@@ -123,7 +127,9 @@ macro_rules! decision_query_execute {
 /// runs against committed `.sqlx/` offline metadata when `SQLX_OFFLINE=true`
 /// (or `DATABASE_URL` is unset), against a live PostgreSQL database when
 /// online, and participates natively in `cargo sqlx prepare` and
-/// `cargo sqlx prepare --check`.
+/// `cargo sqlx prepare --check`. For incremental offline builds, track the
+/// metadata directory in the consumer's `build.rs` as shown in
+/// [`crate::decision_query_execute!`].
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed
@@ -193,7 +199,6 @@ macro_rules! decision_query_scalar {
         $crate::__decision_query_expand!(
             @start
             mode = scalar,
-            out = [],
             src = [file ($path)],
             rest = [],
         )
@@ -202,7 +207,6 @@ macro_rules! decision_query_scalar {
         $crate::__decision_query_expand!(
             @start
             mode = scalar,
-            out = [],
             src = [file ($path)],
             rest = [$($arg),+],
         )
@@ -211,7 +215,6 @@ macro_rules! decision_query_scalar {
         $crate::__decision_query_expand!(
             @start
             mode = scalar,
-            out = [],
             src = [inline ($sql $(+ $more)*)],
             rest = [],
         )
@@ -220,183 +223,6 @@ macro_rules! decision_query_scalar {
         $crate::__decision_query_expand!(
             @start
             mode = scalar,
-            out = [],
-            src = [inline ($sql $(+ $more)*)],
-            rest = [$($arg),+],
-        )
-    };
-}
-
-/// Build a compile-time-checked multi-column [`crate::PgDecisionQuery`] mapping
-/// each row into an explicit struct without requiring `#[derive(sqlx::FromRow)]`.
-///
-/// Requires `sqlx` with its `macros` feature (plus any optional SQLx type
-/// features such as `json` used by the statement) in the **calling** crate;
-/// `batter-sqlx` keeps `macros`, `offline`, and `json` disabled. Verification
-/// runs against committed `.sqlx/` offline metadata when `SQLX_OFFLINE=true`
-/// (or `DATABASE_URL` is unset), against a live PostgreSQL database when
-/// online, and participates natively in `cargo sqlx prepare` and
-/// `cargo sqlx prepare --check`.
-///
-/// Pass `OutStruct { field1, field2, ... }` followed by an inline string
-/// literal (or `+`-concatenated literals) or `file = "relative/path.sql"`,
-/// then the exact bind expressions in `$1, $2, ...` order. Compile-time checks
-/// verify exact parameter count and types, exact column-to-field set equality
-/// (no extra columns or missing fields), and exact Rust field types without
-/// implicit `.into()` widening (for custom output types, name the concrete
-/// type in the SQL column override, such as `AS "status!: MyStatus"`, rather
-/// than the wildcard `AS "status!: _"`). Because SQLx's `query!` /
-/// `query_file!` record witness derives [`std::fmt::Debug`] on its anonymous
-/// record type, every field type must implement [`std::fmt::Debug`] (implement
-/// a redacted `Debug` for sensitive domain types). Every argument is evaluated
-/// once, left to right, immediately encoded via [`crate::PgDecisionBind`] with
-/// its temporaries and source borrows released before subsequent arguments
-/// evaluate. Cast shared Rust parameter types explicitly in operators and
-/// routine calls, e.g. `account <> $1::citext` for case-insensitive inequality
-/// and `$1::json` for legacy JSON. See [parameter types](crate::decision_query_execute!).
-///
-/// At runtime, [`crate::PgCheckedRow`] enforces exact column count, unique
-/// column matching (allowing SQLx's `!`, `?`, and valid `: Type` override
-/// suffixes and `r#` raw identifiers while rejecting malformed suffixes), and
-/// `Type::compatible` even on `NULL`, while rejecting `.bind(...)` and
-/// `execute` at compile time.
-///
-/// ```no_run
-/// struct DecisionRow {
-///     value: i64,
-/// }
-///
-/// # async fn example(read: batter_sqlx::PgDecisionRead<'_>, id: i64)
-/// # -> Result<DecisionRow, batter_sqlx::PgDecisionError> {
-/// let query = batter_sqlx::decision_query_as!(
-///     DecisionRow { value },
-///     r#"SELECT $1::bigint AS "value!""#,
-///     id,
-/// );
-/// read.fetch_one(query).await
-/// # }
-/// ```
-///
-/// A field type mismatch fails at compile time (including widening like `i32`
-/// into `i64`):
-///
-/// ```compile_fail,E0308
-/// struct WrongType {
-///     value: String,
-/// }
-/// let _ = batter_sqlx::decision_query_as!(
-///     WrongType { value },
-///     r#"SELECT 42::bigint AS "value!""#,
-/// );
-/// ```
-///
-/// A zero-column statement is rejected at compile time:
-///
-/// ```compile_fail,E0308
-/// struct Unused {
-///     value: i64,
-/// }
-/// let _ = batter_sqlx::decision_query_as!(
-///     Unused { value },
-///     "DO $$ BEGIN NULL; END $$",
-/// );
-/// ```
-///
-/// Appending `.bind(...)` or passing to `execute` is rejected at compile time:
-///
-/// ```compile_fail,E0599
-/// struct DecisionRow {
-///     value: i64,
-/// }
-/// let _ = batter_sqlx::decision_query_as!(
-///     DecisionRow { value },
-///     r#"SELECT 42::bigint AS "value!""#,
-/// )
-/// .bind(1_i64);
-/// ```
-///
-/// ```compile_fail,E0277
-/// struct DecisionRow {
-///     value: i64,
-/// }
-/// async fn cannot_execute(read: batter_sqlx::PgDecisionRead<'_>) {
-///     let query = batter_sqlx::decision_query_as!(
-///         DecisionRow { value },
-///         r#"SELECT 42::bigint AS "value!""#,
-///     );
-///     let _ = read.execute(query).await;
-/// }
-/// ```
-#[macro_export]
-macro_rules! decision_query_as {
-    (:: $($seg:ident)::+ { $($field:ident),+ $(,)? }, file = $path:literal $(,)?) => {
-        $crate::__decision_query_expand!(
-            @start
-            mode = row,
-            out = [[::] [$($seg)::+] { $($field),+ }],
-            src = [file ($path)],
-            rest = [],
-        )
-    };
-    (:: $($seg:ident)::+ { $($field:ident),+ $(,)? }, file = $path:literal, $($arg:expr),+ $(,)?) => {
-        $crate::__decision_query_expand!(
-            @start
-            mode = row,
-            out = [[::] [$($seg)::+] { $($field),+ }],
-            src = [file ($path)],
-            rest = [$($arg),+],
-        )
-    };
-    (:: $($seg:ident)::+ { $($field:ident),+ $(,)? }, $sql:literal $(+ $more:literal)* $(,)?) => {
-        $crate::__decision_query_expand!(
-            @start
-            mode = row,
-            out = [[::] [$($seg)::+] { $($field),+ }],
-            src = [inline ($sql $(+ $more)*)],
-            rest = [],
-        )
-    };
-    (:: $($seg:ident)::+ { $($field:ident),+ $(,)? }, $sql:literal $(+ $more:literal)*, $($arg:expr),+ $(,)?) => {
-        $crate::__decision_query_expand!(
-            @start
-            mode = row,
-            out = [[::] [$($seg)::+] { $($field),+ }],
-            src = [inline ($sql $(+ $more)*)],
-            rest = [$($arg),+],
-        )
-    };
-    ($($seg:ident)::+ { $($field:ident),+ $(,)? }, file = $path:literal $(,)?) => {
-        $crate::__decision_query_expand!(
-            @start
-            mode = row,
-            out = [[] [$($seg)::+] { $($field),+ }],
-            src = [file ($path)],
-            rest = [],
-        )
-    };
-    ($($seg:ident)::+ { $($field:ident),+ $(,)? }, file = $path:literal, $($arg:expr),+ $(,)?) => {
-        $crate::__decision_query_expand!(
-            @start
-            mode = row,
-            out = [[] [$($seg)::+] { $($field),+ }],
-            src = [file ($path)],
-            rest = [$($arg),+],
-        )
-    };
-    ($($seg:ident)::+ { $($field:ident),+ $(,)? }, $sql:literal $(+ $more:literal)* $(,)?) => {
-        $crate::__decision_query_expand!(
-            @start
-            mode = row,
-            out = [[] [$($seg)::+] { $($field),+ }],
-            src = [inline ($sql $(+ $more)*)],
-            rest = [],
-        )
-    };
-    ($($seg:ident)::+ { $($field:ident),+ $(,)? }, $sql:literal $(+ $more:literal)*, $($arg:expr),+ $(,)?) => {
-        $crate::__decision_query_expand!(
-            @start
-            mode = row,
-            out = [[] [$($seg)::+] { $($field),+ }],
             src = [inline ($sql $(+ $more)*)],
             rest = [$($arg),+],
         )

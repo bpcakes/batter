@@ -31,6 +31,7 @@ TARGETS = {
         "decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_stale_rows",
         "decision_read_rechecks_target_rows_at_read_committed",
         "decision_read_requires_one_matching_field_for_a_named_decision",
+        "mapped_decision_checks_the_requested_field_type_and_exact_database_label",
         "decision_read_refuses_two_commands_and_runs_neither",
         "decision_read_reports_a_text_without_a_command",
         "decision_read_runs_custom_result_types_on_new_connections",

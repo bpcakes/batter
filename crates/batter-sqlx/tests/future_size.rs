@@ -12,10 +12,10 @@
 
 use batter_core::operation::{OperationContext, OperationOwner};
 use batter_sqlx::{
-    PgCheckedExecute, PgCheckedRow, PgCheckedScalar, PgDecisionDecode, PgDecisionQuery,
-    PgDecisionRead, PgFailurePolicy, PgLease, PgProfiledPool, PgQueryHandle, PgScopeFailure,
-    PgScopeLoss, PgScopeRolledBack, PgSessionProfile, PgTransactionError, decision_query_as,
-    decision_query_execute, decision_query_scalar,
+    PgCheckedExecute, PgCheckedScalar, PgDecisionDecode, PgDecisionQuery, PgDecisionRead,
+    PgFailurePolicy, PgLease, PgProfiledPool, PgQueryHandle, PgScopeFailure, PgScopeLoss,
+    PgScopeRolledBack, PgSessionProfile, PgTransactionError, decision_query_execute,
+    decision_query_scalar,
 };
 use std::{future::Future, time::Duration};
 
@@ -53,24 +53,8 @@ fn decision_execute() -> PgDecisionQuery {
     )
 }
 
-#[allow(
-    dead_code,
-    reason = "only exercises future size for checked row decoding"
-)]
-struct CheckedValueRow {
-    value: i64,
-}
-
 fn checked_decision_scalar() -> PgDecisionQuery<PgCheckedScalar<i64>> {
     decision_query_scalar!(r#"SELECT $1::bigint AS "value!""#, 1_i64)
-}
-
-fn checked_decision_row() -> PgDecisionQuery<PgCheckedRow<CheckedValueRow>> {
-    decision_query_as!(
-        CheckedValueRow { value },
-        r#"SELECT $1::bigint AS "value!""#,
-        1_i64
-    )
 }
 
 fn checked_decision_execute() -> PgDecisionQuery<PgCheckedExecute> {
@@ -185,12 +169,12 @@ async fn lease_and_pooled_query_futures_hold_only_arguments_and_one_allocation()
         read().fetch_one(checked_decision_scalar()),
     );
     bounded(
-        "PgDecisionRead::fetch_optional (checked row)",
-        read().fetch_optional(checked_decision_row()),
+        "PgDecisionRead::fetch_optional (checked scalar)",
+        read().fetch_optional(checked_decision_scalar()),
     );
     bounded(
-        "PgDecisionRead::fetch_all (checked row)",
-        read().fetch_all(checked_decision_row()),
+        "PgDecisionRead::fetch_all (checked scalar)",
+        read().fetch_all(checked_decision_scalar()),
     );
     bounded(
         "PgDecisionRead::execute (checked execute)",

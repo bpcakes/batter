@@ -59,9 +59,6 @@ pub enum Script {
     /// Succeed at Bind (`BindComplete`), then fail Execute with a stale-plan
     /// error (`0A000` or `26000`).
     StalePlanExecute(StalePlan),
-    /// Answer the decision with a scripted multi-column row shape to test
-    /// runtime schema-drift guards on checked row decoders.
-    RowShape(RowShape),
     /// Answer every decision execution with SQLSTATE 22012 and [`MARKER`].
     Error,
     /// Answer the startup message with SQLSTATE 28P01.
@@ -84,22 +81,6 @@ pub enum StaleBindFailures {
 pub enum StalePlan {
     ChangedResultType,
     MissingStatement,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowShape {
-    MultiValid,
-    CommentOverride,
-    ExtraColumn,
-    MissingColumn,
-    AmbiguousColumn,
-    MalformedSuffix,
-    EmptyTypeOverride,
-    InvalidTypeOverride,
-    SpaceBeforeColon,
-    KeywordTypeOverride,
-    WrongType,
-    NullWrongType,
 }
 
 /// Message text the `Error` and `RejectLogin` scripts send; diagnostics must omit it.

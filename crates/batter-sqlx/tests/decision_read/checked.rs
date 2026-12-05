@@ -1,33 +1,17 @@
-//! Protocol and runtime-guard tests for compile-time-checked decision query
-//! macros (`decision_query_execute!`, `decision_query_scalar!`,
-//! `decision_query_as!`).
+//! Checked scalar and execute protocol tests.
 use super::{End, OperationOwner, Peer, PgDecisionError, PgProfiledPool, Script, read};
 use crate::{
     encode,
     frontend::{Argument, Format},
-    peer::{RowShape, assert_exact_decision_transcript, baseline_acquisition},
+    peer::{assert_exact_decision_transcript, baseline_acquisition},
 };
 use batter_sqlx::{
-    PgCheckedExecute, PgCheckedRow, PgCheckedScalar, PgDecisionQuery, decision_query_as,
-    decision_query_execute, decision_query_scalar,
+    PgCheckedExecute, PgCheckedScalar, PgDecisionQuery, decision_query_execute,
+    decision_query_scalar,
 };
 use std::{cell::Cell, time::Duration};
 
 pub(super) const BUDGET: Duration = Duration::from_secs(20);
-
-mod nested {
-    #[derive(Debug, Eq, PartialEq)]
-    pub struct QualifiedRow {
-        pub value: i64,
-    }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct MultiRow {
-    value: i64,
-    note: Option<String>,
-    r#type: String,
-}
 
 pub(super) async fn assert_checked_wire(
     peer: &Peer,
@@ -240,30 +224,20 @@ async fn checked_macros_preserve_multiple_rows_and_no_command_guards() {
         .unwrap_err();
     assert!(matches!(scalar_err, PgDecisionError::MultipleRows));
 
-    let row_err = read(&database, context)
-        .fetch_optional(decision_query_as!(
-            self::nested::QualifiedRow { value },
+    let optional_err = read(&database, context)
+        .fetch_optional(decision_query_scalar!(
             file = "tests/decision_read/checked_scalar.sql",
             1_i64,
         ))
         .await
         .unwrap_err();
-    assert!(matches!(row_err, PgDecisionError::MultipleRows));
+    assert!(matches!(optional_err, PgDecisionError::MultipleRows));
 
     let all = read(&database, context)
-        .fetch_all(decision_query_as!(
-            self::nested::QualifiedRow { value },
-            r#"SELECT 42::bigint AS "value!""#,
-        ))
+        .fetch_all(decision_query_scalar!(r#"SELECT 42::bigint AS "value!""#,))
         .await
         .unwrap();
-    assert_eq!(
-        all,
-        [
-            nested::QualifiedRow { value: 10 },
-            nested::QualifiedRow { value: 20 }
-        ]
-    );
+    assert_eq!(all, [10, 20]);
     database.pool().close().await;
 
     let empty = Peer::start(Script::Empty).await;
@@ -275,105 +249,4 @@ async fn checked_macros_preserve_multiple_rows_and_no_command_guards() {
     assert!(matches!(no_cmd, PgDecisionError::NoCommand));
     assert_checked_wire(&empty, &database, 0, "DO $$ BEGIN NULL; END $$", &[], &[]).await;
     database.pool().close().await;
-}
-
-#[tokio::test]
-async fn checked_row_decodes_override_and_raw_ident_columns_and_rejects_runtime_drift() {
-    let multi_query = || -> PgDecisionQuery<PgCheckedRow<MultiRow>> {
-        let local_note = String::from("ok");
-        decision_query_as!(
-            MultiRow {
-                r#type,
-                value,
-                note,
-            },
-            r#"SELECT $1::bigint AS "value!", $2::text AS "note", $3::text AS "type!""#,
-            42_i64,
-            local_note.as_str(),
-            format!("send-{}", 1).as_str(),
-        )
-    };
-
-    let peer = Peer::start(Script::RowShape(RowShape::MultiValid)).await;
-    let database = peer.database();
-    let owner = OperationOwner::new(BUDGET).unwrap();
-    let row = read(&database, owner.context())
-        .fetch_one(multi_query())
-        .await
-        .unwrap();
-    assert_eq!(
-        row,
-        MultiRow {
-            value: 42,
-            note: None,
-            r#type: "send".into(),
-        }
-    );
-    assert_checked_wire(
-        &peer,
-        &database,
-        0,
-        r#"SELECT $1::bigint AS "value!", $2::text AS "note", $3::text AS "type!""#,
-        &[encode::INT8, encode::TEXT, encode::TEXT],
-        &[
-            Some(&42_i64.to_be_bytes()[..]),
-            Some(b"ok"),
-            Some(b"send-1"),
-        ],
-    )
-    .await;
-    database.pool().close().await;
-
-    let comment_peer = Peer::start(Script::RowShape(RowShape::CommentOverride)).await;
-    let comment_db = comment_peer.database();
-    let comment_row = read(&comment_db, owner.context())
-        .fetch_one(multi_query())
-        .await
-        .unwrap();
-    assert_eq!(
-        comment_row,
-        MultiRow {
-            value: 42,
-            note: None,
-            r#type: "send".into(),
-        }
-    );
-    comment_db.pool().close().await;
-
-    for (shape, expected_not_found) in [
-        (RowShape::ExtraColumn, None),
-        (RowShape::MissingColumn, Some("type")),
-        (RowShape::AmbiguousColumn, None),
-        (RowShape::MalformedSuffix, Some("value")),
-        (RowShape::EmptyTypeOverride, Some("value")),
-        (RowShape::InvalidTypeOverride, Some("value")),
-        (RowShape::SpaceBeforeColon, Some("value")),
-        (RowShape::KeywordTypeOverride, Some("value")),
-        (RowShape::WrongType, None),
-        (RowShape::NullWrongType, None),
-    ] {
-        let peer = Peer::start(Script::RowShape(shape)).await;
-        let database = peer.database();
-        let error = read(&database, owner.context())
-            .fetch_one(multi_query())
-            .await
-            .unwrap_err();
-        let PgDecisionError::Statement(failure) = error else {
-            panic!("expected Statement error for {shape:?}, got {error:?}");
-        };
-        match expected_not_found {
-            Some(column) => assert!(
-                matches!(failure.native(), sqlx::Error::ColumnNotFound(name) if name == column),
-                "expected ColumnNotFound({column}) for {shape:?}, got {:?}",
-                failure.native()
-            ),
-            None => assert!(
-                matches!(failure.native(), sqlx::Error::ColumnDecode { .. }),
-                "expected ColumnDecode for {shape:?}, got {:?}",
-                failure.native()
-            ),
-        }
-        assert_eq!(database.pool().size(), 0, "retired after {shape:?}");
-        database.pool().close().await;
-    }
 }

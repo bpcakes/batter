@@ -274,7 +274,7 @@ impl<D: PgDecisionDecode> Mode<D> for FetchAll {
     }
 
     fn decode(mut decode: D, wire: Vec<PgRow>) -> Result<Vec<D::Output>, sqlx::Error> {
-        decode.decode_rows(wire)
+        wire.into_iter().map(|row| decode.decode_row(row)).collect()
     }
 }
 

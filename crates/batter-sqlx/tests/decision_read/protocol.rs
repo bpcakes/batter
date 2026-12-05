@@ -10,7 +10,7 @@ use crate::encode::{
     message, parameter_description, row, verification_row,
 };
 use crate::frontend::{Target, Wire};
-use crate::peer::{RowShape, Script, StaleBindFailures, StalePlan};
+use crate::peer::{Script, StaleBindFailures, StalePlan};
 use std::collections::HashMap;
 
 /// Login and effective role of the profile every peer session satisfies: one
@@ -335,10 +335,6 @@ impl Conversation {
                 Script::CommandDone => message(out, b'C', b"DO\0"),
                 Script::Empty => message(out, b'I', &[]), // EmptyQueryResponse
                 Script::TruncatedDescribe => row(out, 1),
-                Script::RowShape(shape) => {
-                    row_shape_data(out, shape);
-                    message(out, b'C', b"SELECT 1\0");
-                }
                 Script::StalePlanBind(..) => self.fail(out, "34000"), // decision portal never bound
                 Script::StalePlanExecute(reason) => {
                     match reason {
@@ -421,80 +417,8 @@ fn columns(kind: Kind, script: Script) -> &'static [(&'static str, u32, i16)] {
         Kind::Decision if matches!(script, Script::Empty | Script::CommandDone) => &[],
         Kind::Decision => match script {
             Script::VoidRow => &[("pg_notify", VOID, 4)],
-            Script::RowShape(RowShape::MultiValid) => {
-                &[("value!", INT8, 8), ("note", TEXT, -1), ("type!", TEXT, -1)]
-            }
-            Script::RowShape(RowShape::CommentOverride) => &[
-                ("value!: /*units*/ i64", INT8, 8),
-                ("note", TEXT, -1),
-                ("type!", TEXT, -1),
-            ],
-            Script::RowShape(RowShape::ExtraColumn) => &[
-                ("value!", INT8, 8),
-                ("note", TEXT, -1),
-                ("type!", TEXT, -1),
-                ("extra", INT8, 8),
-            ],
-            Script::RowShape(RowShape::MissingColumn) => {
-                &[("value!", INT8, 8), ("note", TEXT, -1), ("kind!", TEXT, -1)]
-            }
-            Script::RowShape(RowShape::AmbiguousColumn) => &[
-                ("value!", INT8, 8),
-                ("value?", INT8, 8),
-                ("type!", TEXT, -1),
-            ],
-            Script::RowShape(RowShape::MalformedSuffix) => &[
-                ("value!extra", INT8, 8),
-                ("note", TEXT, -1),
-                ("type!", TEXT, -1),
-            ],
-            Script::RowShape(RowShape::EmptyTypeOverride) => {
-                &[("value:", INT8, 8), ("note", TEXT, -1), ("type!", TEXT, -1)]
-            }
-            Script::RowShape(RowShape::InvalidTypeOverride) => &[
-                ("value!: !!!", INT8, 8),
-                ("note", TEXT, -1),
-                ("type!", TEXT, -1),
-            ],
-            Script::RowShape(RowShape::SpaceBeforeColon) => &[
-                ("value : i64", INT8, 8),
-                ("note", TEXT, -1),
-                ("type!", TEXT, -1),
-            ],
-            Script::RowShape(RowShape::KeywordTypeOverride) => &[
-                ("value!: fn", INT8, 8),
-                ("note", TEXT, -1),
-                ("type!", TEXT, -1),
-            ],
-            Script::RowShape(RowShape::WrongType) => &[
-                ("value!", TEXT, -1),
-                ("note", TEXT, -1),
-                ("type!", TEXT, -1),
-            ],
-            Script::RowShape(RowShape::NullWrongType) => {
-                &[("value!", INT8, 8), ("note", INT8, 8), ("type!", TEXT, -1)]
-            }
             _ => &[("value", INT8, 8)],
         },
-    }
-}
-
-fn row_shape_data(out: &mut Vec<u8>, shape: RowShape) {
-    let int8 = |v: i64| Some(v.to_be_bytes().to_vec());
-    let text = |v: &str| Some(v.as_bytes().to_vec());
-    match shape {
-        RowShape::MultiValid
-        | RowShape::CommentOverride
-        | RowShape::MissingColumn
-        | RowShape::MalformedSuffix
-        | RowShape::EmptyTypeOverride
-        | RowShape::InvalidTypeOverride
-        | RowShape::SpaceBeforeColon
-        | RowShape::KeywordTypeOverride
-        | RowShape::NullWrongType => data_row(out, &[int8(42), None, text("send")]),
-        RowShape::ExtraColumn => data_row(out, &[int8(42), None, text("send"), int8(9)]),
-        RowShape::AmbiguousColumn => data_row(out, &[int8(42), int8(7), text("send")]),
-        RowShape::WrongType => data_row(out, &[text("not-an-int"), None, text("send")]),
     }
 }
 

@@ -8,8 +8,8 @@ use super::{
 };
 use batter_core::operation::OperationOwner;
 use batter_sqlx::{
-    PgDecisionError, PgDecisionQuery, PgDecisionRead, PgProfiledPool, decision_query_as,
-    decision_query_execute, decision_query_scalar,
+    PgDecisionError, PgDecisionQuery, PgDecisionRead, PgProfiledPool, decision_query_execute,
+    decision_query_scalar,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -173,13 +173,6 @@ async fn decision_read_binds_builtin_oids_and_fails_closed_on_multiple_rows() ->
     .await
 }
 
-#[derive(Debug, Eq, PartialEq)]
-struct CheckedDecisionRow {
-    value: i64,
-    note: Option<String>,
-    r#type: String,
-}
-
 async fn verify_checked_execute_and_cardinality(
     database: &PgProfiledPool,
     owner: &OperationOwner,
@@ -281,7 +274,7 @@ async fn decision_read_checked_macros_run_live_and_preserve_retirement_and_cardi
             PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.scalar")?;
         let (scalar, executed) = statements(read.fetch_one(decision_query_scalar!(
             r#"SELECT $1::bigint AS "value!""#,
-            42_i64,
+            42,
         )))
         .await;
         require!(scalar? == 42, "checked scalar returned exact value")?;
@@ -302,37 +295,7 @@ async fn decision_read_checked_macros_run_live_and_preserve_retirement_and_cardi
         require!(from_file == 99, "checked file scalar returned exact value")?;
         require!(database.pool().size() == 0, "retired after file scalar")?;
 
-        let row_sql = r#"SELECT $1::bigint AS "value!", $2::text AS "note", $3::text AS "type!""#;
-        let read =
-            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.row")?;
-        let (row, executed) = statements(read.fetch_one(decision_query_as!(
-            CheckedDecisionRow {
-                value,
-                note,
-                r#type,
-            },
-            r#"SELECT $1::bigint AS "value!", $2::text AS "note", $3::text AS "type!""#,
-            7_i64,
-            None::<&str>,
-            "handoff",
-        )))
-        .await;
-        require!(
-            row? == CheckedDecisionRow {
-                value: 7,
-                note: None,
-                r#type: "handoff".into(),
-            },
-            "checked row decoded exact fields including NULL and raw identifier"
-        )?;
-        require!(
-            matches!(executed.split_last(), Some((last, before))
-                if last == row_sql && before == acquired.as_slice()),
-            "checked row ran zero catalog lookup queries"
-        )?;
-        require!(database.pool().size() == 0, "retired after checked row")?;
-
-        super::checked_types::check_arrays_and_projection(database, &owner).await?;
+        super::checked_types::check_inferred_binds(database, &owner).await?;
         verify_checked_execute_and_cardinality(database, &owner, &acquired).await
     })
     .await

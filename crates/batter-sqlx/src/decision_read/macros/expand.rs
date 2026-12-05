@@ -18,7 +18,6 @@ macro_rules! __decision_query_expand {
     (
         @start
         mode = $mode:ident,
-        out = [$($out:tt)*],
         src = [$($src:tt)*],
         rest = [],
     ) => {{
@@ -28,7 +27,6 @@ macro_rules! __decision_query_expand {
             @peel
             args = __batter_decision_query_args,
             mode = $mode,
-            out = [$($out)*],
             src = [$($src)*],
             bound = [],
             rest = [],
@@ -38,7 +36,6 @@ macro_rules! __decision_query_expand {
     (
         @start
         mode = $mode:ident,
-        out = [$($out:tt)*],
         src = [$($src:tt)*],
         rest = [$($rest:expr),+],
     ) => {{
@@ -48,7 +45,6 @@ macro_rules! __decision_query_expand {
             @peel
             args = __batter_decision_query_args,
             mode = $mode,
-            out = [$($out)*],
             src = [$($src)*],
             bound = [],
             rest = [$($rest),+],
@@ -59,7 +55,6 @@ macro_rules! __decision_query_expand {
         @peel
         args = $args:ident,
         mode = $mode:ident,
-        out = [$($out:tt)*],
         src = [$($src:tt)*],
         bound = [$($bound:ident)*],
         rest = [
@@ -90,7 +85,6 @@ macro_rules! __decision_query_expand {
             @peel
             args = $args,
             mode = $mode,
-            out = [$($out)*],
             src = [$($src)*],
             bound = [
                 $($bound)*
@@ -111,7 +105,6 @@ macro_rules! __decision_query_expand {
         @peel
         args = $args:ident,
         mode = $mode:ident,
-        out = [$($out:tt)*],
         src = [$($src:tt)*],
         bound = [$($bound:ident)*],
         rest = [$e0:expr, $e1:expr, $e2:expr, $e3:expr $(, $tail:expr)*],
@@ -124,7 +117,6 @@ macro_rules! __decision_query_expand {
             @peel
             args = $args,
             mode = $mode,
-            out = [$($out)*],
             src = [$($src)*],
             bound = [
                 $($bound)*
@@ -139,7 +131,6 @@ macro_rules! __decision_query_expand {
         @peel
         args = $args:ident,
         mode = $mode:ident,
-        out = [$($out:tt)*],
         src = [$($src:tt)*],
         bound = [$($bound:ident)*],
         rest = [$head:expr $(, $tail:expr)*],
@@ -149,7 +140,6 @@ macro_rules! __decision_query_expand {
             @peel
             args = $args,
             mode = $mode,
-            out = [$($out)*],
             src = [$($src)*],
             bound = [$($bound)* __batter_decision_query_w],
             rest = [$($tail),*],
@@ -160,7 +150,6 @@ macro_rules! __decision_query_expand {
         @peel
         args = $args:ident,
         mode = execute,
-        out = [],
         src = [inline ($sql:literal $(+ $more:literal)*)],
         bound = [$($arg:ident)*],
         rest = [],
@@ -180,7 +169,6 @@ macro_rules! __decision_query_expand {
         @peel
         args = $args:ident,
         mode = execute,
-        out = [],
         src = [file ($path:literal)],
         bound = [$($arg:ident)*],
         rest = [],
@@ -204,7 +192,6 @@ macro_rules! __decision_query_expand {
         @peel
         args = $args:ident,
         mode = scalar,
-        out = [],
         src = [inline ($sql:literal $(+ $more:literal)*)],
         bound = [$($arg:ident)*],
         rest = [],
@@ -224,7 +211,6 @@ macro_rules! __decision_query_expand {
         @peel
         args = $args:ident,
         mode = scalar,
-        out = [],
         src = [file ($path:literal)],
         bound = [$($arg:ident)*],
         rest = [],
@@ -243,71 +229,6 @@ macro_rules! __decision_query_expand {
             $args,
         )
     }};
-
-    (
-        @peel
-        args = $args:ident,
-        mode = row,
-        out = [[$($lead:tt)*] [$($seg:ident)::+] { $($field:ident),+ }],
-        src = [inline ($sql:literal $(+ $more:literal)*)],
-        bound = [$($arg:ident)*],
-        rest = [],
-    ) => {{
-        let __batter_sql @ _: &'static ::core::primitive::str = ::core::concat!($sql $(, $more)*);
-        $crate::__decision_query_expand!(
-            @row [$($lead)*] [$($seg)::+] { $($field),+ }
-            query query_as [$sql $(+ $more)*] [ $($arg)* ] __batter_sql $args
-        )
-    }};
-
-    (
-        @peel
-        args = $args:ident,
-        mode = row,
-        out = [[$($lead:tt)*] [$($seg:ident)::+] { $($field:ident),+ }],
-        src = [file ($path:literal)],
-        bound = [$($arg:ident)*],
-        rest = [],
-    ) => {{
-        let __batter_sql @ _: &'static ::core::primitive::str = ::core::include_str!(::core::concat!(
-            ::core::env!("CARGO_MANIFEST_DIR"),
-            "/",
-            $path
-        ));
-        $crate::__decision_query_expand!(
-            @row [$($lead)*] [$($seg)::+] { $($field),+ }
-            query_file query_file_as [$path] [ $($arg)* ] __batter_sql $args
-        )
-    }};
-
-    (@row [$($lead:tt)*] [$($seg:ident)::+] { $($field:ident),+ }
-        $record:ident $as:ident [$($sql:tt)*] [$($arg:ident)*] $text:ident $args:ident
-    ) => {{
-        $crate::low_level::__decision_query::record_witness(
-            $crate::__decision_query_expand!(@witness $record(
-                $($sql)* $(, $crate::low_level::__decision_query::phantom($arg))*
-            ))
-        ).check_fields(|__batter_row @ _| $($lead)* $($seg)::+ {
-            $($field: __batter_row.$field),*
-        });
-        $crate::low_level::__decision_query::row(
-            $crate::__decision_query_expand!(@witness $as(
-                $($lead)* $($seg)::+, $($sql)*
-                $(, $crate::low_level::__decision_query::phantom($arg))*
-            )),
-            $text, $args,
-            $crate::__decision_query_expand!(@fields [$($lead)* $($seg)::+] $($field),+),
-            |mut __batter_fields @ _| ::core::result::Result::Ok($($lead)* $($seg)::+ {
-                $($field: __batter_fields.decode()?),*
-            }),
-        )
-    }};
-
-    (@fields [$out:ty] $($field:ident),+) => {
-        const { &[$($crate::low_level::__decision_query::Field::new(
-            ::core::stringify!($field), |__batter_record @ _: &$out| &raw const __batter_record.$field
-        )),+] }
-    };
 
     // SQLx also emits relative paths such as sqlx::types::Uuid. Give those
     // paths the native crate inside the witness, after caller binds evaluate.

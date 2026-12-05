@@ -11,7 +11,7 @@ mod query;
 pub use bind::PgDecisionBind;
 #[doc(hidden)]
 pub use checked::macro_support;
-pub use checked::{PgCheckedExecute, PgCheckedRow, PgCheckedScalar, PgDecisionExecute};
+pub use checked::{PgCheckedExecute, PgCheckedScalar, PgDecisionExecute};
 pub use column::try_get_unique;
 pub use error::{PgDecisionError, PgDecisionStage};
 pub use query::{
@@ -323,7 +323,7 @@ impl<'pool> PgDecisionRead<'pool> {
     /// commits in its own implicit transaction; after an interruption at
     /// [`PgDecisionStage::Statement`] it may have committed. Queries carrying
     /// a row decoder (`scalar`, `column`, `map`, `try_map`,
-    /// [`crate::decision_query_scalar!`], [`crate::decision_query_as!`]) are
+    /// [`crate::decision_query_scalar!`]) are
     /// rejected at compile time instead of discarding their decoder.
     ///
     /// Migration: For a final decision, replace `query.execute_on(connection)`,

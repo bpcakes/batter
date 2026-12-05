@@ -9,12 +9,8 @@ use super::{
     support::{Result, bounded, combine, require},
 };
 use batter_core::operation::OperationOwner;
-use batter_sqlx::{PgDecisionRead, PgProfiledPool, decision_query_as, decision_query_scalar};
-use sqlx::{
-    Decode, Postgres, Type,
-    postgres::{PgTypeInfo, PgValueRef},
-};
-use std::{cell::Cell, time::Duration};
+use batter_sqlx::{PgDecisionRead, PgProfiledPool, decision_query_scalar};
+use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(5);
 
@@ -81,69 +77,23 @@ async fn compare_in_fixture(
     compare_accounts(database, &owner).await
 }
 
-#[derive(Debug, PartialEq)]
-pub(super) struct Counted(i64);
-
-thread_local! {
-    static TYPE_CHECKS: Cell<usize> = const { Cell::new(0) };
-}
-
-impl Type<Postgres> for Counted {
-    fn type_info() -> PgTypeInfo {
-        <i64 as Type<Postgres>>::type_info()
-    }
-
-    fn compatible(ty: &PgTypeInfo) -> bool {
-        TYPE_CHECKS.update(|count| count + 1);
-        <i64 as Type<Postgres>>::compatible(ty)
-    }
-}
-
-impl<'r> Decode<'r, Postgres> for Counted {
-    fn decode(value: PgValueRef<'r>) -> std::result::Result<Self, sqlx::error::BoxDynError> {
-        <i64 as Decode<'r, Postgres>>::decode(value).map(Self)
-    }
-}
-
-mod projection {
-    use super::*;
-
-    #[derive(Debug)]
-    struct Detail {
-        bytes: [u8; 16],
-        value: Counted,
-    }
-
-    pub(super) async fn check(database: &PgProfiledPool, owner: &OperationOwner) -> Result {
-        TYPE_CHECKS.set(0);
-        let rows = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.layout")?
-            .fetch_all(decision_query_as!(
-                Detail { value, bytes },
-                r#"SELECT decode(repeat('ab', 16), 'hex') AS "bytes!: [u8; 8 + 8]", "#
-                    + r#"n AS "value!: super::super::checked_types::Counted" FROM generate_series(1::bigint, 3) n ORDER BY n"#,
-            ))
-            .await?;
-        require!(
-            TYPE_CHECKS.get() == 1,
-            "checked the field type once for three rows"
-        )?;
-        require!(
-            rows.len() == 3
-                && rows
-                    .iter()
-                    .zip(1..=3)
-                    .all(|(row, n)| row.value == Counted(n) && row.bytes == [0xab; 16]),
-            "decoded reordered fields by their checked ordinals"
-        )
-    }
-}
-
-pub(super) async fn check_arrays_and_projection(
+pub(super) async fn check_inferred_binds(
     database: &PgProfiledPool,
     owner: &OperationOwner,
 ) -> Result {
-    let read = || PgDecisionRead::within(database, owner.context(), BUDGET, "decision.array");
-    let values = [Some(1_i64), None];
+    let read =
+        || PgDecisionRead::within(database, owner.context(), BUDGET, "decision.inferred_binds");
+    let types = read()?.fetch_one(decision_query_scalar!(
+        r#"SELECT $1::smallint = 1 AND $2::integer = 2 AND $3::bigint = 3 AND $4::real = 4 AND $5::float8 = 5 "#
+        + "AND pg_typeof($1) = 'int2'::regtype AND pg_typeof($2) = 'int4'::regtype AND pg_typeof($3) = 'int8'::regtype "
+        + r#"AND pg_typeof($4) = 'float4'::regtype AND pg_typeof($5) = 'float8'::regtype AS "matched!""#,
+        1, Some(2), &3, 4.0, 5.0,
+    )).await?;
+    require!(
+        types,
+        "unsuffixed numbers use the described PostgreSQL parameter OIDs"
+    )?;
+    let values = [Some(1), None];
     let matched = read()?.fetch_one(decision_query_scalar!(
         r#"SELECT $1::bigint[] IS NOT DISTINCT FROM ARRAY[1::bigint, NULL] AND $2::bigint[] IS NULL AS "matched!""#,
         &values[..], None::<Vec<Option<i64>>>,
@@ -151,6 +101,5 @@ pub(super) async fn check_arrays_and_projection(
     require!(
         matched,
         "nullable elements and a NULL array survive checked binding"
-    )?;
-    projection::check(database, owner).await
+    )
 }
