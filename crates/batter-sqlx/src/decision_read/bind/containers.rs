@@ -3,7 +3,10 @@
 
 use super::{
     CheckedBind, EncodedArguments, PgDecisionBind,
-    private::{ArrayElement, CheckedElement, NonOptional, ScalarElement, SealToken, Sealed},
+    private::{
+        ArrayElement, CheckedElement, CheckedVectorElement, NonOptional, ScalarElement, SealToken,
+        Sealed,
+    },
 };
 use sqlx::error::BoxDynError;
 
@@ -81,6 +84,7 @@ impl<E: ArrayElement> Sealed for Vec<E> {
     }
 }
 impl<E: ArrayElement> PgDecisionBind for Vec<E> {}
+impl<E: CheckedVectorElement<W>, W> CheckedBind<Vec<W>> for Vec<E> where Self: PgDecisionBind {}
 impl<W: 'static, E: CheckedElement<W>> CheckedBind<&'static [W]> for Vec<E> where
     Self: PgDecisionBind
 {
@@ -96,6 +100,7 @@ impl<E: ArrayElement> Sealed for &Vec<E> {
     }
 }
 impl<E: ArrayElement> PgDecisionBind for &Vec<E> {}
+impl<E: CheckedVectorElement<W>, W> CheckedBind<Vec<W>> for &Vec<E> where Self: PgDecisionBind {}
 impl<W: 'static, E: CheckedElement<W>> CheckedBind<&'static [W]> for &Vec<E> where
     Self: PgDecisionBind
 {

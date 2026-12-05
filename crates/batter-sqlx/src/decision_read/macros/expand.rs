@@ -234,7 +234,22 @@ macro_rules! __decision_query_expand {
     // paths the native crate inside the witness, after caller binds evaluate.
     (@witness $query:ident($($tokens:tt)*)) => {
         || {
-            use ::sqlx;
+            mod sqlx {
+                pub(super) use ::sqlx::*;
+                // SQLx 0.9.1 invokes wrap_same on WrapSame<Expected, Argument>.
+                // Its blanket autoref fallback leaves the witness for a Vec
+                // ambiguous when Expected is a slice. Match that receiver by
+                // value to infer the slice element from SQLx's metadata. Other
+                // input shapes use SQLx's own matching, including configured Vecs.
+                #[allow(dead_code)]
+                pub(super) trait SliceParameter<'a, E: 'a>: Sized {
+                    fn wrap_same(self) -> &'a [E] {
+                        ::sqlx::ty_match::conjure_value()
+                    }
+                }
+                impl<'a, E> SliceParameter<'a, E> for ::sqlx::ty_match::WrapSame<&'a [E], &&&'a [E]> {}
+            }
+            use sqlx::SliceParameter as _;
             sqlx::$query!($($tokens)*)
         }
     };

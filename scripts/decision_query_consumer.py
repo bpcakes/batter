@@ -18,6 +18,8 @@ TEXT_EXECUTE_SQL = "SELECT app.record_handoff($1)"
 LEGACY_JSON_SQL = 'SELECT json_typeof($1::json) AS "kind!"'
 JSON_FIRST_SQL = 'SELECT jsonb_typeof($1) = $2 AS "matched!"'
 ARRAY_SQL = 'SELECT cardinality($1::bigint[]) + cardinality($2::text[]) + cardinality($3::bytea[]) + cardinality($4::jsonb[]) AS "n!"'
+VECTOR_SQL = 'SELECT cardinality($1::bigint[]) + octet_length($2::bytea) AS "n!"'
+BORROWED_VECTOR_SQL = 'SELECT $2::text = ANY($1::text[]) AS "matched!: SliceParameter"'
 NUMERIC_SQL = 'SELECT $1::smallint + $2::integer + $3::bigint + $4::real + $5::double precision AS "n!"'
 MANY_BINDS_COUNT = 130
 MANY_BINDS_SQL = (
@@ -74,6 +76,8 @@ def baseline_entries() -> list[tuple[str, dict]]:
         ),
         query_entry(NUMERIC_SQL, ["Int2", "Int4", "Int8", "Float4", "Float8"], [col(0, "n!", "Float8")], [None]),
         query_entry(ARRAY_SQL, ["Int8Array", "TextArray", "ByteaArray", "JsonbArray"], [col(0, "n!", "Int4")], [None]),
+        query_entry(VECTOR_SQL, ["Int8Array", "Bytea"], [col(0, "n!", "Int4")], [None]),
+        query_entry(BORROWED_VECTOR_SQL, ["TextArray", "Text"], [col(0, "matched!: SliceParameter", "Bool")], [None]),
     ]
 
 
@@ -352,6 +356,9 @@ def run_checked_decision_query_case(
 ''')
     alternate = parent / "alternate-decision-cache"
     alternate.mkdir()
+    # Compile this fresh consumer directly so warm drift checks observe SQLx's
+    # macro inputs even on hosts that configure a compiler cache globally.
+    cargo = ["env", "RUSTC_WRAPPER=", "RUSTC_WORKSPACE_WRAPPER=", *cargo]
     # This standalone package is its workspace root. The dependency is elsewhere.
     selected_cargo = ["env", f"SQLX_OFFLINE_DIR=../{alternate.name}/.sqlx", *cargo]
     cargo = ["env", "-u", "SQLX_OFFLINE_DIR", *cargo]
@@ -472,6 +479,7 @@ def run_checked_decision_query_case(
     facade.execute(cargo + check, case)
 
     check_text_overrides(facade, cargo, case, target)
+    check_vector_overrides(facade, cargo, case, target)
 
     api_negatives = [
         (
@@ -491,7 +499,7 @@ def run_checked_decision_query_case(
             'use batter::sqlx;\n'
             f'fn main() {{ let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#, '
             'vec![Some(1_i32)], ["ok"], [*b"id"], [serde_json::Value::Null]); }\n',
-            ("error[E0308]", "i64"),
+            ("error[E0277]", "i32", "i64"),
         ),
         (
             "json-wrapper-rejected",
@@ -571,6 +579,40 @@ fn main() {{
     config.write_text("")
     facade.execute(check, case)
     assert_consumer_fresh(facade, check, case)
+
+
+def check_vector_overrides(facade, cargo: list[str], case: Path, target: Path) -> None:
+    (case / "src/lib.rs").write_text(f'''use batter::sqlx;
+type SliceParameter = bool;
+pub fn vectors() -> sqlx::PgDecisionQuery<sqlx::PgCheckedScalar<i32>> {{
+    let values = vec![Some(1), None];
+    let bytes = vec![0, 255];
+    let _ = sqlx::decision_query_scalar!(r#"{VECTOR_SQL}"#, Some(&values), &bytes);
+    sqlx::decision_query_scalar!(r#"{VECTOR_SQL}"#, values, bytes)
+}}
+pub fn borrowed(text: String) -> sqlx::PgDecisionQuery<sqlx::PgCheckedScalar<bool>> {{
+    sqlx::decision_query_scalar!(r#"{BORROWED_VECTOR_SQL}"#, vec![Some(text.as_str()), None], text)
+}}
+''')
+    check = cargo + ["check", "--locked", "--offline", "--lib", "--target-dir", str(target)]
+    facade.execute(check, case)
+    config = case / "sqlx.toml"
+    overrides = '[macros.type-overrides]\n"INT8[]" = "Vec<Option<i64>>"\n"TEXT[]" = "Vec<Option<&str>>"\nBYTEA = "Vec<u8>"\n'
+    config.write_text(overrides)
+    facade.execute(check, case)
+    config.write_text(overrides.replace('Vec<Option<i64>>', 'Vec<i64>'))
+    assert_check_fails(facade, cargo, case, target, "vector-nullability", ("error[E0277]", "Option", "i64"))
+    config.write_text("")
+    facade.execute(check, case)
+
+    # Metadata-only drift must also invalidate a library, which compiler
+    # wrappers can cache even when they decline to cache binary targets.
+    baseline = baseline_entries()
+    changed = query_entry(VECTOR_SQL, ["Int8Array", "Bytea"], [col(0, "n!", "Int8")], [None])
+    write_sqlx_cache(case, [entry for entry in baseline if entry[0] != changed[0]] + [changed])
+    assert_check_fails(facade, cargo, case, target, "library-result-drift", ("error[E0308]", "i32", "i64"))
+    write_sqlx_cache(case, baseline)
+    facade.execute(check, case)
 
 
 def assert_consumer_fresh(facade, check: list[str], case: Path) -> None:

@@ -20,9 +20,18 @@ mod expand;
 /// live PostgreSQL database when online, and participates natively in
 /// `cargo sqlx prepare` and `cargo sqlx prepare --check`.
 ///
-/// Online schema checks need a fresh SQLx macro expansion. If a compiler cache
-/// can replay the build without consulting the database, bypass it for this
-/// step (for example, `RUSTC_WRAPPER= cargo sqlx prepare --check`).
+/// Both online and offline schema checks need a fresh SQLx macro expansion.
+/// A compiler cache such as sccache can reuse a previous result after Cargo
+/// detects a metadata change. For an offline verification job, start with an
+/// empty Cargo target directory or clean each package containing checked
+/// queries (e.g. `cargo clean -p my_consumer`), then run the offline check.
+///
+/// ```sh
+/// RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= SQLX_OFFLINE=true cargo check --locked
+/// ```
+///
+/// For online verification use
+/// `RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= cargo sqlx prepare --check`.
 ///
 /// For incremental offline builds on stable Rust, track the metadata sources in
 /// the consuming package's `build.rs`. This example uses a package-local
@@ -61,6 +70,11 @@ mod expand;
 /// For scalar `TEXT` parameters, `String` and `&String` are checked as
 /// `String`, including inside `Option`. Other text containers are checked as
 /// `&str`. Choose a compatible SQLx input mapping when using type overrides.
+/// Vector binds support SQLx's default slice inputs and configured owned
+/// inputs. For example, `Vec<Option<i64>>` binds to `bigint[]` with its
+/// default mapping or with `"INT8[]" = "Vec<Option<i64>>"` in `sqlx.toml`.
+/// An owned mapping checks the element type including `Option`. `Vec<u8>`
+/// likewise supports the default `bytea` input and `BYTEA = "Vec<u8>"`.
 ///
 /// **Shared Rust parameter types:** SQLx maps some distinct PostgreSQL types
 /// to the same Rust type (notably legacy `json` OID `114` and `jsonb` OID
@@ -152,8 +166,8 @@ macro_rules! decision_query_execute {
 /// (or `DATABASE_URL` is unset), against a live PostgreSQL database when
 /// online, and participates natively in `cargo sqlx prepare` and
 /// `cargo sqlx prepare --check`. See [`crate::decision_query_execute!`] for
-/// compiler cache handling in online checks, the consumer's `build.rs` for
-/// incremental offline builds, and supported scalar `TEXT` input mappings.
+/// compiler cache handling in online and offline checks, the consumer's
+/// `build.rs` for incremental builds, and supported text and vector mappings.
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed
