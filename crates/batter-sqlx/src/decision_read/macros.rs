@@ -20,6 +20,10 @@ mod expand;
 /// live PostgreSQL database when online, and participates natively in
 /// `cargo sqlx prepare` and `cargo sqlx prepare --check`.
 ///
+/// Online schema checks need a fresh SQLx macro expansion. If a compiler cache
+/// can replay the build without consulting the database, bypass it for this
+/// step (for example, `RUSTC_WRAPPER= cargo sqlx prepare --check`).
+///
 /// For incremental offline builds on stable Rust, add the following line to
 /// the consuming package's `build.rs` main function (use the actual metadata directory if it
 /// lives at the workspace root or under `SQLX_OFFLINE_DIR`).
@@ -127,9 +131,9 @@ macro_rules! decision_query_execute {
 /// runs against committed `.sqlx/` offline metadata when `SQLX_OFFLINE=true`
 /// (or `DATABASE_URL` is unset), against a live PostgreSQL database when
 /// online, and participates natively in `cargo sqlx prepare` and
-/// `cargo sqlx prepare --check`. For incremental offline builds, track the
-/// metadata directory in the consumer's `build.rs` as shown in
-/// [`crate::decision_query_execute!`].
+/// `cargo sqlx prepare --check`. See [`crate::decision_query_execute!`] for
+/// compiler cache handling in online checks and the consumer's `build.rs` for
+/// incremental offline builds.
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed
