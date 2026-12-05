@@ -14,6 +14,7 @@ from pathlib import Path
 DECIDE_SQL = 'SELECT app.decide_handoff($1, $2) AS "allowed!"'
 DECIDE_3ARG_SQL = 'SELECT app.decide_handoff($1, $2, $3) AS "allowed!"'
 CLAIM_SQL = "SELECT app.claim_handoff($1)"
+TEXT_EXECUTE_SQL = "SELECT app.record_handoff($1)"
 LEGACY_JSON_SQL = 'SELECT json_typeof($1::json) AS "kind!"'
 JSON_FIRST_SQL = 'SELECT jsonb_typeof($1) = $2 AS "matched!"'
 ARRAY_SQL = 'SELECT cardinality($1::bigint[]) + cardinality($2::text[]) + cardinality($3::bytea[]) + cardinality($4::jsonb[]) AS "n!"'
@@ -62,6 +63,7 @@ def baseline_entries() -> list[tuple[str, dict]]:
     return [
         query_entry(DECIDE_SQL, ["Uuid", "Jsonb"], [col(0, "allowed!", "Bool")], [None]),
         query_entry(CLAIM_SQL, ["Uuid"], [col(0, "claim_handoff", "Void")], [None]),
+        query_entry(TEXT_EXECUTE_SQL, ["Text"], [col(0, "record_handoff", "Void")], [None]),
         query_entry(LEGACY_JSON_SQL, ["Json"], [col(0, "kind!", "Text")], [None]),
         query_entry(JSON_FIRST_SQL, ["Jsonb", "Text"], [col(0, "matched!", "Bool")], [None]),
         query_entry(
@@ -111,7 +113,7 @@ async fn decide_from_file(
     ctx: Value,
 ) -> Result<bool, batter::sqlx::PgDecisionError> {{
     let query: PgDecisionQuery<PgCheckedScalar<bool>> = sqlx::decision_query_scalar!(
-        file = "queries/decide_handoff.sql",
+        file = "./decide_handoff.sql",
         id,
         ctx,
     );
@@ -169,7 +171,7 @@ fn many_binds_within_default_recursion_limit() -> PgDecisionQuery<PgCheckedScala
 
 #[allow(dead_code)]
 fn checked_arrays_and_file_forms(id: Uuid, doc: &Value) {{
-    let _ = sqlx::decision_query_execute!(file = "queries/claim.sql", id);
+    let _ = sqlx::decision_query_execute!(file = "./claim.sql", id);
     let integer = 3;
     let float = 1.5;
     let _ = sqlx::decision_query_scalar!(r#"{NUMERIC_SQL}"#, 1, Some(2), &integer, float, 2.5);
@@ -179,6 +181,8 @@ fn checked_arrays_and_file_forms(id: Uuid, doc: &Value) {{
     let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#,
         &[Some(1_i64), None][..], None::<Vec<Option<String>>>,
         vec![b"id".to_vec()], vec![serde_json::Value::Null]);
+    let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#,
+        &[] as &[i64], &[] as &[String], &[] as &[Vec<u8>], &[] as &[Value]);
 }}
 
 fn main() {{}}
@@ -327,17 +331,29 @@ def run_checked_decision_query_case(
     selected = ("sqlx",)
     case = parent / "checked-decision-query"
     (case / "src").mkdir(parents=True)
-    (case / "queries").mkdir()
     (case / "tests").mkdir()
-    (case / "queries/decide_handoff.sql").write_text(DECIDE_SQL)
-    (case / "build.rs").write_text('fn main() { println!("cargo::rerun-if-changed=.sqlx"); }\n')
-    (case / "queries/claim.sql").write_text(CLAIM_SQL)
+    (case / "decide_handoff.sql").write_text(DECIDE_SQL)
+    (case / "claim.sql").write_text(CLAIM_SQL)
+    (case / "sqlx.toml").write_text("")
+    (case / "build.rs").write_text('''fn main() {
+    println!("cargo::rerun-if-changed=.sqlx");
+    println!("cargo::rerun-if-env-changed=SQLX_OFFLINE_DIR");
+    if let Ok(dir) = std::env::var("SQLX_OFFLINE_DIR") {
+        println!("cargo::rerun-if-changed={dir}");
+    }
+    println!("cargo::rerun-if-changed=sqlx.toml");
+}
+''')
+    alternate = parent / "alternate-decision-cache"
+    alternate.mkdir()
+    selected_cargo = ["env", f"SQLX_OFFLINE_DIR={alternate.resolve() / '.sqlx'}", *cargo]
+    cargo = ["env", "-u", "SQLX_OFFLINE_DIR", *cargo]
     dependencies = [
         facade.facade_dependency(selected),
         'serde_json = "1"',
         'tokio = { version = "1.53.1", features = ["macros", "rt", "time"] }',
         'uuid = "1"',
-        'sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "json", "uuid"] }',
+        'sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "json", "uuid", "sqlx-toml"] }',
     ]
     (case / "Cargo.toml").write_text(
         facade.manifest("facade-checked-decision-consumer", dependencies, selected)
@@ -429,6 +445,19 @@ def run_checked_decision_query_case(
         write_sqlx_cache(case, base)
         facade.execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
 
+    # Each command after the warm build changes only the cache selection or its contents.
+    check = ["check", "--locked", "--offline", "--target-dir", str(target)]
+    incompatible = query_entry(DECIDE_SQL, ["Uuid", "Jsonb"], [col(0, "allowed!", "Text")], [None])
+    write_sqlx_cache(alternate, [incompatible])
+    assert_check_fails(facade, selected_cargo, case, target, "switch-cache", ("error[E0308]", "String"))
+    write_sqlx_cache(alternate, [next(entry for entry in base if entry[1]["query"] == DECIDE_SQL)])
+    facade.execute(selected_cargo + check, case)
+    write_sqlx_cache(alternate, [incompatible])
+    assert_check_fails(facade, selected_cargo, case, target, "edit-selected-cache", ("error[E0308]", "String"))
+    facade.execute(cargo + check, case)
+
+    check_text_overrides(facade, cargo, case, target)
+
     api_negatives = [
         (
             "checked-row-constructor-deferred",
@@ -505,6 +534,32 @@ def run_checked_decision_query_case(
     for label, source, expected in api_negatives:
         (case / "src/main.rs").write_text(source)
         assert_check_fails(facade, cargo, case, target, label, expected)
+
+
+def check_text_overrides(facade, cargo: list[str], case: Path, target: Path) -> None:
+    (case / "src/main.rs").write_text(f'''use batter::sqlx;
+fn main() {{
+    let text = String::from("ready");
+    let _ = sqlx::decision_query_execute!("{TEXT_EXECUTE_SQL}", &text);
+    let _ = sqlx::decision_query_scalar!(r#"{JSON_FIRST_SQL}"#, serde_json::Value::Null, Some(text.clone()));
+    let _ = sqlx::decision_query_execute!("{TEXT_EXECUTE_SQL}", text);
+}}
+''')
+    check = cargo + ["check", "--locked", "--offline", "--target-dir", str(target)]
+    facade.execute(check, case)
+    config = case / "sqlx.toml"
+    config.write_text('[macros.type-overrides]\nTEXT = "String"\n')
+    facade.execute(check, case)
+    # A config-only change must cause macro expansion even with identical Rust source.
+    config.write_text('[macros.type-overrides]\nTEXT = "bool"\n')
+    assert_check_fails(facade, cargo, case, target, "edit-sqlx-toml", ("error[E0308]", "bool", "String"))
+    config.write_text("")
+    facade.execute(check, case)
+    output = facade.execute(check + ["--message-format=json"], case)
+    artifacts = [json.loads(line) for line in output.splitlines()]
+    if not any(record.get("fresh") and record.get("target", {}).get("name") == "facade-checked-decision-consumer"
+               for record in artifacts):
+        raise RuntimeError("unchanged checked consumer did not stay fresh")
 
 
 def assert_check_fails(

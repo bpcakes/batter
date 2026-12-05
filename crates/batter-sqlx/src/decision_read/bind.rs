@@ -350,7 +350,7 @@ macro_rules! impl_cow {
 
 impl_owned_scalar!(
     bool => bool, i16 => i16, i32 => i32, i64 => i64, f32 => f32, f64 => f64, Uuid => Uuid,
-    String => &'static str, Box<str> => &'static str, Arc<str> => &'static str,
+    String => String, Box<str> => &'static str, Arc<str> => &'static str,
     Vec<u8>, Box<[u8]> => &'static [u8], Arc<[u8]> => &'static [u8],
 );
 impl_owned_element!(

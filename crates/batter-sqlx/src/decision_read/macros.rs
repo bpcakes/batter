@@ -24,17 +24,32 @@ mod expand;
 /// can replay the build without consulting the database, bypass it for this
 /// step (for example, `RUSTC_WRAPPER= cargo sqlx prepare --check`).
 ///
-/// For incremental offline builds on stable Rust, add the following line to
-/// the consuming package's `build.rs` main function (use the actual metadata directory if it
-/// lives at the workspace root or under `SQLX_OFFLINE_DIR`).
+/// For incremental offline builds on stable Rust, track the metadata sources in
+/// the consuming package's `build.rs`. This example uses a package-local
+/// `.sqlx/` and an optional `SQLX_OFFLINE_DIR` set in Cargo's environment.
+/// Use an absolute path for that variable in a workspace so Cargo and SQLx
+/// resolve it identically. Track the workspace `.sqlx/` as well if queries
+/// use that directory. Use paths relative to the consuming package for
+/// `rerun-if-changed` directives that name workspace files.
 ///
 /// ```no_run
 /// println!("cargo::rerun-if-changed=.sqlx");
+/// println!("cargo::rerun-if-env-changed=SQLX_OFFLINE_DIR");
+/// if let Ok(dir) = std::env::var("SQLX_OFFLINE_DIR") {
+///     println!("cargo::rerun-if-changed={dir}");
+/// }
 /// ```
+///
+/// Include directives only for metadata directories your project uses.
+/// If the package uses a `sqlx.toml` for type overrides, also add
+/// `println!("cargo::rerun-if-changed=sqlx.toml");` for that file.
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed
-/// by the exact bind expressions in `$1, $2, ...` order. Every argument is
+/// by the exact bind expressions in `$1, $2, ...` order. For a SQL file next
+/// to `Cargo.toml`, include the directory component, e.g. `file = "./claim.sql"`.
+/// Give an empty array bind its element type, e.g. `&[] as &[i64]` for `bigint[]`.
+/// Every argument is
 /// evaluated once, left to right, immediately encoded via
 /// [`crate::PgDecisionBind`] (static built-in OIDs, stack-safe iterative
 /// `jsonb` encoding and disposal before later arguments evaluate, no catalog
@@ -137,7 +152,9 @@ macro_rules! decision_query_execute {
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed
-/// by the exact bind expressions in `$1, $2, ...` order. SQLx's column
+/// by the exact bind expressions in `$1, $2, ...` order. For a SQL file next
+/// to `Cargo.toml`, use a path such as `file = "./decision.sql"`. Give an empty
+/// array bind its element type, e.g. `&[] as &[i64]` for `bigint[]`. SQLx's column
 /// nullability and type overrides (`"value!"`, `"value?"`, `"value!: T"`,
 /// `"value!: _"`) work as in `sqlx::query_scalar!`. Every argument is
 /// evaluated once, left to right, immediately encoded via
