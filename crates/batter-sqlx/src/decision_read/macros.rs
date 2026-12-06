@@ -20,21 +20,29 @@ mod expand;
 /// live PostgreSQL database when online, and participates natively in
 /// `cargo sqlx prepare` and `cargo sqlx prepare --check`.
 ///
-/// Both online and offline schema checks need a fresh SQLx macro expansion.
-/// A compiler cache such as sccache can reuse a previous result after Cargo
-/// detects a metadata change. For an offline verification job, start with an
-/// empty Cargo target directory or clean each package containing checked
-/// queries (e.g. `cargo clean -p my_consumer`).
+/// Start each offline and online check in a fresh Cargo build directory and
+/// disable compiler caches such as sccache so every selected query expands.
+/// SQLx 0.9.1 uses default-feature Cargo metadata to choose which workspace
+/// packages to rebuild. A package that enables macros through an optional
+/// feature can therefore reuse its offline build during an online check, even
+/// when `--all-features` reaches Cargo.
 ///
 /// Select the packages, targets, and feature sets that contain the queries you ship
 /// or test. For a package-local `.sqlx/`, run these commands from the package
-/// directory, substituting your package name. The online check requires
-/// `DATABASE_URL` for the intended schema.
+/// directory, substituting your package name and exporting `DATABASE_URL`
+/// for the intended live schema.
 ///
 /// ```sh
-/// RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= SQLX_OFFLINE=true \
-///   cargo check --locked -p my_consumer --all-targets --all-features
-/// RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= \
+/// fresh_schema_check() (
+///   schema_dir=$(mktemp -d) || exit 1
+///   trap 'rm -rf "$schema_dir"' EXIT
+///   export CARGO_TARGET_DIR="$schema_dir" CARGO_BUILD_BUILD_DIR="$schema_dir"
+///   export RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
+///   "$@"
+/// )
+/// SQLX_OFFLINE=true fresh_schema_check \
+///   cargo check --locked -p my_consumer --all-targets --all-features &&
+/// DATABASE_URL="${DATABASE_URL:?export DATABASE_URL for the live check}" fresh_schema_check \
 ///   cargo sqlx prepare --check -- --locked -p my_consumer --all-targets --all-features
 /// ```
 ///
