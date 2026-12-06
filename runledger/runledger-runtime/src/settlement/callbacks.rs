@@ -1,9 +1,12 @@
 //! Callback and best-effort abort history reconciled against enclosing stop clocks.
 
+#[cfg(test)]
+mod tests;
+
 use super::RuntimeTaskRecord;
 use crate::{
     RuntimeCallbackFailure,
-    shutdown::{EnclosingStopClock, ShutdownSignal},
+    shutdown::{EnclosingStopClock, InterruptionTime, ShutdownSignal},
 };
 use std::{collections::VecDeque, num::NonZeroU64};
 use tokio::time::Instant;
@@ -59,6 +62,25 @@ pub enum RuntimeCallbackHistory {
         /// Proven inclusive upper bound on evicted stop-time interruptions (`> min_truncated_during_stop`).
         max_truncated_during_stop: NonZeroU64,
     },
+    /// The native stop request had not arrived for one or more interruptions,
+    /// but clock sampling failed. An enclosing stop can precede those events.
+    /// Both cleanup policies deny a permit.
+    ///
+    /// Migration: exhaustive matches on `RuntimeCallbackHistory` must also
+    /// handle `Unsampled` when the owning clock could not be read.
+    #[non_exhaustive]
+    Unsampled {
+        /// Total interruptions observed before the native request without a timestamp.
+        unsampled_before_native_stop: NonZeroU64,
+        /// Inclusive lower bound on interruptions before the reconciled stop.
+        min_prior_count: u64,
+        /// Inclusive upper bound on interruptions before the reconciled stop.
+        max_prior_count: u64,
+        /// Inclusive lower bound on evicted, timestamped stop-time interruptions.
+        min_truncated_during_stop: u64,
+        /// Inclusive upper bound on evicted, timestamped stop-time interruptions.
+        max_truncated_during_stop: u64,
+    },
 }
 
 impl Default for RuntimeCallbackHistory {
@@ -74,6 +96,9 @@ impl RuntimeCallbackHistory {
     pub(crate) const fn min_prior_count(self) -> u64 {
         match self {
             Self::None { .. } => 0,
+            Self::Unsampled {
+                min_prior_count, ..
+            } => min_prior_count,
             Self::Exact { prior_count, .. } => prior_count.get(),
             Self::UncertainBoundary {
                 min_prior_count, ..
@@ -87,7 +112,7 @@ impl RuntimeCallbackHistory {
             Self::Exact {
                 latest_prior_at, ..
             } => Some(latest_prior_at),
-            Self::None { .. } | Self::UncertainBoundary { .. } => None,
+            Self::None { .. } | Self::UncertainBoundary { .. } | Self::Unsampled { .. } => None,
         }
     }
 
@@ -102,6 +127,10 @@ impl RuntimeCallbackHistory {
                 ..
             } => truncated_during_stop > 0,
             Self::UncertainBoundary { .. } => true,
+            Self::Unsampled {
+                min_truncated_during_stop,
+                ..
+            } => min_truncated_during_stop > 0,
         }
     }
 }
@@ -116,6 +145,8 @@ struct PriorInterruptions {
 pub(crate) struct DescendantObservations {
     pub(crate) records: Vec<RuntimeTaskRecord>,
     pub(crate) callback_failures: Vec<RuntimeCallbackFailure>,
+    pub(super) unsampled_callbacks: Vec<RuntimeCallbackFailure>,
+    pub(super) unsampled_aborts: Vec<RuntimeTaskRecord>,
     pub(crate) history: RuntimeCallbackHistory,
     pub(crate) truncated_callback_panic_bytes: u64,
     // Only the still-historical, bounded rings can change classification.
@@ -248,7 +279,31 @@ impl RingAccounting {
         }
     }
 
-    fn combine(self, other: Self) -> RuntimeCallbackHistory {
+    fn combine(
+        self,
+        other: Self,
+        unsampled: u64,
+        enclosing_stop: Option<Instant>,
+    ) -> RuntimeCallbackHistory {
+        let (min_p1, max_p1) = self.prior_bounds();
+        let (min_p2, max_p2) = other.prior_bounds();
+        let (min_t1, max_t1) = self.truncated_bounds();
+        let (min_t2, max_t2) = other.truncated_bounds();
+        if let Some(count) = NonZeroU64::new(unsampled) {
+            // Only native request ordering survives a failed clock sample.
+            let proven_prior = if enclosing_stop.is_none() {
+                unsampled
+            } else {
+                0
+            };
+            return RuntimeCallbackHistory::Unsampled {
+                unsampled_before_native_stop: count,
+                min_prior_count: min_p1.saturating_add(min_p2).saturating_add(proven_prior),
+                max_prior_count: max_p1.saturating_add(max_p2).saturating_add(unsampled),
+                min_truncated_during_stop: min_t1.saturating_add(min_t2),
+                max_truncated_during_stop: max_t1.saturating_add(max_t2),
+            };
+        }
         if let (
             Self::Exact {
                 prior: first,
@@ -272,10 +327,6 @@ impl RingAccounting {
                 },
             };
         }
-        let (min_p1, max_p1) = self.prior_bounds();
-        let (min_p2, max_p2) = other.prior_bounds();
-        let (min_t1, max_t1) = self.truncated_bounds();
-        let (min_t2, max_t2) = other.truncated_bounds();
         RuntimeCallbackHistory::UncertainBoundary {
             min_prior_count: NonZeroU64::new(min_p1.saturating_add(min_p2))
                 .expect("uncertain boundary retains >= 1 prior interruption"),
@@ -292,13 +343,15 @@ impl RingAccounting {
 #[derive(Clone)]
 struct PriorRing<T> {
     evicted: Option<EvictedWindow>,
-    retained: VecDeque<(Instant, T)>,
+    unsampled_count: u64,
+    retained: VecDeque<(Option<Instant>, T)>,
 }
 
 impl<T> Default for PriorRing<T> {
     fn default() -> Self {
         Self {
             evicted: None,
+            unsampled_count: 0,
             retained: VecDeque::new(),
         }
     }
@@ -306,15 +359,19 @@ impl<T> Default for PriorRing<T> {
 
 struct ReconciledRing<T> {
     promoted: Vec<T>,
+    unsampled: Vec<T>,
     accounting: RingAccounting,
 }
 
 impl<T> PriorRing<T> {
     // Every collector samples the supervisor's captured runtime clock while
     // holding the registry mutex, including terminal harvests on other threads.
-    fn push(&mut self, now: Instant, item: T) {
+    fn push(&mut self, now: Option<Instant>, item: T) {
+        if now.is_none() {
+            self.unsampled_count = self.unsampled_count.saturating_add(1);
+        }
         if self.retained.len() == MAX_RECENT_PRIOR_RECORDS
-            && let Some((evicted_at, _)) = self.retained.pop_front()
+            && let Some((Some(evicted_at), _)) = self.retained.pop_front()
         {
             self.evicted = Some(match self.evicted {
                 None => EvictedWindow {
@@ -336,16 +393,24 @@ impl<T> PriorRing<T> {
     fn total_count(&self) -> u64 {
         self.evicted
             .map_or(0, |window| window.count.get())
-            .saturating_add(self.retained.len() as u64)
+            .saturating_add(self.unsampled_count)
+            .saturating_add(self.retained.iter().filter(|(at, _)| at.is_some()).count() as u64)
     }
 
     fn reconcile(&mut self, enclosing_stop_started: Option<Instant>) -> ReconciledRing<T> {
-        let split = enclosing_stop_started.map_or(self.retained.len(), |started| {
-            self.retained.partition_point(|(at, _)| *at < started)
-        });
-        let promoted = self.retained.drain(split..).map(|(_, item)| item).collect();
+        let mut promoted = Vec::new();
+        let mut unsampled = Vec::new();
+        for (at, item) in std::mem::take(&mut self.retained) {
+            match at {
+                Some(at) if enclosing_stop_started.is_some_and(|stop| at >= stop) => {
+                    promoted.push(item)
+                }
+                Some(at) => self.retained.push_back((Some(at), item)),
+                None => unsampled.push(item),
+            }
+        }
         let retained_prior_count = self.retained.len() as u64;
-        let retained_prior_latest = self.retained.back().map(|(at, _)| *at);
+        let retained_prior_latest = self.retained.back().and_then(|(at, _)| *at);
 
         let accounting = match self.evicted {
             None => RingAccounting::Exact {
@@ -397,6 +462,7 @@ impl<T> PriorRing<T> {
 
         ReconciledRing {
             promoted,
+            unsampled,
             accounting,
         }
     }
@@ -430,17 +496,19 @@ struct PriorHistory {
 impl CallbackHistory {
     pub(super) fn record_callback(
         &mut self,
-        prior_at: Option<Instant>,
+        time: InterruptionTime,
         failure: RuntimeCallbackFailure,
     ) {
-        if let Some(at) = prior_at {
-            self.prior.callbacks.push(at, PriorCallback::new(failure));
-        } else {
-            self.during_stop.push(failure);
+        match time {
+            InterruptionTime::BeforeStop { sampled_at } => self
+                .prior
+                .callbacks
+                .push(sampled_at, PriorCallback::new(failure)),
+            InterruptionTime::DuringStop => self.during_stop.push(failure),
         }
     }
 
-    pub(super) fn record_prior_abort(&mut self, now: Instant, record: RuntimeTaskRecord) {
+    pub(super) fn record_prior_abort(&mut self, now: Option<Instant>, record: RuntimeTaskRecord) {
         self.prior.aborts.push(now, record);
     }
 
@@ -493,16 +561,26 @@ impl PriorHistory {
     fn reconcile(&mut self, started: Option<Instant>, observed: &mut DescendantObservations) {
         let callbacks = self.callbacks.reconcile(started);
         let aborts = self.aborts.reconcile(started);
-        observed.history = callbacks.accounting.combine(aborts.accounting);
+        let unsampled = self
+            .callbacks
+            .unsampled_count
+            .saturating_add(self.aborts.unsampled_count);
+        observed.history = callbacks
+            .accounting
+            .combine(aborts.accounting, unsampled, started);
+        observed.unsampled_aborts.extend(aborts.unsampled);
+        let mut retain_failure = |entry: PriorCallback| {
+            observed.truncated_callback_panic_bytes = observed
+                .truncated_callback_panic_bytes
+                .saturating_add(entry.truncated_message_bytes);
+            entry.failure
+        };
+        observed
+            .unsampled_callbacks
+            .extend(callbacks.unsampled.into_iter().map(&mut retain_failure));
         observed.records.splice(..0, aborts.promoted);
-        observed.callback_failures.splice(
-            ..0,
-            callbacks.promoted.into_iter().map(|entry| {
-                observed.truncated_callback_panic_bytes = observed
-                    .truncated_callback_panic_bytes
-                    .saturating_add(entry.truncated_message_bytes);
-                entry.failure
-            }),
-        );
+        observed
+            .callback_failures
+            .splice(..0, callbacks.promoted.into_iter().map(retain_failure));
     }
 }

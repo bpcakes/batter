@@ -188,7 +188,7 @@ Tick ==
 (* native: runledger-runtime *)
 
 \* native/settlement.rs TaskRegistry::record_callback and the best-effort abort
-\* branch of collect: ShutdownSignal::historical_timestamp samples the instant and
+\* branch of collect: ShutdownSignal::interruption_time samples the instant and
 \* the stopping phase at one point under the shutdown mutex.
 CallbackInterrupted(m) ==
   /\ cPc # "stopped" /\ nPc[m] = "running"

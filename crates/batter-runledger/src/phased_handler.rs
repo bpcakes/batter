@@ -66,7 +66,7 @@ impl<T, E> JobFinalization<'_, T, E> {
 pub enum PhasedJobFailure<T, E> {
     /// No phase ran because the invocation could not supply valid phases.
     Rejected(JobPhasesRejection),
-    /// At least one phase failed; both outcomes remain available.
+    /// A phase or its observer failed. Both phase outcomes and observer panics remain available.
     Phases(PhasedFailure<T, E, JobCompletion, E>),
 }
 impl<T, E> fmt::Debug for PhasedJobFailure<T, E> {

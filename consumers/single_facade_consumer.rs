@@ -147,6 +147,14 @@ impl PhasedJobHandler for Greet {
                 JobFailure::terminal("facade.consumer.phases", "No invocation phases.")
             }
             PhasedJobFailure::Phases(PhasedFailure::Report(report)) => {
+                if report.work_observer_panic().is_some()
+                    || report.finalization_observer_panic().is_some()
+                {
+                    return JobFailure::panicked(
+                        "job.handler_panic",
+                        "Job handler observer panicked.",
+                    );
+                }
                 // This consumer keeps the first ordinary failure's native policy.
                 // Both phase outcomes remain available here for richer policies.
                 if let Err(work) = report.work().classify()

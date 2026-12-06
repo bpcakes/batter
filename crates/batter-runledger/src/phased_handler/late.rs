@@ -90,6 +90,10 @@ impl RecoveredCompletion {
         let PhasedFailure::Report(report) = failure else {
             return None;
         };
+        if report.work_observer_panic().is_some() || report.finalization_observer_panic().is_some()
+        {
+            return None;
+        }
         late_value(report.work())?;
         let completion = report.finalization().classify().ok()?;
         // The kernel snapshots return before destroying the callback. Recheck

@@ -178,6 +178,7 @@ struct Services {
     deadline: Instant,
     invocation: JobInvocation,
     interruptions: Mutex<Vec<JobCallbackInterruption>>,
+    panic_on_record: bool,
 }
 #[async_trait]
 impl JobExecutionServices for Services {
@@ -191,6 +192,7 @@ impl JobExecutionServices for Services {
         Some(self.invocation.clone())
     }
     fn record_callback_interruption(&self, cause: JobCallbackInterruption) {
+        assert!(!self.panic_on_record, "recording interruption panicked");
         self.interruptions.lock().unwrap().push(cause);
     }
     async fn persist_progress(&self, _: JobExecutionUpdate<'_>) -> Result<(), JobExecutionError> {
@@ -204,6 +206,7 @@ fn fixture(work: Work, settlement: Settlement) -> (LateProbe, Services, JobConte
         deadline: Instant::now() + Duration::from_millis(200),
         invocation: owner.invocation(),
         interruptions: Mutex::default(),
+        panic_on_record: false,
     };
     let probe = LateProbe {
         work,
@@ -220,6 +223,30 @@ fn fixture(work: Work, settlement: Settlement) -> (LateProbe, Services, JobConte
     }))
     .unwrap();
     (probe, services, context)
+}
+
+#[tokio::test(start_paused = true)]
+async fn panicking_execution_services_preserve_work_timeout_and_allow_finalization() {
+    let (probe, mut services, context) = fixture(Work::Missing, Settlement::Decline);
+    services.panic_on_record = true;
+    let handler = PhasedJob::new(Borrowed(&probe), Duration::from_millis(180)).unwrap();
+    let result = handler
+        .execute_with_services(JobExecution::new(&context, &services), Value::Null)
+        .await;
+    assert!(matches!(result, Err(error) if error.code == "test.failed"));
+    assert!(probe.ordinary.load(Ordering::SeqCst));
+    let Some(PhasedJobFailure::Phases(PhasedFailure::Report(report))) =
+        probe.failure.lock().unwrap().take()
+    else {
+        panic!("expected both phase outcomes");
+    };
+    assert!(matches!(
+        report.work().classify().unwrap_err().returned_result(),
+        Err(CommandCause::Interrupted(Interruption::DeadlineExceeded))
+    ));
+    assert!(report.finalization().is_success());
+    assert!(report.work_observer_panic().is_some());
+    assert!(report.finalization_observer_panic().is_none());
 }
 
 #[tokio::test]

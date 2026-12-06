@@ -34,7 +34,27 @@ struct ShutdownState {
     signal_panic: Option<crate::RuntimeShutdownSignalPanic>,
 }
 
+/// Position of an interruption relative to the locked native stop request.
+pub(crate) enum InterruptionTime {
+    BeforeStop {
+        sampled_at: Option<tokio::time::Instant>,
+    },
+    DuringStop,
+}
+
 impl ShutdownState {
+    fn interruption_time(
+        &self,
+        sample: impl FnOnce() -> Option<tokio::time::Instant>,
+    ) -> InterruptionTime {
+        match self.request {
+            Some(_) => InterruptionTime::DuringStop,
+            None => InterruptionTime::BeforeStop {
+                sampled_at: sample(),
+            },
+        }
+    }
+
     fn record_request(
         &mut self,
         started: tokio::time::Instant,
@@ -234,14 +254,11 @@ impl ShutdownSignal {
         self.requested_at().is_some()
     }
 
-    /// A timestamp certifies that this interruption was recorded before the
-    /// native request. Missing clock evidence cannot certify prior history.
-    pub(crate) fn historical_timestamp(&self) -> Option<tokio::time::Instant> {
+    /// Sample under the request lock so even a failed sample retains its
+    /// ordering relative to the native request.
+    pub(crate) fn interruption_time(&self) -> InterruptionTime {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.request.is_some() {
-            return None;
-        }
-        self.clock.sample()
+        state.interruption_time(|| self.clock.sample())
     }
 
     pub(crate) fn requested_at(&self) -> Option<tokio::time::Instant> {
@@ -359,6 +376,24 @@ mod tests {
     use tokio::sync::{Barrier, watch};
 
     use super::*;
+
+    #[tokio::test]
+    async fn missing_sample_preserves_pre_request_order() {
+        let mut state = ShutdownState::default();
+        assert!(matches!(
+            state.interruption_time(|| None),
+            InterruptionTime::BeforeStop { sampled_at: None }
+        ));
+        state.record_request(
+            tokio::time::Instant::now(),
+            crate::RuntimeShutdownCause::Requested,
+            EnclosingClock::Absent,
+        );
+        assert!(matches!(
+            state.interruption_time(|| panic!("an existing stop needs no sample")),
+            InterruptionTime::DuringStop
+        ));
+    }
 
     fn test_task_id() -> tokio::task::Id {
         let handle = tokio::spawn(async {});

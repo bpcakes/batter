@@ -226,7 +226,11 @@ impl PhasedJobHandler for Invocation<'_> {
                 "Provider work phases could not be derived from this invocation.",
             ),
             PhasedJobFailure::Phases(PhasedFailure::Report(report)) => {
-                if phase_panicked(report.work()) || phase_panicked(report.finalization()) {
+                if report.work_observer_panic().is_some()
+                    || report.finalization_observer_panic().is_some()
+                    || phase_panicked(report.work())
+                    || phase_panicked(report.finalization())
+                {
                     return JobFailure::panicked("job.handler_panic", "Job handler panicked.");
                 }
                 if let Err(work) = report.work().classify()

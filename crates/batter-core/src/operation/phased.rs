@@ -189,6 +189,8 @@ impl<W, F> PhasedOperation<W, F> {
         PhasedReport {
             work: scope.work,
             finalization: finalized,
+            work_observer_panic: None,
+            finalization_observer_panic: None,
         }
     }
 }

@@ -287,8 +287,8 @@ impl TaskRegistry {
         let Some(shutdown) = &state.shutdown else {
             return;
         };
-        let prior_at = shutdown.historical_timestamp();
-        state.callbacks.record_callback(prior_at, failure);
+        let time = shutdown.interruption_time();
+        state.callbacks.record_callback(time, failure);
     }
 
     #[cfg(test)]
@@ -564,11 +564,13 @@ impl TaskRegistry {
                 disposition: classification.disposition,
             };
             // Only interrupted best-effort joins need a historical timestamp.
-            if entry.aborted
-                && record.error.is_some()
-                && let Some(at) = shutdown.historical_timestamp()
-            {
-                state.callbacks.record_prior_abort(at, record);
+            if entry.aborted && record.error.is_some() {
+                match shutdown.interruption_time() {
+                    crate::shutdown::InterruptionTime::BeforeStop { sampled_at } => {
+                        state.callbacks.record_prior_abort(sampled_at, record)
+                    }
+                    crate::shutdown::InterruptionTime::DuringStop => state.records.push(record),
+                }
             } else if record.error.is_some() || shutdown.is_requested() {
                 state.records.push(record);
             }

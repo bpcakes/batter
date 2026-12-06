@@ -1,4 +1,8 @@
-use std::{fmt, num::NonZeroUsize, sync::Arc};
+use std::{
+    fmt,
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+};
 
 use tokio::task::JoinError;
 
@@ -59,6 +63,12 @@ pub enum RuntimeShutdownFailure {
     /// [`crate::low_level::classify_assuming_owned_callbacks`] permits cleanup
     /// only when the caller explicitly accepts callback-ownership obligations.
     EarlierCallbackInterruptions { count: u64 },
+    /// Callback or best-effort abort interruptions preceded the native request,
+    /// but their clock samples failed. Cleanup cannot be authorized.
+    ///
+    /// Migration: exhaustive matches on `RuntimeShutdownFailure` must handle
+    /// `UnsampledInterruptions` for pre-request history without timestamps.
+    UnsampledInterruptions { count: NonZeroU64 },
     /// Native work had not settled when the graceful allowance elapsed.
     GracefulTimeout,
     /// Tasks did not settle within the total allowance after aborting.
@@ -101,6 +111,10 @@ impl fmt::Display for RuntimeShutdownFailure {
                 f,
                 "jobs runtime observed {count} callback interruption(s) before stopping began"
             ),
+            Self::UnsampledInterruptions { count } => write!(
+                f,
+                "jobs runtime could not timestamp {count} interruption(s) before the native stop request"
+            ),
             Self::GracefulTimeout => {
                 f.write_str("jobs runtime native work did not settle within the graceful allowance")
             }
@@ -129,6 +143,7 @@ impl std::error::Error for RuntimeShutdownFailure {
             | Self::LoopExitedUnexpectedly { .. }
             | Self::CallbackInterrupted { .. }
             | Self::EarlierCallbackInterruptions { .. }
+            | Self::UnsampledInterruptions { .. }
             | Self::GracefulTimeout
             | Self::AbortTimeout { .. }
             | Self::UnrepresentableDeadline
@@ -169,6 +184,10 @@ impl fmt::Debug for RuntimeShutdownFailure {
                 .finish(),
             Self::EarlierCallbackInterruptions { count } => f
                 .debug_struct("EarlierCallbackInterruptions")
+                .field("count", count)
+                .finish(),
+            Self::UnsampledInterruptions { count } => f
+                .debug_struct("UnsampledInterruptions")
                 .field("count", count)
                 .finish(),
             Self::GracefulTimeout => f.write_str("GracefulTimeout"),

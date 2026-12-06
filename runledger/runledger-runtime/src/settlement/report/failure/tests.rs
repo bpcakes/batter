@@ -132,6 +132,12 @@ async fn display_messages_are_unchanged() {
             "jobs runtime observed 3 callback interruption(s) before stopping began",
         ),
         (
+            RuntimeShutdownFailure::UnsampledInterruptions {
+                count: std::num::NonZeroU64::MIN,
+            },
+            "jobs runtime could not timestamp 1 interruption(s) before the native stop request",
+        ),
+        (
             RuntimeShutdownFailure::GracefulTimeout,
             "jobs runtime native work did not settle within the graceful allowance",
         ),
