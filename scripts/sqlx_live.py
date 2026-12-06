@@ -204,6 +204,7 @@ TARGETS = {
         "maintenance_without_its_cleanup_selection_never_becomes_ready",
     },
     "earlier_interruptions_live": {
+        "stop_time_work_timeout_after_earlier_work_panic_denies_cleanup",
         "conservative_register_in_skips_pool_close_and_classifies_clean_stop_after_earlier_timeout",
         "assumed_owned_callbacks_closes_pool_and_classifies_clean_stop_after_earlier_timeout",
         "conservative_register_in_with_active_periodic_support_escalates_and_fails",

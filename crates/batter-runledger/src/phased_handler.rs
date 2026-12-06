@@ -3,8 +3,9 @@ mod late;
 use crate::{JobPhasesRejection, job_phases};
 use batter_core::{
     ConfigurationError,
+    command::CommandCause,
     operation::{
-        OperationContext, OperationPhases, PhaseOutcome, PhasedFailure,
+        Interruption, OperationContext, OperationPhases, PhaseOutcome, PhasedFailure,
         low_level::{ScopedPhases, drive_phases},
     },
 };
@@ -12,7 +13,9 @@ pub use late::{LateJobFinalization, LateJobSettlement};
 use late::{RecoveredCompletion, late_value};
 use runledger_core::{
     jobs::{
-        JobCompletion, JobContext, JobDeadLetterInfo, JobExecution, JobFailure, JobHandler, JobType,
+        JobCompletion, JobContext, JobDeadLetterInfo, JobExecution, JobFailure, JobHandler,
+        JobType,
+        low_level::{JobCallbackInterruption, record_callback_interruption},
     },
     prelude::async_trait,
 };
@@ -140,6 +143,8 @@ pub trait PhasedJobHandler: Send + Sync {
 
 /// A native handler whose work/finalization sequence is owned by the adapter.
 /// Register this value directly with the native registry or catalog.
+/// The adapter reports a started phase's panic or deadline drop to the native
+/// worker when the phase ends, independently of application failure policy.
 ///
 /// Migration: `job_phases` was removed. Move work and finalization into
 /// `PhasedJobHandler` and register this adapter. No deprecated shim is kept
@@ -269,6 +274,27 @@ enum DriverState {
     SettlingLate,
 }
 
+// Only called for an entered callback. A returned value or domain error can
+// miss its deadline without having been interrupted. Invocation cancellation
+// itself belongs to the native owner that ends or drops the handler.
+fn record_phase_exit<T, E>(execution: JobExecution<'_>, outcome: &PhaseOutcome<T, E>) {
+    let Err(failure) = outcome.classify() else {
+        return;
+    };
+    let cause = match failure.returned_result() {
+        _ if failure.destruction_panic().is_some() => JobCallbackInterruption::Panicked,
+        Err(CommandCause::Panicked(_)) => JobCallbackInterruption::Panicked,
+        Err(CommandCause::Interrupted(Interruption::DeadlineExceeded)) => {
+            JobCallbackInterruption::TimedOut
+        }
+        Ok(_)
+        | Err(CommandCause::Failed(_) | CommandCause::Interrupted(Interruption::Cancelled)) => {
+            return;
+        }
+    };
+    record_callback_interruption(execution, cause);
+}
+
 impl<'a, H: PhasedJobHandler> ScopedPhases for Driver<'a, H> {
     type Work = H::Output;
     type WorkError = H::Error;
@@ -291,11 +317,18 @@ impl<'a, H: PhasedJobHandler> ScopedPhases for Driver<'a, H> {
             payload,
         )
     }
+    fn work_finished(&mut self, work: &PhaseOutcome<H::Output, H::Error>) {
+        if matches!(self.state, DriverState::Working) {
+            record_phase_exit(self.execution, work);
+        }
+    }
+
     fn finalize<'s>(
         &'s mut self,
         context: &'s OperationContext,
         work: &'s PhaseOutcome<H::Output, H::Error>,
     ) -> impl std::future::Future<Output = Result<JobCompletion, H::Error>> + Send + 's {
+        self.state = DriverState::Finalizing;
         if let Some(value) = late_value(work)
             && let Some(future) = self
                 .handler
@@ -309,11 +342,19 @@ impl<'a, H: PhasedJobHandler> ScopedPhases for Driver<'a, H> {
             self.state = DriverState::SettlingLate;
             return future;
         }
-        self.state = DriverState::Finalizing;
         self.handler.finalize(JobFinalization {
             execution: self.execution,
             context,
             work,
         })
+    }
+
+    fn finalization_finished(&mut self, finalization: &PhaseOutcome<JobCompletion, H::Error>) {
+        if matches!(
+            self.state,
+            DriverState::Finalizing | DriverState::SettlingLate
+        ) {
+            record_phase_exit(self.execution, finalization);
+        }
     }
 }

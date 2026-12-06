@@ -46,6 +46,11 @@ pub trait ScopedPhases: Send {
         context: &'a OperationContext,
     ) -> impl Future<Output = Result<Self::Work, Self::WorkError>> + Send + 'a;
 
+    /// Observe the work outcome synchronously after destruction and before
+    /// cancelling the work context or entering finalization. Also called when
+    /// preflight rejected work before the callback was invoked.
+    fn work_finished(&mut self, _work: &PhaseOutcome<Self::Work, Self::WorkError>) {}
+
     /// Execute only after work's future has been destroyed and its context
     /// cancelled. A returned work error or panic cannot skip this call.
     fn finalize<'a>(
@@ -53,6 +58,14 @@ pub trait ScopedPhases: Send {
         context: &'a OperationContext,
         work: &'a PhaseOutcome<Self::Work, Self::WorkError>,
     ) -> impl Future<Output = Result<Self::Final, Self::FinalError>> + Send + 'a;
+
+    /// Observe the finalization outcome after destruction and before cancelling
+    /// its context or returning the combined result. Includes preflight refusal.
+    fn finalization_finished(
+        &mut self,
+        _finalization: &PhaseOutcome<Self::Final, Self::FinalError>,
+    ) {
+    }
 }
 
 /// Checked adapter result; success requires both phases to succeed.
@@ -89,8 +102,9 @@ pub async fn drive_phases<P: ScopedPhases>(
         )
         .await;
         let work = PhaseOutcome::new(result, interruption, destruction);
+        driver.work_finished(&work);
         phases.work.cancel();
-        let mut final_scope = (driver, &phases.finalization, &work);
+        let mut final_scope = (&mut *driver, &phases.finalization, &work);
         let (result, interruption, destruction) = command::run_work(
             &mut final_scope,
             &phases.finalization,
@@ -98,12 +112,10 @@ pub async fn drive_phases<P: ScopedPhases>(
             &mut command::NoSignals,
         )
         .await;
+        let finalization = PhaseOutcome::new(result, interruption, destruction);
+        driver.finalization_finished(&finalization);
         phases.finalization.cancel();
-        PhasedReport {
-            work,
-            finalization: PhaseOutcome::new(result, interruption, destruction),
-        }
-        .into_owned_checked()
+        PhasedReport { work, finalization }.into_owned_checked()
     })
     .await
 }

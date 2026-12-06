@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use runledger_core::jobs::{
     JobExecutionError, JobExecutionServices, JobExecutionUpdate, JobInvocation,
+    low_level::JobCallbackInterruption,
 };
 use runledger_postgres::jobs::{
     JobLeaseIdentity, JobOrdinaryProgressUpdate, update_job_ordinary_progress_for_lease,
@@ -11,7 +12,8 @@ use runledger_postgres::{DbPool, Error};
 use tokio::sync::Notify;
 use tokio::time::{Duration, Instant, timeout_at};
 
-use super::execution::is_lease_owner_mismatch_error;
+use super::execution::{HANDLER_PANIC_MESSAGE, is_lease_owner_mismatch_error};
+use crate::{RuntimeCallbackFailure, settlement::TaskRegistry};
 
 /// Borrowed only for the worker-owned handler future; it cannot outlive it.
 pub(super) struct LeaseExecutionServices<'a> {
@@ -19,6 +21,7 @@ pub(super) struct LeaseExecutionServices<'a> {
     identity: JobLeaseIdentity<'a>,
     deadline: Instant,
     invocation: JobInvocation,
+    settlement: &'a TaskRegistry,
     lease_lost: AtomicBool,
     lease_lost_notification: Notify,
 }
@@ -29,12 +32,14 @@ impl<'a> LeaseExecutionServices<'a> {
         identity: JobLeaseIdentity<'a>,
         deadline: Instant,
         invocation: JobInvocation,
+        settlement: &'a TaskRegistry,
     ) -> Self {
         Self {
             pool,
             identity,
             deadline,
             invocation,
+            settlement,
             lease_lost: AtomicBool::new(false),
             lease_lost_notification: Notify::new(),
         }
@@ -61,6 +66,17 @@ impl JobExecutionServices for LeaseExecutionServices<'_> {
 
     fn invocation(&self) -> Option<JobInvocation> {
         Some(self.invocation.clone())
+    }
+
+    fn record_callback_interruption(&self, cause: JobCallbackInterruption) {
+        let callback = "job_handler";
+        self.settlement.record_callback(match cause {
+            JobCallbackInterruption::Panicked => RuntimeCallbackFailure::Panicked {
+                callback,
+                message: HANDLER_PANIC_MESSAGE.to_owned(),
+            },
+            JobCallbackInterruption::TimedOut => RuntimeCallbackFailure::TimedOut { callback },
+        });
     }
 
     async fn persist_progress(

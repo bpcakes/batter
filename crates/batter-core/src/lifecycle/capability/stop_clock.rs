@@ -256,14 +256,20 @@ impl ShutdownSignal {
     /// Returns `None` before forced cancellation or when the exact
     /// cancellation instant could not be sampled on the owning driver clock
     /// (for example, an uncertain lower-bound fallback on a foreign runtime or
-    /// a translated prelaunch forced stop). The supervisor's driver records
-    /// the instant as it requests the cancellation, before anyone can observe
-    /// it, so work that shares the cancel allowance with the operations
-    /// cancelled then, such as closing connections halfway to
-    /// [`Self::abort_deadline`], measures from here rather than from its own,
-    /// possibly later, observation of [`Self::cancelled`]. The driver's own
-    /// scheduling delay can still make the instant later than the drain
-    /// allowance. Read-only, like the deadline.
+    /// a translated prelaunch forced stop). Even with an exact sample, this
+    /// method returns `None` if the caller uses a different clock domain.
+    /// For a current-thread Tokio driver, the caller must be on that same
+    /// runtime. Multithread Tokio runtimes and threads outside Tokio share
+    /// the system clock. Use [`Self::is_cancelled`] to check cancellation
+    /// from any thread.
+    ///
+    /// The supervisor's driver records the instant as it requests the
+    /// cancellation, before anyone can observe it, so work that shares the
+    /// cancel allowance with the operations cancelled then, such as closing
+    /// connections halfway to [`Self::abort_deadline`], measures from here
+    /// rather than from its own, possibly later, observation of
+    /// [`Self::cancelled`]. The driver's own scheduling delay can still make
+    /// the instant later than the drain allowance. Read-only, like the deadline.
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};
@@ -294,6 +300,10 @@ impl ShutdownSignal {
     /// // The worker outlasted drain, so cancellation began no earlier than the
     /// // drain allowance after the stop; a busy runtime can only delay it.
     /// assert!(forced + allowance >= abort);
+    /// std::thread::spawn(move || {
+    ///     assert!(signal.is_cancelled());
+    ///     assert!(signal.forced_cancellation_at().is_none());
+    /// }).join().expect("observer thread finished");
     /// # Ok(()) }
     /// ```
     pub fn forced_cancellation_at(&self) -> Option<tokio::time::Instant> {

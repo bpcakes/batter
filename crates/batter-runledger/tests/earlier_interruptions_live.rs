@@ -50,6 +50,9 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[path = "earlier_interruptions_live/phased.rs"]
+mod phased;
+
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 static NEXT_SCHEMA: AtomicUsize = AtomicUsize::new(0);
@@ -219,7 +222,7 @@ async fn start_worker(
     url: String,
     schema: String,
     drain: Duration,
-    handler: ScriptedHandler,
+    handler: impl JobHandler + 'static,
     mode: RegistrationMode,
     extras: WorkerExtras,
 ) -> (batter_core::lifecycle::RunningSupervisor, sqlx::PgPool) {
@@ -379,7 +382,11 @@ async fn assert_assumed_cleaned(outcome: ShutdownOutcome, pool: &sqlx::PgPool) {
     ));
 }
 
-async fn assert_stop_time_callback_skipped(outcome: ShutdownOutcome, pool: &sqlx::PgPool) {
+async fn assert_stop_time_callback_skipped(
+    outcome: ShutdownOutcome,
+    pool: &sqlx::PgPool,
+    prior: u64,
+) {
     let ShutdownOutcome::Failed(failed) = outcome else {
         panic!("callback interrupted during stop must classify as Failed: {outcome:?}");
     };
@@ -403,7 +410,7 @@ async fn assert_stop_time_callback_skipped(outcome: ShutdownOutcome, pool: &sqlx
         native.native().settlement(),
         RuntimeShutdownSettlement::Settled
     ));
-    assert_eq!(native.native().prior_callback_interruptions(), 0);
+    assert_eq!(native.native().prior_callback_interruptions(), prior);
     assert_eq!(native.native().callback_failures().len(), 1);
     assert_eq!(
         native.native().callback_failures()[0].callback(),
@@ -598,7 +605,7 @@ async fn callback_interrupted_during_stop_still_skips_pool_close_with_assumed_ow
         release_panic.notify_waiters();
 
         let outcome = running.wait_outcome().await;
-        assert_stop_time_callback_skipped(outcome, &pool).await;
+        assert_stop_time_callback_skipped(outcome, &pool, 0).await;
         Ok(())
     })
     .await
@@ -639,7 +646,7 @@ async fn same_poll_stop_request_and_handler_panic_skips_pool_close_in_both_modes
             let outcome = tokio::time::timeout(Duration::from_secs(15), running.wait_outcome())
                 .await
                 .unwrap();
-            assert_stop_time_callback_skipped(outcome, &pool).await;
+            assert_stop_time_callback_skipped(outcome, &pool, 0).await;
             Ok(())
         })
         .await

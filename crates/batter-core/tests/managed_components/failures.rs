@@ -412,12 +412,15 @@ async fn custom_diagnostic_extraction_decouples_retained_view_and_catches_panic(
     running_panic.status().wait_ready().await.unwrap();
     let report_panic = running_panic.shutdown().await.unwrap();
     let outcome = &report_panic.managed[0].outcome;
+    let evidence = outcome.settlement.as_ref().unwrap();
+    assert!(evidence.downcast_ref::<()>().is_none());
+    assert!(evidence.downcast_ref::<PanickingDiagnostic>().is_none());
     assert!(matches!(
         &outcome.failures[..],
         [ManagedFailure::Panicked(_)]
     ));
     assert_eq!(
-        outcome.settlement.as_ref().unwrap().disposition(),
+        evidence.disposition(),
         batter_core::lifecycle::ManagedDisposition::Unsettled
     );
     assert!(!closed_panic.load(Ordering::SeqCst));

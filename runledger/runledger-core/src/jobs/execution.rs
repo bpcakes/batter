@@ -77,6 +77,24 @@ impl From<JobExecutionError> for JobFailure {
     }
 }
 
+/// Execution evidence from a callback inside a handler, independent of the
+/// handler's eventual durable job result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobCallbackInterruption {
+    /// Callback construction, polling or destruction panicked.
+    Panicked,
+    /// A callback future was dropped because its deadline elapsed.
+    TimedOut,
+}
+
+/// Report one nested callback interruption at the point the adapter observes
+/// it, before running another callback or classifying the job result. Report
+/// only callbacks that started. A late return or an application error alone
+/// supplies no interruption evidence.
+pub fn record_callback_interruption(execution: JobExecution<'_>, cause: JobCallbackInterruption) {
+    execution.services.record_callback_interruption(cause);
+}
+
 /// Runtime implementation of services for one exact execution.
 ///
 /// Custom runtimes must bind writes to the context's live lease, return success
@@ -90,6 +108,12 @@ pub trait JobExecutionServices: Send + Sync {
         &self,
         update: JobExecutionUpdate<'_>,
     ) -> Result<(), JobExecutionError>;
+
+    /// Record a contained callback interruption on this invocation's shutdown
+    /// clock. Runtimes that classify shutdown using callback history must
+    /// implement this hook. The default discards it for services without
+    /// shutdown accounting.
+    fn record_callback_interruption(&self, _cause: JobCallbackInterruption) {}
 
     /// Observation of this exact invocation's exit, when this runtime owns it.
     ///

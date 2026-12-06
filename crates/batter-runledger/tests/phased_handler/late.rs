@@ -2,7 +2,7 @@ use super::*;
 use batter_runledger::{LateJobFinalization, LateJobSettlement};
 use runledger_core::jobs::{
     JobContext, JobExecution, JobExecutionError, JobExecutionServices, JobExecutionUpdate,
-    JobHandler, JobInvocation, JobInvocationOwner,
+    JobHandler, JobInvocation, JobInvocationOwner, low_level::JobCallbackInterruption,
 };
 use std::{pin::Pin, task::Poll};
 use tokio::time::Instant;
@@ -177,6 +177,7 @@ impl PhasedJobHandler for LateProbe {
 struct Services {
     deadline: Instant,
     invocation: JobInvocation,
+    interruptions: Mutex<Vec<JobCallbackInterruption>>,
 }
 #[async_trait]
 impl JobExecutionServices for Services {
@@ -189,6 +190,9 @@ impl JobExecutionServices for Services {
     fn invocation(&self) -> Option<JobInvocation> {
         Some(self.invocation.clone())
     }
+    fn record_callback_interruption(&self, cause: JobCallbackInterruption) {
+        self.interruptions.lock().unwrap().push(cause);
+    }
     async fn persist_progress(&self, _: JobExecutionUpdate<'_>) -> Result<(), JobExecutionError> {
         Ok(())
     }
@@ -199,6 +203,7 @@ fn fixture(work: Work, settlement: Settlement) -> (LateProbe, Services, JobConte
     let services = Services {
         deadline: Instant::now() + Duration::from_millis(200),
         invocation: owner.invocation(),
+        interruptions: Mutex::default(),
     };
     let probe = LateProbe {
         work,
@@ -243,6 +248,16 @@ async fn only_explicit_settlement_of_a_clean_late_value_can_recover() {
             work == Work::Late,
             "{work:?}"
         );
+        let expected = match work {
+            Work::PollPanic | Work::DropPanic => &[JobCallbackInterruption::Panicked][..],
+            Work::Missing => &[JobCallbackInterruption::TimedOut][..],
+            Work::OnTime | Work::Late | Work::Error | Work::Cancelled => &[],
+        };
+        assert_eq!(
+            *services.interruptions.lock().unwrap(),
+            expected,
+            "{work:?}"
+        );
     }
 }
 
@@ -269,6 +284,18 @@ async fn failed_settlement_retains_both_phases_and_cannot_recover() {
             .execute_with_services(JobExecution::new(&context, &services), Value::Null)
             .await;
         assert!(selected.load(Ordering::SeqCst), "{settlement:?}");
+        let expected = match settlement {
+            Settlement::PollPanic | Settlement::DropPanic => {
+                &[JobCallbackInterruption::Panicked][..]
+            }
+            Settlement::Pending => &[JobCallbackInterruption::TimedOut][..],
+            _ => &[],
+        };
+        assert_eq!(
+            *services.interruptions.lock().unwrap(),
+            expected,
+            "{settlement:?}"
+        );
         assert_eq!(
             ordinary.load(Ordering::SeqCst),
             settlement == Settlement::Decline

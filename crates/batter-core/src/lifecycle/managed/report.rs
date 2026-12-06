@@ -112,10 +112,18 @@ impl ManagedDisposition {
 /// Classification does not discard native errors, aborted tasks or descendants.
 #[derive(Clone)]
 pub struct SettlementEvidence {
-    report: Arc<dyn Any + Send + Sync>,
-    disposition: ManagedDisposition,
+    diagnostic: Diagnostic,
     /// Every panic caught from the adapter's hooks, in call order.
     pub(super) classification_failures: Vec<ManagedFailure>,
+}
+
+#[derive(Clone)]
+enum Diagnostic {
+    Retained {
+        report: Arc<dyn Any + Send + Sync>,
+        disposition: ManagedDisposition,
+    },
+    ExtractionPanicked,
 }
 
 impl SettlementEvidence {
@@ -128,27 +136,22 @@ impl SettlementEvidence {
                 payload,
             ))));
         };
-        // `into_diagnostic` consumes the report, so its panic leaves no evidence.
-        let lost = || Arc::new(()) as Arc<dyn Any + Send + Sync>;
-        let (disposition, report) = match (classified, diagnostic) {
-            (Ok(disposition), Ok(report)) => (disposition, report),
-            (Err(payload), Ok(report)) => {
+        let disposition = classified.unwrap_or_else(|payload| {
+            retain(payload);
+            ManagedDisposition::Unsettled
+        });
+        let diagnostic = match diagnostic {
+            Ok(report) => Diagnostic::Retained {
+                report,
+                disposition,
+            },
+            Err(payload) => {
                 retain(payload);
-                (ManagedDisposition::Unsettled, report)
-            }
-            (Ok(_), Err(payload)) => {
-                retain(payload);
-                (ManagedDisposition::Unsettled, lost())
-            }
-            (Err(classifying), Err(extracting)) => {
-                retain(classifying);
-                retain(extracting);
-                (ManagedDisposition::Unsettled, lost())
+                Diagnostic::ExtractionPanicked
             }
         };
         Self {
-            disposition,
-            report,
+            diagnostic,
             classification_failures,
         }
     }
@@ -167,34 +170,60 @@ impl SettlementEvidence {
     /// `SettlementEvidence::allows_dependency_cleanup` with a match on `evidence.disposition()`.
     #[must_use]
     pub fn disposition(&self) -> ManagedDisposition {
-        self.disposition
+        match &self.diagnostic {
+            Diagnostic::Retained { disposition, .. } => *disposition,
+            Diagnostic::ExtractionPanicked => ManagedDisposition::Unsettled,
+        }
     }
 
     pub(super) fn reconcile_stop_clock(&mut self, stop_started: Instant) {
-        self.disposition = self.disposition.reconcile_stop_clock(stop_started);
+        if let Diagnostic::Retained { disposition, .. } = &mut self.diagnostic {
+            *disposition = disposition.reconcile_stop_clock(stop_started);
+        }
     }
 
     /// Borrow the original adapter diagnostic report for explicit trusted
-    /// inspection.
+    /// inspection. Returns `None` if extraction panicked or the payload has
+    /// a different type.
     pub fn downcast_ref<R: Any + Send + Sync + 'static>(&self) -> Option<&R> {
-        self.report.downcast_ref()
+        match &self.diagnostic {
+            Diagnostic::Retained { report, .. } => report.downcast_ref(),
+            Diagnostic::ExtractionPanicked => None,
+        }
     }
 }
 
 impl ManagedSettlement for SettlementEvidence {
     fn disposition(&self) -> ManagedDisposition {
-        self.disposition
+        self.disposition()
     }
+}
+
+#[test]
+fn extracted_unit_is_a_present_diagnostic() {
+    struct UnitDiagnostic;
+    impl ManagedSettlement for UnitDiagnostic {
+        fn disposition(&self) -> ManagedDisposition {
+            ManagedDisposition::Unsettled
+        }
+
+        fn into_diagnostic(self) -> Arc<dyn Any + Send + Sync> {
+            Arc::new(())
+        }
+    }
+
+    let evidence = SettlementEvidence::new(UnitDiagnostic);
+    assert_eq!(evidence.downcast_ref::<()>(), Some(&()));
 }
 
 impl fmt::Debug for SettlementEvidence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SettlementEvidence")
-            .field("disposition", &self.disposition)
-            .field("success", &self.disposition.is_success())
+            .field("disposition", &self.disposition())
+            .field("success", &self.disposition().is_success())
             .field(
                 "allows_dependency_cleanup",
-                &self.disposition.allows_dependency_cleanup(),
+                &self.disposition().allows_dependency_cleanup(),
             )
             .finish_non_exhaustive()
     }
