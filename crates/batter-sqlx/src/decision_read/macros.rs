@@ -16,8 +16,8 @@ mod expand;
 /// features such as `json` used by the statement's parameters) in the
 /// **calling** crate; `batter-sqlx` itself keeps `macros`, `offline`, and
 /// `json` disabled. Verification runs against committed `.sqlx/` offline
-/// metadata when `SQLX_OFFLINE=true` (or `DATABASE_URL` is unset), against a
-/// live PostgreSQL database when online, and participates natively in
+/// metadata when `SQLX_OFFLINE=true` or the package's database URL is absent or
+/// empty. Online checks use live PostgreSQL descriptions and participate in
 /// `cargo sqlx prepare` and `cargo sqlx prepare --check`.
 ///
 /// Start each offline and online check in a fresh Cargo build directory and
@@ -29,8 +29,21 @@ mod expand;
 ///
 /// Select the packages, targets, and feature sets that contain the queries you ship
 /// or test. For a package-local `.sqlx/`, run these commands from the package
-/// directory, substituting your package name and exporting `DATABASE_URL`
-/// for the intended live schema.
+/// directory, substituting your package name. Use the same explicit, absolute
+/// `SQLX_OFFLINE_DIR` for offline verification and the shipped build. SQLx searches
+/// that directory before the package and workspace caches, while `prepare --check`
+/// compares live descriptions to `.sqlx/`. The example verifies that the shipping
+/// directory is the prepared cache or a byte-identical copy. Export the selector
+/// in both jobs even if development builds take it from `.env` or Cargo config.
+/// During `prepare --check`, Cargo must allow the CLI to set `SQLX_OFFLINE=false`
+/// and use its own temporary `SQLX_OFFLINE_DIR` for newly described queries.
+///
+/// Before the online check, export the URL of the intended database for the CLI
+/// and for **each selected query package**. List their distinct variable names
+/// in the loop below. The default is `DATABASE_URL`. For example, if a member's
+/// `sqlx.toml` sets `common.database-url-var = "REPORTING_DATABASE_URL"`, use
+/// `for url_var in DATABASE_URL REPORTING_DATABASE_URL`. A successful CLI
+/// connection still allows a member with an absent or empty URL to use cached metadata.
 ///
 /// ```sh
 /// fresh_schema_check() (
@@ -40,19 +53,31 @@ mod expand;
 ///   export RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
 ///   "$@"
 /// )
+/// for url_var in DATABASE_URL; do
+///   if [ -z "$(printenv "$url_var")" ]; then
+///     echo "Export $url_var for live schema verification" >&2
+///     exit 1
+///   fi
+/// done
+/// release_cache=$(CDPATH= cd -- "${SQLX_OFFLINE_DIR:-.sqlx}" && pwd -P) || exit 1
+/// export SQLX_OFFLINE_DIR="$release_cache"
+/// diff -qr .sqlx "$SQLX_OFFLINE_DIR" &&
 /// SQLX_OFFLINE=true fresh_schema_check \
 ///   cargo check --locked -p my_consumer --all-targets --all-features &&
-/// DATABASE_URL="${DATABASE_URL:?export DATABASE_URL for the live check}" fresh_schema_check \
+/// fresh_schema_check \
 ///   cargo sqlx prepare --check -- --locked -p my_consumer --all-targets --all-features
 /// ```
 ///
 /// For a shared workspace cache, run from the workspace root. Replace
 /// `-p my_consumer` with Cargo's `--workspace` in both commands and add SQLx's
-/// `--workspace` before `--check` to select the root `.sqlx/`. If feature
-/// combinations compile different queries or are mutually exclusive, run both
-/// checks for each supported combination with the corresponding Cargo feature
-/// flags. SQLx can warn about unused metadata and still succeed when a target
-/// containing a query was skipped.
+/// `--workspace` before `--check` to select the root `.sqlx/`. The CLI passes
+/// its connection URL to Cargo as `DATABASE_URL`, so members using that name
+/// must target that database. Verify packages separately with package-local
+/// caches if identical SQL needs different descriptions on different databases.
+/// If feature combinations compile different queries or are mutually exclusive,
+/// run both checks for each supported combination with the corresponding Cargo
+/// feature flags. SQLx can warn about unused metadata and still succeed when a
+/// target containing a query was skipped.
 ///
 /// For incremental offline builds on stable Rust, track the metadata sources in
 /// the consuming package's `build.rs`. This example uses a package-local
@@ -94,7 +119,9 @@ mod expand;
 /// Vector binds support SQLx's default slice inputs and configured owned
 /// inputs. For example, `Vec<Option<i64>>` binds to `bigint[]` with its
 /// default mapping or with `"INT8[]" = "Vec<Option<i64>>"` in `sqlx.toml`.
-/// An owned mapping checks the element type including `Option`. `Vec<u8>`
+/// An owned mapping checks the element type including `Option`. A nullable
+/// slice such as `&[Option<i64>]` binds with either the default `bigint[]`
+/// mapping or `"INT8[]" = "&[Option<i64>]"`. `Vec<u8>`
 /// likewise supports the default `bytea` input and `BYTEA = "Vec<u8>"`.
 ///
 /// **Shared Rust parameter types:** SQLx maps some distinct PostgreSQL types
@@ -182,13 +209,10 @@ macro_rules! decision_query_execute {
 ///
 /// Requires `sqlx` with its `macros` feature (plus any optional SQLx type
 /// features such as `json` used by the statement) in the **calling** crate;
-/// `batter-sqlx` keeps `macros`, `offline`, and `json` disabled. Verification
-/// runs against committed `.sqlx/` offline metadata when `SQLX_OFFLINE=true`
-/// (or `DATABASE_URL` is unset), against a live PostgreSQL database when
-/// online, and participates natively in `cargo sqlx prepare` and
-/// `cargo sqlx prepare --check`. See [`crate::decision_query_execute!`] for
-/// package, target, feature, and compiler cache selection in schema checks, the consumer's
-/// `build.rs` for incremental builds, and supported text and vector mappings.
+/// `batter-sqlx` keeps `macros`, `offline`, and `json` disabled. See
+/// [`crate::decision_query_execute!`] for verifying the shipped offline metadata
+/// against each package's live database, selecting targets and features,
+/// tracking incremental builds, and supported text and array mappings.
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed

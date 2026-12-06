@@ -606,6 +606,18 @@ pub fn borrowed(text: String) -> sqlx::PgDecisionQuery<sqlx::PgCheckedScalar<boo
     facade.execute(check, case)
     config.write_text(overrides.replace('Vec<Option<i64>>', 'Vec<i64>'))
     assert_check_fails(facade, cargo, case, target, "vector-nullability", ("error[E0277]", "Option", "i64"))
+
+    with (case / "src/lib.rs").open("a") as source:
+        source.write(f'''pub fn slice(values: &[Option<i64>], bytes: &[u8]) -> sqlx::PgDecisionQuery<sqlx::PgCheckedScalar<i32>> {{
+    let _ = sqlx::decision_query_scalar!(r#"{VECTOR_SQL}"#, Some(values), bytes);
+    sqlx::decision_query_scalar!(r#"{VECTOR_SQL}"#, values, bytes)
+}}
+''')
+    slices = '[macros.type-overrides]\n"INT8[]" = "&[Option<i64>]"\n"TEXT[]" = "&[Option<&str>]"\n'
+    config.write_text(slices)
+    facade.execute(check, case)
+    config.write_text(slices.replace("Option<i64>", "Option<i32>"))
+    assert_check_fails(facade, cargo, case, target, "slice-element-width", ("Option<i32>", "i64"), "--lib")
     config.write_text("")
     facade.execute(check, case)
 

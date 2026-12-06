@@ -243,7 +243,7 @@ impl NonOptional for &Value {
 }
 
 impl super::private::CheckedElement<Value> for Value {}
-impl super::private::CheckedVectorElement<Value> for Value {}
+impl super::private::ExactElement<Value> for Value {}
 impl ScalarElement for Value {
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         encode_jsonb_slice(s.map(JsonbSlice::Owned), args)

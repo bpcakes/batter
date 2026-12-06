@@ -48,21 +48,21 @@ pub(super) mod private {
     /// SQLx's element type for a supported slice-shaped parameter.
     pub trait CheckedElement<W> {}
 
-    /// Element of a configured owned-vector input. Preserve the Rust type and
+    /// Element of an owned vector or explicitly nullable slice. Preserve the Rust type and
     /// its SQL nullability, erasing borrow lifetimes only in the type witness.
-    pub trait CheckedVectorElement<W> {}
-    impl<T: 'static + ?Sized> CheckedVectorElement<&'static T> for &T {}
-    impl<T: 'static + ToOwned + ?Sized> CheckedVectorElement<std::borrow::Cow<'static, T>>
+    pub trait ExactElement<W> {}
+    impl<T: 'static + ?Sized> ExactElement<&'static T> for &T {}
+    impl<T: 'static + ToOwned + ?Sized> ExactElement<std::borrow::Cow<'static, T>>
         for std::borrow::Cow<'_, T>
     {
     }
-    impl<E: CheckedVectorElement<W>, W> CheckedVectorElement<Option<W>> for Option<E> {}
+    impl<E: ExactElement<W>, W> ExactElement<Option<W>> for Option<E> {}
 
     // BYTEA and numeric arrays share the slice witness. A single container
     // impl lets SQLx infer whether an integer literal denotes a byte or an
     // array element. PgDecisionBind still selects the actual wire encoder.
     impl CheckedElement<u8> for u8 {}
-    impl CheckedVectorElement<u8> for u8 {}
+    impl ExactElement<u8> for u8 {}
 
     pub trait ScalarElement: Sized {
         fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError>;
@@ -267,7 +267,7 @@ macro_rules! impl_owned_scalar {
 macro_rules! impl_owned_element {
     ($($ty:ty => $wire:ty),* $(,)?) => { $(
         impl private::CheckedElement<$wire> for $ty {}
-        impl private::CheckedVectorElement<$ty> for $ty {}
+        impl private::ExactElement<$ty> for $ty {}
         impl private::ScalarElement for $ty {
             fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_arr::<Self, _>(args, s) }
             fn encode_opt_elem_arr(s: Option<&[Option<Self>]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_arr::<Self, _>(args, s) }
@@ -418,7 +418,7 @@ impl<const N: usize> private::NonOptional for &[u8; N] {
     }
 }
 impl<const N: usize> private::CheckedElement<Vec<u8>> for [u8; N] {}
-impl<const N: usize> private::CheckedVectorElement<[u8; N]> for [u8; N] {}
+impl<const N: usize> private::ExactElement<[u8; N]> for [u8; N] {}
 impl<const N: usize> private::ScalarElement for [u8; N] {
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         add_oid_arr::<Self, _>(args, s)

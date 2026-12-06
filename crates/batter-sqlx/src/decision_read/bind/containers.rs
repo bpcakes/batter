@@ -4,8 +4,7 @@
 use super::{
     CheckedBind, EncodedArguments, PgDecisionBind,
     private::{
-        ArrayElement, CheckedElement, CheckedVectorElement, NonOptional, ScalarElement, SealToken,
-        Sealed,
+        ArrayElement, CheckedElement, ExactElement, NonOptional, ScalarElement, SealToken, Sealed,
     },
 };
 use sqlx::error::BoxDynError;
@@ -18,7 +17,10 @@ impl<S: ScalarElement> ArrayElement for S {
         S::dismantle_slice(items);
     }
 }
-impl<S: ScalarElement + CheckedElement<W>, W> CheckedElement<W> for Option<S> {}
+// The expected slice element comes from SQLx. Its default scalar mapping
+// accepts nullable inputs, while an explicit Option keeps the exact inner type.
+impl<S: ScalarElement + CheckedElement<W>, W: ScalarElement> CheckedElement<W> for Option<S> {}
+impl<S: ScalarElement + ExactElement<W>, W> CheckedElement<Option<W>> for Option<S> {}
 
 impl<S: ScalarElement> ArrayElement for Option<S> {
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
@@ -84,7 +86,7 @@ impl<E: ArrayElement> Sealed for Vec<E> {
     }
 }
 impl<E: ArrayElement> PgDecisionBind for Vec<E> {}
-impl<E: CheckedVectorElement<W>, W> CheckedBind<Vec<W>> for Vec<E> where Self: PgDecisionBind {}
+impl<E: ExactElement<W>, W> CheckedBind<Vec<W>> for Vec<E> where Self: PgDecisionBind {}
 impl<W: 'static, E: CheckedElement<W>> CheckedBind<&'static [W]> for Vec<E> where
     Self: PgDecisionBind
 {
@@ -100,7 +102,7 @@ impl<E: ArrayElement> Sealed for &Vec<E> {
     }
 }
 impl<E: ArrayElement> PgDecisionBind for &Vec<E> {}
-impl<E: CheckedVectorElement<W>, W> CheckedBind<Vec<W>> for &Vec<E> where Self: PgDecisionBind {}
+impl<E: ExactElement<W>, W> CheckedBind<Vec<W>> for &Vec<E> where Self: PgDecisionBind {}
 impl<W: 'static, E: CheckedElement<W>> CheckedBind<&'static [W]> for &Vec<E> where
     Self: PgDecisionBind
 {
