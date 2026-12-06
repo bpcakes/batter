@@ -21,7 +21,7 @@ use axum::{http::request::Parts, middleware, response::Response};
 /// empty probes-only boundary is unrepresentable and [`Self::assemble`] is
 /// synchronous and infallible. The assembled router has one fixed shape: server
 /// correlation and the single HTTP observer are outermost, followed by the
-/// optional [`PrivateResponsePolicy`] around every response the server emits
+/// optional [`PrivateResponsePolicy`] around every response the router returns
 /// (probe answers, `405` method rejections and `404` unmatched paths), with no
 /// admission gate anywhere. Unmatched paths answer `404` in every lifecycle
 /// phase rather than `503` while starting or draining. Assembly returns the
@@ -244,15 +244,21 @@ impl ProbeBoundary {
         }
     }
 
-    /// Give every response this server emits the selected private-response
-    /// policy: probe answers, `405` method rejections and `404` unmatched paths.
+    /// Give every response the assembled router returns the selected
+    /// private-response policy: probe answers, `405` method rejections and
+    /// `404` unmatched paths.
     ///
     /// Unlike [`HttpBoundary::with_probe_response_policy`](super::HttpBoundary::with_probe_response_policy),
     /// which covers probes only because route groups and fallbacks keep their
     /// own policies, a probes-only boundary has no guarded routes, so this
-    /// selection covers the entire surface without duplicating the policy in a
-    /// fallback renderer. A renderer may still apply the same policy itself;
+    /// selection covers every routed request without duplicating the policy in
+    /// a fallback renderer. A renderer may still apply the same policy itself;
     /// values are set, not appended, so headers stay single-valued.
+    ///
+    /// The guarantee ends at the router. A connection error the HTTP server
+    /// answers before any request reaches it, such as Hyper's HTTP/1 `400`
+    /// for a malformed request or `431` for oversized headers, carries neither
+    /// these headers nor a generated request ID, and emits no completion event.
     ///
     /// The selection is opt-in: without it, responses carry no private-response
     /// headers unless a renderer sets them. Selecting twice keeps the last
@@ -264,7 +270,7 @@ impl ProbeBoundary {
 
     /// Add an empty-body liveness probe at a distinct validated literal path.
     pub fn with_liveness(mut self, path: ProbePath) -> Result<Self, ProbeRegistrationError> {
-        self.probes.add_liveness(path)?;
+        self.probes = self.probes.add_liveness(path)?;
         Ok(self)
     }
 
@@ -282,7 +288,7 @@ impl ProbeBoundary {
     where
         F: Fn(&Parts) -> Response + Send + Sync + 'static,
     {
-        self.probes.add_rendered_liveness(path, render)?;
+        self.probes = self.probes.add_rendered_liveness(path, render)?;
         Ok(self)
     }
 
@@ -292,7 +298,7 @@ impl ProbeBoundary {
         path: ProbePath,
         policy: ReadinessPolicy<E>,
     ) -> Result<Self, ProbeRegistrationError> {
-        self.probes.add_readiness(path, policy)?;
+        self.probes = self.probes.add_readiness(path, policy)?;
         Ok(self)
     }
 
@@ -311,7 +317,7 @@ impl ProbeBoundary {
         E: Send + Sync + 'static,
         F: Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static,
     {
-        self.probes.add_rendered_readiness(path, policy, render)?;
+        self.probes = self.probes.add_rendered_readiness(path, policy, render)?;
         Ok(self)
     }
 

@@ -71,15 +71,15 @@ impl Probes {
         self.policy = Some(policy);
     }
 
-    pub(super) fn add_liveness(&mut self, path: ProbePath) -> Result<(), ProbeRegistrationError> {
+    pub(super) fn add_liveness(self, path: ProbePath) -> Result<Self, ProbeRegistrationError> {
         self.add_route(path, liveness())
     }
 
     pub(super) fn add_rendered_liveness<F>(
-        &mut self,
+        self,
         path: ProbePath,
         render: F,
-    ) -> Result<(), ProbeRegistrationError>
+    ) -> Result<Self, ProbeRegistrationError>
     where
         F: Fn(&Parts) -> Response + Send + Sync + 'static,
     {
@@ -87,19 +87,19 @@ impl Probes {
     }
 
     pub(super) fn add_readiness<E: Send + Sync + 'static>(
-        &mut self,
+        self,
         path: ProbePath,
         policy: ReadinessPolicy<E>,
-    ) -> Result<(), ProbeRegistrationError> {
+    ) -> Result<Self, ProbeRegistrationError> {
         self.add_route(path, get(dependency_readiness::<E>).with_state(policy))
     }
 
     pub(super) fn add_rendered_readiness<E, F>(
-        &mut self,
+        self,
         path: ProbePath,
         policy: ReadinessPolicy<E>,
         render: F,
-    ) -> Result<(), ProbeRegistrationError>
+    ) -> Result<Self, ProbeRegistrationError>
     where
         E: Send + Sync + 'static,
         F: Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static,
@@ -118,18 +118,19 @@ impl Probes {
         }
     }
 
+    /// Reserve `path` and move the router directly into the new route, so no
+    /// placeholder router is built in its place.
     fn add_route(
-        &mut self,
+        mut self,
         path: ProbePath,
         method_router: MethodRouter,
-    ) -> Result<(), ProbeRegistrationError> {
+    ) -> Result<Self, ProbeRegistrationError> {
         if self.paths.contains(&path) {
             return Err(ProbeRegistrationError::DuplicatePath);
         }
         self.paths.push(path);
-        let router = std::mem::take(&mut self.router);
-        self.router = router.route(path.as_str(), method_router);
-        Ok(())
+        self.router = self.router.route(path.as_str(), method_router);
+        Ok(self)
     }
 }
 

@@ -1,29 +1,27 @@
-//! Status, severity, response-header policy, and renderer-isolation enforcement
-//! on `ProbeBoundary`.
+//! Status, severity and response-header policy enforcement on `ProbeBoundary`.
+//! Renderer isolation is covered with the other renderer surfaces in
+//! `operational/renderer_isolation.rs`.
 
 use super::{assert_not_private, assert_private, body_text, completions, request};
 use crate::capture::Capture;
 use axum::{
     Extension,
-    body::Body,
-    http::{Method, Request, StatusCode, header},
+    http::{Method, StatusCode, header},
     response::IntoResponse,
 };
 use batter_axum::{
     HttpObservationLevel, ProbeBoundary, ProbePath, ReadinessDecision, ReadinessPolicy,
-    browser::PrivateResponsePolicy, quota_observation::QuotaRecorder,
+    browser::PrivateResponsePolicy,
 };
 use batter_core::{lifecycle::ShutdownHandle, readiness::ReadinessUnreadyReason};
 use tracing::Level;
 
 #[test]
-fn probe_boundary_enforces_status_severity_header_policy_and_renderer_isolation() {
+fn probe_boundary_enforces_status_severity_and_header_policy() {
     let capture = Capture::new();
     capture.block_on(async {
         let handle = ShutdownHandle::new_unapproved();
-        let client = ProbeBoundary::rendered_liveness(ProbePath::new("/diag").unwrap(), |parts| {
-            let mut probe_req = Request::from_parts(parts.clone(), Body::empty());
-            assert!(QuotaRecorder::take(&mut probe_req).is_none());
+        let client = ProbeBoundary::rendered_liveness(ProbePath::new("/diag").unwrap(), |_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Extension(HttpObservationLevel(Level::TRACE)),
