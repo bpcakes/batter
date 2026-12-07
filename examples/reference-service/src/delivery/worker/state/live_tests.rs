@@ -294,7 +294,9 @@ async fn stale_terminal_sources(worker: &DeliveryWorker) -> Result<(), BoxError>
 
 /// Provider work expires while its only admission slot is held. The handler
 /// still commits the retained state with the final-state reserve, inside the
-/// native deadline, through the production `execute` path.
+/// native deadline, through the production `execute` path. The no-interruption
+/// wait margin is verified deterministically under paused time in
+/// `tests::phase_ownership`.
 async fn final_state_reserve_outlives_provider_work(
     worker: &DeliveryWorker,
 ) -> Result<(), BoxError> {
@@ -306,7 +308,7 @@ async fn final_state_reserve_outlives_provider_work(
         .hold(holder.context(), Admission::Wait)
         .await?;
     let run =
-        HandlerInvocation::for_context(FINAL_STATE_RESERVE + Duration::from_millis(100), context)?
+        HandlerInvocation::for_context(FINAL_STATE_RESERVE + Duration::from_millis(400), context)?
             .execute(
                 &worker.clone().into_job_handler(),
                 serde_json::to_value(&payload)?,

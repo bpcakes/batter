@@ -7,6 +7,20 @@ use batter::{
     runledger::{LateJobFinalization, LateJobSettlement},
 };
 
+/// Time left after provider waits expire for work to return their action.
+pub(super) const WORK_WAIT_MARGIN: Duration = Duration::from_millis(100);
+
+/// Bound admission and provider waits earlier than the work-phase deadline so
+/// an expired wait returns its action instead of being destroyed by the adapter.
+pub(super) fn work_wait_budget(phase: &OperationContext) -> batter::operation::OperationOwner {
+    phase.child_until(
+        phase
+            .deadline()
+            .checked_sub(WORK_WAIT_MARGIN)
+            .unwrap_or_else(tokio::time::Instant::now),
+    )
+}
+
 pub(super) enum Action {
     Complete,
     Invariant,
@@ -186,7 +200,11 @@ impl PhasedJobHandler for Invocation<'_> {
         JobType::new(DELIVERY_JOB_TYPE)
     }
     async fn work(&self, scope: JobWork<'_>, _: Value) -> Result<Action, JobFailure> {
-        self.prepare(scope.execution(), scope.context()).await
+        // Admission and provider waits end before the phase deadline, so an
+        // expired wait returns its action here. Work the adapter destroys at the
+        // phase deadline is an interrupted callback and denies dependency cleanup.
+        let waits = work_wait_budget(scope.context());
+        self.prepare(scope.execution(), waits.context()).await
     }
     fn settle_late<'a>(
         &'a self,

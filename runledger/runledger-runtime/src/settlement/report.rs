@@ -1,9 +1,14 @@
 use super::{RuntimeTaskRecord, UnsettledRuntimeTask};
 
 /// A handler, observer or hook interrupted by native timeout, panic or lease
-/// maintenance handling. A completed handler result rejected by deadline or
-/// lease fencing is not an interruption. Payload access is explicit; automatic
-/// formatting does not reveal panic contents. Main-handler messages are redacted.
+/// maintenance handling, or a callback interruption a job handler contained and
+/// reported through
+/// [`JobExecution::record_contained_interruption`](runledger_core::jobs::JobExecution::record_contained_interruption).
+/// A reported panic is `Panicked` and a reported deadline or cancellation is
+/// `TimedOut`, both for `job_handler`. A completed handler result rejected by
+/// deadline or lease fencing is not an interruption. Payload access is explicit;
+/// automatic formatting does not reveal panic contents. Main-handler messages are
+/// redacted.
 #[derive(Clone)]
 pub enum RuntimeCallbackFailure {
     TimedOut {

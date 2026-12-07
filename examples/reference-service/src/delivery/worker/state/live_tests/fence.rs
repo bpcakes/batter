@@ -1,6 +1,7 @@
 use super::super::super::phased::{Action, Invocation};
 use super::*;
 use batter::runledger::{LateJobFinalization, LateJobSettlement};
+use runledger_core::jobs::JobCallbackInterruption;
 use std::{
     future::Future,
     pin::Pin,
@@ -17,6 +18,8 @@ type Timer = Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>;
 // Poll the actual production work future. For the nested-boundary case, let
 // its deadline pass after the phase driver checked it but before Bulkhead
 // checks it, with the real fence transaction waiting for an effect-row lock.
+// For the outer case, hold the waiting fence until the phase deadline destroys
+// it; otherwise the work's earlier wait budget would return its action first.
 struct BetweenPolls<'a> {
     work: Pin<Box<dyn Future<Output = Result<Action, JobFailure>> + Send + 'a>>,
     invocation: &'a Invocation<'a>,
@@ -30,6 +33,10 @@ struct BetweenPolls<'a> {
 impl Future for BetweenPolls<'_> {
     type Output = Result<Action, JobFailure>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.nested && self.fence_waiting.load(Ordering::SeqCst) {
+            assert!(self.invocation.exchange.is_fencing());
+            return Poll::Pending;
+        }
         if self.nested && self.fence_waiting.load(Ordering::SeqCst) {
             assert!(self.invocation.exchange.is_fencing());
             let after_deadline = Arc::new(AtomicBool::new(false));
@@ -199,6 +206,13 @@ pub(super) async fn interruption(worker: &DeliveryWorker) -> Result<(), BoxError
             "requested deadline ordering was exercised"
         );
         assert_eq!(late.load(Ordering::SeqCst), nested, "finalization path");
+        // Only the outer case destroys pending work, which the adapter reports.
+        let destroyed: &[JobCallbackInterruption] = if nested {
+            &[]
+        } else {
+            &[JobCallbackInterruption::TimedOut]
+        };
+        assert_eq!(run.contained_interruptions, destroyed);
         assert_eq!(returned_failure(run).code, CODE_OPERATION_BUDGET_EXHAUSTED);
         assert_state(
             worker,
@@ -221,11 +235,16 @@ async fn committed_fence(worker: &DeliveryWorker) -> Result<(), BoxError> {
             exchange: super::super::super::exchange::Exchange::with_held_fence_ack(),
             ..Invocation::new(worker, &payload)
         }),
-        PROBE_BUDGET - Duration::from_millis(500),
+        PROBE_BUDGET - Duration::from_secs(2),
     )?;
     let run = HandlerInvocation::for_context(PROBE_BUDGET, context)?
         .execute(&handler, Value::Null)
         .await;
+    assert_eq!(
+        run.contained_interruptions,
+        [JobCallbackInterruption::TimedOut],
+        "the adapter destroyed work after the fence committed"
+    );
     assert_eq!(returned_failure(run).code, CODE_OPERATION_BUDGET_EXHAUSTED);
     assert_state(
         worker,
@@ -246,12 +265,26 @@ impl PhasedJobHandler for CommittedFence<'_> {
         JobType::new(DELIVERY_JOB_TYPE)
     }
     async fn work(&self, scope: JobWork<'_>, _: Value) -> Result<Action, JobFailure> {
-        self.0.work(scope, Value::Null).await
+        let mut work = std::pin::pin!(self.0.work(scope, Value::Null));
+        std::future::poll_fn(|cx| {
+            // Once SQL has committed, keep the production future alive until
+            // the phase destroys it. Polling it would let the inner wait expire.
+            if self.0.exchange.fence_ack_is_held() {
+                Poll::Pending
+            } else {
+                work.as_mut().poll(cx)
+            }
+        })
+        .await
     }
     async fn finalize(
         &self,
         scope: JobFinalization<'_, Action, JobFailure>,
     ) -> Result<JobCompletion, JobFailure> {
+        assert!(
+            self.0.exchange.fence_ack_is_held(),
+            "fence committed before finalization"
+        );
         self.0.finalize(scope).await
     }
     fn failed(&self, failure: PhasedJobFailure<Action, JobFailure>) -> JobFailure {
