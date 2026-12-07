@@ -441,8 +441,9 @@ impl PhasedJobHandler for Borrowed<'_> {
 }
 
 // Ending the invocation cancels a pending work phase. The adapter destroys it
-// and reports it, although finalization never starts.
-#[tokio::test]
+// and reports it, although finalization never starts. The paused clock keeps
+// the 20ms work phase open until the first poll on a loaded runner.
+#[tokio::test(start_paused = true)]
 async fn work_cancelled_while_pending_is_reported_without_finalization() {
     let (probe, services, context) = fixture(Work::Missing, Settlement::Accept);
     let handler = PhasedJob::new(Borrowed(&probe), Duration::from_millis(180)).unwrap();

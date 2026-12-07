@@ -506,9 +506,10 @@ pub struct HandlerRun {
     /// that they are empty rather than drop them.
     pub exit_hook_panics: JobInvocationHookPanics,
     /// Callback interruptions the handler contained and reported, in report
-    /// order. The worker records each one as an interruption of the job
-    /// handler, which disqualifies conservative dependency cleanup for the
-    /// process. [`crate::PhasedJob`] reports its interrupted phases here; it
+    /// order. A supervised worker records each one as an interruption of the
+    /// job handler, which disqualifies conservative dependency cleanup when
+    /// that supervisor's stop is classified; the standalone worker loop
+    /// discards them. [`crate::PhasedJob`] reports its interrupted phases here; it
     /// is empty when every callback that started returned.
     pub contained_interruptions: Vec<JobCallbackInterruption>,
 }

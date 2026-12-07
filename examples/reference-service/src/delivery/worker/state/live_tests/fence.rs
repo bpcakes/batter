@@ -1,6 +1,7 @@
 use super::super::super::phased::{Action, Invocation};
 use super::*;
 use batter::runledger::{LateJobFinalization, LateJobSettlement};
+use runledger_core::jobs::JobCallbackInterruption;
 use std::{
     future::Future,
     pin::Pin,
@@ -17,6 +18,8 @@ type Timer = Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>;
 // Poll the actual production work future. For the nested-boundary case, let
 // its deadline pass after the phase driver checked it but before Bulkhead
 // checks it, with the real fence transaction waiting for an effect-row lock.
+// For the outer case, hold the waiting fence until the phase deadline destroys
+// it; otherwise the work's earlier wait budget would return its action first.
 struct BetweenPolls<'a> {
     work: Pin<Box<dyn Future<Output = Result<Action, JobFailure>> + Send + 'a>>,
     invocation: &'a Invocation<'a>,
@@ -30,6 +33,10 @@ struct BetweenPolls<'a> {
 impl Future for BetweenPolls<'_> {
     type Output = Result<Action, JobFailure>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.nested && self.fence_waiting.load(Ordering::SeqCst) {
+            assert!(self.invocation.exchange.is_fencing());
+            return Poll::Pending;
+        }
         if self.nested && self.fence_waiting.load(Ordering::SeqCst) {
             assert!(self.invocation.exchange.is_fencing());
             let after_deadline = Arc::new(AtomicBool::new(false));
@@ -199,6 +206,13 @@ pub(super) async fn interruption(worker: &DeliveryWorker) -> Result<(), BoxError
             "requested deadline ordering was exercised"
         );
         assert_eq!(late.load(Ordering::SeqCst), nested, "finalization path");
+        // Only the outer case destroys pending work, which the adapter reports.
+        let destroyed: &[JobCallbackInterruption] = if nested {
+            &[]
+        } else {
+            &[JobCallbackInterruption::TimedOut]
+        };
+        assert_eq!(run.contained_interruptions, destroyed);
         assert_eq!(returned_failure(run).code, CODE_OPERATION_BUDGET_EXHAUSTED);
         assert_state(
             worker,

@@ -170,7 +170,8 @@ pub trait JobExecutionServices: Send + Sync {
     /// must retain each report exactly as it retains an interruption of the
     /// handler itself, before it persists the handler's outcome. The handler
     /// calls this synchronously, possibly from inside a poll, so an
-    /// implementation must not block, await or panic.
+    /// implementation must return promptly and must not panic: a short
+    /// critical section is fine, but waiting on other work or I/O is not.
     fn record_contained_interruption(&self, _interruption: JobCallbackInterruption) {}
 }
 
@@ -247,10 +248,15 @@ impl<'a> JobExecution<'a> {
     ///
     /// The Runledger worker records each report as an interruption of the job
     /// handler, exactly as it records a handler panic or timeout, before it
-    /// persists the handler's outcome. The report never changes that outcome,
-    /// but it permanently disqualifies conservative dependency cleanup for the
-    /// process: the destroyed callback may have left detached tasks using
-    /// shared dependencies. Reporting only removes cleanup authority and never
+    /// persists the handler's outcome. The report never changes that outcome.
+    /// Under a supervisor it stays in that supervisor's own shutdown evidence
+    /// and disqualifies conservative dependency cleanup when that supervisor's
+    /// stop is classified, because the destroyed callback may have left
+    /// detached tasks using shared dependencies. A Batter process that
+    /// registered the supervisor therefore skips its dependency cleanup. Other
+    /// supervisors' classifications are unaffected, and the standalone worker
+    /// loop keeps no such history: it discards reports, as it discards handler
+    /// panics and timeouts. Reporting only removes cleanup authority and never
     /// grants it, so an unnecessary report costs cleanup, not safety.
     ///
     /// Reports cover the callback futures a handler adapter drives on the
