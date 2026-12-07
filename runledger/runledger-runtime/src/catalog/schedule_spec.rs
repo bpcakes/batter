@@ -6,14 +6,10 @@ use runledger_postgres::jobs::JOB_SCHEDULE_MAX_JITTER_SECONDS;
 use serde_json::Value;
 use uuid::Uuid;
 
-/// Catalog-owned cron schedule definition synced to `job_schedules` at startup.
+/// Catalog-owned UTC cron schedule definition synced to `job_schedules` at startup.
+/// Names and cron expressions must be non-empty without surrounding whitespace, and
+/// `max_jitter_seconds` must fall within `0..=`[`JOB_SCHEDULE_MAX_JITTER_SECONDS`].
 ///
-/// Specs are validated before database writes. Names and cron expressions must
-/// be non-empty without surrounding whitespace, cron expressions must parse as
-/// UTC cron schedules, and `max_jitter_seconds` must be in the inclusive range
-/// `0..=`[`JOB_SCHEDULE_MAX_JITTER_SECONDS`].
-///
-/// # Example
 /// ```rust
 /// use runledger_runtime::catalog::CatalogJobScheduleSpec;
 ///
@@ -36,15 +32,11 @@ pub struct CatalogJobScheduleSpec<'a> {
     /// Unique schedule name. This is the global `job_schedules.name` key and
     /// must be non-empty without surrounding whitespace.
     pub name: &'a str,
-    /// Catalog job type enqueued when the schedule fires. The job type must be
-    /// registered and effectively enabled in the [`super::JobCatalog`] used for
-    /// schedule registration or sync.
+    /// Job type enqueued when the schedule fires.
+    /// Must be registered and effectively enabled in [`super::JobCatalog`].
     pub job_type: &'a str,
     /// UTC cron expression without surrounding whitespace.
-    ///
-    /// On conflict, catalog sync preserves the existing `next_fire_at` cursor
-    /// when this expression is unchanged. When this expression changes, the
-    /// synced `next_fire_at` value becomes the stored cursor.
+    /// Changing this expression resets the stored `next_fire_at` cursor on sync.
     pub cron_expr: &'a str,
     pub payload_template: &'a Value,
     pub is_active: bool,
@@ -52,12 +44,8 @@ pub struct CatalogJobScheduleSpec<'a> {
     /// Maximum deterministic jitter, in seconds, applied to future fire times.
     /// Must be between `0` and [`JOB_SCHEDULE_MAX_JITTER_SECONDS`], inclusive.
     pub max_jitter_seconds: i32,
-    /// Next UTC instant at which the schedule is due. Defaults to `Utc::now()`
-    /// when unset at sync time.
-    ///
-    /// This value is used for new rows and for existing rows whose cron
-    /// expression changed. Existing rows with the same cron expression keep
-    /// their stored cursor.
+    /// Next UTC fire instant (defaults to `Utc::now()` when `None`).
+    /// Applied on insert or when `cron_expr` changes; unchanged schedules keep their cursor.
     pub next_fire_at: Option<DateTime<Utc>>,
 }
 

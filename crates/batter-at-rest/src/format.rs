@@ -105,13 +105,8 @@ impl WrappedKey {
         }
     }
 
-    /// Low-level reconstruction: decodes one exact canonical wrapper for the
-    /// supplied descriptor version.
-    ///
-    /// This checks structure, not whether the wrapper belongs to that descriptor.
-    /// Prefer [`crate::Keyring::rewrap_envelope`] for ordinary key rotation;
-    /// split-storage readers must keep the decoded descriptor, wrapper, and body
-    /// from the same authoritative record before authenticating them with `open`.
+    /// Low-level: decodes a canonical wrapper for `descriptor`'s version (structure only,
+    /// not pairing). Prefer [`crate::Keyring::rewrap_envelope`] for rotation; verify via `open`.
     pub fn decode_for(descriptor: &ContentDescriptor, bytes: &[u8]) -> Result<Self, Error> {
         if descriptor.format_version != FORMAT_VERSION {
             return Err(Error::UnsupportedVersion);
@@ -186,12 +181,8 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// Low-level reconstruction: combines independently validated parts.
-    ///
-    /// This does not authenticate their pairing. Prefer
-    /// [`crate::Keyring::rewrap_envelope`] when rotating a complete header;
-    /// split-storage callers must retain the original descriptor and wrapper
-    /// association and authenticate before using the resulting envelope.
+    /// Low-level: combines independently validated parts without authenticating their pairing.
+    /// Prefer [`crate::Keyring::rewrap_envelope`] for rotation; authenticate before trusting.
     #[must_use]
     pub fn from_parts(descriptor: ContentDescriptor, wrapped_key: WrappedKey) -> Self {
         Self {
@@ -245,12 +236,8 @@ impl Envelope {
         &self.wrapped_key
     }
 
-    /// Low-level compatibility: returns a header with this descriptor and the
-    /// supplied replacement wrapper.
-    ///
-    /// The wrapper may belong to another descriptor; the mismatch is rejected
-    /// only when authentication runs. Prefer
-    /// [`crate::Keyring::rewrap_envelope`] for ordinary key rotation.
+    /// Low-level compatibility: pairs this descriptor with `wrapped_key` without checking match.
+    /// Mismatches fail only on authentication; prefer [`crate::Keyring::rewrap_envelope`].
     #[must_use]
     pub fn with_wrapped_key(&self, wrapped_key: WrappedKey) -> Self {
         Self {
@@ -344,13 +331,8 @@ impl fmt::Debug for SealedPayload {
     }
 }
 
-/// A decoded composite with an owned header and a ciphertext slice borrowed
-/// directly from the canonical encoding. Decoding validates structure only;
-/// [`crate::Keyring::open`] authenticates the header, body, and supplied context.
-///
-/// The encoded buffer must remain alive while this value is used. Parsing may
-/// allocate for header fields, and opening allocates a plaintext buffer, but
-/// decoding does not copy the ciphertext body.
+/// Decoded envelope with an owned header and a borrowed ciphertext slice from the input buffer.
+/// Validates structure only; call [`crate::Keyring::open`] to authenticate header and body.
 ///
 /// ```
 /// use batter_at_rest::{BorrowedSealedPayload, Context, KeyId, Keyring, SecretKey};
@@ -372,8 +354,6 @@ impl fmt::Debug for SealedPayload {
 /// # example().unwrap();
 /// ```
 ///
-/// The view cannot outlive the encoded buffer:
-///
 /// ```compile_fail
 /// use batter_at_rest::{BorrowedSealedPayload, Error};
 /// fn invalid() -> Result<(), Error> {
@@ -384,8 +364,6 @@ impl fmt::Debug for SealedPayload {
 ///     Ok(())
 /// }
 /// ```
-///
-/// A view returned by `as_ref` also cannot outlive the decoded header owner:
 ///
 /// ```compile_fail
 /// use batter_at_rest::{BorrowedSealedPayload, Error};
@@ -398,8 +376,6 @@ impl fmt::Debug for SealedPayload {
 ///     Ok(())
 /// }
 /// ```
-///
-/// A scoped view compiles because both owners remain alive through its use:
 ///
 /// ```
 /// use batter_at_rest::{BorrowedSealedPayload, Error};

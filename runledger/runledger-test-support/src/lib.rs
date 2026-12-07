@@ -1,7 +1,5 @@
-//! PostgreSQL integration-test support for Runledger on Unix-like systems.
-//!
-//! Runledger does not support Windows. The container lifecycle implementation
-//! relies on Unix process groups and shell semantics.
+//! PostgreSQL integration-test support for Runledger on Unix-like systems (Windows is
+//! unsupported).
 
 mod container_lifecycle;
 mod container_start;

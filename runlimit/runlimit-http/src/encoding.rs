@@ -6,21 +6,12 @@ use std::fmt::Write as _;
 use thiserror::Error;
 
 /// Largest integer representable by an RFC 9651 Structured Field.
-///
-/// Migration: this replaces `runlimit_http::draft_11::MAX_STRUCTURED_FIELD_INTEGER`;
-/// every draft module shares this one limit.
 pub const MAX_STRUCTURED_FIELD_INTEGER: u64 = 999_999_999_999_999;
 
 /// Maximum accepted byte length of a public policy name.
-///
-/// Migration: this replaces `runlimit_http::draft_11::MAX_POLICY_NAME_LENGTH`;
-/// every draft module shares this one limit.
 pub const MAX_POLICY_NAME_LENGTH: usize = 128;
 
 /// A typed HTTP header name and value.
-///
-/// Migration: this replaces `runlimit_http::draft_11::HeaderField`; every
-/// draft module returns this one type.
 pub type HeaderField = (HeaderName, HeaderValue);
 
 pub(crate) struct Member {
@@ -96,15 +87,6 @@ pub(crate) fn policy_window(period: QuotaPeriod) -> Result<u64, EncodingError> {
 }
 
 /// Failure to encode `RateLimit-Policy` or `RateLimit` response metadata.
-///
-/// Every draft module returns this one type and validates the fields they
-/// share in the same order (the policy name first, then each number), so a
-/// shared field fails with the same error whichever revision the caller
-/// selected. A field only one revision encodes, such as `-11`'s effective
-/// window, fails only there.
-///
-/// Migration: this replaces `runlimit_http::draft_11::EncodingError`; its
-/// variants are unchanged.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum EncodingError {
     /// The public policy name was empty.

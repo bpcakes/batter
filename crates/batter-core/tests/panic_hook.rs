@@ -1,10 +1,4 @@
-//! The redacting panic hook in fresh child processes, launched through the
-//! shared fixture protocol because a panic hook is process-global. Every child
-//! except `entrypoints` panics with a secret-shaped payload and records each
-//! panic's location on standard output first; the parent reads standard output
-//! and standard error separately. With the redacting hook installed, standard
-//! error must be exactly the redacted lines, or empty at the descriptor limit;
-//! the default-hook controls must instead print the payloads.
+//! Integration tests for the process-global redacting panic hook in child processes.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 

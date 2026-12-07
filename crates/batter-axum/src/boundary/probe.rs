@@ -182,12 +182,8 @@ fn renderer_parts(request: Request) -> Parts {
     correlation::renderer_parts(parts)
 }
 
-/// A validated, literal route for a process probe.
-///
-/// Probe paths deliberately accept only absolute ASCII paths made from
-/// unreserved URI characters. Axum capture, wildcard and legacy pattern syntax
-/// cannot be represented, so a probe cannot become a public fallback for
-/// guarded application routes.
+/// Validated, absolute literal path for a process probe using unreserved ASCII characters,
+/// preventing Axum capture or wildcard syntax from acting as a fallback.
 ///
 /// ```
 /// use batter_axum::ProbePath;
@@ -201,13 +197,9 @@ fn renderer_parts(request: Request) -> Parts {
 pub struct ProbePath(&'static str);
 
 impl ProbePath {
-    /// Validate one absolute, literal probe path.
-    ///
-    /// Each non-empty segment may contain only ASCII letters, digits, `-`,
-    /// `.`, `_`, or `~`. Empty, dot, capture, wildcard, query, fragment and
-    /// percent-encoded segments are rejected. `/` is accepted as the root
-    /// literal. The input is retained only after validation and is never
-    /// included in the sanitized error.
+    /// Validate an absolute literal probe path (`/`, or segments of ASCII alphanumerics and
+    /// `-`, `.`, `_`, `~`). Rejects empty, dot, capture, wildcard, query, fragment, and
+    /// percent-encoded segments without echoing the input in `ProbePathError`.
     pub fn new(path: &'static str) -> Result<Self, ProbePathError> {
         validate_probe_path(path)?;
         Ok(Self(path))

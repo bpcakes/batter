@@ -1,10 +1,7 @@
 use std::time::Duration;
 
-/// The largest response body one exchange buffers.
-///
-/// A declared `Content-Length` above the limit is refused before reading, and
-/// a body that grows past it while streaming stops at the first chunk that
-/// would exceed it. Both report [`crate::Body::TooLarge`] with the status kept.
+/// Maximum response body size buffered per exchange. Exceeding it by `Content-Length` or
+/// streamed length stops reading and returns [`crate::Body::TooLarge`] with status kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResponseLimit(usize);
 
@@ -36,16 +33,8 @@ impl ResponseLimit {
     }
 }
 
-/// How long connection setup may take: DNS, TCP, TLS and HTTP/1 together.
-///
-/// One timeout covers the exchange-owned setup future, including address
-/// fallback, within the exchange's absolute deadline.
-///
-/// A setup timeout returns [`crate::Exchange::NotDispatched`] with
-/// [`crate::ConnectFailure::TimedOut`], proving no request bytes were written.
-/// Deadline expiry or cancellation before the HTTP request handoff instead
-/// returns [`crate::Exchange::NotStarted`]. Successful setup is checked against
-/// both clocks before the HTTP request handoff.
+/// Combined timeout for DNS, TCP, TLS, and HTTP/1 setup within the exchange deadline.
+/// Expiry returns [`crate::Exchange::NotDispatched`] with [`crate::ConnectFailure::TimedOut`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectTimeout(Duration);
 

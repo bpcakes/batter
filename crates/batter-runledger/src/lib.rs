@@ -1,25 +1,6 @@
-//! Optional Runledger lifecycle translation. Native supervision and durable job
-//! policy stay in Runledger; Batter owns process registration and dependency cleanup.
-//!
-//! [`register_in`] starts prepared native work only after validated protected
-//! registration and driver startup. Native local-loop acknowledgement controls component readiness;
-//! dependency health and explicit application approval remain separate. No durable
-//! startup control job, termination gate or application report channel is required.
-//! After startup transfers the running owner, await
-//! [`batter_core::lifecycle::RunningSupervisor::wait_checked`] for the complete
-//! managed settlement and process cleanup classification. A native settlement
-//! cannot by itself prove remote effects or arbitrary detached work stopped.
-//!
-//! [`PhasedJob`] owns handler work/finalization with borrowed execution services.
-//! Its required failure classifier receives complete phase evidence.
-//! The adapter derives Batter work and finalization contexts internally
-//! from the native invocation: its deadline is the worker's own, and the
-//! invocation's exit cancels both phases without a guard or forwarding task.
-//! A test drives one handler without a worker, queue or database through
-//! `test_support::HandlerInvocation`, selected by the `test-support` feature.
-//!
-//! Direct adapter consumers can implement [`PgFailurePolicy`] using only this
-//! crate's exports, retaining the concrete causes and provisional outcomes:
+//! Runledger lifecycle and phased-handler adapter: Batter owns process registration, phase
+//! contexts, and dependency cleanup via [`register_in`] and [`PhasedJob`], while Runledger
+//! retains native supervision and durable job policy.
 //!
 //! ```
 //! use batter_runledger::{PgFailurePolicy, PgScopeFailure, PgScopeLoss, PgTransactionError};
@@ -83,11 +64,8 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Exact-role grant requirements for this Runledger schema version.
-///
-/// This is the native `runledger_postgres::grants` module itself, so one
-/// `batter` dependency reaches the same operation selections and the same
-/// `batter_sqlx::verification::GrantFragment` identity as a direct consumer.
+/// Re-export of `runledger_postgres::grants` with exact-role grant requirements for this
+/// Runledger schema version, preserving `GrantFragment` type identity.
 pub use runledger_postgres::grants;
 
 pub use runledger_postgres::{
@@ -101,37 +79,17 @@ pub use runledger_postgres::{
     run_atomic_fail_fast_with, run_atomic_with,
 };
 
-/// The error returned by non-policy [`PgIntentScope::application`] and
-/// [`PgQueueScope::application`]. Policy scopes' `sql` methods instead return
-/// the consumer error selected by [`PgFailurePolicy`].
+/// Re-export of `batter_sqlx::PgScopeError`, returned by non-policy
+/// [`PgIntentScope::application`] and [`PgQueueScope::application`] scopes.
 ///
-/// This re-export needs no direct `batter-sqlx` import in consumer code and
-/// preserves the original type identity:
 /// ```
 /// let _: fn(batter_sqlx::PgScopeError<()>) -> batter_runledger::PgScopeError<()> = |e| e;
 /// ```
 pub use batter_sqlx::PgScopeError;
 
-/// The exact native Runledger packages this adapter resolves.
-///
-/// These namespaces exist so one `batter` dependency can reach the native
-/// worker, catalog, configuration, queue and migration APIs that this adapter
-/// does not translate. They are the native packages themselves, so every type
-/// has the same identity through the direct and facade paths.
-///
-/// They are deliberately low-level. Runledger keeps ownership of durable job
-/// policy, persistence, scheduling and descendant supervision; nothing here is
-/// wrapped, re-validated or brought under Batter's protected lifecycle. A caller
-/// that builds a live native supervisor itself takes on the obligations
-/// [`register_in`] otherwise discharges: observing initialization,
-/// requesting shutdown within a budget, classifying the settlement and ordering
-/// dependency cleanup after it. Use [`register_in`] with an inert
-/// [`native::runtime::PreparedSupervisor`] for the protected composition; reach for
-/// these namespaces for the preparation, schema and queue operations that have
-/// no Batter-owned equivalent.
-///
-/// Runledger's fifth package, the `runledger-tui` operator binary, has no
-/// library target and therefore no namespace here.
+/// Direct re-exports of the native Runledger crates (excluding `runledger-tui`), preserving
+/// type identity. Bypassing [`register_in`] skips Batter's protected lifecycle; pass
+/// [`native::runtime::PreparedSupervisor`] to [`register_in`] for managed supervision.
 ///
 /// ```
 /// use batter_runledger::native::{core, postgres, runtime};
@@ -160,18 +118,8 @@ pub mod native {
     /// Native execution: worker configuration, catalog, registry and supervisor.
     pub use runledger_runtime as runtime;
 
-    /// Runledger's own PostgreSQL test support, selected with `test-support`.
-    ///
-    /// Test-only reachability so an external consumer's tests need no second
-    /// native declaration. Docker provisioning, the shared container, the
-    /// ephemeral-database connection budget and teardown remain Runledger's;
-    /// this is not a Batter fixture harness and callers still own creating,
-    /// consuming and dropping each disposable database. Never select it in a
-    /// deployed graph. Selecting it only in `[dev-dependencies]` requires Cargo
-    /// resolver 2 or 3 to keep it out of ordinary builds; set `resolver = "3"`
-    /// under `[workspace]` at a virtual workspace root. Resolver 1 unifies the
-    /// development features into normal dependencies too. Other selected
-    /// features or dependencies must not enable it in the deployed graph either.
+    /// Re-exports Runledger's PostgreSQL test support (`test-support` feature).
+    /// For `[dev-dependencies]` only (with Cargo resolver 2+); callers own disposable databases.
     ///
     /// ```no_run
     /// # async fn example() -> Result<(), sqlx::Error> {
@@ -186,10 +134,8 @@ pub mod native {
     pub use runledger_test_support as test_support;
 }
 
-/// Original native shutdown evidence. The process report retains this concrete
-/// type under `managed[*].outcome.settlement`; use `downcast_ref::<NativeReport>()`
-/// for explicit inspection. Default formatting uses native redacted diagnostics.
-/// The classification is owned and cannot be forged or relabeled by consumers:
+/// Owned native shutdown evidence stored in `managed[*].outcome.settlement`.
+/// Inspect via `downcast_ref::<NativeReport>()`; default formatting uses redacted diagnostics.
 ///
 /// ```compile_fail
 /// # fn forge(settlement: runledger_runtime::RuntimeSettlement) {
@@ -225,22 +171,14 @@ impl ManagedSettlement for NativeReport {
     }
 }
 
-/// Register owned, validated native preparation. This accepts no live supervisor
-/// or application factory. Name validation precedes transfer, and native tasks
-/// start only when the process driver takes ownership.
-/// Schema/catalog synchronization and dependency acquisition belong to owned
-/// application startup before registration.
-///
-/// Prefer [`register_in`] inside canonical protected startup. This signature
-/// remains for lower-level direct-supervisor composition.
-/// A live native supervisor cannot be passed through the protected boundary:
+/// Register owned, validated native preparation directly on a `Supervisor`.
+/// Prefer [`register_in`] for canonical protected startup; rejects live supervisors.
 ///
 /// ```compile_fail,E0308
 /// # fn example(process: &mut batter_core::lifecycle::Supervisor, context: batter_core::operation::OperationContext, live: runledger_runtime::Supervisor) {
 /// batter_runledger::register(process, "worker", context, live).unwrap();
 /// # }
 /// ```
-/// A closure cannot hide an already-running supervisor either:
 ///
 /// ```compile_fail,E0308
 /// # fn example(process: &mut batter_core::lifecycle::Supervisor, context: batter_core::operation::OperationContext, live: runledger_runtime::Supervisor) {
@@ -256,11 +194,8 @@ pub fn register(
     register_impl(process.registration(), name, startup, prepared)
 }
 
-/// Register owned native preparation through constrained registration authority.
-///
-/// The protected target never receives a live native supervisor and exposes no
-/// process-start or cleanup-extraction operations. Native initialization, stop,
-/// and complete settlement remain identical to [`register`].
+/// Register owned native preparation through a constrained registration target.
+/// Exposes no live supervisor or lifecycle controls; settlement matches [`register`].
 ///
 /// ```no_run
 /// use batter_core::{BoxError, operation::OperationContext,

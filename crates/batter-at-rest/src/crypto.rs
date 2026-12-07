@@ -24,9 +24,7 @@ impl Keyring {
     }
 
     /// Authenticates and opens a borrowed header/body view under the supplied context.
-    ///
-    /// No plaintext is returned until both the data-key wrapper and body tags
-    /// authenticate successfully.
+    /// Returns plaintext only after both the data-key wrapper and body tags authenticate.
     pub fn open(
         &self,
         context: &Context,
@@ -43,19 +41,10 @@ impl Keyring {
         )
     }
 
-    /// Authenticates the input wrapper and returns its descriptor paired with a
-    /// current-key replacement wrapper.
-    ///
-    /// This metadata-only operation does not read or authenticate a ciphertext
-    /// body. Persist the returned complete header with the original body using
-    /// a compare-and-swap against the complete input envelope or a revision
-    /// covering every header change. The storage owner must also fence obsolete
-    /// key policies and enforce the per-derived-key wrapper-encryption budget.
-    /// A decoded or reconstructed [`Envelope`] is only structurally validated;
-    /// this method does not turn the type into a general body-authentication proof.
-    ///
-    /// If the wrapper already uses the current key, it is authenticated first
-    /// and the exact original envelope is returned without requesting randomness.
+    /// Authenticates the input wrapper and returns its descriptor with a current-key replacement
+    /// wrapper (or the exact original [`Envelope`] if already current). Does not read or
+    /// authenticate any ciphertext body; persist with CAS over the full header/revision while
+    /// fencing obsolete key policies and enforcing the per-derived-key wrapper budget.
     ///
     /// ```
     /// use batter_at_rest::{Context, Envelope, KeyId, Keyring, SealedPayloadRef, SecretKey};
@@ -78,9 +67,6 @@ impl Keyring {
     /// # Ok::<(), batter_at_rest::Error>(())
     /// ```
     ///
-    /// The complete result cannot be passed directly to the low-level wrapper
-    /// composer for a different envelope:
-    ///
     /// ```compile_fail,E0308
     /// use batter_at_rest::{Context, KeyId, Keyring, SecretKey};
     /// let id = KeyId::new("current")?;
@@ -101,20 +87,9 @@ impl Keyring {
         self.rewrap_envelope_with_random(context, envelope, &mut random)
     }
 
-    /// Low-level compatibility: authenticate a wrapper and return only its
-    /// current-key replacement metadata.
-    ///
-    /// This operation deliberately does not inspect or attest to any ciphertext
-    /// body. The caller must preserve and reattach the exact input descriptor and
-    /// body. Prefer [`Keyring::rewrap_envelope`] when persisting a complete header.
-    /// If the wrapper is
-    /// already current, the authenticated original wrapper is returned exactly.
-    /// A returned wrapper belongs only to the input descriptor; persistence must
-    /// compare-and-swap against the complete input envelope or a storage revision
-    /// covering every envelope change. Descriptor-only comparison cannot detect
-    /// another rewrap. Persistence must also fence obsolete key policies, either
-    /// with a checked policy generation or exclusive maintenance that excludes
-    /// stale writers. On conflict, reload both the record and active key policy.
+    /// Low-level compatibility: authenticates a wrapper and returns current-key replacement
+    /// metadata without verifying any body; prefer [`Keyring::rewrap_envelope`]. Callers must
+    /// preserve the exact descriptor/body, CAS over the full envelope, and fence stale policies.
     pub fn rewrap(&self, context: &Context, envelope: &Envelope) -> Result<WrappedKey, Error> {
         let mut random = SystemRandom;
         self.rewrap_with_random(context, envelope, &mut random)

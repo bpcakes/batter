@@ -1,11 +1,8 @@
 use std::{error::Error, fmt, net::IpAddr};
 use url::{Host, Url};
 
-/// A validated, canonical browser origin selected by trusted configuration.
-///
-/// Request headers never construct this value. Use [`Self::https`] in deployed
-/// environments and the visibly weaker [`Self::loopback_http`] only for local
-/// development.
+/// Validated, canonical browser origin selected by trusted configuration, never request headers.
+/// Use [`Self::https`] in production and [`Self::loopback_http`] only for local development.
 ///
 /// ```
 /// use batter_axum::browser::BrowserOrigin;
@@ -63,11 +60,8 @@ impl BrowserOrigin {
         }
     }
 
-    /// Return whether the canonical URL host is an IPv4 loopback address
-    /// (`127.0.0.0/8`), IPv6 `::1`, `localhost`, or a subdomain of `localhost`.
-    /// The parser classifies the host before storing the origin. A DNS name
-    /// such as `app.example` keeps its classification even if DNS resolves it
-    /// to a loopback socket address.
+    /// Return whether the parsed host is IPv4 `127.0.0.0/8`, IPv6 `::1`, `localhost`, or a
+    /// `localhost` subdomain. Classification happens at parse time regardless of DNS resolution.
     ///
     /// ```
     /// use batter_axum::browser::BrowserOrigin;

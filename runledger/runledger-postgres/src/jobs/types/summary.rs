@@ -12,10 +12,8 @@ pub struct JobSummaryCursor {
     pub id: Uuid,
 }
 
-/// Compact operational page. Applications must authorize `scope` and keep the
-/// scope/filters unchanged between pages. A cursor is a position, not a snapshot:
-/// concurrent inserts ahead of it are excluded, and mutable status filters can
-/// gain or lose rows while scanning. Use detail reads for payload inspection.
+/// Filter for compact operational job pages; callers must authorize `scope` and keep
+/// filters stable across cursor pages (cursors are positions, not snapshots).
 #[derive(Clone, Debug)]
 pub struct JobSummaryFilter<'a> {
     pub scope: JobReadScope,

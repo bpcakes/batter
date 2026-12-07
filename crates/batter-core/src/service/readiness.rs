@@ -28,20 +28,9 @@ pub(super) fn readiness_result(progress: ReadinessProgress) -> Result<(), Servic
     }
 }
 
-/// Start protected service execution with typed output and an optional absolute
-/// readiness deadline. Diagnostics install before initialization. The deadline
-/// covers initialization, driver startup, and every component acknowledgement;
-/// optional dependency-health and application HTTP probe predicates are separate.
-/// It is never restarted by a waiter. A past deadline prevents application work.
-///
-/// At or after the deadline the lifecycle cannot first become Ready. An owned
-/// timer requests drain, and completion retains `DeadlineExceeded` separately
-/// from startup, shutdown, and diagnostic results. A service ready before the
-/// deadline is not drained by that timer. Cancellation is cooperative.
-///
-/// The sole output owner is returned immediately. Consume it with
-/// [`StartingService::into_ready`] to receive output after readiness, or drop it
-/// to request drain. Observers never acquire output or control authority.
+/// Start a protected service with typed output and optional absolute readiness deadline.
+/// Expiry before readiness requests drain (`DeadlineExceeded`). Consume the returned
+/// handle via [`StartingService::into_ready`] or drop it to request drain.
 ///
 /// ```no_run
 /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor},
@@ -82,9 +71,8 @@ where
     driver::launch(startup, diagnostics, deadline)
 }
 
-/// Sole service and startup-output owner. Losing it requests drain; cancelling
-/// a borrow of one retained `into_ready()` future leaves that future resumable.
-/// No callback or cleanup runs in Drop, and runtime death cannot settle it.
+/// Sole service and startup-output owner; dropping it requests drain without running
+/// cleanup in `Drop`. A cancelled borrow of `into_ready()` remains resumable.
 #[must_use = "consume into_ready to claim startup output; dropping requests drain"]
 pub struct StartingService<E, R, T> {
     pub(super) owner: ServiceOwner<E, R>,
@@ -102,10 +90,8 @@ impl<E, R, T> StartingService<E, R, T> {
         self.owner.request_shutdown();
     }
 
-    /// Transfer the running owner and non-Clone output exactly once after first
-    /// readiness. Readiness may subsequently be withdrawn; the returned owner's
-    /// `status()` observes the current state. On failure, wait for full service
-    /// and diagnostic settlement and retain both in the error.
+    /// Consume to claim the `ServiceOwner` and startup output after first readiness.
+    /// On failure, awaits full service and diagnostic settlement before returning the error.
     ///
     /// ```compile_fail,E0382
     /// # async fn once(starting: batter_core::service::StartingService<(), (), u16>) {

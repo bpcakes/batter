@@ -1,88 +1,6 @@
-//! Replica-safe `PostgreSQL` storage for Runlimit quotas and outcome-aware attempts.
-//! [`PostgresGcraLimiter`] and [`attempts::PostgresAttemptLimiter`] each use
-//! independently opt-in migrations; existing fixed-window consumers need no
-//! new schema or workflow changes.
-//!
-//! [`PostgresLimiter`] implements the same anchored fixed-window model as the
-//! in-memory backend: the first admitted check starts a window, and subsequent
-//! checks share that window until it expires. `PostgreSQL`'s clock is the sole
-//! time authority, so callers on different hosts do not need synchronized
-//! clocks. Atomic batches use set-based lock, preflight, and update phases, so
-//! their number of SQL phases does not grow with the batch size. Single checks
-//! use the same separate logical-key, counter-row, and capacity-shard lock
-//! phases so every statement that tests row absence starts after the logical
-//! key lock has been acquired.
-//! [`PostgresLimiter`] implements [`runlimit_core::Limiter`] for async generic
-//! adapters.
-//! The optional `serde` feature enables validated [`PostgresConfig`] loading
-//! and the corresponding `runlimit-core` policy and response metadata.
-//!
-//! # Installation
-//!
-//! Call [`PostgresLimiter::migrate`] before serving traffic. It can share
-//! `SQLx`'s `_sqlx_migrations` table with application migrations only when every
-//! participating [`Migrator`] configures
-//! [`Migrator::set_ignore_missing`] to `true`.
-//! A strict application migrator will reject Runlimit's migration versions as
-//! unknown. The first migration creates `runlimit_fixed_windows` in the
-//! connection's default schema.
-//!
-//! [`MIGRATOR`] is the raw bundled migrator with `SQLx`'s strict defaults. It is
-//! intended for an exclusively managed migration history and connection. It
-//! does not add [`PostgresLimiter::migrate`]'s protection against returning a
-//! possibly session-locked connection to a pool after an error or cancellation.
-//! Applications that retain a strict host migrator should vendor the bundled
-//! Runlimit SQL as application-owned migrations, in order, using
-//! [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`] and
-//! [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`] followed by
-//! [`BOUND_RUNLIMIT_FIXED_WINDOW_CARDINALITY_SQL`] instead of invoking either
-//! Runlimit migrator against the shared history.
-//!
-//! # Storage capacity
-//!
-//! Every counter belongs to one of [`CAPACITY_SHARD_COUNT`] persistent shards.
-//! The migration-maintained ledger enforces
-//! [`HARD_MAX_ROWS_PER_SHARD`] even for older replicas, while
-//! [`PostgresConfig::maximum_rows_per_shard`] lets current replicas fail closed
-//! at a lower operational bound. A full shard denies only new storage keys;
-//! existing rows remain usable and active rows are never evicted. Expiry alone
-//! does not release a row. Capacity becomes reusable only after
-//! [`PostgresLimiter::cleanup_expired`] commits its deletion.
-//!
-//! # Failure semantics
-//!
-//! Pre-commit database failures and pre-commit timeouts mean the transaction
-//! did not commit. A
-//! [`CheckError::CommitOutcomeUnknown`] or [`CheckError::CommitTimedOut`] error
-//! means `PostgreSQL` may have committed even though the client did not receive
-//! confirmation. Fail closed in both cases, and do not blindly retry a check
-//! that may already have consumed quota; [`CheckError::consumption`] names the
-//! certainty. A decision is always built from the database response before the
-//! transaction is finalized, so a malformed response is reported as a
-//! pre-commit failure and never as a possibly committed one.
-//! Once the database has produced a denial, an explicit rollback failure or
-//! deadline cannot replace that valid decision; the connection is discarded so
-//! closing it rolls back the non-mutating denied transaction.
-//! Dropping a check or cleanup future prevents the backend from reporting its
-//! outcome; if cancellation races with commit, callers must likewise treat the
-//! outcome as unknown. Prefer this backend's configured acquisition and
-//! operation budgets to a shorter outer timeout.
-//!
-//! The advisory-lock `v1` domain and derivation are a cross-replica protocol.
-//! They must not be changed in place: replicas from a rolling deployment must
-//! calculate identical lock IDs for the same persistent counter. `PostgreSQL`'s
-//! advisory-lock namespace is shared by every application in the same database.
-//! An unrelated or deliberately held matching `bigint` lock therefore blocks
-//! the affected Runlimit key until the operation deadline; use a trusted
-//! database boundary and restrict advisory-lock privileges for unrelated roles.
-//! The persisted capacity-shard derivation is likewise a cross-replica
-//! protocol: it XORs the leading bytes of the policy fingerprint and opaque
-//! subject key. Changing the derivation or shard count requires a new storage
-//! protocol and migration.
-//!
-//! # Integration tests
-//!
-//! The database tests are opt-in:
+//! Replica-safe `PostgreSQL` storage for Runlimit fixed-window quotas ([`PostgresLimiter`]),
+//! GCRA quotas ([`PostgresGcraLimiter`]), and attempts ([`attempts::PostgresAttemptLimiter`]).
+//! Call `migrate` before use; inspect [`CheckError::consumption`] on commit uncertainty.
 //!
 //! ```text
 //! RUNLIMIT_POSTGRES_TEST_DATABASE_URL=postgresql:///runlimit_test \
@@ -138,66 +56,30 @@ use tokio::time::Instant;
 #[cfg(test)]
 use transaction::{ConnectionOutcome, finish_denied_transaction};
 
-/// SQL for the immutable `20260723000000_create_runlimit_fixed_windows`
-/// migration.
-///
-/// Strict host migrators can copy this SQL into their application-owned
-/// migration stream instead of running [`MIGRATOR`] against a shared
-/// `_sqlx_migrations` history. Apply it before
-/// [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`].
-///
-/// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// Initial fixed-window migration SQL; apply before
+/// [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`] under [`PostgresSchema`], `pg_temp`.
 pub const CREATE_RUNLIMIT_FIXED_WINDOWS_SQL: &str =
     include_str!("../migrations/20260723000000_create_runlimit_fixed_windows.sql");
 
-/// SQL for the additive
-/// `20260725000000_set_runlimit_fixed_windows_fillfactor` migration.
-///
-/// Strict host migrators can copy this SQL into their application-owned
-/// migration stream after [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`]. The
-/// application remains responsible for assigning versions that fit its own
-/// migration history. Run it under the same `search_path` as
-/// [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`].
+/// Additive fillfactor migration SQL; apply after [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`]
+/// under the same `search_path`.
 pub const SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL: &str =
     include_str!("../migrations/20260725000000_set_runlimit_fixed_windows_fillfactor.sql");
 
-/// SQL for the additive
-/// `20260726000000_bound_runlimit_fixed_window_cardinality` migration.
-///
-/// This migration assigns every persisted counter to one of 256 stable
-/// capacity shards and installs a trigger-maintained row-count ledger. Apply it
-/// after [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`], under the same
-/// `search_path` as [`CREATE_RUNLIMIT_FIXED_WINDOWS_SQL`].
+/// Additive cardinality-ledger migration SQL; apply after
+/// [`SET_RUNLIMIT_FIXED_WINDOWS_FILLFACTOR_SQL`] under the same `search_path`.
 pub const BOUND_RUNLIMIT_FIXED_WINDOW_CARDINALITY_SQL: &str =
     include_str!("../migrations/20260726000000_bound_runlimit_fixed_window_cardinality.sql");
 
-/// Raw bundled migrations required by [`PostgresLimiter`].
-///
-/// This value retains `SQLx`'s strict missing-version behavior and is suitable
-/// only for an exclusively managed migration history and connection. For a
-/// pooled application that shares `_sqlx_migrations`, prefer
-/// [`PostgresLimiter::migrate`] and configure every other participating
-/// [`Migrator`] to set [`Migrator::set_ignore_missing`] to `true`.
-///
-/// Unlike [`PostgresLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// Raw [`PostgresLimiter`] migrator with `SQLx` defaults; prefer
+/// [`PostgresLimiter::migrate`]. Run with `search_path` set to [`PostgresSchema`], `pg_temp`.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
 )]
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
-/// A replica-safe rate limiter backed by a `PostgreSQL` pool.
-///
-/// Cloning this value is cheap because [`PgPool`] is internally reference
-/// counted.
+/// Replica-safe rate limiter backed by a `PostgreSQL` [`PgPool`] (cheap to clone).
 #[derive(Clone)]
 pub struct PostgresLimiter {
     base: PgLimiterBase<dyn Observer>,
@@ -210,17 +92,8 @@ impl fmt::Debug for PostgresLimiter {
 }
 
 impl PostgresLimiter {
-    /// Creates a limiter using `pool`, the tables in `schema` and the default
-    /// [`PostgresConfig`].
-    ///
-    /// Call [`Self::migrate`] during application startup before admitting
-    /// requests. Every operation runs under a `search_path` pinned to
-    /// `schema`; see [`PostgresSchema`].
-    ///
-    /// Migration: `PostgresLimiter::new(pool)` became `PostgresLimiter::new(pool, schema)`.
-    /// Pass the schema the limiter's tables already live in: the one
-    /// [`Self::migrate`] previously ran in under the pool's `search_path`
-    /// (often `public`); a different schema starts from empty tables.
+    /// Creates a limiter using `pool`, tables in `schema`, and default [`PostgresConfig`].
+    /// Call [`Self::migrate`] before use; operations pin `search_path` to `schema`.
     pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
             base: PgLimiterBase::new(pool, schema),
@@ -234,11 +107,8 @@ impl PostgresLimiter {
         self
     }
 
-    /// Returns this limiter with an operational observer.
-    ///
-    /// Observer callbacks run only after a database operation has released its
-    /// connection. Callback panics are isolated and cannot change admission or
-    /// cleanup results.
+    /// Attaches an operational observer. Callbacks run after releasing connections and
+    /// their panics are isolated.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
         self.base.set_observer(observer);
@@ -255,45 +125,21 @@ impl PostgresLimiter {
         self.base.config()
     }
 
-    /// Applies the bundled Runlimit database migrations.
-    ///
-    /// Unrelated successful versions in `_sqlx_migrations` are ignored, which
-    /// permits a shared migration history only when every other participating
-    /// `SQLx` migrator also sets [`Migrator::set_ignore_missing`] to `true`.
-    /// Known Runlimit versions still receive `SQLx`'s checksum validation.
-    /// Applications that keep a strict host migrator should instead vendor the
-    /// bundled SQL into their application-owned migration stream.
-    ///
-    /// The migration runs in the limiter's [`PostgresSchema`] on one
-    /// connection whose session `search_path` names only that schema, so the
-    /// tables and the `_sqlx_migrations` history are created there. That
-    /// connection is always closed afterwards, never returned to the pool.
+    /// Applies bundled migrations in [`PostgresSchema`] on an isolated, closed connection;
+    /// shared `SQLx` migrators must ignore missing versions or vendor the SQL instead.
     ///
     /// # Errors
     ///
-    /// Returns [`MigrateError::InvalidSchema`] when the schema is missing,
-    /// lacks `USAGE` or lets `PUBLIC` create in it, and
-    /// [`MigrateError::Migration`] when migration metadata cannot be read or
-    /// `PostgreSQL` rejects a migration.
-    ///
-    /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
-    /// that error is now [`MigrateError::Migration`].
+    /// Returns [`MigrateError::InvalidSchema`] or [`MigrateError::Migration`] on failure.
     pub async fn migrate(&self) -> Result<(), MigrateError> {
         self.base.migrate(BundledHistory::FixedWindow).await
     }
 
-    /// Checks and, when allowed, consumes one fixed-window quota.
-    ///
-    /// A denied decision does not change the stored counter. A single check
-    /// has no batch structure to validate, so it goes straight to the
-    /// database and its error type carries no batch-only variants.
+    /// Checks and consumes one fixed-window quota; denials do not modify the counter.
     ///
     /// # Errors
     ///
-    /// Pool-acquisition or operation timeout before commit is
-    /// [`CheckError::TimedOutBeforeCommit`]. Other database failures before
-    /// commit are [`CheckError::DefinitelyNotConsumed`]. Any commit error is
-    /// conservatively classified as [`CheckError::CommitOutcomeUnknown`].
+    /// Pre-commit failures never consume quota; commit errors have unknown outcome.
     pub async fn check(&self, check: &Check<'_>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {
@@ -302,31 +148,12 @@ impl PostgresLimiter {
             .await
     }
 
-    /// Atomically checks and consumes every quota in the nonempty `checks`.
-    ///
-    /// Rows are acquired in a deterministic storage-key order to avoid
-    /// deadlocks between overlapping batches. Returned allowed decisions retain
-    /// the caller's input order. An empty batch, repeated occurrences of the
-    /// same storage key, and mixed quota modes are rejected before a
-    /// connection is acquired.
-    ///
-    /// New keys lock their capacity-ledger rows in shard order. If the earliest
-    /// caller-ordered failure is the configured shard bound, the batch returns
-    /// [`runlimit_core::Denial::StorageCapacity`] with no retry delay and
-    /// changes neither quota nor storage. Existing and expired target rows
-    /// need no new slot.
-    ///
-    /// If any check is denied, the backend attempts an explicit rollback and
-    /// the returned denial index is the earliest denied item in caller order.
-    /// A rollback error or deadline does not replace the denial because no
-    /// counter was changed; instead, the connection is discarded so socket
-    /// closure rolls the transaction back.
+    /// Atomically checks and consumes every quota in nonempty `checks`, preserving input order.
     ///
     /// # Errors
     ///
-    /// Structural batch failures are [`BatchCheckError::InvalidBatch`] and
-    /// consume nothing. Database failures are [`BatchCheckError::Check`] with
-    /// the same classification as [`Self::check`].
+    /// Empty batches, duplicate storage keys, and mixed modes fail with
+    /// [`BatchCheckError::InvalidBatch`] before acquiring a connection.
     pub async fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, BatchCheckError> {
         self.base
             .observed_batch(checks, || {
@@ -353,21 +180,11 @@ impl PostgresLimiter {
         connection.finish(result)
     }
 
-    /// Deletes at most `maximum_rows` expired windows and releases their
-    /// capacity-ledger slots in the same transaction.
-    ///
-    /// Cleanup uses `FOR UPDATE SKIP LOCKED`, so it does not wait behind active
-    /// checks and cannot remove a row concurrently being renewed. A zero limit
-    /// performs no database work.
+    /// Deletes up to `maximum_rows` expired windows, skipping locked rows (no-op if zero).
     ///
     /// # Errors
     ///
-    /// Returns an error if `PostgreSQL` rejects the maintenance transaction or
-    /// if either [`PostgresConfig::pool_acquire_timeout`] or the fresh
-    /// [`PostgresConfig::operation_timeout`] budget is exceeded. A commit error
-    /// or commit timeout means rows may have been removed; inspect
-    /// [`MaintenanceError::may_have_removed_rows`]. Cleanup only targets
-    /// already-expired rows and never consumes quota.
+    /// Inspect [`MaintenanceError::may_have_removed_rows`] on commit errors.
     pub async fn cleanup_expired(&self, maximum_rows: u32) -> Result<u64, MaintenanceError> {
         self.base
             .observed_cleanup(maximum_rows, run_cleanup_transaction)

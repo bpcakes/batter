@@ -33,10 +33,7 @@ impl SettingsSource {
         }
         Ok(Self(values))
     }
-    /// Select only declared names, rejecting every unknown name in a dedicated source.
-    ///
-    /// Migration: replaces `select(allowed, reserved, false)`; rejecting all unknown
-    /// names also rejects every unknown reserved name.
+    /// Select only declared `allowed` names from a dedicated source, rejecting any unknown name.
     ///
     /// ```
     /// use batter_core::settings::SettingsSource;
@@ -48,10 +45,8 @@ impl SettingsSource {
         self.select_environment(allowed, &[""])
     }
 
-    /// Select known environment names and reject unknown reserved-prefix names.
-    /// Other unknown names are ignored. No input is echoed or read implicitly.
-    ///
-    /// Migration: replaces `select(allowed, reserved, true)`.
+    /// Select declared `allowed` names and reject unknown reserved-prefix names, ignoring
+    /// other unknown keys. No values are echoed or read implicitly.
     ///
     /// ```
     /// use batter_core::settings::SettingsSource;
@@ -111,12 +106,9 @@ pub fn read_file(path: impl AsRef<Path>, limit: usize) -> Result<SettingsSource,
     read_literal(file, limit)
 }
 
-/// Parse bounded UTF-8 literal dotenv text, with LF or CRLF lines.
-/// Keys are ASCII identifiers. Outer spaces/tabs are trimmed. Blank lines and
-/// full-line comments are ignored. Values are unquoted without whitespace or
-/// quotes, or wholly quoted in matching single/double quotes. Interior bytes,
-/// dollars and backslashes are literal. No export, interpolation, escaping,
-/// multiline values or inline comments are supported. Duplicate keys fail.
+/// Parse up to `limit` bytes of literal UTF-8 dotenv lines (LF/CRLF) with ASCII keys.
+/// Supports unquoted or single/double-quoted values and full-line comments; rejects
+/// duplicate keys, interpolation, escapes, multiline values, and inline comments.
 pub fn read_literal(reader: impl Read, limit: usize) -> Result<SettingsSource, SettingsError> {
     let bound = limit
         .checked_add(1)

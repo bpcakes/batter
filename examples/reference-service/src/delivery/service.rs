@@ -28,10 +28,7 @@ impl DeliveryService {
     }
 
     /// Submit one exact, owner-scoped delivery command under the supplied total budget.
-    ///
-    /// Validation precedes acquisition. Once `BEGIN` is acknowledged, the command
-    /// identity, delivery and Runledger enqueue use that single transaction. No
-    /// failure is retried automatically.
+    /// Validates before acquisition, runs in a single transaction, and never retries on failure.
     pub async fn submit(
         &self,
         context: &OperationContext,

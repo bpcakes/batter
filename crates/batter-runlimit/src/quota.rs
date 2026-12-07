@@ -70,10 +70,7 @@ impl<'a, P: RateLimitPolicy> Checks<'a, P> {
     }
 }
 
-/// Progress known when quota admission was interrupted.
-///
-/// In-flight does not prove that local or remote work still runs after the
-/// check future was dropped; consumption remains unknown.
+/// Progress observed when quota admission was interrupted; consumption remains unknown.
 ///
 /// ```
 /// use batter_runlimit::{InterruptedCheck, RunResult};
@@ -92,10 +89,7 @@ pub enum InterruptedCheck {
     InFlight,
 }
 
-/// A native batch already restricted to consumed allowances.
-///
-/// Runlimit's `Allowance` type makes denied members unrepresentable. The
-/// values remain in caller-supplied check order.
+/// Native batch of consumed `Allowance` values in caller-supplied check order.
 #[derive(Debug)]
 pub struct AllowedBatch(Vec<Allowance>);
 
@@ -196,24 +190,8 @@ where
         }
     }
 
-    /// One native atomic admission; the same parent budget then bounds work.
-    ///
-    /// Constructing the returned future does not call the native limiter. Once
-    /// polled, the native check may take effect before yielding. No automatic
-    /// retries, spawned work, refundable grant, or streaming lifetime.
-    ///
-    /// The native check and the admitted work future are each heap-allocated
-    /// once, when they start, so this future stays small and its type shallow
-    /// inside handlers and tasks that compose further adapters. The work future
-    /// must therefore be `Send`, as handler and spawned-task futures already are.
-    ///
-    /// Migration: `Quota::run` accepted non-`Send` work futures in 0.0.1.
-    /// Generic wrappers now need `Fut: Future<Output = Result<T, E>> + Send`.
-    /// Replace thread-local captures held by the future with owned `Send` data
-    /// or, for shared `Send + Sync` data, `Arc`. The factory itself need not be
-    /// `Send`; it may extract owned data before returning its future.
-    ///
-    /// A future retaining `Rc` is rejected:
+    /// Perform one atomic quota admission and run the returned `Send` work future under the
+    /// parent budget. Lazy until polled; never retries, refunds quota, or spawns detached work.
     ///
     /// ```compile_fail
     /// # use batter_core::operation::OperationContext;
@@ -227,8 +205,6 @@ where
     /// }).await;
     /// # }
     /// ```
-    ///
-    /// Use `Arc` when shared ownership is needed:
     ///
     /// ```no_run
     /// # use batter_core::operation::OperationContext;

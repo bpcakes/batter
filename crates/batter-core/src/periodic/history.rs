@@ -7,17 +7,12 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-/// One retained cause and its invocation position.
-///
-/// The cause keeps its concrete type behind `dyn Error`, so the inherent
-/// `downcast_ref` on `dyn Error + Send + Sync` still recovers it. Nothing here
-/// requires `E: Clone` or converts the error to text. Debug never formats the
-/// cause.
+/// Retained failure cause (downcastable via `dyn Error + Send + Sync`) and invocation
+/// index; `Debug` never formats the cause.
 #[derive(Clone)]
 pub struct PeriodicFailureSample {
-    /// One-based index of the admitted run that failed, except for the library's
-    /// initialization-expiry cause: that uses the number of runs admitted before
-    /// expiry (zero if none) and does not identify a failing run.
+    /// One-based index of the failing run, or the count of runs admitted before
+    /// initialization expiry (possibly zero).
     pub invocation: u64,
     /// Original application or library initialization error, retained by reference count.
     pub error: Arc<dyn Error + Send + Sync>,
@@ -35,17 +30,15 @@ impl fmt::Debug for PeriodicFailureSample {
 /// How a periodic runner's loop ended, as published by the runner itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PeriodicCompletion {
-    /// The runner published no final snapshot: it was never polled, or it
-    /// panicked, was aborted, or remained unjoined. This makes no termination
-    /// claim about the loop or about any remote effect it may have started.
+    /// No final snapshot was published (unpolled, panicked, aborted, or unjoined); makes no
+    /// claim about loop termination or remote effects.
     #[default]
     Pending,
     /// Drain was observed while initialization was still pending, so the loop
     /// abandoned its registration. Readiness stays gated on this component.
     AbandonedDuringStartup,
-    /// The selected first-success allowance expired before any run succeeded.
-    /// The matching [`super::PeriodicInitializationExpired`] error is retained
-    /// in the process report's task records.
+    /// First-success allowance expired before any run succeeded; the matching
+    /// [`super::PeriodicInitializationExpired`] is recorded in task records.
     InitializationExpired,
     /// The loop reached its applicable stopping point.
     Stopped,
@@ -54,21 +47,9 @@ pub enum PeriodicCompletion {
     Fatal,
 }
 
-/// Bounded evidence about one periodic component's runs.
-///
-/// Counters saturate instead of wrapping, and saturation is reported rather
-/// than hidden. A recorded nonfatal outcome contributes to one of `succeeded`,
-/// `recoverable_failures`, `deadline_exceeded` or `stop_interrupted`; fatal run
-/// evidence is retained separately. Later success never erases earlier
-/// evidence. Only the library-owned sample count is bounded here: application
-/// error payload size and caller-retained clones remain the caller's own.
-///
-/// `invocations` counts admitted runs, including active work. Runs still active
-/// or lost before classification through panic, abort or an unjoined runner
-/// need not have a recorded outcome. In particular, a panicking destructor can
-/// prevent recording a deadline or stop interruption. `completion` records how
-/// the loop ended, not an exact accounting identity; saturation also prevents
-/// exact accounting.
+/// Bounded, monotonically retained run evidence for one periodic component.
+/// Counters saturate (reported via flags) and exclude active or aborted/panicked runs;
+/// only library-held sample count is bounded, not application error payload size.
 #[derive(Clone, Debug, Default)]
 #[must_use = "inspect the retained periodic evidence"]
 pub struct PeriodicSummary {
@@ -89,22 +70,11 @@ pub struct PeriodicSummary {
     pub saturated: bool,
     /// First retained recoverable failure, kept for the whole lifetime.
     pub first_failure: Option<PeriodicFailureSample>,
-    /// Most recent retained recoverable failure from the second failure onward,
-    /// replaced as newer ones arrive. This is `None` until the second failure;
-    /// when it is `None`, [`Self::first_failure`] holds the newest retained
-    /// cause, if any.
+    /// Most recent recoverable failure from the second failure onward; `None` until then
+    /// (check [`Self::first_failure`] for the first retained cause).
     pub last_failure: Option<PeriodicFailureSample>,
-    /// The concrete cause that ended the component, retained here independently
-    /// of the runner's own task result.
-    ///
-    /// A panicking capture destructor can discard the error the component
-    /// future was returning, leaving only the panic in the process report, so
-    /// this slot is written before the runner's application captures are
-    /// destroyed. It carries an escalated run's original error or the library's
-    /// own initialization-expiry error.
-    /// For initialization expiry, `invocation` counts admitted runs before the
-    /// expiry, including successful or recoverably failed runs; it is zero when
-    /// expiry precedes the first admission. It does not identify a failing run.
+    /// Terminal cause that ended the component (escalated run error or initialization expiry),
+    /// retained independently of task panics. On expiry, `invocation` counts prior admissions.
     pub terminal_failure: Option<PeriodicFailureSample>,
     /// Whether this component acknowledged its registered startup.
     pub acknowledged: bool,
@@ -119,16 +89,8 @@ impl PeriodicSummary {
         self.completion != PeriodicCompletion::Pending
     }
 
-    /// Whether any run failed, expired or was interrupted, or the component
-    /// ended terminally.
-    ///
-    /// A fatal run and an expired initialization allowance advance no
-    /// recurring counter, so both are reported through the retained terminal
-    /// cause and through `completion`, whichever survived.
-    /// [`PeriodicCompletion::AbandonedDuringStartup`] alone does not make this
-    /// return `true`; any recorded run failure or interruption still does,
-    /// including a pending initialization run interrupted by drain. This
-    /// predicate does not determine checked shutdown success.
+    /// Returns `true` if any run failed, expired, was interrupted, or ended terminally.
+    /// [`PeriodicCompletion::AbandonedDuringStartup`] alone returns `false`.
     pub fn has_failures(&self) -> bool {
         self.recoverable_failures != 0
             || self.deadline_exceeded != 0
@@ -154,11 +116,8 @@ pub struct PeriodicRecord {
     pub summary: PeriodicSummary,
 }
 
-/// Read-only access to one periodic component's retained evidence.
-///
-/// This projection owns no work and no history: it cannot run, stop, cancel or
-/// clear anything, and dropping it changes nothing. Reading is never required,
-/// because the completion report already carries the same evidence.
+/// Read-only handle to one periodic component's retained evidence.
+/// Owns no work or history; dropping it changes nothing.
 ///
 /// ```compile_fail,E0599
 /// use batter_core::periodic::PeriodicReader;

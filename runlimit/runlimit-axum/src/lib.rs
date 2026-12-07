@@ -1,24 +1,6 @@
-//! Caller-controlled Axum admission middleware for Runlimit.
-//!
-//! [`RateLimitLayer`] evaluates one [`runlimit_core::Check`] before calling the
-//! wrapped service. Applications supply both trust-sensitive operations:
-//!
-//! - a synchronous [`ExtractSubjectKey`] implementation that supplies an
-//!   opaque subject key from the request; and
-//! - a rejection mapper that converts extraction failures, enforced denials,
-//!   and backend failures into an Axum [`Response`].
-//!
-//! This crate never interprets forwarding headers, connection metadata, or
-//! application identities. It also does not select response status codes,
-//! bodies, or headers.
-//!
-//! Every admitted request carries an [`Admissions`] request extension. Each
-//! layer the request passed through appends one [`Admission`] naming its
-//! policy and the [`runlimit_core::Admitted`] outcome, so stacking a client
-//! gate and an identity gate loses neither decision. A shadow denial is
-//! admitted and recorded just like an allowance; an enforced denial never
-//! reaches the extension because it is handed to the rejection mapper as a
-//! [`runlimit_core::Denial`].
+//! Caller-controlled Axum admission middleware (`RateLimitLayer`) delegating key
+//! extraction (`ExtractSubjectKey`) and rejection mapping to the application without
+//! interpreting request metadata. Admitted requests carry an [`Admissions`] extension.
 
 use std::{
     any::type_name,
@@ -38,35 +20,19 @@ use runlimit_core::{
 };
 use tower::{Layer, Service};
 
-/// A synchronous, application-owned request-to-subject-key boundary.
-///
-/// The extractor receives the complete request and the configured policy.
-/// Implementations decide whether request metadata is trusted and how an
-/// application identity is normalized. Closures with the matching signature
-/// implement this trait automatically.
-///
-/// Every implementation returns only an already-opaque, secret-keyed
-/// [`SubjectKey`]. The layer, not the extractor, binds that key to its
-/// configured policy before constructing a check. Consequently an extractor
-/// can choose the subject identity but cannot replace the policy evaluated or
-/// recorded by the layer.
-///
-/// A named implementation that derives keys with
-/// [`runlimit_core::KeyHasher::hash_for`] must explicitly call
-/// [`runlimit_core::PolicySubject::into_unbound_subject_key`]. This deliberate
-/// unbinding is safe at this boundary because the layer immediately binds the
-/// key to its own configured policy. Raw identities should not cross into a
-/// Runlimit backend or generic error and telemetry paths.
+/// Synchronous boundary deriving an opaque [`SubjectKey`] from a request and policy (also
+/// implemented for matching closures). The layer binds the key to its configured policy,
+/// preventing raw identities or policy overrides from crossing into backends.
 pub trait ExtractSubjectKey<P: RateLimitPolicy + ?Sized, B>: Send + Sync {
     /// Application-defined extraction failure.
     type Error;
 
-    /// Derives the opaque subject key for this request and policy.
+    /// Derives an opaque subject key for the request and policy, returning an application
+    /// error if usable or trusted subject material is absent.
     ///
     /// # Errors
     ///
-    /// Returns an application-defined error when the request does not contain
-    /// usable or trusted subject material.
+    /// Returns an application error when usable or trusted subject material is absent.
     fn extract_subject_key(
         &self,
         request: &Request<B>,
@@ -89,19 +55,9 @@ where
     }
 }
 
-/// A rate-limit rejection handed to the application-owned response mapper.
-///
-/// This type deliberately does not implement `IntoResponse`: the application
-/// controls its status, response body, headers, and operational-failure
-/// policy.
-///
-/// The enum is exhaustive. A mapper names every variant, so a new rejection
-/// category is a compile error in every application instead of landing in
-/// whatever response a wildcard arm returns. The denied variant carries a
-/// [`Denial`] rather than a full decision: an allowed or shadow-denied
-/// outcome is never rejected, so the mapper never handles one. The backend
-/// variant carries the limiter's single-check error type
-/// ([`Limiter::CheckError`]), which never includes batch-only failures.
+/// Exhaustive rejection passed to the application response mapper (deliberately omits
+/// `IntoResponse`). Carries key extraction errors, enforced [`Denial`] outcomes, or
+/// single-check [`Limiter::CheckError`] failures.
 pub enum RateLimitRejection<KeyError, BackendError> {
     /// The application-owned key extractor rejected the request.
     Key(KeyError),
@@ -143,11 +99,8 @@ pub enum RejectionKind {
     Backend,
 }
 
-/// One layer's admitted decision, keyed by the policy it evaluated.
-///
-/// The policy is identified by its identifier, scope, and storage fingerprint
-/// rather than by a clone of the policy value, so admissions from layers with
-/// different policy types share one collection.
+/// Single layer's admitted decision, keyed by policy identifier, scope, and storage
+/// fingerprint so heterogeneous policy layers share one collection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Admission {
     policy_id: PolicyId,
@@ -194,12 +147,8 @@ impl Admission {
     }
 }
 
-/// The admitted decisions of every [`RateLimitLayer`] a request passed.
-///
-/// Each layer appends its [`Admission`] before calling the wrapped service,
-/// so the collection lists layers in evaluation order: the outermost layer's
-/// admission first. Handlers read it as an `Extension<Admissions>` extractor
-/// or from `Request::extensions`. A rejected request never carries one.
+/// Ordered collection of [`Admission`] outcomes from every [`RateLimitLayer`] an admitted
+/// request passed (outermost first), stored as a request extension.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Admissions {
     entries: Vec<Admission>,
@@ -218,11 +167,8 @@ impl Admissions {
         self.entries.push(admission);
     }
 
-    /// Returns the admission recorded for `policy`, when a layer evaluated it.
-    ///
-    /// A policy matches by identifier, scope, and storage fingerprint. If
-    /// several layers evaluated the same policy, the outermost layer's
-    /// admission is returned; iterate the collection to see every entry.
+    /// Returns the outermost admission recorded for `policy` (matched by ID, scope, and
+    /// storage fingerprint), if any.
     pub fn get<P: RateLimitPolicy + ?Sized>(&self, policy: &P) -> Option<&Admission> {
         self.entries.iter().find(|entry| entry.is_for(policy))
     }
@@ -260,12 +206,8 @@ impl From<Admission> for Admissions {
     }
 }
 
-/// A Tower layer that performs one Runlimit admission check per request.
-///
-/// The layer owns one policy and shares the limiter and callback state across
-/// clones. It extracts the key and starts the limiter operation before the
-/// wrapped service is called. Neither the layer nor its service reads or polls
-/// the request body.
+/// Tower layer performing one Runlimit admission check per request before calling the
+/// inner service, without reading or polling the request body.
 pub struct RateLimitLayer<L: Limiter, K, R> {
     limiter: Arc<L>,
     policy: Arc<L::Policy>,

@@ -4,13 +4,8 @@ use thiserror::Error;
 
 use crate::HARD_MAX_ROWS_PER_SHARD;
 
-/// Runtime bounds for `PostgreSQL` admission work.
-///
-/// With the `serde` feature, this is an object containing
-/// `maximum_rows_per_shard`, `max_batch_size`, `pool_acquire_timeout`, and
-/// `operation_timeout`. Durations use Serde's exact
-/// `{ "secs": ..., "nanos": ... }` representation. Every field may be omitted
-/// when deserializing to use the constructor defaults.
+/// Runtime bounds for `PostgreSQL` admission work. With `serde`, omitted fields use
+/// constructor defaults and durations use `{ "secs": ..., "nanos": ... }`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PostgresConfig {
     maximum_rows_per_shard: u32,
@@ -49,18 +44,11 @@ impl PostgresConfig {
         }
     }
 
-    /// Sets the configured admission limit for one capacity shard.
-    ///
-    /// The database migration independently enforces
-    /// [`HARD_MAX_ROWS_PER_SHARD`] for compatibility with older replicas.
-    /// Configuring a lower value makes this limiter deny new keys sooner.
-    /// Existing keys remain usable, including when the ledger is already above
-    /// the newly configured value.
+    /// Sets the admission limit per capacity shard (existing keys remain usable if lowered).
     ///
     /// # Errors
     ///
-    /// Returns an error if `maximum` is zero or exceeds the database-enforced
-    /// hard maximum.
+    /// Returns an error if `maximum` is zero or exceeds [`HARD_MAX_ROWS_PER_SHARD`].
     pub fn with_maximum_rows_per_shard(
         mut self,
         maximum: u32,
@@ -78,7 +66,7 @@ impl PostgresConfig {
         Ok(self)
     }
 
-    /// Sets the maximum number of checks that may retain locks in one batch.
+    /// Sets the maximum number of checks retaining locks in one batch.
     ///
     /// # Errors
     ///
@@ -91,11 +79,7 @@ impl PostgresConfig {
         Ok(self)
     }
 
-    /// Sets the budget for acquiring a connection from the pool.
-    ///
-    /// A successful acquisition receives a fresh
-    /// [`Self::operation_timeout`] budget. This timeout is intentionally not
-    /// applied to schema migrations.
+    /// Sets the pool connection acquisition timeout (not applied to migrations).
     ///
     /// # Errors
     ///
@@ -117,14 +101,7 @@ impl PostgresConfig {
         Ok(self)
     }
 
-    /// Sets the deadline for database work after acquiring a connection.
-    ///
-    /// The fresh deadline covers transaction begin, lock waits, statements,
-    /// rollback, and commit. Server-side timeouts are refreshed from the
-    /// remaining budget before each statement and commit, so an earlier lock
-    /// wait cannot give a later statement a fresh full-length timeout.
-    /// It is intentionally not applied to pool
-    /// acquisition or schema migrations.
+    /// Sets the per-operation database deadline after pool acquisition (not applied to migrations).
     ///
     /// # Errors
     ///

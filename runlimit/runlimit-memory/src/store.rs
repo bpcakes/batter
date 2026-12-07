@@ -139,27 +139,13 @@ impl StoreAlgorithm for FixedWindowAlgorithm {
     }
 }
 
-/// A sharded, hard-bounded, process-local fixed-window store.
-///
-/// The store never evicts an active key to admit a new one. Every check touches
-/// only the shards required by that check and performs a bounded amount of
-/// expiry cleanup. An atomic batch locks its shards in deterministic order.
-///
-/// If application code panics while a shard is locked, that shard remains
-/// poisoned and every later operation touching it fails closed with
-/// [`PoisonedShardError`]. [`MemoryStore::recover_poisoned`] is an explicit
-/// availability tradeoff: it restores poisoned shards by discarding their
-/// counters rather than trusting state whose consistency is unknown.
+/// Sharded, hard-bounded, process-local fixed-window store without active-entry eviction.
+/// Fails closed on poisoned shards; [`MemoryStore::recover_poisoned`] discards shard state.
 pub struct MemoryStore<C = SystemClock> {
     shell: StoreShell<FixedWindowAlgorithm, C>,
 }
 
-/// Builds an empty [`MemoryStore`] with its clock chosen before any quota
-/// state exists.
-///
-/// Clock readings are coordinates for every timestamp stored in the shards,
-/// so the clock is part of the store's identity rather than mutable runtime
-/// configuration. A built store therefore exposes no clock-replacement API.
+/// Builds an empty [`MemoryStore`] with its clock fixed before any quota state exists.
 ///
 /// ```compile_fail,E0599
 /// use std::time::Duration;
@@ -191,12 +177,7 @@ impl MemoryStore<SystemClock> {
         Self::builder(config).build()
     }
 
-    /// Begins constructing an empty store.
-    ///
-    /// Use [`MemoryStoreBuilder::with_clock`] before [`MemoryStoreBuilder::build`]
-    /// when deterministic time is required. Once built, the store's clock
-    /// cannot be replaced because its counters contain timestamps in that
-    /// clock's coordinate system.
+    /// Starts constructing an empty store; the clock cannot be replaced after building.
     pub fn builder(config: MemoryStoreConfig) -> MemoryStoreBuilder<SystemClock> {
         MemoryStoreBuilder {
             shell: ShellBuilder::new(config),
@@ -223,10 +204,7 @@ impl<C: Clock> MemoryStoreBuilder<C> {
 }
 
 impl<C> MemoryStore<C> {
-    /// Returns this store with an operational observer.
-    ///
-    /// Observer callbacks run after internal locks are released. A callback
-    /// panic is isolated and cannot change the admission result.
+    /// Attaches an operational observer whose callbacks run outside internal locks, panic-isolated.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
         self.shell.set_observer(observer);
@@ -235,62 +213,44 @@ impl<C> MemoryStore<C> {
 }
 
 impl<C: Clock> MemoryStore<C> {
-    /// Evaluates and, when allowed, consumes one check.
+    /// Evaluates and, when allowed, consumes one check; fails closed if the shard is poisoned.
     ///
     /// # Errors
     ///
-    /// Returns an error without allowing the request when the target shard is
-    /// poisoned.
+    /// Returns an error if the target shard mutex is poisoned.
     pub fn check(&self, check: &Check<'_>) -> Result<Decision, PoisonedShardError> {
         self.shell.check(check)
     }
 
-    /// Evaluates a nonempty batch atomically.
-    ///
-    /// If any check is denied, none of the checks consumes quota. Returned
-    /// allowed decisions preserve input order.
+    /// Evaluates a nonempty atomic batch, consuming quota only if all checks are allowed.
     ///
     /// # Errors
     ///
-    /// Returns an error before quota consumption when the batch is empty,
-    /// exceeds its configured bound, mixes quota modes, contains a duplicate
-    /// key, targets more distinct keys at one shard than that shard can ever
-    /// store, or a touched shard is poisoned.
+    /// Fails on empty, oversized, mixed-mode, duplicate-key, unsatisfiable, or poisoned batches.
     pub fn check_all(&self, checks: &[Check<'_>]) -> Result<BatchDecision, MemoryBatchError> {
         self.shell.check_all(checks)
     }
 
-    /// Returns current storage usage.
+    /// Returns current storage usage, or an error if a shard is poisoned.
     ///
     /// # Errors
     ///
-    /// Returns an error if a shard is poisoned.
+    /// Returns an error if a shard mutex is poisoned.
     pub fn stats(&self) -> Result<MemoryStoreStats, PoisonedShardError> {
         self.shell.stats()
     }
 
-    /// Removes every stored counter.
+    /// Removes every stored counter, or returns an error if a shard is poisoned.
     ///
     /// # Errors
     ///
-    /// Returns an error if a shard is poisoned.
+    /// Returns an error if a shard mutex is poisoned.
     pub fn clear(&self) -> Result<(), PoisonedShardError> {
         self.shell.clear()
     }
 
-    /// Rebuilds every poisoned shard and returns the number recovered.
-    ///
-    /// A poisoned shard's internal consistency is unknown, so recovery
-    /// discards all counters in that shard before clearing its mutex poison
-    /// flag. This can admit requests that the discarded counters would have
-    /// denied. Healthy shards and their active counters are left unchanged.
-    ///
-    /// Until this method is called, operations touching a poisoned shard
-    /// continue to fail closed with [`PoisonedShardError`].
-    /// Recovery is safe to invoke through an [`std::sync::Arc`]. It locks every
-    /// shard in index order before changing any of them, so concurrent checks
-    /// observe either the pre-recovery poisoned store or the complete recovered
-    /// state, never a partially reopened multi-shard store.
+    /// Rebuilds every poisoned shard by discarding its counters, returning the count recovered.
+    /// Locks all shards in order so checks never see partial recovery; may admit denied traffic.
     pub fn recover_poisoned(&self) -> usize {
         self.shell.recover_poisoned()
     }

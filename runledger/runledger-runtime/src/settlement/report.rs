@@ -1,14 +1,8 @@
 use super::{RuntimeTaskRecord, UnsettledRuntimeTask};
 
-/// A handler, observer or hook interrupted by native timeout, panic or lease
-/// maintenance handling, or a callback interruption a job handler contained and
-/// reported through
-/// [`JobExecution::record_contained_interruption`](runledger_core::jobs::JobExecution::record_contained_interruption).
-/// A reported panic is `Panicked` and a reported deadline or cancellation is
-/// `TimedOut`, both for `job_handler`. A completed handler result rejected by
-/// deadline or lease fencing is not an interruption. Payload access is explicit;
-/// automatic formatting does not reveal panic contents. Main-handler messages are
-/// redacted.
+/// Handler, observer, or hook interruption from timeout, panic, lease handling, or
+/// `JobExecution::record_contained_interruption`. Formatting redacts panic payloads and
+/// main-handler messages; access payloads explicitly.
 #[derive(Clone)]
 pub enum RuntimeCallbackFailure {
     TimedOut {
@@ -64,15 +58,9 @@ impl RuntimeShutdownBudget {
         self.graceful
     }
 
-    /// Validate the complete allowance before starting native work. A signal
-    /// listener that did not initiate stop must retire within the graceful
-    /// allowance. Zero graceful time immediately escalates any such registered
-    /// listener. The exact initiating listener is not force-aborted at that
-    /// boundary and may use the remaining total allowance to finish guarded
-    /// destruction and join. Zero abort time permits ready joins only.
-    /// An unrepresentable sum returns [`RuntimeError::ShutdownBudgetOverflow`]
-    /// with both inputs. A representable sum that cannot form an instant returns
-    /// [`RuntimeError::ShutdownTimeoutTooLarge`] with that total.
+    /// Validates the `graceful` and `abort` shutdown allowances before starting work.
+    /// Returns [`RuntimeError::ShutdownBudgetOverflow`] on duration overflow or
+    /// [`RuntimeError::ShutdownTimeoutTooLarge`] if the total cannot form an instant.
     pub fn new(graceful: Duration, abort: Duration) -> Result<Self, RuntimeError> {
         let total = graceful
             .checked_add(abort)
@@ -162,13 +150,8 @@ impl RuntimeLoopRecord {
     }
 }
 
-/// The mutually exclusive terminal state of bounded native settlement.
-///
-/// A graceful timeout means native work missed the graceful boundary and the
-/// runtime entered its abort phase, but every native task was joined within the
-/// total allowance. Per-task evidence records whether an abort was actually
-/// requested. An abort timeout retains the exact tasks that were still unjoined
-/// at the report boundary.
+/// Mutually exclusive terminal state of bounded native shutdown settlement, recording
+/// whether the abort phase ran and any tasks still unjoined at the report boundary.
 #[derive(Clone, Debug)]
 pub enum RuntimeShutdownSettlement {
     Settled,
@@ -176,20 +159,15 @@ pub enum RuntimeShutdownSettlement {
     AbortTimeout {
         unjoined: UnjoinedRuntimeTasks,
     },
-    /// The owner was cancelled or unwound before its final settlement boundary.
-    /// These are known unjoined tasks, not a complete inventory. Even an empty
-    /// list cannot prove cooperative settlement.
+    /// Owner was cancelled or unwound before its final settlement boundary; `unjoined` lists
+    /// only known unjoined tasks and an empty list does not prove settlement.
     Interrupted {
         unjoined: Vec<UnsettledRuntimeTask>,
     },
 }
 
-/// A nonempty collection of native tasks still unjoined at a report boundary.
-///
-/// Values are created only from a runtime boundary observation that contains at
-/// least one task. The private representation prevents consumers from inventing
-/// an empty [`RuntimeShutdownSettlement::AbortTimeout`] while preserving
-/// read-only access to every retained task.
+/// Nonempty collection of native tasks still unjoined at a report boundary, preventing
+/// construction of an empty [`RuntimeShutdownSettlement::AbortTimeout`].
 #[derive(Clone, Debug)]
 pub struct UnjoinedRuntimeTasks {
     tasks: Vec<UnsettledRuntimeTask>,
@@ -236,12 +214,8 @@ impl RuntimeShutdownSettlement {
     }
 }
 
-/// The consuming, report-derived classification of shutdown and cleanup authority.
-///
-/// Match all three outcomes at the application shutdown boundary. The distinct,
-/// opaque payloads cannot be constructed, relabeled, or separated from their
-/// evidence by downstream code. Only the two cleanup-safe payloads can yield a
-/// permit, and doing so consumes the payload. Neither reports nor payloads clone.
+/// Consuming, report-derived classification of shutdown and dependency-cleanup authority.
+/// Unforgeable payloads ensure only cleanup-safe outcomes can yield a cleanup permit.
 ///
 /// ```compile_fail
 /// use runledger_runtime::{RuntimeSettlement, RuntimeStoppedWithFailures};
@@ -366,13 +340,8 @@ impl RuntimeUnsettled {
     }
 }
 
-/// An externally unforgeable capability to release dependencies after shutdown.
-///
-/// Values originate only from consuming [`RuntimeShutdownReport::classify`]
-/// and extracting a cleanup-safe outcome. This type is neither `Clone` nor
-/// `Copy`. An application cleanup adapter must require and consume the permit.
-/// The permit proves this runtime's settlement; it does not identify a pool,
-/// prove other runtimes stopped, or prevent direct calls to external resources.
+/// Unforgeable, non-`Clone` capability from [`RuntimeShutdownReport::classify`] authorizing
+/// dependency release after this runtime settles; does not cover other runtimes or pools.
 ///
 /// ```compile_fail
 /// use runledger_runtime::RuntimeShutdownCleanupPermit;
@@ -392,10 +361,8 @@ pub struct RuntimeShutdownCleanupPermit {
     _private: (),
 }
 
-/// Bounded native settlement evidence, explicitly partial when interrupted.
-/// This is an internal report, not
-/// a wire payload. Retains every loop outcome and descendant failure observed in
-/// settlement; ordinary business outcomes remain durable job records.
+/// Internal bounded native settlement evidence, explicitly partial when interrupted.
+/// Retains observed loop outcomes and descendant failures for inspection before cleanup.
 #[must_use = "inspect native settlement before releasing its dependencies"]
 pub struct RuntimeShutdownReport {
     cause: RuntimeShutdownCause,
@@ -484,9 +451,8 @@ impl RuntimeShutdownReport {
         &self.settlement
     }
 
-    /// Known native tasks still unjoined at the report boundary. Interrupted
-    /// settlement has no complete final inventory; an empty slice is not proof
-    /// that native work stopped.
+    /// Known native tasks still unjoined at the report boundary; for interrupted reports, an
+    /// empty slice does not prove all native work stopped.
     #[must_use]
     pub fn unjoined(&self) -> &[UnsettledRuntimeTask] {
         self.settlement.unjoined()
@@ -507,22 +473,15 @@ impl RuntimeShutdownReport {
         self.observations.deadline_error.as_ref()
     }
 
-    /// The original returned signal error, when observed. It fails shutdown but,
-    /// after normal destruction and a successful tracked join, does not by itself
-    /// deny dependency cleanup. A signal panic, custom-signal cancellation, or
-    /// unjoined signal instead denies cleanup. Cancellation of a runtime-authored
-    /// listener explicitly requested by the live settlement owner is accounted
-    /// only after its tracked join proves guarded destruction completed. Signal
-    /// failure never stops native settlement.
+    /// Returned shutdown-signal error, if observed. Fails shutdown but still permits
+    /// dependency cleanup after normal destruction and join (unlike signal panics or aborts).
     #[must_use]
     pub fn signal_error(&self) -> Option<&RuntimeShutdownSignalError> {
         self.observations.signal_error.as_ref()
     }
 
-    /// Observed signal polling and/or destruction panics, including both when
-    /// they occurred on one future. The primary panic remains a fatal
-    /// `shutdown_signal` descendant join; interrupted reports may only retain
-    /// observations made before their owner was lost.
+    /// Observed signal polling and/or destruction panics, if any. Interrupted reports retain
+    /// only observations recorded before the settlement owner was lost.
     #[must_use]
     pub fn signal_panic(&self) -> Option<&crate::RuntimeShutdownSignalPanic> {
         self.observations.signal_panic.as_ref()
@@ -539,9 +498,8 @@ impl RuntimeShutdownReport {
         self.prior_callback_interruptions
     }
 
-    /// Consume this report into the single authoritative shutdown outcome.
-    /// Historical callback interruptions remain `Unsettled`, even if every
-    /// tracked task subsequently joins: untracked children cannot be accounted for.
+    /// Consumes this report into the authoritative shutdown and cleanup outcome.
+    /// Historical callback interruptions remain `Unsettled` even if all tracked tasks join.
     ///
     /// ```compile_fail
     /// use runledger_runtime::RuntimeShutdownReport;
@@ -593,26 +551,9 @@ impl RuntimeShutdownReport {
             && self.descendants.iter().all(|record| record.error.is_none())
     }
 
-    /// The primary retained reason this report is not a success, classified for
-    /// logs, alerts and process exit codes. This is `None` exactly when
-    /// classification would produce [`RuntimeSettlement::Clean`].
-    ///
-    /// A failure here does not by itself forbid dependency cleanup, and its
-    /// absence is not what authorizes cleanup: match
-    /// [`Self::classify`] for that decision. Precedence follows
-    /// the recorded first cause:
-    ///
-    /// - `SignalFailed` reports the returned signal error before settlement or
-    ///   later task failures.
-    /// - `LoopFailure` and `DescendantFailure` report that triggering join or
-    ///   exit before failures observed while draining.
-    /// - `Requested` reports an interrupted/unrepresentable/timeout settlement
-    ///   before a signal, callback, or task failure observed afterward.
-    ///
-    /// Thus an earlier requested stop that misses its budget reports the timeout
-    /// even if a signal later returns an error or a task fails while draining.
-    /// Inspect the report's observations and task records for every failure; this
-    /// single classification is not a complete incident log.
+    /// Primary retained failure cause for logs and exit codes (`None` iff classification is
+    /// [`RuntimeSettlement::Clean`]). Precedence follows first cause; use
+    /// [`Self::classify`] for cleanup authorization.
     #[must_use]
     pub fn failure(&self) -> Option<RuntimeShutdownFailure> {
         match &self.cause {

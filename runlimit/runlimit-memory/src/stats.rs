@@ -1,7 +1,4 @@
-/// Current bounded-store usage.
-///
-/// With the `serde` feature, this serializes as an object containing `entries`,
-/// `capacity`, and `shard_count`. Telemetry is intentionally serialize-only.
+/// Current bounded-store usage; with `serde`, serializes as `{entries, capacity, shard_count}`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryStoreStats {
     entries: usize,

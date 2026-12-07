@@ -1,7 +1,5 @@
-//! The attempt storage protocol is persistent: PostgreSQL stores attempt rows
-//! under the policy fingerprint and the subject key, so these vectors pin
-//! every byte of both encodings. They were computed independently of this
-//! crate from the documented layouts:
+//! Golden test vectors pinning the persistent PostgreSQL attempt-protocol encodings for
+//! policy fingerprints and subject keys.
 
 use std::time::Duration;
 

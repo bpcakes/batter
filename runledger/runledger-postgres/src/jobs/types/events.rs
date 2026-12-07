@@ -25,12 +25,8 @@ pub struct JobEventRecord {
 }
 
 impl JobEventRecord {
-    /// Decodes payload variants whose JSON schema is owned by
-    /// `runledger-postgres`.
-    ///
-    /// This accessor is deliberately infallible. Unknown event types,
-    /// malformed JSON fields, and future discriminators remain available via
-    /// [`Self::payload`] and decode to a compatibility fallback.
+    /// Infallibly decodes known event payloads; unknown or malformed payloads decode to
+    /// compatibility variants and remain available in raw form via [`Self::payload`].
     #[must_use]
     pub fn decoded_payload(&self) -> DecodedJobEventPayload<'_> {
         match self.event_type {
@@ -45,12 +41,9 @@ impl JobEventRecord {
     }
 }
 
-/// Payload shapes authored by `runledger-postgres` that can be decoded without
-/// exposing their JSON representation to consumers.
-///
-/// [`JobEventRecord::payload`] remains available so older, custom, malformed,
-/// and future event payloads can still be inspected. Such payloads decode to an
-/// `Unknown` or `Other` variant rather than failing the event-list query.
+/// Typed representations of `runledger-postgres`-owned event payloads; unknown or
+/// malformed payloads decode to fallback variants while raw JSON remains on
+/// [`JobEventRecord::payload`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum DecodedJobEventPayload<'a> {

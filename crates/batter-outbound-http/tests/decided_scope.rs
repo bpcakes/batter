@@ -1,7 +1,5 @@
-//! `send_decided_in`: when the decision's child scope ends. The exchange
-//! cancels it right after the handoff, or as it returns without one or is
-//! dropped, always before it destroys the decision future, and never cancels
-//! the caller's context.
+//! Tests that `send_decided_in` cancels the decision's child scope right after handoff, on
+//! return, or on drop (before dropping the decision future) without cancelling the caller.
 #![cfg(feature = "operation")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]

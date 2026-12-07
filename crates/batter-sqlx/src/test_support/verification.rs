@@ -12,12 +12,8 @@ type PauseSlot = OnceLock<Mutex<Option<Arc<VerificationLedgerPauseState>>>>;
 static VERIFICATION_LEDGER_LOCK_PAUSE: PauseSlot = OnceLock::new();
 static VERIFICATION_LEDGER_HISTORY_PAUSE: PauseSlot = OnceLock::new();
 
-/// A one-shot test barrier after a protected-ledger lock attempt and before the
-/// verifier proves the named relation is the relation it locked.
-///
-/// This narrow seam exists only with the `test-support` feature. Install at
-/// most one barrier at a time and always release it; dropping the handle also
-/// releases or removes its pending barrier. It does not alter production builds.
+/// `test-support` one-shot test barrier between locking the migration ledger and verifying
+/// its relation identity; dropping the handle releases or clears the pending barrier.
 ///
 /// ```no_run
 /// # async fn example() {
@@ -33,24 +29,14 @@ pub struct VerificationLedgerPause {
     slot: &'static PauseSlot,
 }
 
-/// Install the one-shot barrier returned as [`VerificationLedgerPause`].
-///
-/// # Panics
-/// Panics when another unused barrier is already installed. Live tests using
-/// this process-global seam must run serially.
+/// Install the one-shot ledger-lock [`VerificationLedgerPause`] barrier.
+/// Panics if an unused barrier is already installed; serialize tests using this seam.
 pub fn pause_next_verification_ledger_lock() -> VerificationLedgerPause {
     install(&VERIFICATION_LEDGER_LOCK_PAUSE)
 }
 
-/// Install a one-shot barrier immediately before the protected ledger history
-/// cursor is prepared and opened.
-///
-/// This proves that opening the history cursor remains coupled to the relation
-/// identity retained by the earlier lock even after the snapshot exists.
-///
-/// # Panics
-/// Panics when another unused history barrier is already installed. Live tests
-/// using this process-global seam must run serially.
+/// Install a one-shot barrier immediately before opening the ledger history cursor.
+/// Panics if an unused history barrier is already installed; serialize tests using this.
 pub fn pause_next_verification_ledger_history() -> VerificationLedgerPause {
     install(&VERIFICATION_LEDGER_HISTORY_PAUSE)
 }

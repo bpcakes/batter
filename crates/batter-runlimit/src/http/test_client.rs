@@ -6,22 +6,14 @@ use axum::{
 use batter_axum::low_level::RouterClient;
 use std::net::SocketAddr;
 
-/// Explicit synthetic transport; does not implement Service or expose its Router.
-///
-/// It dispatches through `batter_axum::low_level::RouterClient`, the transport
-/// that `batter_axum::InProcessClient` also delegates to, so it accepts only
-/// an arrival-shaped request: [`Self::request`] refuses one whose extensions
-/// carry an Axum routing record or one of the HTTP adapter's own private
-/// request records before the protected assembly runs.
+/// Synthetic in-process test transport; does not implement `Service` or expose its `Router`.
+/// [`Self::request`] accepts only arrival-shaped requests without routing or private records.
 ///
 /// ```compile_fail
 /// async fn cannot_serve(listener: tokio::net::TcpListener, client: batter_runlimit::http::TestClient) {
 ///     axum::serve(listener, client).await.unwrap();
 /// }
 /// ```
-///
-/// It cannot become the adapter's protected boundary client, whose type proves
-/// a different composition:
 ///
 /// ```compile_fail,E0308
 /// fn cannot_claim_the_boundary_client(
@@ -36,32 +28,9 @@ pub struct TestClient {
 }
 
 impl TestClient {
-    /// Dispatches with the supplied synthetic peer, replacing any request peer.
-    ///
-    /// The request must be arrival-shaped. The entry contract is
-    /// `batter_axum::low_level::RouterClient::request`, the one that
-    /// `batter_axum::InProcessClient::request` also delegates to, which lists
-    /// the detected Axum routing records and the refusal;
-    /// `InProcessClient::request` lists the adapter's private records. A
-    /// request built
-    /// from a whole extension map cloned inside an earlier dispatch is
-    /// refused whole, nothing is stripped, and the response carries the
-    /// `batter_axum::InProcessRefusal` marker; a dispatched response never
-    /// does. Here that refusal happens at entry, before lifecycle admission,
-    /// authentication, the native quota check, public probes or any handler
-    /// run, so it consumes no quota and has no completion event or
-    /// `x-request-id` header. Application extensions reach the assembly
-    /// untouched.
-    ///
-    /// The check also covers the adapter's own private request records. A
-    /// map that carries this boundary's observation and operational records
-    /// but no Axum record, such as one captured in a protected custom
-    /// fallback for an `OPTIONS *` request after the caller removed its
-    /// `OriginalUri`, is refused the same way, before authentication and the
-    /// native quota check.
-    ///
-    /// Migration: build a fresh request and copy each application extension
-    /// by type instead of the whole map:
+    /// Dispatches `request` with synthetic `peer`, replacing any existing peer.
+    /// Refuses requests carrying Axum routing or adapter private records with
+    /// `batter_axum::InProcessRefusal` before auth or quota admission.
     ///
     /// ```
     /// use axum::{body::Body, extract::Request, http::Extensions};
@@ -82,12 +51,6 @@ impl TestClient {
     /// }
     /// # let _ = redispatch(&Extensions::new());
     /// ```
-    ///
-    /// Without the refusal, pinned Axum 0.8.9 would treat the inherited
-    /// records as an outer router's state after authentication and the quota
-    /// check had already run: `Path` extraction fails or reads another
-    /// route's captures, and `MatchedPath` gains the earlier pattern as a
-    /// prefix.
     pub async fn request(&self, mut request: Request<Body>, peer: SocketAddr) -> Response {
         request.extensions_mut().insert(ConnectInfo(peer));
         self.client.request(request).await

@@ -207,9 +207,8 @@ pub async fn get_latest_job_payload_for_run(
     .await
 }
 
-/// Looks up a payload in one exact global or tenant scope, returning `None` if absent.
-/// Applications must authorize the selected [`JobScope`]; keys are not unique across scopes.
-/// Selects the newest `created_at`, breaking timestamp ties by descending job ID.
+/// Reads the newest job payload for an exact [`JobScope`], breaking ties by job ID.
+/// Callers must authorize the requested scope; keys are not unique across scopes.
 pub async fn get_latest_job_payload_for_run_with_scope(
     pool: &DbPool,
     scope: JobScope,

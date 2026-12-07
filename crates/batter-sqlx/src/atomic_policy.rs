@@ -12,19 +12,8 @@ pub use fast::{PgScopeRolledBack, run_atomic_fail_fast_with, run_atomic_profiled
 use sqlx::PgPool;
 use std::marker::PhantomData;
 
-/// Translate atomic outcomes into one concrete consumer error type.
-///
-/// Implement this once for each transaction output type `T` (a generic impl is
-/// also possible). Output is part of the policy so an uncertain commit can
-/// retain its concrete provisional value. Every failure method is required:
-/// uncertainty must never silently become an ordinary rejection or authorize
-/// replay. The policy decides how to retain/reconcile these values; Rust cannot
-/// prove the meaning of an application error or prevent deliberate discarding.
-/// Formatting and logging of the resulting error belong to the consumer.
-///
-/// Ordinary application errors pass through unchanged after recovery or whole
-/// transaction rollback. Native `?` needs the consumer's usual `From<sqlx::Error>`
-/// implementation; the policy does not erase native errors.
+/// Maps atomic transaction outcomes and uncertain commits (retaining provisional `T`) into
+/// one consumer error type. Required uncertainty methods must not silently authorize replay.
 ///
 /// ```compile_fail,E0046
 /// struct Policy;
@@ -46,9 +35,7 @@ pub trait PgFailurePolicy<T> {
     /// Acquisition/setup failed before the body ran.
     fn begin_failed(&self, cause: PgTransactionError) -> Self::Error;
 
-    /// A SQL scope became unusable. Recovery failures include the original
-    /// application rejection as well as the native cleanup cause. The runner
-    /// independently retains the first loss cause even if this error is caught.
+    /// Called when a SQL scope becomes unusable; includes the first retained loss cause.
     fn scope_lost(&self, failure: PgScopeFailure<Self::Error>) -> Self::Error;
 
     /// Commit was not acknowledged; `output` remains provisional.
@@ -61,9 +48,7 @@ pub trait PgFailurePolicy<T> {
         cause: PgTransactionError,
     ) -> Self::Error;
 
-    /// The body ended after loss or abandonment of a scope. Neither its success
-    /// nor rejection proves disposition. Includes the independently retained
-    /// first cause, even when the body caught the mapped scope error.
+    /// Called when the body ends after scope loss or abandonment, carrying the first cause.
     fn scope_lost_after_body(
         &self,
         result: Result<T, Self::Error>,
@@ -71,12 +56,8 @@ pub trait PgFailurePolicy<T> {
     ) -> Self::Error;
 }
 
-/// Run an atomic workflow with its consumer error type selected by `policy`.
-///
-/// Uses the same state machine and disposition guarantees as [`crate::run_atomic`].
-/// The policy cannot restore a poisoned owner or release uncommitted output as
-/// success. Scope closures infer `P::Error`, including with native SQLx `?`.
-/// See [`PgFailurePolicy`] for required uncertainty handling.
+/// Run an atomic workflow like [`crate::run_atomic`] with consumer errors selected by
+/// [`PgFailurePolicy`].
 ///
 /// ```no_run
 /// use batter_sqlx::PgFailurePolicy;
@@ -95,7 +76,7 @@ pub trait PgFailurePolicy<T> {
 ///     }).await
 /// }
 /// ```
-/// A policy-bound scope cannot escape its transaction:
+///
 /// ```compile_fail
 /// async fn escape<P: batter_sqlx::PgFailurePolicy<()>>(pool: &sqlx::PgPool, policy: &P) {
 ///     let mut escaped = None;
@@ -156,9 +137,7 @@ async fn with<T, P: PgFailurePolicy<T>>(
     )
 }
 
-/// A scope whose error type is fixed for the transaction. There is no public
-/// constructor, owner extraction, or completion method. `T` is the final body
-/// output, independent of the output of any individual SQL operation.
+/// Opaque transaction scope bound to one consumer error type; `T` is the final body output.
 pub struct PgPolicyScope<'a, T, P: PgFailurePolicy<T>> {
     inner: ScopeKind<'a, P::Error>,
     policy: &'a P,
@@ -196,11 +175,8 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyScope<'a, T, P> {
         }
     }
 
-    /// Run SQL using the runner's selected failure behavior. The ordinary
-    /// runner recovers a private savepoint; the fail-fast runner acknowledges
-    /// whole-transaction rollback on rejection and permanently closes the scope.
-    /// A lost scope maps through the required uncertainty policy. Results remain
-    /// provisional until runner success.
+    /// Run SQL under the runner's failure policy (savepoint recovery or fail-fast rollback).
+    /// Outputs remain provisional until the runner succeeds.
     pub async fn sql<U>(
         &mut self,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,
@@ -222,9 +198,7 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyScope<'a, T, P> {
         }
     }
 
-    /// Explicitly recover this operation using a private savepoint, including
-    /// when the runner selected fail-fast SQL. A prior fail-fast rejection still
-    /// prevents invocation; this method cannot resurrect a rolled-back owner.
+    /// Run SQL inside a private savepoint even on a fail-fast runner, unless already rolled back.
     pub async fn recoverable_sql<U>(
         &mut self,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,

@@ -9,26 +9,14 @@ use crate::{
     PolicyId, RateLimitPolicy, ScopeId,
 };
 
-/// Receives synchronous, backend-neutral operational observations.
-///
-/// Implementations must return quickly and should hand expensive work to
-/// another thread. Backends invoke observers only after releasing internal
-/// locks and finalizing database transactions. A panic from an observer is
-/// caught and ignored so telemetry cannot change an admission result.
-///
-/// Observations deliberately contain no subject keys, backend error text, or
-/// other high-cardinality sensitive values.
+/// Receives synchronous, non-sensitive operational observations after locks/transactions finish.
+/// Implementations must return quickly; callback panics are caught and ignored.
 pub trait Observer: Send + Sync + 'static {
     /// Records one operational observation.
     fn observe(&self, observation: &Observation<'_>);
 }
 
-/// A backend-neutral operational observation.
-///
-/// This enum and the classification enums it carries are exhaustive: an
-/// observer matches every variant, so a new observation kind or outcome is a
-/// compile error in every consumer rather than a silently unmetered fallback
-/// arm.
+/// Exhaustive, backend-neutral operational observation emitted to `Observer`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Observation<'a> {
     /// One admission operation completed.
@@ -39,10 +27,7 @@ pub enum Observation<'a> {
     Capacity(CapacityObservation),
 }
 
-/// The identity of the policy an admission observation is about.
-///
-/// The identifier, scope, and storage fingerprint are always present together,
-/// so an observer never sees one without the others.
+/// Policy identifier, scope, and storage fingerprint for an admission observation.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct AdmissionPolicy<'a> {
     id: &'a PolicyId,
@@ -90,12 +75,8 @@ impl<'a> AdmissionPolicy<'a> {
     }
 }
 
-/// Whether an admission evaluated one check or an atomic batch, with the
-/// policy metadata each shape can provide.
-///
-/// A single check always names its policy. A batch names a policy only when
-/// exactly one of its checks is relevant: the sole check of a one-check batch,
-/// or the check that a denial singled out.
+/// Shape of an admission operation (single check or batch) and its relevant policy, if
+/// single-policy (a one-check batch or the check singled out by a denial).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionOperation<'a> {
     /// One check against one policy.
@@ -107,17 +88,12 @@ pub enum AdmissionOperation<'a> {
     Batch {
         /// Number of checks submitted, including for a rejected empty batch.
         batch_size: usize,
-        /// The policy of the one relevant check, when the batch singled one
-        /// out: the sole check of a one-check batch that was allowed or failed
-        /// with policy metadata, or the check named by a denial.
+        /// Policy of the sole check in a one-check batch, or the check named by a denial.
         policy: Option<AdmissionPolicy<'a>>,
     },
 }
 
-/// Classification of a completed admission operation.
-///
-/// Every variant is a named match arm, so a metrics mapper cannot leave a new
-/// outcome unmetered behind a wildcard.
+/// Exhaustive outcome classification for a completed admission operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionOutcome {
     /// Quota was consumed successfully.
@@ -169,10 +145,8 @@ impl<'a> AdmissionObservation<'a> {
         }
     }
 
-    /// Builds metadata for a failed batch from the checks the caller submitted.
-    ///
-    /// A one-check batch carries that check's policy. Empty and multi-check
-    /// batches have no single relevant policy, so their policy is absent.
+    /// Builds failed-batch metadata from submitted `checks`.
+    /// Includes policy metadata only when `checks` has length 1.
     pub fn failed_batch<P: RateLimitPolicy + ?Sized>(
         checks: &[Check<'a, P>],
         consumption: ConsumptionStatus,
@@ -192,11 +166,7 @@ impl<'a> AdmissionObservation<'a> {
         }
     }
 
-    /// Builds admission metadata from one completed check decision.
-    ///
-    /// Only an allowed decision is recorded as having consumed quota. Quota,
-    /// shadow-quota, and storage-capacity denials receive their corresponding
-    /// backend-neutral outcome classifications.
+    /// Builds admission metadata from a completed single-check decision.
     pub fn from_check<P: RateLimitPolicy + ?Sized>(
         check: &Check<'a, P>,
         decision: &Decision,
@@ -213,12 +183,8 @@ impl<'a> AdmissionObservation<'a> {
         }
     }
 
-    /// Builds admission metadata from one completed atomic batch decision.
-    ///
-    /// An allowed batch is recorded as consuming quota. An allowed batch
-    /// receives policy metadata only when its decision contains exactly one
-    /// allowed check; a denied batch receives the metadata of its reported
-    /// failing input when that input is present.
+    /// Builds admission metadata from a completed atomic batch decision.
+    /// Carries policy metadata only for single-check allowed batches or indexed denials.
     pub fn from_batch<P: RateLimitPolicy + ?Sized>(
         checks: &[Check<'a, P>],
         decision: &BatchDecision,
@@ -307,11 +273,7 @@ fn batch_relevant_check<'checks, 'policy, P: RateLimitPolicy + ?Sized>(
     }
 }
 
-/// The effect of one bounded cleanup pass, as far as the backend can know it.
-///
-/// Every variant is a named match arm. An observer that reports removed rows
-/// matches [`CleanupOutcome::Confirmed`] and never has to interpret an
-/// optional count or a borrowed quota-consumption vocabulary.
+/// Exhaustive outcome of a bounded cleanup pass; [`CleanupOutcome::Confirmed`] reports counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CleanupOutcome {
     /// The pass committed and removed exactly `removed` rows or entries.
@@ -360,9 +322,6 @@ impl CleanupObservation {
 }
 
 /// Local capacity use reported by one shard of a bounded backend.
-///
-/// Every bounded backend that reports capacity is sharded, so the shard index
-/// is always present and an observer never handles a missing one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CapacityObservation {
     used: u64,
@@ -401,11 +360,7 @@ impl CapacityObservation {
     }
 }
 
-/// Invokes an observer while isolating callback panics.
-///
-/// Backend implementations use this after releasing locks and finalizing
-/// transactions. Applications normally call [`Observer::observe`] only in
-/// their observer implementation.
+/// Invokes [`Observer::observe`] after locks/transactions finish, catching and ignoring panics.
 #[doc(hidden)]
 pub fn observe_safely(observer: &dyn Observer, observation: &Observation<'_>) {
     let _ = catch_unwind(AssertUnwindSafe(|| observer.observe(observation)));

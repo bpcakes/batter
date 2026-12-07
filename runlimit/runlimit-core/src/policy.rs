@@ -14,28 +14,16 @@ const FIXED_WINDOW_FINGERPRINT_DOMAIN: &[u8] = b"runlimit/fixed-window-policy/v1
 const GCRA_FINGERPRINT_DOMAIN: &[u8] = b"runlimit/gcra-policy/v1\0";
 const MAX_EXACT_DOUBLE_INTEGER: u64 = 1_u64 << f64::MANTISSA_DIGITS;
 
-/// Largest quota or immediate capacity supported by built-in policies.
-///
-/// The portable ceiling is the largest positive value representable by the
-/// signed 64-bit counters used by persistent backends.
+/// Maximum quota or burst capacity (`i64::MAX`) portable across persistent backends.
 pub const MAX_LIMIT: u64 = i64::MAX as u64;
 
-/// Largest whole-millisecond policy duration supported by built-in policies.
-///
-/// This deliberately conservative ceiling keeps the equivalent microsecond
-/// count in the consecutive-integer range of common backend time
-/// representations while still allowing durations of roughly 285 years.
+/// Maximum whole-millisecond policy duration portable across backend time representations.
 pub const MAX_WINDOW_MILLIS: u64 = MAX_EXACT_DOUBLE_INTEGER / 1_000;
 
 /// Largest policy duration supported by built-in policies.
 pub const MAX_WINDOW: Duration = Duration::from_millis(MAX_WINDOW_MILLIS);
 
-/// A validated quota or immediate capacity in the portable policy range.
-///
-/// A capacity is never zero and never exceeds [`MAX_LIMIT`], so every value
-/// fits the signed 64-bit counters used by persistent backends. Policies,
-/// allowances, and quota denials all carry a `Capacity`, which is why none of
-/// them re-validates the number at construction.
+/// Non-zero quota or burst capacity bounded by [`MAX_LIMIT`], safe for signed 64-bit storage.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Capacity(NonZeroU64);
 
@@ -43,12 +31,11 @@ impl Capacity {
     /// The largest portable capacity, [`MAX_LIMIT`].
     pub const MAX: Self = Self(NonZeroU64::new(MAX_LIMIT).expect("MAX_LIMIT is nonzero"));
 
-    /// Validates a capacity.
+    /// Validates a capacity in `1..=MAX_LIMIT`.
     ///
     /// # Errors
     ///
-    /// Returns [`CapacityError::Zero`] for zero and [`CapacityError::TooLarge`]
-    /// for a value above [`MAX_LIMIT`].
+    /// Returns [`CapacityError::Zero`] or [`CapacityError::TooLarge`] when out of range.
     pub const fn new(value: u64) -> Result<Self, CapacityError> {
         match NonZeroU64::new(value) {
             None => Err(CapacityError::Zero),
@@ -65,11 +52,7 @@ impl Capacity {
         self.0.get()
     }
 
-    /// Returns the capacity as a signed 64-bit integer, exactly.
-    ///
-    /// Every capacity is at most [`MAX_LIMIT`], which is `i64::MAX`, so a
-    /// backend can store it in a signed 64-bit column without a fallible
-    /// conversion.
+    /// Returns the capacity as an exact `i64` (guaranteed since `self <=` [`MAX_LIMIT`]).
     ///
     /// ```
     /// # use runlimit_core::{Capacity, MAX_LIMIT};
@@ -112,12 +95,7 @@ pub enum CapacityError {
     },
 }
 
-/// A validated replenishment period.
-///
-/// A period is never zero, is an exact whole number of milliseconds, and never
-/// exceeds [`MAX_WINDOW`], so every backend can store it exactly. A
-/// fixed-window policy's window and a GCRA policy's period are both
-/// `QuotaPeriod` values.
+/// Non-zero, whole-millisecond replenishment period bounded by [`MAX_WINDOW`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct QuotaPeriod(NonZeroU64);
 
@@ -129,8 +107,7 @@ impl QuotaPeriod {
     ///
     /// # Errors
     ///
-    /// Returns an error when the period is zero, has finer precision than a
-    /// whole millisecond, or exceeds [`MAX_WINDOW`].
+    /// Errors if zero, sub-millisecond, or greater than [`MAX_WINDOW`].
     pub fn new(period: Duration) -> Result<Self, QuotaPeriodError> {
         if period.is_zero() {
             return Err(QuotaPeriodError::Zero);
@@ -164,11 +141,7 @@ impl QuotaPeriod {
         self.0.get()
     }
 
-    /// Returns the millisecond count as a signed 64-bit integer, exactly.
-    ///
-    /// Every period is at most [`MAX_WINDOW`], far below `i64::MAX`
-    /// milliseconds, and so is its microsecond count, so a backend can store
-    /// either in a signed 64-bit column without a fallible conversion.
+    /// Returns the whole-millisecond period as an exact `i64` (bounded by [`MAX_WINDOW`]).
     ///
     /// ```
     /// # use std::time::Duration;
@@ -214,11 +187,8 @@ pub enum QuotaPeriodError {
     },
 }
 
-/// Whether quota exhaustion is enforced or reported in shadow mode.
-///
-/// This deployment flag is deliberately not part of a policy fingerprint.
-/// Switching a policy from [`QuotaMode::Shadow`] to [`QuotaMode::Enforce`]
-/// therefore keeps the counter state warmed while it was shadowed.
+/// Whether quota exhaustion is enforced or shadow-reported.
+/// Excluded from policy fingerprints so [`QuotaMode::Shadow`] warms [`QuotaMode::Enforce`].
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(
     feature = "serde",
@@ -233,15 +203,8 @@ pub enum QuotaMode {
     Shadow,
 }
 
-/// Backend-independent policy metadata required to construct a check.
-///
-/// Storage backends remain free to support one specific policy algorithm by
-/// choosing it as [`crate::Limiter::Policy`]. Application adapters can be
-/// generic over this trait without assuming fixed-window behavior.
-///
-/// Every numeric value is returned as a validated type. A third-party policy
-/// therefore cannot report a zero or oversized quota, capacity, or period, and
-/// checks, decisions, and HTTP encoders built from it never re-validate them.
+/// Backend-independent policy metadata with pre-validated non-zero capacities and periods.
+/// Backends constrain their algorithm via [`crate::Limiter::Policy`].
 pub trait RateLimitPolicy: fmt::Debug + Send + Sync {
     /// Returns the application-defined policy identifier.
     fn id(&self) -> &PolicyId;
@@ -266,30 +229,14 @@ pub trait RateLimitPolicy: fmt::Debug + Send + Sync {
     fn quota_mode(&self) -> QuotaMode;
 }
 
-/// A deterministic digest of a policy's identity, scope, and configuration.
-///
-/// Storage backends include this value in counter keys. Consequently, changing
-/// any storage-relevant policy configuration starts an independent counter
-/// instead of reinterpreting existing state.
-///
-/// The built-in policies' exact derivations are persistent cross-replica
-/// protocols pinned by golden-vector tests. Their domains, field order,
-/// separators, and integer encodings must remain stable through rolling
-/// deployments.
-///
-/// This storage-key component deliberately does not implement Serde traits.
+/// Stable deterministic digest of a policy's storage-relevant fields used in counter keys.
+/// Pinned by protocol tests; deliberately omits Serde serialization.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PolicyFingerprint([u8; 32]);
 
 impl PolicyFingerprint {
-    /// Constructs a fingerprint from an already domain-separated digest.
-    ///
-    /// This is intended for third-party [`RateLimitPolicy`] implementations.
-    /// The digest must cover the algorithm identity and every
-    /// storage-relevant policy field. Deployment-only fields such as
-    /// [`QuotaMode`] should be excluded so a mode change reuses warmed state.
-    ///
-    /// Built-in policies derive their fingerprints automatically.
+    /// Wraps an already domain-separated digest for custom [`RateLimitPolicy`] implementations.
+    /// Must hash algorithm identity and storage-relevant fields, excluding [`QuotaMode`].
     pub const fn from_digest(digest: [u8; 32]) -> Self {
         Self(digest)
     }
@@ -326,19 +273,8 @@ fn write_hex(formatter: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
-/// An anchored fixed-window rate-limit policy.
-///
-/// A backend starts a window on the first allowed check for a storage key.
-/// Later allowed checks use that anchor until the full window has elapsed.
-/// This differs from fixed wall-clock boundaries such as calendar minutes.
-///
-/// Windows have exact whole-millisecond precision. A policy owns its
-/// application-defined identifier and scope so it can be reused by checks.
-///
-/// With the `serde` feature, the wire object contains `id`, `scope`, `limit`,
-/// `window_millis`, and `quota_mode`. The derived fingerprint is deliberately
-/// omitted and recomputed through [`FixedWindowPolicy::new`] when
-/// deserializing. An omitted `quota_mode` defaults to enforcement.
+/// Anchored fixed-window policy starting on the first allowed check (millisecond precision).
+/// With `serde`, recomputes fingerprint on deserialize; omitted `quota_mode` enforces.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct FixedWindowPolicy {
     id: PolicyId,
@@ -354,9 +290,7 @@ impl FixedWindowPolicy {
     ///
     /// # Errors
     ///
-    /// Returns an error if `limit` or `window` is zero, if `limit` exceeds
-    /// [`MAX_LIMIT`], if the window is not an exact whole number of
-    /// milliseconds, or if it exceeds [`MAX_WINDOW`].
+    /// Errors if `limit` exceeds `1..=`[`MAX_LIMIT`] or `window` is invalid for [`MAX_WINDOW`].
     pub fn new(
         id: PolicyId,
         scope: ScopeId,
@@ -388,10 +322,7 @@ impl FixedWindowPolicy {
         })
     }
 
-    /// Returns this policy with the requested quota deployment mode.
-    ///
-    /// The policy fingerprint is unchanged because the mode is not
-    /// storage-relevant.
+    /// Returns this policy with `quota_mode` updated (fingerprint is unchanged).
     #[must_use]
     pub const fn with_quota_mode(mut self, quota_mode: QuotaMode) -> Self {
         self.quota_mode = quota_mode;
@@ -535,12 +466,8 @@ fn fingerprint(
     PolicyFingerprint(digest.finalize().into())
 }
 
-/// A generic-cell-rate-algorithm policy.
-///
-/// `quota` units are replenished uniformly during `period`, while
-/// `burst_capacity` controls the maximum immediately available allowance. This
-/// avoids fixed-window boundary bursts while retaining constant-size state per
-/// storage key.
+/// GCRA policy replenishing `quota` units over `period` with an immediate `burst_capacity`.
+/// Avoids fixed-window boundary bursts with constant-size per-key state.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct GcraPolicy {
     id: PolicyId,
@@ -557,9 +484,7 @@ impl GcraPolicy {
     ///
     /// # Errors
     ///
-    /// Returns an error when the quota or burst capacity is zero or exceeds
-    /// [`MAX_LIMIT`], or when the period is not a supported exact
-    /// whole-millisecond duration.
+    /// Errors if `quota`/`burst_capacity` is outside `1..=`[`MAX_LIMIT`] or `period` is invalid.
     pub fn new(
         id: PolicyId,
         scope: ScopeId,

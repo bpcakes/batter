@@ -5,14 +5,8 @@ use thiserror::Error;
 
 use crate::SchemaPolicyError;
 
-/// A malformed persisted value or query response that violated Runlimit's
-/// storage protocol.
-///
-/// Construction is owned by the backend so callers cannot fabricate a
-/// semantic invariant with a decode source, or discard a source from an
-/// invariant that arose while decoding a response. Match
-/// [`CheckError::StorageInvariant`] as the operation-level error and use
-/// [`Self::detail`] for its stable classification.
+/// Malformed persisted value or query response violating Runlimit's storage protocol.
+/// Match [`CheckError::StorageInvariant`] and inspect [`Self::detail`] for classification.
 #[derive(Debug, Error)]
 #[error("{detail}")]
 pub struct StorageInvariantError {
@@ -42,10 +36,7 @@ impl StorageInvariantError {
     }
 }
 
-/// The database phase a quota check was in when its deadline elapsed.
-///
-/// Every phase runs before commit starts, so a timeout in any of them means
-/// the transaction did not commit and no quota was consumed.
+/// Pre-commit database phase where a quota check timed out; no quota was consumed.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CheckPhase {
     /// Waiting for a pooled connection.
@@ -84,11 +75,7 @@ impl fmt::Display for CheckPhase {
     }
 }
 
-/// The database phase an expired-window cleanup was in when its deadline
-/// elapsed.
-///
-/// Every phase runs before commit starts, so a timeout in any of them means no
-/// rows were removed.
+/// Pre-commit database phase where expired-window cleanup timed out; no rows were removed.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CleanupPhase {
     /// Waiting for a pooled connection.
@@ -118,11 +105,8 @@ impl fmt::Display for CleanupPhase {
     }
 }
 
-/// Failure of a quota check against `PostgreSQL`.
-///
-/// Every variant can occur for a single check. Batch-only failures live in
-/// [`BatchCheckError`]. Match [`CheckError::consumption`] to learn whether the
-/// failed operation may already have consumed quota.
+/// Failure of a quota check against `PostgreSQL` (batch-only errors use [`BatchCheckError`]).
+/// Inspect [`CheckError::consumption`] to determine whether quota may have been consumed.
 #[derive(Debug, Error)]
 pub enum CheckError {
     /// `PostgreSQL` did not commit the transaction, so no quota was consumed.
@@ -150,12 +134,7 @@ pub enum CheckError {
     #[error("PostgreSQL rate-limit storage invariant failed: {0}")]
     StorageInvariant(#[source] StorageInvariantError),
 
-    /// The limiter's schema failed its check at the start of the
-    /// transaction, before any quota statement ran. The transaction was
-    /// rolled back.
-    ///
-    /// Migration: a `match` over every `CheckError` variant gains this arm;
-    /// it consumed no quota.
+    /// The limiter's schema failed its pre-query check and rolled back; no quota was consumed.
     #[error("PostgreSQL rate-limit check refused the limiter schema; quota was not consumed")]
     InvalidSchema(#[source] SchemaPolicyError),
 }
@@ -169,12 +148,7 @@ impl CheckError {
         Self::StorageInvariant(StorageInvariantError::decode(detail, source))
     }
 
-    /// Reports what is known about quota consumption after this failure.
-    ///
-    /// A failure before commit definitely consumed nothing. A lost commit
-    /// confirmation or a commit timeout may have consumed quota. No failure
-    /// reports a definite consumption, because a confirmed commit always
-    /// returns a decision.
+    /// Reports whether quota may have been consumed; pre-commit failures consumed nothing.
     pub const fn consumption(&self) -> ConsumptionStatus {
         match self {
             Self::CommitOutcomeUnknown(_) | Self::CommitTimedOut => {
@@ -188,10 +162,7 @@ impl CheckError {
     }
 }
 
-/// Failure of an atomic batch check against `PostgreSQL`.
-///
-/// A batch can fail structural validation before any database work, or fail
-/// in the database like a single check.
+/// Failure of an atomic batch check due to structural validation or database execution.
 #[derive(Debug, Error)]
 pub enum BatchCheckError {
     /// The atomic batch violated a backend-independent structural requirement.
@@ -236,30 +207,19 @@ pub enum MaintenanceError {
     /// The operation deadline elapsed after cleanup commit started.
     #[error("PostgreSQL expired-window cleanup commit timed out; rows may have been removed")]
     CommitTimedOut,
-    /// The limiter's schema failed its check at the start of the cleanup
-    /// transaction, so no rows were removed.
-    ///
-    /// Migration: a `match` over every `MaintenanceError` variant gains this
-    /// arm; it removed nothing.
+    /// The limiter's schema failed its pre-query check; no rows were removed.
     #[error("PostgreSQL expired-window cleanup refused the limiter schema; no rows were removed")]
     InvalidSchema(#[source] SchemaPolicyError),
 }
 
 impl MaintenanceError {
-    /// Reports whether the failed cleanup may have committed row removals.
-    ///
-    /// Cleanup has exactly two failure states, definitely no effect and
-    /// unknown, so a boolean describes them without loss.
+    /// Returns `true` if the failed cleanup may have committed row removals.
     pub const fn may_have_removed_rows(&self) -> bool {
         matches!(self, Self::CommitOutcomeUnknown(_) | Self::CommitTimedOut)
     }
 }
 
-/// Failure of a limiter's [`migrate`](crate::PostgresLimiter::migrate).
-///
-/// Migration: `migrate` used to return `sqlx::migrate::MigrateError`; that
-/// error is now [`MigrateError::Migration`], and [`MigrateError::InvalidSchema`]
-/// reports a schema that failed its check before anything was migrated.
+/// Failure of a limiter's [`migrate`](crate::PostgresLimiter::migrate) operation.
 #[derive(Debug, Error)]
 pub enum MigrateError {
     /// The limiter's schema failed its check, so nothing was migrated.

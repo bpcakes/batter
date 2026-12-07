@@ -1,10 +1,6 @@
-//! Owned dependency sampling with read-only, time-bounded observations.
-//!
-//! A [`HealthMonitor`] creates no tasks. [`HealthMonitor::register_in`] transfers
-//! it to an ordinary supervised component and returns its read-only view. The
-//! lower-level consuming [`HealthMonitor::run`] future remains available. Readers
-//! never run probes. Dependency health is separate from lifecycle readiness;
-//! [`crate::readiness::ReadinessEvaluator`] combines both without probe I/O.
+//! Owned dependency health sampling with read-only, time-bounded observations.
+//! Use [`HealthMonitor::register_in`] for supervised probes or [`HealthMonitor::run`] directly.
+//! Separate from lifecycle readiness; [`crate::readiness::ReadinessEvaluator`] combines both.
 //!
 //! ```no_run
 //! use batter_core::{health::{HealthMonitor, HealthPolicy, HealthReader},
@@ -41,15 +37,8 @@ use observation::Publication;
 use std::{future::Future, sync::Arc};
 use tokio::time::{Instant, sleep_until};
 
-/// The sole dependency-health writer and native probe factory.
-///
-/// Construction is inert. Dropping this owner, including an unpolled `run`
-/// future, immediately invalidates readers. It neither spawns nor joins hidden
-/// work. Retained snapshots are historical values, not ownership of this writer.
-/// E stays concrete and need not be Clone; shared failures use `Arc<E>`.
-///
-/// Discarding the writer marks every reader Stopped for good, so the monitor
-/// must be registered or run:
+/// Sole dependency-health writer and probe factory; construction is inert and spawns no tasks.
+/// Dropping this owner immediately marks all readers `Stopped`.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -67,9 +56,8 @@ pub struct HealthMonitor<F, E> {
 }
 
 impl<F, E> HealthMonitor<F, E> {
-    /// Create a single writer without invoking the probe or spawning a task.
-    /// The factory supplies the complete probe future, including resource
-    /// acquisition. Do not detach work from that future.
+    /// Create a health writer without invoking `probe` or spawning a task.
+    /// The factory supplies the full probe future; do not detach background work from it.
     pub fn new<Fut>(policy: HealthPolicy, probe: F) -> Self
     where
         F: FnMut() -> Fut,
@@ -87,14 +75,8 @@ impl<F, E> HealthMonitor<F, E> {
         HealthReader::new(self.publication.clone())
     }
 
-    /// Transfer this writer to a supervised component and return read-only access.
-    ///
-    /// Registration validates `name` before the component factory can run. If
-    /// registration fails, the writer is dropped, no probe is invoked, and no
-    /// reader is returned. The registered driver acknowledges its own startup on
-    /// its first live poll and returns success after drain. The lower-level
-    /// [`Self::run`] method accepts only read-only shutdown observation and does
-    /// not perform this acknowledgement.
+    /// Register this monitor as a supervised component and return a read-only reader.
+    /// Validates `name` before invoking `probe`; startup ack happens on the first live poll.
     ///
     /// ```
     /// use batter_core::{
@@ -132,20 +114,8 @@ impl<F, E> HealthMonitor<F, E> {
         Ok(reader)
     }
 
-    /// Sample sequentially until drain or cancellation, then invalidate readers.
-    ///
-    /// This lower-level driver has no component-startup authority. The canonical
-    /// [`Self::register_in`] path owns its separate acknowledgement. Failures and
-    /// timeouts publish unready observations and permit another attempt after the
-    /// configured completion-to-next delay. Native panics propagate to the
-    /// supervised task boundary and stop the writer.
-    ///
-    /// The whole supplied future is bounded, with drain/cancellation checked
-    /// before deadlines and results. Active work is destroyed before publication
-    /// or return. A late completion at/past the deadline is a timeout. Timers
-    /// cannot preempt blocking factories, polls, or destructors, and dropping
-    /// futures proves neither remote cancellation nor detached-task termination.
-    /// No panic hook or global tracing subscriber is installed.
+    /// Sample sequentially under `policy` budgets until `shutdown`, then mark readers `Stopped`.
+    /// Probe panics propagate; active probes are dropped on drain/timeout without preemption.
     pub async fn run<Fut>(self, shutdown: ShutdownSignal)
     where
         F: FnMut() -> Fut,

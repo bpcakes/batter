@@ -1,44 +1,6 @@
-//! PostgreSQL persistence layer for Runledger durable execution.
-//!
-//! This crate owns the SQLx-backed storage and query helpers used by the
-//! runtime and application crates. The main entrypoint is the [`jobs`] module,
-//! which exposes APIs for:
-//! - queueing, resource-aware claiming, heartbeating, and completing jobs
-//! - typed direct-job recovery, successful-job replay, events, metrics, and
-//!   admin reads
-//! - enqueueing, actively coordinating, querying, and immutably recovering
-//!   workflow runs and steps
-//! - applying or validating the bundled Runledger schema migrations
-//!
-//! Typical consumers construct a [`RunledgerDatabase`] and share its profiled
-//! [`DbPool`] with `runledger-runtime`, then call the
-//! exported [`jobs`] functions from application setup, admin APIs, or tests.
-//!
-//! # Security Boundary
-//!
-//! This crate is a persistence layer, not an authentication or authorization
-//! layer. Public job and workflow APIs that accept `organization_id`,
-//! idempotency keys, workflow IDs, job IDs, or metadata expect those values to
-//! come from a trusted service boundary. HTTP or RPC handlers should derive
-//! organization scope from authenticated claims or server-side policy, not from
-//! untrusted request parameters alone.
-//!
-//! [`QueryError::client_message`] and [`QueryError::code`] are the stable values
-//! intended for public error responses and application logs. Detailed internal
-//! context remains available through [`QueryError::internal_message`] and the
-//! standard error source chain for targeted debugging, but may contain payload
-//! values, idempotency keys, or database policy details. Do not emit it at
-//! general logging boundaries without explicit redaction. Public formatting
-//! keeps raw SQLx details sanitized.
-//! Runtime lifecycle, workflow mutation, and idempotent enqueue APIs are designed
-//! for PostgreSQL's default `READ COMMITTED` transaction isolation so they can
-//! observe rows committed after lock waits or uniqueness conflicts.
-//! Release-sensitive, workflow-append, and keyed-enqueue paths validate this
-//! before running because their correctness depends on second reads after waits
-//! or conflicts.
-//!
-//! For simple embedding, call [`migrate_after_idempotency_cutover`] during
-//! startup:
+//! PostgreSQL persistence layer for Runledger jobs, workflows, schedules, and migrations.
+//! Caller services enforce authz/org scope; `QueryError::internal_message` needs redaction.
+//! Lifecycle and idempotent APIs require PostgreSQL `READ COMMITTED` transaction isolation.
 //!
 //! ```rust,no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,39 +22,10 @@
 //! # }
 //! ```
 //!
-//! For deployments that manage DDL elsewhere, call
-//! [`ensure_schema_compatible_after_idempotency_cutover`] instead to fail fast
-//! if the schema is missing, drifted, or still has keyed legacy rows without
-//! idempotency request snapshots. That check is read-only, but it expects the
-//! database to retain SQLx migration history in `_sqlx_migrations` and, when
-//! available, Runledger-owned migration state in `runledger_migration_history`.
-//!
-//! # Copy-Paste Examples
-//!
-//! - [Enqueue one job](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/enqueue_job.rs)
-//! - [Enqueue a workflow DAG](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/workflow_dag.rs)
-//! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
-//! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
-//!
-//! Import `runledger_runtime::prelude::*` and use
-//! [the worker binary example](https://github.com/bpcakes/batter/blob/master/runledger/runledger-runtime/examples/worker_binary.rs)
-//! when adding a worker process for the jobs and workflows enqueued through this
-//! crate.
-//!
-//! # Prelude
-//!
 //! ```rust
 //! use runledger_core::prelude::*;
 //! use runledger_postgres::prelude::*;
 //! ```
-//!
-//! The PostgreSQL prelude exports persistence functions and record/input types.
-//! It intentionally does not re-export core contract types, so import
-//! `runledger_core::prelude::*` beside it when building job or workflow inputs.
-//!
-//! # Enqueue One Job
-//!
-//! Use direct job enqueue for one independent retried unit of work.
 //!
 //! ```rust,no_run
 //! # async fn demo(database: runledger_postgres::RunledgerDatabase) -> Result<(), Box<dyn std::error::Error>> {
@@ -118,18 +51,6 @@
 //! # }
 //! ```
 //!
-//! Use [`run_atomic`] for atomic application writes and Runledger enqueue
-//! operations. The runner withholds outputs until completion is acknowledged,
-//! validates continuity, and retires the session on every completion path.
-//!
-//! # Record A Durable Transactional Handoff
-//!
-//! Use an enqueue intent when application state and a future job request must
-//! commit atomically before the job definition is available. Recording does not
-//! read `job_definitions` or create a queue row. A standard worker later promotes
-//! pending intents for its registered job types through the ordinary enqueue
-//! path.
-//!
 //! ```rust,no_run
 //! # async fn demo(database: runledger_postgres::RunledgerDatabase) -> Result<(), Box<dyn std::error::Error>> {
 //! use runledger_core::prelude::*;
@@ -151,53 +72,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! The returned status is a point-in-time observation, not a promotion
-//! guarantee. An existing intent can be promoted or become conflicted
-//! concurrently, including while a caller-owned record transaction remains
-//! open. Continue monitoring pending age and conflicts after accepting a
-//! pending handoff.
-//!
-//! Concurrent calls that record the same `(job_type, organization_id,
-//! idempotency_key)` may wait for the transaction that first claimed that unique
-//! key. Include that wait in the caller-owned transaction's lock ordering and
-//! timeout budget.
-//! [`PgIntentScope`] supports intent recording; consuming it with
-//! [`PgIntentScope::queue`] enters [`PgQueueScope`], where recording is unavailable.
-//! This enforces intent-before-queue ordering for named operations. Direct SQL
-//! against internal tables is a low-level escape hatch and can violate that order.
-//!
-//! Intent payloads and idempotency keys cross the same trusted persistence
-//! boundary as ordinary queue inputs. Do not place secrets in them or emit them
-//! in logs. Monitor [`jobs::get_job_enqueue_intent_metrics`] for pending age,
-//! retrying count, maximum promotion attempts, and conflicts during the preceding
-//! 24 hours; Runledger never automatically deletes conflicted intent evidence.
-//! Database-level promotion failures leave the intent pending with bounded
-//! jittered exponential backoff, and read APIs expose the attempt/error metadata. They
-//! retry indefinitely so a prolonged outage cannot silently discard work;
-//! operators must alert on pending age and maximum attempts.
-//! Promoted intents retain their linked jobs. A queue-retention transaction
-//! must call [`jobs::delete_promoted_job_enqueue_intents_for_jobs_tx`] with its
-//! exact selected job IDs before deleting those jobs. Select candidate IDs
-//! without row locks, then call the helper as the transaction's first
-//! lock-taking operation. The transaction must use `READ COMMITTED`; stronger
-//! isolation levels return `job.intent_retention_unsupported_isolation` before
-//! fence acquisition. The helper waits for active promotions, fences new
-//! promotions, deletes promoted-intent links, then locks those jobs for the rest
-//! of the transaction. This intent-before-job order composes with duplicate
-//! recorders without an inverse lock cycle. Keep the transaction short and
-//! commit promptly. Time cutoffs alone are insufficient because a newly
-//! promoted intent may link to an older existing job.
-//!
-//! # Create A Scheduled Job Entrypoint
-//!
-//! Use [`jobs::JobScheduleUpsert`] to create or update the cron row consumed by
-//! the runtime scheduler. Schedules are UTC-only. Updating an existing schedule
-//! refreshes its definition while preserving `is_active` and `organization_id`;
-//! `next_fire_at` is refreshed when `cron_expr` changes. Cron expressions are
-//! validated with the same parser used by `runledger-runtime`. Use
-//! [`jobs::set_job_schedule_active`] to pause or resume a schedule, and
-//! [`jobs::set_job_schedule_next_fire_at`] to manually retime its cursor.
 //!
 //! ```rust,no_run
 //! # async fn demo(pool: runledger_postgres::DbPool) -> Result<(), Box<dyn std::error::Error>> {
@@ -222,11 +96,6 @@
 //! # }
 //! ```
 //!
-//! # Enqueue A Workflow DAG
-//!
-//! Use workflows when the work has step dependencies, fan-out/fan-in, external
-//! gates, cancellation as one logical run, or workflow-level idempotency.
-//!
 //! ```rust,no_run
 //! # async fn demo(pool: runledger_postgres::DbPool) -> Result<(), Box<dyn std::error::Error>> {
 //! use runledger_core::prelude::*;
@@ -247,12 +116,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! # Use An External Workflow Gate
-//!
-//! Create the gate with `WorkflowStepEnqueueBuilder::new_external`, then
-//! complete it from a trusted service boundary when the external condition is
-//! known.
 //!
 //! ```rust,no_run
 //! # async fn demo(
@@ -277,8 +140,6 @@
 //! # }
 //! ```
 //!
-//! # Inspect Workflow State
-//!
 //! ```rust,no_run
 //! # async fn demo(
 //! #     pool: runledger_postgres::DbPool,
@@ -294,29 +155,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! # Coordinate And Recover Durable Work
-//!
-//! - Use [`jobs::enqueue_job_with_execution_resource`] or
-//!   `runledger_core::jobs::WorkflowStepEnqueueBuilder::execution_resource`
-//!   for lease-scoped single-permit resources.
-//! - Use [`jobs::enqueue_or_get_active_workflow`] with a workflow
-//!   `runledger_core::jobs::WorkflowRunEnqueueBuilder::active_key` and inspect every
-//!   [`jobs::EnqueueActiveWorkflowOutcome`].
-//! - Use [`jobs::compare_and_requeue_job`] for a failed/canceled/dead-lettered
-//!   direct job and [`jobs::compare_and_replay_succeeded_job`] for intentional
-//!   successful replay.
-//! - Use [`jobs::recover_workflow_run`] to reconstruct a terminal workflow as a
-//!   new lineage-linked run rather than rewriting source history.
-//!
-//! The caller-transaction variants of recovery and replay require PostgreSQL
-//! `READ COMMITTED`; see each function's rustdoc for request idempotency and
-//! retention rules.
-//!
-//! # Handle Errors Safely
-//!
-//! `QueryError::client_message` and `QueryError::code` are safe for public
-//! responses. `QueryError::internal_message` is for trusted diagnostics.
 //!
 //! ```rust,no_run
 //! # async fn demo(
@@ -364,12 +202,8 @@ pub use migrations::{
 )]
 pub use migrations::{ensure_schema_compatible, migrate};
 
-/// Common `runledger-postgres` imports for integration crates.
-///
-/// This prelude contains persistence APIs, DB types, and database record/input
-/// structs. It avoids generic `Result` or `Error` aliases and does not re-export
-/// `runledger-core` contracts, so it can be glob-imported alongside
-/// `runledger_core::prelude::*` and `runledger_runtime::prelude::*`.
+/// Common `runledger-postgres` persistence APIs, DB types, and record/input structs.
+/// Omits `Result`/`Error` aliases and `runledger-core` contracts to allow co-glob-importing.
 pub mod prelude {
     #[allow(
         deprecated,
@@ -540,10 +374,8 @@ impl Error {
         Self::QueryError(QueryError::from_sqlx(error, Some(context)))
     }
 
-    /// Wrap the error returned by an owned transaction's `COMMIT`. Use this for
-    /// every commit so an unknown outcome is never reported as a connection or
-    /// statement failure. The static lifetime enforces the fixed-text operation
-    /// label required at this public boundary; never include request data.
+    /// Wraps an owned transaction `COMMIT` error so unknown commit outcomes are never misreported.
+    /// The `'static` `operation` label must be fixed text and never contain request data.
     #[must_use]
     pub fn commit_unconfirmed(operation: &'static str, error: sqlx::Error) -> Self {
         Self::CommitUnconfirmed(CommitUnconfirmed::new(operation, error))

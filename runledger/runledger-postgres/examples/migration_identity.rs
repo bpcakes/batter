@@ -1,6 +1,5 @@
 //! Compose Runledger identity with an application-owned SQLx migration pipeline.
 //! Run with `cargo run -p runledger-postgres --example migration_identity`.
-//! No database is opened; replace the empty host migrator with your existing one.
 
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;

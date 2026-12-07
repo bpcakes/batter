@@ -19,14 +19,9 @@ pub use reconciliation::{
     RetainedIntent,
 };
 
-/// Run application writes and Runledger operations in one owned transaction.
-/// Outputs leave this runner only after acknowledged commit; rejections only
-/// after acknowledged rollback. Uncertainty retains the provisional result.
-/// Cancellation retires the connection and returns no result, not rollback proof.
-///
-/// Record intents in the initial phase, then consume it with [`PgIntentScope::queue`]
-/// before enqueueing. Direct SQL against Runledger tables is a low-level escape
-/// hatch: named operations enforce lock ordering, arbitrary SQL text cannot.
+/// Runs application writes and Runledger operations in one owned transaction.
+/// Outputs return after commit; cancellation retires the connection without rollback proof.
+/// Record intents first, then call [`PgIntentScope::queue`] before enqueueing.
 ///
 /// ```no_run
 /// # async fn example(pool: &runledger_postgres::RunledgerDatabase, intent: &runledger_postgres::jobs::JobEnqueueIntent<'_>) -> Result<(), Box<dyn std::error::Error>> {
@@ -68,14 +63,9 @@ pub struct PgIntentScope<'a> {
 }
 
 impl<'a> PgIntentScope<'a> {
-    /// Read retained intent lineage in this transaction, without payload access.
-    ///
-    /// Migration: replace `get_job_enqueue_intent_by_id` and
-    /// `get_job_enqueue_intent_by_id_with_scope` with this method inside
-    /// `run_atomic`. Select an exact `JobScope`; there is no admin wildcard.
-    /// The result observes one SQL snapshot and is provisional inside the body.
-    /// `NotFound` never proves rollback or authorizes replay. The caller must
-    /// authorize the requested scope; column grants alone are not tenant isolation.
+    /// Reads retained intent lineage in this transaction for an exact `JobScope` without payload.
+    /// The result is provisional; `NotFound` does not prove rollback or authorize replay.
+    /// Callers must authorize the requested scope themselves.
     ///
     /// ```no_run
     /// # async fn example(db: &runledger_postgres::RunledgerDatabase, id: sqlx::types::Uuid) -> Result<(), Box<dyn std::error::Error>> {
@@ -90,10 +80,11 @@ impl<'a> PgIntentScope<'a> {
     /// }
     /// # Ok(()) }
     /// ```
-    /// The removed pool readers are not compatibility aliases:
+    ///
     /// ```compile_fail,E0432
     /// use runledger_postgres::jobs::get_job_enqueue_intent_by_id;
     /// ```
+    ///
     /// ```compile_fail,E0432
     /// use runledger_postgres::jobs::get_job_enqueue_intent_by_id_with_scope;
     /// ```

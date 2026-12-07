@@ -1,7 +1,4 @@
-//! Library-owned recurring maintenance. Batter owns the serial schedule, the
-//! per-run budget, startup acknowledgement and shutdown ordering; this example
-//! owns only the bounded operations and what they mean. Durable work across
-//! process death belongs in Runledger.
+//! Library-owned recurring maintenance worker example with serial schedule and budgets.
 mod support;
 
 use batter::{

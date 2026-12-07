@@ -32,22 +32,9 @@ mod settlement_live;
 #[path = "supervisor/preparation_tests.rs"]
 mod preparation_tests;
 
-/// Supervises the Runledger runtime loops spawned for a worker process.
-///
-/// A supervisor owns the worker, intent promoter, scheduler, and reaper task
-/// handles selected by [`SupervisorBuilder`]. It has exactly two terminal
-/// methods, and both return an independently owned [`RuntimeShutdownDriver`]
-/// that awaits to a [`RuntimeShutdownReport`] rather than a bare success:
-/// [`Self::run_until_shutdown_report`] waits for an external signal, and
-/// [`Self::shutdown_report`] stops immediately. There is deliberately no terminal
-/// method whose success value can be mistaken for proof that everything settled.
-///
-/// Dropping a supervisor requests shutdown and detaches the task handles, which
-/// produces no report at all. A process that needs to observe panics, unexpected
-/// task exits or descendant settlement must drive one of the two terminal
-/// methods to completion.
-///
-/// [`RuntimeShutdownReport`]: crate::RuntimeShutdownReport
+/// Owns and supervises the worker, intent promoter, scheduler, and reaper loops. Drive
+/// [`Self::run_until_shutdown_report`] or [`Self::shutdown_report`] to completion to
+/// inspect settlement; dropping requests shutdown and detaches tasks without a report.
 #[must_use]
 pub struct Supervisor {
     runtime: Handle,
@@ -57,18 +44,9 @@ pub struct Supervisor {
     descendants: crate::settlement::TaskRegistry,
 }
 
-/// Builds a [`Supervisor`] with configurable runtime loops.
-///
-/// Worker execution, durable intent promotion, scheduler, and reaper loops are
-/// enabled by default. Disabling the worker also disables intent promotion;
-/// [`SupervisorBuilder::disable_intent_promoter`] can disable only promotion.
-/// Every enabled supervisor polls independently, including when no intents are
-/// pending. Deployments may tune [`IntentPromoterConfig`] or disable redundant
-/// promoters, but must retain promoter coverage for every registered type that
-/// can receive durable intents.
-/// Call [`SupervisorBuilder::with_registry`] or
-/// [`SupervisorBuilder::with_catalog`] before [`SupervisorBuilder::build`] when
-/// worker or reaper loops remain enabled.
+/// Configures and builds a [`Supervisor`] (all four runtime loops enabled by default).
+/// Call [`SupervisorBuilder::with_registry`] or [`SupervisorBuilder::with_catalog`] before
+/// [`SupervisorBuilder::build`] when worker or reaper loops remain enabled.
 #[must_use]
 pub struct SupervisorBuilder<'a> {
     pool: &'a runledger_postgres::DbPool,
@@ -111,11 +89,8 @@ impl RegistrySelection {
 }
 
 impl Supervisor {
-    /// Returns a supervisor builder configured from the process environment.
-    ///
-    /// Worker settings come from [`JobsConfig::from_env`]. Intent-promotion
-    /// settings inherit the worker polling interval and batch size unless the
-    /// corresponding `JOBS_INTENT_PROMOTER_*` variable is set.
+    /// Creates a supervisor builder from [`JobsConfig::from_env`] and `JOBS_INTENT_PROMOTER_*`
+    /// environment variables (inheriting worker poll interval and batch size by default).
     pub fn builder_from_env(
         pool: &runledger_postgres::DbPool,
     ) -> std::result::Result<SupervisorBuilder<'_>, RuntimeError> {
@@ -127,11 +102,8 @@ impl Supervisor {
             .map(|builder| builder.with_intent_promoter_config(intent_promoter_config))
     }
 
-    /// Returns a builder for a supervisor over a shared pool and runtime
-    /// configuration.
-    ///
-    /// This validates that the caller is inside the Tokio runtime that will own
-    /// spawned supervisor tasks.
+    /// Creates a supervisor builder over a shared pool and config. Caller must be inside the
+    /// Tokio runtime that will own the spawned tasks.
     pub fn builder(
         pool: &runledger_postgres::DbPool,
         config: JobsConfig,
@@ -193,57 +165,10 @@ impl Supervisor {
         self.shutdown.is_requested()
     }
 
-    /// Runs the supervised loops until stopped, then settles them within `budget`
-    /// and reports what was actually observed.
-    ///
-    /// This and [`Self::shutdown_report`] are the only two ways to end a
-    /// supervisor, and both hand back a report rather than a bare success,
-    /// because only a report can answer the question every caller actually has:
-    /// did everything this runtime owned finish, and may its dependencies now be
-    /// released? Consume [`RuntimeShutdownReport::classify`] and match its three
-    /// outcomes. `Clean` permits cleanup and successful process exit;
-    /// `StoppedWithFailures` permits cleanup but carries a process failure;
-    /// `Unsettled` cannot authorize dependency cleanup. Historical callback
-    /// interruptions remain `Unsettled` even after all tracked tasks have joined.
-    ///
-    /// Stopping begins at whichever comes first: `shutdown` resolving, a
-    /// [`SupervisorShutdown`] handle requesting it, a supervised loop failing, or
-    /// a native descendant failing, or the returned waiter being dropped.
-    /// All start the same non-resetting stop
-    /// clock, and `budget` is measured from it — a later request cannot extend
-    /// an allowance that is already running. Use
-    /// [`Self::shutdown_report`] when the caller owns stop timing and has no
-    /// external signal to wait on.
-    ///
-    /// Calling this method synchronously transfers settlement to an independent
-    /// task on the Tokio runtime captured when this supervisor was prepared.
-    /// The caller does not need to be inside a Tokio runtime. Cancelling or
-    /// dropping the returned waiter requests stop without cancelling the owner.
-    /// Await the waiter to make the cleanup decision; if it is dropped, bounded
-    /// settlement continues and its unobserved report emits a redacted diagnostic.
-    /// The captured runtime must remain alive and driven (including a
-    /// current-thread runtime). A Tokio handle does not keep it alive. If the
-    /// owner is destroyed before finishing, the report is explicitly interrupted
-    /// and cannot authorize cleanup.
-    ///
-    /// Use [`crate::RuntimeShutdownSignal::ctrl_c`] or an explicit fallible or
-    /// infallible custom signal. Its owned `Send + 'static` future runs as the
-    /// tracked `shutdown_signal` descendant on the captured runtime. Returned
-    /// errors are retained by [`crate::RuntimeShutdownReport::signal_error`].
-    /// On Unix, a custom captured runtime used with `ctrl_c` must enable I/O or
-    /// all drivers so Tokio's signal driver is available. Missing driver support
-    /// is retained as signal-panic and descendant-join evidence.
-    /// poll/drop panics appear as descendant join failures. Neither interrupts
-    /// native settlement. A normally joined error denies success but permits
-    /// cleanup. If another cause starts shutdown and the budget cancels a
-    /// library-authored Ctrl-C or pending listener, its completed cancellation
-    /// join is accounted because it proves guarded destruction finished. A
-    /// force-aborted custom listener retains its cancellation failure and denies
-    /// cleanup, as does a panic or unjoined signal. A non-triggering listener must
-    /// retire within the graceful allowance; zero grace immediately escalates it.
-    /// The exact initiating signal is not aborted by its own request and may use
-    /// the remaining total allowance to finish destruction and join. Keep any other runtime whose
-    /// I/O the signal awaits alive, and make custom signals cancellation-safe.
+    /// Runs supervised loops on the captured runtime until stopped, then settles within
+    /// `budget` and returns a report for `RuntimeShutdownReport::classify`. Stopping begins on
+    /// signal, [`SupervisorShutdown`], task failure, or waiter drop (non-resetting clock).
+    /// Keep the captured runtime driven; force-aborted custom signals deny cleanup.
     ///
     /// ```rust,no_run
     /// # async fn example(supervisor: runledger_runtime::Supervisor) -> Result<(), Box<dyn std::error::Error>> {
@@ -274,8 +199,6 @@ impl Supervisor {
     /// }
     /// # Ok(()) }
     /// ```
-    ///
-    /// [`RuntimeShutdownReport::classify`]: crate::RuntimeShutdownReport::classify
     pub fn run_until_shutdown_report(
         self,
         shutdown: crate::RuntimeShutdownSignal,
@@ -284,18 +207,8 @@ impl Supervisor {
         RuntimeShutdownDriver::start(self, Some(shutdown), budget)
     }
 
-    /// Requests shutdown immediately, then settles within `budget` and reports
-    /// what was actually observed.
-    ///
-    /// This is [`Self::run_until_shutdown_report`] for callers that already know
-    /// it is time to stop and have no external signal to wait on. It carries the
-    /// identical report contract, including that
-    /// [`RuntimeShutdownReport::classify`] supplies the only payloads that can
-    /// authorize releasing dependencies.
-    ///
-    /// A loop or descendant that had already failed still sets the shutdown
-    /// cause and is retained in the report. The stop clock starts before this
-    /// method returns, so scheduling delay consumes the same graceful allowance.
+    /// Requests shutdown immediately and settles within `budget`, returning the same report
+    /// contract as [`Self::run_until_shutdown_report`]. The stop clock starts before return.
     ///
     /// ```rust,no_run
     /// # async fn example(supervisor: runledger_runtime::Supervisor) -> Result<(), Box<dyn std::error::Error>> {
@@ -324,8 +237,6 @@ impl Supervisor {
     /// }
     /// # Ok(()) }
     /// ```
-    ///
-    /// [`RuntimeShutdownReport::classify`]: crate::RuntimeShutdownReport::classify
     pub fn shutdown_report(
         mut self,
         budget: crate::RuntimeShutdownBudget,
@@ -349,10 +260,8 @@ impl Drop for Supervisor {
 }
 
 impl<'a> SupervisorBuilder<'a> {
-    /// Registers the handlers used by worker execution and reaper terminal hooks.
-    ///
-    /// A registry is required when worker or reaper loops are enabled. Scheduler-only
-    /// supervisors can be built without one.
+    /// Registers job handlers for worker execution and reaper terminal hooks; required unless
+    /// both worker and reaper loops are disabled.
     #[must_use = "builder methods return an updated builder value"]
     pub fn with_registry(mut self, registry: JobRegistry) -> Self {
         self.registry_selection =
@@ -360,18 +269,9 @@ impl<'a> SupervisorBuilder<'a> {
         self
     }
 
-    /// Registers handlers from a [`JobCatalog`].
-    ///
-    /// This does not sync database job definitions. Call
-    /// [`JobCatalog::sync_definitions`] before starting the supervisor or
-    /// creating schedules. Pass `&catalog` when the caller will continue using
-    /// the catalog for schedule, enqueue, or workflow helpers after building the
-    /// supervisor.
-    ///
-    /// # Registry Source
-    ///
-    /// Calling this and [`Self::with_registry`] on the same builder is rejected
-    /// by [`Self::build`]. Choose one registration source per builder.
+    /// Registers handlers from a [`JobCatalog`] without syncing database definitions (call
+    /// [`JobCatalog::sync_definitions`] separately). Rejected by [`Self::build`] if combined
+    /// with [`Self::with_registry`].
     #[must_use = "builder methods return an updated builder value"]
     pub fn with_catalog(mut self, catalog: impl Borrow<JobCatalog>) -> Self {
         self.registry_selection = Some(RegistrySelection::catalog(
@@ -390,23 +290,16 @@ impl<'a> SupervisorBuilder<'a> {
         self
     }
 
-    /// Disables durable enqueue-intent promotion while leaving ordinary worker
-    /// claiming and execution enabled.
-    ///
-    /// Use this only when another compatible promoter covers every job type
-    /// that can receive intents, or when the application never records intents.
-    /// Disabling all applicable promoters leaves accepted intents pending
-    /// indefinitely.
+    /// Disables durable enqueue-intent promotion while keeping worker execution enabled; only
+    /// use if another promoter covers all intent-receiving job types or intents are unused.
     #[must_use = "builder methods return an updated builder value"]
     pub fn disable_intent_promoter(mut self) -> Self {
         self.intent_promoter_enabled = false;
         self
     }
 
-    /// Overrides the intent promoter's polling and batch controls.
-    ///
-    /// This does not enable a promoter disabled by [`Self::disable_worker`] or
-    /// [`Self::disable_intent_promoter`].
+    /// Overrides intent promoter polling and batch settings; does not re-enable a disabled
+    /// worker or promoter.
     #[must_use = "builder methods return an updated builder value"]
     pub fn with_intent_promoter_config(mut self, config: IntentPromoterConfig) -> Self {
         self.intent_promoter_config = Some(config);
@@ -425,10 +318,8 @@ impl<'a> SupervisorBuilder<'a> {
         self
     }
 
-    /// Registers a best-effort observer for committed job lifecycle events.
-    ///
-    /// Observer callbacks run outside Runledger storage transactions. A callback
-    /// timeout or panic is logged and does not change durable job state.
+    /// Registers a best-effort observer for committed job lifecycle events, run outside
+    /// storage transactions; timeouts or panics are logged without altering durable state.
     #[must_use = "builder methods return an updated builder value"]
     pub fn with_job_lifecycle_observer(
         mut self,
@@ -438,19 +329,14 @@ impl<'a> SupervisorBuilder<'a> {
         self
     }
 
-    /// Starts the enabled runtime loops and returns the owning supervisor.
-    ///
-    /// Returns an error when worker or reaper loops are enabled without a job
-    /// registry.
+    /// Starts the enabled runtime loops and returns the owning supervisor. Errors if worker or
+    /// reaper loops are enabled without a job registry.
     pub fn build(self) -> std::result::Result<Supervisor, RuntimeError> {
         Ok(self.prepare()?.start())
     }
 
-    /// Validate and own the native configuration without starting tasks or database work.
-    /// The returned value can be transferred to a lifecycle adapter before launch.
-    /// Dropping it releases only configuration and cloned handles.
-    ///
-    /// Returns the same configuration and registry errors as [`Self::build`].
+    /// Validates config and registry without starting tasks or database work, returning a
+    /// `PreparedSupervisor` with the same error conditions as [`Self::build`].
     pub fn prepare(mut self) -> std::result::Result<PreparedSupervisor, RuntimeError> {
         self.config
             .validate()
@@ -497,14 +383,8 @@ impl SupervisorShutdown {
         self.handle.request();
     }
 
-    /// Request shutdown using an enclosing owner's already-started stop clock.
-    /// Returns the earliest known native/enclosing timestamp so the enclosing
-    /// owner can tighten its own deadline after a previously recorded native stop.
-    /// The first native cause remains authoritative. Earlier enclosing timestamps
-    /// tighten active phase deadlines in [`Supervisor::run_until_shutdown_report`];
-    /// repeated later requests cannot restart that allowance.
-    /// Future timestamps are clamped to the current time.
-    /// This lets an adapter include scheduling delay in one parent allowance.
+    /// Requests shutdown using an enclosing `started` timestamp (clamped to now) to tighten
+    /// active deadlines, returning the earliest known stop timestamp.
     ///
     /// ```no_run
     /// # async fn stop(handle: runledger_runtime::SupervisorShutdown) {
@@ -517,9 +397,8 @@ impl SupervisorShutdown {
         self.handle.request_since(started)
     }
 
-    /// Observe the first native stop request independently of full settlement.
-    /// Cancelling this borrowed waiter does not request or cancel shutdown.
-    /// Adapters use it to drain peers promptly after a native loop failure.
+    /// Waits for the first native stop request without requesting or cancelling shutdown if
+    /// this future is dropped.
     pub async fn requested(&self) {
         self.handle.requested().await;
     }

@@ -302,9 +302,8 @@ pub enum DiscoveryScope {
     UserSchemas,
 }
 
-/// Allowances applied to a discovered object without an exact object policy.
-/// Exact object policies replace role allowances and ownership defaults. An
-/// explicit PUBLIC entry for a target replaces that target's PUBLIC defaults.
+/// Default allowances for discovered objects lacking an exact policy.
+/// Exact object policies replace defaults; explicit `PUBLIC` entries override `PUBLIC` defaults.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ObjectDefaults {
     /// Privileges reachable roles may hold on a discovered object.
@@ -315,9 +314,8 @@ pub struct ObjectDefaults {
     pub allow_owner: bool,
 }
 
-/// Defaults by catalog object kind. Empty allowances reject observed authority.
-/// Invoker and definer routines are separate because EXECUTE on a definer can
-/// cross the caller's authority boundary; routine body correctness is unproven.
+/// Defaults by catalog object kind; empty allowances reject observed authority.
+/// Invoker and definer routines are separate because definer `EXECUTE` crosses authority.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DiscoveryDefaults {
     /// Defaults for discovered schemas.
@@ -338,11 +336,8 @@ pub struct DiscoveryDefaults {
     pub allow_row_type_public_usage: bool,
 }
 
-/// An exact PUBLIC allowance replacing scope defaults for this target.
-/// Empty privileges explicitly reject every PUBLIC grant on this target.
-/// An exact relation declaration also suppresses PUBLIC column defaults;
-/// explicitly declared columns remain exceptions. Whole-relation allowances
-/// still supply column privileges, so a column deny cannot subtract them.
+/// Exact `PUBLIC` allowance replacing scope defaults; empty privileges reject all grants.
+/// Exact relations suppress column defaults unless covered by a whole-relation allowance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicAllowance {
     /// The PUBLIC grant target.
@@ -351,11 +346,8 @@ pub struct PublicAllowance {
     pub privileges: Vec<AllowedPrivilege>,
 }
 
-/// A privilege that the effective current role must possess without changing
-/// roles or membership. PUBLIC and INHERIT grants count; SET and ADMIN do not.
-/// This tests catalog privilege authority, not RLS-visible rows or routine bodies.
-/// A custom parameter without observable context cannot satisfy a requirement;
-/// its conservative possible SET authority produces incomplete coverage here.
+/// Privilege the effective current role must hold via direct, `PUBLIC`, or `INHERIT` grants.
+/// Checks catalog authority only; unobserved custom parameters produce incomplete coverage.
 ///
 /// ```
 /// use batter_sqlx::verification::{RequiredPrivilege, PublicObject, QualifiedName, ObjectPrivilege};

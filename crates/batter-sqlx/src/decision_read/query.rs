@@ -13,13 +13,8 @@ pub(super) mod private {
     }
 }
 
-/// Sealed row decoder attached to a [`PgDecisionQuery`] for `fetch_one`,
-/// `fetch_optional`, and `fetch_all`.
-///
-/// Implemented for `()` (returning the raw [`PgRow`]), [`PgDecisionScalar`],
-/// [`PgDecisionColumn`], [`PgDecisionMap`], and fallible row mapper functions
-/// `FnMut(PgRow) -> Result<O, sqlx::Error> + Send` attached via
-/// [`PgDecisionQuery::try_map`].
+/// Sealed row decoder attached to [`PgDecisionQuery`] for `fetch_*` calls, implemented for
+/// `()`, [`PgDecisionScalar`], [`PgDecisionColumn`], [`PgDecisionMap`], and `try_map` closures.
 ///
 /// ```compile_fail,E0277
 /// struct Forged;
@@ -143,23 +138,8 @@ where
     type Output = O;
 }
 
-/// One prepared PostgreSQL statement with OID-bound parameters for
-/// [`super::PgDecisionRead`].
-///
-/// Unlike [`crate::PgNativeQuery`], this type does not implement
-/// [`sqlx::Execute`], so external code cannot strip its bind arguments to
-/// force SQLx's multi-command simple query protocol, attach foreign
-/// connection-specific [`sqlx::postgres::PgStatement`] metadata, or bind
-/// schema-named parameter types that trigger catalog `SELECT` lookups during
-/// statement preparation.
-///
-/// Migration: `PgDecisionRead` no longer accepts `PgNativeQuery` (`sqlx::query`,
-/// `sqlx::query_scalar`, `sqlx::query!`, `sqlx::query_as!`, `sqlx::query_scalar!`).
-/// Replace `sqlx::query(...)` with [`Self::new`], `sqlx::query_scalar(...)` with
-/// [`Self::scalar`] or [`Self::column`], and attach row decoders with
-/// [`Self::try_map`] or [`Self::map`].
-///
-/// Native SQLx queries are rejected on `PgDecisionRead`:
+/// Prepared PostgreSQL statement with OID-bound parameters for [`super::PgDecisionRead`].
+/// Omits `sqlx::Execute` to prevent argument stripping, foreign metadata, or catalog lookups.
 ///
 /// ```compile_fail,E0308
 /// async fn native_rejected(decision: batter_sqlx::PgDecisionRead<'_>) {
@@ -167,16 +147,11 @@ where
 /// }
 /// ```
 ///
-/// Bind arguments cannot be taken through `sqlx::Execute`:
-///
 /// ```compile_fail,E0277
 /// fn cannot_take_arguments(mut query: batter_sqlx::PgDecisionQuery) {
 ///     let _ = sqlx::Execute::take_arguments(&mut query);
 /// }
 /// ```
-///
-/// Attaching a row decoder produces a fetch-only query that `execute` rejects
-/// at compile time instead of silently discarding the decoder:
 ///
 /// ```compile_fail,E0308
 /// async fn mapped_execute_rejected(decision: batter_sqlx::PgDecisionRead<'_>) {
@@ -192,12 +167,8 @@ pub struct PgDecisionQuery<D = ()> {
 }
 
 impl PgDecisionQuery<()> {
-    /// Construct an unmapped decision statement from a static SQL literal or
-    /// [`sqlx::AssertSqlSafe`] text.
-    ///
-    /// Pass directly to [`super::PgDecisionRead::execute`] for affected-row
-    /// counts, to `fetch_*` for raw [`PgRow`] values, or refine with
-    /// [`Self::try_map`] / [`Self::map`].
+    /// Construct an unmapped decision statement from a static SQL literal or [`sqlx::AssertSqlSafe`]
+    /// text for `execute`, `fetch_*`, or [`Self::try_map`] / [`Self::map`].
     pub fn new(sql: impl SqlSafeStr) -> Self {
         Self {
             sql: sql.into_sql_str(),
@@ -206,15 +177,8 @@ impl PgDecisionQuery<()> {
         }
     }
 
-    /// Construct a single-column scalar decision query with runtime PostgreSQL
-    /// type checking, including when the column value is `NULL`.
-    ///
-    /// Borrowed [`sqlx::AssertSqlSafe`] SQL text is copied into an owned
-    /// [`SqlStr`] immediately, so the returned query does not borrow the input
-    /// string. A row with zero or more than one column, or an incompatible
-    /// PostgreSQL column type, fails closed with
-    /// [`super::PgDecisionError::Statement`] carrying
-    /// [`sqlx::Error::ColumnDecode`].
+    /// Construct a single-column scalar query (copying [`sqlx::AssertSqlSafe`] SQL) that checks
+    /// column count and type even for `NULL`, failing via [`super::PgDecisionError::Statement`].
     ///
     /// ```no_run
     /// use batter_sqlx::{PgDecisionQuery, PgDecisionRead, PgDecisionScalar};
@@ -248,13 +212,8 @@ impl PgDecisionQuery<()> {
         }
     }
 
-    /// Construct a query that decodes one uniquely named output column via
-    /// [`try_get_unique`], checking column uniqueness and SQL type compatibility
-    /// even when the value is `NULL`.
-    ///
-    /// Borrowed [`sqlx::AssertSqlSafe`] SQL text is copied into an owned
-    /// [`SqlStr`] immediately, so the returned query does not borrow the input
-    /// string.
+    /// Construct a query decoding one uniquely named column via [`try_get_unique`], copying
+    /// [`sqlx::AssertSqlSafe`] SQL and validating column type even when `NULL`.
     ///
     /// ```no_run
     /// use batter_sqlx::{PgDecisionColumn, PgDecisionQuery, PgDecisionRead};
@@ -294,10 +253,8 @@ impl PgDecisionQuery<()> {
         }
     }
 
-    /// Decode each acknowledged row with a fallible mapper.
-    ///
-    /// Prefer [`try_get_unique`] inside multi-column mappers so column
-    /// reordering or duplicate aliases fail closed.
+    /// Attach a fallible row mapper run only after the statement completes; prefer
+    /// [`try_get_unique`] for multi-column rows.
     pub fn try_map<O, F>(self, mapper: F) -> PgDecisionQuery<F>
     where
         F: FnMut(PgRow) -> Result<O, sqlx::Error> + Send,
@@ -328,16 +285,10 @@ impl PgDecisionQuery<()> {
 }
 
 impl<D> PgDecisionQuery<D> {
-    /// Encode and append one built-in OID-backed parameter (`$1`, `$2`, …).
-    ///
-    /// Borrowed slices and strings encode immediately into the owned buffer
-    /// without tying the query type to the borrow lifetime. Binding fails on
-    /// counts above `u16::MAX` (`65,535`), per-value lengths over `i32::MAX`,
-    /// cumulative arguments over PostgreSQL 18's ~1 GiB `Bind` frame ceiling
-    /// (`PQ_LARGE_MESSAGE_LIMIT` minus overhead), or `jsonb` nesting beyond
-    /// this binder's `127`-container cap. The first failure stops before
-    /// acquisition as [`super::PgDecisionError::Arguments`], unless already
-    /// cancelled/expired on first poll ([`super::PgDecisionError::Interrupted`]).
+    /// Encode and append one built-in OID parameter, copying borrowed slices immediately.
+    /// Exceeding parameter count (`u16::MAX`), length (`i32::MAX`), ~1 GiB frame, or `127`-deep
+    /// `jsonb` nesting fails pre-acquisition as [`super::PgDecisionError::Arguments`] (or
+    /// [`super::PgDecisionError::Interrupted`]).
     pub fn bind<T: PgDecisionBind>(mut self, mut value: T) -> Self {
         super::bind::bind_parameter(&mut self.arguments, &mut value);
         self

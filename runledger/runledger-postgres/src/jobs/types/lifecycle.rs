@@ -5,11 +5,7 @@ use runledger_core::jobs::{JobFailureKind, JobRetryTiming, JobStage, JobTypeName
 use serde_json::Value;
 use sqlx::types::Uuid;
 
-/// Exact identity of a live job lease.
-///
-/// Lifecycle mutations use every field to fence an operation to one claimed
-/// attempt. Reusing this value avoids accidentally pairing a job identifier
-/// with the run, attempt, or worker from another lease.
+/// Exact identity of a live job lease used to fence lifecycle mutations to one attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JobLeaseIdentity<'a> {
     pub job_id: Uuid,
@@ -30,14 +26,8 @@ impl<'a> JobLeaseIdentity<'a> {
     }
 }
 
-/// The progress, checkpoint, and audit data committed with a `RUNNING`
-/// transition.
-///
-/// [`crate::jobs::mark_job_running`] persists this update atomically with the
-/// stage transition and execution-start marker. Do not split that transition
-/// into a stage-only call followed by an ordinary progress update: a crash
-/// between separate writes would lose the durable resume state for the started
-/// attempt.
+/// Progress, checkpoint, and audit state committed atomically with `RUNNING` via
+/// [`crate::jobs::mark_job_running`]; do not split across separate writes.
 #[derive(Clone, Debug)]
 pub struct JobRunningUpdate<'a> {
     pub progress_done: Option<i64>,
@@ -45,12 +35,8 @@ pub struct JobRunningUpdate<'a> {
     pub checkpoint: Option<&'a Value>,
 }
 
-/// An ordinary in-flight progress and checkpoint update.
-///
-/// This input intentionally cannot change a job stage. Use
-/// [`JobRunningUpdate`] with [`crate::jobs::mark_job_running`] when execution
-/// starts so the `RUNNING` transition and durable resume state remain one
-/// transaction.
+/// In-flight progress and checkpoint update that leaves the job stage unchanged.
+/// Use [`JobRunningUpdate`] with [`crate::jobs::mark_job_running`] on start.
 #[derive(Clone, Debug)]
 pub struct JobOrdinaryProgressUpdate<'a> {
     pub progress_done: Option<i64>,
@@ -80,10 +66,8 @@ pub struct JobCompletionUpdate<'a> {
 
 #[derive(Clone, Debug)]
 pub struct JobContinuationUpdate<'a> {
-    /// How long to wait before the next run becomes claimable. Zero means the
-    /// next run is immediately eligible. Delays whose resulting timestamp is
-    /// outside the persistence driver's representable range are rejected with
-    /// `job.invalid_continuation_delay`.
+    /// Delay before the next run becomes claimable (`0` means immediate); out-of-range
+    /// timestamps fail with `job.invalid_continuation_delay`.
     pub delay: Duration,
     pub progress_done: Option<i64>,
     pub progress_total: Option<i64>,
@@ -118,10 +102,8 @@ pub struct JobSuccessCompletionOutcome {
     pub progress_total: Option<i64>,
 }
 
-/// Failure details supplied to the persistence lifecycle.
-///
-/// `policy_retry_delay_ms` supplies the ordinary retry policy. `retry_timing`
-/// is an optional handler lower bound. PostgreSQL commits the later schedule.
+/// Failure details for lifecycle persistence; Postgres schedules retries using the later
+/// of `policy_retry_delay_ms` and the optional `retry_timing` lower bound.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct JobFailureUpdate<'a> {

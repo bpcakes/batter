@@ -12,18 +12,8 @@ use tokio::{
 };
 
 impl CleanupSlot<'_> {
-    /// Acquire one native semaphore permit and retain it until owned cleanup.
-    ///
-    /// The permit cannot escape or be forgotten by the caller. No application
-    /// callback runs between native acquisition and registration. Cancellation
-    /// while waiting has Tokio's queue-position semantics and registers nothing.
-    /// The finalizer only drops the permit, so a skipped cleanup still releases
-    /// it while reporting this name as [`SkippedCleanup`](super::SkippedCleanup).
-    /// Migration: instead of `CleanupSlot::acquire` or manual permit registration,
-    /// pass the semaphore directly to this method.
-    ///
-    /// # Errors
-    /// Returns Tokio's acquisition error if the semaphore is closed.
+    /// Acquire one native semaphore permit and register its drop finalizer atomically without
+    /// exposing the permit. Returns Tokio's `AcquireError` if the semaphore is closed.
     ///
     /// ```
     /// use batter_core::cleanup::{CleanupStack, CleanupBudget};
@@ -39,14 +29,14 @@ impl CleanupSlot<'_> {
     /// assert_eq!(capacity.available_permits(), 1);
     /// # Ok(()) }
     /// ```
-    /// Arbitrary acquisition glue is not accepted:
+    ///
     /// ```compile_fail,E0308
     /// use batter_core::cleanup::CleanupSlot;
     /// async fn invalid(slot: CleanupSlot<'_>) {
     ///     slot.acquire_semaphore(|| async { tokio::task::yield_now().await }).await;
     /// }
     /// ```
-    /// The permit cannot escape or be forgotten:
+    ///
     /// ```compile_fail,E0599
     /// use batter_core::cleanup::CleanupSlot;
     /// async fn invalid(slot: CleanupSlot<'_>, capacity: std::sync::Arc<tokio::sync::Semaphore>) {
@@ -59,19 +49,9 @@ impl CleanupSlot<'_> {
         Ok(())
     }
 
-    /// Bind one numeric UDP address and register the library's socket reference
-    /// before returning a shared native handle. No DNS or application callbacks.
-    ///
-    /// Cleanup drops its reference; all caller clones must also be dropped to
-    /// close the socket. No detached-task join or remote-effect guarantee follows.
-    /// A skipped cleanup drops that reference too, while reporting this name as
-    /// [`SkippedCleanup`](super::SkippedCleanup).
-    /// A cancelled, never-polled call does not bind. The Tokio I/O driver must be enabled.
-    /// Migration: replace UDP-binding `CleanupSlot::acquire` callbacks with this
-    /// operation; generic pairing belongs to [`super::low_level::acquire_pair`].
-    ///
-    /// # Errors
-    /// Returns the native bind error unchanged.
+    /// Bind a numeric UDP address and register cleanup before returning the shared socket (the
+    /// Tokio I/O driver must be enabled). Cleanup drops only its reference; caller clones must also
+    /// drop to close the socket. Returns the native bind error unchanged.
     ///
     /// ```
     /// use batter_core::cleanup::{CleanupStack, CleanupBudget};

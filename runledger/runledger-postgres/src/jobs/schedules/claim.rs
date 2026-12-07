@@ -7,24 +7,9 @@ use super::super::types::JobScheduleRecord;
 use super::locking::lock_job_schedules_for_due_schedule_claim_tx;
 use super::row::{JobScheduleRow, job_schedule_from_row};
 
-/// Claims due schedules for runtime materialization inside an existing transaction.
-///
-/// This is a low-level runtime helper used by `runledger-runtime`'s scheduler
-/// loop. It selects active schedules with `next_fire_at <= now`, ordered by
-/// `next_fire_at`, using `FOR UPDATE SKIP LOCKED` so concurrent scheduler loops
-/// do not materialize the same schedule row.
-///
-/// The claim takes the scheduler's `ROW EXCLUSIVE` table lock before row locks.
-/// That lock is compatible with other scheduler workers, but conflicts with
-/// exact schedule sync's table lock so claims wait before holding claimed rows.
-///
-/// Most applications should create schedules with [`crate::jobs::upsert_job_schedule`] and
-/// run schedule materialization through `runledger_runtime::Supervisor` instead
-/// of calling this helper directly.
-///
-/// # Errors
-/// Returns an error if PostgreSQL rejects the claim query or if a claimed row
-/// cannot be decoded into [`JobScheduleRecord`].
+/// Claims due active schedules (`next_fire_at <= now`) via `FOR UPDATE SKIP LOCKED`.
+/// Acquires `ROW EXCLUSIVE` before row locks to coordinate with exact schedule sync; fails
+/// if the query or [`JobScheduleRecord`] decoding fails.
 pub async fn claim_due_schedules_tx(
     tx: &mut DbTx<'_>,
     now: DateTime<Utc>,
@@ -72,22 +57,8 @@ pub async fn claim_due_schedules_tx(
         .collect::<Result<Vec<_>>>()
 }
 
-/// Records a successful schedule materialization inside an existing transaction.
-///
-/// This is a low-level runtime helper used by `runledger-runtime` after a due
-/// schedule has produced its job. It updates `last_fired_at` and advances
-/// `next_fire_at` to the caller-computed UTC cursor.
-///
-/// Pass the [`JobScheduleRecord::id`] returned by [`claim_due_schedules_tx`].
-/// Returns `true` when that schedule row still existed and was updated, and
-/// `false` when no row matched `schedule_id`.
-///
-/// Most applications should let `runledger_runtime::Supervisor` call this as
-/// part of the scheduler loop instead of calling it directly.
-///
-/// # Errors
-/// Returns an error if PostgreSQL rejects the update. A missing schedule row is
-/// reported as `Ok(false)`, not as an error.
+/// Updates `last_fired_at` and `next_fire_at` for a claimed [`JobScheduleRecord::id`]
+/// from [`claim_due_schedules_tx`]. Returns `Ok(false)` if the schedule row is missing.
 pub async fn mark_schedule_fired_tx(
     tx: &mut DbTx<'_>,
     schedule_id: Uuid,
@@ -111,26 +82,8 @@ pub async fn mark_schedule_fired_tx(
     Ok(result.rows_affected() > 0)
 }
 
-/// Reads the earliest `next_fire_at` among active schedules.
-///
-/// This is a low-level runtime helper used by `runledger-runtime`'s scheduler
-/// loop to sleep until the next due fire instead of a whole poll interval. It
-/// reads the same active-schedule set that [`claim_due_schedules_tx`] claims
-/// from, through the partial index on active `next_fire_at`, without taking row
-/// locks. The value is therefore only a hint: the row may already be claimed by
-/// another scheduler, and a later write may create an earlier fire. Returns
-/// `None` when no schedule is active.
-///
-/// The read owns a transaction with a one-second `statement_timeout` cap,
-/// preserving a stricter caller setting. It awaits rollback on success and
-/// failure, restoring pooled-session settings before returning. Pool acquisition
-/// retains the pool's configured timeout; this is not a transport deadline.
-///
-/// # Errors
-/// Returns an error if acquisition, the bounded read or rollback fails. When
-/// both the read and rollback fail, both errors are retained.
-///
-/// # Example
+/// Returns an unlocked hint for the earliest active `next_fire_at`, or `None` if none.
+/// Executes inside a rolled-back transaction capped to a 1s `statement_timeout`.
 ///
 /// ```no_run
 /// # async fn example(pool: &runledger_postgres::DbPool) -> runledger_postgres::Result<()> {

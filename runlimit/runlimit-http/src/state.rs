@@ -1,22 +1,8 @@
 use runlimit_core::{Admitted, AdmittedView, Allowance, QuotaDenial};
 
-/// The quota state a `-11` `RateLimit` field can describe.
-///
-/// Only an allowance or a quota denial has service-limit metadata. A
-/// storage-capacity denial is not representable here, so it cannot reach
-/// [`service_limit`](crate::draft_11::service_limit) and become an encoding
-/// error in the response path. Callers holding a
-/// [`runlimit_core::Denial`] match it and pass the [`QuotaDenial`] from its
-/// `QuotaExceeded` arm. An [`Admitted`] outcome converts directly: an
-/// allowance becomes [`QuotaState::Available`] and a shadow denial becomes
-/// [`QuotaState::Exhausted`], so a shadow denial exposes the service value
-/// that would have applied if the policy were enforced.
-///
-/// `-11` reads two values from a state: the available quota, which is zero
-/// when exhausted, and the effective window, which is the allowance's
-/// replenishment delay or the denial's retry delay rounded up to whole
-/// seconds by [`runlimit_core::Delay::seconds`]. Neither is exact for every
-/// decision, so [`draft_12`](crate::draft_12) takes no `QuotaState`.
+/// Quota state encoded into a `-11` `RateLimit` field, rounding delays up to whole seconds.
+/// Converts from an [`Admitted`] outcome (`QuotaState::Exhausted` for shadow denials) or a
+/// [`QuotaDenial`] from `runlimit_core::Denial::QuotaExceeded`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QuotaState {
     /// Quota was consumed and the allowance remains available.

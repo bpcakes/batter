@@ -1,14 +1,6 @@
-//! Application-root metrics export outcomes, retained beside the service result.
-//!
-//! These values describe best-effort diagnostics. They never replace the
-//! original service result, its report or its exit classification; see
-//! [`batter_core::service::ServiceCompletion`]. Every field is a closed category or a
-//! bounded count, so formatting cannot disclose collector bodies, URLs,
-//! credentials or native error text.
-//!
-//! Collector acknowledgement claims only the inspected HTTP response for one
-//! request. It does not prove downstream durable storage, and a timed-out or
-//! cancelled request proves neither delivery nor remote rollback.
+//! Redacted best-effort metrics export outcomes retained on
+//! [`batter_core::service::ServiceCompletion`].
+//! HTTP acknowledgement proves only response receipt, never remote durable storage.
 //!
 //! ```
 //! use batter_otlp::diagnostics::{ExportOutcome, MetricsExport};
@@ -25,9 +17,8 @@
 /// Metrics export outcome for one serving run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetricsExport {
-    /// Another process-wide recorder already existed. The rejected recorder and
-    /// the prepared pipeline were explicitly closed, and the service ran
-    /// without this export.
+    /// Another process-wide recorder was already installed; the prepared pipeline was
+    /// closed and the service ran without OTLP export.
     InstallationRejected {
         /// Closure of the rejected diagnostic resources.
         closure: DiagnosticClosure,

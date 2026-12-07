@@ -9,14 +9,9 @@ use scope::{ScopeSavepoint, command, normalize};
 use crate::PgLease;
 use sqlx::PgPool;
 
-/// Low-level READ COMMITTED, READ WRITE PostgreSQL transaction owner.
-/// Prefer [`crate::run_atomic`], which withholds outputs until completion.
-///
-/// Every SQL scope consumes the owner. Cancellation, panic, boundary loss and
-/// all completion paths retire the physical connection; retirement does not
-/// confirm server rollback. Acquisition resets session state before BEGIN. The
-/// top-level XID is assigned at birth and checked after every scope and before
-/// completion. Use PostgreSQL 18 or later.
+/// Low-level `READ COMMITTED`, `READ WRITE` PostgreSQL 18+ transaction owner; prefer
+/// [`crate::run_atomic`]. Every scope consumes the owner, and cancellation, panic, or boundary
+/// loss retires the connection without proving server rollback.
 ///
 /// ```no_run
 /// use batter_sqlx::low_level::PgAtomicTransaction;
@@ -31,7 +26,7 @@ use sqlx::PgPool;
 /// # let _ = committed;
 /// # Ok(()) }
 /// ```
-/// Cancellation cannot hand the same owner back to its caller:
+///
 /// ```compile_fail,E0382
 /// async fn cancelled(tx: batter_sqlx::low_level::PgAtomicTransaction) {
 ///     let future = tx.application(async |_| Ok::<_, sqlx::Error>(()));
@@ -39,11 +34,13 @@ use sqlx::PgPool;
 ///     tx.commit().await.unwrap();
 /// }
 /// ```
+///
 /// ```compile_fail,E0599
 /// fn extract(mut tx: batter_sqlx::low_level::PgAtomicTransaction) {
 ///     let _ = tx.executor();
 /// }
 /// ```
+///
 /// ```compile_fail,E0451
 /// fn forge() {
 ///     let _ = batter_sqlx::low_level::PgAtomicTransaction { lease: todo!(), xid: String::new() };
@@ -121,10 +118,8 @@ impl PgAtomicTransaction {
         })
     }
 
-    /// Run application SQL. Any returned application error consumes the owner.
-    /// Application savepoints are confined to this scope. Explicit transaction
-    /// control is detected after execution; already committed effects cannot be
-    /// undone. Values returned from SQL remain provisional until commit.
+    /// Run application SQL, consuming the owner on any returned error; outputs remain
+    /// provisional until commit. Detects explicit transaction control after execution.
     pub async fn application<T, E>(
         self,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
@@ -136,13 +131,8 @@ impl PgAtomicTransaction {
         }
     }
 
-    /// Run a composable library operation inside its own savepoint.
-    ///
-    /// `Ok((owner, Err(error)))` means savepoint rollback and revalidation both
-    /// succeeded, so none of this operation's transactional writes remain.
-    /// Nontransactional effects such as sequence increments are not reversed.
-    /// Terminal errors preserve the primary error when recovery also fails.
-    /// Cancellation never returns an owner, including during savepoint cleanup.
+    /// Run a library operation inside its own savepoint. `Ok((owner, Err(_)))` guarantees
+    /// savepoint rollback and revalidation succeeded (nontransactional effects remain).
     ///
     /// ```no_run
     /// # async fn example(tx: batter_sqlx::low_level::PgAtomicTransaction) -> Result<(), Box<dyn std::error::Error>> {
@@ -201,9 +191,8 @@ impl PgAtomicTransaction {
         }
     }
 
-    /// Validate continuity, then commit with no intervening application code.
-    /// There is no await after the acknowledged COMMIT before returning evidence.
-    /// Dropping this future may lose acknowledgement even if PostgreSQL commits.
+    /// Validate continuity and commit with no intervening await. Dropping this future may lose
+    /// commit acknowledgement even if PostgreSQL commits.
     pub async fn commit(mut self) -> Result<PgCommitConfirmed, CommitUnconfirmed> {
         self.validate().await.map_err(CommitUnconfirmed)?;
         command(self.lease.connection_mut(), "COMMIT")

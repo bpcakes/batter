@@ -1,16 +1,6 @@
-//! An operational foundation, not a new effect runtime or web framework.
-//!
-//! The core uses ordinary futures, typed application errors, and Tokio.
-//! The separate `batter-axum` crate provides a thin HTTP boundary.
-//! The workspace targets Unix backends. Windows is unsupported and not planned.
-//!
-//! # Important limits
-//!
-//! Deadlines drop futures; they do not undo external effects. Cancellation is
-//! cooperative, not preemption. Supervision owns directly registered tasks,
-//! not tasks secretly spawned by a component. Owned startup, command and service
-//! drivers retain registered cleanup independently of borrowed waiters. Direct
-//! `CleanupStack::close` driving remains caller-owned.
+//! Operational foundation for Unix backends built on ordinary futures, typed errors, and Tokio.
+//! Supervision owns registered tasks, budgets are cooperative, and deadlines drop futures
+//! without undoing external effects.
 //!
 //! ```
 //! use batter_core::operation::OperationContext;

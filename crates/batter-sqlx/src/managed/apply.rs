@@ -19,15 +19,8 @@ use drops::{Retired, drop_holder, lock_trigger_tables, require_covered, retire};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, SqlSafeStr};
 use std::{collections::HashMap, fmt};
 
-/// Evidence that a committed apply installed one manifest.
-///
-/// The counts describe what this apply executed. An entry is re-executed only
-/// when its ledger row is absent, its kind or source checksum changed, or its
-/// live catalog definition no longer renders to the hash apply last recorded,
-/// so a repeated apply of an unchanged, undrifted set executes no DDL. A
-/// constraint trigger dropped and re-created from its source, like a trigger
-/// whose name the other trigger kind held, counts as created or replaced, not
-/// as retired.
+/// Summary of one committed manifest apply, counting executed changes (`0` DDL when
+/// unchanged and undrifted; replaced constraint triggers count as created/replaced).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use = "an applied manifest is release evidence; log or inspect its digest"]
 pub struct AppliedManagedObjects {
@@ -65,60 +58,38 @@ impl AppliedManagedObjects {
     }
 }
 
-/// A failed migrate-then-apply. Every variant retires the leased connection.
-///
-/// Native causes are retained behind fixed, redacted `Display` and `Debug`
-/// output; [`std::error::Error::source`] exposes them for trusted inspection.
-/// No variant authorizes replay. Apart from
-/// [`Self::CommitUnconfirmed`], the managed object transaction never sent
-/// `COMMIT`: its effects were never visible and are discarded when the
-/// retired session ends. Migrations that the migrator committed remain.
-/// Migration: exhaustive matches on `ManagedApplyError` must handle `Release`.
+/// Failure during migrate-then-apply; every variant retires the leased connection and
+/// authorizes no replay. Native causes are redacted in `Display`/`Debug` (inspect via
+/// [`std::error::Error::source`]); except [`Self::CommitUnconfirmed`], managed DDL rolls back.
 pub enum ManagedApplyError {
     /// Release ordering or legacy adoption refused this manifest.
     Release(ManagedReleaseError),
     /// The session lock or the SQLx migrator failed before any managed-object
     /// statement ran. A migrator error is retained as `sqlx::Error::Migrate`.
     Migration(SqlxFailure),
-    /// A statement in the managed-object transaction failed: ledger creation
-    /// or locking, a retirement, a source statement, the `PUBLIC` revoke or a
-    /// ledger write. A dependent object blocking a retirement surfaces here.
+    /// Statement failure in the managed-object transaction (ledger setup/lock, retirement,
+    /// object DDL, `PUBLIC` revoke, or ledger write, including blocking dependencies).
     Statement(SqlxFailure),
-    /// A relation with the ledger's name exists but is not the exact managed
-    /// ledger: another kind or shape (such as a SQLx migration ledger), row-level
-    /// security, or inheritance. Nothing was written.
+    /// Existing relation at the ledger name has the wrong kind, columns, RLS, or inheritance;
+    /// nothing was written.
     LedgerShape,
-    /// The ledger or a catalog read exceeded its bounded capacity, or the
-    /// partition trees of the trigger tables apply locks kept changing: other
-    /// sessions attached, detached, created or dropped partitions in each of
-    /// apply's bounded lock rounds. Nothing was changed.
+    /// Ledger/catalog read exceeded capacity bounds, or trigger partition trees kept changing
+    /// across bounded lock rounds; nothing was changed.
     Capacity,
-    /// A statement did not act on exactly its declared identity and kind: a
-    /// source statement did not create or replace it, for example because its
-    /// argument list declares other types than the entry's signature, or a
-    /// trigger drop reached another relation than the one apply read, because
-    /// another session replaced the trigger's view or foreign table by a
-    /// relation of the same name. Apply also reports a trigger here when
-    /// another session replaced it while apply ran, so that the catalog read
-    /// after a retirement needs a lock on it that apply did not take; apply
-    /// refuses that work instead of requesting the lock. Everything the
-    /// transaction did is rolled back.
+    /// Statement did not affect exactly its declared kind and identity, or a concurrent trigger
+    /// replacement bypassed apply's table lock; the managed transaction is rolled back.
     IdentityMismatch {
         /// The canonical identity of the entry or retirement concerned.
         identity: String,
     },
-    /// Under [`PublicExecute::Revoke`], `PUBLIC` still holds `EXECUTE` on a
-    /// managed routine after its revoke. PostgreSQL revokes only grants the
-    /// revoking role made (as owner), so this happens when the applying login
-    /// does not own the routine or another grantor gave `PUBLIC` the privilege.
+    /// Under [`PublicExecute::Revoke`], `PUBLIC` still holds `EXECUTE` after revoke (typically
+    /// because the applying role does not own the routine or another grantor granted it).
     PublicExecuteRetained {
         /// The canonical identity `PUBLIC` can still execute.
         identity: String,
     },
-    /// `COMMIT` was sent but its outcome was not acknowledged. The objects may
-    /// or may not be installed. Read-only verification inspects the current
-    /// installed state; it does not acknowledge termination of a retired server
-    /// session or authorize replay.
+    /// `COMMIT` outcome was unconfirmed; objects may or may not be installed and replay is not
+    /// authorized. Use read-only verification to inspect current database state.
     CommitUnconfirmed(SqlxFailure),
 }
 

@@ -31,28 +31,16 @@ use std::{error::Error, fmt};
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PgDecisionStage {
-    /// Stopped before statement dispatch, including during pool acquisition
-    /// or at the handoff from a verified checkout. SQLx never received the
-    /// decision statement, so the server cannot have run it.
+    /// Stopped before statement dispatch (during acquisition or checkout handoff); the server
+    /// never received or ran the statement.
     Acquisition,
-    /// Stopped after SQLx received the statement on the acquired connection
-    /// and before its result was observed. The server may have received it,
-    /// may have run it or may still be running it; an autocommitted write may
-    /// commit after the interruption.
+    /// Stopped after statement dispatch before observing a result; the server may have received,
+    /// run, or committed the statement.
     Statement,
 }
 
-/// Why a decision read returned no result, as one exhaustive state.
-///
-/// Debug and Display are fixed and omit native contents. The [`SqlxFailure`]
-/// payloads and [`Error::source`] keep the native cause for explicit, trusted
-/// inspection. No variant authorizes a retry.
-///
-/// Migration: `PgDecisionError::ArgumentsTaken` was removed because
-/// [`super::PgDecisionQuery`] cannot have its bind arguments taken externally.
-/// Exhaustive matches must replace `ArgumentsTaken` and handle
-/// [`Self::MultipleRows`] when a single-row decision (`fetch_one` or
-/// `fetch_optional`) completes with more than one row.
+/// Exhaustive failure state for a decision read; no variant authorizes a retry.
+/// `Debug`/`Display` redact native causes; [`SqlxFailure`] and [`Error::source`] keep them.
 ///
 /// ```no_run
 /// use batter_sqlx::{PgDecisionError, PgDecisionQuery, PgDecisionRead, PgDecisionStage};
@@ -87,32 +75,19 @@ pub enum PgDecisionStage {
 /// # }
 /// ```
 pub enum PgDecisionError {
-    /// Encoding the query's bind arguments failed (for example exceeding
-    /// PostgreSQL's `65,535`-parameter count limit or `i32::MAX`-byte binary
-    /// parameter size limit), and the read found it before acquiring a
-    /// connection: nothing was sent. The payload is SQLx's encode error.
+    /// Bind encoding failed (e.g., parameter count or size limit exceeded) before connection
+    /// acquisition; nothing was sent.
     Arguments(SqlxFailure),
-    /// The pool supplied no connection, so the statement was never sent: SQLx's
-    /// acquisition error, such as a closed pool, a refused login, or its own
-    /// acquire timeout, which is also what a profiled pool's repeatedly failing
-    /// session setup produces.
+    /// Pool acquisition failed (closed pool, refused login, or timeout); nothing was sent.
     Acquisition(SqlxFailure),
-    /// The verified session has no prepared statement cache. The decision was
-    /// never sent and the connection was retired.
-    /// Migration: exhaustive matches on `PgDecisionError` must handle
-    /// `StatementCacheDisabled` as a never-sent configuration failure.
+    /// The verified session has no prepared statement cache; nothing was sent and the
+    /// connection was retired.
     StatementCacheDisabled,
-    /// The statement's text held no SQL command (for example it was empty or
-    /// only a comment): PostgreSQL answered with EmptyQueryResponse instead of
-    /// completing a command, so nothing ran. An empty result is not reported
-    /// for it, since that would look like a genuine negative decision.
+    /// Statement text contained no SQL command (`EmptyQueryResponse`); nothing ran, and an empty
+    /// result is withheld.
     NoCommand,
-    /// A single-row decision (`fetch_one` or `fetch_optional`) completed on
-    /// PostgreSQL with more than one row. The connection was retired in the
-    /// same poll without invoking any row decoder. Because the statement
-    /// completed on the server, any write it performed committed.
-    /// Migration: `fetch_one` and `fetch_optional` now fail closed with
-    /// `MultipleRows` instead of returning the first row and discarding the rest.
+    /// A single-row decision returned more than one row; the connection retired without
+    /// decoding, and any server write committed.
     MultipleRows,
     /// Cancellation or the deadline stopped the read before it observed a result.
     Interrupted {
@@ -121,14 +96,8 @@ pub enum PgDecisionError {
         /// Whether SQLx could have sent the statement.
         stage: PgDecisionStage,
     },
-    /// SQLx reported an error after the read acquired its connection, while
-    /// preparing, sending, reading or decoding the statement: a database error,
-    /// such as SQLSTATE 42601 for more than one command; `RowNotFound` from
-    /// `fetch_one`; a decode or mapping error; or a transport failure. The
-    /// native cause is a diagnostic only: it does not establish whether the
-    /// statement was sent, ran or committed, since a `try_map` mapper can
-    /// return any `sqlx::Error`, an encode error included, after a committed
-    /// write. Treat a write's outcome as unknown.
+    /// SQLx or mapper failure after connection acquisition (prepare, send, read, or decode).
+    /// Outcome is unknown: the cause does not prove whether a write ran or committed.
     Statement(SqlxFailure),
 }
 

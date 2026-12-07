@@ -6,13 +6,8 @@ use crate::{
 use std::{error::Error, fmt, sync::Arc};
 use tokio::task::JoinError;
 
-/// Stable failure envelope for the protected startup path.
-///
-/// Formatting is deliberately redacted and never requires the application
-/// error to implement `Debug` or `Display`. Trusted callers can match the
-/// concrete application or signal cause directly. `std::error::Error` is
-/// implemented when the application error implements it, and for
-/// [`ApplicationError`], whose `source()` is its retained cause.
+/// Failure envelope for protected startup; `Debug` and `Display` are redacted.
+/// Implements `std::error::Error` when `E` does and for [`ApplicationError`].
 #[non_exhaustive]
 pub enum InitializationError<E> {
     /// Original application initialization failure.
@@ -68,9 +63,8 @@ pub enum StartupCause<E> {
     Draining,
     /// An initializer construction or polling panic, with its original payload.
     Panicked(PanicPayload),
-    /// The initializer returned successfully but its future destructor panicked.
-    /// The original payload is in `StartupFailure::destruction_panic`. Typed
-    /// output returned by that initializer was destroyed, never handed off.
+    /// Initializer returned `Ok`, then its future destructor panicked.
+    /// Payload is in `StartupFailure::destruction_panic`; typed output was destroyed.
     DestructionPanicked,
 }
 
@@ -86,22 +80,16 @@ impl<E> fmt::Debug for StartupCause<E> {
     }
 }
 
-/// Failed startup and all cleanup outcomes, retained independently of waiters.
-/// Debug/Display omit application, cleanup and panic contents. Trusted source
-/// inspection can disclose them. Panic hooks and arbitrary destructors remain
-/// application-owned; aborting panics cannot be caught.
+/// Failed startup and cleanup outcomes retained independently of waiters.
+/// `Debug` and `Display` redact application, cleanup, and panic payloads.
 pub struct StartupFailure<E> {
     /// Last validated application stage.
     pub stage: &'static str,
     /// Original application failure or explicit lifecycle interruption.
     pub cause: StartupCause<E>,
-    /// An independent panic while destroying the initializer future or, after
-    /// a successful return that startup then rejected, its unused typed output.
-    /// Both are destroyed before cleanup; if both panic, the future's payload is
-    /// retained. The output's later payload is then released only when it is a
-    /// `String` or `&'static str`; any other payload is intentionally leaked,
-    /// because its destructor could panic again before cleanup. It never
-    /// replaces a returned application failure or polling panic.
+    /// Panic captured while destroying the initializer future or its unused typed output.
+    /// If both panic, the future's payload is kept and non-string output panic payloads are
+    /// leaked rather than dropped before cleanup.
     pub destruction_panic: Option<PanicPayload>,
     /// All explicitly driven finalizer outcomes.
     pub cleanup: CleanupReport,

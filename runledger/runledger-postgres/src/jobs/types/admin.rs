@@ -5,11 +5,8 @@ use sqlx::types::Uuid;
 
 pub const JOB_LIST_PAGE_LIMIT_MAX: i64 = 1_000;
 
-/// Explicit visibility for job, event, log, enqueue-intent, and metrics reads.
-///
-/// This selects rows, not authorization. Applications must authorize the chosen
-/// scope, especially `Admin`, before calling a read API. It grants no mutation
-/// or cancellation permission.
+/// Explicit visibility scope for job, event, log, enqueue-intent, and metrics reads.
+/// Selects rows only and grants no authorization; callers must authorize `Admin` access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobReadScope {
     Global,

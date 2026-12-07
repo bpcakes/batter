@@ -5,33 +5,9 @@ use sqlx::migrate::{AppliedMigration, MigrateError, Migrator};
 
 use crate::{PgQueryExecutor, RunledgerDatabase};
 
-/// Raw SQLx migrator for inspecting the migrations bundled with this crate
-/// version.
-///
-/// Iterating this value to inspect bundled versions and checksums is supported.
-/// Calling [`Migrator::run`] or [`Migrator::undo`] on it with a shared
-/// application pool is not. SQLx rejects applied versions absent from the exact
-/// bundle, and PostgreSQL migration locks are session-scoped; SQLx can return
-/// from a validation error before unlocking and put the still-locked session
-/// back into the pool.
-///
-/// Use [`migrate_after_idempotency_cutover`] to apply Runledger migrations, or
-/// [`ensure_schema_compatible_after_idempotency_cutover`] when DDL is managed
-/// externally. A raw run also builds every bundled index with ordinary
-/// `CREATE INDEX`, blocking queue writes on populated tables; only the
-/// protected path builds the declared ones online. If a compatibility
-/// diagnostic intentionally executes a raw migrator that may mismatch history,
-/// give it a disposable connection or single-use pool and close that connection
-/// or pool on every error path.
-///
-/// During an additive compatibility window, an exact older binary that cannot
-/// use the filtered API must be patched before startup or explicitly accept the
-/// data-loss boundary of reverting newer migrations. Reverting the 0.8
-/// migrations erases workflow-recovery lineage/idempotency, active claims,
-/// execution-resource keys and claims, retry audit fields, and workflow-step
-/// continuation opt-ins. Reverting the post-v0.6 successful-replay migration
-/// also erases relational replay lineage and replay-request idempotency state
-/// while retaining the underlying replay-created queue rows.
+/// Raw SQLx migrator for inspecting bundled versions and checksums.
+/// Do not run on shared pools (leaks session locks on mismatch and blocks writes); use
+/// [`migrate_after_idempotency_cutover`] instead.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 mod error;
@@ -160,70 +136,10 @@ impl fmt::Display for WorkflowJobLinkTriggerDiagnostic {
     }
 }
 
-/// Apply the bundled Runledger schema migrations to a PostgreSQL pool, then
-/// enforce the idempotency snapshot cutover.
-///
-/// This is intentionally named as a hard-cutover API. Downstream applications
-/// upgrading from older Runledger versions must update their startup code and
-/// verify no keyed legacy rows remain without `enqueue_request` snapshots.
-/// This function applies every pending bundled migration immediately, including
-/// the workflow-step/job-link contract migration that removes
-/// `job_queue.workflow_step_id` and crosses the 0.10 rollback boundary. For a
-/// mixed-version rollout, apply the expand migration externally, deploy and
-/// drain all 0.10 writers and leases, then apply the contract migration; use
-/// [`ensure_schema_compatible_after_idempotency_cutover`] for startup checks
-/// during that staged rollout.
-///
-/// Unlike raw [`MIGRATOR`] execution, this filters shared SQLx history through
-/// Runledger's migration compatibility fence so declared additive migrations
-/// can coexist with older compatible startup code.
-///
-/// Bundled index builds that would block queue writes on a populated table
-/// (`202605220001`, `202607280004` and `202609050001`) run online: each such
-/// migration is recorded under its canonical checksum, its remaining
-/// statements commit first, and its declared indexes are then built with
-/// `CREATE INDEX CONCURRENTLY` outside a transaction. Every later call leaves
-/// those indexes valid, rebuilding one lost to an interrupted build, and
-/// refuses a foreign index under a declared name. INVALID removal uses a short
-/// transaction to lock and revalidate identity through DROP. It requires an
-/// immediately available exclusive table lock, retrying a refused (`55P03`)
-/// attempt for up to five seconds before returning it; a table that is never
-/// idle needs `DROP INDEX CONCURRENTLY` on the `INVALID` index and a restart.
-/// Each attempt caps index-lock waits at 100 ms and sets one-second metadata
-/// statement/transaction/idle timeouts; exceeding the transaction or idle bound
-/// ends the session, which releases its table and migration locks, and the
-/// termination is returned with the cleanup failures.
-/// The long concurrent build starts after commit; removal commit uncertainty
-/// and rollback failures remain typed execution causes. See
-/// [`prepare_online_indexes_for_external_migrator`] for those diagnostics.
-/// The SQLx migration lock is
-/// acquired by polling `pg_try_advisory_lock`, so a second Runledger starter
-/// waits without a snapshot and cannot deadlock with the holder's concurrent
-/// build; a raw SQLx migrator blocked in `pg_advisory_lock` still can, so do
-/// not run one beside a starting Runledger process. Column additions and
-/// validating `CHECK` constraints in bundled migrations still take their
-/// ordinary locks. External tooling that applies the canonical SQL itself can
-/// prebuild the adoptable pair with
-/// [`prepare_online_indexes_for_external_migrator`].
-///
-/// A local migration-lock wait expiry returns [`SchemaCompatibilityError::MigrationLockTimeout`].
-/// Build execution errors retain their index, phase and acknowledged migration
-/// version in [`SchemaCompatibilityError::OnlineIndexExecution`]; neither
-/// observation authorizes automatic replay. If lock release also fails,
-/// [`SchemaCompatibilityError::MigrationCleanup`] retains the original error
-/// and the unlock cause together. During concurrent builds the three
-/// profile timeouts are lifted and client disconnect checks run at least once
-/// per second; all settings are restored afterward. A build waiting for a
-/// writer or older snapshot therefore has no library-owned time bound: the
-/// caller's own deadline or cancellation is its only finite bound. Batter's
-/// protected startup is the canonical bounded path, running schema
-/// initialization under its startup allowance; a native caller should bound
-/// this call itself. Closing a session on
-/// cancellation enables server disconnect detection, but does not prove
-/// backend termination, including across network failure or runtime death.
-/// Definition matching is strict: explicit storage options, even a default
-/// `fillfactor = 90`, differ from the bundle. Reset only the extra option with
-/// `ALTER INDEX index_name RESET (fillfactor)` before retrying verification.
+/// Applies pending bundled migrations, builds declared indexes with `CREATE INDEX CONCURRENTLY`,
+/// and enforces the idempotency snapshot cutover. Concurrent builds lift pool timeouts and are
+/// unbounded unless canceled by the caller; returns
+/// [`SchemaCompatibilityError::MigrationLockTimeout`] on lock wait expiry.
 pub async fn migrate_after_idempotency_cutover(
     database: &RunledgerDatabase,
 ) -> Result<(), SchemaCompatibilityError> {
@@ -257,37 +173,9 @@ pub async fn migrate(database: &RunledgerDatabase) -> Result<(), SchemaCompatibi
     migrate_after_idempotency_cutover(database).await
 }
 
-/// Validate that the target database's SQLx migration history matches the
-/// bundled Runledger migrations.
-///
-/// Unlike [`migrate_after_idempotency_cutover`], this does not apply pending
-/// migrations. It is intended
-/// for deployments that manage DDL outside the application process but still
-/// want a startup guardrail. This check is read-only, but it relies on the
-/// `_sqlx_migrations` history table being present and up to date. When present,
-/// it also uses Runledger's own `runledger_migration_history` compatibility
-/// fence to detect newer releases whose schema is not declared backward
-/// compatible. Additive migrations may deliberately rely only on SQLx history
-/// so older guards can coexist during expand-first rollout.
-/// The workflow-step/job contract migration may also remain pending while its
-/// expand migration's compatibility projection is present and consistent.
-/// This differs from invoking raw [`MIGRATOR`] execution, which rejects any
-/// applied migration version absent from that exact binary's bundle.
-///
-/// It also rejects a declared online index that is missing, `INVALID`, or
-/// defined differently for an applied migration, so a build interrupted after
-/// its migration was recorded is reported rather than silently absent. A build
-/// another session is still running is reported as the transient
-/// [`OnlineIndexProblem::BuildInProgress`]; retry once that build ends.
-///
-/// This read-only path does not validate `NOT VALID` cutover constraints after
-/// legacy rows are remediated. Deployments that apply DDL externally can run
-/// PostgreSQL `VALIDATE CONSTRAINT` for the idempotency cutover constraints
-/// after this check passes, or use [`migrate_after_idempotency_cutover`] to let
-/// Runledger do that promotion.
-///
-/// Own one read-only repeatable-read snapshot and return evidence only after
-/// acknowledged rollback. All authoritative objects are schema qualified.
+/// Read-only check that `_sqlx_migrations`, `runledger_migration_history`, and declared
+/// online indexes match the bundled schema (replaces raw [`MIGRATOR`] for external DDL).
+/// Does not validate `NOT VALID` cutover constraints; fails on missing or `INVALID` indexes.
 pub async fn ensure_schema_compatible_after_idempotency_cutover(
     database: &RunledgerDatabase,
 ) -> Result<SchemaCompatibilitySnapshot, SchemaCompatibilityError> {

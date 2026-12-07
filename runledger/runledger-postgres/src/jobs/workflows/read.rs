@@ -40,11 +40,8 @@ const fn legacy_workflow_read_scope(organization_id: Option<Uuid>) -> WorkflowRu
     }
 }
 
-/// Loads a workflow run using the legacy nullable visibility scope.
-///
-/// `None` retains its historical admin visibility across global and
-/// organization-owned workflow runs. Prefer
-/// [`get_workflow_run_by_id_with_scope`] for new code.
+/// Loads a workflow run with legacy nullable visibility (`None` reads all scopes).
+/// Prefer [`get_workflow_run_by_id_with_scope`].
 pub async fn get_workflow_run_by_id(
     pool: &DbPool,
     organization_id: Option<Uuid>,
@@ -123,11 +120,8 @@ pub(in crate::jobs::workflows) async fn load_workflow_run_by_id_tx(
     run_row.into_record()
 }
 
-/// Lists workflow steps using the legacy nullable visibility scope.
-///
-/// `None` retains its historical admin visibility across global and
-/// organization-owned workflow runs. Prefer [`list_workflow_steps_with_scope`]
-/// for new code.
+/// Lists workflow steps with legacy nullable visibility (`None` reads all scopes).
+/// Prefer [`list_workflow_steps_with_scope`].
 pub async fn list_workflow_steps(
     pool: &DbPool,
     organization_id: Option<Uuid>,
@@ -192,11 +186,8 @@ pub async fn list_workflow_steps_with_scope(
     rows.into_iter().map(WorkflowStepRow::into_record).collect()
 }
 
-/// Lists a page of workflow steps using the legacy nullable visibility scope.
-///
-/// `None` retains its historical admin visibility across global and
-/// organization-owned workflow runs. Prefer
-/// [`list_workflow_steps_page_with_scope`] for new code.
+/// Lists a page of workflow steps with legacy nullable visibility (`None` reads all
+/// scopes). Prefer [`list_workflow_steps_page_with_scope`].
 pub async fn list_workflow_steps_page(
     pool: &DbPool,
     organization_id: Option<Uuid>,
@@ -274,11 +265,8 @@ pub async fn list_workflow_steps_page_with_scope(
     rows.into_iter().map(WorkflowStepRow::into_record).collect()
 }
 
-/// Counts workflow steps using the legacy nullable visibility scope.
-///
-/// `None` retains its historical admin visibility across global and
-/// organization-owned workflow runs. Prefer [`count_workflow_steps_with_scope`]
-/// for new code.
+/// Counts workflow steps using the legacy nullable scope (`None` sees all organizations).
+/// Prefer [`count_workflow_steps_with_scope`] for new code.
 pub async fn count_workflow_steps(
     pool: &DbPool,
     organization_id: Option<Uuid>,
@@ -313,12 +301,8 @@ pub async fn count_workflow_steps_with_scope(
     .map_err(|error| crate::Error::from_query_sqlx_with_context("count workflow steps", error))
 }
 
-/// Lists workflow runs using the legacy nullable visibility filter.
-///
-/// `filter.organization_id = None` retains its historical admin visibility
-/// across global and organization-owned workflow runs. Prefer
-/// [`list_workflow_runs_with_scope`] with [`WorkflowRunReadListFilter`] for
-/// new code.
+/// Lists workflow runs using the legacy nullable filter (`organization_id = None` sees all).
+/// Prefer [`list_workflow_runs_with_scope`] with [`WorkflowRunReadListFilter`] for new code.
 pub async fn list_workflow_runs(
     pool: &DbPool,
     filter: &WorkflowRunListFilter<'_>,
@@ -375,12 +359,8 @@ pub async fn list_workflow_runs_with_scope(
     rows.into_iter().map(WorkflowRunRow::into_record).collect()
 }
 
-/// Counts workflow runs using the legacy nullable visibility filter.
-///
-/// `filter.organization_id = None` retains its historical admin visibility
-/// across global and organization-owned workflow runs. Prefer
-/// [`count_workflow_runs_with_scope`] with [`WorkflowRunReadCountFilter`] for
-/// new code.
+/// Counts workflow runs using the legacy nullable filter (`organization_id = None` sees all).
+/// Prefer [`count_workflow_runs_with_scope`] with [`WorkflowRunReadCountFilter`] for new code.
 pub async fn count_workflow_runs(
     pool: &DbPool,
     filter: &WorkflowRunCountFilter<'_>,
@@ -415,11 +395,8 @@ pub async fn count_workflow_runs_with_scope(
     .map_err(|error| crate::Error::from_query_sqlx_with_context("count workflow runs", error))
 }
 
-/// Loads the latest workflow run using the legacy nullable visibility scope.
-///
-/// `None` retains its historical admin visibility across global and
-/// organization-owned workflow runs. Prefer
-/// [`get_latest_workflow_run_by_type_with_scope`] for new code.
+/// Loads the latest workflow run using the legacy nullable scope (`None` sees all orgs).
+/// Prefer [`get_latest_workflow_run_by_type_with_scope`] for new code.
 pub async fn get_latest_workflow_run_by_type(
     pool: &DbPool,
     organization_id: Option<Uuid>,
@@ -474,11 +451,8 @@ pub async fn get_latest_workflow_run_by_type_with_scope(
     Ok(Some(row.into_record()?))
 }
 
-/// Lists workflow step dependencies using the legacy nullable visibility scope.
-///
-/// `None` retains its historical admin visibility across global and
-/// organization-owned workflow runs. Prefer
-/// [`list_workflow_step_dependencies_with_scope`] for new code.
+/// Lists workflow step dependencies using the legacy nullable scope (`None` sees all orgs).
+/// Prefer [`list_workflow_step_dependencies_with_scope`] for new code.
 pub async fn list_workflow_step_dependencies(
     pool: &DbPool,
     organization_id: Option<Uuid>,
@@ -527,12 +501,8 @@ pub async fn list_workflow_step_dependencies_with_scope(
         .collect()
 }
 
-/// Lists a page of workflow step dependencies using the legacy nullable
-/// visibility scope.
-///
-/// `None` retains its historical admin visibility across global and
-/// organization-owned workflow runs. Prefer
-/// [`list_workflow_step_dependencies_page_with_scope`] for new code.
+/// Lists a page of step dependencies using the legacy nullable scope (`None` sees all orgs).
+/// Prefer [`list_workflow_step_dependencies_page_with_scope`] for new code.
 pub async fn list_workflow_step_dependencies_page(
     pool: &DbPool,
     organization_id: Option<Uuid>,
@@ -592,12 +562,8 @@ pub async fn list_workflow_step_dependencies_page_with_scope(
         .collect()
 }
 
-/// Counts workflow step dependencies using the legacy nullable visibility
-/// scope.
-///
-/// `None` retains its historical admin visibility across global and
-/// organization-owned workflow runs. Prefer
-/// [`count_workflow_step_dependencies_with_scope`] for new code.
+/// Counts workflow step dependencies using the legacy nullable scope (`None` sees all orgs).
+/// Prefer [`count_workflow_step_dependencies_with_scope`] for new code.
 pub async fn count_workflow_step_dependencies(
     pool: &DbPool,
     organization_id: Option<Uuid>,

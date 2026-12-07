@@ -28,208 +28,10 @@ use std::{
 use tokio::time::Instant;
 
 impl AdmittedRequest {
-    /// Build a response whose body the library owns after the handler returns.
-    ///
-    /// Use this for every body that is still being produced when the handler
-    /// returns: server-sent events, a chunked export, a proxied download. The
-    /// request's own context is cancelled at that moment, so a stream that
-    /// kept [`Self::context`] would find its first step already interrupted.
-    /// `build` instead receives a [`BodyScope`] and returns anything that is
-    /// [`IntoResponse`]; the body of that response is then owned:
-    ///
-    /// - Its context lives until the body ends, `budget`'s total bound passes
-    ///   or the process forces cancellation. It starts from this request's
-    ///   admission, so a body that begins during drain is not refused.
-    /// - Poll the body inside a Tokio runtime with time enabled. This applies
-    ///   to in-process consumers as well as native servers. A pending source
-    ///   or a nonterminal empty frame needs a timer. Without an entered
-    ///   time-enabled runtime, creating that timer panics, the body cancels
-    ///   its scope, and the poll resumes the panic.
-    /// - A wait for the next frame longer than `budget`'s idle bound, the total
-    ///   bound and forced cancellation each end the body with an error. Both
-    ///   bounds are checked before and after each poll of the source, so a frame
-    ///   ready or returned only after its wait expired is never accepted, and
-    ///   an error returned then is reported as that bound; such a rejected
-    ///   answer is destroyed like the body, below. A wait starts with the poll
-    ///   that first asks for the next frame, so synchronous work the source
-    ///   does inside that poll counts; a poll that never returns cannot be
-    ///   ended. A ready source answer (data, trailers, EOF or error) must
-    ///   finish preparation and release the previous pending wait within both
-    ///   bounds. Once a terminal answer is accepted, the completion event and
-    ///   source teardown follow.
-    ///   An empty data frame is no progress: it does not restart the
-    ///   idle wait. The first empty frame schedules an immediate retry. Further
-    ///   empty frames in that same wait schedule a retry after one millisecond, bounded by the
-    ///   existing deadlines. A final one ends the message only if destroying it
-    ///   and asking the source for its end stayed inside both bounds. Each
-    ///   of these ends the body with an error at a poll: the library wakes
-    ///   a poll it left pending. If another Tokio runtime polls the body, its
-    ///   timers move to that runtime with their original absolute deadlines.
-    ///   A holder not waiting on a poll meets the bound
-    ///   at its next poll, and a body that is not polled again ends only
-    ///   when it is destroyed, by the outcome rule below, which reads
-    ///   cancellation and the total bound, not the idle bound. What the peer
-    ///   sees after such an error is the transport's to decide. In the
-    ///   HTTP/1.1 cases exercised, a response sent chunked and one framed
-    ///   by a `Content-Length` its body had not yet produced, Hyper ended
-    ///   the connection without completing the message. Over HTTP/1.0,
-    ///   which Hyper answers an HTTP/1.0 request in, a response sent
-    ///   without a `Content-Length` ends when the connection closes, so
-    ///   that peer cannot tell the truncation from the message's end: make
-    ///   sure the response carries a `Content-Length` where an HTTP/1.0
-    ///   peer must detect it.
-    /// - The application source is polled, queried and destroyed under
-    ///   the dispatcher and span current at hand-over, on whichever task the
-    ///   transport uses. When no span is current, the adapter creates a root
-    ///   `batter.http.body` span carrying the request ID. Subscriber filters
-    ///   determine whether it is recorded. Uniquely mutable data passes through
-    ///   directly. Other data and all trailer values are copied within the frame
-    ///   budget. Classify source errors in the producer. The transport receives
-    ///   `response body ended: failed`. The completion event and the
-    ///   request span itself stay with the request's subscriber even if the
-    ///   handler switched subscribers before this call: the subscriber that
-    ///   owns the span the request's observer published, which is its
-    ///   `batter.http` span or, where that was filtered out, the span
-    ///   current when the observer began. Where there is no such span, or
-    ///   the observer has already finished, it is the subscriber the request
-    ///   was admitted under while that still exists, and the one current at
-    ///   this call otherwise. Once the request's observer has finished,
-    ///   the library's own request records hold no subscriber strongly, and
-    ///   a body that has ended, which is when its event is emitted, holds
-    ///   none. A layer that copies another live
-    ///   request's records into this one's extensions gives the body that
-    ///   request's span and subscriber, which is not supported.
-    /// - Exactly one `HTTP response body finished` event carries the request
-    ///   id, the source data bytes accepted, the duration and a `body_outcome`.
-    ///   Accepted bytes include final data held for return while the event is
-    ///   emitted. A source destructor that subsequently panics can prevent
-    ///   that frame from reaching the holder.
-    ///   `completed` and `dropped` emit INFO, every other outcome WARN. The
-    ///   holder sees a true end hint only after a pull commits EOF. Once
-    ///   true, the next poll returns `None` even if a deadline has passed.
-    ///   The outcome follows from the length declared by `build`, the data
-    ///   bytes accepted within the pull budget and how the body ended.
-    ///   - `deadline_exceeded`, `idle_timeout`, `cancelled`: the library
-    ///     ended it, at a bound or at forced cancellation, or refused its
-    ///     start; or its holder destroyed it, before its source's end and
-    ///     before it had yielded a declared length, if it declared one,
-    ///     after its scope was cancelled or its total bound had passed.
-    ///   - `panicked`: the builder never returned; a poll of the body, the
-    ///     destruction of a frame it yielded, the size query at hand-over,
-    ///     or the end query during a pull unwound. The same outcome applies
-    ///     when the holder destroys the body during an unwind,
-    ///     such as a handler panicking after this call. No panic payload is
-    ///     carried. A call that unwinds cancels the scope at once. A holder
-    ///     that catches the unwind and polls on gets an error, and the
-    ///     source is not entered again; the same holds, once, after an
-    ///     ending that unwound with another outcome already reported.
-    ///   - `failed`: the source returned an error, reached its end with a
-    ///     different byte count than declared, or was dropped after yielding
-    ///     more than declared. The byte count includes all accepted data.
-    ///   - `completed`: the source reached its end otherwise, or the body was
-    ///     destroyed having yielded its declared length, because Hyper's
-    ///     HTTP/1 connection, in the cases exercised, stops polling there
-    ///     without asking for the end. A source reaches
-    ///     its end by yielding it; by trailers, which end the body as it
-    ///     yields them, so a holder that polls on finds the end without the
-    ///     source being asked again; or by reporting its end after a data
-    ///     frame during that pull. Reaching a declared byte count alone keeps
-    ///     the source live for any subsequent trailers, error or EOF.
-    ///   - `dropped`: its holder destroyed it before any of those, its
-    ///     scope still live. Release never queries the source. An unpolled
-    ///     empty body with no declared length therefore counts as dropped.
-    ///
-    ///   The declared length is that response's `Content-Length`, counted
-    ///   only as plain digits, repeated only with one value, else its body's
-    ///   exact size; a response that carries no content (answering HEAD, a
-    ///   2xx answer to CONNECT, or a 1xx, 204 or 304 status) declares none.
-    /// - The outcome describes the body, not the message: nothing in it says
-    ///   what a transport wrote or a peer received, and it does not detect a
-    ///   response head a transport refused to write, whose body is judged by
-    ///   the same rule as any other. The rule is the same in-process and on
-    ///   any server; the outcome is not, because whether and when a holder
-    ///   stops polling and destroys the body is the holder's choice. In the
-    ///   HTTP/1 cases exercised, Hyper destroyed a body once it had taken
-    ///   from it the length it framed the message by; a holder that collects the
-    ///   body, such as a test reading the in-process response, polls on
-    ///   into the source's end or a bound. So
-    ///   an in-process outcome is not evidence of a served one. `dropped` is
-    ///   what several different events leave behind: a peer that went away,
-    ///   a body not yet at its end that Axum strips from a HEAD response, a
-    ///   body still pending and
-    ///   short of any declared length under a head the transport refused, a
-    ///   transport that stopped at a length this call never saw, or a
-    ///   response discarded because response construction ended without it.
-    ///   The request's own completion event, with its method and status,
-    ///   tells some of these apart, such as a HEAD request or a refused
-    ///   status, but not a transport that stopped at such a length from a
-    ///   peer that went away after the same bytes: both events read alike
-    ///   for the two. That event is unchanged and still describes response
-    ///   construction only.
-    /// - Declare a length inside `build`, on the response it returns, for
-    ///   the outcome to follow it. A `Content-Length` that a handler's tuple
-    ///   or a layer adds afterwards can still change transport framing. On an
-    ///   admitted start, hand-over calls the source's `size_hint()` at most
-    ///   once, before this method returns. A response that carries content
-    ///   needs that hint when its headers supply no valid declared length.
-    ///   Axum also uses the hint for a HEAD response other than 1xx or 204,
-    ///   or a GET 304, when both framing headers are absent. For a successful
-    ///   CONNECT with neither `Content-Length` nor `Transfer-Encoding`, Axum
-    ///   uses the lower bound to strip a nonempty body. These transport queries
-    ///   leave the body's declared length unset. Later holder queries use the
-    ///   captured hint reduced by accepted bytes, or an unknown live size if
-    ///   hand-over skipped the source query. With a malformed or conflicting
-    ///   explicit length, body accounting uses the exact source size if known,
-    ///   and the transport receives an unknown hint so it can validate the header.
-    ///   Explicit `Transfer-Encoding` also leaves the transport hint unknown.
-    ///
-    /// This consumes the admitted request: the handler's authority ends where
-    /// the body's begins. The authority to start a body belongs to the
-    /// request, not to one extracted value: it is single-use across every
-    /// extraction and valid only while the request's response is being
-    /// constructed. A second call, or a call on a request kept after its
-    /// response was returned, still builds the response, but its scope is
-    /// already cancelled: even an empty body reports a pending error until
-    /// its first poll yields cancellation. Every refused start that does not panic is reported
-    /// `cancelled`, including an empty body the transport never polls. After
-    /// the request's observer finished that report carries no span and goes
-    /// to the subscriber the request was admitted under while it still
-    /// exists, else to the one current at this call. Limits: the bounds are observed only when the
-    /// transport polls the body, so a peer that stops reading is ended by the
-    /// registered server's forced connection close at shutdown, not by them;
-    /// an upgraded connection is not a body; admission permits such as a
-    /// bulkhead's are not held for the body's lifetime; and what is said
-    /// above about unwinding covers the application's code for the body:
-    /// the builder, the source and what it yields. A tracing subscriber or
-    /// a task waker that panics is outside it, as neither `tracing` nor
-    /// Tokio restores its own state after one. The adapter destroys original
-    /// trailer values individually. If disposing of a superseded panic payload
-    /// itself panics, an opaque replacement payload is leaked so its destructor
-    /// cannot unwind through the remaining values. When the holder is already
-    /// unwinding, teardown discards any secondary destruction panic under the
-    /// captured dispatcher, preserving the holder's original panic.
-    ///
-    /// If the builder, response conversion or hand-over size query unwinds,
-    /// the scope is cancelled before releasing the admission or any
-    /// response metadata the builder returned. Cleanup preserves the query panic when
-    /// a header value or the extension collection unwinds. HTTP exposes
-    /// extensions as one collection, so independent recovery from multiple
-    /// panicking destructors inside that collection is outside this guarantee.
-    /// Retained admission metadata is released under the admission dispatcher
-    /// while it still exists, falling back to the hand-over dispatcher.
-    ///
-    /// Call this method outside callbacks that borrow the tracing dispatcher,
-    /// including scoped `tracing::dispatcher::get_default`. A nested lookup
-    /// can capture an empty dispatcher, and the initial body query can panic
-    /// while trying to install it. Return any inputs from the callback before
-    /// constructing or polling the response. Holder end and size queries only
-    /// read recorded state. Dropping inside a borrowed callback still cancels
-    /// the scope and releases its source under the same unwind protection.
-    /// Tracing suppresses nested events there and can prevent restoring the
-    /// request and hand-over dispatchers. A tracing registry closing a child
-    /// there can retain its parent for the subscriber’s lifetime. Return the
-    /// live response from the callback and drop it after the borrow ends to
-    /// guarantee parent-span release under the captured dispatcher.
+    /// Consume the request's single-use body authority to build a library-owned streaming response
+    /// bounded by `budget` after the handler returns. `build` receives a [`BodyScope`] and returns
+    /// [`IntoResponse`]; a second call on the same request produces a cancelled body. Poll inside
+    /// a Tokio runtime with time enabled (panics otherwise), outside tracing-dispatcher borrows.
     ///
     /// ```
     /// use axum::{body::{Body, Bytes}, http::header, response::Response, routing::get};
@@ -270,8 +72,6 @@ impl AdmittedRequest {
     /// # let _ = guarded;
     /// ```
     ///
-    /// The admitted request cannot be used again afterwards:
-    ///
     /// ```compile_fail,E0382
     /// use batter_axum::{AdmittedRequest, BodyBudget};
     ///
@@ -280,8 +80,6 @@ impl AdmittedRequest {
     ///     let _context = admitted.context();
     /// }
     /// ```
-    ///
-    /// Raw durations are not a budget:
     ///
     /// ```compile_fail,E0308
     /// use batter_axum::AdmittedRequest;

@@ -10,26 +10,9 @@ pub(crate) enum NoTxMigrationPolicy {
     AllowDriverReplay,
 }
 
-/// A migration bundle includes non-transactional (`no_tx`) forward migrations
-/// without explicit caller authorization for SQLx 0.9.1's driver-level resend.
-///
-/// SQLx executes `no_tx` migrations outside a server transaction via the simple
-/// query protocol. Under SQLx 0.9.1 (`#4375`), a statement outside a transaction
-/// whose first server response is SQLSTATE `26000` or stale-plan `0A000` is sent
-/// again automatically, which can repeat non-transactional side effects (for
-/// example sequence advances inside a `DO` block).
-///
-/// Carried as the source of `sqlx::Error::Configuration` inside [`SqlxFailure`]
-/// (and [`crate::managed::ManagedApplyError::Migration`]). Refusal happens
-/// before taking any server lock or sending SQL, and retires the lease.
-///
-/// Migration: [`crate::PgLease::migrate`], [`crate::PgLease::migrate_and_apply`]
-/// and [`crate::PgLease::migrate_and_apply_with`] now refuse `no_tx` forward
-/// migrations by default. Callers whose `no_tx` migrations are safe to repeat on
-/// driver resend must opt in explicitly through
-/// [`crate::low_level::migrate_allowing_no_tx_replay`],
-/// [`crate::low_level::migrate_and_apply_allowing_no_tx_replay`], or
-/// [`crate::low_level::migrate_and_apply_with_allowing_no_tx_replay`].
+/// Refusal because a migration bundle contains `no_tx` forward migrations without explicit
+/// opt-in for SQLx 0.9.1 driver resend (SQLSTATE `26000`/`0A000`), which can repeat
+/// non-transactional side effects. Refused before locking or SQL; retires the lease.
 ///
 /// ```
 /// # fn example(error: &batter_sqlx::SqlxFailure) -> bool {

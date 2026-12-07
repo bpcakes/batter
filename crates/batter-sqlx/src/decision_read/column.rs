@@ -1,15 +1,8 @@
 use sqlx::{Column, Decode, Postgres, Row, Type, postgres::PgRow};
 
-/// Decode a field whose output name must occur exactly once in the PostgreSQL row.
-///
-/// Give decision fields distinct aliases when joining tables. This lookup checks
-/// the described column type even when the value is NULL. A missing name yields
-/// [`sqlx::Error::ColumnNotFound`]. A duplicate name or incompatible SQL type
-/// yields [`sqlx::Error::ColumnDecode`] before the value is decoded.
-///
-/// For single-field named decisions, [`crate::PgDecisionQuery::column`] applies
-/// this check directly; use `try_get_unique` inside [`crate::PgDecisionQuery::try_map`]
-/// when decoding multiple named fields from one row.
+/// Decode a uniquely named column, checking its SQL type even when `NULL`.
+/// Returns [`sqlx::Error::ColumnNotFound`] if missing, or [`sqlx::Error::ColumnDecode`] on
+/// duplicate names or incompatible SQL types.
 ///
 /// ```no_run
 /// # async fn example(read: batter_sqlx::PgDecisionRead<'_>) -> Result<bool, batter_sqlx::PgDecisionError> {

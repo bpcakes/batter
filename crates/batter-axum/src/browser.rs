@@ -1,21 +1,6 @@
-//! Browser-carried opaque credential transport.
-//!
-//! This module validates trusted origins, presents one named cookie without
-//! duplicate ambiguity only where the route group's browser policy accepts
-//! ambient credentials ([`BrowserCredentials`](crate::browser::BrowserCredentials)), emits fixed-scope cookies,
-//! checks application-selected browser mutation signals, and applies
-//! private-response headers with a typed referrer choice. It does not
-//! authenticate callers, authorize requests, configure CORS, define a CSRF
-//! token protocol, or clear server-side session state.
-//!
-//! All trusted configuration is constructed before serving. Request checks are
-//! synchronous and do not log or retain observed header values.
-//!
-//! Migration: `read_cookie` is no longer exported here. Extract
-//! [`BrowserCredentials`](crate::browser::BrowserCredentials) and call
-//! [`BrowserCredentials::cookie`](crate::browser::BrowserCredentials::cookie).
-//! The deliberately unchecked `low_level::read_unchecked_cookie` reader is
-//! also removed.
+//! Browser-carried opaque credential transport: origin validation, fixed-scope cookies,
+//! mutation checks, response headers, and `BrowserCredentials` extraction.
+//! Does not authenticate, authorize, configure CORS, or manage server-side sessions.
 //!
 //! ```compile_fail,E0432
 //! use batter_axum::browser::read_cookie;

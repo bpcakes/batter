@@ -1,22 +1,6 @@
-//! Purpose-qualified application settings and inert native preparation.
-//!
-//! Defaults < selected literal file < captured environment < explicit overrides.
-//! Dedicated sources reject unknown keys. Environment ignores unrelated names,
-//! rejects unknown BATTER_/JOBS_ names and all PG* names (including empty values).
-//! Maintenance also ignores known serving-only names from captured environment,
-//! so an operator can run it from a serving deployment without parsing those values.
-//! Selected files are limited to 64 KiB; no file is discovered implicitly.
-//!
-//! [`crate::config::ServingSettings`] requires a password-qualified PostgreSQL endpoint,
-//! concrete authentication, a validated native worker configuration, and validated
-//! local capacities and budgets. [`crate::config::MaintenanceSettings`] recognizes only its database
-//! schema and permits passwordless TCP endpoints. There is no conversion from
-//! maintenance into serving. Loading and preparation perform no acquisition,
-//! binding, migration, or task spawning.
-//!
-//! Both settings loaders report `DATABASE_URL: explicit TCP host required`
-//! for encoded brackets in a DNS name. Change `%5Blocalhost%5D` to `localhost`
-//! or use a literal bracketed IPv6 authority such as `[::1]:5432`.
+//! Purpose-qualified settings and inert preparation for serving and offline maintenance.
+//! Loads defaults, explicit file (up to 64 KiB), captured env, then explicit overrides;
+//! performs no I/O, binding, migration, or task spawning, and rejects all `PG*` env vars.
 //!
 //! ```no_run
 //! use batter::settings::SettingsSource;
@@ -181,15 +165,8 @@ fn listener_announcement(values: &SettingsSource) -> Result<Option<PathBuf>, Set
         .transpose()
 }
 
-/// Validated inputs for the serving process.
-///
-/// Every field needed by HTTP, PostgreSQL, finite-process work, and the native
-/// worker is concrete. Construction cannot produce a maintenance-qualified value.
-/// Direct-peer trust is pinned in code with [`TrustedPeerPolicy::direct`] and
-/// carried as a typed preparation input; no configuration key selects it.
-/// Supporting a proxy later would require a validated trusted-proxy model,
-/// forwarding-header parser, tests, and contracts rather than only another
-/// settings value or policy variant.
+/// Validated settings for the serving process, covering HTTP, PostgreSQL, and the worker.
+/// Direct-peer trust is pinned in code with [`TrustedPeerPolicy::direct`].
 pub struct ServingSettings {
     bind: SocketAddr,
     listener_announcement: Option<PathBuf>,
@@ -323,34 +300,26 @@ impl ServingSettings {
         Bulkhead::new(self.bulkhead_capacity)
     }
 
-    /// Construct a finite-process supervisor for focused configuration probes.
-    /// The protected serving root consumes [`PreparedServing`] instead.
-    /// A direct caller must drive the running supervisor through its complete
-    /// shutdown report and inspect every retained task and cleanup outcome.
+    /// Construct a finite-process supervisor for configuration probes; production uses
+    /// [`PreparedServing`]. Direct callers must drive shutdown and inspect all outcomes.
     pub fn supervisor(&self, budget: ShutdownBudget) -> Supervisor {
         Supervisor::with_process_capacity(budget, self.process_capacity)
     }
 
-    /// Construct SQLx pool options without opening a connection.
-    ///
-    /// This probe escape hatch bypasses [`PreparedServing`]. A caller that uses
-    /// it to create a live pool owns registration before return and awaited close.
+    /// Construct SQLx pool options without connecting (probe escape hatch).
+    /// Callers creating a live pool bypass [`PreparedServing`] and own registration and close.
     pub fn pool_options(&self) -> PgPoolOptions {
         self.pool.pool_options()
     }
 
-    /// Construct native connection options at the explicit ambient-PG boundary.
-    ///
-    /// This probe escape hatch bypasses [`PreparedServing`]. Native formatting
-    /// may expose credentials; do not log the returned value.
+    /// Construct PostgreSQL connect options at the ambient-PG boundary (probe escape hatch).
+    /// Bypasses [`PreparedServing`]; native formatting may expose credentials—do not log.
     pub fn connect_options_from_process(&self) -> Result<PgConnectOptions, SettingsError> {
         self.endpoint.connect_options_from_process()
     }
 
-    /// Clone the already validated native worker configuration.
-    /// Its native `Debug` representation exposes the configured worker identity.
-    /// This probe escape hatch bypasses [`PreparedServing`]; a caller starting
-    /// native work owns Batter registration and complete managed settlement.
+    /// Clone the validated native worker configuration (probe escape hatch bypassing
+    /// [`PreparedServing`]). Native `Debug` exposes worker identity; callers own settlement.
     pub fn jobs_config(&self) -> JobsConfig {
         self.jobs.clone()
     }
@@ -375,19 +344,14 @@ impl fmt::Display for ServingSettings {
 }
 
 /// Validated database-only inputs for offline maintenance.
-///
-/// Dedicated files and overrides reject HTTP, authentication, worker, and
-/// lifecycle keys instead of parsing a serving-shaped superset and discarding it.
-/// Captured environment may contain known serving keys, which are ignored without
-/// validation; unknown reserved keys and every PG* key still fail closed.
+/// Files and overrides reject serving keys; env ignores known serving keys and `PG*` fails.
 pub struct MaintenanceSettings {
     endpoint: endpoint::MaintenanceEndpoint,
 }
 
 impl MaintenanceSettings {
-    /// Capture process environment once, read only an explicitly selected file,
-    /// then apply explicit database-only overrides.
-    /// An environment `DATABASE_URL` has higher precedence than the selected file.
+    /// Load maintenance settings from captured process env, an optional explicit file, and
+    /// database-only overrides (`DATABASE_URL` in env overrides the file).
     pub fn from_process(
         file: Option<&Path>,
         overrides: SettingsSource,
@@ -421,10 +385,8 @@ impl MaintenanceSettings {
         Ok(PreparedMaintenance { connect_options })
     }
 
-    /// Construct native connection options at the explicit ambient-PG boundary.
-    ///
-    /// This probe escape hatch bypasses [`PreparedMaintenance`]. Native formatting
-    /// may expose credentials; do not log the returned value.
+    /// Construct PostgreSQL connect options at the ambient-PG boundary (probe escape hatch).
+    /// Bypasses [`PreparedMaintenance`]; native formatting may expose credentials—do not log.
     pub fn connect_options_from_process(&self) -> Result<PgConnectOptions, SettingsError> {
         self.endpoint.connect_options_from_process()
     }
@@ -442,13 +404,8 @@ impl fmt::Display for MaintenanceSettings {
     }
 }
 
-/// Opaque serving-qualified HTTP inputs, consumed by canonical
-/// [`crate::http::register_in`] or the lower-level in-process
-/// [`crate::http::in_process_client`] test seam.
-///
-/// This carries the code-selected direct-peer policy separately from the
-/// authenticator. It does not expose a proxy or metadata-construction escape
-/// hatch.
+/// Opaque serving-qualified HTTP inputs consumed by [`crate::http::register_in`] or
+/// [`crate::http::in_process_client`], carrying the code-selected direct-peer policy.
 ///
 /// ```
 /// use batter_example_reference_service::config::{PreparedHttp, ServingSettings};
@@ -480,11 +437,8 @@ impl fmt::Debug for PreparedHttp {
     }
 }
 
-/// Inert, non-cloneable ownership transfer into the serving runtime.
-///
-/// This value owns native constructor inputs but no socket, database connection,
-/// migration, task, or worker. Only [`crate::runtime::run`] can consume the
-/// complete serving preparation through the protected path.
+/// Inert, non-cloneable ownership transfer of validated inputs into [`crate::runtime::run`].
+/// Holds no live sockets, database connections, migrations, tasks, or workers.
 ///
 /// ```
 /// use batter::settings::SettingsError;

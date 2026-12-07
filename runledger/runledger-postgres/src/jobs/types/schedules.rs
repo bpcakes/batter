@@ -3,10 +3,7 @@ use runledger_core::jobs::{JobType, JobTypeName};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
-/// Maximum accepted schedule jitter, in seconds.
-///
-/// The scheduler treats jitter as a deterministic spread applied to future fire
-/// cursors, and the persistence layer rejects larger values.
+/// Maximum accepted schedule jitter in seconds; larger values are rejected by persistence.
 pub const JOB_SCHEDULE_MAX_JITTER_SECONDS: i32 = 86_400;
 
 #[derive(Clone, Debug)]
@@ -20,33 +17,17 @@ pub struct JobScheduleRecord {
     pub payload_template: Value,
     /// UTC cron expression used by the runtime scheduler.
     pub cron_expr: String,
-    /// Whether the runtime scheduler may claim this schedule.
-    ///
-    /// Schedule upserts preserve this value for existing rows; use
-    /// `set_job_schedule_active` to pause or resume a schedule intentionally.
+    /// Whether the scheduler may claim this schedule; preserved on upsert conflict (use
+    /// `set_job_schedule_active` to toggle).
     pub is_active: bool,
     pub max_jitter_seconds: i32,
     pub next_fire_at: DateTime<Utc>,
 }
 
-/// Input for creating or updating a cron-backed job schedule.
-///
-/// Schedules are keyed by `name`. Updating an existing schedule refreshes the
-/// stored job type, payload template, cron expression, and jitter, while leaving
-/// scheduler-managed state intact. `organization_id` and `is_active` apply only
-/// when a new schedule row is inserted. `next_fire_at` applies on insert and
-/// when the cron expression changes.
-///
-/// Cron expressions are interpreted in UTC and must be accepted by
-/// `cron::Schedule::from_str`, the same parser used by `runledger-runtime` when
-/// materializing due schedules. The upsert validator rejects blank or padded
-/// schedule names, blank or padded cron expressions, invalid cron expressions,
-/// negative jitter, and jitter above [`JOB_SCHEDULE_MAX_JITTER_SECONDS`].
-///
-/// This input does not encode a compile-time job catalog. The PostgreSQL schema
-/// requires a matching job-definition row for `job_type`, but this API does not
-/// prove that a worker process has registered a runtime handler for that job
-/// type.
+/// Input for upserting a UTC cron schedule by `name`; `organization_id`, `is_active`, and
+/// unchanged `next_fire_at` cursors are preserved on conflict.
+/// Rejects blank/padded names or crons, invalid `cron::Schedule` expressions, and jitter
+/// below `0` or above [`JOB_SCHEDULE_MAX_JITTER_SECONDS`].
 #[derive(Clone, Debug)]
 pub struct JobScheduleUpsert<'a> {
     /// Stable unique schedule name without surrounding whitespace.
@@ -69,9 +50,8 @@ pub struct JobScheduleUpsert<'a> {
 
 #[derive(Clone, Debug)]
 pub struct JobScheduleCatalogSyncEntry<'a> {
-    /// Schedule definition fields to upsert. Unlike plain schedule upserts,
-    /// catalog sync treats `is_active` as the authoritative desired active state
-    /// for both inserts and conflicts.
+    /// Schedule definition to upsert; unlike plain upserts, catalog sync applies `is_active`
+    /// on both inserts and conflicts.
     pub upsert: JobScheduleUpsert<'a>,
 }
 

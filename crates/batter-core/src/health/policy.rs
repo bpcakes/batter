@@ -11,12 +11,8 @@ pub struct HealthPolicy {
 }
 
 impl HealthPolicy {
-    /// Validate all timings before constructing a monitor.
-    ///
-    /// Every duration must be positive and representable. Maximum age must be
-    /// at least delay + probe budget + scheduling margin, using checked sums.
-    /// This permits a normal next probe before expiration; a stalled runtime
-    /// can still exceed that allowance and readers will report stale health.
+    /// Validate positive probe timings before constructing a monitor.
+    /// Errors unless `max_age >= delay + probe_budget + scheduling_margin` (checked arithmetic).
     pub fn new(
         probe_budget: Duration,
         probe_delay: Duration,

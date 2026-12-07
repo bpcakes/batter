@@ -20,11 +20,8 @@ use std::{
 use tokio::sync::watch;
 use tracing::Instrument;
 
-/// A command's sole work-cancellation owner. Drop requests cancellation while
-/// the independently owned coordinator continues registered finalization.
-/// Observers do not retain this owner. The live runtime must outlast cleanup.
-/// Every observer shares one report, so the work value stays behind an `Arc`;
-/// to receive it by move, use [`CommandOwner`] instead.
+/// Sole work-cancellation owner for a shared-report command; dropping requests cancellation.
+/// The live runtime must outlast cleanup; use [`CommandOwner`] to receive the value by move.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -79,9 +76,8 @@ impl<T, E> Clone for CommandObserver<T, E> {
 }
 
 impl<T, E> CommandObserver<T, E> {
-    /// Await the retained report. Cancelling this waiter has no ownership effect.
-    /// Panics if runtime death destroys publication before a result exists;
-    /// already published results remain observable after runtime destruction.
+    /// Await the shared command report; cancelling this waiter has no ownership effect.
+    /// Panics if runtime shutdown destroys publication before a result is published.
     pub async fn wait(&self) -> CommandOutcome<T, E> {
         wait_published(self.completion.clone())
             .await

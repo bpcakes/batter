@@ -38,12 +38,9 @@ impl<E: std::error::Error + 'static> std::error::Error for BulkheadError<E> {
 }
 
 impl Bulkhead {
-    /// Admit and run one async factory, retaining capacity through full future
-    /// destruction on success, error, panic, interruption or caller cancellation.
-    ///
-    /// Migration: `Bulkhead::enter` was removed; move the complete async work
-    /// into this callback. Use `run_blocking` for blocking work. No raw permit
-    /// or deprecated shim is exposed because it restores premature release.
+    /// Admit and run an async factory under `context`, retaining capacity until the returned
+    /// future is destroyed (including on error, panic, interruption, or cancellation). Does not
+    /// bound waiting callers or own detached tasks or returned streams.
     ///
     /// ```compile_fail,E0599
     /// async fn removed(b: &batter_core::admission::Bulkhead,
@@ -51,19 +48,6 @@ impl Bulkhead {
     ///     b.enter(c, batter_core::admission::Admission::Reject).await;
     /// }
     /// ```
-    ///
-    /// Admission and execution share the original absolute deadline. The context
-    /// is rechecked after acquisition and before the factory is invoked. No
-    /// permit or task handle escapes; no task is spawned. A never-polled call
-    /// does no work. The factory and future may borrow application state.
-    ///
-    /// Uses [`OperationContext::run`]'s cancellation/deadline precedence and
-    /// child cancellation. It owns only the returned future: detached tasks,
-    /// response streams returned as values, and remote effects are outside its
-    /// lifetime. Non-yielding code cannot be preempted. Waiting callers remain
-    /// unbounded; select [`Admission::Reject`] or bound the upstream queue.
-    /// Like any outer operation boundary, this can interrupt nested protocols;
-    /// use their retained-outcome machinery when acknowledging durable effects.
     ///
     /// ```
     /// use batter_core::{admission::{Admission, Bulkhead, BulkheadCapacity},
@@ -94,13 +78,9 @@ impl Bulkhead {
             .await
     }
 
-    /// Admit async work and resolve application-retained evidence before telemetry.
-    ///
-    /// Has [`Self::run`]'s permit and deadline ownership. The resolver has
-    /// [`OperationContext::run_resolved`]'s obligations: it must use authoritative
-    /// application evidence, and cannot infer remote outcomes from interruption.
-    /// Admission refusal never invokes the factory or resolver. Dropping the outer
-    /// future still destroys work and releases capacity without invoking a resolver.
+    /// Like [`Self::run`], but resolves application-retained outcome evidence before telemetry.
+    /// The resolver must inspect authoritative state rather than inferring outcomes from
+    /// interruption, and is skipped on admission refusal or if the outer future is dropped.
     ///
     /// ```
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {

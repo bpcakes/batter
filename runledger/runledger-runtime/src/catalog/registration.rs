@@ -30,9 +30,7 @@ impl JobCatalog {
     }
 
     /// Registers a handler using the job type returned by the handler.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when the handler job type is invalid or duplicated.
+    /// Returns [`CatalogError`] if the job type is invalid or already registered.
     pub fn try_handler<H>(self, handler: H) -> Result<Self, CatalogError>
     where
         H: JobHandler + 'static,
@@ -91,12 +89,8 @@ impl JobCatalog {
         })
     }
 
-    /// Registers a handler with job-specific definition overrides, using the
-    /// job type returned by the handler.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when the handler job type or overrides are
-    /// invalid, or when the job type is duplicated.
+    /// Registers a handler with job-specific definition overrides using its reported job type.
+    /// Returns [`CatalogError`] if the job type or overrides are invalid, or on duplicate types.
     pub fn try_handler_with_definition_overrides<H>(
         self,
         handler: H,
@@ -173,10 +167,8 @@ impl JobCatalog {
             })
     }
 
-    /// Replaces the definition overrides for one registered catalog job.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::UnknownJobType`] when the job type is not registered.
+    /// Replaces the definition overrides for a registered catalog job.
+    /// Returns [`CatalogError::UnknownJobType`] if the job type is not registered.
     pub fn try_definition_overrides(
         mut self,
         job_type: &str,
@@ -210,14 +202,8 @@ impl JobCatalog {
             })
     }
 
-    /// Registers a policy retry-delay override for a catalog job type.
-    ///
-    /// A lower bound attached directly to a handler's
-    /// [`runledger_core::jobs::JobFailure`] may extend this delay but cannot
-    /// shorten it.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when the job type is unknown or override values are invalid.
+    /// Registers a policy retry-delay override (a [`runledger_core::jobs::JobFailure`] lower bound
+    /// may extend, not shorten, it). Fails with [`CatalogError`] on unknown type or bad values.
     pub fn try_retry_delay_override(
         mut self,
         job_type: &str,
@@ -235,12 +221,8 @@ impl JobCatalog {
         Ok(self)
     }
 
-    /// Registers a policy retry-delay override, panicking when validation
-    /// fails.
-    ///
-    /// A lower bound attached directly to a handler's
-    /// [`runledger_core::jobs::JobFailure`] may extend this delay but cannot
-    /// shorten it.
+    /// Registers a policy retry-delay override, panicking on validation failure.
+    /// A [`runledger_core::jobs::JobFailure`] lower bound may extend this delay but not shorten it.
     #[must_use]
     pub fn retry_delay_override(
         self,
@@ -256,15 +238,8 @@ impl JobCatalog {
             })
     }
 
-    /// Registers a catalog-owned schedule after validating its shape and job type.
-    ///
-    /// Registered schedules are used by [`Self::sync_schedules`] and
-    /// [`Self::sync_schedules_exact`]. The referenced job must already be
-    /// registered on this builder and effectively enabled.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when the schedule spec is invalid, the job type
-    /// is unknown or disabled, or the schedule name is already registered.
+    /// Registers a catalog-owned schedule for an already-registered, enabled job type.
+    /// Returns [`CatalogError`] on invalid spec, unknown/disabled job, or duplicate schedule name.
     pub fn try_schedule(mut self, spec: CatalogJobScheduleSpec<'_>) -> Result<Self, CatalogError> {
         spec.validate_shape()
             .map_err(|field| CatalogError::InvalidScheduleSpec {
@@ -284,10 +259,8 @@ impl JobCatalog {
         Ok(self)
     }
 
-    /// Registers a catalog-owned schedule, panicking when validation fails.
-    ///
-    /// Use [`Self::try_schedule`] when registration data is not static or should
-    /// be reported as a recoverable startup error.
+    /// Registers a catalog-owned schedule, panicking on validation failure.
+    /// Use [`Self::try_schedule`] for dynamic specs or recoverable error handling.
     #[must_use]
     pub fn schedule(self, spec: CatalogJobScheduleSpec<'_>) -> Self {
         self.try_schedule(spec).unwrap_or_else(|error| {
@@ -296,9 +269,7 @@ impl JobCatalog {
     }
 
     /// Converts the catalog into a runtime [`JobRegistry`].
-    ///
-    /// Disabled catalog jobs still register handlers so workers can process
-    /// already-queued work and dead-letter hooks.
+    /// Includes disabled jobs so workers can still finish queued work and dead-letter hooks.
     #[must_use]
     pub fn to_registry(&self) -> JobRegistry {
         let mut registry = JobRegistry::new();
@@ -325,15 +296,8 @@ impl JobCatalog {
         Ok(self.jobs.get(&key).expect("job key validated").job_type())
     }
 
-    /// Returns a catalog job type when it is registered and catalog-enabled.
-    ///
-    /// This checks catalog configuration only. It does not read `job_definitions`;
-    /// operator-disabled database rows are enforced later by persistence APIs.
-    /// Job-specific definition overrides take precedence over the catalog
-    /// default enabled flag when present.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::UnknownJobType`] or [`CatalogError::DisabledJobType`].
+    /// Validates that a job type is registered and catalog-enabled (ignoring database state).
+    /// Returns [`CatalogError::UnknownJobType`] or [`CatalogError::DisabledJobType`] otherwise.
     pub fn require_catalog_enabled_job_type(
         &self,
         job_type: &str,

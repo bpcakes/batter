@@ -8,19 +8,9 @@ use crate::config::{IntentPromoterConfig, JobsConfig};
 use crate::registry::JobRegistry;
 use crate::shutdown;
 
-/// Promotes durable enqueue intents for registered job types until shutdown.
-///
-/// Promotion is deliberately independent from ordinary queue claiming so a
-/// slow or contended intent pass cannot delay execution of already-queued
-/// jobs. The loop derives its allowlist from `registry` and requests up to
-/// [`JobsConfig::claim_batch_size`] intents per pass; the persistence layer may
-/// enforce a lower per-transaction safety cap. Full storage batches continue
-/// immediately; partial or empty passes wait for either shutdown or
-/// [`JobsConfig::poll_interval`].
-///
-/// [`crate::Supervisor`] starts this loop automatically whenever its worker is
-/// enabled. Custom process orchestration that runs [`crate::worker::run_worker_loop`]
-/// directly must also run this loop if it uses durable enqueue intents.
+/// Promotes durable enqueue intents for job types in `registry` until shutdown, using
+/// [`JobsConfig::claim_batch_size`] (capped by storage) and [`JobsConfig::poll_interval`].
+/// Started by [`crate::Supervisor`]; call manually with [`crate::worker::run_worker_loop`].
 pub async fn run_intent_promoter_loop(
     pool: runledger_postgres::DbPool,
     registry: JobRegistry,
@@ -36,15 +26,8 @@ pub async fn run_intent_promoter_loop(
     .await
 }
 
-/// Promotes durable enqueue intents with intent-specific polling controls.
-///
-/// The configured batch size is a requested limit; the persistence layer may
-/// enforce a lower per-transaction safety cap. A full storage batch is followed
-/// immediately by another pass so a backlog is not rate-limited by the idle
-/// polling cadence. The loop yields between full batches and checks shutdown
-/// before each pass. A shutdown request also cancels an in-flight storage pass;
-/// the persistence operation owns its transaction, so cancellation rolls it
-/// back instead of leaving partial promotion state.
+/// Promotes durable enqueue intents using intent-specific polling and batch-size settings
+/// (capped by storage). Shutdown cancels any in-flight pass and rolls back its transaction.
 pub async fn run_intent_promoter_loop_with_config(
     pool: runledger_postgres::DbPool,
     registry: JobRegistry,

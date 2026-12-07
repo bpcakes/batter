@@ -1,6 +1,4 @@
-//! Executed evidence that a facade consumer can compose the native Runlimit
-//! transport packages without declaring them, and that doing so stays visibly
-//! distinct from `batter::runlimit::http`.
+//! Tests composing native Runlimit transport packages via `batter` without `runlimit::http`.
 
 use axum::{
     Extension, Router,

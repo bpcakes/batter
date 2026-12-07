@@ -10,26 +10,9 @@ use sqlx::{IntoArguments, Postgres};
 // scope callbacks; opaque futures hit the Rust limitation reported as #100013.
 pub(crate) type QueryFuture<'e, T> = crate::SendFuture<'e, Result<T, sqlx::Error>>;
 
-/// A native SQLx 0.9 PostgreSQL query accepted by scope and pooled helpers.
-///
-/// Implemented only for `Query`, `Map` and `QueryScalar`: the types returned by
-/// SQLx's `query!`, `query_as!` and `query_scalar!` macros. Native row mapping,
-/// decoding and bind behavior are preserved. The runtime `sqlx::query` and
-/// `sqlx::query_scalar` constructors return the same types and also work; the
-/// runtime `sqlx::query_as` returns `QueryAs`, which is not accepted. Only SQLx
-/// macros provide compile-time SQL checks.
-/// Consumers cannot implement this trait or use it to extract a library owner.
-/// Prefer the methods on [`crate::PgPolicyScope`] or [`crate::PgQueryHandle`].
-///
-/// Sealing does not choose SQLx's wire protocol: a value whose arguments were
-/// taken through `sqlx::Execute::take_arguments` runs as a simple query, which
-/// can carry several commands. Final decision reads before external effects
-/// instead require [`crate::PgDecisionQuery`] on [`crate::PgDecisionRead`].
-///
-/// Migration: `PgNativeQuery::take_bound_arguments` was removed; pass a
-/// [`crate::PgDecisionQuery`] to [`crate::PgDecisionRead`], or call
-/// `sqlx::Execute::take_arguments(&mut query)` directly on a concrete native
-/// SQLx query when explicit argument extraction is required.
+/// Sealed trait for SQLx 0.9 `Query`, `Map`, and `QueryScalar` (`query!`/`query_as!`/
+/// `query_scalar!` and runtime `sqlx::query`/`query_scalar`; excludes `QueryAs`). Use
+/// [`crate::PgDecisionQuery`] on [`crate::PgDecisionRead`] for final decision reads.
 ///
 /// ```compile_fail,E0603
 /// use batter_sqlx::native_query::sealed::Sealed;
@@ -45,8 +28,6 @@ pub(crate) type QueryFuture<'e, T> = crate::SendFuture<'e, Result<T, sqlx::Error
 ///     type Output = ();
 /// }
 /// ```
-///
-/// A generic consumer passes its query to the owner that supplies the executor.
 ///
 /// ```no_run
 /// async fn first<Q: batter_sqlx::PgNativeQuery, E>(

@@ -1,69 +1,10 @@
-//! Async runtime loops for executing Runledger jobs against a persistence
-//! backend.
-//!
-//! Use this crate to wire the operational pieces around `runledger-core`
-//! handlers and `runledger-postgres` storage:
-//! - [`Supervisor`] starts, runs and settles the worker, intent promoter,
-//!   scheduler, and reaper loops for a typical worker process
-//! - [`Supervisor::run_until_shutdown_report`] and [`Supervisor::shutdown_report`]
-//!   are its only terminal methods; both return a [`RuntimeShutdownDriver`] that
-//!   awaits to a [`RuntimeShutdownReport`] carrying the evidence needed before
-//!   deciding whether dependency cleanup can run
-//! - [`catalog::JobCatalog`] is the preferred startup API for handler
-//!   registration, definition sync, and catalog-validated enqueue helpers
-//! - [`registry::JobRegistry`] stores concrete handlers directly for advanced
-//!   setups that manage definitions separately
-//! - [`config::JobsConfig`] centralizes poll, lease, and concurrency settings
-//! - [`observer::JobLifecycleObserver`] receives best-effort post-commit
-//!   running, success, continuation, failure, lease-loss, and reaper outcomes
-//!
-//! A typical service builds a shared PostgreSQL pool, registers handlers in a
-//! [`catalog::JobCatalog`], syncs definitions during startup, and starts a
-//! [`Supervisor`] with [`SupervisorBuilder::with_catalog`]. It then ends that
-//! supervisor with [`Supervisor::run_until_shutdown_report`] (wait for an
-//! external signal) or [`Supervisor::shutdown_report`] (stop now), both taking a
-//! [`RuntimeShutdownBudget`] and returning an independently owned
-//! [`RuntimeShutdownDriver`] that awaits to a [`RuntimeShutdownReport`].
-//! Consume the report with [`RuntimeShutdownReport::classify`] and match
-//! [`RuntimeSettlement`]: `Clean` permits cleanup and successful process exit;
-//! `StoppedWithFailures` permits cleanup but retains a process failure;
-//! `Unsettled` cannot authorize cleanup. Only the first two payloads yield a
-//! [`RuntimeShutdownCleanupPermit`] for your dependency-release adapter.
-//! An adapter transfers
-//! [`SupervisorBuilder::prepare`]'s inert value before launch.
-//! Dropping the driver requests stop without cancelling its independent owner.
-//! Keep the captured Tokio runtime alive and driven; owner destruction yields
-//! [`RuntimeShutdownSettlement::Interrupted`], which never permits cleanup.
-//! A [`RuntimeShutdownSignal`] runs as a tracked descendant on that captured
-//! runtime. Returned errors and panic joins remain explicit failures without
-//! unwinding native settlement. Every unobserved report emits one redacted diagnostic.
-//!
-//! The lower-level [`worker::run_worker_loop`],
-//! [`intent_promoter::run_intent_promoter_loop`],
-//! [`scheduler::run_scheduler_loop`], and [`reaper::run_reaper_loop`] functions
-//! remain public for custom process orchestration, but [`Supervisor`] is the
-//! preferred runtime facade. Custom orchestration that uses durable enqueue
-//! intents must run both the worker and intent promoter loops.
-//!
-//! # Copy-Paste Examples
-//!
-//! - [Run a worker binary](https://github.com/bpcakes/batter/blob/master/runledger/runledger-runtime/examples/worker_binary.rs)
-//! - [Enqueue one job](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/enqueue_job.rs)
-//! - [Enqueue a workflow DAG](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/workflow_dag.rs)
-//! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
-//! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
-//!
-//! # Prelude
+//! Async runtime for executing Runledger jobs via [`Supervisor`] (or the lower-level loop
+//! functions) using [`catalog::JobCatalog`], [`registry::JobRegistry`], and
+//! [`config::JobsConfig`]. Awaits [`RuntimeShutdownDriver`] to a [`RuntimeShutdownReport`].
 //!
 //! ```rust
 //! use runledger_runtime::prelude::*;
 //! ```
-//!
-//! The runtime prelude exports the worker-process facade and configuration
-//! types. Import `runledger_core::prelude::*` for handler contracts and
-//! `runledger_postgres::prelude::*` for persistence APIs.
-//!
-//! # Run A Worker Process
 //!
 //! ```rust,no_run
 //! # async fn demo(
@@ -119,11 +60,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! The budget's graceful and abort allowances share one stop clock that starts at
-//! the first stop request, whether that came from the signal, a
-//! [`SupervisorShutdown`] handle, a failing loop or a failing descendant. Use the
-//! lower-level loop functions only for custom process orchestration.
 
 mod callback;
 pub mod catalog;
@@ -169,9 +105,7 @@ pub use supervisor::{
 };
 
 /// Common `runledger-runtime` imports for worker-process integration.
-///
-/// This prelude avoids generic `Result` or `Error` aliases so it can be
-/// glob-imported alongside the core and PostgreSQL preludes.
+/// Omits generic `Result` or `Error` aliases so glob imports do not collide with sibling crates.
 pub mod prelude {
     pub use crate::catalog::{
         CatalogError, CatalogJobEnqueueInput, CatalogJobScheduleInput, CatalogJobScheduleSpec,

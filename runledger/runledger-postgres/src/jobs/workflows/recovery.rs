@@ -255,22 +255,9 @@ impl RecoveryBlueprint {
     }
 }
 
-/// Replays a terminal workflow as a new lineage-linked run in an internally
-/// owned `READ COMMITTED` transaction.
-///
-/// Recovery reconstructs the canonical enqueue request plus committed append
-/// history, then overlays each source step's latest persisted payload and
-/// resolved queue settings. Active-workflow constraints, execution resources,
-/// result selection, and handler-continuation opt-ins are preserved. The new
-/// run uses recovery request identity rather than the source's permanent
-/// workflow idempotency key. The source run and steps are never reopened or
-/// mutated.
-///
-/// `(source_run_id, request_key)` is an idempotency boundary. An identical
-/// retry returns [`WorkflowRecoveryDisposition::Existing`]; reusing the key
-/// with a different source-step context, mode, or reason is a conflict. Legacy
-/// sources without a safe canonical snapshot, snapshots with unknown fields,
-/// and unsupported mutation kinds are rejected.
+/// Replays a terminal workflow as a new lineage-linked run in a `READ COMMITTED` transaction.
+/// The source run is never mutated; `(source_run_id, request_key)` is idempotent (matching
+/// retries return [`WorkflowRecoveryDisposition::Existing`], mismatched ones conflict).
 pub async fn recover_workflow_run(
     pool: &DbPool,
     request: &WorkflowRecoveryRequest<'_>,
@@ -287,11 +274,8 @@ pub async fn recover_workflow_run(
     finish_owned_transaction(tx, OPERATION, COMMIT_OPERATION, result).await
 }
 
-/// Transactional counterpart to [`recover_workflow_run`].
-///
-/// The caller transaction must use `READ COMMITTED`. This function neither
-/// commits nor rolls back. Equal recovery requests that wait behind one another
-/// rely on a fresh `READ COMMITTED` snapshot to load the committed lineage.
+/// Transactional counterpart to [`recover_workflow_run`]; neither commits nor rolls back.
+/// The caller transaction must use `READ COMMITTED` isolation.
 pub async fn recover_workflow_run_tx(
     tx: &mut DbTx<'_>,
     request: &WorkflowRecoveryRequest<'_>,

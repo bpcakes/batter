@@ -5,21 +5,8 @@ use super::build_validation::validate_workflow_enqueue;
 use super::errors::WorkflowBuildError;
 use super::types::{WorkflowRunEnqueue, WorkflowStepEnqueue};
 
-/// Builder for [`WorkflowRunEnqueue`].
+/// Incremental builder for [`WorkflowRunEnqueue`] with optional keys, org, and steps.
 ///
-/// Use this builder to assemble a workflow enqueue payload incrementally.
-/// Prefer a workflow run over direct jobs when the work has step dependencies,
-/// fan-out/fan-in, external gates, cancellation as one logical run, or
-/// workflow-level idempotency.
-///
-/// Defaults:
-/// - `organization_id`: `None`
-/// - `idempotency_key`: `None`
-/// - `active_key`: `None`
-/// - `result_step_key`: `None`
-/// - `steps`: empty
-///
-/// # Examples
 /// ```rust
 /// use runledger_core::jobs::{
 ///     JobType, StepKey, WorkflowType,
@@ -61,12 +48,8 @@ pub struct WorkflowRunEnqueueBuilder<'a> {
 }
 
 impl<'a> WorkflowRunEnqueueBuilder<'a> {
-    /// Creates a new run builder with the required fields.
+    /// Creates a run builder with `workflow_type` and persisted audit `metadata`.
     ///
-    /// `workflow_type` identifies the workflow definition to enqueue.
-    /// `metadata` is persisted with the run for tracing and auditing.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobType, StepKey, WorkflowType, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder};
     ///
@@ -136,12 +119,8 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         self
     }
 
-    /// Sets a deduplication key for idempotent enqueue behavior.
+    /// Sets an idempotency key (non-blank after trimming, validated in [`Self::try_build`]).
     ///
-    /// The key must be non-blank after trimming; this is enforced when
-    /// [`Self::try_build`] is called.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobType, StepKey, WorkflowType, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder};
     ///
@@ -170,15 +149,8 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         self
     }
 
-    /// Sets a reusable coordination key for one active workflow cycle in the
-    /// global or organization scope.
-    ///
-    /// The scope is intentionally shared across workflow types. Namespace the
-    /// key by workflow type unless different workflow types should coordinate.
-    /// The key must be non-blank and at most 512 bytes. Use the resulting
-    /// payload with `enqueue_or_get_active_workflow`, whose classified outcome
-    /// preserves the difference between an active collision and permanent
-    /// request idempotency.
+    /// Sets a non-blank active-cycle coordination key (max 512 bytes) for
+    /// `enqueue_or_get_active_workflow`, shared across workflow types in the org or global scope.
     #[must_use]
     pub fn active_key(mut self, active_key: &'a str) -> Self {
         self.active_key = Some(active_key);
@@ -214,11 +186,8 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         self
     }
 
-    /// Appends a single step to the workflow.
+    /// Appends a single step to the workflow, preserving insertion order.
     ///
-    /// Step order is preserved and used as provided.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobType, StepKey, WorkflowType, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder};
     ///
@@ -243,9 +212,6 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
 
     /// Replaces all previously configured steps with `steps`.
     ///
-    /// This is a replacement setter, not an append operation.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobType, StepKey, WorkflowType, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder};
     ///
@@ -274,11 +240,8 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         self
     }
 
-    /// Appends multiple steps to the workflow.
+    /// Appends `steps` to the workflow, preserving any existing steps.
     ///
-    /// This is an append operation; existing steps are preserved.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobType, StepKey, WorkflowType, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder};
     ///
@@ -308,14 +271,9 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         self
     }
 
-    /// Finalizes the builder and returns a validated [`WorkflowRunEnqueue`].
+    /// Validates the run and returns a [`WorkflowRunEnqueue`].
+    /// Returns [`WorkflowBuildError`] on empty fields, missing dependencies, or graph cycles.
     ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] if any required field is empty, dependency
-    /// keys are invalid, dependencies reference missing steps, or the dependency
-    /// graph contains a cycle.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobType, StepKey, WorkflowType, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder};
     ///

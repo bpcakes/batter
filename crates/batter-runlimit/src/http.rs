@@ -53,11 +53,7 @@ pub struct AuthInput {
     pub context: OperationContext,
 }
 
-/// Principal established by this boundary's authentication step.
-///
-/// The constructor is private, so an application layer cannot manufacture an
-/// authenticated value from an unrelated extension of type `P`. Use this as a
-/// handler extractor after a protected route has passed authentication.
+/// Authenticated principal extractor; privately constructed by this boundary after auth.
 ///
 /// ```
 /// use batter_runlimit::http::Authenticated;
@@ -107,13 +103,8 @@ pub enum PublicProbePathError {
     Pattern,
 }
 
-/// Explicit literal GET probe paths that bypass the protected request gates.
-///
-/// This builder cannot hold a caller-supplied `Router`, root fallback, nested
-/// fallback, custom method fallback, capture, or catch-all route. `GET` also
-/// serves `HEAD` through Axum.
-/// Other methods on a registered path receive Axum's ordinary 405 response;
-/// they do not invoke an application fallback handler.
+/// Builder for literal `GET` (and `HEAD`) probe paths bypassing request admission, auth, and
+/// quota. Disallows fallbacks, captures, and catch-alls; other methods return 405.
 ///
 /// ```
 /// use batter_runlimit::http::PublicProbes;
@@ -143,14 +134,8 @@ impl PublicProbes {
         Self::default()
     }
 
-    /// Add one literal public GET path; Axum also serves HEAD for this path.
-    /// The handler runs without request admission, authentication, or quota.
-    /// Capture and catch-all patterns cannot make other paths public.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PublicProbePathError`] when `path` is not absolute or contains
-    /// Axum capture or wildcard syntax. Axum still validates other route syntax.
+    /// Register a literal public `GET` (and `HEAD`) path without admission, auth, or quota.
+    /// Returns [`PublicProbePathError`] if `path` is relative or uses captures or wildcards.
     pub fn get<H, T>(mut self, path: &str, handler: H) -> Result<Self, PublicProbePathError>
     where
         H: Handler<T, ()>,
@@ -190,13 +175,8 @@ pub enum HttpQuotaConfigError {
     },
 }
 
-/// The boundary's key derivation for one of its policies, handed to the
-/// subject selector once per policy and request.
-///
-/// The selector chooses the normalized subject material; only
-/// [`SubjectDeriver::derive`] turns it into a key, with the boundary's
-/// [`KeyHasher`] and exactly this policy. Only the boundary creates a
-/// deriver.
+/// Per-policy key deriver handed to the subject selector; [`SubjectDeriver::derive`] binds
+/// normalized material using the boundary's [`KeyHasher`] and policy.
 pub struct SubjectDeriver<'a, Policy> {
     hasher: &'a KeyHasher,
     policy: &'a Policy,
@@ -219,13 +199,8 @@ impl<'a, Policy: RateLimitPolicy> SubjectDeriver<'a, Policy> {
 /// [`SubjectDeriver::derive`] creates one.
 pub struct DerivedSubject<'a, Policy: RateLimitPolicy>(PolicySubject<'a, Policy>);
 
-/// Authenticates a principal, derives native subjects, and checks one atomic batch.
-///
-/// This is not a pre-authentication throttle. The constructor enforces a
-/// uniform quota mode; Runlimit validates the remaining native batch rules.
-/// Authentication and
-/// subject selection must not spawn unowned work; dropping their futures cannot
-/// prove detached tasks or remote effects have stopped.
+/// HTTP boundary enforcing authentication, derived-subject selection, and atomic batch quota.
+/// Not a pre-auth throttle; callbacks must not spawn unowned work.
 pub struct HttpQuota<L, A, K>
 where
     L: Limiter,
@@ -243,27 +218,9 @@ where
     L: Limiter + 'static,
     L::CheckAllError: ConsumptionError,
 {
-    /// Builds a boundary with nonempty policies of one native quota mode.
-    /// Subject-dependent batch validation remains with Runlimit; native errors
-    /// are retained in response extensions as `Arc<E>`.
-    /// Authentication and subject-selector signatures are checked here.
-    ///
-    /// For each policy, `subject` receives a [`SubjectDeriver`] for that
-    /// policy, chooses the normalized subject material, such as an owner id
-    /// or a peer address, and returns `deriver.derive(material)`. The
-    /// material may borrow from the principal. Only the boundary creates a
-    /// deriver, with its `hasher` and the policy it checks, so a selector
-    /// cannot return an unbound key, an opaque digest or a key derived for
-    /// another policy.
-    ///
-    /// Migration: the selector used to take `&L::Policy` and return a
-    /// `SubjectKey`, usually
-    /// `hasher.hash_for(policy, material).into_unbound_subject_key()`; pass
-    /// that `KeyHasher` as the third argument, take the deriver instead of
-    /// the policy and return `deriver.derive(material)`. Read the policy with
-    /// [`SubjectDeriver::policy`].
-    ///
-    /// A wrong authentication input fails at construction:
+    /// Build a boundary with nonempty policies of one quota mode; native errors are stored as
+    /// `Arc<E>`. The `subject` selector receives a [`SubjectDeriver`] and must return
+    /// `deriver.derive(material)` as a [`DerivedSubject`].
     ///
     /// ```compile_fail
     /// use batter_runlimit::{ConsumptionError, Quota};
@@ -283,8 +240,6 @@ where
     /// }
     /// ```
     ///
-    /// A selector for another principal type also fails at construction:
-    ///
     /// ```compile_fail
     /// use batter_runlimit::{ConsumptionError, Quota};
     /// use batter_runlimit::http::{AuthInput, DirectPeer, HttpQuota};
@@ -302,9 +257,6 @@ where
     ///     );
     /// }
     /// ```
-    /// A selector that returns a key instead of a derived subject fails at
-    /// construction, so an opaque digest or a key derived for another policy
-    /// cannot reach the boundary:
     ///
     /// ```compile_fail,E0308
     /// use batter_runlimit::{ConsumptionError, Quota};
@@ -325,9 +277,6 @@ where
     ///     );
     /// }
     /// ```
-    ///
-    /// A native subject derived with another hasher for another policy fails
-    /// on its type, even when that policy outlives the boundary:
     ///
     /// ```compile_fail,E0308
     /// use batter_runlimit::{ConsumptionError, Quota};
@@ -353,9 +302,6 @@ where
     /// }
     /// ```
     ///
-    /// Nor can a selector wrap that foreign subject itself: only the boundary's
-    /// deriver constructs a [`DerivedSubject`]:
-    ///
     /// ```compile_fail,E0423
     /// use batter_runlimit::{ConsumptionError, Quota};
     /// use batter_runlimit::http::{AuthInput, DerivedSubject, DirectPeer, HttpQuota};
@@ -379,9 +325,6 @@ where
     ///     );
     /// }
     /// ```
-    ///
-    /// Nor can a selector replace the deriver's policy or hasher before
-    /// deriving; `http/derivation_contract.rs` shows both fields are private.
     pub fn new<P, AE, AF>(
         quota: Quota<L>,
         policies: Vec<L::Policy>,
@@ -427,44 +370,17 @@ where
         })
     }
 
-    /// Explicitly add public GET probe paths (and Axum's corresponding HEAD).
-    ///
-    /// These handlers bypass lifecycle/deadline request admission,
-    /// authentication, and quota. They receive no protected `OperationContext`
-    /// from this assembly, though a [`TestClient`] request can carry an
-    /// inherited one in (`batter-nff2.1`, tested in `batter-axum` only).
-    /// Registered probe paths and their default method responses still receive
-    /// the root HTTP observation and correlation ID. The default is no public
-    /// probes; the builder accepts only literal paths and cannot install public
-    /// fallback handlers. If a public probe and a protected route both
-    /// register GET at the same path, [`Self::prepare`] panics during route
-    /// assembly because Axum rejects overlapping method routes.
+    /// Add literal public `GET` (and `HEAD`) probes that bypass admission, auth, and quota while
+    /// sharing root HTTP observation. [`Self::prepare`] panics if a probe overlaps a protected
+    /// `GET` route.
     pub fn with_public_probes(mut self, probes: PublicProbes) -> Self {
         self.public_probes = Some(probes);
         self
     }
 
-    /// All routes are assembled before the sole HTTP observer is installed.
-    ///
-    /// Lifecycle/deadline admission precedes authentication; authentication and quota
-    /// checking precede body extraction. All endpoints in `routes`, including
-    /// custom root and nested fallbacks, receive those gates. Without a custom
-    /// protected fallback, unmatched requests receive the default public 404.
-    /// Routes supplied through
-    /// [`with_public_probes`](Self::with_public_probes) bypass those gates and
-    /// receive no protected `OperationContext`, with the exception noted there;
-    /// they share the root observer.
-    /// [`Authenticated<P>`] is installed only after successful authentication;
-    /// handlers must extract it rather than a raw `Extension<P>`.
-    /// A public probe and protected GET route at the same path cause Axum's
-    /// router merge to panic here, before the service can be registered.
-    /// Use distinct paths for public and protected GET handlers.
-    /// Response-body streaming is outside the operation and observation lifetime.
-    ///
-    /// Migration: a generic helper that bounded the selector as
-    /// `K: Fn(&P, DirectPeer, &L::Policy) -> SubjectKey` before calling
-    /// `prepare` now bounds it as
-    /// `K: for<'a> Fn(&P, DirectPeer, SubjectDeriver<'a, L::Policy>) -> DerivedSubject<'a, L::Policy>`.
+    /// Assemble protected `routes` behind admission, authentication, quota, and root HTTP
+    /// observation; handlers extract [`Authenticated<P>`]. Panics if a route overlaps
+    /// [`with_public_probes`](Self::with_public_probes); response streaming outlives observation.
     pub fn prepare<P, AE, AF>(mut self, policy: RequestPolicy, routes: Router) -> PreparedHttp
     where
         P: Clone + Send + Sync + 'static,
@@ -515,9 +431,8 @@ pub struct PreparedHttp {
     router: Router,
 }
 impl PreparedHttp {
-    /// Registers native connect-info serving as critical component `quota.http`.
-    /// A target can contain only one component with that name. The target owns
-    /// readiness and shutdown; the listener is already acquired by the caller.
+    /// Register connect-info HTTP serving on `target` as critical component `quota.http` (must be
+    /// unique; listener must already be bound).
     pub fn register_in<T: RegistrationTarget + ?Sized>(
         self,
         target: &mut T,
@@ -530,11 +445,8 @@ impl PreparedHttp {
             self.router,
         )
     }
-    /// Consumes the prepared service into an explicit synthetic test transport.
-    ///
-    /// The router is prepared once by `batter_axum::low_level::RouterClient::new`,
-    /// as [`Self::register_in`] serving prepares it, so an application layer
-    /// wrapping a handler route is built here and never again per request.
+    /// Consume the prepared service into an in-process `TestClient` prepared identically to
+    /// [`Self::register_in`].
     pub fn in_process(self) -> TestClient {
         TestClient {
             client: RouterClient::new(self.router),

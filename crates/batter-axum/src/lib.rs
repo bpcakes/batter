@@ -1,34 +1,6 @@
-//! Axum HTTP observation, request admission, and browser transport boundaries for Batter.
-//! The workspace targets Unix backends. Windows is unsupported and not planned.
-//!
-//! Admission bounds obtaining a response, NOT streaming its body or a WebSocket
-//! session. A body that outlives its handler gets its own lifetime from
-//! [`AdmittedRequest::into_streaming_response`]. Nothing here detects
-//! disconnects that the transport does not surface by dropping the handler
-//! future or the body. Request bodies, proxy trust and auth remain
-//! application-owned. Trusted request correlation is explicitly opt-in. The
-//! [`browser`] module supplies validated cookie/header mechanics without an
-//! account, session, authorization, CORS, or CSRF-token model; a group's
-//! [`BrowserPolicy`] decides whether its requests may present cookies through
-//! [`browser::BrowserCredentials`].
-//!
-//! [`HttpBoundary`] is the canonical composition: it keeps probes outside
-//! admission and installs correlation with the single HTTP observer outermost,
-//! so the layer order is library-owned. For a probes-only server with no
-//! guarded routes (such as a worker health and diagnostics server),
-//! [`ProbeBoundary`] builds the same sealed [`AssembledHttp`] without a
-//! [`RequestPolicy`] or [`GuardedRouter`]. Named [`RouteGroup`]s give sets of
-//! guarded routes their own [`RequestPolicy`] and optional [`BrowserPolicy`]
-//! inside that same fixed order. A router built by another router builder joins
-//! through [`GuardedRouter::from_router`] and serves only its declared routes. Only the outermost observer emits a
-//! completion event; nested Batter middleware contributes adapter facts to
-//! that observer's shared retained state. Guarded handlers extract the admitted
-//! request's context, correlation and interruption responder as one
-//! [`AdmittedRequest`]. Assembly is sealed: the result is consumed into
-//! protected serving or into an opaque [`InProcessClient`], never back into a
-//! [`Router`](axum::Router). The individual middlewares and registration
-//! helpers remain available under [`low_level`] for compositions the boundary
-//! cannot express, and document the ordering they leave with the caller.
+//! Axum HTTP observation, request admission, and browser transport boundaries (Unix only).
+//! Use [`HttpBoundary`] or [`ProbeBoundary`] for sealed assembly into serving or
+//! [`InProcessClient`]; [`low_level`] exposes caller-ordered parts without boundary guarantees.
 
 #![forbid(unsafe_code)]
 
@@ -84,30 +56,9 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sync;
 
-/// Application-selected HTTP completion-event level, carried in response extensions.
-///
-/// [`HttpBoundary`] and [`low_level::operational_http`] read this from the
-/// response returned by their inner middleware. Without it, 5xx responses emit WARN and other responses
-/// emit INFO. A future dropped before a response still emits WARN. This changes
-/// only event severity: actual status, HTTP outcome, sanitized fields and the
-/// number of events stay unchanged. The `batter.http` span remains at INFO.
-/// Completion events carry their own sanitized HTTP fields even if that span is
-/// disabled. Correlation supplied by application spans still depends on those spans.
-/// Subscriber filtering still controls delivery, including DEBUG/TRACE visibility.
-///
-/// Set this explicitly in a handler, failure renderer, or middleware **inside**
-/// observation. The extension is retained on the response and is not an HTTP
-/// header. Request extensions, client headers and route names do not select levels.
-/// Middleware replacing a response or its status must retain, replace or remove
-/// this extension to match its policy. The empty-body liveness probe sets no
-/// override, rendered liveness removes one, and readiness probes set their
-/// policy's severity.
-/// Only the outermost observer emits a completion event, so it reads the
-/// override retained on the response it actually returns.
-///
-/// For an application-identified expected readiness failure, retain 503 and
-/// `http_outcome="server_error"` while selecting INFO. Alerts based on status/outcome
-/// still need application-owned probe filtering.
+/// Response-extension override for HTTP completion-event severity (default: WARN for 5xx, INFO
+/// otherwise, WARN on drop). Set inside [`HttpBoundary`] or [`low_level::operational_http`];
+/// leaves the `batter.http` span level, HTTP status, and outcome unchanged.
 ///
 /// ```
 /// use axum::{Extension, Router, http::StatusCode, middleware, routing::get};
@@ -124,10 +75,8 @@ type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sy
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpObservationLevel(pub Level);
 
-/// Application-selected request deadline and lifecycle gate.
-///
-/// Configuration methods take and return the policy by value, so a discarded
-/// result would silently keep the previous configuration:
+/// Application-selected request deadline and lifecycle gate. Builder methods consume `self` and
+/// return the updated policy.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -144,22 +93,9 @@ pub struct RequestPolicy {
     failure_renderer: Option<Arc<FailureRenderer>>,
 }
 
-/// Renders an interruption using the request's admission policy and original metadata.
-///
-/// [`low_level::request_admission`] creates this opaque capability for each admitted
-/// request. Handlers and application layers take it from
-/// [`AdmittedRequest::interruption_responder`] when their own operation observes
-/// cancellation or deadline expiry before the outer admission operation is
-/// polled again; Batter's nested adapters read the same value from the request
-/// extensions. The application cannot construct one with a different request
-/// or policy. Its metadata excludes every private request record that
-/// [`InProcessClient::request`] lists, so redispatch cannot mutate the original
-/// observer, admit the new request or present cookies under its decision.
-/// Public correlation and application extensions remain available.
-/// The final responder sharing a custom renderer’s request metadata releases
-/// that metadata under the dispatcher captured with it. If that dispatcher
-/// has expired or tracing already has its dispatcher slot borrowed, the
-/// release runs in the current context.
+/// Opaque capability from [`low_level::request_admission`] to render cancellation or deadline
+/// expiry under the request's policy and entry metadata (excluding private records listed by
+/// [`InProcessClient::request`]); obtain via [`AdmittedRequest::interruption_responder`].
 ///
 /// ```
 /// use axum::response::Response;
@@ -214,14 +150,9 @@ impl RequestInterruptionResponder {
         Self(FailureRendering::from_policy(policy, original_parts))
     }
 
-    /// Render cancellation or deadline expiry with the admission policy's envelope.
-    ///
-    /// The custom renderer receives the original request metadata captured
-    /// before inner adapter extensions were inserted, without any private
-    /// request record that [`InProcessClient::request`] lists.
-    /// Returning this response through admission also records `reason` as the
-    /// response-construction operation's outcome, preserving the rendered body,
-    /// headers and status. Rendering and discarding it changes no outcome.
+    /// Render cancellation or deadline expiry with the admission policy's envelope and entry
+    /// metadata (excluding private records in [`InProcessClient::request`]). Returning the response
+    /// through admission records `reason` as the outcome.
     pub fn render(&self, reason: Interruption) -> Response {
         let mut response = self.render_response(reason);
         response
@@ -239,11 +170,8 @@ impl RequestInterruptionResponder {
     }
 }
 
-/// A validated budget for constructing an HTTP response.
-///
-/// This bounds the handler future through response construction, not response
-/// body streaming. The checked value can be retained in application settings and
-/// later handed to [`RequestPolicy::new`] without another fallible step.
+/// Validated duration budget bounding handler execution through response construction (not body
+/// streaming), reusable across [`RequestPolicy::new`] calls.
 ///
 /// ```
 /// use batter_core::lifecycle::ShutdownHandle;
@@ -312,19 +240,9 @@ impl RequestPolicy {
         }
     }
 
-    /// Render infrastructure failures in the application's existing wire format.
-    ///
-    /// The callback receives a snapshot of the original request parts at entry
-    /// to this middleware, including application extensions but excluding
-    /// every private request record that [`InProcessClient::request`] lists.
-    /// Redispatching cloned metadata
-    /// creates independent observation and correlation under an operational
-    /// wrapper and is admitted only by admission of its own. Install trusted
-    /// correlation/identity extensions in an outer layer before this boundary;
-    /// Batter does not authenticate header values or log these parts. Handler
-    /// changes to extensions are not included. The callback owns its response
-    /// status, safe body, and headers, and must not block the runtime thread.
-    /// Without a callback, failures use the built-in Problem JSON response.
+    /// Render infrastructure failures with a non-blocking callback instead of built-in Problem JSON.
+    /// Receives entry request parts (excluding private records in [`InProcessClient::request`] and
+    /// handler changes to extensions); caller owns the returned status, headers, and safe body.
     pub fn with_failure_renderer<F>(mut self, renderer: F) -> Self
     where
         F: Fn(HttpFailure, &Parts) -> Response + Send + Sync + 'static,
@@ -335,13 +253,9 @@ impl RequestPolicy {
         self
     }
 
-    /// Opt into the standard code/message/request_id JSON envelope.
-    ///
-    /// Install [`low_level::operational_http`] outside admission to supply the server ID.
-    /// If absent, request_id is null; untrusted headers are never used as fallback.
-    /// This replaces any previously configured renderer. Calling
-    /// [`Self::with_failure_renderer`] afterward selects the custom renderer instead.
-    /// See the runnable `http_service` example for the complete composition.
+    /// Use the `{code, message, request_id}` JSON envelope (replaces any prior renderer; overridden
+    /// by later [`Self::with_failure_renderer`]). Install [`low_level::operational_http`] outside
+    /// admission to populate `request_id` (`null` if absent).
     pub fn with_infrastructure_json(self) -> Self {
         self.with_failure_renderer(|failure, parts| {
             render_infrastructure_failure(failure, parts.extensions.get::<CorrelationId>())

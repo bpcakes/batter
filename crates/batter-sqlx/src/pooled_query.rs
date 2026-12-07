@@ -12,23 +12,9 @@ use batter_core::{
 use sqlx::{Executor, PgPool, Postgres, postgres::PgQueryResult};
 use std::{sync::Mutex, time::Duration};
 
-/// Native queries with one total operation budget and one consumer error mapping.
-///
-/// Construct per operation: acquisition, query and pool-return cleanup share an
-/// absolute deadline inherited from the parent. Calls do not reset the budget.
-/// Each call owns its lease. Failed/interrupted work retires that connection;
-/// success attempts the ordinary idle-state handshake before pool return.
-/// An observed native result survives cancellation during that cleanup, whose
-/// interrupted connection is retired. Neither interruption nor a native error
-/// proves that a write had no effect. Batter adds no replay, but these queries
-/// run outside a server transaction, where SQLx 0.9.1 itself sends a statement
-/// again after a first-response `26000` or stale-plan `0A000`; see [`crate::PgLease`].
-///
-/// This is single-query execution. Use atomic runners for multi-query transactions.
-/// Cleanup resets transaction state, not arbitrary session settings or locks.
-/// A profile-owned pool applies its existing native hooks at acquisition/return.
-/// Each call allocates its bounded operation once, on first poll, so the
-/// returned future stays small and shallow inside consumer handlers.
+/// Single-query pooled executor sharing one parent-clamped deadline across acquire, query,
+/// and idle-state cleanup. Retires failed/cancelled connections; runs outside a transaction
+/// (subject to SQLx 0.9.1 `26000`/`0A000` resend; see [`crate::PgLease`]).
 ///
 /// ```no_run
 /// # async fn example(pool: &sqlx::PgPool, parent: &batter_core::operation::OperationContext)
@@ -52,9 +38,8 @@ impl<'pool, E, MapError> PgQueryHandle<'pool, MapError>
 where
     MapError: Fn(OperationError<sqlx::Error>) -> E,
 {
-    /// Select a positive total budget, clamped to the parent's deadline, and
-    /// convert query/acquisition errors and interruptions to one consumer type.
-    /// Construction and unpolled helper futures acquire no connection.
+    /// Create a handle with a positive total budget clamped to the parent deadline, mapping
+    /// errors/interruptions to `E`. Acquires no connection until first poll.
     pub fn within(
         pool: &'pool PgPool,
         parent: &OperationContext,
@@ -70,35 +55,23 @@ where
         })
     }
 
-    /// Fetch one native mapped row; absence returns SQLx's `RowNotFound`.
-    ///
-    /// Migration: Replace `query.fetch_one_on(connection)` or `query.fetch_one_with(executor)`
-    /// with `handle.fetch_one(query)` in this budgeted pooled operation.
+    /// Fetch one native mapped row under the handle's budget (`RowNotFound` if absent).
     pub async fn fetch_one<Q: PgNativeQuery>(&self, query: Q) -> Result<Q::Output, E> {
         self.run(query, FetchOne).await
     }
 
-    /// Fetch one optional native mapped row.
-    ///
-    /// Migration: Replace `query.fetch_optional_on(connection)` or `query.fetch_optional_with(executor)`
-    /// with `handle.fetch_optional(query)` in this budgeted pooled operation.
+    /// Fetch an optional native mapped row under the handle's budget.
     pub async fn fetch_optional<Q: PgNativeQuery>(&self, query: Q) -> Result<Option<Q::Output>, E> {
         self.run(query, FetchOptional).await
     }
 
-    /// Fetch all native mapped rows into SQLx's ordinary in-memory vector.
-    ///
-    /// Migration: Replace `query.fetch_all_on(connection)` or `query.fetch_all_with(executor)`
-    /// with `handle.fetch_all(query)` in this budgeted pooled operation.
+    /// Fetch all native mapped rows into a `Vec` under the handle's budget.
     pub async fn fetch_all<Q: PgNativeQuery>(&self, query: Q) -> Result<Vec<Q::Output>, E> {
         self.run(query, FetchAll).await
     }
 
-    /// Execute and return affected-row information, discarding rows and mappers
-    /// as native `Executor::execute` does, including for mapped/scalar queries.
-    ///
-    /// Migration: Replace `query.execute_on(connection)` or `query.execute_with(executor)`
-    /// with `handle.execute(query)` in this budgeted pooled operation.
+    /// Execute a native query under the handle's budget and return affected-row counts,
+    /// discarding any rows or mappers.
     pub async fn execute<Q: PgNativeQuery>(&self, query: Q) -> Result<PgQueryResult, E> {
         self.run(query, Execute).await
     }

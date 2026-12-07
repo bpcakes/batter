@@ -71,16 +71,9 @@ impl From<JobExecutionError> for JobFailure {
     }
 }
 
-/// How a callback future that a handler drove was interrupted while the
-/// handler itself went on to return.
-///
-/// A handler adapter that runs application callbacks under its own panic
-/// boundary or deadline can return an ordinary result after one of them was
-/// interrupted. The runtime cannot see that from the returned result, so the
-/// adapter reports it through [`JobExecution::record_contained_interruption`].
-/// A callback that returns, even late or with an error, and whose future is
-/// destroyed without panic needs no report. A panic during destruction after
-/// return is [`Self::Panicked`]. A callback that never started needs no report.
+/// How an inner callback future was interrupted while its handler continued and returned.
+/// Adapters report via [`JobExecution::record_contained_interruption`]; use
+/// [`Self::Panicked`] if destruction panicked after return, and omit unstarted callbacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobCallbackInterruption {
     /// Constructing, polling or destroying the callback future panicked.
@@ -93,11 +86,9 @@ pub enum JobCallbackInterruption {
     Cancelled,
 }
 
-/// Runtime implementation of services for one exact execution.
-///
-/// Custom runtimes must bind writes to the context's live lease, return success
-/// only after commit, and use the same deadline and clock as handler timeout
-/// enforcement. Implementations must not extend that deadline on progress writes.
+/// Runtime services for one exact handler execution.
+/// Implementations must bind writes to the live lease, return only after commit, and share
+/// the handler timeout clock/deadline without extending it on progress writes.
 #[async_trait]
 pub trait JobExecutionServices: Send + Sync {
     fn deadline(&self) -> Instant;
@@ -107,14 +98,10 @@ pub trait JobExecutionServices: Send + Sync {
         update: JobExecutionUpdate<'_>,
     ) -> Result<(), JobExecutionError>;
 
-    /// Observation of this exact invocation's exit, when this runtime owns it.
-    ///
-    /// The default returns `None`: the runtime makes no exit claim, and a
-    /// consumer that needs one must reject the execution rather than treat it
-    /// as never ending. To opt in, create one [`super::JobInvocationOwner`] for
-    /// each handler invocation, return its observation here, and end or drop
-    /// the owner when that invocation exits on every path, including task abort,
-    /// before persisting the handler's outcome:
+    /// Observation of this invocation's exit when runtime-owned (default `None`).
+    /// Implementors using [`super::JobInvocationOwner`] must settle it before persisting
+    /// outcomes; callers invoking [`crate::jobs::JobInvocationOwner::end`] must assert empty
+    /// [`crate::jobs::JobInvocationHookPanics`].
     ///
     /// ```
     /// use runledger_core::jobs::{
@@ -148,37 +135,19 @@ pub trait JobExecutionServices: Send + Sync {
     ///     }
     /// }
     /// ```
-    ///
-    /// A test that drives a handler through such services ends the invocation
-    /// itself once the handler returns: [`crate::jobs::JobInvocationOwner::end`]
-    /// returns [`crate::jobs::JobInvocationHookPanics`], which is `#[must_use]`,
-    /// so assert that it is
-    /// empty rather than dropping it.
     fn invocation(&self) -> Option<JobInvocation> {
         None
     }
 
-    /// Retain a callback interruption that the handler contained.
-    ///
-    /// The default discards it: the runtime keeps no callback-interruption
-    /// history. A runtime that decides dependency cleanup from such history
-    /// must retain each report exactly as it retains an interruption of the
-    /// handler itself, before it persists the handler's outcome. The handler
-    /// calls this synchronously, possibly from inside a poll, so an
-    /// implementation must return promptly and must not panic: a short
-    /// critical section is fine, but waiting on other work or I/O is not.
+    /// Record a callback interruption contained by the handler (default discards it).
+    /// Runtimes tracking this must retain it before outcome persistence; implementations may
+    /// be called inside a poll, so they must return promptly without panicking, I/O, or waiting.
     fn record_contained_interruption(&self, _interruption: JobCallbackInterruption) {}
 }
 
-/// Borrowed services for the current handler invocation.
-///
-/// The checkpoint is the resume snapshot captured before handler execution.
-/// Successful writes become visible to subsequent runs and dead-letter hooks;
-/// they do not mutate this snapshot. The borrow prevents carrying this handle
-/// into a detached task beyond the runtime-owned execution.
-///
-/// The runtime still enforces timeout and lease loss. These services cannot
-/// cancel external effects already issued by a handler.
+/// Borrowed runtime services for the current handler invocation.
+/// Progress writes never mutate the pre-run checkpoint snapshot and cannot cancel prior
+/// external effects; the runtime still enforces timeouts and lease loss.
 ///
 /// ```compile_fail,E0521
 /// fn escape(execution: runledger_core::jobs::JobExecution<'_>) {
@@ -204,12 +173,9 @@ impl<'a> JobExecution<'a> {
         self.context
     }
 
-    /// The authoritative monotonic handler deadline, including time spent
-    /// awaiting progress writes. Completion persistence occurs after execution.
-    /// The Runledger worker accepts a handler result only when observed strictly
-    /// before this instant. At or after it, timeout takes precedence over success
-    /// and continuation, even when the handler and timer become ready together.
-    /// Committed checkpoints and external effects are not undone by timeout.
+    /// Authoritative monotonic handler deadline, including time awaiting progress writes.
+    /// Results observed at or after this instant time out; committed checkpoints and external
+    /// effects are not undone.
     #[must_use]
     pub fn deadline(&self) -> Instant {
         self.services.deadline()
@@ -227,47 +193,17 @@ impl<'a> JobExecution<'a> {
         self.remaining_budget().saturating_sub(reserve)
     }
 
-    /// Observation of this invocation's exit, or `None` when the services make
-    /// no exit claim (the trait default). The Runledger worker always returns
-    /// one. It ends when the invocation exits for any reason, including runtime
-    /// abandonment, and not when shutdown merely stops new claims. It is owned
-    /// and cloneable, unlike this borrowed handle, but cannot end the invocation.
+    /// Owned, cloneable exit observation for this invocation, or `None` if unowned.
+    /// Ends when the invocation exits for any reason (not merely when shutdown stops new claims),
+    /// and cannot itself end the invocation.
     #[must_use]
     pub fn invocation(&self) -> Option<JobInvocation> {
         self.services.invocation()
     }
 
-    /// Report that this handler contained an interruption of a callback
-    /// future it drove, instead of letting it end the invocation.
-    ///
-    /// The Runledger worker records each report as an interruption of the job
-    /// handler, exactly as it records a handler panic or timeout, before it
-    /// persists the handler's outcome. The report never changes that outcome.
-    /// Under a supervisor it stays in that supervisor's own shutdown evidence
-    /// and disqualifies conservative dependency cleanup when that supervisor's
-    /// stop is classified, because the destroyed callback may have left
-    /// detached tasks using shared dependencies. A Batter process that
-    /// registered the supervisor therefore skips its dependency cleanup. Other
-    /// supervisors' classifications are unaffected, and the standalone worker
-    /// loop keeps no such history: it discards reports, as it discards handler
-    /// panics and timeouts. Reporting only removes cleanup authority and never
-    /// grants it, so an unnecessary report costs cleanup, not safety.
-    ///
-    /// Reports cover the callback futures a handler adapter drives on the
-    /// application's behalf, such as the phases of a phased-job adapter, and
-    /// that adapter makes them. An interruption the application contains inside
-    /// its own callback, such as an operation, retry attempt or timeout that
-    /// destroys a sub-future and lets the callback return, is part of that
-    /// callback's returned result: it is reported only if the application calls
-    /// this itself.
-    ///
-    /// Report each interrupted callback once, using the first cause that
-    /// interrupted it. If a timeout or cancellation ends a pending callback
-    /// and destroying its future also panics, report the timeout or cancellation.
-    /// If the callback returned `Ok` or `Err`, even late, report
-    /// [`JobCallbackInterruption::Panicked`] only if destroying its future panics.
-    /// This rule applies regardless of the handler's own return value. The
-    /// borrow ends with the invocation, so every report precedes persistence.
+    /// Records a contained callback interruption without altering the job outcome.
+    /// Disqualifies supervisor dependency cleanup. Report each callback once using its first
+    /// cause, or [`JobCallbackInterruption::Panicked`] if dropping a returned callback panics.
     ///
     /// ```
     /// use runledger_core::jobs::{
@@ -317,12 +253,9 @@ impl<'a> JobExecution<'a> {
             .transpose()
     }
 
-    /// Awaits an atomic, lease-fenced commit of ordinary progress and checkpoint.
-    ///
-    /// Ok means the transaction committed. An error or cancellation does not
-    /// prove a write was absent: the connection can fail after the server commits.
-    /// Omitted fields retain existing values; a JSON null checkpoint is a value.
-    /// The application must make replay of external effects safe independently.
+    /// Awaits an atomic, lease-fenced commit of progress and checkpoint.
+    /// Omitted fields retain prior values; JSON null stores a null checkpoint. An error or
+    /// cancellation does not prove the write was rolled back.
     pub async fn persist_progress(
         &self,
         update: JobExecutionUpdate<'_>,

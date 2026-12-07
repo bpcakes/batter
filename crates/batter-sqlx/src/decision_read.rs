@@ -21,104 +21,10 @@ use prepared::{Execute, FetchAll, FetchOne, FetchOptional, Mode, Prepared, WireF
 use sqlx::postgres::PgQueryResult;
 use std::{fmt, sync::Mutex, time::Duration};
 
-/// The canonical read for a last decision before an irreversible external
-/// effect: exactly one prepared SQL command on a connection that is retired for
-/// every outcome, with nothing awaited after its result.
-///
-/// [`Self::within`] validates a positive decision allowance on a
-/// [`PgProfiledPool`] and starts that allowance on the first poll of the
-/// consuming decision future, clamped to the parent's deadline. Each consuming
-/// method accepts one [`PgDecisionQuery`], whose parameter bindings are sealed
-/// to built-in PostgreSQL OID types ([`PgDecisionBind`]).
-///
-/// The read enforces:
-///
-/// - **One command.** [`PgDecisionQuery`] owns its SQL text and encoded
-///   parameters privately without implementing [`sqlx::Execute`], so callers
-///   cannot strip its bind arguments to select SQLx's multi-command simple
-///   query protocol. The read hands the statement to `PgConnection` through the
-///   extended protocol (`Parse`, `Bind`, `Execute`), whose `Parse` admits one
-///   command (PostgreSQL refuses more with SQLSTATE `42601` before running any).
-///   It accepts a result only after `CommandComplete` and `ReadyForQuery`: a
-///   text with no command receives `EmptyQueryResponse` and fails closed with
-///   [`PgDecisionError::NoCommand`]. With a disabled SQLx statement cache on
-///   the acquired connection, the read fails closed with
-///   [`PgDecisionError::StatementCacheDisabled`] before sending the decision.
-///   It always prepares a named statement on the decision connection itself so
-///   described column metadata always matches that physical session.
-/// - **OID-bound parameters.** [`PgDecisionBind`] admits only built-in
-///   PostgreSQL scalar and one-dimensional array types with static OIDs, so
-///   parameter preparation never issues by-name `pg_type` catalog queries
-///   before `Parse` or between `Parse` and `Bind`. If the SQL query's described
-///   result or parameter OIDs reference custom schema types not yet cached on
-///   the connection, SQLx resolves those OIDs between `Parse` and `Bind`; the
-///   named statement survives that lookup.
-/// - **Strict single-row cardinality.** [`Self::fetch_one`] and
-///   [`Self::fetch_optional`] drain the complete response before decoding and
-///   fail closed with [`PgDecisionError::MultipleRows`] (without invoking any
-///   row decoder) when a completed command yields more than one row.
-/// - **A known start state on a session-affine endpoint.** As [`PgProfiledPool`]
-///   requires, the deployment must keep the SQLx connection on one PostgreSQL
-///   backend across profile verification and the decision. Every checkout has
-///   passed the profiled pool's reset and verification hooks; a plain
-///   [`sqlx::PgPool`] is rejected at compile time.
-/// - **First-poll budget and precedence.** [`Self::within`] validates `maximum`
-///   eagerly, while the child deadline (`first_poll + maximum`, clamped to the
-///   parent's deadline) starts when the consuming decision future is first
-///   polled, so constructing the read ahead of transport setup does not burn
-///   its allowance while unpolled. Acquisition and statement execution check
-///   cancellation and the exact clock before every poll. An interruption
-///   present when a poll begins wins over an unread reply and reports
-///   [`PgDecisionError::Interrupted`] with its [`PgDecisionStage`]; a result
-///   observed by a poll that began in time is returned with the connection
-///   already retired in that same poll.
-///
-/// What rests on the caller, on PostgreSQL and on SQLx:
-///
-/// - **Row decoding in custom mappers.** [`PgDecisionQuery::scalar`] checks
-///   single-column arity and SQL type compatibility (including `NULL`), and
-///   [`PgDecisionQuery::column`] checks column-name uniqueness and SQL type
-///   compatibility via [`try_get_unique`]. Inside custom [`PgDecisionQuery::try_map`]
-///   or [`PgDecisionQuery::map`] closures, prefer [`try_get_unique`] over
-///   positional indexing or `try_get_unchecked`.
-/// - **The command's own transaction and visibility semantics.** An ordinary
-///   query or DML statement runs in its own implicit transaction, which closes
-///   at `Sync`. Passing `BEGIN`, `START TRANSACTION`, `CALL`, or `DO` that
-///   alters transaction state is application misuse. Under `READ COMMITTED`,
-///   `UPDATE`, `DELETE`, or `SELECT … FOR UPDATE` can wait for a concurrent
-///   writer and recheck its target row while non-target rows come from the
-///   statement snapshot; use [`crate::PgReadOnlySnapshot`] for multi-query
-///   read-only inspection.
-/// - **No lock or state freeze after `Sync`.** Row locks taken by the statement
-///   (including `SELECT … FOR UPDATE`) end when its implicit transaction closes
-///   at `Sync` (while session-level locks belong to the backend until released
-///   or disconnected, which a session pooler can retain past local retirement).
-///   Another transaction can modify the observed state as soon as the statement
-///   ends, even when no `.await` sits between the decision read and the
-///   outbound send. When exclusive claim ownership across the external call is
-///   required, atomically transition state in the decision command itself (see
-///   [`Self::execute`]) instead of treating a `SELECT` observation as a claim.
-/// - **SQLx 0.9.1's protocol and local retirement.** `batter-sqlx` pins
-///   `sqlx = "=0.9.1"`. Because the read runs outside an explicit transaction,
-///   SQLx 0.9.1 automatically invalidates the statement and reprepares/resends
-///   once if the first backend response to the `Bind`/`Execute` batch is a
-///   `Bind`-phase `ErrorResponse` with SQLSTATE `0A000` from
-///   `RevalidateCachedQuery` or SQLSTATE `26000` (before `BindComplete`, so
-///   before PostgreSQL starts `Execute`). A second consecutive stale-plan
-///   `Bind` failure, or any `0A000`/`26000` error raised during `Execute`
-///   after `BindComplete`, is returned without resending. Batter cannot
-///   disable that upstream `Bind`-phase retry.
-///   Retirement detaches and drops the local socket without `Terminate`; it
-///   neither cancels an in-flight server statement nor authorizes replay. For
-///   reusable hot read paths, use [`crate::PgQueryHandle`].
-///
-/// Migration: Pass a [`PgDecisionQuery`] instead of a raw SQLx query;
-/// `PgDecisionQuery` owns its encoded parameters directly (replacing the former
-/// `PgNativeQuery::take_bound_arguments` step, while explicit argument
-/// extraction from a concrete native query uses
-/// `sqlx::Execute::take_arguments(&mut query)`). `within` now starts `maximum`
-/// on first poll rather than at construction, and `fetch_one` / `fetch_optional`
-/// return [`PgDecisionError::MultipleRows`] when more than one row is returned.
+/// Single-command, single-use decision read on a [`PgProfiledPool`] whose connection retires on
+/// every outcome. Accepts an OID-bound [`PgDecisionQuery`], enforces single-row cardinality,
+/// and fails closed on empty queries, multi-command SQL, or disabled statement caches.
+/// Implicit transaction locks end at `Sync`; retirement drops the socket without server cancel.
 ///
 /// ```no_run
 /// use batter_core::operation::OperationContext;
@@ -144,9 +50,6 @@ use std::{fmt, sync::Mutex, time::Duration};
 /// # Ok(()) }
 /// ```
 ///
-/// A plain pool, whose returned sessions may still hold a transaction, is not
-/// accepted:
-///
 /// ```compile_fail,E0308
 /// fn plain(pool: &sqlx::PgPool, context: &batter_core::operation::OperationContext) {
 ///     let _ = batter_sqlx::PgDecisionRead::within(
@@ -155,8 +58,6 @@ use std::{fmt, sync::Mutex, time::Duration};
 /// }
 /// ```
 ///
-/// The read takes a [`PgDecisionQuery`], never a closure over a session:
-///
 /// ```compile_fail,E0308
 /// async fn closure(decision: batter_sqlx::PgDecisionRead<'_>) {
 ///     let _ = decision
@@ -164,8 +65,6 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///         .await;
 /// }
 /// ```
-///
-/// nor a session handle:
 ///
 /// ```compile_fail,E0308
 /// async fn session(
@@ -176,15 +75,11 @@ use std::{fmt, sync::Mutex, time::Duration};
 /// }
 /// ```
 ///
-/// and it offers no executor for further SQL:
-///
 /// ```compile_fail,E0599
 /// fn executor(decision: &mut batter_sqlx::PgDecisionRead<'_>) {
 ///     let _ = decision.executor();
 /// }
 /// ```
-///
-/// Each fetch method consumes the read, so a second statement cannot follow:
 ///
 /// ```compile_fail,E0382
 /// async fn twice(decision: batter_sqlx::PgDecisionRead<'_>) {
@@ -196,8 +91,6 @@ use std::{fmt, sync::Mutex, time::Duration};
 ///         .await;
 /// }
 /// ```
-///
-/// and the read cannot be copied to send one:
 ///
 /// ```compile_fail,E0599
 /// fn copy(decision: batter_sqlx::PgDecisionRead<'_>) {
@@ -213,17 +106,8 @@ pub struct PgDecisionRead<'pool> {
 }
 
 impl<'pool> PgDecisionRead<'pool> {
-    /// Select a profiled pool and validate a positive budget for one decision.
-    ///
-    /// A zero `maximum`, or one longer than a year, is rejected immediately
-    /// with [`ConfigurationError`]. Construction and an unpolled fetch acquire
-    /// nothing; the child deadline (`first_poll + maximum`, clamped to
-    /// `parent.deadline()`) begins when the consuming fetch or execute future
-    /// is first polled and is then fixed across acquisition and statement
-    /// execution.
-    ///
-    /// Migration: `maximum` now starts on the first poll of the consuming
-    /// decision future rather than eagerly when `within` is called.
+    /// Bind a `PgProfiledPool` and validate a positive budget (`<= 1 year`) starting on the
+    /// consuming future's first poll. Rejects invalid budgets with [`ConfigurationError`].
     pub fn within(
         database: &'pool PgProfiledPool,
         parent: &OperationContext,
@@ -239,16 +123,8 @@ impl<'pool> PgDecisionRead<'pool> {
         })
     }
 
-    /// Return the single decoded row after the full response succeeds.
-    ///
-    /// Zero rows yield [`PgDecisionError::Statement`] carrying SQLx's
-    /// `RowNotFound`. More than one row fails closed with
-    /// [`PgDecisionError::MultipleRows`] without running the row decoder.
-    ///
-    /// Migration: For a final decision, replace `query.fetch_one_on(connection)`,
-    /// `query.fetch_one_with(executor)`, or a `PgNativeQuery` argument with
-    /// `decision.fetch_one(query)` taking a [`PgDecisionQuery`], and handle
-    /// [`PgDecisionError::MultipleRows`] when a query is not unique.
+    /// Return the single decoded row. Yields [`PgDecisionError::Statement`] (`RowNotFound`) for
+    /// zero rows and fails closed with [`PgDecisionError::MultipleRows`] for more than one.
     pub async fn fetch_one<D: PgDecisionDecode>(
         self,
         query: PgDecisionQuery<D>,
@@ -257,14 +133,8 @@ impl<'pool> PgDecisionRead<'pool> {
         read.await
     }
 
-    /// Return the single decoded row after the full response succeeds, or
-    /// `None` for zero rows. More than one row fails closed with
-    /// [`PgDecisionError::MultipleRows`] without running the row decoder.
-    ///
-    /// Migration: For a final decision, replace `query.fetch_optional_on(connection)`,
-    /// `query.fetch_optional_with(executor)`, or a `PgNativeQuery` argument with
-    /// `decision.fetch_optional(query)` taking a [`PgDecisionQuery`], and handle
-    /// [`PgDecisionError::MultipleRows`] when a query can match >1 row.
+    /// Return the single decoded row or `None` for zero rows; fails closed with
+    /// [`PgDecisionError::MultipleRows`] when more than one row is returned.
     pub async fn fetch_optional<D: PgDecisionDecode>(
         self,
         query: PgDecisionQuery<D>,
@@ -273,14 +143,8 @@ impl<'pool> PgDecisionRead<'pool> {
         read.await
     }
 
-    /// Buffer all raw rows through successful completion of the response,
-    /// retire the connection, and decode them in order. A database or transport
-    /// error drops the buffer before any decoder runs. Bound the result set in
-    /// SQL to limit memory.
-    ///
-    /// Migration: For a final decision, replace `query.fetch_all_on(connection)`,
-    /// `query.fetch_all_with(executor)`, or a `PgNativeQuery` argument with
-    /// `decision.fetch_all(query)` taking a [`PgDecisionQuery`].
+    /// Buffer all raw rows until the statement completes, retire the connection, and decode them
+    /// in order; bound the SQL result set, as errors discard the buffer before decoding.
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,
@@ -307,18 +171,8 @@ impl<'pool> PgDecisionRead<'pool> {
         read.await
     }
 
-    /// Execute an unmapped statement and return affected-row information after
-    /// `CommandComplete` and `ReadyForQuery`.
-    ///
-    /// A conditional write decided by its row count commits in its own implicit
-    /// transaction; after an interruption at [`PgDecisionStage::Statement`] it
-    /// may have committed. Queries carrying a row decoder (`scalar`, `column`,
-    /// `map`, `try_map`) are rejected at compile time instead of discarding
-    /// their decoder.
-    ///
-    /// Migration: For a final decision, replace `query.execute_on(connection)`,
-    /// `query.execute_with(executor)`, or a `PgNativeQuery` argument with
-    /// `decision.execute(query)` taking an unmapped [`PgDecisionQuery::new`].
+    /// Execute an unmapped [`PgDecisionQuery::new`] statement and return affected-row counts.
+    /// Interruption at [`PgDecisionStage::Statement`] may have committed an implicit write.
     ///
     /// ```no_run
     /// # async fn example(database: &batter_sqlx::PgProfiledPool,

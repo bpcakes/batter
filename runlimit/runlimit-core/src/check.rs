@@ -2,11 +2,8 @@ use thiserror::Error;
 
 use crate::{Capacity, CounterKey, FixedWindowPolicy, PolicySubject, RateLimitPolicy, SubjectKey};
 
-/// One proposed quota charge against a policy and opaque subject.
-///
-/// A newly constructed check has cost 1. Custom costs are validated against
-/// the referenced policy so a backend never receives a zero-cost or
-/// intrinsically impossible check.
+/// A proposed quota charge (cost 1 by default) against a policy and opaque subject,
+/// validated to be nonzero and within the policy capacity.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Check<'a, P: RateLimitPolicy + ?Sized = FixedWindowPolicy> {
     policy: &'a P,
@@ -23,12 +20,8 @@ impl<P: RateLimitPolicy + ?Sized> Clone for Check<'_, P> {
 }
 
 impl<'a, P: RateLimitPolicy + ?Sized> Check<'a, P> {
-    /// Constructs a check with the default cost of 1.
-    ///
-    /// The [`PolicySubject`] already carries the exact policy used for subject
-    /// derivation, so this constructor has no independent policy argument that
-    /// could accidentally disagree with it. A caller can leave this safe path
-    /// only through an explicitly unbound [`SubjectKey`].
+    /// Constructs a cost-1 check bound to the policy carried by `subject` (a
+    /// [`PolicySubject`]).
     pub const fn new(subject: PolicySubject<'a, P>) -> Self {
         let (policy, subject) = subject.into_parts();
         Self {
@@ -38,11 +31,11 @@ impl<'a, P: RateLimitPolicy + ?Sized> Check<'a, P> {
         }
     }
 
-    /// Returns this check with a validated custom cost.
+    /// Returns this check with `cost`, failing if `cost` is zero or exceeds policy capacity.
     ///
     /// # Errors
     ///
-    /// Returns an error when `cost` is zero or exceeds the policy capacity.
+    /// Returns an error if `cost` is zero or exceeds policy capacity.
     pub fn with_cost(mut self, cost: u64) -> Result<Self, CheckError> {
         validate_cost(self.policy, cost)?;
         self.cost = cost;
@@ -54,12 +47,8 @@ impl<'a, P: RateLimitPolicy + ?Sized> Check<'a, P> {
         self.policy
     }
 
-    /// Returns an unbound copy of the opaque subject key evaluated by this
-    /// check.
-    ///
-    /// This accessor exists for backend and adapter integration. Binding the
-    /// returned key to another policy is an explicit escape from the
-    /// derivation-to-check guarantee described by [`Check::new`].
+    /// Returns an unbound copy of the opaque subject key for backend/adapter integration
+    /// (escapes [`Check::new`]'s policy binding if bound elsewhere).
     pub const fn subject(&self) -> SubjectKey {
         self.subject
     }
@@ -74,11 +63,8 @@ impl<'a, P: RateLimitPolicy + ?Sized> Check<'a, P> {
         self.cost
     }
 
-    /// Returns the cost as a signed 64-bit integer, exactly.
-    ///
-    /// A check's cost never exceeds its policy's capacity, which is at most
-    /// [`MAX_LIMIT`](crate::MAX_LIMIT), `i64::MAX`, so a backend can store it
-    /// in a signed 64-bit column without a fallible conversion.
+    /// Returns the cost as an exact `i64` (valid because policy capacity is at most
+    /// [`MAX_LIMIT`](crate::MAX_LIMIT), i.e., `i64::MAX`).
     ///
     /// ```
     /// # use std::time::Duration;

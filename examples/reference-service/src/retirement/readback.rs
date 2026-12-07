@@ -6,11 +6,8 @@ use batter::{
 };
 use sqlx::{postgres::PgConnectOptions, types::Uuid};
 
-/// Prepare a separate read-only observation of one global legacy control job.
-/// Await retirement first and retain its complete report while awaiting this
-/// command. Readback never changes that primary outcome or authorizes replay.
-/// Missing rows return `None`; cancellation retains the already-published primary
-/// report and leaves this observation incomplete.
+/// Prepare a read-only observation of one global legacy control job, returning `None` if
+/// missing. Await retirement and retain its complete report first; readback never alters it.
 ///
 /// ```no_run
 /// # async fn example(options: sqlx::postgres::PgConnectOptions,

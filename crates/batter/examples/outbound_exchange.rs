@@ -1,8 +1,4 @@
-//! One provider mutation through the protected outbound exchange, and one
-//! attempt whose connection the operating system refuses. Both stay on
-//! loopback: a local fixture stands in for the provider and answers one
-//! request, and the second client targets the reserved client-side port of an
-//! established loopback connection.
+//! Loopback example demonstrating protected outbound HTTP exchange and connection refusal.
 
 use batter::{
     BoxError,

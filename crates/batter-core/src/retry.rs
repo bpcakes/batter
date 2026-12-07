@@ -1,10 +1,6 @@
 //! Explicit replay policy and budget-aware exponential backoff.
-//!
-//! There is no automatic retry for timeouts, cancellation, or panics. There is
-//! no default assertion that a side effect is replay-safe. Use [`execute`] for
-//! deterministic backoff or [`execute_with_jitter`] with a per-execution
-//! sampler. The options entrypoint can additionally cap each attempt without
-//! extending the original total context.
+//! Does not auto-retry timeouts, cancellation, or panics, or assume replay safety.
+//! Use [`execute`] for deterministic backoff or [`execute_with_jitter`] for jitter.
 
 use crate::{
     ConfigurationError,
@@ -83,15 +79,8 @@ impl RetryPolicy {
     }
 }
 
-/// Optional policies for the extensible retry execution boundary.
-///
-/// The default has no per-attempt cap and does not alter the total context.
-/// Configure an attempt maximum before calling [`execute_with_options`]. Use
-/// [`RetryOptions::with_jitter`] when that execution also needs equal jitter.
-///
-/// Options are consumed by one execution and intentionally are not clonable.
-/// Construct a fresh value, with an independently seeded sampler, for every
-/// concurrent execution so cloning sampler state cannot synchronize retries.
+/// Non-clonable per-execution retry options for [`execute_with_options`].
+/// Configure an attempt cap or equal jitter ([`RetryOptions::with_jitter`]) per call.
 ///
 /// ```
 /// use batter_core::retry::RetryOptions;
@@ -129,12 +118,8 @@ impl RetryOptions {
 }
 
 impl<S> RetryOptions<S> {
-    /// Cap every started attempt without renewing the total context.
-    ///
-    /// The maximum must be positive, no greater than 365 days, and
-    /// representable by the runtime clock. The actual attempt deadline is the
-    /// earlier of this maximum from the attempt's start and the deadline of the
-    /// context passed to execution.
+    /// Cap each attempt (`0 < maximum <= 365 days`) without extending the total context.
+    /// Effective deadline is the earlier of this cap and the execution context deadline.
     pub fn with_attempt_maximum(mut self, maximum: Duration) -> Result<Self, ConfigurationError> {
         self.attempt_maximum = Some(validation::positive(maximum, "retry attempt maximum")?);
         Ok(self)
@@ -145,12 +130,8 @@ impl<S> RetryOptions<S> {
         self.attempt_maximum
     }
 
-    /// Add equal jitter from an explicitly supplied per-execution sample stream.
-    ///
-    /// Sampling follows [`execute_with_jitter`]: it happens once after replay
-    /// and classification authorize another attempt, before applying any
-    /// provider delay floor. The sampler must not block. Construct and seed it
-    /// independently for each execution; do not copy another execution's state.
+    /// Enable equal jitter per [`execute_with_jitter`] using a non-blocking sampler.
+    /// Construct and seed `sample` independently for each execution.
     pub fn with_jitter<T>(self, sample: T) -> RetryOptions<T>
     where
         T: FnMut() -> u64,
@@ -212,12 +193,8 @@ pub enum RetryError<E> {
     },
 }
 
-/// Failure from the extensible retry execution boundary.
-///
-/// Unlike [`RetryError`], this type can report a per-attempt deadline without
-/// changing the legacy interruption behavior. The enum is non-exhaustive so
-/// additional opt-in policies can add typed terminal outcomes without breaking
-/// consumers.
+/// Non-exhaustive failure from `execute_with_options`, supporting per-attempt deadlines
+/// unlike [`RetryError`].
 ///
 /// ```
 /// use batter_core::retry::RetryExecutionError;
@@ -270,11 +247,8 @@ pub enum RetryExecutionError<E> {
         #[source]
         last_error: Option<E>,
     },
-    /// A configured per-attempt deadline expired while it was the tighter cap.
-    ///
-    /// This compares absolute deadlines. Runtime scheduling can delay
-    /// observation until the original total deadline has also elapsed, so this
-    /// outcome does not promise that total budget remains when it is returned.
+    /// A per-attempt deadline expired while tighter than the total deadline.
+    /// Scheduling delays mean the total deadline may also have elapsed upon return.
     #[error("retry attempt deadline exceeded after {attempts} attempt(s)")]
     AttemptDeadlineExceeded {
         /// Number of factories started; may be zero if the cap expires before
@@ -321,26 +295,14 @@ impl<E> RetryExecutionError<E> {
 pub struct Attempt {
     /// One-based attempt number.
     pub number: u32,
-    /// Cannot extend the original deadline. Cancelled when this attempt ends.
-    /// The callback observes cancellation here; it cannot request cancellation
-    /// through this context. A controller must retain owner authority separately.
+    /// Read-only attempt context bounded by the original deadline and cancelled on attempt end.
+    /// Callbacks observe cancellation here; retain owner authority separately to cancel.
     pub context: OperationContext,
 }
 
-/// Execute a factory with explicit replay authorization and error classification.
-///
-/// Each attempt gets a fresh future. There is one total deadline, including
-/// backoff. Provider delay is never shortened. A timeout or cancellation stops
-/// the entire sequence. Cancellation observed in the input lineage or current
-/// [`Attempt`] scope before result reconciliation returns
-/// [`RetryError::Interrupted`], even when the factory returned `Ok` in the same
-/// poll. The callback must not block or create detached work. Choose ONE retry
-/// owner across service/client/job layers.
-///
-/// A dedicated child owner lets a controller stop this sequence without
-/// cancelling its caller or sibling operations. The `Attempt` argument supplies
-/// only an observation and execution context; the closure explicitly retains
-/// the child owner:
+/// Execute `factory` with explicit replay authorization and one total `context` deadline.
+/// Callbacks must not block or detach work; backoff and provider delays count toward budget.
+/// Cancellation in `context` or [`Attempt`] returns [`RetryError::Interrupted`] over `Ok`.
 ///
 /// ```
 /// use batter_core::{
@@ -397,29 +359,10 @@ where
     .map_err(RetryExecutionError::into_legacy)
 }
 
-/// Execute with opt-in policies and one total retry context.
-///
-/// A configured attempt maximum is measured freshly immediately before every
-/// factory. It is capped by the deadline of `context`, including when `context`
-/// is already a shortened work phase. Expiration of the tighter attempt cap is
-/// terminal and returns [`RetryExecutionError::AttemptDeadlineExceeded`]; it is
-/// not classified or retried. Cancellation observed in the input lineage or
-/// current [`Attempt`] scope and expiration of the original total deadline
-/// remain distinct [`RetryExecutionError::Interrupted`] outcomes. A caller that
-/// must stop the sequence retains ownership of the input context or its parent.
-///
-/// Attempt interruption drops the owned future and cancels its child scope. It
-/// does not establish a remote effect's outcome or join detached work.
-/// Factory construction must not block, and a non-yielding future poll cannot
-/// be preempted. If either overruns a deadline, its late result can be accepted
-/// when the completion branch becomes ready before the timer branch is observed;
-/// this is not a hard wall-clock cap. Cancellation of the current
-/// [`Attempt::context`] is reconciled before a returned result is classified.
-/// Attempt-versus-total classification compares their absolute deadlines; a
-/// stalled runtime can observe the earlier cap only after total time has also
-/// elapsed, so callers must check `context` before starting follow-up work.
-/// Backoff is deterministic unless `options` was configured with
-/// [`RetryOptions::with_jitter`].
+/// Execute with opt-in `RetryOptions` under one total `context` deadline.
+/// Tighter per-attempt cap expiry returns [`RetryExecutionError::AttemptDeadlineExceeded`];
+/// cancellation or total expiry returns [`RetryExecutionError::Interrupted`].
+/// Non-yielding futures are not preempted; check `context` before follow-up work.
 pub async fn execute_with_options<T, E, F, Fut, C, S>(
     context: &OperationContext,
     operation: &'static str,
@@ -451,24 +394,9 @@ where
     .await
 }
 
-/// Execute with equal jitter from an explicitly supplied random sample stream.
-///
-/// Each candidate retry samples once. Its exponential backoff is varied in
-/// `[max(1 ns, backoff / 2), backoff]`, so the delay remains positive and never
-/// exceeds the policy cap. A provider's RetryAfter is applied afterward as a
-/// lower bound and can exceed the policy cap. All waits use the original total
-/// context, including a shortened work context with a finalization reserve.
-///
-/// Supply uniformly distributed `u64` values from an independently seeded
-/// generator for each production execution; reusing a fixed seed across a
-/// fleet recreates synchronized retries. Tests can inject reproducible streams
-/// or endpoint samples. The sampler must not block; it is invoked only after
-/// replay and classification authorize another attempt. This function does not
-/// install a global RNG, alter replay policy, or retry interrupted attempts. As
-/// with [`execute`], cancellation observed in the input lineage or current
-/// [`Attempt`] scope before result reconciliation returns
-/// [`RetryError::Interrupted`], even when the factory returned `Ok` in the same
-/// poll.
+/// Execute like [`execute`] with equal jitter in `[max(1 ns, backoff / 2), backoff]`.
+/// `sample` must be non-blocking and independently seeded per execution; `RetryAfter` acts as
+/// a post-jitter floor. Cancellation returns [`RetryError::Interrupted`] even on `Ok`.
 pub async fn execute_with_jitter<T, E, F, Fut, C, S>(
     context: &OperationContext,
     operation: &'static str,

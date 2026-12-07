@@ -18,26 +18,14 @@ const ATTEMPT_SUBJECT_PREFIX: &[u8] = b"attempt/v1\0";
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// An opaque, fixed-width subject identifier used by storage backends.
-///
-/// The inner digest is intentionally omitted from [`Debug`] output. Derive
-/// keys with [`KeyHasher::hash_for`]; [`SubjectKey::from_digest`] exists only
-/// for input that is already a cryptographically opaque 32-byte digest.
-///
-/// This type deliberately does not implement Serde traits, even when the
-/// crate's `serde` feature is enabled, to avoid accidental key disclosure.
+/// Opaque 32-byte subject identifier for storage backends; omitted from [`Debug`] and Serde.
+/// Derive with [`KeyHasher::hash_for`], or use [`SubjectKey::from_digest`] for opaque digests.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SubjectKey([u8; 32]);
 
 impl SubjectKey {
-    /// Constructs a key from an already-opaque 32-byte digest.
-    ///
-    /// This constructor does not hash, namespace, or otherwise transform the
-    /// input, so it bypasses the per-policy domain separation that
-    /// [`KeyHasher::hash_for`] provides. Never pass raw or padded application
-    /// identities: the bytes enter storage, comparison, and shard selection
-    /// exactly as given. It is intended for tests and for applications that
-    /// already derive an opaque, secret-keyed digest of their own.
+    /// Wraps an already-opaque 32-byte digest without hashing or per-policy domain separation.
+    /// Never pass raw application identities; prefer [`KeyHasher::hash_for`] in production.
     pub const fn from_digest(digest: [u8; 32]) -> Self {
         Self(digest)
     }
@@ -52,11 +40,8 @@ impl SubjectKey {
         self.0
     }
 
-    /// Binds this already-opaque digest to the policy that will evaluate it.
-    ///
-    /// Prefer [`KeyHasher::hash_for`] when Runlimit derives the digest. This
-    /// method is the explicit boundary for tests and applications that already
-    /// own a cryptographically opaque, secret-keyed digest.
+    /// Binds an already-opaque digest to `policy`.
+    /// Prefer [`KeyHasher::hash_for`] when Runlimit derives the digest.
     pub const fn bind<P: RateLimitPolicy + ?Sized>(self, policy: &P) -> PolicySubject<'_, P> {
         PolicySubject {
             policy,
@@ -71,14 +56,8 @@ impl fmt::Debug for SubjectKey {
     }
 }
 
-/// An opaque subject key bound to the exact policy that names its namespace.
-///
-/// This value is the only input accepted by [`crate::Check::new`]. Its fields
-/// are private so the normal construction path cannot replace the policy after
-/// deriving a key. [`KeyHasher::hash_for`] creates it from a normalized
-/// subject. [`PolicySubject::into_unbound_subject_key`] explicitly leaves that
-/// path, while [`SubjectKey::bind`] is the corresponding explicit binding
-/// operation for an already-opaque digest.
+/// Opaque subject key bound to its policy namespace, accepted by [`crate::Check::new`].
+/// Created via [`KeyHasher::hash_for`] or [`SubjectKey::bind`].
 pub struct PolicySubject<'a, P: RateLimitPolicy + ?Sized = FixedWindowPolicy> {
     policy: &'a P,
     subject: SubjectKey,
@@ -104,13 +83,8 @@ impl<P: RateLimitPolicy + ?Sized> fmt::Debug for PolicySubject<'_, P> {
 }
 
 impl<'a, P: RateLimitPolicy + ?Sized> PolicySubject<'a, P> {
-    /// Returns the opaque key without its policy binding.
-    ///
-    /// This is an escape hatch for adapter boundaries that own policy
-    /// selection separately and will immediately bind the returned key to
-    /// that policy. Normal application code should pass this value directly
-    /// to [`crate::Check::new`]; unbinding it makes an explicit later
-    /// [`SubjectKey::bind`] to a different policy possible.
+    /// Unbinds and returns the underlying `SubjectKey` for adapter boundaries.
+    /// Normal callers should pass `PolicySubject` directly to [`crate::Check::new`].
     pub const fn into_unbound_subject_key(self) -> SubjectKey {
         self.subject
     }
@@ -120,24 +94,9 @@ impl<'a, P: RateLimitPolicy + ?Sized> PolicySubject<'a, P> {
     }
 }
 
-/// Derives opaque subject keys using HMAC-SHA-256.
-///
-/// Each derivation is domain-separated by the exact policy and scope
-/// identifiers of the policy it is derived for. The same normalized subject
-/// therefore yields unrelated keys in different policy scopes. There is one
-/// derivation per policy family, and each takes the policy the resulting key
-/// will be used with: [`KeyHasher::hash_for`] for quota policies and
-/// [`KeyHasher::hash_attempt_for`] for attempt policies. Both share one keyed
-/// encoding and differ only in a fixed family prefix.
-///
-/// Applications should keep one stable secret per deployment. Rotating it
-/// deliberately starts new counters because all derived subject keys change.
-///
-/// The raw secret is not retained after construction. Instead, the hasher
-/// caches key-equivalent, precomputed HMAC state. Cloning a hasher copies that
-/// state; each copy zeroizes its SHA-256 state and buffered input when dropped.
-/// Treat a live [`KeyHasher`] as secret material. [`Debug`](fmt::Debug) never
-/// exposes its state.
+/// Derives domain-separated subject keys via HMAC-SHA-256 (per policy and scope).
+/// Keep one stable secret per deployment (rotating resets counters); caches precomputed
+/// HMAC state that zeroizes on drop and is omitted from [`Debug`](fmt::Debug).
 pub struct KeyHasher {
     template: HmacSha256,
 }
@@ -154,15 +113,11 @@ impl KeyHasher {
     /// Minimum accepted secret length in bytes.
     pub const MINIMUM_SECRET_LENGTH: usize = 32;
 
-    /// Constructs a hasher by precomputing zeroizing keyed HMAC state.
-    ///
-    /// The supplied raw secret is borrowed only for construction and is not
-    /// retained by the returned hasher.
+    /// Constructs a hasher from `secret` without retaining the raw secret bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`KeyHasherError::SecretTooShort`] unless the secret contains at
-    /// least 32 bytes.
+    /// Returns [`KeyHasherError::SecretTooShort`] if `secret` is shorter than 32 bytes.
     pub fn new(secret: impl AsRef<[u8]>) -> Result<Self, KeyHasherError> {
         let secret = secret.as_ref();
         if secret.len() < Self::MINIMUM_SECRET_LENGTH {
@@ -180,14 +135,8 @@ impl KeyHasher {
         Ok(Self { template })
     }
 
-    /// Hashes a normalized subject and binds it to its policy namespace.
-    ///
-    /// The returned value retains the exact `policy` reference and can be
-    /// passed directly to [`crate::Check::new`]. There is no separate policy
-    /// argument at check construction, so the normal path cannot accidentally
-    /// pair the derived key with another policy. Deliberately calling
-    /// [`PolicySubject::into_unbound_subject_key`] leaves that safe path and
-    /// permits an explicit later binding.
+    /// Hashes a normalized subject with HMAC-SHA-256 and binds it to `policy`.
+    /// Subject normalization is caller-owned; distinct byte strings yield distinct keys.
     ///
     /// ```compile_fail,E0599
     /// # use std::time::Duration;
@@ -198,9 +147,6 @@ impl KeyHasher {
     /// let subject = hasher.hash_for(&first, b"normalized-subject");
     /// let _ = subject.bind(&second);
     /// ```
-    ///
-    /// Normalization is application-owned: two byte strings are treated as
-    /// distinct subjects even if an application considers them equivalent.
     pub fn hash_for<'a, P: RateLimitPolicy + ?Sized>(
         &self,
         policy: &'a P,
@@ -215,19 +161,8 @@ impl KeyHasher {
         .bind(policy)
     }
 
-    /// Hashes a normalized subject and binds it to an attempt policy.
-    ///
-    /// This is the attempt-policy counterpart of [`KeyHasher::hash_for`]: the
-    /// returned [`AttemptSubject`](crate::attempts::AttemptSubject) retains the
-    /// exact `policy` reference, and attempt admission accepts only that bound
-    /// value. Normalization is application-owned.
-    ///
-    /// The digest input carries a fixed attempt prefix, so for the same
-    /// identifiers and subject an attempt key differs from a quota key. The
-    /// prefix is not a framing guarantee: a quota policy whose id is the
-    /// prefix's text could reproduce an attempt input. Storage keeps the
-    /// families apart regardless, because every stored key sits beside its
-    /// policy fingerprint and attempt fingerprints have their own domain.
+    /// Hashes a normalized subject and binds it to an attempt policy as
+    /// [`AttemptSubject`](crate::attempts::AttemptSubject). Normalization is caller-owned.
     ///
     /// ```
     /// # use std::time::Duration;

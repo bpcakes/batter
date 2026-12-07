@@ -566,98 +566,10 @@ async fn prepare_adoptable_indexes(
     Ok(report)
 }
 
-/// Build, outside any transaction, the pending bundled indexes that an
-/// external migrator applying the canonical SQL can adopt.
-///
-/// Call this before external tooling applies pending Runledger migrations to a
-/// populated database. Each adoptable index is built with
-/// `CREATE INDEX CONCURRENTLY` while the application keeps writing; the
-/// canonical `CREATE INDEX IF NOT EXISTS` statement then finds it and skips the
-/// blocking build. An adoptable index is deferred while any earlier bundled
-/// migration is unapplied, including when its table does not exist yet; on a
-/// populated database apply the migrations through the preceding version and
-/// call this again before the index's own migration. A
-/// pending index whose canonical statement cannot adopt a prebuilt one is only
-/// reported in [`OnlineIndexPreparation::external_build_blocks`] when its name
-/// is absent. A matching existing name returns [`OnlineIndexProblem::ExternalCannotAdopt`],
-/// because canonical SQL would fail instead of adopting it. Foreign or active
-/// names retain their respective refusal. Only
-/// [`crate::migrate_after_idempotency_cutover`] builds it online.
-///
-/// The call holds the SQLx migration advisory lock while building, so no SQLx
-/// migrator or Runledger entry point runs at the same time. It is idempotent:
-/// a valid prebuilt index is kept, an `INVALID` leftover is dropped and
-/// rebuilt, and a foreign index under a declared name is refused with
-/// [`OnlineIndexProblem::DefinitionMismatch`]. An active manual build is
-/// refused with [`OnlineIndexProblem::BuildInProgress`], including when its
-/// hidden progress can only be correlated with a build lock on the same table.
-/// INVALID removal first locks and revalidates the actual object in a short
-/// transaction. It requires an immediate exclusive table lock and never queues
-/// a blocking DROP: a refused attempt rolls back and is retried for up to five
-/// seconds, after which a still-busy table returns native `55P03`. Each
-/// metadata transaction sets 100 ms lock and one-second statement, transaction
-/// (where available) and idle-transaction timeouts. Exceeding the transaction
-/// or idle bound ends the session, releasing its table and migration locks;
-/// the termination is returned with the cleanup failures. An `INVALID` index
-/// removed after inspection is refused as
-/// [`OnlineIndexProblem::ChangedDuringRepair`]. The long concurrent build
-/// starts only after its commit. A lost commit acknowledgement returns
-/// [`crate::SchemaCompatibilityError::OnlineIndexRepairCommitUnconfirmed`]
-/// inside the execution cause; no subsequent build is dispatched. Rollback
-/// failure retains both causes in [`crate::SchemaCompatibilityError::OnlineIndexRollback`].
-/// Applied migrations are never touched here;
-/// [`crate::ensure_schema_compatible_after_idempotency_cutover`]
-/// reports their declared indexes. A recorded migration whose checksum differs
-/// from the bundle or whose run failed is refused with
-/// [`crate::SchemaCompatibilityError::Incompatible`] (`VersionMismatch` or
-/// `Dirty`) before any build, exactly as the protected runner refuses it,
-/// instead of being treated as pending. A newer incompatible version in
-/// `runledger_migration_history` is likewise refused with `VersionMissing`.
-///
-/// Run external tooling only after this call returned `Ok`. A build that fails
-/// or is cancelled can leave an `INVALID` index; rerunning this call drops and
-/// rebuilds it while its migration is still pending. Once the canonical
-/// `CREATE INDEX IF NOT EXISTS` has adopted an `INVALID` index and recorded the
-/// migration, this call no longer touches it and
-/// [`crate::ensure_schema_compatible_after_idempotency_cutover`] refuses
-/// startup with [`OnlineIndexProblem::Invalid`]. Recover by dropping that
-/// index with `DROP INDEX CONCURRENTLY` and rebuilding it with the migration
-/// file's statement plus `CONCURRENTLY`. Only where every other pending
-/// bundled migration may also be applied now, running
-/// [`crate::migrate_after_idempotency_cutover`] instead drops and rebuilds the
-/// index itself, because it applies every pending migration.
-///
-/// Each concurrent build runs with the pool profile's statement, lock and
-/// transaction timeouts lifted on the preparation session, because it waits
-/// for in-flight writers and older snapshots; a long transaction therefore
-/// delays the build instead of cancelling it and leaving an `INVALID` index
-/// that a rerun must drop and replace. The saved values are restored after
-/// each build, so later statements on that session keep the profile's bounds.
-/// While a build waits, the call has no library-owned time bound; bound it
-/// with the caller's own deadline or cancellation.
-/// The build also enables client disconnect checks with an interval no longer
-/// than one second, restoring the original value afterward. Socket closure
-/// can then interrupt a blocked build; this is not a backend-death guarantee
-/// across network failure or runtime death. Execution errors retain their
-/// index and phase in [`crate::SchemaCompatibilityError::OnlineIndexExecution`],
-/// with no recorded version for this preparation path. If lock release also
-/// fails, [`crate::SchemaCompatibilityError::MigrationCleanup`] retains both
-/// the original operation error and the unlock cause with redacted formatting.
-///
-/// Runledger waits for the migration lock by polling `pg_try_advisory_lock`,
-/// so a waiting Runledger starter holds no snapshot that an in-progress
-/// concurrent build must wait for. The wait keeps the bound the blocking
-/// acquisition had: the smallest nonzero of the session's `statement_timeout`,
-/// `lock_timeout` and, on servers that define it, `transaction_timeout` fails
-/// it with [`crate::SchemaCompatibilityError::MigrationLockTimeout`], retaining
-/// its typed setting and bound; only when all are zero is the wait unbounded. A
-/// pending poll response is bounded locally as well; a successful response
-/// observed after expiry cannot grant admission. This does not prove that
-/// the remote session has already ended.
-/// A migrator or older binary that waits with
-/// blocking `pg_advisory_lock` does hold one, and PostgreSQL then aborts either
-/// that waiter or the build with a deadlock. Do not start such tooling until
-/// this call has returned, and do not call this while one is already waiting.
+/// Builds pending adoptable indexes outside a transaction via `CREATE INDEX CONCURRENTLY`
+/// while holding the SQLx migration advisory lock so external DDL skips blocking builds.
+/// Lifts session timeouts during builds (caller must bound cancellation) and leaves applied
+/// migrations untouched; do not run alongside blocking `pg_advisory_lock` tooling.
 ///
 /// ```rust,no_run
 /// # async fn demo(database: &runledger_postgres::RunledgerDatabase) -> Result<(), Box<dyn std::error::Error>> {

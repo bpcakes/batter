@@ -1,7 +1,5 @@
-//! Native SQLx pool lifecycle and error-preserving partial-startup cleanup.
-//! Startup migrates and applies managed objects, then verifies both before
-//! readiness. No Runledger schema is created here. No business transaction is
-//! retried.
+//! Native SQLx pool lifecycle example with error-preserving partial-startup cleanup.
+//! Applies and verifies schema and managed objects before readiness without Runledger.
 mod schema;
 mod support;
 #[cfg(test)]

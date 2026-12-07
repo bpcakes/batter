@@ -9,17 +9,10 @@ const ADVISORY_LOCK_DOMAIN: &[u8] = b"runlimit/postgres-advisory-lock/v1\0";
 // Persistent cross-replica advisory-lock namespace; never change in place.
 pub(crate) const ATTEMPT_LOCK_NAMESPACE: i32 = 0x524c_4154;
 pub(crate) const SERVER_TIMEOUT_GRACE: Duration = Duration::from_millis(25);
-/// Number of stable capacity shards used by `PostgreSQL` storage.
-///
-/// The shard derivation is a persistent cross-replica protocol and this value
-/// must not change in place.
+/// Number of persistent capacity shards (cross-replica protocol; must not change in place).
 pub const CAPACITY_SHARD_COUNT: usize = 256;
 
-/// Database-enforced maximum number of fixed-window rows in one capacity
-/// shard.
-///
-/// The additive cardinality migration enforces this ceiling independently of
-/// the runtime configuration, including for replicas running older code.
+/// Database-enforced maximum number of fixed-window rows per capacity shard.
 pub const HARD_MAX_ROWS_PER_SHARD: u32 = 65_536;
 
 pub(crate) fn is_server_timeout(error: &Error) -> bool {

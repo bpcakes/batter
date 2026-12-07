@@ -52,53 +52,10 @@ pub(super) mod private {
     }
 }
 
-/// A PostgreSQL bind parameter whose SQLx type carries a static built-in OID.
-///
-/// Implemented for:
-/// - booleans and fixed-width numbers: `bool`, `i16`, `i32`, `i64`, `f32`, `f64`;
-/// - text: `&str`, `String`, `Box<str>`, `Arc<str>`, `Cow<'_, str>`;
-/// - byte strings (`bytea`): `&[u8]`, `Vec<u8>`, `[u8; N]`, `Box<[u8]>`,
-///   `Arc<[u8]>`, `Cow<'_, [u8]>`;
-/// - identifiers: [`uuid::Uuid`];
-/// - JSON (`jsonb`, OID `3802`): [`serde_json::Value`];
-/// - shared references (`&T`) and single-level `Option<T>` (`&Option<T>`) of
-///   any non-optional bind type above or one-dimensional array below;
-/// - one-dimensional PostgreSQL arrays (`&[E]`, `Vec<E>`, `[E; N]`, and shared
-///   references to them) where `E` is `bool`, `i16`, `i32`, `i64`, `f32`,
-///   `f64`, [`uuid::Uuid`], [`serde_json::Value`], `&serde_json::Value`,
-///   `&str`, `String`, `Box<str>`, `Cow<'_, str>`, `&[u8]`, `Vec<u8>`,
-///   `[u8; M]`, `Box<[u8]>`, or `Option<...>` of one of those scalar element
-///   types.
-///
-/// For `jsonb` parameters, `None::<serde_json::Value>` encodes SQL `NULL`,
-/// whereas [`serde_json::Value::Null`] encodes a non-null JSON `'null'::jsonb`
-/// scalar (`IS NOT NULL` in SQL). Convert typed Rust values beforehand with
-/// [`serde_json::to_value`]: `sqlx::types::Json` is intentionally not
-/// implemented (and `batter-sqlx` keeps `sqlx/json` opt-in so consumers retain
-/// default `serde_json` behavior without `raw_value`), preventing `Json(None)`
-/// from silently sending `'null'::jsonb`, `Json(&str)` from double-encoding
-/// JSON text as a string scalar, and fallible `Serialize` errors from hiding
-/// inside infallible parameter binding. Values are written iteratively in
-/// PostgreSQL's `jsonb` binary wire format (`OID 3802` / `jsonb[]` `OID 3807`)
-/// without dynamic `json` (`OID 114`) header patching; documents nested beyond
-/// `127` enclosing arrays or objects (matching `serde_json`'s default recursion
-/// budget) or exceeding the remaining PostgreSQL 18 `Bind` message frame budget
-/// fail closed before connection acquisition (reported as
-/// [`super::PgDecisionError::Arguments`], or
-/// [`super::PgDecisionError::Interrupted`] if the read is already cancelled or
-/// expired on first poll), without recursive stack traversal or recursive drop
-/// of owned inputs. Cast `$n::json` in SQL if a legacy `json` parameter is
-/// required, and note that PostgreSQL `jsonb` rejects NUL (`\u0000`) code
-/// points on the server.
-///
-/// User-defined enums, composites, domains, and extension types resolved by
-/// schema name are intentionally excluded so decision preparation never sends
-/// by-name catalog lookup queries. Cast built-in text, integer, byte, or
-/// `jsonb` parameters in SQL instead (for example `$1::app_state`).
-///
-/// Custom `sqlx::Type` implementations, SQLx wrapper types (`sqlx::types::Text`,
-/// `sqlx::types::Json`), raw `serde_json::Map` values, nested `Option<Option<T>>`,
-/// and multi-dimensional `Vec<Vec<T>>` are rejected at compile time:
+/// Sealed trait for PostgreSQL bind parameters using static built-in OIDs (scalars, text,
+/// `bytea`, [`uuid::Uuid`], `jsonb` [`serde_json::Value`], `Option`, and 1D arrays).
+/// `jsonb` nesting beyond `127` or oversized binds fail before acquisition as
+/// [`super::PgDecisionError::Arguments`] (or [`super::PgDecisionError::Interrupted`]).
 ///
 /// ```compile_fail,E0277
 /// use batter_sqlx::PgDecisionQuery;

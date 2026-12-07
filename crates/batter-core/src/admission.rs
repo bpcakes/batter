@@ -37,19 +37,15 @@ pub enum AdmissionError {
     Interrupted(#[from] Interruption),
 }
 
-/// A shared process-local concurrency bound.
-///
-/// It does not bound the number of waiting callers or request body memory.
-/// Use Reject, an upstream bounded queue, or transport limits for that need.
+/// A shared process-local concurrency bound. Does not bound waiting callers or request body
+/// memory; use `Reject`, an upstream bounded queue, or transport limits for that.
 #[derive(Clone, Debug)]
 pub struct Bulkhead {
     semaphore: Arc<Semaphore>,
 }
 
-/// A validated, nonzero process-local concurrency capacity.
-///
-/// This value retains the result of checking Tokio's semaphore limit, so it can
-/// be handed to [`Bulkhead::new`] without another fallible configuration step.
+/// A validated, nonzero process-local concurrency capacity, already checked against Tokio's
+/// semaphore limit for [`Bulkhead::new`].
 ///
 /// ```
 /// use batter_core::admission::{Bulkhead, BulkheadCapacity};

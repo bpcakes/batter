@@ -28,18 +28,15 @@ impl PendingLease {
     pub const fn until(&self) -> Duration {
         self.until
     }
-    /// Binds the backend's token, giving the lease to store. No receipt still
-    /// outstanding for the subject may carry that token: see the obligations
-    /// on [`AttemptState`].
+    /// Binds a backend lease token into an `AttemptLease` to store; the token must not match
+    /// any receipt still outstanding for the subject (see [`AttemptState`]).
     pub const fn issue<T>(self, token: T) -> AttemptLease<T> {
         AttemptLease::new(token, self.failures(), self.until)
     }
 }
 
-/// The denials lease state alone can produce.
-///
-/// [`AttemptDenial::StorageCapacity`] is absent because only a backend knows
-/// its capacity. Convert with `AttemptDenial::from`.
+/// Denials derivable from lease state alone (excluding backend storage-capacity limits).
+/// Convert to `AttemptDenial` via `AttemptDenial::from`.
 ///
 /// ```compile_fail,E0599
 /// let _ = runlimit_core::attempts::LeaseDenial::StorageCapacity;
@@ -76,11 +73,8 @@ pub enum AdmitEvaluation<T> {
     Grant(PendingLease),
     /// No reservation was made.
     Denied(DeniedAdmission<T>),
-    /// The subject would be admitted, but its lease deadline lies past the end
-    /// of representable time, so no lease can be held. Nothing is reserved; a
-    /// backend reports its own clock or storage range failure. The payload is
-    /// the subject's state at the evaluation instant, to store or leave as for
-    /// [`DeniedAdmission::held`].
+    /// Admission would succeed, but the lease deadline overflows representable time, so
+    /// nothing is reserved; the payload is the settled state at the evaluation instant.
     ///
     /// ```
     /// # use std::time::Duration;
@@ -127,11 +121,8 @@ impl<T> From<HeldAttempt<T>> for AttemptState<T> {
     }
 }
 
-/// A refused admission: the state holding the subject back, and the denial
-/// that state gives at the evaluation instant.
-///
-/// Only [`AttemptState::admit`] builds one, so a live lease is always `Busy`
-/// until its deadline and failures are always `Backoff`:
+/// A refused admission pairing the blocking subject state with the denial at the
+/// evaluation instant:
 ///
 /// ```compile_fail,E0451
 /// use runlimit_core::{Delay, attempts::{DeniedAdmission, FailedAttempts, HeldAttempt}};
@@ -147,14 +138,8 @@ pub struct DeniedAdmission<T> {
 }
 
 impl<T> DeniedAdmission<T> {
-    /// The state at the evaluation instant, with an expired lease already
-    /// counted as a failure. A backend may store it or leave the stored state
-    /// alone. While evaluation instants never decrease the two give the same
-    /// answers later. They differ after a clock regression, because an
-    /// unsettled expired lease is live again at an instant before its deadline
-    /// and a stored failure is not, so a backend that leaves it has chosen
-    /// re-evaluation at the earlier instant, as [`AttemptState`]'s backend
-    /// obligations describe.
+    /// Returns the subject state at the evaluation instant (with any expired lease counted
+    /// as a failure), which backends may persist or leave unsettled.
     pub fn held(self) -> HeldAttempt<T> {
         self.held
     }
@@ -177,16 +162,14 @@ pub enum CompleteEvaluation<T> {
     /// The token holds no live lease: the lease expired, was completed, or was
     /// replaced. The outcome was not applied.
     Stale {
-        /// The state at the evaluation instant, with an expired lease already
-        /// counted as a failure. Storing it is the same choice as for
-        /// [`DeniedAdmission::held`].
+        /// The state at the evaluation instant with any expired lease counted as a failure
+        /// (storing it follows the same rule as [`DeniedAdmission::held`]).
         settled: AttemptState<T>,
     },
 }
 
-/// The state of a subject no lease holds: what an applied completion leaves,
-/// and what an admissible subject is in before its reservation. It is never
-/// [`AttemptState::Leased`].
+/// Subject state when no lease is held (never [`AttemptState::Leased`]), representing
+/// clear or failed retry state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnleasedAttempt {
     /// No failure is retained.
@@ -204,11 +187,8 @@ impl<T> From<UnleasedAttempt> for AttemptState<T> {
     }
 }
 
-/// An applied completion: the state to store, and the metadata that state
-/// gives at the evaluation instant.
-///
-/// Only [`AttemptState::complete`] builds one, so a success is always stored
-/// as [`UnleasedAttempt::Clear`] and a failure with its own count and delay:
+/// An applied completion pairing the next `UnleasedAttempt` state to store with the
+/// resulting completion metadata:
 ///
 /// ```compile_fail,E0451
 /// use runlimit_core::attempts::{AppliedCompletion, AttemptCompletion, FailedAttempts, UnleasedAttempt};

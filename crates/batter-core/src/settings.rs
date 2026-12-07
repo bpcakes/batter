@@ -1,9 +1,6 @@
-//! Explicit settings inputs, bounded parsing and value-hiding diagnostics.
-//!
-//! Applications own names, defaults, source order and required-secret policy.
-//! Nothing here reads the process environment or searches for a file implicitly.
-//! Explicit exposure and error-source traversal are trusted operations; these
-//! wrappers do not erase memory or sanitize third-party logging.
+//! Explicit settings inputs, bounded parsing, and value-hiding diagnostics.
+//! Performs no implicit env or file reads; applications own source order and secret policy.
+//! Does not zeroize memory or sanitize third-party logging.
 //!
 //! ```
 //! use batter_core::settings::{SettingsSource, SecretString, bounded_u64};

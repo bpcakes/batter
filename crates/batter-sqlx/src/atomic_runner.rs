@@ -4,14 +4,8 @@ use crate::{
 use sqlx::PgPool;
 use std::{error::Error, fmt};
 
-/// Execute one atomic workflow, releasing its output only after COMMIT is
-/// acknowledged. A rejection is returned only after acknowledged ROLLBACK.
-/// Uncertainty retains the body's result without presenting it as committed.
-///
-/// Bound this entire future with an OperationContext when needed. Cancellation
-/// or panic retires the session and returns no output; neither proves rollback.
-/// There is no await after completion acknowledgement. Deliberate external side
-/// effects or exporting values through captured state are not sandboxed.
+/// Run an atomic workflow, releasing output only after `COMMIT` or returning rejections after
+/// `ROLLBACK`. Dropping or panicking retires the connection without proving rollback.
 ///
 /// ```no_run
 /// # async fn example(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
@@ -25,12 +19,13 @@ use std::{error::Error, fmt};
 /// # let _ = id;
 /// # Ok(()) }
 /// ```
-/// The scope cannot escape or be completed separately from its result:
+///
 /// ```compile_fail
 /// # async fn example(pool: &sqlx::PgPool) {
 /// let scope = batter_sqlx::run_atomic(pool, async |scope| Ok::<_, ()>(scope)).await;
 /// # }
 /// ```
+///
 /// ```compile_fail,E0599
 /// async fn rollback(scope: &mut batter_sqlx::PgAtomicScope) {
 ///     scope.rollback().await;
@@ -66,9 +61,8 @@ pub(crate) async fn atomic<T, E>(
     scope.finish(result).await
 }
 
-/// SQL operations available only inside [`run_atomic`]. No completion or owner
-/// extraction is exposed. Cancelling a polled operation permanently consumes
-/// the usable state, even if the callback catches the cancellation and returns.
+/// Opaque SQL scope restricted to [`run_atomic`]; cancelling a polled operation permanently
+/// invalidates the scope.
 pub struct PgAtomicScope {
     state: ScopeState,
 }
@@ -144,9 +138,8 @@ impl PgAtomicScope {
         self.state = ScopeState::Poisoned(cause);
     }
 
-    /// Execute inside a private savepoint. A normal application error rolls back
-    /// that operation; a cleanup failure retains both causes and poisons the scope.
-    /// Values are provisional inside the callback, not durable results yet.
+    /// Run application SQL inside a private savepoint; errors roll back only this operation
+    /// unless cleanup fails. Outputs remain provisional until commit.
     pub async fn application<T, E>(
         &mut self,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
