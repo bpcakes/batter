@@ -13,8 +13,8 @@ use axum::{
 };
 use batter_axum::{
     AdmittedRequest, BrowserPolicy, CorrelationId, GroupPolicy, GuardedRouter, HttpBoundary,
-    InProcessClient, ProbePath, ReadinessPolicy, RequestInterruptionResponder, RequestPolicy,
-    ResponseConstructionBudget,
+    InProcessClient, ProbeBoundary, ProbePath, ReadinessPolicy, RequestInterruptionResponder,
+    RequestPolicy, ResponseConstructionBudget,
     browser::{BrowserOrigin, MutationPolicy, PrivateResponsePolicy},
     low_level::{operational_http, operational_http_with_quota, request_admission},
     quota_observation::{QuotaRecorder, QuotaTerminalFacts},
@@ -45,13 +45,15 @@ enum Surface {
     Interruption,
     Browser,
     Fallback,
+    ProbesOnlyLiveness,
+    ProbesOnlyReadiness,
 }
 
 impl Surface {
     fn status(self) -> StatusCode {
         match self {
-            Self::Liveness => StatusCode::OK,
-            Self::Readiness | Self::Admission | Self::Interruption => {
+            Self::Liveness | Self::ProbesOnlyLiveness => StatusCode::OK,
+            Self::Readiness | Self::ProbesOnlyReadiness | Self::Admission | Self::Interruption => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::Browser => StatusCode::FORBIDDEN,
@@ -143,6 +145,28 @@ fn redispatch(parts: &Parts, quota: QuotaRecording) -> Response {
 
 async fn app(surface: Surface, quota: QuotaRecording) -> InProcessClient {
     let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
+    // A probes-only boundary owns no admission, so its renderers receive the
+    // same sanitized parts from the same outermost observer.
+    let parent = || ProbePath::new("/parent").unwrap();
+    match surface {
+        Surface::ProbesOnlyLiveness => {
+            return ProbeBoundary::rendered_liveness(parent(), move |parts| {
+                redispatch(parts, quota)
+            })
+            .assemble()
+            .in_process();
+        }
+        Surface::ProbesOnlyReadiness => {
+            return ProbeBoundary::rendered_readiness(
+                parent(),
+                ReadinessPolicy::lifecycle_only(handle.status()),
+                move |_, parts| redispatch(parts, quota),
+            )
+            .assemble()
+            .in_process();
+        }
+        _ => {}
+    }
     if matches!(surface, Surface::Interruption | Surface::Browser) {
         approval.approve();
     }
@@ -190,6 +214,9 @@ async fn app(surface: Surface, quota: QuotaRecording) -> InProcessClient {
             boundary = HttpBoundary::new(GroupPolicy::browser(policy, browser));
         }
         Surface::Admission | Surface::Interruption => {}
+        Surface::ProbesOnlyLiveness | Surface::ProbesOnlyReadiness => {
+            unreachable!("probes-only surfaces returned above")
+        }
         Surface::Fallback => {
             boundary = boundary
                 .with_rendered_fallback(move |parts| {
@@ -345,6 +372,16 @@ fn browser_renderer_redispatch_cannot_rewrite_original_observation() {
 #[test]
 fn fallback_renderer_redispatch_cannot_rewrite_original_observation() {
     check(Surface::Fallback);
+}
+
+#[test]
+fn probes_only_liveness_renderer_redispatch_cannot_rewrite_original_observation() {
+    check(Surface::ProbesOnlyLiveness);
+}
+
+#[test]
+fn probes_only_readiness_renderer_redispatch_cannot_rewrite_original_observation() {
+    check(Surface::ProbesOnlyReadiness);
 }
 
 /// The one production composition that can hand a renderer a request whose
