@@ -70,8 +70,8 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
         assert_eq!(Failure::of(&error), Failure::Unresolved, "{kind:?}");
     }
     let answered = [
-        // A notification reaching a connection without a listener buffer.
-        sqlx::Error::Protocol("execute: unexpected message: NotificationResponse".into()),
+        // A protocol error returned while the session may still answer.
+        sqlx::Error::Protocol("execute: unexpected message".into()),
         // A server error: an aborted block, a missing savepoint, or a stale
         // response to an earlier statement returned before this one was sent.
         sqlx::Error::Database(Box::new(ServerError)),
@@ -92,8 +92,9 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
         Failure::of_statement(&io(io::ErrorKind::Interrupted)),
         Failure::Unresolved
     );
-    let notified = PgTransactionError::Query(sqlx::Error::Protocol("notification".into()).into());
-    assert_eq!(Failure::of_statement(&notified), Failure::Unresolved);
+    let protocol =
+        PgTransactionError::Query(sqlx::Error::Protocol("unexpected message".into()).into());
+    assert_eq!(Failure::of_statement(&protocol), Failure::Unresolved);
     for change in changes() {
         assert_eq!(Failure::of_statement(&change), Failure::Unresolved);
     }
@@ -139,8 +140,9 @@ fn a_failed_release_after_identification_stays_uncertain_unless_disconnected() {
         released(io(io::ErrorKind::Interrupted)),
         ChangeEvidence::Observed
     );
-    let notified = PgTransactionError::Query(sqlx::Error::Protocol("notification".into()).into());
-    assert_eq!(released(notified), ChangeEvidence::Observed);
+    let protocol =
+        PgTransactionError::Query(sqlx::Error::Protocol("unexpected message".into()).into());
+    assert_eq!(released(protocol), ChangeEvidence::Observed);
     for change in changes() {
         assert_eq!(released(change), ChangeEvidence::Observed);
     }
@@ -177,9 +179,8 @@ const ORIGINAL: Reply = Reply::Read(Answer::Original);
 #[test]
 fn a_session_that_still_answers_never_proves_absence() {
     use Savepoint::{Held, Released};
-    // The body committed, then failed in a replacement block that later
-    // delivered its own notification: every statement failed without a
-    // disconnection, the last one after the server executed it.
+    // The body committed, then failed in a replacement block and every probe
+    // statement returned an unresolved error without a disconnection.
     assert_eq!(
         drive(Held, &[REFUSED, UNRESOLVED, UNRESOLVED]),
         ChangeEvidence::Observed

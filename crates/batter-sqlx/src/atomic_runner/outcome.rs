@@ -221,9 +221,9 @@ pub enum PgAtomicUncertainty<T, E> {
 /// native cause: a transaction found ended, replaced or changed, and also any
 /// failure, of any other variant or I/O kind, that left the transaction
 /// unread while the connection could still answer. A server error can be a
-/// stale response to an earlier statement, a statement the server executed can
-/// still fail on the client when an asynchronous notification arrives first,
-/// and a transient socket error leaves the connection usable. A successful
+/// stale response to an earlier statement, a protocol or decode error can fail
+/// on the client without proving the server stopped answering, and a transient
+/// socket error leaves the connection usable. A successful
 /// rollback to the runner's savepoint identifies nothing by itself: a
 /// replacement block can hold a savepoint of the same name.
 ///

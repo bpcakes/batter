@@ -1,8 +1,9 @@
-//! Asynchronous notifications during the continuity probe. A probe statement
-//! the server executed can still end in a client error when a notification
-//! reaches a connection without a listener buffer, and a stale error response
-//! can stand in for a statement never sent. Neither is evidence that nothing
-//! can answer, so a body that committed its own work stays uncertain.
+//! Asynchronous notifications during the continuity probe. SQLx 0.9.1 drops
+//! unbuffered `NotificationResponse` messages while reading query replies;
+//! these live checks verify that self- and peer-delivered notifications during
+//! a probe never cause a body that committed its own work to be classified as
+//! never-submitted or rerun. Unresolved probe errors on the wire are covered
+//! directly by the offline wire-peer tests in `tests/offline/atomic_probe.rs`.
 use super::commit_submission::Sessions;
 use super::*;
 use batter_core::BoxError;
@@ -92,8 +93,8 @@ async fn self_notification_after_body_commit_stays_uncertain() -> Result {
     let body = with_case(&mut fixture, "self", async |case| {
         // The body commits, then queues a notification to its own session
         // behind a failed replacement block. The probe's final ROLLBACK ends
-        // that block; the server executes it and sends the notification before
-        // ReadyForQuery, which SQLx reports as a protocol error.
+        // that block; the server delivers the notification before
+        // ReadyForQuery, which SQLx 0.9.1 drops before acknowledging ROLLBACK.
         let escape = case.statement(
             "LISTEN {channel}; INSERT INTO {table} VALUES (1); COMMIT; \
              BEGIN; NOTIFY {channel}; COMMIT; BEGIN; SELECT 1/0",
@@ -229,9 +230,9 @@ async fn notify_until(
     Ok(sent)
 }
 
-// The body commits on its own and listens while other sessions notify. Any
-// probe statement can then meet a notification, or a stale error response
-// left by one, and never reach the server at all.
+// The body commits on its own and listens while other sessions notify,
+// ensuring interleaved notifications during the probe keep the outcome
+// uncertain rather than never-submitted.
 async fn listening_rounds(case: &Case<'_>) -> Result {
     let escape = case.statement("LISTEN {channel}; INSERT INTO {table} VALUES (1); COMMIT");
     for round in 0..20 {
@@ -284,7 +285,7 @@ async fn listening_rounds(case: &Case<'_>) -> Result {
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn notifications_from_other_sessions_keep_a_committed_body_uncertain() -> Result {
     let mut fixture = fixture().await?;
-    let url = std::env::var("DATABASE_URL")?;
+    let url = support::live_url("DATABASE_URL", "live checks require DATABASE_URL")?;
     let body = with_case(&mut fixture, "others", async |case| {
         let notifiers = Notifiers::start(&url, case.channel, 3);
         let rounds = unwound(listening_rounds(case)).await;

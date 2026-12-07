@@ -177,21 +177,11 @@ impl PgAtomicTransaction {
     /// Terminal errors preserve the primary error when recovery also fails.
     /// Cancellation never returns an owner, including during savepoint cleanup.
     ///
-    /// When validation or savepoint recovery fails natively after the work ran,
-    /// the owner first probes the same session before it is retired: one
-    /// continuity `SELECT`. If it finds the original transaction while the
-    /// savepoint is still held, `ROLLBACK TO SAVEPOINT` on it confirms that it
-    /// still exists, and the probe ends there; its failure counts as a change
-    /// unless the connection failed. If the `SELECT` fails while the savepoint is
-    /// still held, `ROLLBACK TO SAVEPOINT` and a second `SELECT` follow, and if
-    /// either of those fails, a final `ROLLBACK` shows whether the connection
-    /// still answers. After recovery has released the savepoint, a failed
-    /// reading is followed directly by that `ROLLBACK`. None of these can
-    /// commit. A refused probe statement can add a server `ERROR` line for an
-    /// aborted transaction or a missing savepoint, and the final `ROLLBACK` a
-    /// `WARNING` that no transaction is in progress, for the session being
-    /// retired. The canonical runners use the result to classify the loss; this
-    /// method returns the original failure unchanged.
+    /// When validation or savepoint recovery fails after the work ran, this
+    /// low-level method retires the session immediately and returns the
+    /// terminal failure without probing continuity. Continuity probing runs
+    /// only through the canonical atomic runners, which classify
+    /// `CommitNotSubmitted` apart from `ScopeLost`.
     ///
     /// ```no_run
     /// # async fn example(tx: batter_sqlx::low_level::PgAtomicTransaction) -> Result<(), Box<dyn std::error::Error>> {
@@ -207,10 +197,39 @@ impl PgAtomicTransaction {
     /// # Ok(()) }
     /// ```
     pub async fn operation<T, E>(
-        self,
+        mut self,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
     ) -> Result<(Self, Result<T, E>), PgScopeFailure<E>> {
-        self.scoped(work).await.map_err(|lost| lost.failure)
+        self.check_profile().await?;
+        let savepoint = ScopeSavepoint::begin(self.lease.connection_mut()).await?;
+        let result = work(&mut PgScopedSql {
+            connection: self.lease.connection_mut(),
+        })
+        .await;
+        match result {
+            Ok(value) => {
+                self.validate().await?;
+                savepoint.release(self.lease.connection_mut()).await?;
+                Ok((self, Ok(value)))
+            }
+            // An aborted subtransaction cannot execute the validation SELECT
+            // until rollback. A missing savepoint cannot yield an owner.
+            Err(application) => {
+                let recovery = async {
+                    savepoint.rewind(self.lease.connection_mut()).await?;
+                    savepoint.release(self.lease.connection_mut()).await?;
+                    self.validate().await
+                }
+                .await;
+                match recovery {
+                    Ok(()) => Ok((self, Err(application))),
+                    Err(recovery) => Err(PgScopeFailure::Recovery {
+                        application,
+                        recovery: std::sync::Arc::new(recovery),
+                    }),
+                }
+            }
+        }
     }
 
     // `operation`, keeping the evidence that classifies a loss at completion.

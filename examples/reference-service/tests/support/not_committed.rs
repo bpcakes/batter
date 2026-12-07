@@ -37,67 +37,77 @@ const ATTEMPT_ONLY: &str = "this attempt committed nothing; an earlier attempt w
 
 pub async fn lost_session_is_not_committed(pool: PgPool) -> ProbeResult {
     let fixture = prepare_commands(pool).await?;
-    let (status, body) = lost_submission(
-        &fixture.pool,
-        &fixture.app_a,
-        fixture.record_a,
-        Hold::RecordRow,
-        COMMAND,
-    )
-    .await?;
-    assert_not_committed(
-        status,
-        &body,
-        KEY,
-        "/delivery-commands/command-lost-session",
-    );
-    assert_eq!(
-        retained(&fixture.pool, KEY).await?,
-        0,
-        "the lost submission committed nothing"
-    );
-    Ok(())
+    let result = async {
+        let (status, body) = lost_submission(
+            &fixture.pool,
+            &fixture.app_a,
+            fixture.record_a,
+            Hold::RecordRow,
+            COMMAND,
+        )
+        .await?;
+        assert_not_committed(
+            status,
+            &body,
+            KEY,
+            "/delivery-commands/command-lost-session",
+        );
+        assert_eq!(
+            retained(&fixture.pool, KEY).await?,
+            0,
+            "the lost submission committed nothing"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.pool.close().await;
+    result
 }
 
 pub async fn replayed_key_lost_session_speaks_for_the_attempt(pool: PgPool) -> ProbeResult {
     let fixture = prepare_commands(pool).await?;
-    let path = format!("/records/{}/deliveries", fixture.record_a);
-    let (status, accepted) = envelope_request(
-        &fixture.app_a,
-        Method::POST,
-        &path,
-        TOKEN_A,
-        Some(REPLAYED_COMMAND),
-    )
-    .await?;
-    assert_eq!(
-        status,
-        StatusCode::ACCEPTED,
-        "unexpected response: {accepted}"
-    );
-    let delivery = accepted["delivery"]["delivery_id"].clone();
-    let (status, body) = lost_submission(
-        &fixture.pool,
-        &fixture.app_a,
-        fixture.record_a,
-        Hold::CommandInserts,
-        REPLAYED_COMMAND,
-    )
-    .await?;
-    assert_not_committed(status, &body, REPLAYED_KEY, REPLAYED_PATH);
-    assert_eq!(
-        retained(&fixture.pool, REPLAYED_KEY).await?,
-        1,
-        "the earlier attempt's command stays committed"
-    );
-    let reconciliation = body["reconciliation_path"]
-        .as_str()
-        .ok_or("the response names no reconciliation path")?;
-    let (status, by_key) =
-        envelope_request(&fixture.app_a, Method::GET, reconciliation, TOKEN_A, None).await?;
-    assert_eq!(status, StatusCode::OK, "unexpected response: {by_key}");
-    assert_eq!(by_key["delivery"]["delivery_id"], delivery);
-    Ok(())
+    let result = async {
+        let path = format!("/records/{}/deliveries", fixture.record_a);
+        let (status, accepted) = envelope_request(
+            &fixture.app_a,
+            Method::POST,
+            &path,
+            TOKEN_A,
+            Some(REPLAYED_COMMAND),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "unexpected response: {accepted}"
+        );
+        let delivery = accepted["delivery"]["delivery_id"].clone();
+        let (status, body) = lost_submission(
+            &fixture.pool,
+            &fixture.app_a,
+            fixture.record_a,
+            Hold::CommandInserts,
+            REPLAYED_COMMAND,
+        )
+        .await?;
+        assert_not_committed(status, &body, REPLAYED_KEY, REPLAYED_PATH);
+        assert_eq!(
+            retained(&fixture.pool, REPLAYED_KEY).await?,
+            1,
+            "the earlier attempt's command stays committed"
+        );
+        let reconciliation = body["reconciliation_path"]
+            .as_str()
+            .ok_or("the response names no reconciliation path")?;
+        let (status, by_key) =
+            envelope_request(&fixture.app_a, Method::GET, reconciliation, TOKEN_A, None).await?;
+        assert_eq!(status, StatusCode::OK, "unexpected response: {by_key}");
+        assert_eq!(by_key["delivery"]["delivery_id"], delivery);
+        Ok(())
+    }
+    .await;
+    fixture.pool.close().await;
+    result
 }
 
 // What keeps the submission waiting inside its transaction.
@@ -109,6 +119,15 @@ enum Hold {
     // The command table's inserts: an attempt with a committed key waits at
     // its idempotent insert, before it could replay the command.
     CommandInserts,
+}
+
+impl Hold {
+    const fn blocked_table(self) -> &'static str {
+        match self {
+            Self::RecordRow => "reference_records",
+            Self::CommandInserts => "reference_delivery_commands",
+        }
+    }
 }
 
 // Submit `command` while `hold` keeps it waiting, and end the waiting backend.
@@ -123,25 +142,32 @@ async fn lost_submission(
     let options = pool.connect_options().as_ref().clone();
     let mut control = PgConnection::connect_with(&options).await?;
     let mut holder = pool.begin().await?;
-    let held = match hold {
-        Hold::RecordRow => {
-            sqlx::query("SELECT 1 FROM reference_records WHERE id = $1 FOR UPDATE")
-                .bind(record)
-                .execute(&mut *holder)
-                .await
+    let held = async {
+        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holder)
+            .await?;
+        match hold {
+            Hold::RecordRow => {
+                sqlx::query("SELECT 1 FROM reference_records WHERE id = $1 FOR UPDATE")
+                    .bind(record)
+                    .execute(&mut *holder)
+                    .await?;
+            }
+            Hold::CommandInserts => {
+                sqlx::query("LOCK TABLE reference_delivery_commands IN SHARE MODE")
+                    .execute(&mut *holder)
+                    .await?;
+            }
         }
-        Hold::CommandInserts => {
-            sqlx::query("LOCK TABLE reference_delivery_commands IN SHARE MODE")
-                .execute(&mut *holder)
-                .await
-        }
-    };
+        Ok::<i32, sqlx::Error>(holder_pid)
+    }
+    .await;
     let (submitted, ended) = match held {
-        Ok(_) => {
+        Ok(holder_pid) => {
             let path = format!("/records/{record}/deliveries");
             tokio::join!(
                 envelope_request(app, Method::POST, &path, TOKEN_A, Some(command)),
-                end_waiting_backend(&mut control),
+                end_waiting_backend(&mut control, holder_pid, hold.blocked_table()),
             )
         }
         Err(error) => (Err(error.into()), Ok(())),
@@ -210,27 +236,39 @@ async fn retained(pool: &PgPool, key: &str) -> TestResult<i64> {
     .await?)
 }
 
-// End the one backend of this database that waits on a lock.
-async fn end_waiting_backend(control: &mut PgConnection) -> TestResult {
+// End the one submission backend blocked by `holder_pid` on `blocked_table`.
+async fn end_waiting_backend(
+    control: &mut PgConnection,
+    holder_pid: i32,
+    blocked_table: &str,
+) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let waiting: Option<i32> = sqlx::query_scalar(
+        let waiting: Vec<i32> = sqlx::query_scalar(
             "SELECT pid FROM pg_stat_activity
               WHERE datname = current_database() AND wait_event_type = 'Lock'
-                AND pid <> pg_backend_pid()",
+                AND pid <> pg_backend_pid()
+                AND $1 = ANY(pg_blocking_pids(pid))
+                AND strpos(query, $2) > 0",
         )
-        .fetch_optional(&mut *control)
+        .bind(holder_pid)
+        .bind(blocked_table)
+        .fetch_all(&mut *control)
         .await?;
-        if let Some(pid) = waiting {
-            let ended: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
-                .bind(pid)
-                .fetch_one(&mut *control)
-                .await?;
-            return if ended {
-                Ok(())
-            } else {
-                Err("backend termination was refused".into())
-            };
+        match waiting.as_slice() {
+            [pid] => {
+                let ended: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+                    .bind(*pid)
+                    .fetch_one(&mut *control)
+                    .await?;
+                return if ended {
+                    Ok(())
+                } else {
+                    Err("backend termination was refused".into())
+                };
+            }
+            [] => {}
+            _ => return Err("multiple backends waited on the held lock".into()),
         }
         if Instant::now() >= deadline {
             return Err("the submission never waited on the held lock".into());
