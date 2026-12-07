@@ -27,7 +27,6 @@ async fn prepared(worker: &DeliveryWorker) -> Result<(JobContext, DeliveryJobPay
     Ok((context, payload))
 }
 
-/// Confirm the provider's acceptance inside one invocation of the claimed job.
 async fn confirm(
     worker: &DeliveryWorker,
     context: &JobContext,
@@ -44,7 +43,6 @@ async fn confirm(
     .await
 }
 
-/// Return the actual blocked backend, not a timing-only inference.
 async fn waiter(pool: &PgPool, blocker: i32) -> Result<i32, BoxError> {
     Ok(tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -83,7 +81,6 @@ async fn replacement_first(worker: &DeliveryWorker, expire: Expiry) -> Result<()
         tokio::time::timeout(Duration::from_secs(8), confirm(worker, &context, &payload));
     let release = async {
         waiter(&worker.pool, pid).await?;
-        // The record wait must not starve native lease maintenance.
         let mut heartbeat = worker.pool.begin().await?;
         sqlx::query("SELECT id FROM job_queue WHERE id = $1 FOR UPDATE NOWAIT")
             .bind(context.job_id)
@@ -152,8 +149,6 @@ async fn confirmation_first(worker: &DeliveryWorker) -> Result<(), BoxError> {
                 .bind(payload.record_id)
                 .execute(&mut *transaction)
                 .await?;
-            // Once replacement owns the record, confirmation must be committed,
-            // not merely finished evaluating its statement-snapshot predicate.
             let state: String = sqlx::query_scalar(
                 "SELECT state FROM reference_delivery_effects WHERE delivery_id = $1",
             )

@@ -36,9 +36,6 @@ fn fixture_bytes(name: &str) -> Vec<u8> {
 
 #[test]
 fn imported_key_matches_known_hmac_sha256_answer() {
-    // The classic HMAC-SHA256 "key"/quick-brown-fox vector. HMAC pads keys
-    // shorter than its 64-byte block with zeroes, so the required 32-byte
-    // final key below has the same effective key block as the published key.
     let mut bytes = [0_u8; MAC_BYTES];
     bytes[..3].copy_from_slice(b"key");
     let key = MacKey::from_bytes(bytes);
@@ -160,8 +157,6 @@ fn multi_block_mac_authenticates_segments_across_sha256_block_boundary() {
         "multi-block fixture message must exceed 72 bytes to leave a nonempty trailing segment"
     );
 
-    // Split across the 64-byte SHA-256 block boundary: the middle segment
-    // straddles byte 64 and the final segment starts past byte 64.
     let segments = [
         &message[..40],
         b"".as_slice(),

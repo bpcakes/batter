@@ -16,7 +16,6 @@ use runlimit_http::{
 
 type Outcome = Result<HeaderField, EncodingError>;
 
-/// Runs one policy through both drafts' `RateLimit-Policy` encoders.
 fn policy_fields<P: RateLimitPolicy>(name: &str, policy: &P) -> [Outcome; 2] {
     [
         draft_11::quota_policy(name, policy),
@@ -24,7 +23,6 @@ fn policy_fields<P: RateLimitPolicy>(name: &str, policy: &P) -> [Outcome; 2] {
     ]
 }
 
-/// Runs one allowance through both drafts' `RateLimit` encoders.
 fn service_fields(name: &str, allowance: Allowance) -> [Outcome; 2] {
     [
         draft_11::service_limit(name, allowance),
@@ -32,14 +30,12 @@ fn service_fields(name: &str, allowance: Allowance) -> [Outcome; 2] {
     ]
 }
 
-/// Asserts that every draft's encoder rejected its input with `expected`.
 fn assert_all_fail(outcomes: [Outcome; 2], expected: &EncodingError) {
     for (draft, outcome) in ["-11", "-12"].into_iter().zip(outcomes) {
         assert_eq!(outcome.as_ref().err(), Some(expected), "draft {draft}");
     }
 }
 
-/// Every encoder of every draft for one name.
 fn every_encoder(name: &str) -> [Outcome; 4] {
     let policy = fixed_policy(5, Duration::from_secs(1));
     let [policy_11, policy_12] = policy_fields(name, &policy);
@@ -170,7 +166,6 @@ fn the_structured_field_integer_range_is_shared_by_every_draft() {
         ),
         &too_large,
     );
-    // Only `-11` states a window, so only it can overflow on one.
     let too_late = Duration::from_secs(MAX_STRUCTURED_FIELD_INTEGER + 1);
     assert_eq!(
         draft_11::service_limit("too-late", allowance(1, 0, too_late)).err(),
@@ -224,8 +219,6 @@ fn quota_states_convert_from_every_reportable_quota_outcome() {
     );
 }
 
-/// Counts conversions into [`QuotaState`], so a test can see whether an
-/// encoder ran the caller's conversion.
 struct CountedState<'a>(&'a std::cell::Cell<u32>);
 
 impl From<CountedState<'_>> for QuotaState {

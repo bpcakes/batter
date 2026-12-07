@@ -12,7 +12,6 @@ async fn snapshot_is_coherent_read_only_and_normalized() -> Result {
     .execute(&mut fixture.observer)
     .await?;
     let body = async {
-        // Leave an untracked transaction with uncommitted data in the pool.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN; INSERT INTO {table} VALUES (2)")))
             .execute(&fixture.pool).await?;
         let counts = PgReadOnlySnapshot::inspect(&fixture.pool, async |sql| {

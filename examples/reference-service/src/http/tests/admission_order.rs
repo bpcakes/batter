@@ -1,5 +1,3 @@
-//! Lifecycle admission answers before trusted metadata, authentication and fallbacks.
-
 use crate::http::tests::RequestHeaders;
 
 use super::*;
@@ -12,7 +10,6 @@ fn without_peer(mut request: HttpRequest<Body>) -> HttpRequest<Body> {
     request
 }
 
-/// Require the shared infrastructure envelope without an authentication challenge.
 async fn assert_infrastructure(response: Response, status: StatusCode, code: &str) {
     assert_eq!(response.status(), status);
     assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
@@ -26,9 +23,6 @@ async fn admission_rejects_before_trusted_metadata_or_authentication_runs() {
     let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
     let app = production_app_with(&handle).await;
     let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 70));
-    // Once admitted, authentication answers the first request with 401 and the
-    // metadata layer answers the peerless second with 500; the third reaches the
-    // handler. While starting or draining, admission must answer all three first.
     let requests = || {
         [
             direct_request(
@@ -216,7 +210,6 @@ async fn fallbacks_answer_only_after_admission() {
     let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let requests = || {
         [
-            // No route matches, so the guarded 404 fallback answers once admitted.
             direct_request(
                 "GET",
                 "/missing",
@@ -225,7 +218,6 @@ async fn fallbacks_answer_only_after_admission() {
                 None,
                 RequestHeaders::Ordinary,
             ),
-            // A route matches without this method; its 405 follows authentication.
             direct_request(
                 "DELETE",
                 "/deliveries/00000000-0000-0000-0000-000000000003",

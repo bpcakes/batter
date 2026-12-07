@@ -1,5 +1,3 @@
-//! Library-owned HTTP composition with a fixed layer order.
-
 use crate::{ReadinessDecision, ReadinessPolicy, browser::PrivateResponsePolicy};
 use assembly::Assembling;
 use axum::{http::request::Parts, response::Response};

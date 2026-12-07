@@ -798,8 +798,6 @@ async fn sync_definitions_exact_allows_active_schedules_for_already_disabled_abs
             max_jitter_seconds: 0,
         })
         .expect("old schedule input");
-    // Set up legacy state that the public schedule API now rejects: an active
-    // schedule pointing at an already-disabled definition.
     sqlx::query(
         "INSERT INTO job_schedules (
             name,

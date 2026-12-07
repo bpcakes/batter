@@ -1,5 +1,3 @@
-//! Frontend message shapes used in the scripted SQLx transcript.
-/// One frontend message, as recorded in a transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frontend {
     Startup,
@@ -21,8 +19,6 @@ impl Frontend {
     }
 }
 
-/// One decoded frontend message with the names its replies depend on;
-/// `Describe` and `Bind` carry their statement name.
 pub enum Wire {
     Parse {
         name: String,
@@ -83,7 +79,6 @@ impl Wire {
                     results: fields.formats()?,
                 }
             }
-            // The scripted replies run the unnamed portal to completion.
             b'E' if fields.text()?.is_empty() && fields.take(4)? == [0; 4] => Self::Execute,
             b'C' => {
                 let target = fields.take(1)?;
@@ -131,7 +126,6 @@ pub enum Format {
     Binary,
 }
 
-/// An omitted format list means uniform text.
 pub enum Formats {
     Uniform(Format),
     PerValue(Vec<Format>),
@@ -161,7 +155,6 @@ impl Formats {
     }
 }
 
-/// A protocol 3.0 startup for the scripted login, fully terminated.
 pub fn startup(body: &[u8], login: &str) -> Option<()> {
     let mut fields = Fields(body);
     if fields.take(4)? != 196_608_i32.to_be_bytes() {

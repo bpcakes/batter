@@ -94,7 +94,6 @@ async fn enqueue_mixed_batch(pool: &DbPool, prestart: bool) -> (Uuid, Uuid) {
     }
     .expect("claim");
     assert_eq!(claimed.len(), 2);
-    // Even in the prestart case the second row follows the terminal path.
     sqlx::query("UPDATE job_attempts SET execution_started_persisted_at = now() WHERE job_id = $1")
         .bind(terminal)
         .execute(pool)
@@ -191,8 +190,6 @@ async fn run_mixed_race(pool: &DbPool, url: &str, run_id: Uuid, retry: Uuid) {
             .await
         }
     });
-    // Fixed code waits on the run; the original waits on the first step. Both
-    // must actually reach their wait before opening the gate.
     let external_parked = wait_blocked(pool, external_pid, reaper_pid).await;
     gate.rollback().await.expect("open step gate");
     let reaped = joined(reaper).await;

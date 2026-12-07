@@ -1,4 +1,3 @@
-//! One prepared decision command on a connection retired for every outcome.
 mod bind;
 mod column;
 mod error;
@@ -366,7 +365,6 @@ where
         maximum,
         operation,
     } = read;
-    // Start the validated child allowance on first poll, clamped to parent.
     let context = parent
         .child(maximum)
         .unwrap_or_else(|_| parent.child_until(parent.deadline()))

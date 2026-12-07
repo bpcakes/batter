@@ -256,7 +256,6 @@ pub async fn complete_job_failure(
     .await
 }
 
-/// Completes an exact live job lease with failure.
 pub async fn complete_job_failure_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -283,7 +282,6 @@ pub async fn complete_job_failure_with_outcome(
     .await
 }
 
-/// Completes an exact live job lease with failure and returns its durable outcome.
 pub async fn complete_job_failure_with_outcome_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,

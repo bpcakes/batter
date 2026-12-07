@@ -279,8 +279,6 @@ impl AttemptRunner {
                 "attempt runner requires one authoritative schema, without fallback schemas".into(),
             ));
         }
-        // The profile already validated this schema and pins its sessions to
-        // it; native admission pins each of its own transactions to it too.
         let schema = PostgresSchema::new(database.profile().schema())
             .map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
         Ok(Self {
@@ -423,8 +421,6 @@ impl AttemptRunner {
         .await
     }
 
-    // Native admission owns its own pool acquisition and transaction. Erase it
-    // once, like the atomic birth, so neither enters the caller's future.
     fn admit<'a>(&'a self, subject: AttemptSubject<'a>) -> NativeAdmission<'a> {
         Box::pin(self.limiter.admit(subject))
     }

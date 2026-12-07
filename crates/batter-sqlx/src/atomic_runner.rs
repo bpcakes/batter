@@ -53,11 +53,6 @@ pub async fn run_atomic_profiled<T, E>(
     Box::pin(atomic(pool, Some(profile), work)).await
 }
 
-// The one unboxed workflow behind every atomic runner. Each public runner
-// heap-allocates its complete workflow exactly once, on first poll, so the
-// consumer's future holds a pointer rather than this state and its type depth.
-// Stable Rust cannot bound an `AsyncFnOnce` future by `Send`, so that erasure
-// keeps the concrete type; `Send` is still inferred from the callback.
 pub(crate) async fn atomic<T, E>(
     pool: &PgPool,
     profile: Option<&crate::PgSessionProfile>,

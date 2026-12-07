@@ -1,5 +1,3 @@
-//! Cookie name and value validation. The `Cookie` field parser that
-//! `BrowserCredentials::cookie` reads through is unit-tested beside it.
 use batter_axum::browser::{CookieName, CookieValue};
 
 #[test]

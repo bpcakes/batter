@@ -4,7 +4,6 @@ pub fn observation_budget() -> Duration {
     REAP_LIMIT * 2
 }
 
-/// Pair typed startup/cleanup evidence with the actual executable's exit contract.
 pub fn probe(endpoint: &str) -> Result<(), String> {
     let forbidden = super::super::provider_forbidden_values(endpoint, "http://127.0.0.1:9/");
     StartupChild::start("announcement.failure", endpoint)
@@ -21,7 +20,6 @@ pub fn probe(endpoint: &str) -> Result<(), String> {
         .map_err(|_| "production announcement child could not start")?;
     let mut forbidden = forbidden.to_vec();
     forbidden.push(&path);
-    // No signal: natural startup failure must terminate and reap within the bound.
     child.wait(REAP_LIMIT)?.production_child(&forbidden)
 }
 

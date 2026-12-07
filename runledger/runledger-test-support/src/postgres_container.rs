@@ -64,9 +64,8 @@ async fn shared_postgres() -> &'static SharedPostgres {
         .await
 }
 
-/// SQLx 0.9.1 fills unset `hostaddr` from ambient `PGHOSTADDR` and prefers it
-/// over the URL host, which would silently redirect fixture pools away from
-/// the provisioned server or local test proxies.
+// SQLx 0.9.1 populates unset `hostaddr` from ambient PGHOSTADDR and prefers
+// it over the URL host, which would silently misroute fixture pools.
 fn reject_ambient_hostaddr(env: HostAddressEnv) {
     assert!(
         matches!(env, HostAddressEnv::Absent),
@@ -208,9 +207,6 @@ async fn connect_postgres_with(
         {
             Ok(pool) => return Ok(pool),
             Err(error) => {
-                // Fast connection resets must not exhaust readiness while
-                // initdb is still running. Bound slow handshakes and backoff
-                // by the same overall deadline.
                 let next_attempt = tokio::time::Instant::now() + POSTGRES_RETRY_INTERVAL;
                 tokio::time::sleep_until(next_attempt.min(deadline)).await;
                 if tokio::time::Instant::now() >= deadline {
@@ -301,9 +297,6 @@ mod tests {
             .expect("parse listener URL")
             .hostaddr(address.ip());
         let (result, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
-            // Keep the accepted socket open without replying to SQLx. A
-            // connection attempt must respect the shorter bootstrap budget,
-            // rather than SQLx's default 30-second acquisition timeout.
             tokio::join!(
                 connect_postgres_with(&options, Duration::from_millis(100)),
                 listener.accept(),
@@ -323,8 +316,6 @@ mod tests {
             );
             return;
         }
-        // Exceed the former 40 x 250 ms retry window without depending on
-        // host load or Docker's image cache to make initialization slow.
         let (repository, tag) = parse_image_ref(
             &std::env::var(TEST_PG_IMAGE_ENV).unwrap_or_else(|_| DEFAULT_POSTGRES_IMAGE.to_owned()),
         );
@@ -369,7 +360,6 @@ mod tests {
             .expect("nonblocking listener");
         let image_ref =
             std::env::var(TEST_PG_IMAGE_ENV).unwrap_or_else(|_| DEFAULT_POSTGRES_IMAGE.to_owned());
-        // Initialization proves PostgreSQL 18 and uuidv7 at the selected endpoint.
         let postgres = initialize_owned_postgres(&image_ref).await;
         let container = &postgres
             .owned

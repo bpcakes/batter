@@ -59,8 +59,6 @@ async fn exhaust_repair_budget(
     admin: &PgPool,
     prepare: bool,
 ) -> SchemaCompatibilityError {
-    // Both entrypoints use this single-connection pool. Observe the actual
-    // rollbacks from a different session while the writer still owns its lock.
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(database.pool())
         .await
@@ -73,8 +71,6 @@ async fn exhaust_repair_budget(
             () = async {
                 let first = next_repair_rollback(admin, pid, None).await;
                 advance_to(started + Duration::from_secs(4)).await;
-                // A rollback already in flight at the jump can satisfy the
-                // first observation. The next one requires a new attempt.
                 let second = next_repair_rollback(admin, pid, Some(first)).await;
                 next_repair_rollback(admin, pid, Some(second)).await;
             } => {}
@@ -130,8 +126,6 @@ async fn refused_metadata_attempt_is_retried_once_a_busy_writer_releases() {
         let database = relayed_database(&harness.pool, &relay);
         let task_database = database.clone();
         let task = tokio::spawn(async move { run(&task_database, prepare).await });
-        // The first metadata attempt was refused and rolled back while the
-        // writer held its lock; the same call must still repair the index.
         relay.reached().await;
         writer.rollback().await.expect("release writer");
         tokio::time::timeout(Duration::from_secs(10), task)
@@ -219,7 +213,6 @@ async fn failed_rollback_retains_original_lock_refusal_and_native_rollback_failu
     harness.teardown().await;
 }
 
-/// This database's sessions ended by lost client connection and by fatal error.
 async fn session_ends(pool: &PgPool) -> (i64, i64) {
     sqlx::query_as(
         "SELECT sessions_abandoned, sessions_fatal FROM pg_catalog.pg_stat_database
@@ -230,9 +223,6 @@ async fn session_ends(pool: &PgPool) -> (i64, i64) {
     .expect("session statistics")
 }
 
-/// Cancellation must end the backend by closing its connection. The metadata
-/// transaction's one-second idle bound would also end it, but as a fatal
-/// error, so the session-end counters tell the two causes apart.
 #[tokio::test]
 async fn cancelled_metadata_repair_leaves_original_name_and_no_backend_lock() {
     let harness = Harness::fresh("online_repair_cancel").await;
@@ -313,13 +303,6 @@ async fn completed_manual_reindex_is_adopted_without_another_drop() {
     }
 }
 
-/// A metadata transaction left idle past its one-second bound makes PostgreSQL
-/// end the whole session. Its table and migration locks go with it; every
-/// failure stays retained, and the INVALID index is left for the next startup
-/// to repair. The withheld `LOCK TABLE` request stalls a transaction that
-/// holds the actual index lock. The request withheld right after BEGIN stalls
-/// it before any later statement could install a bound, while the build
-/// session's profile timeouts are lifted.
 #[tokio::test]
 async fn idle_metadata_repair_ends_its_session_and_releases_the_migration_lock() {
     for fault in [Fault::HoldRepairTableLock, Fault::HoldAfterRepairBegin] {
@@ -359,8 +342,6 @@ async fn idle_metadata_repair_ends_its_session(fault: Fault) {
     harness.teardown().await;
 }
 
-/// The server's idle or transaction bound, not the client, ended the session,
-/// and the termination, rollback, restoration and unlock failures are retained.
 fn assert_server_ended_session(error: &SchemaCompatibilityError) {
     let SchemaCompatibilityError::MigrationCleanup(cleanup) = error else {
         panic!("unlock failure retained: {error}")

@@ -172,8 +172,6 @@ fn synthetic_report_preserves_every_failure_branch_and_redacts_contents() {
         }],
         drain: Err(FixtureError::ObservationTimeout),
     };
-    // Synthetic boundary errors verify aggregation only; live tests supply the
-    // actual independent body/lease-cleanup failures.
     let formatted = format!("{report}: {report:?}");
     assert!(!formatted.contains("secret"));
     let report = report

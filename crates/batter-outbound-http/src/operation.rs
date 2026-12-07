@@ -1,5 +1,3 @@
-//! Bridge from `batter_core::operation::OperationContext` (feature `operation`).
-
 use crate::{
     decided::{DecidedExchange, NotAsked, Verdict},
     exchange::{Exchange, NotStarted, StartRefusal},
@@ -175,10 +173,6 @@ impl PreparedRequest {
             let refusal = NotStarted::new(StartRefusal::Cancelled);
             return DecidedExchange::NotAsked(NotAsked::NotStarted(refusal));
         }
-        // The exchange owns the scope beside the decision future, so the scope
-        // ends after the handoff, not when the decision returns. Create the
-        // child first and recheck it immediately before invoking `decide` so a
-        // cancellation or expiry during `child_until` never runs the factory.
         let start =
             move |exchange_deadline: Instant| start_decision(context, exchange_deadline, decide);
         send::decided::run(
@@ -194,10 +188,6 @@ impl PreparedRequest {
     }
 }
 
-/// Create the decision's child scope and recheck cancellation on the caller's
-/// context plus the child's own cancellation and exchange deadline before
-/// invoking `decide`, so a stop visible on either handle returns `NotAsked`
-/// without running the application factory.
 fn start_decision<A, R>(
     context: &OperationContext,
     exchange_deadline: Instant,
@@ -215,10 +205,6 @@ fn start_decision<A, R>(
     }
 }
 
-/// The decision's child scope, owned by the exchange beside the decision
-/// future. The exchange drops it right after the handoff, or as it returns
-/// without one or is dropped, before the decision future; dropping it cancels
-/// the child and every clone the decision made of it.
 struct DecisionScope(OperationOwner);
 
 impl Drop for DecisionScope {

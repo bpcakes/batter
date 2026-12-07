@@ -1,4 +1,3 @@
-//! PostgreSQL session identity for live decision and schema observations.
 use super::support::{Fixture, Result, bounded, observe, require};
 use sqlx::PgConnection;
 pub(super) type DecisionFixture = Fixture<Backend>;
@@ -9,15 +8,11 @@ pub(super) struct Backend {
     pub(super) started: i64,
 }
 
-/// A backend's PID and start time in microseconds: a later backend that
-/// reuses the PID has another start time.
 pub(super) const IDENTITY: &str = "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint AS started \
      FROM pg_catalog.pg_stat_activity WHERE pid = pg_backend_pid()";
 const PRESENT: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity \
      WHERE pid = $1 AND (extract(epoch FROM backend_start) * 1000000)::bigint = $2)";
 
-/// Wait, within the observation bound, until `backend` is gone. Nothing is
-/// signalled: its connection is already closed.
 pub(super) async fn gone(session: &mut PgConnection, backend: Backend) -> Result {
     observe("the case's control backend did not end", async || {
         let present: bool = sqlx::query_scalar(PRESENT)
@@ -30,18 +25,11 @@ pub(super) async fn gone(session: &mut PgConnection, backend: Backend) -> Result
     .await
 }
 
-/// While the retired backend remains visible, check the prefix of `sql` its
-/// activity buffer can hold. The SQLx event assertion covers the full text.
-/// Its state is not checked: SQLx returns a statement error as soon as
-/// the server reports it, before the server's ReadyForQuery, so the backend can
-/// still be `active` when first observed. It usually ends before the first
-/// observation; the count is printed.
 pub(super) async fn last_statement_then_gone(
     observer: &mut PgConnection,
     backend: Backend,
     sql: &str,
 ) -> Result {
-    // pg_settings reports this limit in bytes, including the terminating NUL.
     let bytes: i32 = bounded(
         sqlx::query_scalar(
             "SELECT setting::int FROM pg_catalog.pg_settings WHERE name = 'track_activity_query_size'",
@@ -76,8 +64,6 @@ pub(super) async fn last_statement_then_gone(
 }
 
 pub(super) async fn check_reused_pid(observer: &mut PgConnection, live: Backend) -> Result {
-    // A live session occupies this PID. Its different start time rules
-    // it out as evidence about the simulated earlier session.
     let earlier = Backend {
         started: live.started - 1,
         ..live
@@ -91,8 +77,6 @@ pub(super) async fn check_reused_pid(observer: &mut PgConnection, live: Backend)
     )
 }
 
-/// The backend waiting for the fixture's own advisory key, other than the
-/// excluded ones: `pg_locks` names the key, so other suites cannot match.
 pub(super) async fn waiting_backend(
     observer: &mut PgConnection,
     key: i64,

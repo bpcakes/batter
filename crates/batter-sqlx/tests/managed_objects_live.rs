@@ -1,10 +1,5 @@
 //! PostgreSQL 18 contracts for managed routines, triggers and constraint
 //! triggers applied after migrations and verified read-only.
-//!
-//! Each case provisions a uniquely named schema, a migration login that owns it
-//! and a serving login with only schema `USAGE` and table `SELECT`, through the
-//! explicitly supplied superuser `BATTER_SQLX_ADMIN_URL`. Cases are ignored by
-//! ordinary gates and selected by `scripts/test_sqlx_live.sh`.
 
 #[allow(dead_code, reason = "shared support; this crate uses part of it")]
 mod support;
@@ -66,7 +61,6 @@ async fn managed_objects_apply_after_migrations_and_verify_within_policy() -> Re
             pid(&migrator).await? == before,
             "successful apply did not return its connection to the pool",
         )?;
-        // The SQL routine was validated against, and reads, the migrated table.
         let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT {}.record_total(5)",
             fixture.schema()
@@ -130,7 +124,6 @@ async fn managed_objects_reapply_is_idempotent_and_executes_no_ddl() -> Result {
         let _ = fixture.apply(&migrator, &objects.manifest).await?;
         let catalog = catalog_state(&migrator, fixture.schema()).await?;
         let ledger = fixture.object_rows(&migrator).await?;
-        // A writer holding the trigger's table does not delay the re-apply.
         let again = fixture
             .apply_beside_writer(&migrator, &objects.manifest, "records")
             .await?;
@@ -138,7 +131,6 @@ async fn managed_objects_reapply_is_idempotent_and_executes_no_ddl() -> Result {
             again.created_or_replaced() == 0 && again.unchanged() == 4 && again.retired() == 0,
             "repeated apply re-executed an unchanged object",
         )?;
-        // xmin is part of the state: no routine or trigger row was rewritten.
         require!(
             catalog_state(&migrator, fixture.schema()).await? == catalog,
             "repeated apply changed the catalog",
@@ -199,8 +191,6 @@ async fn managed_objects_retire_signatures_with_dependent_triggers() -> Result {
             "initial audit routine was not created",
         )?;
 
-        // Retiring a routine and the trigger bound to it drops both, trigger
-        // first; the retirement-only manifest also unmanages nothing else.
         let retired = fixture.objects_with(
             PublicExecute::Revoke,
             [],
@@ -260,8 +250,6 @@ async fn managed_objects_retirement_blocked_by_a_declared_trigger_changes_nothin
         let schema = fixture.schema().to_owned();
         let migrator = fixture.pool(Role::Migrator).await?;
         let reader = fixture.pool(Role::Reader).await?;
-        // A retired routine that a declared trigger still binds fails the
-        // whole apply under RESTRICT semantics.
         let current = fixture.objects(PublicExecute::Revoke);
         let _ = fixture.apply(&migrator, &current.manifest).await?;
         let touch = RoutineSignature::new(&schema, "touch_updated_at", [])?;
@@ -358,7 +346,6 @@ async fn managed_objects_public_execute_policy_is_applied_and_verified() -> Resu
             "revoked PUBLIC EXECUTE did not verify",
         )?;
 
-        // An unmanaged policy neither revokes nor checks PUBLIC EXECUTE.
         fixture.admin(&grant).await?;
         let unmanaged = fixture.objects(PublicExecute::Unmanaged);
         let _ = fixture.apply(&migrator, &unmanaged.manifest).await?;
@@ -482,8 +469,6 @@ async fn managed_objects_reject_undeclared_identities_and_foreign_ledgers() -> R
             "record_total",
             [RoutineType::new("pg_catalog", "int8")?],
         )?;
-        // The header names the declared routine, but its arguments create
-        // another overload than the declared signature.
         let mismatched = fixture.objects_with(
             PublicExecute::Revoke,
             [ManagedObject::function(
@@ -521,7 +506,6 @@ async fn managed_objects_reject_undeclared_identities_and_foreign_ledgers() -> R
             "migrations committed before the failed apply were lost",
         )?;
 
-        // A SQL body that references a column the migrations never created.
         let invalid = fixture.objects_with(
             PublicExecute::Revoke,
             [ManagedObject::function(
@@ -542,7 +526,6 @@ async fn managed_objects_reject_undeclared_identities_and_foreign_ledgers() -> R
             "SQL body was not validated against the migrated catalog",
         )?;
 
-        // A ledger name already used by another relation is refused by shape.
         let foreign = fixture.objects_in_ledger(PublicExecute::Revoke, "schema_history")?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE {schema}.schema_history (version bigint PRIMARY KEY)"
@@ -562,8 +545,6 @@ async fn managed_objects_reject_undeclared_identities_and_foreign_ledgers() -> R
             "a refused ledger still applied objects",
         )?;
 
-        // With the declared overload already installed, a changed body that
-        // creates another overload must not pass because the declared one exists.
         let installed = fixture.objects(PublicExecute::Revoke);
         let _ = fixture.apply(&migrator, &installed.manifest).await?;
         let catalog = catalog_state(&migrator, &schema).await?;
@@ -593,7 +574,6 @@ async fn managed_objects_disabled_trigger_is_drift_and_reenabled() -> Result {
         let migrator = fixture.pool(Role::Migrator).await?;
         let reader = fixture.pool(Role::Reader).await?;
         let _ = fixture.apply(&migrator, &objects.manifest).await?;
-        // pg_get_triggerdef does not render whether a trigger fires.
         fixture
             .admin(&format!(
                 "ALTER TABLE {schema}.records DISABLE TRIGGER records_touch"
@@ -651,7 +631,6 @@ async fn managed_objects_public_execute_from_another_grantor_fails_apply() -> Re
         let migrator = fixture.pool(Role::Migrator).await?;
         let reader = fixture.pool(Role::Reader).await?;
         let _ = fixture.apply(&migrator, &objects.manifest).await?;
-        // The owner's revoke cannot remove a grant another grantor made.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "GRANT EXECUTE ON FUNCTION {schema}.{RECORD_TOTAL} TO {delegate} WITH GRANT OPTION"
         )))
@@ -714,8 +693,6 @@ async fn managed_objects_retirement_of_another_kind_is_left_alone() -> Result {
         )))
         .execute(&migrator)
         .await?;
-        // The retired function does not exist; the procedure of the same
-        // identity is a different object and must survive.
         let objects = fixture.objects_with(
             PublicExecute::Revoke,
             fixture.standard_objects(),

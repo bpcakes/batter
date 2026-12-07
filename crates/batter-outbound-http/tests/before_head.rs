@@ -1,7 +1,4 @@
 //! Outcomes before a response head: refusals, connect failures and unknowns.
-//!
-//! Every request goes to a loopback fault peer that counts connections and
-//! complete requests, so each outcome is checked against what reached it.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -91,9 +88,6 @@ async fn refused_connection_is_not_dispatched() {
     refusing.assert_reserved().await;
 }
 
-/// The peer answers the ClientHello with HTTP and then keeps reading until the
-/// client closes, so the whole stream is checked: one ClientHello, then at most
-/// the TLS alerts a failed handshake may send, and no request marker anywhere.
 #[tokio::test]
 async fn failed_tls_handshake_is_not_dispatched_and_sends_no_http() {
     let peer = Peer::start([
@@ -116,10 +110,8 @@ async fn failed_tls_handshake_is_not_dispatched_and_sends_no_http() {
     assert_no_request_markers(&stream, TARGET);
 }
 
-/// The request target every TLS check here looks for, beside `HTTP/1.1`.
 const TARGET: &str = "/v1/effects";
 
-/// A ClientHello record of `body`, framed correctly.
 fn hello_carrying(body: &[u8]) -> Vec<u8> {
     let length = u8::try_from(body.len()).expect("a short body");
     let message = [&[1, 0, 0, length][..], body].concat();
@@ -127,9 +119,6 @@ fn hello_carrying(body: &[u8]) -> Vec<u8> {
     [&[22, 3, 1, 0, record_length][..], &message].concat()
 }
 
-/// The marker check rejects a well-framed hello that carries the request
-/// target or an HTTP version, which both framing checks accept, and accepts an
-/// ordinary hello.
 #[test]
 fn the_marker_check_rejects_a_request_inside_a_well_framed_hello() {
     let ordinary = hello_carrying(&[0xaa, 0xbb]);
@@ -143,8 +132,6 @@ fn the_marker_check_rejects_a_request_inside_a_well_framed_hello() {
     }
 }
 
-/// A ClientHello message split across two handshake records at `cut` bytes
-/// into the message.
 fn hello_split_at(body: &[u8], cut: usize) -> Vec<u8> {
     let length = u8::try_from(body.len()).expect("a short body");
     let message = [&[1, 0, 0, length][..], body].concat();
@@ -156,9 +143,6 @@ fn hello_split_at(body: &[u8], cut: usize) -> Vec<u8> {
     [record(head), record(tail)].concat()
 }
 
-/// The marker check also searches the handshake payload as the peer
-/// reassembles it: a marker split across two handshake records, which the raw
-/// stream interrupts with a record header, is still rejected.
 #[test]
 fn the_marker_check_rejects_a_marker_split_across_handshake_records() {
     let marker = b"POST /v1/effects";
@@ -173,10 +157,6 @@ fn the_marker_check_rejects_a_marker_split_across_handshake_records() {
     assert!(checked.is_err(), "accepted a marker split across records");
 }
 
-/// The failed-handshake check accepts one ClientHello, whole or split across
-/// records, followed by nothing or by whole alerts, and rejects a request
-/// fragment after the hello or after an alert, another record type, an alert
-/// before the hello, a malformed alert and a cut alert.
 #[test]
 fn the_failed_handshake_check_allows_only_alerts_after_the_hello() {
     let whole = [22, 3, 1, 0, 6, 1, 0, 0, 2, 0xaa, 0xbb];
@@ -238,9 +218,6 @@ async fn deadline_expiring_while_connecting_is_not_started() {
     assert_only_a_client_hello(&peer).await;
 }
 
-/// A stalled handshake's connection carried exactly one ClientHello in whole
-/// records and nothing after it, read through to the end of the stream, with
-/// no request marker anywhere in it.
 async fn assert_only_a_client_hello(peer: &Peer) {
     peer.wait_closed(1).await;
     assert_eq!(peer.connections(), 1);

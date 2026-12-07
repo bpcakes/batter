@@ -32,8 +32,6 @@ impl Registered {
     }
 }
 
-/// Retain a pre-allocation configuration refusal in the run report so handling
-/// `FixtureError::PoolAcquire` in the body cannot turn the report into `Ok`.
 pub(super) fn record_configuration_failure(
     resources: &Resources,
     error: sqlx::Error,
@@ -47,9 +45,6 @@ pub(super) fn record_configuration_failure(
     FixtureError::PoolAcquire(error)
 }
 
-/// Register the producer before yielding its cancellable delivery waiter. Work
-/// publishes resource ownership before returning its value. Native failures are
-/// shared with the report even when delivery is cancelled or the body handles one.
 pub(super) async fn produce<T, F>(resources: &Resources, work: F) -> Result<T, FixtureError>
 where
     T: Send + 'static,
@@ -106,8 +101,6 @@ mod tests {
     #[tokio::test]
     async fn handled_producer_error_still_prevents_a_successful_report() {
         let resources = Registered::new(Vec::new());
-        // Synthetic native failure verifies delivery/report identity and the
-        // successful-body boundary; live tests cover real initializer failures.
         let result = produce::<(), _>(&resources, async {
             Err(Error::InvalidConfiguration {
                 reason: "controlled producer failure",

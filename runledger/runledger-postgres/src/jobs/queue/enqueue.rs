@@ -139,13 +139,6 @@ pub async fn enqueue_job_with_outcome_tx(
     enqueue_job_with_outcome_in_transaction(tx, payload).await
 }
 
-/// Enqueues a job through an opaque caller-owned transaction capability.
-///
-/// This is the protected integration path for adapters that must compose
-/// application writes and Runledger enqueueing atomically without exposing a
-/// replaceable SQLx connection or transaction. The executor capability must
-/// represent one live explicit transaction for the complete call; see
-/// [`PgTransactionalExecutor`].
 pub(crate) async fn enqueue_job_with_outcome_in_transaction<T>(
     tx: &mut T,
     payload: &JobEnqueue<'_>,
@@ -183,12 +176,6 @@ pub async fn enqueue_job_with_execution_resource_tx(
     enqueue_job_with_execution_resource_in_transaction(tx, payload, execution_resource_key).await
 }
 
-/// Enqueues a resource-constrained job through an opaque caller-owned
-/// transaction capability.
-///
-/// This has the same resource and idempotency contract as
-/// [`enqueue_job_with_execution_resource_tx`] while allowing the transaction
-/// owner to hide its native SQLx representation.
 pub(crate) async fn enqueue_job_with_execution_resource_in_transaction<T>(
     tx: &mut T,
     payload: &JobEnqueue<'_>,
@@ -353,10 +340,6 @@ async fn enqueue_job_with_existing_lock_tx_inner<T>(
 where
     T: PgTransactionalExecutor + ?Sized,
 {
-    // The conflict clause is selected from static literals only; all request
-    // data remains bound below. This dynamic SQL is not SQLx macro-checked, so
-    // keep the returned columns and bind order aligned with EnqueuedJobRow and
-    // the job_queue insert list.
     let insert_sql = format!(
         "WITH defaults AS (
             SELECT
@@ -452,13 +435,10 @@ where
     })
 }
 
-/// Enqueues a job while preserving the original UUID-only API.
 pub async fn enqueue_job_tx(tx: &mut DbTx<'_>, payload: &JobEnqueue<'_>) -> Result<Uuid> {
     enqueue_job_in_transaction(tx, payload).await
 }
 
-/// Enqueues a job through an opaque caller-owned transaction capability while
-/// preserving the UUID-only result contract.
 pub(crate) async fn enqueue_job_in_transaction<T>(
     tx: &mut T,
     payload: &JobEnqueue<'_>,
@@ -477,10 +457,6 @@ where
     .map(|outcome| outcome.job_id)
 }
 
-// Keyed enqueues compare the canonical request snapshot exactly on retry. The
-// stored snapshot preserves requested initial fields such as stage and
-// next_run_at, while staying independent from later stage transitions and retry
-// scheduling.
 async fn resolve_existing_idempotent_job_tx<T>(
     tx: &mut T,
     payload: &JobEnqueue<'_>,
@@ -805,10 +781,6 @@ pub async fn enqueue_job_with_outcome(
     Ok(outcome)
 }
 
-/// Enqueues a resource-constrained job in its own transaction.
-///
-/// See [`enqueue_job_with_execution_resource_tx`] for key scope, validation,
-/// and claim behavior.
 pub async fn enqueue_job_with_execution_resource(
     pool: &DbPool,
     payload: &JobEnqueue<'_>,

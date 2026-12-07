@@ -75,12 +75,10 @@ pub(crate) const JOB_QUEUE_COLUMNS_SQL: &str = "id,
 
 pub(crate) struct AdvanceJobToNextRun<'a> {
     pub(crate) job_id: Uuid,
-    /// Preserve the stored value whenever the matching update field is `None`.
     pub(crate) preserve_missing_resume_state: bool,
     pub(crate) progress_done: Option<i64>,
     pub(crate) progress_total: Option<i64>,
     pub(crate) checkpoint: Option<&'a Value>,
-    /// `None` uses the database transaction clock.
     pub(crate) next_run_at: Option<DateTime<Utc>>,
     pub(crate) status_reason: Option<&'a str>,
 }
@@ -104,15 +102,11 @@ macro_rules! bound_advance_query {
     };
 }
 
-/// Advances a row already locked by the caller to its next pending run.
 pub(crate) async fn advance_locked_job_to_next_run_tx(
     tx: &mut DbTx<'_>,
     update: &AdvanceJobToNextRun<'_>,
     error_context: &'static str,
 ) -> Result<JobQueueRecord> {
-    // The caller's row lock guarantees this primary-key update still has one
-    // target. `fetch_one` keeps that invariant explicit instead of carrying an
-    // impossible no-row branch through every admin caller.
     let sql = format!("{ADVANCE_JOB_TO_NEXT_RUN_SQL} RETURNING {JOB_QUEUE_COLUMNS_SQL}");
     let row = bound_advance_query!(sqlx::AssertSqlSafe(sql), update)
         .fetch_one(&mut **tx)
@@ -122,18 +116,13 @@ pub(crate) async fn advance_locked_job_to_next_run_tx(
     row.into_record()
 }
 
-/// Advances only while the exact live lease still owns the locked row.
-///
-/// The second lease predicate is intentional: time can pass after the initial
-/// `FOR UPDATE`, so lifecycle completion must re-check expiry at mutation time.
+// Intentional second lease-expiry predicate: time can pass after FOR UPDATE.
 pub(crate) async fn advance_live_lease_to_next_run_tx(
     tx: &mut DbTx<'_>,
     update: &AdvanceJobToNextRun<'_>,
     guard: LiveLeaseGuard<'_>,
     error_context: &'static str,
 ) -> Result<Option<JobQueueRecord>> {
-    // The suffix is a fixed internal SQL fragment; request data is bound below
-    // and can never alter query structure.
     let sql = format!(
         "{ADVANCE_JOB_TO_NEXT_RUN_SQL}{LIVE_LEASE_GUARD_SQL} RETURNING {JOB_QUEUE_COLUMNS_SQL}"
     );

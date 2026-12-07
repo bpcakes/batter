@@ -5,7 +5,6 @@ use sqlx::migrate::{Migration, MigrationType};
 
 use crate::MIGRATOR;
 
-/// The version of the compiled `runledger-postgres` crate, not the host crate.
 pub const RUNLEDGER_POSTGRES_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static BUNDLE: LazyLock<MigrationBundle> = LazyLock::new(|| {
@@ -58,7 +57,6 @@ pub struct MigrationBundle {
 }
 
 impl MigrationBundle {
-    /// Release identity, conservatively including changes unrelated to migrations.
     #[must_use]
     pub const fn library_version(&self) -> &'static str {
         RUNLEDGER_POSTGRES_VERSION

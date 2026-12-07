@@ -11,12 +11,8 @@ use crate::{MemoryBatchError, MemoryStoreConfig, MemoryStoreStats, PoisonedShard
 
 mod session;
 
-/// The one conversion of a stored entry's remaining lifetime, in clock
-/// milliseconds, to a delay. A fixed-window entry lives at most one window,
-/// and a GCRA entry at most its policy's full refill time, which can exceed
-/// one period; `runlimit-core` bounds both by `MAX_WINDOW` when it validates
-/// the policy, far below `u64::MAX` milliseconds, so the narrowing cannot
-/// fail.
+// `runlimit-core` bounds both window and refill time by MAX_WINDOW (<< u64::MAX ms),
+// so this narrowing cast cannot fail.
 pub(crate) fn remaining_duration(millis: u128) -> Duration {
     Duration::from_millis(u64::try_from(millis).expect(
         "a stored entry's remaining lifetime is bounded by its validated window or full refill",
@@ -52,9 +48,6 @@ impl Hasher for PassThroughHasher {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        // `PrehashedCounterKey` always uses `write_u64`. Keep the required
-        // byte-oriented fallback well-defined in case that implementation is
-        // changed later.
         for &byte in bytes {
             self.0 = self.0.rotate_left(8) ^ u64::from(byte);
         }
@@ -177,8 +170,6 @@ impl<E> Shard<E> {
         })
     }
 
-    /// Builds the denial for a new key that cannot fit in this full shard,
-    /// with the delay until the earliest stored entry expires when one exists.
     fn storage_capacity_denial(&self, now_millis: u128) -> Denial {
         Denial::StorageCapacity {
             retry_after: self
@@ -430,13 +421,8 @@ fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-/// Hashes a logical counter key for a local shard and map bucket.
-///
-/// Subject keys are opaque HMAC-SHA-256 output (or caller-supplied
-/// cryptographically opaque digests), so their bits are already uniform and
-/// attacker-resistant. Mix in the policy fingerprint so successive
-/// configurations of one subject do not all collide, without paying for a
-/// second keyed hash.
+// Subject keys are already uniform HMAC-SHA-256 digests; mix in policy
+// fingerprint directly without paying for a second keyed hash.
 pub(crate) fn counter_key_hash(key: CounterKey) -> u64 {
     leading_u64(key.subject().as_bytes())
         ^ leading_u64(key.fingerprint().as_bytes()).rotate_left(32)

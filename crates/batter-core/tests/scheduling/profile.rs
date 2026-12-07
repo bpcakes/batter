@@ -122,8 +122,6 @@ async fn blocked_runtime(case: Case) {
     };
     let blocker = async {
         case.event("runtime-blocked");
-        // Block the thread polling block_on after its short timer was polled.
-        // Worker threads may drive time, but cannot poll this parent future.
         loop {
             std::thread::park();
         }

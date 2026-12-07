@@ -245,9 +245,6 @@ pub enum ProviderEffectState {
 }
 
 impl ProviderEffectState {
-    // Read-time projection covers failures for which the handler cannot safely
-    // persist another transition (lost lease, unavailable DB, cancellation).
-
     fn from_database(value: &str) -> Result<Self, StorageError> {
         match value {
             "AWAITING_ATTEMPT" => Ok(Self::AwaitingAttempt),
@@ -592,7 +589,6 @@ enum CommandLookup<'a> {
     Id(Uuid),
 }
 
-// Both owner-scoped reads use one SQL snapshot and one identity/projection check.
 async fn load_command_at<E: PgExecutor + ?Sized>(
     connection: &mut E,
     owner: OwnerId,

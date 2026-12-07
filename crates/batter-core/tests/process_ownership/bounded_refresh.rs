@@ -1,4 +1,3 @@
-//! The process-task migration must retain fatal work at the task boundary.
 use super::*;
 use batter_core::{
     admission::{Admission, AdmissionError, Bulkhead, BulkheadCapacity, BulkheadError},
@@ -40,8 +39,6 @@ async fn unobserved_task_failure_initiates_drain_and_retains_original_source() {
     ));
 }
 
-// Same exhaustive mapping as the CHANGELOG's process-task migration. Skips are
-// application-selected nonfatal values, while retained fatal work stays fatal.
 fn refresh_task_result(
     result: Result<(), BulkheadError<Fatal<std::io::Error>>>,
 ) -> RefreshTaskResult {

@@ -75,7 +75,6 @@ where
         policies,
         hasher,
         |input: AuthInput| async move {
-            // Prove async authentication fits without a caller-owned middleware layer.
             tokio::task::yield_now().await;
             match input
                 .headers
@@ -259,7 +258,6 @@ async fn timeout_renderer_cannot_reclaim_writer_from_cloned_request_parts() {
         attempts_in_renderer.fetch_add(1, Ordering::SeqCst);
         let mut request = Request::from_parts(parts.clone(), Body::empty());
         if let Some(writer) = QuotaRecorder::take(&mut request) {
-            // Negative control: a reclaimed writer could erase a terminal fact.
             drop(writer.start());
         }
         failure.status().into_response()

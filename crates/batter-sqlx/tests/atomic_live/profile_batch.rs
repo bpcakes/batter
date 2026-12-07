@@ -36,7 +36,6 @@ async fn idle_acquisition_statement_count_is_bounded_with_custom_settings() -> R
                     .await?;
                 drop(connection);
                 for _ in 0..2 {
-                    // Exclude release normalization from acquisition accounting.
                     bounded(async {
                         while database.pool().num_idle() != 1 {
                             tokio::task::yield_now().await;
@@ -80,8 +79,6 @@ async fn batched_profiles_preserve_large_declarations_and_statement_count() -> R
             PgSessionTimeouts::disabled(),
         )?;
         let mut connection = fixture.pool.acquire().await?;
-        // Cross the previous 1664-target limit. Every value is checked,
-        // including quotes and SQL-looking content passed as data.
         let names: Vec<_> = (0..1700).map(|i| format!("batch.value_{i}")).collect();
         let values: Vec<_> = (0..1700)
             .map(|i| format!("value '{i}'; SELECT 1 --"))
@@ -121,8 +118,6 @@ async fn profile_timeout_display_units_preserve_exact_milliseconds() -> Result {
             (i32::MAX as u64, "2147483647ms"),
         ] {
             let duration = Duration::from_millis(millis);
-            // Keep the total/idle limits disabled so this representation test
-            // does not depend on completing a transaction within a tiny limit.
             let timeouts =
                 PgSessionTimeouts::new(Duration::ZERO, duration, Duration::ZERO, Duration::ZERO)?;
             let profile = PgSessionProfile::new(&login, &login, vec!["public".into()], timeouts)?;
@@ -136,8 +131,6 @@ async fn profile_timeout_display_units_preserve_exact_milliseconds() -> Result {
                     .bind(style)
                     .execute(&mut *connection)
                     .await?;
-                // Exercise the production conversion, including all declared
-                // timeout slots, so it cannot diverge from a test-only replica.
                 let observed = sqlx::query(include_str!("../../src/profile/validation.sql"))
                     .bind(vec!["public"])
                     .bind(vec![

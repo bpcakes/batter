@@ -1,4 +1,3 @@
-//! Role/schema regression: admission evidence is written by an invoker trigger.
 use super::*;
 use sqlx::postgres::PgPoolOptions;
 

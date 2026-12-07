@@ -1,5 +1,3 @@
-//! The idle and total bounds end a body the application left running.
-
 use super::support::{Escaped, assert_finished, budget, client, drain, get, next, paused, ready};
 use crate::capture::Capture;
 use axum::{
@@ -102,7 +100,6 @@ fn polling_without_a_timer_driver_cancels_the_body_before_the_panic_escapes() {
     }
 }
 
-/// One chunk every `every`, forever, ignoring every signal it was given.
 fn endless(every: Duration) -> Body {
     Body::from_stream(stream::unfold((), move |()| async move {
         tokio::time::sleep(every).await;
@@ -110,8 +107,6 @@ fn endless(every: Duration) -> Body {
     }))
 }
 
-/// Poll frames until the body errors, returning the frames seen, the error and
-/// the time it took on the paused clock.
 async fn until_error(body: &mut Body) -> (usize, String, Duration) {
     let started = Instant::now();
     let mut frames = 0;
@@ -141,7 +136,6 @@ fn budget_rejects_zero_unrepresentable_and_inverted_bounds() {
         BodyBudget::new(Duration::MAX, second),
         Err(ConfigurationError::TooLarge("HTTP body total budget"))
     );
-    // The total is capped at one year, well inside what Tokio can represent.
     let year = Duration::from_secs(365 * 24 * 60 * 60);
     assert_eq!(
         BodyBudget::new(year, second).map(BodyBudget::total),
@@ -151,7 +145,6 @@ fn budget_rejects_zero_unrepresentable_and_inverted_bounds() {
         BodyBudget::new(year + second, second),
         Err(ConfigurationError::TooLarge("HTTP body total budget"))
     );
-    // An idle wait as long as the total could never end the body first.
     for idle in [2 * second, second] {
         assert_eq!(
             BodyBudget::new(second, idle),
@@ -176,7 +169,6 @@ fn a_source_that_stops_producing_is_ended_at_the_idle_bound() {
                     route(move |admitted: AdmittedRequest| async move {
                         admitted.into_streaming_response(budget(60, 5), |scope| {
                             escaped.keep(scope.context());
-                            // One frame, then nothing.
                             Body::from_stream(stream::unfold(true, |first| async move {
                                 if !first {
                                     std::future::pending::<()>().await;
@@ -200,9 +192,6 @@ fn a_source_that_stops_producing_is_ended_at_the_idle_bound() {
     assert!(event.contains("bytes=6"), "{event}");
 }
 
-/// The idle bound is checked before a frame is accepted: a source that
-/// becomes ready only after its armed wait expired, before the body was
-/// polled again, does not extend the body.
 #[test]
 fn a_frame_ready_only_after_the_idle_bound_expired_is_not_accepted() {
     let capture = Capture::new();
@@ -230,10 +219,8 @@ fn a_frame_ready_only_after_the_idle_bound_expired_is_not_accepted() {
         .await;
         let mut response = get(&app, "/").await;
         let body = response.body_mut();
-        // Nothing is ready, so the first poll arms the idle bound.
         let first = poll_fn(|cx| Poll::Ready(Pin::new(&mut *body).poll_frame(cx))).await;
         assert!(first.is_pending());
-        // The wait expires, and only then does the source become ready.
         tokio::time::advance(Duration::from_secs(6)).await;
         sender.send(Bytes::from_static(b"late;")).unwrap();
         next(body).await.expect("the body ended with an error")
@@ -255,7 +242,6 @@ fn a_source_that_never_stops_is_ended_at_the_total_bound() {
             GuardedRouter::new().route(
                 "/",
                 route(|admitted: AdmittedRequest| async move {
-                    // Every wait is well inside the idle bound.
                     admitted.into_streaming_response(budget(10, 5), |_scope| {
                         endless(Duration::from_secs(3))
                     })
@@ -273,7 +259,6 @@ fn a_source_that_never_stops_is_ended_at_the_total_bound() {
     assert!(event.contains("bytes=15"), "{event}");
 }
 
-/// A frame restarts the idle wait: three seconds apart never trips five.
 #[test]
 fn each_frame_restarts_the_idle_wait() {
     let capture = Capture::new();

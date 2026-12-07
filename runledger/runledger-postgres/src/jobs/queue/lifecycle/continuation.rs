@@ -73,7 +73,6 @@ pub async fn complete_job_continuation(
     .await
 }
 
-/// Closes an exact live lease and schedules the next run of the job.
 pub async fn complete_job_continuation_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -100,7 +99,6 @@ pub async fn complete_job_continuation_with_outcome(
     .await
 }
 
-/// Closes an exact live lease, schedules the next run, and returns its outcome.
 pub async fn complete_job_continuation_with_outcome_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,

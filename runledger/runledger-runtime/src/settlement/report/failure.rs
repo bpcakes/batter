@@ -25,14 +25,15 @@ use crate::config::JobsConfigValidationError;
 /// [`RuntimeShutdownReport::classify`]: crate::RuntimeShutdownReport::classify
 #[derive(Clone)]
 pub enum RuntimeShutdownFailure {
-    /// The external stop input returned an error retained by the report.
-    Signal { source: RuntimeShutdownSignalError },
+    Signal {
+        source: RuntimeShutdownSignalError,
+    },
     /// The external stop input panicked while it was polled or destroyed.
     /// Detailed, redacted-by-default evidence remains on the report.
     SignalPanicked,
-    /// A supervised loop returned `Completed` instead of the expected shutdown exit.
-    LoopExitedUnexpectedly { task: &'static str },
-    /// A supervised loop rejected its configuration after build validation.
+    LoopExitedUnexpectedly {
+        task: &'static str,
+    },
     LoopInvalidConfig {
         task: &'static str,
         source: JobsConfigValidationError,
@@ -50,16 +51,18 @@ pub enum RuntimeShutdownFailure {
         task: &'static str,
         source: Arc<JoinError>,
     },
-    /// A handler, observer or hook was interrupted while stopping, so
-    /// descendants it may have created cannot be accounted for.
-    CallbackInterrupted { callback: &'static str },
+    CallbackInterrupted {
+        callback: &'static str,
+    },
     /// Callbacks were interrupted before stopping began. This count never
     /// expires and permanently disqualifies cooperative cleanup.
-    EarlierCallbackInterruptions { count: u64 },
-    /// Native work had not settled when the graceful allowance elapsed.
+    EarlierCallbackInterruptions {
+        count: u64,
+    },
     GracefulTimeout,
-    /// Tasks did not settle within the total allowance after aborting.
-    AbortTimeout { unjoined: NonZeroUsize },
+    AbortTimeout {
+        unjoined: NonZeroUsize,
+    },
     /// The budget could not be represented as a deadline, so no settlement time
     /// was allowed. [`RuntimeShutdownReport::deadline_error`] retains the
     /// rejected allowance. Validation at construction cannot prove that the

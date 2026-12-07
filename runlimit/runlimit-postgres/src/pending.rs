@@ -1,6 +1,3 @@
-//! Response metadata measured from the evaluation sample, and the one place
-//! both quota limiters re-measure it from their path's last database response.
-
 use std::time::Duration;
 
 use runlimit_core::{Allowance, Capacity, Denial, QuotaDenial, QuotaMode, gcra};
@@ -10,21 +7,16 @@ use crate::{CheckError, admission::Admission};
 
 pub(crate) const STORED_USAGE_EXCEEDS_POLICY_LIMIT: &str = "stored usage exceeds its policy limit";
 
-/// Database-clock time between the evaluation sample and a later response,
-/// saturating at zero when the clock stepped backwards.
 pub(crate) fn authoritative_elapsed(start: DateTime<Utc>, end: DateTime<Utc>) -> Duration {
     end.signed_duration_since(start)
         .to_std()
         .unwrap_or(Duration::ZERO)
 }
 
-/// Allowance metadata as evaluated at the database sample.
 pub(crate) trait SampledAllowance {
     fn sampled(&self) -> Allowance;
 }
 
-/// A fixed-window allowance whose stored usage was validated against its
-/// policy limit.
 #[derive(Debug)]
 pub(crate) struct PendingAllowance {
     allowance: Allowance,
@@ -75,12 +67,6 @@ pub(crate) enum PendingDenial {
     StorageCapacity,
 }
 
-/// An evaluated transaction outcome whose delays still count from the
-/// evaluation sample.
-///
-/// `A` is the backend's evaluated allowance, kept whole because a backend may
-/// still have to persist it. A denial names the first denied check in caller
-/// order and the quota mode of that check's policy.
 #[derive(Debug)]
 pub(crate) enum Pending<A> {
     Allowed(Vec<A>),
@@ -92,17 +78,9 @@ pub(crate) enum Pending<A> {
 }
 
 impl<A: SampledAllowance> Pending<A> {
-    /// Finalizes response metadata without changing the evaluated transition:
-    /// every delay loses the authoritative time that passed since the sample,
-    /// saturating at zero.
-    ///
-    /// Only a quota denial can be shadowed. A storage-capacity denial is
-    /// always enforced and carries no quota delay.
     pub(crate) fn finish(self, authoritative_elapsed: Duration) -> Admission {
         match self {
             Self::Allowed(allowances) => Admission::Allowed(
-                // Consuming the evaluated allowances lets a fixed-window
-                // response reuse their buffer instead of allocating another.
                 allowances
                     .into_iter()
                     .map(|allowance| {
@@ -181,7 +159,6 @@ mod tests {
                 Duration::from_millis(250).saturating_sub(elapsed),
             )
             .unwrap();
-            // Persisted logical time is deliberately ahead of the database sample.
             let gcra = gcra::PendingAllowance {
                 tat_scaled: 36_002_500,
                 expires_at_millis: 3_600_250,

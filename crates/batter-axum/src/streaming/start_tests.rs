@@ -24,8 +24,6 @@ fn get(headers: &[(&'static str, &'static str)], exact: Option<u64>) -> Option<u
     declared(Method::GET, StatusCode::OK, headers, exact)
 }
 
-/// A `Content-Length` declares a length only as plain digits, repeated only
-/// with one value; anything else leaves the body's exact size, if it has one.
 #[test]
 fn a_content_length_declares_a_length_only_as_one_plain_number() {
     const LENGTH: &str = "content-length";
@@ -39,7 +37,6 @@ fn a_content_length_declares_a_length_only_as_one_plain_number() {
         assert_eq!(get(&[(LENGTH, malformed)], None), None, "{malformed:?}");
         assert_eq!(get(&[(LENGTH, malformed)], Some(5)), Some(5));
     }
-    // One past `u64::MAX` overflows and declares nothing.
     assert_eq!(
         get(&[(LENGTH, "18446744073709551615")], None),
         Some(u64::MAX)
@@ -47,8 +44,6 @@ fn a_content_length_declares_a_length_only_as_one_plain_number() {
     assert_eq!(get(&[(LENGTH, "18446744073709551616")], None), None);
 }
 
-/// Without a `Content-Length` the body's exact size is the declaration, and
-/// a body of unknown size declares none. No other header takes part.
 #[test]
 fn the_bodys_exact_size_declares_a_length_without_a_header() {
     assert_eq!(get(&[], Some(5)), Some(5));
@@ -63,8 +58,6 @@ fn the_bodys_exact_size_declares_a_length_without_a_header() {
     );
 }
 
-/// A response that carries no content declares no length for its body,
-/// whatever its headers or its body's size say.
 #[test]
 fn a_response_without_content_declares_no_length() {
     let length: &[(&'static str, &'static str)] = &[("content-length", "10")];
@@ -86,7 +79,6 @@ fn a_response_without_content_declares_no_length() {
         declared(Method::CONNECT, StatusCode::OK, length, None),
         None
     );
-    // A refused CONNECT is an ordinary response with content.
     assert_eq!(
         declared(Method::CONNECT, StatusCode::FORBIDDEN, length, None),
         Some(10)

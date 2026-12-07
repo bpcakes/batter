@@ -47,7 +47,6 @@ impl MigrationCleanupError {
         &self.operation
     }
 
-    /// Independent advisory-lock release failure; may contain native details.
     #[must_use]
     pub fn unlock_error(&self) -> &MigrateError {
         &self.unlock

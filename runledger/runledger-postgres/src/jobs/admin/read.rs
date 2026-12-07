@@ -31,7 +31,6 @@ pub async fn list_jobs(pool: &DbPool, filter: &JobListFilter<'_>) -> Result<Vec<
     .await
 }
 
-/// Lists jobs within an application-authorized, explicit visibility scope.
 pub async fn list_jobs_with_scope(
     pool: &DbPool,
     filter: &JobReadListFilter<'_>,
@@ -100,7 +99,6 @@ pub async fn get_job_by_id(
     get_job_by_id_with_scope(pool, JobReadScope::from_legacy(organization_id), job_id).await
 }
 
-/// Reads within an application-authorized, explicit job visibility scope.
 pub async fn get_job_by_id_with_scope(
     pool: &DbPool,
     scope: JobReadScope,
@@ -153,7 +151,6 @@ pub async fn get_job_by_id_with_scope(
     row.map(JobQueueRow::into_record).transpose()
 }
 
-/// Tenant-only compatibility wrapper for [`get_job_payload_by_idempotency_key_with_scope`].
 pub async fn get_job_payload_by_idempotency_key(
     pool: &DbPool,
     organization_id: Uuid,
@@ -195,7 +192,6 @@ pub async fn get_job_payload_by_idempotency_key_with_scope(
     Ok(row.map(|row| (row.id, row.payload)))
 }
 
-/// Tenant-only compatibility wrapper for [`get_latest_job_payload_for_run_with_scope`].
 pub async fn get_latest_job_payload_for_run(
     pool: &DbPool,
     organization_id: Uuid,
@@ -259,7 +255,6 @@ pub async fn list_job_events(
     .await
 }
 
-/// Reads within an application-authorized, explicit job visibility scope.
 pub async fn list_job_events_with_scope(
     pool: &DbPool,
     scope: JobReadScope,

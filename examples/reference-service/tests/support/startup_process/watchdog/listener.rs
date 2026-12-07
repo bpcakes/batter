@@ -4,7 +4,6 @@ use std::{
     path::PathBuf,
 };
 
-/// Own the receiver before spawn; drop removes only this private fixture path.
 pub(super) struct Announcement {
     socket: UnixDatagram,
     directory: PathBuf,

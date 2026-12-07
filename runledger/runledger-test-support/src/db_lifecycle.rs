@@ -54,8 +54,6 @@ async fn migrate(pool: &PgPool) {
 }
 
 async fn build_migrated_template(reservation: &mut OwnedSemaphorePermit) -> String {
-    // Admission has already reserved this caller's capacity. Use one of its
-    // permits for the migration and admin connections in sequence.
     let permit = reservation
         .split(1)
         .expect("pool reservation includes an admin connection");
@@ -168,8 +166,6 @@ impl std::fmt::Debug for EphemeralDatabaseIdentity {
 }
 
 impl EphemeralDatabase {
-    // The sealed template lasts until its private container is removed. An
-    // interrupted build still owns ordinary database cleanup until this point.
     fn retain_in_owned_container(mut self, reservation: &mut OwnedSemaphorePermit) -> String {
         reservation.merge(self.permit.take().expect("active database reservation"));
         std::mem::take(&mut self.identity.name)
@@ -430,8 +426,6 @@ mod tests {
         let (pool, database) = setup_ephemeral_pool("support_tracked", 1).await;
         assert!(relation_exists(&pool, "job_queue").await);
         assert!(relation_exists(&pool, "_sqlx_migrations").await);
-        // PostgreSQL clones relations but gives the new database its own ACL
-        // and role settings. Catch any migration that makes these differ.
         assert_eq!(database_attributes(&pool).await, direct_attributes);
         teardown_ephemeral_pool(pool, database).await;
     }

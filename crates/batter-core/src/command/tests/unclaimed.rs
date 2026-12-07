@@ -1,5 +1,3 @@
-//! A report nobody claims is destroyed under the dispatcher that started it.
-
 use super::{budget, parent};
 use crate::{BoxError, command::Command};
 use std::{
@@ -42,7 +40,6 @@ fn capturing() -> (Buffer, tracing::Dispatch) {
 
 const DESTROYED: &str = "unclaimed work value destroyed";
 
-/// A work value that reports its destruction, and where it happened.
 struct Announced {
     destroyed: Option<oneshot::Sender<()>>,
 }
@@ -51,14 +48,11 @@ impl Drop for Announced {
     fn drop(&mut self) {
         tracing::info!("{DESTROYED}");
         if let Some(destroyed) = self.destroyed.take() {
-            // The receiver outlives the command; a lost report fails the test.
             let _ = destroyed.send(());
         }
     }
 }
 
-/// Whether the coordinator or the dropped owner frees the output depends on
-/// scheduling; either way it must reach the dispatcher that started the command.
 #[tokio::test]
 async fn unclaimed_owner_report_is_destroyed_under_the_starting_dispatcher() {
     let (started_output, starting) = capturing();
@@ -82,7 +76,6 @@ async fn unclaimed_owner_report_is_destroyed_under_the_starting_dispatcher() {
         })
     });
     let owner = tracing::dispatcher::with_default(&starting, || command.start_without_signals());
-    // Cleanup runs only after work returned its value; nobody then claims it.
     finalization.await.expect("cleanup ran");
     drop(owner);
     destruction

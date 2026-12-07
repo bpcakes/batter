@@ -501,7 +501,6 @@ fn add_all_kind_group(policy: &mut AuthorityPolicyBuilder, ordinal: usize) {
     }
     policy.relations.push(RelationPolicy {
         relation,
-        // DELETE cannot satisfy the column SELECT requirements.
         privileges: allowed(ObjectPrivilege::Delete),
         columns: columns
             .into_iter()
@@ -569,12 +568,6 @@ fn near_capacity_validation_indexes_every_declared_object_kind_once() {
 
     policy.validate_counted(&operations).unwrap();
 
-    // 400 groups of eight declarations, allowances and requirements, plus
-    // 398 unused declarations and two database entries fill the 10,000 budget.
-    // Check 2,400 relation-kind identities and index 3,598 declarations. Each
-    // group makes 20 decisions: relation 2,
-    // columns 4 each, sequence 2, schema 2, routine 3, type 2, parameter 1.
-    // Every keyed inventory has hundreds of distinct required lookups.
     assert_eq!(
         operations.load(Ordering::Relaxed),
         EXPECTED_LOGICAL_OPERATIONS
@@ -638,10 +631,6 @@ fn near_capacity_validation_counts_public_conflicts_and_schema_discovery() {
     let policy = near_capacity_public_discovery_policy().build().unwrap();
     let operations = AtomicUsize::new(0);
     policy.validate_counted(&operations).unwrap();
-    // Exactly 10,000 aggregate entries. Index 2,000 grants and 2,000 schemas;
-    // probe 2,000 overrides. Each of 3,998 default-backed requirements performs
-    // two discovery decisions and one relation lookup; the final PUBLIC grant
-    // supplies the remaining requirement without a discovery or role lookup.
     assert_eq!(operations.load(Ordering::Relaxed), 13_999 + 3 * 3_998);
 
     let mut duplicate = policy.to_builder();
@@ -669,7 +658,6 @@ fn large_validation_preserves_user_schema_discovery_and_system_schema_rejection(
     let policy = draft.build().unwrap();
     let operations = AtomicUsize::new(0);
     policy.validate_counted(&operations).unwrap();
-    // UserSchemas needs no schema-name index; the other decisions are identical.
     assert_eq!(operations.load(Ordering::Relaxed), 11_999 + 3 * 3_998);
     let mut rejected = policy.to_builder();
     rejected.required_privileges.last_mut().unwrap().object =

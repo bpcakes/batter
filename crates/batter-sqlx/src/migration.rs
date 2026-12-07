@@ -1,12 +1,9 @@
-//! Replay-consent guard for non-transactional SQLx migrations.
-
 use std::fmt;
 
 use sqlx::migrate::Migrator;
 
 use crate::SqlxFailure;
 
-/// Whether a migration path allows SQLx 0.9.1's non-transactional driver resend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoTxMigrationPolicy {
     Reject,
@@ -160,8 +157,6 @@ mod tests {
         )
     }
 
-    /// Minimal PostgreSQL v3 peer that completes startup and counts non-Terminate
-    /// frontend frames sent by the client before disconnect.
     async fn start_recording_peer() -> (
         PgConnectOptions,
         Arc<AtomicUsize>,

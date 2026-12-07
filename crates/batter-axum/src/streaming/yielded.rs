@@ -1,4 +1,3 @@
-//! Move only transport-owned storage across the application's tracing boundary.
 use super::{BodyEnd, LiveBody, OwnedBody};
 use axum::{
     body::{Bytes, HttpBody},
@@ -8,8 +7,6 @@ use http_body::Frame;
 use std::task::Poll;
 use tokio::time::Instant;
 
-/// A ready source answer whose application queries are complete. All of these
-/// must settle the preceding wait before the body commits its outcome.
 pub(super) enum ReadyAnswer {
     Data {
         bytes: Bytes,
@@ -113,7 +110,6 @@ impl OwnedBody {
         }
     }
 
-    /// Late frames can contain original trailers even before detachment begins.
     pub(super) fn reject_frame(
         &mut self,
         end: BodyEnd,
@@ -138,9 +134,8 @@ impl OwnedBody {
 }
 
 impl LiveBody {
-    /// Keep the previous poller registered through frame preparation so
-    /// cancellation can wake it if a source query unwinds. Releasing it can
-    /// run a task destructor, which counts against this frame's deadline.
+    // Keep the old waker registered through prep so cancellation wakes unwinds;
+    // dropping it can run a task destructor, which counts against this deadline.
     fn finish_frame_wait(&mut self, idle_deadline: Instant) -> Option<BodyEnd> {
         if let Some(end) = self.overdue(idle_deadline) {
             return Some(end);
@@ -160,8 +155,6 @@ fn original_values(
         .chain(trailers.into_iter().map(|(_, value)| value))
 }
 
-/// A value scan and copy are synchronous. Check before starting each one.
-/// Keep replaced values for protected destruction, including on interruption.
 fn detach_trailers(
     trailers: &mut HeaderMap,
     originals: &mut Vec<HeaderValue>,

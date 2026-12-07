@@ -1,5 +1,3 @@
-//! Hidden progress from manual builders must not authorize interrupted-index repair.
-
 use std::time::Duration;
 
 use runledger_postgres::{
@@ -362,10 +360,6 @@ async fn assert_hidden_build_correlation(same_table: bool) {
     fixture.teardown().await;
 }
 
-/// An ordinary build holds `ShareLock`, not `ShareUpdateExclusiveLock`, on its
-/// table. Another session's uncommitted relation under the same name keeps it
-/// waiting in its catalog insert with that lock granted and a progress row the
-/// restricted owner cannot read, so it must defer repair like a concurrent one.
 #[tokio::test]
 async fn hidden_ordinary_build_defers_repair_on_its_table() {
     let fixture = RestrictedOwner::fresh().await;

@@ -1,6 +1,5 @@
 use std::fmt;
 
-/// One reason a declared online index does not match its bundled migration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum OnlineIndexProblem {
@@ -9,8 +8,6 @@ pub enum OnlineIndexProblem {
     /// removed, renamed away or swapped out by `REINDEX CONCURRENTLY` since,
     /// and no builder or other migration-lock holder is visible.
     Missing,
-    /// The index exists but PostgreSQL marks it `INVALID`, typically after a
-    /// failed or interrupted concurrent build.
     Invalid,
     /// A relation with the declared name exists that is not the declared
     /// index: a different definition, an index on another table, or another
@@ -124,13 +121,11 @@ pub struct OnlineIndexPreparation {
 }
 
 impl OnlineIndexPreparation {
-    /// Indexes this call built with `CREATE INDEX CONCURRENTLY`.
     #[must_use]
     pub fn built(&self) -> &[&'static str] {
         &self.built
     }
 
-    /// Indexes that already existed, valid and with the bundled definition.
     #[must_use]
     pub fn already_valid(&self) -> &[&'static str] {
         &self.already_valid

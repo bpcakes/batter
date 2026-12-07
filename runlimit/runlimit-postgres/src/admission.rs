@@ -23,12 +23,6 @@ use crate::{
 
 const BATCH_UPDATE_RETURNED_UNDECODABLE_USAGE: &str = "batch update returned undecodable usage";
 
-/// The finalized outcome of one transaction, before it is shaped into a
-/// single-check or batch decision.
-///
-/// Allowances are in caller order with one entry per submitted check, and a
-/// denial index names a submitted check; both are validated against the
-/// submitted batch before commit or rollback.
 #[derive(Debug)]
 pub(crate) enum Admission {
     Allowed(Vec<Allowance>),
@@ -36,11 +30,6 @@ pub(crate) enum Admission {
     ShadowDenied { index: usize, denial: QuotaDenial },
 }
 
-/// Shapes a single check's admission into its decision.
-///
-/// The transaction evaluated exactly one check, so the admission carries one
-/// allowance or names index zero. Anything else is a protocol invariant
-/// failure, reported before the transaction is finalized.
 pub(crate) fn single_decision(admission: Admission) -> Result<Decision, CheckError> {
     match admission {
         Admission::Allowed(allowances) => match <[Allowance; 1]>::try_from(allowances) {
@@ -57,7 +46,6 @@ pub(crate) fn single_decision(admission: Admission) -> Result<Decision, CheckErr
     }
 }
 
-/// Shapes a batch admission into its decision for a batch of `batch_size`.
 pub(crate) fn batch_decision(
     batch_size: usize,
     admission: Admission,
@@ -67,8 +55,6 @@ pub(crate) fn batch_decision(
             "allowed batch returned a different number of allowances than submitted checks",
         ));
     }
-    // Each core rejection keeps the one stable classification `detail()`
-    // has always reported for a decision that does not fit the batch.
     let mismatch = || CheckError::storage_invariant(BATCH_MISMATCH);
     match admission {
         Admission::Allowed(allowances) => {
@@ -83,8 +69,6 @@ pub(crate) fn batch_decision(
     }
 }
 
-/// The classification of a batch decision that does not fit the submitted
-/// batch.
 pub(crate) const BATCH_MISMATCH: &str = "batch decision did not match the submitted batch";
 
 #[derive(Debug)]
@@ -104,7 +88,6 @@ pub(crate) struct BatchSqlInput {
 impl BatchSqlInput {
     pub(crate) fn from_checks(checks: &[Check<'_>]) -> Self {
         let counter_keys = checks.iter().map(Check::counter_key).collect::<Vec<_>>();
-        // One-based input positions, in lock (counter key) order.
         let mut lock_order = counter_keys.iter().zip(1_i64..).collect::<Vec<_>>();
         lock_order.sort_unstable_by_key(|(key, _)| *key);
 
@@ -154,12 +137,8 @@ struct BatchPreflight {
     denial: Option<(usize, PendingDenial)>,
 }
 
-/// Shapes the evaluated outcome with `build`, then finalizes the transaction:
-/// an allowance commits and a denial rolls back.
-///
-/// `build` runs before the transaction is finalized, so a malformed response
-/// is reported as a pre-commit failure and never as a decision that may
-/// already have consumed quota.
+// Run `build` before finalizing the txn so malformed responses fail pre-commit
+// instead of after consuming quota.
 pub(crate) async fn finalize<A, D>(
     transaction: CheckTransaction<'_>,
     pending: Pending<A>,
@@ -184,8 +163,6 @@ where
     }
 }
 
-/// Runs one fixed-window admission transaction and shapes its outcome with
-/// `build`.
 pub(crate) async fn run_check_transaction<D>(
     connection: &mut BoundedConnection<transaction::Check>,
     input: &BatchSqlInput,
@@ -551,9 +528,6 @@ async fn upsert_batch(
     Ok((allowances, response_now))
 }
 
-/// A policy window as an exact `INTERVAL` of microseconds. Every
-/// [`QuotaPeriod`]'s microsecond count fits `BIGINT`, which `runlimit-core`
-/// checks at compile time.
 pub(crate) const fn interval(window: QuotaPeriod) -> PgInterval {
     PgInterval {
         months: 0,

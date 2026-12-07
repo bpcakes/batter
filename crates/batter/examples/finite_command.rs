@@ -22,7 +22,6 @@ use std::{
     time::Duration,
 };
 
-/// The native reply. It derives no `Clone`: the command owner moves it out.
 struct EchoReply {
     bytes: Vec<u8>,
 }
@@ -37,7 +36,6 @@ enum Work {
 }
 
 impl Work {
-    /// Waiting for an operator's signal needs a longer work budget.
     fn budget(self) -> Duration {
         match self {
             Self::UntilSignal => Duration::from_secs(30),
@@ -64,8 +62,6 @@ enum CommandError {
     Cleanup,
 }
 
-/// Build the inert command. Nothing binds, runs or spawns until it is started:
-/// the executable root starts it with signals, helpers and tests without.
 fn command(
     context: OperationContext,
     work: Work,
@@ -83,8 +79,6 @@ fn command(
     Ok(Command::new(context, cleanup, move |scope| {
         Box::pin(async move {
             scope.stage("command.echo")?;
-            // This is application-specific reporting, not resource acquisition.
-            // Register first so it runs after the native socket reference is released.
             scope
                 .reserve_cleanup("completion")?
                 .register(move || async move {
@@ -137,8 +131,6 @@ fn parse(arguments: &[OsString]) -> Option<(Work, CleanupResult)> {
     }
 }
 
-/// The executable root, the only place that selects Unix signals: SIGINT or
-/// SIGTERM cancels work, and the registered cleanup still runs to completion.
 async fn root(arguments: &[OsString]) -> Result<ExitCode, BoxError> {
     let Some((work, cleanup_result)) = parse(arguments) else {
         eprintln!(
@@ -149,11 +141,9 @@ async fn root(arguments: &[OsString]) -> Result<ExitCode, BoxError> {
     };
     let context = OperationOwner::new(work.budget())?.into_context();
     let owner = command(context, work, cleanup_result)?.start_with_unix_signals()?;
-    // Default command diagnostics retain causes without formatting their contents.
     Ok(match owner.finish().await {
         Ok(success) => {
             let cleanup_succeeded = success.cleanup().is_success();
-            // Only the complete contract moves the reply out: no expect, no Clone.
             let reply = success.into_value();
             println!(
                 "work succeeded: true; work interrupted: false; \
@@ -183,7 +173,6 @@ async fn root(arguments: &[OsString]) -> Result<ExitCode, BoxError> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode, BoxError> {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     root(&arguments).await

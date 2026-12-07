@@ -125,7 +125,6 @@ use runlimit_core::{BatchDecision, Check, Decision, Limiter};
 use runlimit_postgres::{MaintenanceError, PostgresConfig, PostgresGcraLimiter, PostgresLimiter};
 use std::{fmt, future::Future, num::NonZeroU32, time::Duration};
 
-/// How far each run's budget exceeds the native acquisition and operation bounds.
 const NATIVE_CLASSIFICATION_MARGIN: Duration = Duration::from_secs(1);
 
 /// A validated cleanup schedule for one maintained PostgreSQL limiter.

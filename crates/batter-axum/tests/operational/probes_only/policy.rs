@@ -1,7 +1,3 @@
-//! Status, severity and response-header policy enforcement on `ProbeBoundary`.
-//! Renderer isolation is covered with the other renderer surfaces in
-//! `operational/renderer_isolation.rs`.
-
 use super::{assert_not_private, assert_private, body_text, completions, request};
 use crate::capture::Capture;
 use axum::{

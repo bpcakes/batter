@@ -1,9 +1,4 @@
 //! PostgreSQL 18 acceptance controls for the generic verification contract.
-//!
-//! These cases intentionally provision their own uniquely named roles and
-//! schemas through an explicitly supplied administrative connection.  They
-//! are ignored by ordinary workspace gates and selected by
-//! `scripts/test_sqlx_live.sh`.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -86,9 +81,6 @@ fn names_policy(
     )?;
     let column_policies = if table == names.table_a {
         vec![
-            // `visible` deliberately has no column ACL in the fixture. Its
-            // presence proves requested columns are catalog identities, not
-            // only rows with an explicit attacl value.
             ColumnPolicy {
                 column: Identifier::new("visible")?,
                 privileges: vec![AllowedPrivilege::privilege(ObjectPrivilege::Select)],
@@ -196,9 +188,6 @@ fn names_policy(
                 allow_owner: false,
                 allow_security_definer: false,
             }],
-            // Composite row types owned by declared relations inherit the
-            // relation's owner allowance and an implicit USAGE allowance;
-            // only this standalone enum remains an explicit TypePolicy.
             types: [type_name]
                 .into_iter()
                 .map(|type_name| TypePolicy {
@@ -258,7 +247,6 @@ fn exact_finding(
     })
 }
 
-/// Each call exercises the public pool-owned boundary with an independent budget.
 async fn verify_policy(
     pool: &sqlx::PgPool,
     policy: &VerificationPolicy,

@@ -1,5 +1,3 @@
-//! Validated manifest and its application-declared release order.
-
 use super::*;
 
 /// A validated, bounded set of managed objects, retirements and policy.
@@ -175,7 +173,6 @@ impl ManagedObjectManifest {
         self.digest
     }
 
-    /// Session advisory lock key shared by every apply of this ledger.
     pub(crate) fn lock_key(&self) -> i64 {
         let digest = Sha256::new()
             .chain_update(b"batter.managed-objects.lock\0")

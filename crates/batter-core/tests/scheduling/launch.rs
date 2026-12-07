@@ -24,8 +24,6 @@ pub struct Config {
 }
 
 pub fn receive() -> Option<Config> {
-    // An ambient variable is never launch authority. Ordinary test discovery
-    // stays inert, even when a previous command exported a fixture flag.
     if !std::env::args().skip(1).eq(CHILD_ARGS.iter().copied()) {
         return None;
     }

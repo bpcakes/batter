@@ -35,11 +35,8 @@ pub enum SchemaCompatibilityError {
     },
     Incompatible(MigrateError),
     MigrationUnlock(MigrateError),
-    /// Migration or preparation and its advisory-lock release both failed.
     MigrationCleanup(MigrationCleanupError),
-    /// A local wait for the migration lock exhausted its profile bound.
     MigrationLockTimeout(MigrationLockTimeout),
-    /// Online index execution failed; inspect the retained phase and causes.
     OnlineIndexExecution(OnlineIndexExecutionError),
     /// Guarded INVALID-index removal and its rollback both failed.
     ///
@@ -78,8 +75,6 @@ pub enum SchemaCompatibilityError {
     /// # }
     /// ```
     OnlineIndexRepairCommitUnconfirmed(crate::CommitUnconfirmed),
-    /// A declared online index of an applied migration is absent, `INVALID`,
-    /// or defined differently; see [`OnlineIndexProblem`].
     OnlineIndex {
         index: &'static str,
         problem: OnlineIndexProblem,

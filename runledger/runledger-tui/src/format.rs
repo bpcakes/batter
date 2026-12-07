@@ -3,7 +3,6 @@ use runledger_core::jobs::{JobStatus, WorkflowRunStatus, WorkflowStepStatus};
 use serde_json::Value;
 use uuid::Uuid;
 
-/// Maximum payload lines rendered/scrolled in job detail.
 pub const JOB_PAYLOAD_MAX_LINES: usize = 200;
 
 #[must_use]
@@ -76,10 +75,6 @@ pub fn format_relative_timestamp(ts: DateTime<Utc>) -> String {
 }
 
 #[must_use]
-/// Truncates to `max_chars` Unicode scalar values and appends an ellipsis.
-///
-/// The limit excludes the ellipsis and does not measure grapheme clusters or
-/// terminal display width.
 pub fn truncate_str(value: &str, max_chars: usize) -> String {
     if let Some((end, _)) = value.char_indices().nth(max_chars) {
         return format!("{}…", &value[..end]);
@@ -88,7 +83,6 @@ pub fn truncate_str(value: &str, max_chars: usize) -> String {
     value.to_owned()
 }
 
-/// Pretty-printed payload lines capped for terminal display.
 #[must_use]
 pub fn job_payload_lines(payload: &Value) -> Vec<String> {
     let pretty = serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".to_owned());

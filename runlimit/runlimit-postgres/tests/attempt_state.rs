@@ -1,18 +1,4 @@
 //! Live tests of the shared attempt lease state against PostgreSQL.
-//!
-//! The memory and PostgreSQL attempt backends answer one scripted lifecycle
-//! identically: the same admissions, denials, completions, delays and
-//! observations, in the same order. A stored row that fits no lease state is
-//! refused before commit instead of being reinterpreted. The last test pins a
-//! documented PostgreSQL limitation: a backwards server clock step re-evaluates
-//! the stored row at the earlier instant.
-//!
-//! Memory time is an injected clock. PostgreSQL time is the server clock, so
-//! the script advances it by moving every stored instant of the subject's row
-//! back by the same amount. Real time that passes while the test runs only
-//! moves the server clock forward, so a deadline reached exactly in memory is
-//! also reached in PostgreSQL, and remaining delays are compared rounded up to
-//! the script's one-minute step.
 
 #![allow(
     clippy::disallowed_methods,
@@ -31,24 +17,20 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-/// The disposable-schema fixture every live suite shares.
 #[path = "support/mod.rs"]
 mod schema;
 #[path = "attempt_state/support.rs"]
 mod support;
 use support::{Database, MINUTE, Recorder, ScriptClock, Seen, Step, completed, denied, policy};
 
-/// Initial delay 10, cap 40, quiet period 100 and lease 20, in minutes.
 fn script() -> Vec<(Step, Option<Seen>)> {
     use AttemptOutcome::{Abandoned, Failure, Success};
     use Step::{Admit, Advance, Complete};
     vec![
-        // One live lease; a second admission waits for its deadline.
         (Admit, Some(Seen::Admitted)),
         (Admit, Some(Seen::Busy(20))),
         (Advance(5), None),
         (Admit, Some(Seen::Busy(15))),
-        // Failures double the delay up to the cap; abandonment is a failure.
         (Complete(0, Failure), Some(Seen::Applied(Failure, 1, 10))),
         (Admit, Some(Seen::Backoff(10))),
         (Advance(5), None),
@@ -66,34 +48,26 @@ fn script() -> Vec<(Step, Option<Seen>)> {
         (Admit, Some(Seen::Admitted)),
         (Complete(3, Failure), Some(Seen::Applied(Failure, 4, 40))),
         (Advance(40), None),
-        // A lease that reaches its deadline uncompleted is the fifth failure,
-        // dated at the deadline, and its late success is stale.
         (Admit, Some(Seen::Admitted)),
         (Advance(20), None),
         (Admit, Some(Seen::Backoff(40))),
         (Complete(4, Success), Some(Seen::Stale)),
         (Admit, Some(Seen::Backoff(40))),
         (Advance(40), None),
-        // Success clears the failures, so the next failure is the first again.
         (Admit, Some(Seen::Admitted)),
         (Complete(5, Success), Some(Seen::Applied(Success, 0, 0))),
         (Admit, Some(Seen::Admitted)),
         (Complete(6, Failure), Some(Seen::Applied(Failure, 1, 10))),
-        // A full quiet period after the last failure also clears them.
         (Advance(100), None),
         (Admit, Some(Seen::Admitted)),
         (Complete(7, Failure), Some(Seen::Applied(Failure, 1, 10))),
         (Advance(10), None),
-        // One minute short of the quiet period, an expired lease is still the
-        // second failure, and the reservation that follows carries it forward.
         (Admit, Some(Seen::Admitted)),
         (Advance(119), None),
         (Admit, Some(Seen::Admitted)),
         (Complete(8, Success), Some(Seen::Stale)),
         (Complete(9, Failure), Some(Seen::Applied(Failure, 3, 40))),
         (Advance(40), None),
-        // The expiry counts first and the quiet period then runs from the lease
-        // deadline: 20 minutes of lease plus 100 quiet minutes clear the subject.
         (Admit, Some(Seen::Admitted)),
         (Advance(120), None),
         (Admit, Some(Seen::Admitted)),
@@ -167,7 +141,6 @@ fn expected() -> Vec<Seen> {
     script().into_iter().filter_map(|(_, seen)| seen).collect()
 }
 
-/// The script is not vacuous without a database: memory alone must match it.
 #[test]
 fn memory_follows_the_scripted_attempt_lifecycle() {
     let recorder = Arc::new(Recorder::default());
@@ -219,7 +192,6 @@ async fn a_delay_without_failures_is_a_storage_invariant_until_the_row_is_correc
         .execute(&db.pool)
     };
 
-    // No lease and no failures is `Clear`, which has no delay to honor.
     rewrite("retry_at_ms=last_failure_ms+600000").await.unwrap();
     let error = limiter.admit(subject).await.unwrap_err();
     assert_eq!(
@@ -245,7 +217,6 @@ async fn a_delay_without_failures_is_a_storage_invariant_until_the_row_is_correc
         "the refused admission reserved nothing and rewrote nothing"
     );
 
-    // The same delay beside one failure is ordinary backoff.
     rewrite("failures=1").await.unwrap();
     assert_eq!(
         match limiter.admit(subject).await.unwrap() {
@@ -254,7 +225,6 @@ async fn a_delay_without_failures_is_a_storage_invariant_until_the_row_is_correc
         },
         Seen::Backoff(10)
     );
-    // Moving the retry time into the past releases it and keeps the failure.
     rewrite("retry_at_ms=0").await.unwrap();
     let AttemptAdmission::Admitted(receipt) = limiter.admit(subject).await.unwrap() else {
         panic!("released subject was denied");
@@ -271,10 +241,6 @@ async fn a_delay_without_failures_is_a_storage_invariant_until_the_row_is_correc
     db.close().await;
 }
 
-/// Characterizes a limitation, not a guarantee: `batter-ctk7.22` tracks
-/// evaluating against an instant that never decreases. PostgreSQL leaves the
-/// row alone on a denial and on a stale completion, so on both paths the row
-/// is re-evaluated at whatever the clock says.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn a_backwards_clock_step_revives_an_unreplaced_expired_lease() {
@@ -299,14 +265,10 @@ async fn a_backwards_clock_step_revives_an_unreplaced_expired_lease() {
 
     let receipt = admit().await.expect("first admission was denied");
     assert_eq!(admit().await.err(), Some(Seen::Busy(20)));
-    // At its deadline the lease has failed. The denial reports the backoff of
-    // that failure and leaves the stored lease alone.
     db.advance(20).await;
     assert_eq!(admit().await.err(), Some(Seen::Backoff(10)));
     assert_eq!(stored().await, (0, false));
 
-    // The clock steps back behind the deadline: the same row is a live lease
-    // again, and its receipt completes.
     db.advance(-1).await;
     assert_eq!(admit().await.err(), Some(Seen::Busy(1)));
     assert_eq!(
@@ -320,8 +282,6 @@ async fn a_backwards_clock_step_revives_an_unreplaced_expired_lease() {
     );
     assert_eq!(stored().await, (0, true));
 
-    // A stale completion is the other observer of an expiry. It leaves the
-    // stored lease alone too, so the same step makes that lease live again.
     let receipt = admit().await.expect("cleared subject was denied");
     db.advance(20).await;
     assert_eq!(
@@ -339,9 +299,6 @@ async fn a_backwards_clock_step_revives_an_unreplaced_expired_lease() {
     db.close().await;
 }
 
-/// The completion statement looks its delay up by the stored count. A count no
-/// state allows must reach validation as a storage invariant, not fail the
-/// lookup inside the statement.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn completing_a_lease_with_an_invalid_failure_count_is_a_storage_invariant() {
@@ -382,7 +339,6 @@ async fn completing_a_lease_with_an_invalid_failure_count_is_a_storage_invariant
             panic!("expected storage invariant, got {error:?}")
         };
         assert_eq!(error.detail(), detail);
-        // The refused completion rolled back: the lease and its count remain.
         let kept: Vec<i64> = sqlx::query_scalar(rows).fetch_all(&db.pool).await.unwrap();
         assert_eq!(kept, [stored]);
         db.close().await;

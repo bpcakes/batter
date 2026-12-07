@@ -1,14 +1,3 @@
-//! Session-scoped acquisition of SQLx's migration advisory lock that holds no
-//! snapshot while waiting.
-//!
-//! SQLx's `Migrate::lock` blocks inside `SELECT pg_advisory_lock($1)`. That
-//! statement holds a snapshot for as long as it waits, and a concurrent index
-//! build on the lock holder's session waits for every older snapshot before
-//! it can finish, so the two sessions deadlock and PostgreSQL aborts one of
-//! them. Polling `pg_try_advisory_lock` as separate statements leaves the
-//! waiting session idle between polls, with no snapshot for the build to wait
-//! on, while the same key still excludes every SQLx migrator.
-
 use std::time::Duration;
 
 use sqlx::PgConnection;
@@ -18,23 +7,17 @@ use super::super::{
 };
 use crate::PgQueryExecutor;
 
-/// SQLx's lock-id factor from `sqlx-postgres`'s migration lock derivation.
 const LOCK_ID_FACTOR: i64 = 0x3d32_ad9e;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The SQLx migration advisory lock, held by one session until released.
-///
-/// Dropping the guard does not release the lock; the session owns it. Callers
-/// keep the pooled connection on `close_on_drop`, so a cancelled future closes
-/// the session instead of returning a locked one to the pool.
+// Session owns the advisory lock; dropping the guard does not release it, so
+// callers must keep `close_on_drop` to avoid returning a locked conn to pool.
 #[must_use = "the lock is held by the session until released"]
 pub(in crate::migrations) struct MigrationLock {
     id: i64,
 }
 
 impl MigrationLock {
-    /// Settle the operation and lock release together, retaining both failures.
-    /// Callers keep session retirement armed even after a failed release.
     pub(in crate::migrations) async fn release_after<T>(
         lock: Option<Self>,
         conn: &mut PgConnection,
@@ -57,15 +40,6 @@ impl MigrationLock {
         }
     }
 
-    /// Wait for the lock by polling, holding no snapshot between polls.
-    ///
-    /// The session's `statement_timeout`, `lock_timeout` and, where the
-    /// server defines it, `transaction_timeout` bound the wait exactly as
-    /// they bounded the single blocking `pg_advisory_lock` statement: the
-    /// smallest nonzero value fails the wait once it elapses, and only when
-    /// all of them are zero does the wait continue without bound. An expired
-    /// bound is reported as a typed local expiry, distinct from native
-    /// database or connection failures returned by a poll statement.
     pub(in crate::migrations) async fn acquire(
         conn: &mut PgConnection,
     ) -> Result<Self, SchemaCompatibilityError> {
@@ -125,9 +99,6 @@ impl MigrationLock {
         }
     }
 
-    /// Whether another session currently holds the migration lock, which
-    /// means a Runledger migration or preparation is in progress there.
-    /// `pg_locks` is readable by every role, unlike per-backend progress.
     pub(in crate::migrations) async fn held_by_another_session(
         conn: &mut impl PgQueryExecutor,
     ) -> Result<bool, sqlx::Error> {
@@ -160,7 +131,6 @@ impl MigrationLock {
         .await
     }
 
-    /// Release the lock on the session that acquired it.
     pub(in crate::migrations) async fn release(
         self,
         conn: &mut PgConnection,
@@ -179,8 +149,6 @@ impl MigrationLock {
     }
 }
 
-/// Check before a poll and before accepting its result. This includes time
-/// spent suspended in the scheduler and excludes success exactly at expiry.
 fn remaining_wait(
     started: tokio::time::Instant,
     bound: Option<(Duration, MigrationTimeoutSetting)>,
@@ -198,13 +166,8 @@ fn remaining_wait(
     }
 }
 
-/// The bound a blocking lock statement would have had: the smallest nonzero
-/// session timeout, named for the error message, or none when all are zero.
-/// `transaction_timeout` is `None` on a server that does not define it.
-///
-/// PostgreSQL ignores a narrower timeout equal to a wider one, so an equal
-/// value is attributed to the wider-scoped setting: the transaction before
-/// the statement, the statement before its lock wait.
+// PostgreSQL ignores a narrower timeout equal to a wider one, so attribute
+// equal values to the wider scope: transaction > statement > lock.
 fn wait_bound(
     statement_timeout_ms: i64,
     lock_timeout_ms: i64,
@@ -228,8 +191,6 @@ fn wait_bound(
     .map(|(ms, setting)| (Duration::from_millis(ms), setting))
 }
 
-/// The lock id SQLx derives for a database name: `0x3d32ad9e` times the
-/// CRC-32/ISO-HDLC checksum of its bytes. The product always fits in `i64`.
 fn lock_id(database_name: &str) -> i64 {
     LOCK_ID_FACTOR * i64::from(crc32_iso_hdlc(database_name.as_bytes()))
 }
@@ -277,7 +238,6 @@ mod tests {
             wait_bound(300, 900, None),
             bound(300, MigrationTimeoutSetting::Statement)
         );
-        // transaction_timeout alone, shortest of three, and longer than another.
         assert_eq!(
             wait_bound(0, 0, Some(400)),
             bound(400, MigrationTimeoutSetting::Transaction)
@@ -294,7 +254,6 @@ mod tests {
             wait_bound(0, 600, Some(900)),
             bound(600, MigrationTimeoutSetting::Lock)
         );
-        // Equal values belong to the wider-scoped setting.
         assert_eq!(
             wait_bound(500, 0, Some(500)),
             bound(500, MigrationTimeoutSetting::Transaction)

@@ -41,7 +41,6 @@ impl Logs {
     }
 }
 
-// Deliberately not Clone: claims may only share evidence, never copy it.
 struct Evidence;
 impl Drop for Evidence {
     fn drop(&mut self) {
@@ -88,7 +87,6 @@ async fn publication_case(finalization: Finalization, observation: Observation) 
     });
     let observer = running.observer();
     let duplicate = observer.clone();
-    // Neither an unpolled nor a polled-and-cancelled waiter claims evidence.
     drop(duplicate.wait());
     let mut waiting = Box::pin(observer.wait());
     poll_fn(|cx| {
@@ -98,8 +96,6 @@ async fn publication_case(finalization: Finalization, observation: Observation) 
     .await;
     drop(waiting);
     release.send(()).unwrap();
-    // Sender closure proves publication finished. Do not call wait(), inspect
-    // the stored result or rely on producer span closure to reach this point.
     let mut stored = observer.completion.clone();
     while stored.changed().await.is_ok() {}
     assert!(producer.drops().is_empty());
@@ -115,7 +111,6 @@ async fn publication_case(finalization: Finalization, observation: Observation) 
         let _entered = caller.enter();
         let returned = result.clone();
         drop(result);
-        // Exercise either last ownership location after the actual claim.
         let returned = if matches!(observation, Observation::ResultDroppedLast) {
             returned
         } else {

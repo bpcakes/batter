@@ -148,8 +148,6 @@ fn active_createrole_reaches_admin_through_all_membership_edges() {
 #[test]
 fn membership_edge_inherit_controls_nested_subjects_not_role_attribute() {
     let root = role(1, "root");
-    // PostgreSQL's role-level INHERIT flag is not the membership edge
-    // policy used by the PG18 role graph. The edge remains effective.
     let inherited_login = role(2, "login");
     let nested = role(3, "nested");
     let predefined = role(4, "pg_read_all_data");
@@ -170,9 +168,6 @@ fn membership_edge_inherit_controls_nested_subjects_not_role_attribute() {
             set: false,
         },
     ];
-    // The test helper cannot currently model rolinherit (it is deliberately
-    // not part of RoleInfo), so the important oracle is the nested edge
-    // closure: an active login reaches both inherited roles.
     let graph = RoleGraph::new(&roles, &memberships, Some(2), 99);
     let capabilities = graph
         .capability_roles()

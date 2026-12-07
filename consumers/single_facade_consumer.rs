@@ -1,24 +1,3 @@
-//! External consumer that reaches Runledger and Runlimit through one `batter`
-//! dependency and its features, with no direct native-package declaration and
-//! no `[patch]` section.
-//!
-//! Everything below executes against the disposable PostgreSQL 18 database named
-//! by `DATABASE_URL`: both migration histories are applied, a durable enqueue
-//! intent and an atomic queue row commit in one transaction, the registered
-//! native worker executes both jobs under Batter's protected lifecycle through
-//! operation phases derived from each native invocation, whose exit cancels
-//! them, the native PostgreSQL limiter admits and then denies a quota check, and
-//! the native transport package encodes the admitted allowance's response
-//! metadata.
-//!
-//! The native Axum admission layer is reached through the same facade feature
-//! set; `crates/batter/tests/native_transport_consumer.rs` drives a request
-//! through it. This program does not, and claims no coverage for it.
-//!
-//! `scripts/check_single_facade_consumer.py` builds this file from a Git-free
-//! source copy and asserts the resolved manifest declares only `batter` from
-//! this workspace. `consumers/single_facade_harness.rs` owns the database.
-
 mod single_facade_completion;
 mod single_facade_quota;
 
@@ -54,9 +33,6 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 type Outcome<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// One sized application failure for startup and atomic work, retaining its cause as
-/// a source rather than formatting it. `Box<dyn Error>` is unsized and therefore
-/// cannot itself be the runner's error type.
 #[derive(Debug)]
 struct ApplicationFailure(Box<dyn std::error::Error + Send + Sync>);
 
@@ -81,13 +57,9 @@ impl std::error::Error for ApplicationFailure {
 const JOB: JobType<'static> = JobType::new("facade.consumer.greeting");
 const PROMOTED_KEY: &str = "facade-consumer-promoted";
 const ENQUEUED_KEY: &str = "facade-consumer-enqueued";
-/// Fixture key material. A deployment loads its own secret of at least 32 bytes.
 const QUOTA_SECRET: [u8; 32] = [23; 32];
-/// Time kept inside the native deadline for recording the greeting.
 const FINAL_STATE_RESERVE: Duration = Duration::from_secs(1);
 
-/// Records each executed job so the root can witness durable delivery, and each
-/// invocation's end so the root can witness its work scope is cancelled by then.
 struct Greet {
     executed: UnboundedSender<String>,
     ended: UnboundedSender<()>,
@@ -103,8 +75,6 @@ impl PhasedJobHandler for Greet {
     }
 
     async fn work(&self, scope: JobWork<'_>, payload: Value) -> Result<String, JobFailure> {
-        // Observe native exit and check adapter-owned work cancellation by then.
-        // The driver cancels work earlier; this does not prove the exit hook.
         let observed = scope
             .execution()
             .invocation()
@@ -128,7 +98,6 @@ impl PhasedJobHandler for Greet {
         scope: JobFinalization<'_, String, JobFailure>,
     ) -> Result<JobCompletion, JobFailure> {
         if let Ok(name) = scope.work().classify() {
-            // Native services remain borrowed within the worker-owned invocation.
             scope.execution().save_checkpoint(name).await?;
             record_greeting(scope.context(), self.executed.clone(), name.clone()).await?;
         }
@@ -147,8 +116,6 @@ impl PhasedJobHandler for Greet {
                 JobFailure::terminal("facade.consumer.phases", "No invocation phases.")
             }
             PhasedJobFailure::Phases(PhasedFailure::Report(report)) => {
-                // This consumer keeps the first ordinary failure's native policy.
-                // Both phase outcomes remain available here for richer policies.
                 if let Err(work) = report.work().classify()
                     && let Err(CommandCause::Failed(error)) = work.returned_result()
                 {
@@ -189,8 +156,6 @@ impl PhasedJobHandler for Greet {
     }
 }
 
-// This one-attempt fixture classifies interruption as timeout, independently of
-// genuine application failures; this is consumer policy, not a library conversion.
 async fn greeting_name(context: &OperationContext, payload: Value) -> Result<String, JobFailure> {
     context
         .run("facade.consumer.greet", |_| async move {
@@ -258,10 +223,8 @@ fn context(seconds: u64) -> Outcome<OperationContext> {
     Ok(OperationOwner::new(Duration::from_secs(seconds))?.into_context())
 }
 
-/// The one schema the profile trusts, which also holds the limiter's tables.
 const QUOTA_SCHEMA: &str = "public";
 
-/// Connect through the facade's profiled native database owner.
 fn database(slot: batter::cleanup::CleanupSlot<'_>, url: &str) -> Outcome<RunledgerDatabase> {
     let options: sqlx::postgres::PgConnectOptions = url.parse()?;
     let login = options.get_username();
@@ -280,12 +243,8 @@ fn database(slot: batter::cleanup::CleanupSlot<'_>, url: &str) -> Outcome<Runled
     Ok(RunledgerDatabase::from_profiled(pool)?)
 }
 
-/// Apply the Runledger history first, then Runlimit's history: Runlimit's
-/// migrator ignores the versions Runledger already recorded, while a strict host
-/// migrator would reject them.
 async fn migrate(database: &RunledgerDatabase, limiter: &PostgresLimiter) -> Outcome {
     migrate_after_idempotency_cutover(database).await?;
-    // The snapshot is one observed compatible state, not a future promise.
     let _snapshot = verify_schema(database).await?;
     limiter.migrate().await?;
     sqlx::query(
@@ -297,8 +256,6 @@ async fn migrate(database: &RunledgerDatabase, limiter: &PostgresLimiter) -> Out
     Ok(())
 }
 
-/// One transaction writes application state, records the durable intent the
-/// native promoter later turns into a queue row, and enqueues the second job.
 async fn submit(database: &RunledgerDatabase, payload: &Value) -> Outcome {
     let intent = JobEnqueueIntent::new(JOB, payload, PROMOTED_KEY).with_max_attempts(1);
     let request = JobEnqueue {
@@ -364,7 +321,6 @@ async fn submit(database: &RunledgerDatabase, payload: &Value) -> Outcome {
     Ok(())
 }
 
-/// Construct only inert native work; the startup owner registers it.
 async fn prepare_worker(
     database: &RunledgerDatabase,
     executed: UnboundedSender<String>,
@@ -376,7 +332,6 @@ async fn prepare_worker(
         FINAL_STATE_RESERVE,
     )?);
     catalog.sync_definitions(&pool).await?;
-    // Validated application settings, never native `from_env` discovery.
     let config = JobsConfig {
         worker_id: "single-facade-consumer".to_owned(),
         poll_interval: Duration::from_millis(50),
@@ -393,9 +348,6 @@ async fn prepare_worker(
         .prepare()?)
 }
 
-/// Startup owns the pool finalizer before the first database operation. Running
-/// work always awaits checked shutdown; only the lifecycle driver may authorize
-/// dependency cleanup, including after a readiness, submission or receive error.
 async fn run_worker(url: String, payload: &Value, subject: &str) -> Outcome {
     let (executed, mut observed) = unbounded_channel();
     let (ended, mut endings) = unbounded_channel();
@@ -457,7 +409,6 @@ async fn run_worker(url: String, payload: &Value, subject: &str) -> Outcome {
     Ok(())
 }
 
-/// One native PostgreSQL fixed-window policy, admitted once and then denied.
 async fn run_limiter(limiter: PostgresLimiter, subject: &str) -> Outcome {
     let policy = FixedWindowPolicy::new(
         PolicyId::new("facade.consumer.quota")?,
@@ -488,11 +439,7 @@ async fn run_limiter(limiter: PostgresLimiter, subject: &str) -> Outcome {
         return Err("a denied quota must not invoke work".into());
     }
     println!("facade consumer: postgres quota admitted then denied");
-    // The application, not the native encoder, chooses the disclosed policy name
-    // and the response status this metadata accompanies.
     let (policy_field, _) = draft_12::quota_policy("facade-consumer", &policy)?;
-    // The allowance the database left states the exact quota that remains; a
-    // denial does not, so its retry delay goes into Retry-After instead.
     let (limit_field, limit_value) = draft_12::service_limit("facade-consumer", allowance)?;
     if policy_field.as_str() != "ratelimit-policy"
         || limit_field.as_str() != "ratelimit"
@@ -507,7 +454,6 @@ async fn run_limiter(limiter: PostgresLimiter, subject: &str) -> Outcome {
 
 #[tokio::main]
 async fn main() -> Outcome {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     let url = std::env::var("DATABASE_URL")?;
     let subject = std::env::var("FACADE_CONSUMER_SUBJECT")?;

@@ -1,6 +1,3 @@
-//! Invocation-derived operation phases without PostgreSQL. The native worker's
-//! own exit paths are covered by Runledger's worker tests; these tests drive the
-//! same `JobInvocationOwner` the worker uses through custom services.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -32,7 +29,6 @@ use tokio::time::{Instant, advance};
 const DEADLINE: Duration = Duration::from_secs(10);
 const RESERVE: Duration = Duration::from_millis(500);
 
-/// Custom services that opted in: they own this invocation's exit.
 struct Services {
     deadline: std::time::Instant,
     observation: JobInvocation,
@@ -53,7 +49,6 @@ impl Services {
         Instant::from_std(self.deadline)
     }
 
-    /// The runtime ends the invocation; nothing reachable from phases can.
     fn end(&self) {
         drop(self.owner.lock().expect("owner").take());
     }
@@ -76,7 +71,6 @@ impl JobExecutionServices for Services {
     }
 }
 
-/// Custom services written before the exit signal existed: the trait default.
 struct LegacyServices(std::time::Instant);
 
 #[async_trait]
@@ -104,7 +98,6 @@ fn context() -> JobContext {
     .expect("job context")
 }
 
-/// A handler body: derive, then run one counted work factory.
 async fn attempt(
     execution: JobExecution<'_>,
     reserve: Duration,
@@ -127,7 +120,6 @@ async fn deadlines_come_from_the_absolute_invocation_deadline_with_checked_reser
     let context = context();
     let execution = JobExecution::new(&context, &services);
     let deadline = services.deadline();
-    // Delayed derivation does not move either deadline.
     advance(Duration::from_secs(3)).await;
     let phases = job_phases(execution, RESERVE).expect("positive reserve");
     assert_eq!(phases.work().deadline(), deadline - RESERVE);
@@ -148,13 +140,11 @@ async fn deadlines_come_from_the_absolute_invocation_deadline_with_checked_reser
             "{expected}"
         );
     }
-    // Representable, but the subtraction leaves no future work time.
     assert_eq!(
         job_phases(execution, Duration::from_secs(364 * 24 * 60 * 60)).err(),
         Some(JobPhasesRejection::Exhausted)
     );
 
-    // Equality at the cutoff rejects; one nanosecond earlier admits one nanosecond.
     advance(deadline - RESERVE - Instant::now() - Duration::from_nanos(1)).await;
     let last = job_phases(execution, RESERVE).expect("one nanosecond of work");
     assert_eq!(last.work().remaining(), Duration::from_nanos(1));
@@ -184,13 +174,11 @@ async fn rejected_expired_or_abandoned_work_invokes_no_factory() {
     );
     let services = Services::new();
     let execution = JobExecution::new(&context, &services);
-    // An unpolled factory is inert.
     let phases = job_phases(execution, RESERVE).expect("phases");
     drop(phases.work().run("phases.unpolled", |_| async {
         invoked.fetch_add(1, Ordering::SeqCst);
         Ok::<_, std::io::Error>(())
     }));
-    // Work expires after derivation; its preflight rejects, finalization runs.
     advance(DEADLINE - RESERVE).await;
     let expired = phases
         .work()
@@ -268,7 +256,6 @@ async fn phases_keep_operation_phase_semantics_for_both_reserve_choices() {
     }
 }
 
-/// Spawn one observer that acknowledges it is waiting for cancellation.
 async fn observe(
     context: OperationContext,
     done: mpsc::UnboundedSender<&'static str>,
@@ -309,7 +296,6 @@ async fn native_exit_reaches_every_retained_derived_observer() {
     for (name, observed) in observed {
         observe(observed, done.clone(), name).await;
     }
-    // Dropping the phases, the child owner and the handles keeps the link.
     let late = phases.finalization().clone();
     drop((phases, child, again));
     advance(Duration::from_secs(1)).await;
@@ -324,7 +310,6 @@ async fn native_exit_reaches_every_retained_derived_observer() {
     }
     names.sort_unstable();
     assert_eq!(names, ["child", "copied", "finalization", "work"]);
-    // Late observers and later children see the end at once.
     late.cancelled().await;
     let after = late.child(DEADLINE).expect("late child");
     assert_eq!(after.context().check(), Err(Interruption::Cancelled));

@@ -25,7 +25,6 @@ fn live_database_url() -> Result<String> {
 #[ignore = "requires a dedicated disposable PostgreSQL 18 database"]
 async fn opaque_session_composes_intents_and_native_schema_verification() -> Result {
     let url = live_database_url()?;
-    // Retain an independent cleanup connection even if the body panics or closes its pool.
     let mut control = sqlx::PgConnection::connect(&url).await?;
     let suffix: String = sqlx::query_scalar("SELECT replace(uuidv7()::text, '-', '')")
         .fetch_one(&mut control)
@@ -125,7 +124,6 @@ fn combine(body: Result, cleanup: Result) -> Result {
 async fn cleanup_fixture(control: &mut sqlx::PgConnection, table: &str) -> Result {
     let keys = [format!("{table}-1"), format!("{table}-2")];
     let intents: Result = async {
-        // A migration failure may precede creation of the intent table.
         let exists: bool = sqlx::query_scalar("SELECT to_regclass('job_enqueue_intents') IS NOT NULL")
             .fetch_one(&mut *control).await?;
         if exists {
@@ -138,7 +136,6 @@ async fn cleanup_fixture(control: &mut sqlx::PgConnection, table: &str) -> Resul
         Ok(())
     }.await;
     let audit: Result = async {
-        // The identifier is generated above from PostgreSQL's hexadecimal UUID.
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
             .execute(&mut *control)
             .await?;
@@ -155,8 +152,6 @@ async fn cleanup_fixture(control: &mut sqlx::PgConnection, table: &str) -> Resul
     combine(intents, audit)
 }
 
-// Block the actual verifier on history access, then prove that cancellation
-// retires that same backend before its server-side lock wait can complete.
 async fn schema_cancellation_retires(
     database: &batter_runledger::RunledgerDatabase,
     _context: &OperationContext,
@@ -184,7 +179,6 @@ async fn schema_cancellation_retires(
         assert_ne!(pid, replacement, "cancelled schema session returned to the pool");
         timeout(Duration::from_secs(2), pool.close()).await?;
         assert!(pool.is_closed());
-        // The client has retired, even though PostgreSQL may still be waiting.
         observe_backend(&mut observer, pid, BackendState::Blocked).await?;
         Ok(())
     }.await;

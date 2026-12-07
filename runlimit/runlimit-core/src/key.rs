@@ -13,9 +13,7 @@ use crate::{FixedWindowPolicy, PolicyId, RateLimitPolicy, ScopeId};
 // requires a new domain version and a storage migration, never an in-place
 // rewrite of a v1 encoding.
 const KEY_DOMAIN: &[u8] = b"runlimit/subject-key/v1\0";
-/// Quota subjects have no family prefix: their v1 input begins at the policy id.
 const QUOTA_SUBJECT_PREFIX: &[u8] = b"";
-/// Prefix of every attempt-subject input.
 const ATTEMPT_SUBJECT_PREFIX: &[u8] = b"attempt/v1\0";
 
 type HmacSha256 = Hmac<Sha256>;
@@ -268,8 +266,6 @@ impl KeyHasher {
         }
     }
 
-    /// The one keyed encoding behind every derivation:
-    /// `prefix || id || 0 || scope || 0 || subject` under the keyed template.
     fn derive(&self, prefix: &[u8], id: &PolicyId, scope: &ScopeId, subject: &[u8]) -> SubjectKey {
         let mut mac = self.template.clone();
         mac.update(prefix);

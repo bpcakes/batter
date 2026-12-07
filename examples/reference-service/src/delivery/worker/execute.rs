@@ -1,4 +1,3 @@
-//! Work returns a final-state action; the adapter runs its persistence afterward.
 use super::phased::{Action, Invocation};
 use super::*;
 use super::{exchange::Sent, state::UnresolvedEffectState};

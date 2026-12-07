@@ -1,6 +1,3 @@
-//! The process stop clock as a shutdown signal reads it: the abort deadline,
-//! its moves, and when forced cancellation began.
-
 use super::ShutdownSignal;
 
 impl ShutdownSignal {
