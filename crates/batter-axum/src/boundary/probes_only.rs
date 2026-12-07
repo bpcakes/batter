@@ -38,6 +38,37 @@ use axum::{http::request::Parts, middleware, response::Response};
 ///
 /// # Worker health server recipe
 ///
+/// Take the lifecycle status from the worker's supervisor before moving it into
+/// protected startup. The readiness probe then observes that supervisor's
+/// startup approval and drain.
+///
+/// ```no_run
+/// use batter_axum::{ProbeBoundary, ProbePath, ReadinessPolicy};
+/// use batter_core::startup::{ApplicationError, Startup};
+/// # async fn worker(
+/// #     supervisor: batter_core::lifecycle::Supervisor,
+/// #     context: batter_core::operation::OperationContext,
+/// #     cleanup: batter_core::cleanup::CleanupBudget,
+/// #     address: std::net::SocketAddr,
+/// # ) -> Result<(), batter_core::BoxError> {
+/// let readiness = ReadinessPolicy::lifecycle_only(supervisor.handle().status());
+/// let starting = Startup::protected(supervisor, context, cleanup, async move |scope| {
+///     let listener = tokio::net::TcpListener::bind(address).await?;
+///     ProbeBoundary::readiness(ProbePath::new("/health/ready")?, readiness)
+///         .assemble()
+///         .register_in(scope, "health-http", listener)?;
+///     Ok::<(), ApplicationError>(())
+/// })
+/// .start();
+/// let running = starting.finish().await?;
+/// running.wait_checked().await?;
+/// # Ok(()) }
+/// ```
+///
+/// The in-process test below uses a standalone shutdown handle so the test
+/// controls approval and drain. Readiness and the capabilities report both
+/// observe that handle's lifecycle.
+///
 /// ```
 /// use axum::{
 ///     Json,
@@ -98,7 +129,6 @@ use axum::{http::request::Parts, middleware, response::Response};
 ///     })?
 ///     .with_response_policy(PrivateResponsePolicy::NoReferrer)
 ///     .assemble();
-/// // Inside protected startup: assembled.register_in(scope, "health-http", listener)?;
 /// let client = assembled.in_process();
 ///
 /// // While Starting: readiness is 503, capabilities is 200, unmatched is 404,
