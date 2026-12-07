@@ -36,6 +36,7 @@ enum Settlement {
 struct LateProbe {
     work: Work,
     settlement: Settlement,
+    resume_on_sleep: bool,
     selected: AtomicBool,
     ordinary: AtomicBool,
     failure: Mutex<Option<Failure>>,
@@ -54,9 +55,20 @@ impl Future for WorkFuture<'_> {
             return Poll::Pending;
         }
         if self.probe.work != Work::OnTime {
-            std::thread::sleep(
-                self.deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(2),
-            );
+            if self.probe.resume_on_sleep {
+                tokio::time::resume();
+                while Instant::now() < self.deadline {
+                    std::thread::sleep(
+                        self.deadline.saturating_duration_since(Instant::now())
+                            + Duration::from_millis(1),
+                    );
+                }
+            } else {
+                std::thread::sleep(
+                    self.deadline.saturating_duration_since(Instant::now())
+                        + Duration::from_millis(2),
+                );
+            }
         }
         match self.probe.work {
             Work::Cancelled => {
@@ -216,6 +228,7 @@ fn fixture(work: Work, settlement: Settlement) -> (LateProbe, Services, JobConte
     let probe = LateProbe {
         work,
         settlement,
+        resume_on_sleep: false,
         selected: AtomicBool::new(false),
         ordinary: AtomicBool::new(false),
         failure: Mutex::new(None),
@@ -273,36 +286,47 @@ async fn only_explicit_settlement_of_a_clean_late_value_can_recover() {
 
 // A work interruption is reported before finalization code runs, and a panic
 // in that code is finalization's own report, never a second work report.
-#[tokio::test]
+// Paused time keeps the work window open until the first poll; the late case
+// resumes only inside WorkFuture::poll with a generous finalization reserve.
+#[tokio::test(start_paused = true)]
 async fn finalizer_construction_panic_is_reported_once_after_work() {
+    use JobCallbackInterruption::{Panicked, TimedOut};
     for (work, expected) in [
-        (Work::Late, vec![JobCallbackInterruption::Panicked]),
-        (
-            Work::Missing,
-            vec![
-                JobCallbackInterruption::TimedOut,
-                JobCallbackInterruption::Panicked,
-            ],
-        ),
+        (Work::Missing, vec![TimedOut, Panicked]),
+        (Work::Late, vec![Panicked]),
     ] {
-        let (probe, services, context) = fixture(work, Settlement::FactoryPanic);
-        let handler = PhasedJob::new(Borrowed(&probe), Duration::from_millis(180)).unwrap();
+        let (mut probe, mut services, context) = fixture(work, Settlement::FactoryPanic);
+        let reserve = if work == Work::Late {
+            probe.resume_on_sleep = true;
+            services.deadline = Instant::now() + Duration::from_secs(30);
+            Duration::from_secs(30) - Duration::from_millis(1)
+        } else {
+            Duration::from_millis(180)
+        };
+        let handler = PhasedJob::new(Borrowed(&probe), reserve).unwrap();
         let result = handler
             .execute_with_services(JobExecution::new(&context, &services), Value::Null)
             .await;
         assert!(result.is_err(), "{work:?}");
+        assert_eq!(
+            probe.selected.load(Ordering::SeqCst),
+            work == Work::Late,
+            "{work:?}"
+        );
+        assert_eq!(
+            probe.ordinary.load(Ordering::SeqCst),
+            work == Work::Missing,
+            "{work:?}"
+        );
         assert_eq!(*services.reports.lock().unwrap(), expected, "{work:?}");
         let Some(PhasedJobFailure::Phases(PhasedFailure::Report(report))) =
             probe.failure.lock().unwrap().take()
         else {
             panic!("retained report")
         };
+        let finalization = report.finalization().classify().unwrap_err();
         assert!(matches!(
-            report
-                .finalization()
-                .classify()
-                .unwrap_err()
-                .returned_result(),
+            finalization.returned_result(),
             Err(CommandCause::Panicked(_))
         ));
     }

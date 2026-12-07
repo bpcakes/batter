@@ -343,7 +343,7 @@ impl ClaimedJobExecution {
                     // without its handler having been interrupted.
                     if result.is_err() {
                         settlement.record_callback(crate::RuntimeCallbackFailure::Panicked {
-                            callback: "job_handler",
+                            callback: HANDLER_CALLBACK,
                             message: HANDLER_PANIC_MESSAGE.to_owned(),
                         });
                     }
@@ -354,11 +354,11 @@ impl ClaimedJobExecution {
                     return result;
                 }
                 _ = services.wait_for_lease_loss() => {
-                    settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: "job_handler" });
+                    settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: HANDLER_CALLBACK });
                     return Err(JobExecutionFailure::LeaseMaintenance(lease_owner_mismatch_failure()));
                 }
                 _ = &mut timeout => {
-                    settlement.record_callback(crate::RuntimeCallbackFailure::TimedOut { callback: "job_handler" });
+                    settlement.record_callback(crate::RuntimeCallbackFailure::TimedOut { callback: HANDLER_CALLBACK });
                     return Err(JobExecutionFailure::Handler(JobFailure::timeout(
                         "job.timeout_exceeded",
                         "Job exceeded the configured timeout.",
@@ -366,7 +366,7 @@ impl ClaimedJobExecution {
                 }
                 Some(result) = pending_heartbeats.next(), if !pending_heartbeats.is_empty() => {
                     if let Err(failure) = self.heartbeat_join_to_failure(result, heartbeat_budget) {
-                        settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: "job_handler" });
+                        settlement.record_callback(crate::RuntimeCallbackFailure::LeaseMaintenance { callback: HANDLER_CALLBACK });
                         return Err(failure);
                     }
                 }

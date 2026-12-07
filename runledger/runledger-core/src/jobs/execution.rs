@@ -265,9 +265,11 @@ impl<'a> JobExecution<'a> {
     /// its own callback, such as an operation, retry attempt or timeout that
     /// destroys a sub-future and lets the callback return, is part of that
     /// callback's returned result: it is reported only if the application calls
-    /// this itself. A handler that returns an ordinary error, or whose callbacks
-    /// all returned, has nothing to report. The borrow ends with the invocation, so
-    /// a report cannot arrive after the outcome is persisted.
+    /// this itself. Returning an ordinary error is not itself an interruption: a
+    /// handler whose driven callbacks all returned has nothing to report, whereas
+    /// each interrupted callback must be reported regardless of whether the
+    /// handler goes on to return `Ok` or `Err`. The borrow ends with the
+    /// invocation, so a report cannot arrive after the outcome is persisted.
     ///
     /// ```
     /// use runledger_core::jobs::{

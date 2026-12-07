@@ -165,8 +165,12 @@ pub trait PhasedJobHandler: Send + Sync {
 /// deadline or after cancellation. The worker records it exactly as a handler
 /// panic or timeout, so with conservative registration it disqualifies
 /// dependency cleanup. A phase that returned, even late or with an error, and a
-/// phase that never started report nothing; `failed` still classifies the
-/// durable outcome. The phase deadline is therefore a backstop: work that turns
+/// phase that never started report nothing. Reporting does not alter the
+/// handler's return value, so `failed` still classifies the durable outcome
+/// when the handler returns before the native deadline and while its lease
+/// remains valid; otherwise the worker may interrupt finalization before
+/// `failed` runs or supersede its returned failure with `job.timeout_exceeded`
+/// or a lease-loss abort. The phase deadline is therefore a backstop: work that turns
 /// an expired wait into its own result needs an earlier budget, such as
 /// `scope.context().child_until(earlier)`. A wait that shares the phase deadline
 /// can lose to the adapter, which checks the deadline before polling work.
