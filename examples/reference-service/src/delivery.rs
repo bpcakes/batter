@@ -394,13 +394,8 @@ pub enum CommandFailure {
     Storage(#[from] StorageError),
 }
 
-/// Complete submit failure contract. `Debug` names only the variant: the
-/// retained causes, native storage errors included, are reachable through the
-/// fields and `source()`.
-///
-/// Migration: `Debug` was derived and printed nested causes, such as
-/// `Storage(Sqlx(Database(..)))`; it now prints `SubmitError::Storage`, so read
-/// a cause through its field or `source()` where it is trusted.
+/// Complete submit failure contract; `Debug` names only the variant so retained
+/// causes are read explicitly via fields or `source()`.
 #[derive(thiserror::Error)]
 pub enum SubmitError {
     /// Rejected before acquisition.
@@ -412,17 +407,8 @@ pub enum SubmitError {
     /// Interrupted before a transaction began.
     #[error(transparent)]
     Interrupted(#[from] Interruption),
-    /// The runner retired the submission transaction before it submitted
-    /// `COMMIT` and saw no change to that transaction. The submission SQL
-    /// issues no transaction control, so nothing of this attempt committed;
-    /// the server ends the transaction when it notices the retired session. An
-    /// earlier attempt with the same key may have committed the command, and
-    /// the same idempotency key can be submitted again.
-    ///
-    /// Migration: these outcomes were `SubmitError::Uncertain`; an exhaustive
-    /// match on `SubmitError` needs a `NotCommitted` arm. On the wire they
-    /// answer HTTP 503 `submission_not_committed` where they answered
-    /// `submission_scope_uncertain` or `commit_acknowledgement_lost`.
+    /// Runner retired the session before submitting `COMMIT` with no observed
+    /// change; this attempt committed nothing and the key may be resubmitted.
     #[error("delivery submission was not committed")]
     NotCommitted(#[source] Box<batter::sqlx::PgCommitNotSubmitted<SubmitResult, CommandFailure>>),
     /// Commit/rollback disposition is not acknowledged.

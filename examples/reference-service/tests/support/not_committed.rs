@@ -1,8 +1,3 @@
-//! A submission whose session is lost before COMMIT, through HTTP: the
-//! runner's never-submitted outcome becomes 503 `submission_not_committed`.
-//! The response speaks for that attempt only: nothing of it commits, and a
-//! command an earlier attempt committed under the same key stays committed
-//! and reachable through the advertised path, even for a dot-only key.
 use super::ProbeResult;
 use super::delivery::{TOKEN_A, assert_code, envelope_request, prepare_commands};
 use axum::http::{Method, StatusCode};
@@ -22,8 +17,6 @@ const COMMAND: &str = r#"{
     "payload": {"primary": 7}
 }"#;
 
-// A dot-only key: URL clients drop `..` as a path segment, so the advertised
-// path must carry it in a form they keep.
 const REPLAYED_KEY: &str = "..";
 const REPLAYED_PATH: &str = "/delivery-commands/~..";
 const REPLAYED_COMMAND: &str = r#"{
@@ -110,14 +103,9 @@ pub async fn replayed_key_lost_session_speaks_for_the_attempt(pool: PgPool) -> P
     result
 }
 
-// What keeps the submission waiting inside its transaction.
 #[derive(Clone, Copy, Debug)]
 enum Hold {
-    // The record row: the submission's `FOR UPDATE` waits after its first
-    // write.
     RecordRow,
-    // The command table's inserts: an attempt with a committed key waits at
-    // its idempotent insert, before it could replay the command.
     CommandInserts,
 }
 
@@ -130,7 +118,6 @@ impl Hold {
     }
 }
 
-// Submit `command` while `hold` keeps it waiting, and end the waiting backend.
 async fn lost_submission(
     pool: &PgPool,
     app: &InProcessRequestClient,
@@ -177,10 +164,6 @@ async fn lost_submission(
     retained_failures(submitted, [ended, released, closed])
 }
 
-// Every failure of one probe step, so a failed check never hides a failed
-// teardown, or the other way round. Formatting gives only the count, since a
-// retained native error can carry database contents; the first failure is the
-// source, and every one stays in the field.
 struct Failures(Vec<Box<dyn std::error::Error + Send + Sync>>);
 
 impl fmt::Display for Failures {
@@ -236,7 +219,6 @@ async fn retained(pool: &PgPool, key: &str) -> TestResult<i64> {
     .await?)
 }
 
-// End the one submission backend blocked by `holder_pid` on `blocked_table`.
 async fn end_waiting_backend(
     control: &mut PgConnection,
     holder_pid: i32,

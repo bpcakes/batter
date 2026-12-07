@@ -1,5 +1,3 @@
-//! The one authorized rerun: only after a never-submitted first attempt whose
-//! body did not reject, on a fresh session under the same live budget.
 use super::commit_submission::{Sessions, end_session};
 use super::*;
 use batter_core::operation::{Interruption, OperationError};
@@ -35,33 +33,24 @@ pub(super) async fn insert(
     Ok(value)
 }
 
-// How a scripted attempt ends its session before COMMIT.
 #[derive(Clone, Copy)]
 enum Loss {
-    // The body returns Ok; validation before COMMIT fails natively.
     BeforeValidation,
-    // The next scope operation fails natively; the body propagates it.
     BeforeNextOperation,
 }
 
-// What one attempt does after its write.
 #[derive(Clone, Copy)]
 enum Attempt {
-    // Returns its write.
     Completes,
-    // Ends its own session from outside, as the loss says.
     Loses(Loss),
 }
 
-// One run's script: its first attempt and the one rerun the runner may make.
-// Each run follows its own script, whatever earlier runs on the case did.
 #[derive(Clone, Copy)]
 struct Script {
     first: Attempt,
     rerun: Attempt,
 }
 
-// The run's attempts, numbered from one; the runner never makes a third.
 pub(super) fn attempt<T: Copy>(index: usize, first: T, rerun: T) -> (usize, T) {
     match index {
         0 => (1, first),
@@ -73,13 +62,10 @@ pub(super) fn attempt<T: Copy>(index: usize, first: T, rerun: T) -> (usize, T) {
 pub(super) struct Case<'a> {
     pub(super) sessions: &'a Sessions,
     pub(super) table: &'a str,
-    // Every invocation on this case, only to count them.
     pub(super) calls: &'a AtomicUsize,
 }
 
 impl Case<'_> {
-    // Run the rerun runner once; each attempt writes its own number and then
-    // does what the run's script says.
     async fn run(&self, script: Script) -> Outcome {
         let Self {
             sessions,
@@ -224,14 +210,10 @@ async fn rerun_outcome_is_final_after_a_second_lost_session() -> Result {
     fixture.finish(body).await
 }
 
-// A first attempt whose outcome is final, never `CommitNotSubmitted`.
 #[derive(Clone, Copy)]
 enum Final {
-    // Rejects while its transaction is live: acknowledged rollback.
     Rejection,
-    // COMMIT is submitted and answered with an error: unconfirmed.
     DeferredConflict,
-    // Ends its own transaction: an observed change, uncertain.
     RawRollback,
 }
 
@@ -262,7 +244,6 @@ async fn final_first(case: &Case<'_>, first: Final) -> (Outcome, usize) {
                 (Final::Rejection, Ok(())) => Err(PgScopeError::Application(
                     sqlx::Error::Protocol("domain rejection".into()),
                 )),
-                // The body catches the observed change and claims success.
                 (Final::RawRollback, Err(PgScopeError::Terminal(_)))
                 | (Final::DeferredConflict, Ok(())) => Ok(7),
                 (_, other) => other.map(|()| 0),
@@ -313,9 +294,6 @@ async fn rerun_never_follows_a_body_that_committed_and_then_failed() -> Result {
     let body = with_case(&mut fixture, "self_commit", async |case| {
         let (sessions, table) = (case.sessions, case.table);
         let calls = AtomicUsize::new(0);
-        // The assertion is false on purpose: the body commits on its own and
-        // then fails. Savepoint recovery fails natively; the probe sees the
-        // ended transaction, so the outcome is uncertain and never rerun.
         let outcome = run_atomic_profiled_rerun_in(
             &sessions.database,
             sessions.owner.context(),
@@ -369,7 +347,6 @@ async fn rerun_never_follows_a_rejection_after_loss_or_an_ended_budget() -> Resu
     let body = with_case(&mut fixture, "budget", async |case| {
         let (sessions, table) = (case.sessions, case.table);
         let calls = AtomicUsize::new(0);
-        // The body turns the loss into its own rejection: final.
         let outcome = run_atomic_profiled_rerun_in(
             &sessions.database,
             sessions.owner.context(),
@@ -401,7 +378,6 @@ async fn rerun_never_follows_a_rejection_after_loss_or_an_ended_budget() -> Resu
             panic!("a rejection keeps the never-submitted outcome final");
         };
         assert!(matches!(first.result(), Err(PgScopeError::Application(_))));
-        // A cancelled budget refuses even the first attempt.
         let cancelled =
             batter_core::operation::OperationOwner::new(std::time::Duration::from_secs(5))?;
         cancelled.cancel();

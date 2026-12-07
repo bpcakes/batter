@@ -1,9 +1,3 @@
-//! Asynchronous notifications during the continuity probe. SQLx 0.9.1 drops
-//! unbuffered `NotificationResponse` messages while reading query replies;
-//! these live checks verify that self- and peer-delivered notifications during
-//! a probe never cause a body that committed its own work to be classified as
-//! never-submitted or rerun. Unresolved probe errors on the wire are covered
-//! directly by the offline wire-peer tests in `tests/offline/atomic_probe.rs`.
 use super::commit_submission::Sessions;
 use super::*;
 use batter_core::BoxError;
@@ -70,12 +64,9 @@ async fn with_case(
     support::combine(body, cleanup)
 }
 
-// What the operation does with its own failed statement.
 #[derive(Clone, Copy, Debug)]
 enum Failed {
-    // Returns it: savepoint recovery then fails.
     Propagated,
-    // Hides it and returns Ok: validation then fails.
     Swallowed,
 }
 
@@ -91,10 +82,6 @@ fn uncertain<T, E>(error: &PgAtomicError<T, E>) -> bool {
 async fn self_notification_after_body_commit_stays_uncertain() -> Result {
     let mut fixture = fixture().await?;
     let body = with_case(&mut fixture, "self", async |case| {
-        // The body commits, then queues a notification to its own session
-        // behind a failed replacement block. The probe's final ROLLBACK ends
-        // that block; the server delivers the notification before
-        // ReadyForQuery, which SQLx 0.9.1 drops before acknowledging ROLLBACK.
         let escape = case.statement(
             "LISTEN {channel}; INSERT INTO {table} VALUES (1); COMMIT; \
              BEGIN; NOTIFY {channel}; COMMIT; BEGIN; SELECT 1/0",
@@ -106,7 +93,6 @@ async fn self_notification_after_body_commit_stays_uncertain() -> Result {
                         let executed = sqlx::raw_sql(sqlx::AssertSqlSafe(escape.clone()))
                             .execute(sql.executor())
                             .await;
-                        // Either way the probe runs afterwards.
                         match failed {
                             Failed::Propagated => executed.map(|_| ()),
                             Failed::Swallowed => Ok(()),
@@ -125,7 +111,6 @@ async fn self_notification_after_body_commit_stays_uncertain() -> Result {
             );
         }
         assert_eq!(case.rows().await?, 2, "each body published its write");
-        // The rerun entry point therefore runs such a body once.
         let calls = AtomicUsize::new(0);
         let outcome = run_atomic_profiled_rerun_in(
             &case.sessions.database,
@@ -157,15 +142,12 @@ async fn self_notification_after_body_commit_stays_uncertain() -> Result {
     fixture.finish(body).await
 }
 
-// The one state notifier sessions share.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Notifying {
     Running,
     Stopped,
 }
 
-// Notifier sessions. The only exit stops all of them before joining each, so
-// no worker can be joined while still told to run.
 struct Notifiers {
     phase: watch::Sender<Notifying>,
     workers: Vec<JoinHandle<Result<u64>>>,
@@ -183,7 +165,6 @@ impl Notifiers {
         Self { phase, workers }
     }
 
-    // Every worker's own failure, a panic's join error included, is kept.
     async fn stop(self) -> (u64, Result) {
         self.phase.send_replace(Notifying::Stopped);
         let mut sent = 0;
@@ -203,7 +184,6 @@ impl Notifiers {
     }
 }
 
-// The phase a worker observes: a group dropped without stopping stops it too.
 fn observed(phase: &watch::Receiver<Notifying>) -> Notifying {
     match phase.has_changed() {
         Ok(_) => *phase.borrow(),
@@ -211,7 +191,6 @@ fn observed(phase: &watch::Receiver<Notifying>) -> Notifying {
     }
 }
 
-// Notify the channel from a separate session until the group stops.
 async fn notify_until(
     url: String,
     channel: String,
@@ -230,9 +209,6 @@ async fn notify_until(
     Ok(sent)
 }
 
-// The body commits on its own and listens while other sessions notify,
-// ensuring interleaved notifications during the probe keep the outcome
-// uncertain rather than never-submitted.
 async fn listening_rounds(case: &Case<'_>) -> Result {
     let escape = case.statement("LISTEN {channel}; INSERT INTO {table} VALUES (1); COMMIT");
     for round in 0..20 {

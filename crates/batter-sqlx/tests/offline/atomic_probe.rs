@@ -1,16 +1,3 @@
-//! Controlled loopback PostgreSQL 3.0 wire-peer tests for atomic continuity
-//! probes and low-level `PgAtomicTransaction::operation` retirement.
-//!
-//! Runs offline without an external PostgreSQL server and verifies:
-//! - SQLx 0.9.1 unresolved errors on the probe's final `ROLLBACK` (`Database`
-//!   and `Protocol`) keep `run_atomic` uncertain (`ScopeLost`), never
-//!   `CommitNotSubmitted`.
-//! - SQLx 0.9.1 drops unbuffered `NotificationResponse` before `ROLLBACK`
-//!   completes (`Ok(())`), which also stays `ScopeLost`.
-//! - A transport EOF during the probe's final `ROLLBACK` yields `UnexpectedEof`
-//!   (`Disconnected`) and classifies as `CommitNotSubmitted` (control).
-//! - Low-level `PgAtomicTransaction::operation` retires immediately without
-//!   issuing continuity probe statements when validation or recovery fails.
 use batter_sqlx::{
     PgAtomicError, PgAtomicUncertainty, PgScopeFailure, low_level::PgAtomicTransaction, run_atomic,
 };
@@ -319,8 +306,6 @@ fn data_row(value: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn unresolved_probe_rollback_errors_stay_uncertain_while_eof_is_not_submitted() {
-    // Self-check: prove each scripted wire reply produces the exact SQLx 0.9.1
-    // outcome we claim to test on `raw_sql("ROLLBACK")`.
     for reply in [
         RollbackReply::ServerError,
         RollbackReply::ProtocolError,

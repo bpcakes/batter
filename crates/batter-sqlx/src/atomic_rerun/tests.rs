@@ -1,5 +1,3 @@
-//! Rerun orchestration over scripted attempts, without a database: which
-//! first outcomes authorize the one rerun, and that no third attempt exists.
 use super::*;
 use crate::{
     PgAtomicUncertainty, PgScopeFailure, PgScopeLoss, PgTransactionError,
@@ -14,7 +12,6 @@ fn native() -> PgTransactionError {
     PgTransactionError::Query(sqlx::Error::Protocol("private-native-marker".into()).into())
 }
 
-// A first attempt whose scope recorded `classified` as its first loss.
 fn lost(result: Result<u8, PgScopeError<&'static str>>, classified: Classified) -> Attempt {
     let poison = Lost::<()>::transaction(classified).poison();
     Err(OperationError::Failed(PgAtomicError::scope_lost(
@@ -34,7 +31,6 @@ fn live() -> OperationOwner {
     OperationOwner::new(Duration::from_secs(5)).unwrap()
 }
 
-// Drive the orchestration with scripted attempts and count the calls.
 async fn drive(
     context: &OperationContext,
     script: Vec<Attempt>,
@@ -82,15 +78,12 @@ async fn final_first_outcomes_never_rerun() {
                 },
             )))
         },
-        // Observed transaction control is uncertain, never a rerun.
         || {
             lost(
                 Ok(3),
                 Classified::by_variant(PgTransactionError::TransactionBoundaryLost),
             )
         },
-        // A body that ended its own transaction and then failed: recovery
-        // failed natively and the probe observed the change.
         || {
             lost(
                 Err(PgScopeError::Terminal(PgScopeFailure::Recovery {
@@ -168,9 +161,6 @@ async fn a_body_rejection_after_loss_is_final() {
     ));
 }
 
-// An operation closure returned its own error and its savepoint recovery then
-// failed on a session that no longer answers. Exactly what the scope hands the
-// body when that loss happens.
 fn lost_recovery(application: &'static str) -> (PgScopeFailure<&'static str>, Poison) {
     let lost = Lost::recovery(
         application,
@@ -184,8 +174,6 @@ fn lost_recovery(application: &'static str) -> (PgScopeFailure<&'static str>, Po
 async fn a_propagated_recovery_loss_is_rerun_even_with_the_operations_own_error() {
     let owner = live();
     let (failure, poison) = lost_recovery("business rejection");
-    // The body propagates the Terminal with `?`: the library cannot tell the
-    // operation's rejection from a statement failure of the same loss.
     let first = Err(OperationError::Failed(PgAtomicError::scope_lost(
         Err(PgScopeError::Terminal(failure)),
         poison,
@@ -212,7 +200,6 @@ async fn a_propagated_recovery_loss_is_rerun_even_with_the_operations_own_error(
 async fn a_lost_recovery_returned_as_application_is_never_rerun() {
     let owner = live();
     let (failure, poison) = lost_recovery("business rejection");
-    // The body keeps its own rejection final by returning it as Application.
     let PgScopeFailure::Recovery { application, .. } = failure else {
         unreachable!("built as a recovery loss");
     };

@@ -79,8 +79,6 @@ async fn caught_recovery_failure_retains_poison_and_callback_rejection() -> Resu
             Err::<(), _>(std::io::Error::other("private outer rejection"))
         }).await.expect_err("cleanup failure cannot be acknowledged rollback");
         assert!(!format!("{error:?} {error}").contains("private"));
-        // The raw ROLLBACK removed the savepoint, so recovery failed natively;
-        // the probe then read no transaction at all: the body ended it.
         let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
             result: Err(rejection), cause: PgScopeLoss::Transaction(cause),
         }) = error else { panic!("expected callback rejection and poison"); };
@@ -129,9 +127,6 @@ async fn poisoned_scope_repeats_original_cause_without_invoking_work() -> Result
         })
         .await
         .expect_err("poisoned scope cannot commit");
-        // A swallowed native failure poisoned the scope. The probe rolled back
-        // to the operation savepoint, and its reading after that identified
-        // the original transaction unchanged: never submitted.
         let PgAtomicError::CommitNotSubmitted(evidence) = error else {
             panic!("a native poison never submitted COMMIT");
         };

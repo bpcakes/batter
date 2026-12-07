@@ -1,6 +1,3 @@
-//! Classification at completion, without a database: every loss and commit
-//! failure maps to exactly one outcome, by its variant and the evidence the
-//! scope recorded beside it.
 use super::*;
 use crate::{
     CommitNotSubmitted, CommitUnconfirmed, PgScopeFailure,
@@ -13,8 +10,6 @@ fn native() -> SqlxFailure {
     sqlx::Error::Protocol(MARKER.into()).into()
 }
 
-// The first loss exactly as a scope records it, with the shared cause the
-// body received.
 fn recorded(classified: Classified) -> (Poison, Arc<PgTransactionError>) {
     let lost = Lost::<()>::transaction(classified);
     let PgScopeFailure::Transaction(shared) = &lost.failure else {
@@ -44,8 +39,6 @@ fn abandonment_and_native_scope_loss_were_never_submitted() {
     assert!(matches!(evidence.result(), Ok(7)));
     assert!(matches!(evidence.cause(), PgScopeLoss::OperationAbandoned));
 
-    // No body SQL since the last confirmation, or a probe that reached the
-    // original transaction or no session at all: no change was observed.
     for classified in [
         Classified::by_variant(PgTransactionError::Query(native())),
         Classified::probed(
@@ -73,7 +66,6 @@ fn abandonment_and_native_scope_loss_were_never_submitted() {
 #[test]
 fn observed_changes_stay_uncertain_wherever_they_end_the_scope() {
     for (change, same) in changes().into_iter().zip(changes()) {
-        // A probe can never lower what the variant itself shows.
         for classified in [
             Classified::by_variant(change),
             Classified::probed(same, ChangeEvidence::NoneObserved),
@@ -94,8 +86,6 @@ fn observed_changes_stay_uncertain_wherever_they_end_the_scope() {
 
 #[test]
 fn a_probe_that_observed_change_keeps_the_native_cause_uncertain() {
-    // After body SQL, savepoint recovery failed natively and the probe then
-    // found the transaction ended: uncertain, holding the native failure.
     let lost = Lost::recovery(
         "application rejection",
         Classified::probed(
@@ -201,7 +191,6 @@ fn new_outcomes_redact_formatting_and_keep_sources() {
         .source()
         .and_then(|source| source.downcast_ref::<PgScopeLoss>())
         .expect("the outcome's source is the retained loss");
-    // Loss -> shared transaction error -> redacted SqlxFailure -> native error.
     let native_source = loss
         .source()
         .and_then(|source| source.source())

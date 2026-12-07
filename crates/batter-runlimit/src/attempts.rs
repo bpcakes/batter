@@ -296,12 +296,8 @@ impl AttemptRunner {
     }
 
     /// Observe native admission and committed completion without exposing raw
-    /// subjects or application data. Completion is emitted only after commit
-    /// acknowledgement. An uncertain, interrupted or never-submitted
-    /// (`PgAtomicError::CommitNotSubmitted`) completion is observed as
-    /// `AttemptObservation::CommitUncertain`: `decide` runs arbitrary
-    /// application SQL, so the runner cannot assert that it issued no
-    /// transaction control. Observer panics cannot replace the durable outcome.
+    /// subjects or application data; uncertain, interrupted, or never-submitted
+    /// completions report `CommitUncertain`, and observer panics never replace outcomes.
     pub fn with_observer(mut self, observer: Arc<dyn AttemptObserver>) -> Self {
         self.limiter = self.limiter.with_observer(observer.clone());
         self.observer = Some(observer);
@@ -420,10 +416,7 @@ impl AttemptRunner {
     }
 }
 
-// The observation for one finished completion. `decide` runs arbitrary
-// application SQL, so this runner cannot assert the absence of transaction
-// control: a completion never submitted for commit keeps the conservative
-// event of an interrupted one.
+// `decide` runs arbitrary SQL, so CommitNotSubmitted stays conservatively CommitUncertain.
 fn completion_event<T, R, V, E>(
     result: &Result<AttemptCompletionOutput<T, R>, AttemptError<T, R, V, E>>,
 ) -> Option<AttemptObservation> {
@@ -436,8 +429,6 @@ fn completion_event<T, R, V, E>(
         Err(AttemptError::Atomic(PgAtomicError::Rejected(PgScopeError::Application(
             AttemptWriteError::Stale,
         )))) => Some(AttemptObservation::Stale),
-        // The native limiter observes admission itself; a failed verification,
-        // a failed begin and an acknowledged rollback commit no completion.
         Err(
             AttemptError::Denied(_)
             | AttemptError::Admission(_)

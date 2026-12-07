@@ -197,8 +197,6 @@ async fn policy_recovery_loss_keeps_rejection_and_native_cause() -> Result {
         })
         .await
         .unwrap_err();
-        // The body's raw ROLLBACK removed the savepoint, so recovery failed
-        // natively; the probe then read no transaction: an observed change.
         let Failure::Completion(outcome) = error else {
             panic!("outer uncertainty")
         };

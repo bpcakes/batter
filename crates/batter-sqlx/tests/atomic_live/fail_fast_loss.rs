@@ -24,10 +24,6 @@ async fn fail_fast_replaced_transactions_never_become_known_rejections() -> Resu
                 }).await?;
                 Ok(11)
             }).await.unwrap_err();
-            // The body's own transaction control removed the guard, so guard
-            // recovery fails natively in an aborted replacement block. The
-            // probe finds a live session whose block no longer holds the guard:
-            // uncertain, never never-submitted, since the body published writes.
             let Failure::Completion(outcome) = error else { panic!("replacement is uncertain") };
             let PgAtomicUncertainty::ScopeLost {
                 result: Err(Failure::Scope(failure)), cause: PgScopeLoss::Transaction(cause),
@@ -172,8 +168,6 @@ async fn fail_fast_commit_failure_is_unconfirmed_and_cleanup_loss_never_submitte
             }).await?;
             Ok(0)
         }).await.unwrap_err();
-        // A terminated session fails the guard rollback natively: COMMIT was
-        // never submitted and the server ended the transaction with the session.
         let Failure::NotSubmitted(evidence) = error else { panic!("cleanup loss never submitted COMMIT") };
         let (Err(Failure::Scope(failure)), PgScopeLoss::Transaction(cause)) = evidence.into_parts()
             else { panic!("paired rejection and cleanup loss") };

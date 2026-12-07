@@ -56,22 +56,9 @@ pub enum PgScopeError<E> {
 }
 
 /// Why a scope cannot acknowledge disposition. Shared native causes keep their
-/// identity even when the callback ignores, translates, or retries an error.
-///
-/// A runner classifies the first loss once, at completion. The boundary,
-/// isolation and access-mode variants of [`PgTransactionError`] are evidence
-/// that SQL the runner did not issue changed its transaction: the workflow
-/// ends as the uncertain [`crate::PgAtomicUncertainty::ScopeLost`].
-/// [`Self::OperationAbandoned`] ends it as
-/// [`crate::PgAtomicError::CommitNotSubmitted`], and so does a native
-/// [`PgTransactionError::Query`] cause unless it followed body SQL and a
-/// change was not excluded while the connection could still answer: the
-/// runner's probe of the same session found the transaction ended, replaced or
-/// changed, or could not read it; or it read the original transaction while
-/// the runner still held its savepoint, and its rollback to that savepoint, the
-/// check that the savepoint still exists, failed; or the runner's `RELEASE` of
-/// its operation savepoint failed. That ends as `ScopeLost` and still holds the
-/// native cause.
+/// identity across error translation; change variants classify as
+/// [`crate::PgAtomicUncertainty::ScopeLost`] while abandonment and unprobed
+/// disconnects classify as [`crate::PgAtomicError::CommitNotSubmitted`].
 #[derive(Clone)]
 pub enum PgScopeLoss {
     /// A polled operation was dropped before it returned a usable owner.
@@ -204,53 +191,32 @@ impl<E: Error + 'static> Error for PgScopeFailure<E> {
 }
 
 /// Why [`crate::low_level::PgAtomicTransaction::commit`] returned no
-/// acknowledgement. Every variant consumed and retired the owner; none returns
-/// it or authorizes replay. The variants follow the one point that decides
-/// what is known: whether this owner submitted `COMMIT`.
-///
-/// Migration: `commit` returned `Result<PgCommitConfirmed, CommitUnconfirmed>`
-/// and now returns `Result<PgCommitConfirmed, PgCommitError>`. A failed
-/// validation before `COMMIT` used to be reported as [`CommitUnconfirmed`];
-/// it is now [`Self::NotSubmitted`] or [`Self::TransactionChanged`], printing
-/// "PostgreSQL commit not submitted" or "PostgreSQL transaction changed before
-/// commit" where it printed "PostgreSQL commit unconfirmed".
+/// acknowledgement; every variant retires the owner and never authorizes
+/// replay. Migration: replaces `CommitUnconfirmed` (pre-commit validation
+/// failures now return `NotSubmitted` or `TransactionChanged`).
 ///
 /// ```no_run
 /// use batter_sqlx::{PgCommitError, low_level::PgAtomicTransaction};
 /// # async fn example(tx: PgAtomicTransaction) {
 /// match tx.commit().await {
-///     Ok(_committed) => { /* release the retained outputs */ }
-///     // This owner never submitted COMMIT. Unless the transaction's SQL
-///     // issued transaction control itself, nothing of it committed.
+///     Ok(_committed) => {}
 ///     Err(PgCommitError::NotSubmitted(evidence)) => { let _ = evidence.cause(); }
-///     // SQL this owner did not issue changed the transaction: reconcile.
 ///     Err(PgCommitError::TransactionChanged(change)) => { let _ = change; }
-///     // COMMIT was submitted and not acknowledged: reconcile.
 ///     Err(PgCommitError::Unconfirmed(unconfirmed)) => { let _ = unconfirmed.cause(); }
 /// }
 /// # }
 /// ```
 pub enum PgCommitError {
-    /// Validation immediately before `COMMIT` failed with a native error, so
-    /// this owner never submitted `COMMIT`. No command of this owner can commit
-    /// the transaction any more; see [`CommitNotSubmitted`] for what that
-    /// proves and what it does not.
+    /// Pre-commit validation failed natively; `COMMIT` was never submitted.
     NotSubmitted(CommitNotSubmitted),
-    /// Validation immediately before `COMMIT` observed the transaction end, or
-    /// its isolation or access mode change. This owner did not submit
-    /// `COMMIT`, but SQL it did not issue changed the transaction and may have
-    /// committed or prepared work. Holds one of the three change variants of
-    /// [`PgTransactionError`]. The outcome is uncertain, and it is not an
-    /// unconfirmed commit.
+    /// Pre-commit validation observed the transaction end or change mode;
+    /// holds a change variant of [`PgTransactionError`].
     TransactionChanged(PgTransactionError),
-    /// `COMMIT` was submitted to the connection and its acknowledgement was not
-    /// observed. The transaction may or may not have committed.
+    /// `COMMIT` was submitted and its acknowledgement was not observed.
     Unconfirmed(CommitUnconfirmed),
 }
 
 impl PgCommitError {
-    // Validation failed before submission. The variant alone decides: a native
-    // failure is no evidence of change; a change variant is.
     pub(crate) fn before_submission(cause: PgTransactionError) -> Self {
         match cause {
             PgTransactionError::Query(native) => Self::NotSubmitted(CommitNotSubmitted(native)),
@@ -287,18 +253,9 @@ impl Error for PgCommitError {
     }
 }
 
-/// The low-level owner never submitted `COMMIT`: validation immediately before
-/// it failed with a native error, and the owner was consumed and retired.
-///
-/// What this proves: no command of this owner can commit the transaction any
-/// more. If the transaction's SQL issued no transaction control (`COMMIT`,
-/// `ROLLBACK`, `PREPARE TRANSACTION` or the like), the transaction did not and
-/// cannot commit: PostgreSQL ends an open transaction block without committing
-/// when its session ends. What it does not prove: rollback acknowledgement,
-/// that the server has already ended the session (it can hold the
-/// transaction's locks until it notices), or anything about external effects.
-/// A native failure can also hide transaction control that the transaction's
-/// own SQL issued earlier. It never authorizes replay by itself.
+/// Pre-commit validation failed natively so the owner retired without
+/// submitting `COMMIT`. Does not confirm server rollback, exclude earlier
+/// body transaction-control SQL or external effects, or authorize replay.
 ///
 /// ```no_run
 /// use batter_sqlx::{PgCommitError, low_level::PgAtomicTransaction};
@@ -310,8 +267,6 @@ impl Error for PgCommitError {
 /// # }
 /// ```
 ///
-/// There is no public constructor and no conversion from
-/// [`CommitUnconfirmed`] or from a runner outcome:
 /// ```compile_fail,E0603
 /// fn forge(cause: batter_sqlx::SqlxFailure) -> batter_sqlx::CommitNotSubmitted {
 ///     batter_sqlx::CommitNotSubmitted(cause)
@@ -361,26 +316,15 @@ impl Error for CommitNotSubmitted {
     }
 }
 
-/// `COMMIT` was submitted to the connection and its acknowledgement was not
-/// observed. The transaction may or may not have committed: a native error
-/// can answer a `COMMIT` the server already applied, or arrive after a lost
-/// connection. This never authorizes replay or returns an owner. Cancellation
-/// of the commit future produces no returned value at all and must also be
-/// reconciled by the application as an uncertain outcome. It is constructed
-/// only after `COMMIT` was handed to the native connection.
-///
-/// Migration: the retained cause is the native [`SqlxFailure`] that ended the
-/// submitted `COMMIT`. [`Self::cause`] and [`Self::into_cause`] returned
-/// `PgTransactionError`; replace `PgTransactionError::Query(failure)` patterns
-/// with the failure itself; its `source()` is that failure too, so downcast to
-/// `SqlxFailure`. A failed validation before `COMMIT` is no longer reported
-/// here; see [`PgCommitError`].
+/// `COMMIT` was submitted without observed acknowledgement; the transaction
+/// may have committed and the application must reconcile. Migration: retains
+/// [`SqlxFailure`] directly instead of `PgTransactionError`; pre-commit
+/// validation failures now use [`PgCommitError`].
 ///
 /// ```no_run
 /// use batter_sqlx::{PgCommitError, low_level::PgAtomicTransaction};
 /// # async fn example(tx: PgAtomicTransaction) {
 /// if let Err(PgCommitError::Unconfirmed(unconfirmed)) = tx.commit().await {
-///     // Before: `let PgTransactionError::Query(native) = unconfirmed.into_cause()`.
 ///     let native: batter_sqlx::SqlxFailure = unconfirmed.into_cause();
 ///     let _ = native.class();
 /// }

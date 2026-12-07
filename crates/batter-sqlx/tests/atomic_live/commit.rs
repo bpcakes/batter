@@ -53,7 +53,6 @@ async fn commit_in_flight_cancellation_and_disconnect_are_uncertain() -> Result 
                     .bind(previous)
                     .execute(&mut fixture.observer)
                     .await?;
-                // COMMIT was observed in flight, so its failure is unconfirmed.
                 let error = support::bounded(task).await??.unwrap_err();
                 assert!(matches!(error, batter_sqlx::PgCommitError::Unconfirmed(_)));
                 replacement(&fixture.pool, previous).await?;

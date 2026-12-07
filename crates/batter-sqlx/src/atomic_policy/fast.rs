@@ -43,21 +43,11 @@ impl Error for PgScopeRolledBack {}
 /// Execute with fail-fast SQL: an ordinary SQL/body rejection acknowledges
 /// rollback of the whole transaction before returning its consumer error.
 ///
-/// `scope.sql(...)` does not create a per-operation savepoint. One private guard
-/// is created at transaction birth so failed SQL cannot hide a replaced boundary.
-/// A loss is terminal and reaches the policy method for its outcome, such as
-/// `commit_not_submitted` or `scope_lost_after_body`;
-/// [`crate::PgAtomicError`]'s rustdoc states when each outcome applies,
-/// interruption included. The guard's name is generated and never given to
-/// the body, and every application savepoint is newer, so only a body that
-/// obtains the name can remove the guard without ending the transaction; such
-/// a body is outside the guarantees. The runner detects a
-/// removed guard only when one of its own statements touches it: a body that
-/// releases the guard and completes still commits its original transaction,
-/// which the continuity reading after its SQL identifies.
-/// Success still requires acknowledged commit. Use
-/// [`PgPolicyScope::recoverable_sql`] for an explicitly recoverable operation, or
-/// [`super::run_atomic_with`] for the existing recoverable default.
+/// `scope.sql(...)` uses one birth-time guard savepoint instead of per-call
+/// savepoints; losses reach the matching [`PgFailurePolicy`] method, and
+/// forging or releasing the guard is outside the guarantees. Success still
+/// requires acknowledged commit; use [`PgPolicyScope::recoverable_sql`] for an
+/// explicitly recoverable call or [`super::run_atomic_with`] for the default.
 ///
 /// `P::Error: From<PgScopeRolledBack>` handles attempts to continue after a caught
 /// rejection. The required uncertainty policy is unchanged. Application-created

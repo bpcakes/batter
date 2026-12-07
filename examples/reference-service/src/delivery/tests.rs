@@ -133,7 +133,6 @@ fn submit_error_formatting_omits_retained_storage_contents() {
         assert!(!rendered.contains(marker), "{rendered}");
     }
     assert_eq!(format!("{error:?}"), "SubmitError::Storage");
-    // The native cause stays reachable through the field and source().
     let SubmitError::Storage(StorageError::Sqlx(sqlx::Error::Protocol(retained))) = &error else {
         panic!("the storage cause is retained");
     };

@@ -35,7 +35,6 @@ impl PgAtomicTransaction {
                 let owner = unconfirmed.confirm().await.map_err(Lost::transaction)?;
                 Ok(FastOperation::Continue(owner, value))
             }
-            // Guard recovery, the identifying reading and whole ROLLBACK.
             Err(application) => match unconfirmed.reject().await {
                 Ok(confirmed) => Ok(FastOperation::Rejected(confirmed, application)),
                 Err(recovery) => Err(Lost::recovery(application, recovery)),

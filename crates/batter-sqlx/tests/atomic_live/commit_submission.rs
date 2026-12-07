@@ -1,6 +1,3 @@
-//! Commit-submission evidence: a session lost before COMMIT is never an
-//! unconfirmed commit, and observed transaction control is never lost in
-//! profile drift.
 use super::policy::{Failure, Policy};
 use super::*;
 use batter_core::operation::{OperationError, OperationOwner};
@@ -51,8 +48,7 @@ impl Sessions {
     }
 }
 
-// Terminate a transaction's backend from outside and wait until it is gone, so
-// the next statement on that session fails natively instead of racing it.
+// Wait until the terminated backend disappears so the next statement fails natively instead of racing.
 pub(super) async fn end_session(observer: &PgPool, pid: i32) -> Result {
     let terminated: bool = bounded(
         sqlx::query_scalar("SELECT pg_terminate_backend($1)")
@@ -77,9 +73,6 @@ pub(super) async fn end_session(observer: &PgPool, pid: i32) -> Result {
     }
 }
 
-// One write inside a scope operation, which validates and returns normally.
-// The caller then ends the session outside any operation, so the next
-// statement is the runner's validation immediately before COMMIT.
 async fn write(sql: &mut PgScopedSql<'_>, table: &str) -> std::result::Result<i32, sqlx::Error> {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {table} VALUES (1)"
@@ -140,7 +133,6 @@ fn bounded_policy(
     policy(runner, Err(error), output);
 }
 
-// The body writes once, then the session ends outside any operation.
 async fn lose(
     scope: &mut PgAtomicScope,
     table: &str,
@@ -165,7 +157,6 @@ async fn lose_with(
     Ok(output)
 }
 
-// The four runners returning `PgAtomicError`, directly or retained in a budget.
 async fn through_outcome_runners(pool: &PgPool, sessions: &Sessions, table: &str) {
     let (observer, database) = (&sessions.observer, &sessions.database);
     let (profile, context) = (&sessions.profile, sessions.owner.context());
@@ -187,7 +178,6 @@ async fn through_outcome_runners(pool: &PgPool, sessions: &Sessions, table: &str
     bounded_direct("run_atomic_profiled_in", outcome.await, 4);
 }
 
-// The four recoverable policy runners.
 async fn through_policy_runners(pool: &PgPool, sessions: &Sessions, table: &str) {
     let (observer, database) = (&sessions.observer, &sessions.database);
     let (profile, context) = (&sessions.profile, sessions.owner.context());
@@ -218,7 +208,6 @@ async fn through_policy_runners(pool: &PgPool, sessions: &Sessions, table: &str)
     bounded_policy("run_atomic_profiled_with_in", outcome.await, 8);
 }
 
-// The four fail-fast policy runners.
 async fn through_fail_fast_runners(pool: &PgPool, sessions: &Sessions, table: &str) {
     let (observer, database) = (&sessions.observer, &sessions.database);
     let (profile, context) = (&sessions.profile, sessions.owner.context());
@@ -297,9 +286,6 @@ async fn observed_transaction_change_outranks_profile_drift() -> Result {
     .execute(&mut fixture.observer)
     .await?;
     let sessions = Sessions::new(&fixture.pool)?;
-    // Commit the transaction, then drift the profile in the same statement:
-    // the reading after the body finds the change, and the drift is never
-    // checked in its place.
     let escape = format!("INSERT INTO {table} VALUES (1); COMMIT; SET search_path = pg_catalog");
     let body = unwound(async {
         let error =
@@ -369,25 +355,13 @@ async fn observed_transaction_change_outranks_profile_drift() -> Result {
     fixture.finish(support::combine(body, cleanup)).await
 }
 
-// How a body drifts its profile in the statement that turns its transaction
-// read-only.
 #[derive(Clone, Copy, Debug)]
 enum Drift {
-    // A declared setting changes.
     Setting,
-    // client_encoding changes to LATIN1, which can carry a declared 'café' but
-    // not as UTF-8.
     Undecodable,
-    // client_encoding changes to LATIN1, which cannot carry a declared '日本'
-    // at all: sending it would fail the statement on the server.
     Unrepresentable,
 }
 
-// A body can make its transaction read-only mid-way. With the profile drifted
-// as well, the reading still finds the original XID, so only the access-mode
-// comparison tells the change apart, and it must outrank the drift: uncertain,
-// with the access change retained. No profile check runs after body SQL, so
-// no declared value is sent, whatever the session's encoding can carry.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn active_access_change_outranks_profile_drift() -> Result {
@@ -454,13 +428,6 @@ async fn active_access_change_outranks_profile_drift() -> Result {
     fixture.finish(body).await
 }
 
-// Another session drops a declared schema the body never uses while an
-// operation runs, and the operation rejects. Recovery rolls back to and
-// releases its savepoint, and its continuity reading identifies the original
-// transaction, so the rejection comes back and the scope stays usable: no
-// profile check runs after body SQL. The check before COMMIT finds the drift,
-// and a rejection's ROLLBACK follows a continuity reading alone. Neither
-// attempt commits anything.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn external_drift_during_a_rejected_operation_never_commits() -> Result {

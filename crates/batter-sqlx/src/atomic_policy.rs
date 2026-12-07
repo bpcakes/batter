@@ -96,23 +96,14 @@ pub trait PgFailurePolicy<T> {
     /// independently retains the first loss cause even if this error is caught.
     fn scope_lost(&self, failure: PgScopeFailure<Self::Error>) -> Self::Error;
 
-    /// The workflow ended as [`crate::PgAtomicError::CommitNotSubmitted`]: the
-    /// runner retired its session without submitting `COMMIT`. The evidence
-    /// retains the body's provisional result and the first loss cause, and
-    /// cannot be constructed outside this package; [`PgCommitNotSubmitted`]
-    /// states when the runner reports it and what it proves.
-    ///
-    /// Migration: these outcomes reached `scope_lost_after_body` or, for a
-    /// native failure of the validation before `COMMIT`, `commit_unconfirmed`.
-    /// Every policy must implement this method; there is no default.
+    /// Workflow ended as [`crate::PgAtomicError::CommitNotSubmitted`] without
+    /// submitting `COMMIT`. Migration: required method covering outcomes that
+    /// previously reached `scope_lost_after_body` or `commit_unconfirmed`.
     fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<T, Self::Error>) -> Self::Error;
 
-    /// `COMMIT` was submitted and its acknowledgement was not observed;
-    /// `output` remains provisional and the transaction may have committed.
-    ///
-    /// Migration: `cause` was `PgTransactionError`; it is now the native
-    /// [`SqlxFailure`] that `PgTransactionError::Query` held. A failed
-    /// validation before `COMMIT` no longer reaches this method.
+    /// `COMMIT` was submitted without observed acknowledgement; `output`
+    /// remains provisional. Migration: `cause` is now [`SqlxFailure`] directly
+    /// and pre-commit validation failures no longer reach this method.
     fn commit_unconfirmed(&self, output: T, cause: SqlxFailure) -> Self::Error;
 
     /// Rollback was not acknowledged; preserve the rejection and native cause.
@@ -122,11 +113,8 @@ pub trait PgFailurePolicy<T> {
         cause: PgTransactionError,
     ) -> Self::Error;
 
-    /// The workflow ended as [`crate::PgAtomicUncertainty::ScopeLost`], whose
-    /// rustdoc states when it applies. Neither the body's success nor its
-    /// rejection proves disposition: a changed transaction may have committed.
-    /// `cause` is the independently retained first cause, even when the body
-    /// caught the mapped scope error.
+    /// Workflow ended as [`crate::PgAtomicUncertainty::ScopeLost`]; `cause` is
+    /// the independently retained first cause even if the body caught it.
     fn scope_lost_after_body(
         &self,
         result: Result<T, Self::Error>,

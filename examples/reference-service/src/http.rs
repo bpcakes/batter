@@ -527,10 +527,6 @@ struct NotCommittedResponse<'a> {
     request_id: &'a str,
 }
 
-// The submission body issues no transaction control, so this attempt's
-// transaction, retired before COMMIT was submitted, committed nothing. The
-// evidence covers this attempt only: an earlier attempt with the same key may
-// have committed the command, so the key lookup answers for it.
 fn not_committed_response(key: &str, metadata: &TrustedRequestMetadata) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,

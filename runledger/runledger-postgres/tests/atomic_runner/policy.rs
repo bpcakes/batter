@@ -392,8 +392,6 @@ async fn named_required_intent_observes_terminal_scope_loss() {
         Ok(())
     })
     .await;
-    // The terminated session failed the named operation natively: the
-    // runner saw no change to the transaction and never submitted COMMIT.
     let Err(ConsumerError::NotSubmitted(evidence)) = result else {
         panic!("caught named-operation loss cannot commit")
     };

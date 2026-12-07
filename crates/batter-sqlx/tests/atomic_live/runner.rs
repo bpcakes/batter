@@ -133,7 +133,6 @@ async fn runner_cannot_commit_after_caught_operation_cancellation() -> Result {
             Ok::<_, PgScopeError<sqlx::Error>>(91)
         })
         .await;
-        // The dropped operation dropped its owner: COMMIT was never submitted.
         let Err(PgAtomicError::CommitNotSubmitted(evidence)) = result else {
             panic!("abandonment never submitted COMMIT");
         };

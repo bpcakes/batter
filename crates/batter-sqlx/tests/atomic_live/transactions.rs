@@ -235,14 +235,11 @@ async fn deferred_commit_failure_is_unconfirmed_and_lost_session_never_submits()
             sqlx::raw_sql("CREATE TEMP TABLE atomic_deferred(id integer UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO atomic_deferred VALUES (1), (1)").execute(sql.executor()).await?;
             Ok::<_, sqlx::Error>(())
         }).await?;
-        // The server answered the submitted COMMIT with an error.
         let PgCommitError::Unconfirmed(failure) = tx.commit().await.unwrap_err() else {
             panic!("a failed submitted COMMIT is unconfirmed");
         };
         assert!(matches!(failure.cause().native().as_database_error().and_then(|e| e.code()).as_deref(), Some("23505")));
         replacement(&fixture.pool, previous).await?;
-        // The session ended before commit: validation fails natively, so this
-        // owner never submits COMMIT and the server rolls the transaction back.
         let (tx, previous) = transaction(&fixture.pool).await?;
         sqlx::query("SELECT pg_terminate_backend($1)").bind(previous).execute(&mut fixture.observer).await?;
         let PgCommitError::NotSubmitted(evidence) = tx.commit().await.unwrap_err() else {

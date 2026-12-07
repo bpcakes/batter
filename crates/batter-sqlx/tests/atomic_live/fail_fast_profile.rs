@@ -5,8 +5,6 @@ use batter_sqlx::{
     run_atomic_profiled_fail_fast_with,
 };
 
-// Profile drift with an unchanged transaction is a native policy failure: the
-// runner never submitted COMMIT and saw no change to the transaction itself.
 fn not_submitted_by_drift(error: Failure) {
     let Failure::NotSubmitted(evidence) = error else {
         panic!("profile drift never submitted COMMIT")
@@ -17,17 +15,10 @@ fn not_submitted_by_drift(error: Failure) {
     assert!(matches!(**cause, PgTransactionError::Query(_)));
 }
 
-// What follows a call that changes a declared setting. No profile check runs
-// after body SQL, so a call that returns Ok leaves the drift to the next check.
 #[derive(Clone, Copy, Debug)]
 enum Then {
-    // The call rejects: the fail-fast rollback discards the change.
     CallRejects,
-    // The call returns Ok and the body completes: the check before COMMIT
-    // finds the drift.
     BodyCompletes,
-    // The call returns Ok and the body rejects: the rejection's ROLLBACK
-    // follows a continuity reading alone.
     BodyRejects,
 }
 

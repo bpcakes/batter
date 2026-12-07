@@ -85,10 +85,7 @@ use batter_sqlx::{PgScopedSql, low_level::PgAtomicTransaction};
 use futures_util::FutureExt;
 use support::{Fixture, Result};
 
-// Run a live case body, turning a failed assertion (a panic) into an error so
-// the caller's session close, table drop and fixture teardown still run and
-// their own failures are retained beside it. The panic message is already in
-// the test output; the payload is not kept.
+// Convert test panics to Err so session close and table cleanup still run.
 async fn unwound(body: impl Future<Output = Result>) -> Result {
     match std::panic::AssertUnwindSafe(body).catch_unwind().await {
         Ok(result) => result,

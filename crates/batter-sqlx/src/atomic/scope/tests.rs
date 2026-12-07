@@ -1,6 +1,3 @@
-//! The continuity checker without a server: a reading of the original XID
-//! identifies the transaction only with its original isolation and access
-//! mode, and the boundary outranks both modes.
 use super::*;
 
 fn reading(xid: Option<&str>, isolation: &str, read_only: &str) -> Continuity {

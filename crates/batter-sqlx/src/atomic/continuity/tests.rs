@@ -1,10 +1,6 @@
-//! The continuity probe without a server: how representative `sqlx::Error`
-//! variants and I/O kinds are read (one wildcard arm takes every variant other
-//! than `Io`), and every path through the probe's states.
 use super::*;
 use std::{borrow::Cow, error::Error as StdError, fmt, io};
 
-// A server error, as a stale response or an aborted block returns it.
 #[derive(Debug)]
 struct ServerError;
 
@@ -55,9 +51,6 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
         let error = sqlx::Error::Io(io::Error::new(kind, "connection"));
         assert_eq!(Failure::of(&error), Failure::Disconnected, "{kind:?}");
     }
-    // SQLx returns every socket write error but `WouldBlock` as it is; a
-    // transient one leaves a connection that can still answer. Any kind not
-    // listed above, such as the one Rust gives an unmapped errno, is the same.
     for kind in [
         io::ErrorKind::Interrupted,
         io::ErrorKind::WouldBlock,
@@ -70,10 +63,7 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
         assert_eq!(Failure::of(&error), Failure::Unresolved, "{kind:?}");
     }
     let answered = [
-        // A protocol error returned while the session may still answer.
         sqlx::Error::Protocol("execute: unexpected message".into()),
-        // A server error: an aborted block, a missing savepoint, or a stale
-        // response to an earlier statement returned before this one was sent.
         sqlx::Error::Database(Box::new(ServerError)),
         sqlx::Error::RowNotFound,
         sqlx::Error::Decode("decode".into()),
@@ -100,8 +90,6 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
     }
 }
 
-// The reading the probe trusts is parsed afresh and fully qualified: neither a
-// prepared statement nor a body-defined type can answer for it.
 #[test]
 fn the_continuity_reading_names_only_catalog_objects() {
     let reading = crate::atomic::scope::OBSERVE_CONTINUITY;
@@ -125,8 +113,6 @@ fn changes() -> [PgTransactionError; 3] {
     ]
 }
 
-// The runner's RELEASE failed right after a reading identified the original
-// transaction: the savepoint is gone unless the connection failed.
 #[test]
 fn a_failed_release_after_identification_stays_uncertain_unless_disconnected() {
     let released = |cause| Classified::released(cause).evidence;
@@ -148,7 +134,6 @@ fn a_failed_release_after_identification_stays_uncertain_unless_disconnected() {
     }
 }
 
-// One probe statement's classified reply, scripted.
 #[derive(Clone, Copy, Debug)]
 enum Reply {
     Read(Answer),
@@ -179,23 +164,17 @@ const ORIGINAL: Reply = Reply::Read(Answer::Original);
 #[test]
 fn a_session_that_still_answers_never_proves_absence() {
     use Savepoint::{Held, Released};
-    // The body committed, then failed in a replacement block and every probe
-    // statement returned an unresolved error without a disconnection.
     assert_eq!(
         drive(Held, &[REFUSED, UNRESOLVED, UNRESOLVED]),
         ChangeEvidence::Observed
     );
-    // The same session answering ROLLBACK cleanly.
     assert_eq!(
         drive(Held, &[REFUSED, UNRESOLVED, DONE]),
         ChangeEvidence::Observed
     );
-    // Outside any block after a body COMMIT, the reading itself shows it.
     let changed = Reply::Read(Answer::Changed);
     assert_eq!(drive(Held, &[changed]), ChangeEvidence::Observed);
     assert_eq!(drive(Released, &[changed]), ChangeEvidence::Observed);
-    // A replacement block holding a savepoint of the runner's name rolls back
-    // to it, and the reading after it is refused: the name identifies nothing.
     assert_eq!(
         drive(Held, &[REFUSED, DONE, REFUSED, DONE]),
         ChangeEvidence::Observed
@@ -204,14 +183,10 @@ fn a_session_that_still_answers_never_proves_absence() {
         drive(Held, &[REFUSED, DONE, REFUSED, UNRESOLVED]),
         ChangeEvidence::Observed
     );
-    // The original transaction answers, but the savepoint the runner still
-    // holds is gone: the body rolled back past it.
     assert_eq!(
         drive(Held, &[ORIGINAL, UNRESOLVED]),
         ChangeEvidence::Observed
     );
-    // After recovery released its savepoint, a refused reading cannot be
-    // rewound: only a dead connection would prove absence.
     assert_eq!(drive(Released, &[REFUSED, DONE]), ChangeEvidence::Observed);
 }
 
@@ -219,22 +194,16 @@ fn a_session_that_still_answers_never_proves_absence() {
 fn identification_or_a_failed_connection_allows_never_submitted() {
     use Savepoint::{Held, Released};
     let disconnected = Reply::Statement(Err(Failure::Disconnected));
-    // The original transaction, with the savepoint the runner still holds.
     assert_eq!(drive(Held, &[ORIGINAL, DONE]), ChangeEvidence::NoneObserved);
-    // The original transaction after recovery released the savepoint.
     assert_eq!(drive(Released, &[ORIGINAL]), ChangeEvidence::NoneObserved);
-    // A failed original block, made readable again by its own savepoint, and
-    // then read: the rollback found the savepoint and the reading the block.
     assert_eq!(
         drive(Held, &[REFUSED, DONE, ORIGINAL]),
         ChangeEvidence::NoneObserved
     );
-    // A savepoint name reused in a replacement block: the reading overrules it.
     assert_eq!(
         drive(Held, &[REFUSED, DONE, Reply::Read(Answer::Changed)]),
         ChangeEvidence::Observed
     );
-    // The connection failed at any step.
     let lost = Reply::Read(Answer::Failed(Failure::Disconnected));
     assert_eq!(drive(Held, &[lost]), ChangeEvidence::NoneObserved);
     assert_eq!(drive(Released, &[lost]), ChangeEvidence::NoneObserved);
@@ -264,11 +233,6 @@ fn identification_or_a_failed_connection_allows_never_submitted() {
     );
 }
 
-// Every path through the probe, for both savepoint states. `NoneObserved`
-// needs a failed connection, or a reading of the original XID together with
-// the savepoint's presence when the runner still holds it (a successful
-// rollback to it); a successful rollback alone identifies nothing, and any
-// reading of a changed transaction is `Observed`.
 #[test]
 fn every_probe_path_keeps_the_classification_invariant() {
     fn walk(savepoint: Savepoint, state: Probe, path: &mut Vec<(Probe, Reply)>, paths: &mut usize) {

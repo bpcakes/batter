@@ -8,23 +8,10 @@ use crate::{
 };
 use sqlx::PgPool;
 
-/// Execute one atomic workflow, releasing its output only after COMMIT is
-/// acknowledged. A rejection is returned only after acknowledged ROLLBACK.
-/// The workflow can also end as [`PgAtomicError::CommitNotSubmitted`] or
-/// [`PgAtomicError::Uncertain`]; [`PgAtomicError`]'s rustdoc states when each
-/// outcome applies, including for transaction control the body issues and
-/// application savepoints inside a scope. Uncertainty retains the body's
-/// result without presenting it as committed.
-///
-/// The runner's savepoint names are generated and never given to the body: a
-/// body that obtains one and releases, rolls back to or recreates that
-/// savepoint, or that forges other runner-owned session state such as the
-/// runner's prepared statements, is outside the guarantees, as a body that
-/// breaks the rerun assertion is. The runner detects a removed savepoint only
-/// when one of its own statements touches it.
-///
-/// Bound this entire future with an OperationContext when needed. Cancellation
-/// or panic retires the session and returns no output; neither proves rollback.
+/// Execute one atomic workflow, releasing its output only after `COMMIT` is
+/// acknowledged and returning rejections only after `ROLLBACK`. See
+/// [`PgAtomicError`] for exhaustive completion outcomes; bound with an
+/// `OperationContext` when a deadline or cancellation lineage is needed.
 /// There is no await after completion acknowledgement. Deliberate external side
 /// effects or exporting values through captured state are not sandboxed.
 ///
@@ -91,7 +78,6 @@ pub struct PgAtomicScope {
 enum ScopeState {
     Live(PgAtomicTransaction),
     InFlight,
-    // The first loss with the change evidence that classifies it at completion.
     Poisoned(Poison),
 }
 
@@ -105,8 +91,6 @@ impl PgAtomicScope {
     pub(crate) async fn finish<T, E>(self, result: Result<T, E>) -> Result<T, PgAtomicError<T, E>> {
         let owner = match self.state {
             ScopeState::Live(owner) => owner,
-            // The dropped operation future dropped the owner and retired the
-            // session; nothing of this runner can submit COMMIT any more.
             ScopeState::InFlight => {
                 return Err(PgAtomicError::scope_lost(result, Poison::abandoned()));
             }

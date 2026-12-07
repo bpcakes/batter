@@ -1,4 +1,3 @@
-//! The one library-owned rerun of a workflow that never submitted `COMMIT`.
 use crate::{
     PgAtomicError, PgAtomicScope, PgCommitNotSubmitted, PgProfiledPool, PgScopeError,
     atomic_context::retain, atomic_runner::atomic,
@@ -23,30 +22,20 @@ use std::{fmt, future::Future};
 /// ```
 pub type PgAttemptResult<T, E> = Result<T, OperationError<PgAtomicError<T, PgScopeError<E>>>>;
 
-/// The caller's explicit assertion that authorizes
-/// [`run_atomic_profiled_rerun_in`] to run its body a second time.
-///
-/// Construct it with [`Self::transaction_scoped_body`], where the body is
-/// written. There is no `Default`, `Clone` or `Copy`, and each call consumes
-/// its value; the type cannot stop code from minting a fresh assertion for
-/// every call, so each value is the caller's statement about that call's
-/// body. The library cannot check the assertion: SQL text and captured state
-/// are the application's. A false assertion can repeat effects the first
-/// attempt already made outside its transaction.
+/// Caller assertion authorizing [`run_atomic_profiled_rerun_in`] to run its
+/// body a second time. Non-`Default`, non-`Clone`, non-`Copy`, and unverified
+/// by the library; a false assertion can repeat external effects.
 ///
 /// ```
-/// // State the assertion where the body is written.
 /// let authorization = batter_sqlx::PgRerunAuthorization::transaction_scoped_body();
 /// # let _ = authorization;
 /// ```
-/// No default value and no construction outside the named constructor:
 /// ```compile_fail,E0599
 /// let _ = batter_sqlx::PgRerunAuthorization::default();
 /// ```
 /// ```compile_fail,E0451
 /// let _ = batter_sqlx::PgRerunAuthorization { assertion: () };
 /// ```
-/// No duplicate of one assertion, by `Clone` or by `Copy`:
 /// ```compile_fail,E0599
 /// let authorization = batter_sqlx::PgRerunAuthorization::transaction_scoped_body();
 /// let _ = authorization.clone();
@@ -63,31 +52,16 @@ pub struct PgRerunAuthorization {
 }
 
 impl PgRerunAuthorization {
-    /// Assert that the body may run twice because nothing it does outlives a
-    /// transaction that never commits. The caller asserts all of these:
-    ///
-    /// - the body's only effects are SQL that the surrounding transaction
-    ///   controls, through the scope it receives;
-    /// - it issues no transaction control: no `COMMIT`, `END`, `ROLLBACK`,
-    ///   `ABORT`, `PREPARE TRANSACTION` or `SET TRANSACTION`, and nothing that
-    ///   runs them on its behalf (savepoints it creates and ends itself are
-    ///   allowed);
-    /// - it has no external effects: no other connection, no network, file or
-    ///   process side effect, no message that leaves the transaction;
-    /// - first-attempt outputs are discarded: nothing uses a value the first
-    ///   attempt produced, whether exported through captured state or read
-    ///   from [`PgRerunOutcome::Rerun`]'s retained evidence.
-    ///
-    /// Nontransactional database effects, such as sequence increments, are
-    /// repeated by a rerun.
+    /// Assert that the body only runs transaction-scoped SQL (no transaction
+    /// control, no external side effects, no reuse of first-attempt outputs).
+    /// Nontransactional DB effects such as sequences still repeat on rerun.
     #[must_use = "pass the assertion to run_atomic_profiled_rerun_in"]
     pub const fn transaction_scoped_body() -> Self {
         Self { assertion: () }
     }
 }
 
-/// The final outcome of [`run_atomic_profiled_rerun_in`], with the evidence
-/// of a first attempt that a rerun superseded. Formatting is redacted.
+/// Final outcome of [`run_atomic_profiled_rerun_in`], with redacted formatting.
 ///
 /// ```
 /// use batter_core::operation::OperationError;
@@ -110,25 +84,16 @@ impl PgRerunAuthorization {
 /// ```
 #[must_use]
 pub enum PgRerunOutcome<T, E> {
-    /// One attempt ran and its outcome is final: it committed, rejected,
-    /// failed its setup before the body ran (`BEGIN` may already have run),
-    /// was interrupted or ended uncertain; or it ended
-    /// [`PgAtomicError::CommitNotSubmitted`] with the body's rejection
-    /// (`Err(PgScopeError::Application(..))`), or with the operation context
-    /// cancelled or expired.
+    /// One attempt ran and its outcome is final (including body rejections and
+    /// exhausted budgets after `CommitNotSubmitted`).
     Single(PgAttemptResult<T, E>),
-    /// The first attempt ended [`PgAtomicError::CommitNotSubmitted`] without a
-    /// returned rejection while the context was live, so exactly one second
-    /// attempt was made under the same context. Its outcome says how far it
-    /// got: [`PgAtomicError::Begin`] means the body did not run again, and an
-    /// interruption can end the attempt before a session is acquired, before
-    /// the body is invoked or while it runs. That outcome is final: there is
-    /// no third attempt.
+    /// First attempt ended `CommitNotSubmitted` without a body rejection under
+    /// a live context, so one second attempt ran and is final.
     Rerun {
-        /// The first attempt's evidence. The runner never committed its result,
-        /// which must not be used; it is retained for diagnostics.
+        /// Diagnostic evidence from the uncommitted first attempt; do not use
+        /// its provisional value.
         first: PgCommitNotSubmitted<T, PgScopeError<E>>,
-        /// The second attempt's final outcome.
+        /// Final outcome of the second attempt.
         outcome: PgAttemptResult<T, E>,
     },
 }
@@ -179,41 +144,9 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
     }
 }
 
-/// Profiled atomic work within one operation budget, rerun at most once when
-/// its first attempt provably never submitted `COMMIT`.
-///
-/// Each attempt is exactly [`crate::run_atomic_profiled_in`]: it acquires a
-/// fresh session, establishes the pool's profile and retains its observed
-/// outcome before deadline and cancellation resolution, as its own operation
-/// boundary under `operation`. The rerun runs only when all of these hold:
-///
-/// - the first attempt ended [`PgAtomicError::CommitNotSubmitted`], whose
-///   rustdoc states when the runner reports it;
-/// - the body did not return a rejection: its retained result is `Ok` or
-///   `Err(PgScopeError::Terminal(..))`. Only `Err(PgScopeError::Application(..))`
-///   is a rejection, and it is final;
-/// - the operation context is neither cancelled nor expired.
-///
-/// A `Terminal` can carry an operation's own error. When an operation closure
-/// returns `Err` and its savepoint recovery then fails,
-/// [`crate::PgScopeFailure::Recovery`] holds that error as `application`. The
-/// library cannot tell a business rejection from a statement failure caused by
-/// the same lost session, so a body that propagates it is rerun. Under the
-/// caller's assertion the first run cannot have committed anything; it can
-/// only have decided against provisional reads that never became durable, and
-/// the rerun decides again on a fresh session. To keep such a rejection final,
-/// return it as `Err(PgScopeError::Application(..))`, as the second example
-/// shows.
-///
-/// It never reruns after success, [`PgAtomicError::Rejected`],
-/// [`PgAtomicError::Begin`], an interruption, or any
-/// [`PgAtomicError::Uncertain`] outcome. The rerun shares the original deadline; it
-/// gets no fresh budget, and its outcome is final. It can wait for locks the
-/// retired first session still holds until the server ends that session.
-/// Without the caller's
-/// [`PgRerunAuthorization`] there is no rerun form: the other runners never
-/// rerun. With a false assertion, a first attempt that issued transaction
-/// control or external effects can repeat them.
+/// Profiled atomic work within one operation budget, rerun at most once on a
+/// fresh session when the first attempt ends [`PgAtomicError::CommitNotSubmitted`]
+/// without a body rejection (`PgScopeError::Application`) and `context` is live.
 ///
 /// ```no_run
 /// use batter_sqlx::{PgRerunAuthorization, PgRerunOutcome, run_atomic_profiled_rerun_in};
@@ -223,10 +156,6 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 ///     database,
 ///     context,
 ///     "audit.append",
-///     // The body only inserts through its scope, with a caller-chosen key into
-///     // a table whose `id` is a plain bigint without a sequence default: no
-///     // transaction control, no nontransactional or external effect, and no
-///     // use of a first attempt's output.
 ///     PgRerunAuthorization::transaction_scoped_body(),
 ///     async |scope| {
 ///         scope.fetch_one(
@@ -238,13 +167,10 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 /// if let PgRerunOutcome::Rerun { first, .. } = &outcome {
 ///     let _diagnostic = first.cause();
 /// }
-/// // Only Ok(id) proves an acknowledged COMMIT.
 /// let _ = outcome.into_result();
 /// # }
 /// ```
 ///
-/// An operation's business rejection stays final even when its recovery is
-/// lost, because the body returns it as `Application`:
 /// ```no_run
 /// use batter_sqlx::{PgRerunAuthorization, PgScopeError, PgScopeFailure};
 /// enum Failure {
@@ -263,8 +189,6 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 ///     PgRerunAuthorization::transaction_scoped_body(),
 ///     async |scope| {
 ///         let charged = scope.application(async |sql| {
-///             // One conditional statement: concurrent charges wait for each
-///             // other's row lock and recheck the limit, so none passes it.
 ///             let used: Option<i64> = sqlx::query_scalar(
 ///                 "UPDATE quota_usage SET used = used + 1 \
 ///                  WHERE account_id = $1 AND used < quota RETURNING used",
@@ -285,7 +209,6 @@ impl<T, E> fmt::Debug for PgRerunOutcome<T, E> {
 /// # }
 /// ```
 ///
-/// The body must be callable twice:
 /// ```compile_fail,E0507
 /// # async fn example(database: &batter_sqlx::PgProfiledPool,
 /// # context: &batter_core::operation::OperationContext) {
@@ -309,7 +232,6 @@ pub async fn run_atomic_profiled_rerun_in<T, E>(
 ) -> PgRerunOutcome<T, E> {
     let PgRerunAuthorization { assertion: () } = authorization;
     let (pool, profile, work) = (database.pool(), database.profile(), &work);
-    // Each call constructs one complete attempt inside its operation boundary.
     Box::pin(rerun_once(context, move || {
         retain(context, operation, move || {
             atomic(pool, Some(profile), async move |scope| work(scope).await)
@@ -318,14 +240,10 @@ pub async fn run_atomic_profiled_rerun_in<T, E>(
     .await
 }
 
-/// What a first attempt that never submitted `COMMIT` permits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Rerun {
-    /// The body returned no rejection and the budget remains: run once more.
     Authorized,
-    /// The body returned a rejection (`Application`); it is final.
     BodyRejected,
-    /// The operation context is cancelled or expired.
     BudgetEnded,
 }
 
@@ -342,8 +260,6 @@ fn rerun_decision<T, E>(
     }
 }
 
-// Unboxed orchestration over one attempt constructor: the first attempt, then
-// at most one more. There is no loop, so no third attempt exists.
 async fn rerun_once<T, E, Attempt: Future<Output = PgAttemptResult<T, E>>>(
     context: &OperationContext,
     mut attempt: impl FnMut() -> Attempt,

@@ -1,12 +1,3 @@
-//! Body SQL owns the session the runner reads its transaction from. A body
-//! may change its search path: one that commits on its own and places its own
-//! `text` type first must neither make a reading report the original
-//! transaction nor have its own code run by one. Replacing the runner's
-//! prepared statements forges runner-owned session state and is outside the
-//! runner's guarantees; the forging case pins how the readings are written
-//! instead. Every continuity reading is parsed afresh, so that case fails if
-//! one is ever cached again; the profiled runners' prepared profile check,
-//! which the case forges too, never runs after body SQL.
 use super::commit_submission::Sessions;
 use super::policy::{Failure, Policy};
 use super::*;
@@ -52,8 +43,6 @@ async fn with_case(
 ) -> Result {
     let table = format!("batter_tamper_{name}_{}", fixture.key);
     let shadow = format!("batter_tamper_shadow_{name}_{}", fixture.key);
-    // A `text` domain whose check records every value it sees: any reading
-    // that resolves `text` through the search path runs it.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE {table}(id integer); CREATE SCHEMA {shadow}; \
          CREATE TABLE {shadow}.seen(id integer); \
@@ -89,12 +78,6 @@ fn scope_lost<T, E>(error: &PgAtomicError<T, E>) -> bool {
     )
 }
 
-// Commit, then forge every prepared statement that reads the transaction ID,
-// whatever else it reads: each is prepared again under its own name and
-// parameter types with only the XID expression replaced by the original
-// transaction's, so it answers as before except that it claims the original
-// transaction. The session stays outside any transaction block. These
-// statements run unprepared, so none of them is forged.
 async fn commit_and_forge(case: &Case<'_>, sql: &mut batter_sqlx::PgScopedSql<'_>) -> Result {
     let original: String = sqlx::raw_sql("SELECT pg_catalog.pg_current_xact_id()::text")
         .fetch_one(sql.executor())
@@ -136,9 +119,6 @@ async fn commit_and_forge(case: &Case<'_>, sql: &mut batter_sqlx::PgScopedSql<'_
 async fn forged_prepared_statements_never_identify_a_committed_body() -> Result {
     let mut fixture = fixture().await?;
     let body = with_case(&mut fixture, "forged", async |case| {
-        // The first operation's validation is the reading a cache would keep;
-        // the second operation commits, forges and rejects. Recovery's ROLLBACK
-        // TO then fails outside any block, and the probe reads the session.
         let error = run_atomic(case.pool, async |scope| {
             scope
                 .application(async |sql| {
@@ -159,7 +139,6 @@ async fn forged_prepared_statements_never_identify_a_committed_body() -> Result 
         .await
         .unwrap_err();
         assert!(scope_lost(&error), "a forged reading is no identification");
-        // Through the rerun entry point the body runs once.
         let calls = AtomicUsize::new(0);
         let outcome = run_atomic_profiled_rerun_in(
             &case.sessions.database,
@@ -193,9 +172,6 @@ async fn forged_prepared_statements_never_identify_a_committed_body() -> Result 
     fixture.finish(body).await
 }
 
-// A recoverable operation returns Ok after committing and forging: the reading
-// after it, before the runner's RELEASE touches the savepoint, finds the
-// transaction gone, with or without a profile.
 async fn forged_operations_that_return(case: &Case<'_>) {
     for profiled in [false, true] {
         let work = async |scope: &mut batter_sqlx::PgAtomicScope| {
@@ -233,12 +209,6 @@ async fn forged_operations_that_return(case: &Case<'_>) {
     }
 }
 
-// A fail-fast call returns Ok after committing and forging, so only the
-// reading after it can find the transaction gone: the continuity reading,
-// which the earlier call's validation already ran, in both runners. The
-// profiled one's prepared profile check ran before each call and is forged,
-// but never runs after body SQL. Recovery never runs, so no rollback to a
-// savepoint answers in their place.
 async fn forged_fail_fast_calls(case: &Case<'_>) {
     for runner in [FailFast::Plain, FailFast::Profiled] {
         let work = async |mut scope: batter_sqlx::PgPolicyScope<'_, i64, Policy>| {
@@ -281,7 +251,6 @@ async fn forged_fail_fast_calls(case: &Case<'_>) {
     }
 }
 
-// Which fail-fast runner validates the forging call.
 #[derive(Clone, Copy, Debug)]
 enum FailFast {
     Plain,
@@ -293,11 +262,8 @@ enum FailFast {
 async fn shadowed_catalog_names_never_run_body_code_in_a_reading() -> Result {
     let mut fixture = fixture().await?;
     let body = with_case(&mut fixture, "shadowed", async |case| {
-        // After its own COMMIT the session is outside any block: a reading
-        // that ran the domain's check would commit the recorded row itself.
         let shadowed = "INSERT INTO {table} VALUES (1); COMMIT; \
              SET search_path = {shadow}, pg_catalog";
-        // The plain runner: recovery fails, and the probe reads continuity.
         let error = run_atomic(case.pool, async |scope| {
             let failure = scope
                 .application(async |sql| {
@@ -314,8 +280,6 @@ async fn shadowed_catalog_names_never_run_body_code_in_a_reading() -> Result {
         .await
         .unwrap_err();
         assert!(scope_lost(&error));
-        // The profiled runner: the body returns Ok, and the reading after it
-        // is the continuity reading alone.
         let outcome = run_atomic_profiled_rerun_in(
             &case.sessions.database,
             case.sessions.owner.context(),

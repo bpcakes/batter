@@ -30,7 +30,6 @@ async fn policy_abandoned_operation_cannot_be_caught_into_success() -> Result {
             assert!(matches!(later, Failure::Scope(failure) if matches!(*failure, PgScopeFailure::OperationAbandoned)));
             Ok(91)
         }).await.unwrap_err();
-        // Dropping the operation dropped its owner before any COMMIT.
         let Failure::NotSubmitted(evidence) = error else { panic!("abandonment never submitted COMMIT") };
         assert!(matches!(evidence.into_parts(), (Ok(91), PgScopeLoss::OperationAbandoned)));
         fixture.replacement_and_close().await?;

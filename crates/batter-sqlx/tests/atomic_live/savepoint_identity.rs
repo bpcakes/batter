@@ -1,12 +1,3 @@
-//! The runner's savepoints and body SQL. An innocent body can remove the
-//! runner's operation savepoint without naming it, by rolling back to an
-//! earlier application savepoint; that stays uncertain whatever the body
-//! returns, profile drift included. A body that uses a runner savepoint's
-//! generated name, which only observation of the session from outside reveals,
-//! is outside the runner's guarantees; the cases that do so document the
-//! boundary: the runner notices a removed savepoint only when one of its own
-//! statements touches it, and a recreated name does not hide a replacement
-//! transaction from its reading.
 use super::commit_submission::Sessions;
 use super::policy::{Failure, Policy};
 use super::recovery_probe::{named_pool, runner_savepoint};
@@ -45,7 +36,6 @@ impl Case<'_> {
         )
     }
 
-    // The named session's last statement: the runner's own savepoint.
     async fn savepoint(&self) -> String {
         runner_savepoint(&self.sessions.observer, self.application)
             .await
@@ -84,20 +74,12 @@ async fn with_case(
     support::combine(body, cleanup)
 }
 
-// A fast call keeps an application savepoint, and a recoverable operation's body
-// rolls back to it, which removes the operation savepoint without naming it.
 const ROLL_PAST: &str = "ROLLBACK TO SAVEPOINT kept; INSERT INTO {table} VALUES (1)";
 
-// The runner, and what else the rolled-past body does before it returns Ok.
 #[derive(Clone, Copy, Debug)]
 enum RolledPast {
-    // Validation passes and the runner's RELEASE finds the savepoint gone.
     Plain,
-    // The same through the profiled reading.
     Profiled,
-    // The body also changes a declared setting. No profile check runs after
-    // body SQL, so the runner's RELEASE still finds the savepoint gone, and
-    // the drift is never what is reported.
     ProfiledDrift,
 }
 
@@ -169,7 +151,6 @@ async fn rolled_past_operation_savepoint_stays_uncertain() -> Result {
                 panic!("the operation's loss ends the scope ({runner:?})");
             };
             assert!(Arc::ptr_eq(&cause, &received), "{runner:?}");
-            // The failed RELEASE.
             assert!(matches!(*cause, PgTransactionError::Query(_)), "{runner:?}");
         }
         require!(case.rows().await? == 0, "no original transaction committed")
@@ -178,9 +159,6 @@ async fn rolled_past_operation_savepoint_stays_uncertain() -> Result {
     fixture.finish(body).await
 }
 
-// Outside the guarantees: the body releases the operation savepoint by its
-// generated name. The runner notices only because its own RELEASE touches the
-// savepoint afterwards.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn named_savepoint_release_is_noticed_only_by_the_runners_own_statement() -> Result {
@@ -225,20 +203,9 @@ async fn named_savepoint_release_is_noticed_only_by_the_runners_own_statement() 
     fixture.finish(body).await
 }
 
-// The body commits, opens a replacement block, recreates a savepoint of the
-// runner's name in it and then fails there, leaving the replacement aborted;
-// the body swallows that error.
 const RECREATE: &str = "INSERT INTO {table} VALUES (1); COMMIT; BEGIN; \
      SAVEPOINT {savepoint}; SELECT 1/0";
 
-// Outside the guarantees: the body recreates the runner's savepoint under its
-// generated name. This documents the boundary, not a guarantee: a recreated
-// name in the same transaction is not detected at all, and here only the
-// replacement transaction gives the body away. Through every runner exit that
-// rolls back to the savepoint by name: after Ok the validation fails in the
-// aborted block and the probe's rollback to the recreated name succeeds, so
-// only the reading after it shows the replacement; after a rejection,
-// recovery's own reading does.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn recreated_runner_savepoint_name_documents_the_boundary() -> Result {
@@ -310,12 +277,9 @@ async fn recreated_runner_savepoint_name_documents_the_boundary() -> Result {
     fixture.finish(body).await
 }
 
-// What the operation returns after its SQL.
 #[derive(Clone, Copy, Debug)]
 enum Returned {
-    // Validation then runs in the aborted replacement block.
     Ok,
-    // Savepoint recovery then rolls back to the recreated name.
     Rejection,
 }
 
@@ -327,9 +291,6 @@ impl Returned {
         }
     }
 
-    // The retained cause. After Ok it is the validation's native failure in the
-    // aborted block, so the probe decided; after a rejection it is the change
-    // that recovery's own reading found.
     fn caused(self, cause: &PgTransactionError) -> bool {
         match self {
             Self::Ok => matches!(cause, PgTransactionError::Query(_)),

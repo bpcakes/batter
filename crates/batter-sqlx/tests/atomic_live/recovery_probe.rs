@@ -1,6 +1,3 @@
-//! The continuity probe after a native failure that follows body SQL. A body
-//! that ended its own transaction stays uncertain; never-submitted needs a
-//! probe that reached the original transaction, or no session at all.
 use super::commit_submission::{Sessions, end_session};
 use super::policy::{Failure, Policy};
 use super::*;
@@ -89,7 +86,6 @@ async fn body_commit_then_error_is_uncertain_and_keeps_the_native_cause() -> Res
         })
         .await
         .unwrap_err();
-        // The probe read no transaction at all: the body ended it.
         let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
             result: Ok(3),
             cause: PgScopeLoss::Transaction(cause),
@@ -119,8 +115,6 @@ async fn body_commit_then_error_is_uncertain_and_keeps_the_native_cause() -> Res
 async fn swallowed_failure_after_body_commit_is_uncertain_and_alone_never_submitted() -> Result {
     let mut fixture = fixture().await?;
     let body = with_case(&mut fixture, "swallowed", async |case| {
-        // The body commits, opens a replacement, fails in it and hides the
-        // error: validation fails natively in an aborted replacement block.
         let escape = "INSERT INTO {table} VALUES (1); COMMIT; BEGIN; SELECT 1/0";
         let error = run_atomic(case.pool, async |scope| {
             let failure = scope
@@ -167,8 +161,6 @@ async fn swallowed_failure_after_body_commit_is_uncertain_and_alone_never_submit
             PgAtomicUncertainty::ScopeLost { result: Ok(5), .. }
         ));
         assert_eq!(case.rows().await?, 2, "both bodies published their writes");
-        // Without transaction control the guard still identifies the original
-        // transaction: an aborted original never committed.
         let error = run_atomic_fail_fast_with(case.pool, &Policy, async |mut scope| {
             let failure = scope
                 .sql(async |sql| {
@@ -203,8 +195,6 @@ async fn swallowed_failure_after_body_commit_is_uncertain_and_alone_never_submit
     fixture.finish(body).await
 }
 
-// A one-session pool an observer can find before the body runs any
-// statement, when the backend's last statement is the runner's SAVEPOINT.
 pub(super) fn named_pool(pool: &PgPool, name: &str) -> PgPool {
     let options = (*pool.connect_options()).clone().application_name(name);
     PgPoolOptions::new()
@@ -213,7 +203,6 @@ pub(super) fn named_pool(pool: &PgPool, name: &str) -> PgPool {
         .connect_lazy_with(options)
 }
 
-// Read the runner's own savepoint name: deliberate manipulation, test only.
 pub(super) async fn runner_savepoint(observer: &PgPool, name: &str) -> Result<String> {
     let statement: String = sqlx::query_scalar(
         "SELECT query FROM pg_stat_activity \
@@ -249,11 +238,9 @@ async fn released_runner_savepoint_with_open_transaction_stays_uncertain() -> Re
     fixture.finish(body).await
 }
 
-// Both runners, with the body releasing the runner's own savepoint by name.
 async fn released_savepoints(case: &Case<'_>, named: &PgPool, name: &str) -> Result {
     let observer = &case.sessions.observer;
     let release = "RELEASE SAVEPOINT {savepoint}; INSERT INTO {table} VALUES (1)";
-    // The ordinary runner: the body releases its operation savepoint.
     let error = run_atomic(named, async |scope| {
         scope
             .application(async |sql| {
@@ -267,8 +254,6 @@ async fn released_savepoints(case: &Case<'_>, named: &PgPool, name: &str) -> Res
     })
     .await
     .unwrap_err();
-    // The failed ROLLBACK TO aborted the original block, and no runner
-    // savepoint is left to tell it from a replacement after a body COMMIT.
     let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
         result: Err(PgScopeError::Terminal(PgScopeFailure::Recovery { recovery, .. })),
         cause: PgScopeLoss::Transaction(cause),
@@ -277,7 +262,6 @@ async fn released_savepoints(case: &Case<'_>, named: &PgPool, name: &str) -> Res
         panic!("an unidentifiable transaction block stays uncertain");
     };
     assert!(Arc::ptr_eq(&cause, &recovery));
-    // The fail-fast runner: the body releases the guard made at birth.
     let error = run_atomic_fail_fast_with(named, &Policy, async |mut scope| {
         scope
             .sql(async |sql| {
@@ -338,8 +322,6 @@ async fn session_ended_before_recovery_never_submits() -> Result {
         })
         .await
         .unwrap_err();
-        // Nothing answered the probe: the server ended the open transaction
-        // with its session, and the runner never submitted COMMIT.
         let PgAtomicError::CommitNotSubmitted(evidence) = error else {
             panic!("a session that no longer answers was never submitted");
         };

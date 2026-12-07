@@ -456,10 +456,8 @@ async fn claim_before_expiry_holds_authority_through_slow_transaction() {
 #[tokio::test]
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn never_submitted_completion_is_observed_as_uncertain_without_replaying() {
-    // The lease and the operation outlast the termination wait several times
-    // over, so the final checks see the lost completion, not an expiry.
+    // Outlast the termination wait so final checks observe the lost completion, not expiry.
     let f = Fixture::new("commit-not-submitted", 30_000).await;
-    // Every check returns its failure, so the pool closes before the test fails.
     let checked = never_submitted_checks(&f).await;
     f.pool.close().await;
     if let Err(failure) = checked {
@@ -467,18 +465,14 @@ async fn never_submitted_completion_is_observed_as_uncertain_without_replaying()
     }
 }
 
-// The wait for the ended backend inside the decide callback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Termination {
     NotRequested,
-    // `pg_terminate_backend` returned; the backend may still be listed.
     Requested,
-    // The backend is no longer listed.
     Observed,
     TimedOut,
 }
 
-// One existence check of the backend, with the deadline as it stood then.
 #[derive(Clone, Copy, Debug)]
 enum Check {
     Gone,
@@ -487,7 +481,6 @@ enum Check {
 }
 
 impl Termination {
-    // One existence check while requested; every other state is final.
     fn after_check(self, check: Check) -> Self {
         match (self, check) {
             (Self::Requested, Check::Gone) => Self::Observed,
@@ -511,9 +504,6 @@ async fn never_submitted_checks(f: &Fixture) -> Result<(), String> {
         .map_err(|_| "attempt runner construction failed".to_owned())?
         .with_observer(events.clone());
     let mut termination = Termination::NotRequested;
-    // `decide` is `AsyncFnOnce`: the runner cannot call it twice, so replay is
-    // excluded by its type. What remains observable is the event sequence, the
-    // uncommitted audit row and the lease the lost completion left busy.
     let result = runner
         .run(
             &context(30_000),
@@ -524,8 +514,6 @@ async fn never_submitted_checks(f: &Fixture) -> Result<(), String> {
                     .bind(&f.subject)
                     .execute(sql.executor())
                     .await?;
-                // End this session from outside: the next native statement
-                // fails before the runner could ever submit COMMIT.
                 let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                     .fetch_one(sql.executor())
                     .await?;
@@ -567,8 +555,6 @@ async fn never_submitted_checks(f: &Fixture) -> Result<(), String> {
             "a lost session before COMMIT is never an unconfirmed commit: {result:?}"
         ));
     }
-    // The decide callback runs arbitrary SQL, so the adapter keeps the
-    // conservative observation.
     let observed = events.0.lock().unwrap().clone();
     if observed
         != [
