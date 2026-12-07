@@ -1,6 +1,3 @@
-//! Live PostgreSQL verification of OID-bound `PgDecisionQuery` parameters
-//! (without catalog type-name lookups) and strict `MultipleRows` refusal on
-//! `fetch_one` and `fetch_optional`.
 use super::{
     decision_read::{acquisition, profiled_on, statements},
     decision_schema::decision_case,
@@ -51,7 +48,6 @@ async fn verify_large_and_empty_jsonb(
     )?;
     require!(database.pool().size() == 0, "retired after large jsonb")?;
 
-    // PostgreSQL 18 retains Parse parameter OIDs on empty SQL and returns EmptyQueryResponse -> NoCommand.
     let empty_jsonb =
         PgDecisionRead::within(database, owner.context(), BUDGET, "decision.jsonb_empty")?
             .execute(PgDecisionQuery::new("").bind(json!({"gate": "open"})))
@@ -65,7 +61,6 @@ async fn verify_large_and_empty_jsonb(
         "retired after empty jsonb bind"
     )?;
 
-    // Over-deep jsonb fails closed with Arguments before acquiring a connection.
     let mut over_deep = Value::Null;
     for _ in 0..128 {
         over_deep = Value::Array(vec![over_deep]);

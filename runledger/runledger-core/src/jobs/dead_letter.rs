@@ -2,7 +2,6 @@ use serde::Serialize;
 
 use super::JobFailure;
 
-/// Why a job stopped retrying and was dead-lettered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JobDeadLetterReason {
@@ -71,17 +70,10 @@ pub struct JobDeadLetterInfo {
     pub failure: JobFailure,
     pub reason: JobDeadLetterReason,
     pub max_attempts: Option<i32>,
-    /// Component that dead-lettered the job and is invoking the hook.
     pub origin: JobDeadLetterOrigin,
 }
 
 impl JobDeadLetterInfo {
-    /// Construct hook information with an explicit delivery origin.
-    ///
-    /// Migration: `JobDeadLetterInfo::new(failure, reason, max_attempts)` now
-    /// requires a fourth argument, the actual [`JobDeadLetterOrigin`]. There is
-    /// no default origin valid for both worker and reaper delivery. See the
-    /// [`JobDeadLetterOrigin`] example for the complete call.
     #[must_use]
     pub fn new(
         failure: JobFailure,

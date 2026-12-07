@@ -1,5 +1,3 @@
-//! One handler invocation's exit, observed separately from its deadline.
-
 use std::any::Any;
 use std::fmt;
 use std::future::Future;
@@ -96,14 +94,12 @@ pub struct JobInvocationOwner {
 }
 
 impl JobInvocationOwner {
-    /// Start one invocation's exit signal. It has not ended.
     pub fn new() -> Self {
         Self {
             shared: Arc::default(),
         }
     }
 
-    /// Read-only observation of this invocation, without authority to end it.
     pub fn invocation(&self) -> JobInvocation {
         JobInvocation {
             shared: Arc::clone(&self.shared),
@@ -163,13 +159,11 @@ pub struct JobInvocation {
 }
 
 impl JobInvocation {
-    /// Whether the invocation has already ended.
     #[must_use]
     pub fn has_ended(&self) -> bool {
         self.shared.has_ended()
     }
 
-    /// Wait until the invocation ends. Ready immediately if it already has.
     pub fn ended(&self) -> JobInvocationEnded {
         JobInvocationEnded {
             shared: Arc::clone(&self.shared),
@@ -284,13 +278,11 @@ impl fmt::Debug for JobInvocationEnded {
 pub struct JobInvocationHookPanics(Vec<Box<dyn Any + Send>>);
 
 impl JobInvocationHookPanics {
-    /// Whether every waiter wake and exit hook returned normally.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Number of waiter wakes and exit hooks that panicked.
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()

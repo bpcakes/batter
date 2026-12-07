@@ -1,13 +1,9 @@
-//! Fixed-capacity, write-once, hashed tables of operation and task names.
-
 use super::{Coalesce, INVALID_NAME, NAME_CAPACITY, NameDomain, OVERFLOW_NAME, coalesced};
 use std::sync::{
     OnceLock,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-/// A bounded name label and its series index: an admitted slot, or one of the
-/// two placeholders after the slots.
 #[derive(Clone, Copy)]
 pub(super) struct NameLabel {
     pub(super) index: usize,
@@ -26,15 +22,14 @@ const OVERFLOW: NameLabel = NameLabel {
 pub(super) struct NameTable {
     domain: NameDomain,
     slots: [OnceLock<&'static str>; NAME_CAPACITY],
-    /// Each admitted name's hash, published after its slot; zero until then.
+    // Each admitted name's hash, published after its slot; zero until then.
     hashes: [AtomicU64; NAME_CAPACITY],
-    /// Direct-mapped by the name's address: `slot + 1` of the last lookup that
-    /// resolved a name stored there, or zero. A hit is confirmed by pointer
-    /// identity with the write-once slot, so a stale entry only misses.
+    // Direct-mapped `slot + 1` cache verified by pointer identity against the
+    // write-once slot, so stale entries can only miss.
     recent: [AtomicUsize; NAME_CAPACITY],
 }
 
-/// FNV-1a over the name bytes, forced nonzero so zero means "unpublished".
+// FNV-1a over the name bytes, forced nonzero so zero means "unpublished".
 fn hash(name: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.bytes() {
@@ -53,20 +48,9 @@ impl NameTable {
         }
     }
 
-    /// Return a bounded label for `name`, admitting it when a slot is free.
-    ///
-    /// Each name probes linearly from its hashed home slot. Slots are
-    /// write-once and never evicted, so an empty slot in a name's probe
-    /// sequence proves that the name was never admitted beyond it. Occupied
-    /// slots are skipped by comparing published hashes; strings are compared
-    /// only on a hash match. A known name is usually found at its home slot;
-    /// the worst case, an absent name in a full table, is one pass of integer
-    /// comparisons followed by one validation. A writer that loses a race for
-    /// a slot returns that slot's name when it is the same name, so each
-    /// distinct name occupies exactly one slot.
+    // Linear probe over write-once, non-evicting slots (hash-first); race losers
+    // return the winning slot on equal name so each name occupies one slot.
     pub(super) fn label(&self, name: &'static str) -> NameLabel {
-        // Call sites pass the same `'static` constant, so its address usually
-        // resolves the slot without hashing or comparing bytes.
         let recent = &self.recent[(name.as_ptr() as usize >> 3) % NAME_CAPACITY];
         if let Some(index) = recent.load(Ordering::Relaxed).checked_sub(1)
             && let Some(existing) = self.slots[index].get()
@@ -123,7 +107,7 @@ impl NameTable {
         self.coalesce(Coalesce::Capacity, OVERFLOW)
     }
 
-    /// An unpublished hash (zero) falls back to comparing the strings.
+    // An unpublished hash (zero) falls back to comparing the strings.
     fn same(published: u64, hashed: u64, existing: &str, name: &str) -> bool {
         (published == 0 || published == hashed)
             && (std::ptr::eq(existing, name) || existing == name)

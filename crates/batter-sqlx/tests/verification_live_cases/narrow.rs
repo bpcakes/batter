@@ -116,7 +116,6 @@ pub(super) async fn check(
         object: PublicObject::Parameter(ParameterName::new("missing_parameter")?),
         privilege: AllowedPrivilege::privilege(ObjectPrivilege::Set),
     });
-    // Missing built-in names are knowably absent only under full settings visibility.
     exec(
         &mut fixture.admin,
         format!(

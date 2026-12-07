@@ -1,9 +1,3 @@
-//! The application-owned side of one composed exact role.
-//!
-//! Only this module decides database policy, discovery scope and defaults, role
-//! ceilings and the ownership guard. The native fragments contribute object
-//! declarations and nothing else, exactly as a consumer would compose them.
-
 use batter::sqlx::verification::AuthorityAllowance;
 
 use super::support::Result;
@@ -16,19 +10,12 @@ use batter::sqlx::verification::{
     RoutineGrantSpec, RoutineSignature, RoutineType, SchemaGrantSpec,
 };
 
-/// How the application's provisioned roles use PostgreSQL's PUBLIC role.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum PublicPolicy {
-    /// PUBLIC delivers nothing on the composed objects. The suite revokes the
-    /// default PUBLIC routine `EXECUTE` so this holds for application routines
-    /// too.
     Deny,
-    /// PUBLIC delivers selected privileges: `SELECT` on the composed relations
-    /// and columns, and `EXECUTE` on the application routine.
     PermitSelectedDelivery,
 }
 
-/// One consumer-shaped composition request.
 pub(crate) struct Composition<'a> {
     pub(crate) jobs: Option<(&'a str, &'a [RunledgerOperation])>,
     pub(crate) quotas: Option<(&'a str, &'a [RunlimitOperation])>,
@@ -69,7 +56,6 @@ impl<'a> Composition<'a> {
         self
     }
 
-    /// Compile one exact role for exact-role verification and `GRANT` rendering.
     pub(crate) fn compile(&self) -> Result<CompiledExactRole> {
         let primary = self
             .application
@@ -94,9 +80,6 @@ impl<'a> Composition<'a> {
         manifest.set_discovery_defaults(self.defaults())?;
         manifest.set_role_policy(RolePolicy::default())?;
         manifest.database_ownership(AuthorityAllowance::Deny);
-        // The cluster retains PostgreSQL's default PUBLIC database privileges.
-        // Declaring them keeps that an explicit application choice instead of an
-        // unexplained excess-authority finding.
         manifest.add_database(
             DatabaseGrantSpec::new(
                 [ObjectPrivilege::Connect],
@@ -132,11 +115,8 @@ impl<'a> Composition<'a> {
         Ok(manifest.compile()?)
     }
 
-    /// The explicit policy the application applies to native objects.
     fn objects(&self, schema: &str) -> Result<FragmentObjectPolicy> {
         let policy = FragmentObjectPolicy::new(Identifier::new(schema)?)
-            // Both audited consumer shapes retain PostgreSQL's default PUBLIC
-            // USAGE on table row types.
             .row_type_public_usage(AuthorityAllowance::Allow);
         Ok(match self.public {
             PublicPolicy::Deny => policy,
@@ -148,8 +128,6 @@ impl<'a> Composition<'a> {
 
     fn defaults(&self) -> DiscoveryDefaults {
         DiscoveryDefaults {
-            // Composite row types and the native enum types keep PostgreSQL's
-            // default PUBLIC USAGE.
             types: ObjectDefaults {
                 public_privileges: vec![batter::sqlx::verification::AllowedPrivilege::privilege(
                     ObjectPrivilege::Usage,
@@ -161,8 +139,6 @@ impl<'a> Composition<'a> {
         }
     }
 
-    /// The application's own relation, column and routine declarations. These
-    /// are ordinary manifest inputs; no fragment contributes them.
     fn declare_application_objects(
         &self,
         mut manifest: ExactRoleManifest,
@@ -221,7 +197,5 @@ impl<'a> Composition<'a> {
     }
 }
 
-/// The application relation the composed login reads and writes.
 pub(crate) const APPLICATION_RELATION: &str = "delivery_notes";
-/// The application routine the composed login calls.
 pub(crate) const APPLICATION_ROUTINE: &str = "normalize_note";

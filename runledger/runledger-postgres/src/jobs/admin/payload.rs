@@ -162,8 +162,6 @@ async fn lock_job_payload_uuid_array_field_update_candidate_tx(
 fn job_payload_uuid_array_field_update_rejection(
     row: &JobPayloadUuidArrayFieldUpdateCandidate,
 ) -> Option<JobPayloadUuidArrayFieldUpdateRejection> {
-    // Order matters: workflow-managed jobs can also carry request snapshots, so
-    // return the ownership rejection before the snapshot-consistency rejection.
     if row.workflow_managed {
         Some(JobPayloadUuidArrayFieldUpdateRejection::WorkflowManaged)
     } else if row.idempotency_key.is_some() || row.enqueue_request.is_some() {

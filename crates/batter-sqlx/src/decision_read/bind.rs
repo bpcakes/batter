@@ -1,12 +1,3 @@
-//! Sealed built-in PostgreSQL OID parameter bindings for [`super::PgDecisionQuery`].
-//!
-//! SQLx resolves parameter types lacking a static PostgreSQL OID (such as
-//! `#[derive(sqlx::Type)]` enums, composites, domains, or extension wrapper
-//! types) by issuing catalog `SELECT` queries by type name before `Parse` or
-//! between `Parse` and `Bind`. Sealing [`PgDecisionBind`] to Rust types with
-//! fixed built-in PostgreSQL OIDs ensures parameter binding never triggers
-//! by-name catalog queries.
-
 mod containers;
 mod frame;
 mod jsonb;

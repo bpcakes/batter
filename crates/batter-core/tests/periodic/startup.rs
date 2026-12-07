@@ -1,5 +1,3 @@
-//! Both startup acknowledgement policies, including their failure paths.
-
 use super::support::*;
 use batter_core::{
     lifecycle::{Readiness, ShutdownCause, ShutdownFailure, TaskOutcome},
@@ -32,13 +30,11 @@ async fn immediate_acknowledgement_does_not_claim_that_maintenance_succeeded() {
     )
     .unwrap();
     let running = supervisor.start();
-    // Readiness is reached even though every run has failed.
     running.status().wait_ready().await.unwrap();
     sleep(Duration::from_millis(2_500)).await;
     assert!(reader.snapshot().acknowledged);
     assert_eq!(reader.snapshot().succeeded, 0);
     assert!(reader.snapshot().recoverable_failures >= 1);
-    // Recoverable history alone does not make checked completion fail.
     let success = running.shutdown_checked().await.unwrap();
     let summary = &success.report().periodic[0].summary;
     assert!(summary.recoverable_failures >= 1);
@@ -55,12 +51,10 @@ async fn the_first_run_is_admitted_while_the_process_is_still_starting() {
         |_| async { succeeded() },
     )
     .unwrap();
-    // Deliberately withholding application approval keeps admission Starting.
     let pending = supervisor.start_unapproved();
     sleep(Duration::from_millis(1_500)).await;
     assert_eq!(pending.status().readiness(), Readiness::Starting);
     assert!(reader.snapshot().succeeded >= 2);
-    // Public readiness-gated admission is unchanged by that private path.
     assert_eq!(
         pending
             .operation_admission()
@@ -84,7 +78,6 @@ async fn first_success_acknowledges_only_after_a_run_succeeds() {
         move |_| {
             let attempt = counted.fetch_add(1, Ordering::SeqCst) as u32;
             async move {
-                // Two failures and a timeout still recover inside the allowance.
                 match attempt {
                     0 | 1 => failed(attempt),
                     2 => {
@@ -107,8 +100,6 @@ async fn first_success_acknowledges_only_after_a_run_succeeds() {
     assert_eq!(summary.recoverable_failures, 2);
     assert_eq!(summary.deadline_exceeded, 1);
     assert_eq!(summary.invocations, 4);
-    // Repeated successes use the running capability, not the consumed startup
-    // capability or its original initialization deadline.
     sleep(SECOND * 10).await;
     assert_eq!(running.status().readiness(), Readiness::Ready);
     let summary = reader.snapshot();
@@ -158,7 +149,6 @@ async fn an_expired_initialization_allowance_is_a_retained_failure_that_drains()
             .name,
         "lease.renewal",
     );
-    // Expiry prevented readiness and the three failed runs stay accounted for.
     assert_eq!(status.readiness(), Readiness::Stopped);
     let summary = &report.periodic[0].summary;
     assert!(!summary.acknowledged);
@@ -169,8 +159,6 @@ async fn an_expired_initialization_allowance_is_a_retained_failure_that_drains()
     assert_eq!(summary.invocations, 3);
     assert_eq!(summary.recoverable_failures, 3);
     assert_eq!(summary.terminal_failure.as_ref().unwrap().invocation, 3);
-    // The library-owned initialization failure is also retained independently
-    // of the component's own task result.
     assert_eq!(
         summary
             .terminal_failure
@@ -223,8 +211,6 @@ async fn a_pending_initialization_run_keeps_the_original_total_deadline() {
         let ShutdownFailure::Report(report) = running.wait_checked().await.unwrap_err() else {
             panic!("expected the initialization failure report")
         };
-        // The first failure and cadence wait consume the same total allowance;
-        // neither the second admission nor its longer run budget extends it.
         assert_eq!(Instant::now(), started + allowance);
         assert_eq!(*deadlines.lock().unwrap(), vec![started + allowance; 2]);
         assert_eq!(order.observed(), ["initialization.run.destroyed"]);
@@ -249,11 +235,6 @@ async fn a_pending_initialization_run_keeps_the_original_total_deadline() {
     }
 }
 
-/// Deliberately uses the real clock: a blocking poll is the documented way the
-/// cooperative run boundary can return success after its deadline has passed.
-/// The allowance leaves a full second for the first run to start and the
-/// blocking poll overshoots it by half again, so a scheduling delay can only
-/// make the late success later.
 #[tokio::test]
 async fn a_success_arriving_after_the_allowance_cannot_acknowledge_startup() {
     let mut supervisor = supervisor();
@@ -265,16 +246,12 @@ async fn a_success_arriving_after_the_allowance_cannot_acknowledge_startup() {
         first_success(
             SECOND * 10,
             SECOND * 10,
-            // Generous enough that the first run certainly starts inside it.
             SECOND,
             PeriodicShutdown::StopAtDrain,
         ),
         move |_| {
             counted.fetch_add(1, Ordering::SeqCst);
             async {
-                // A poll that blocks its runtime thread cannot be preempted by
-                // the run's own deadline, so this success is returned well
-                // after the initialization allowance expired.
                 std::thread::sleep(Duration::from_millis(1_500));
                 succeeded()
             }
@@ -286,12 +263,10 @@ async fn a_success_arriving_after_the_allowance_cannot_acknowledge_startup() {
     let ShutdownFailure::Report(report) = running.wait_checked().await.unwrap_err() else {
         panic!("expected the initialization failure report")
     };
-    // The run itself is preserved, but it could not acknowledge startup.
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     let summary = &report.periodic[0].summary;
     assert_eq!(summary.succeeded, 1);
     assert_eq!(summary.invocations, 1);
-    // Expiry is a library event after this successful run, not a run failure.
     assert_eq!(summary.terminal_failure.as_ref().unwrap().invocation, 1);
     assert!(!summary.acknowledged);
     assert!(summary.has_failures());
@@ -308,7 +283,6 @@ async fn a_success_arriving_after_the_allowance_cannot_acknowledge_startup() {
             .downcast_ref::<PeriodicInitializationExpired>()
             .is_some()
     );
-    // Expiry prevented readiness even though a run had succeeded.
     assert_eq!(status.readiness(), Readiness::Stopped);
     assert_eq!(reader.snapshot().succeeded, 1);
 }
@@ -341,7 +315,6 @@ async fn drain_during_pending_support_initialization_abandons_without_readiness(
     let running = supervisor.start();
     entered.notified().await;
     assert_eq!(status.readiness(), Readiness::Starting);
-    // Abandoning a never-initialized support component is an expected exit.
     let success = running.shutdown_checked().await.unwrap();
     let summary = &success.report().periodic[0].summary;
     assert!(!summary.acknowledged);
@@ -397,8 +370,6 @@ async fn pending_support_abandons_while_ordinary_work_keeps_drain_open() {
     let requested = Instant::now();
     let success = running.shutdown_checked().await.unwrap();
     let report = success.report();
-    // Ordinary work prevents support closure from masking the expected-exit
-    // classification of a component that never assumed its support obligation.
     assert_eq!(Instant::now(), requested + Duration::from_millis(2_500));
     assert_eq!(order.observed(), ["support.destroyed", "ordinary.settled"]);
     assert!(!report.forced_cancellation);
@@ -434,8 +405,6 @@ async fn drain_winning_the_success_race_abandons_pending_initialization() {
             let handle = handle.clone();
             counted.fetch_add(1, Ordering::SeqCst);
             async move {
-                // Drain begins inside this run's own final poll, which the
-                // cooperative boundary cannot recheck before returning success.
                 handle.request();
                 succeeded()
             }
@@ -447,8 +416,6 @@ async fn drain_winning_the_success_race_abandons_pending_initialization() {
     let success = running.wait_checked().await.unwrap();
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     let summary = &success.report().periodic[0].summary;
-    // The run is still counted, but it neither acknowledged startup nor took
-    // on the support obligation, so the loop abandoned initialization.
     assert_eq!(summary.succeeded, 1);
     assert_eq!(summary.invocations, 1);
     assert!(!summary.acknowledged);
@@ -457,7 +424,6 @@ async fn drain_winning_the_success_race_abandons_pending_initialization() {
         PeriodicCompletion::AbandonedDuringStartup
     );
     assert!(!summary.has_failures());
-    // Readiness was never published, and abandoning on drain is expected.
     assert_eq!(status.readiness(), Readiness::Stopped);
     assert_eq!(reader.snapshot().invocations, 1);
 }

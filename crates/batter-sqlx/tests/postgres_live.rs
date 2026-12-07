@@ -121,7 +121,6 @@ async fn interrupt(fixture: &mut Fixture, mode: Stop) -> Result {
                 )?;
             }
         }
-        // The server still owns this blocked SQL after client task destruction.
         fixture.blocked(pid).await?;
         require!(
             fixture.pool.size() == 0,
@@ -281,9 +280,6 @@ async fn success(fixture: &mut Fixture) -> Result {
         )
         .await?;
     }
-    // Sessions no longer expose typed begin/drop/forget compositions. Their
-    // absence is compile-fail tested; atomic_live covers the owned runner and
-    // the single low-level owner's completion and cancellation disposition.
     bounded(fixture.pool.close()).await?;
     Ok(())
 }
@@ -694,7 +690,6 @@ async fn ordinary_return(fixture: &mut Fixture) -> Result {
             _ = stop_rx => {},
             _ = sqlx::query("SELECT pg_advisory_lock($1)").bind(key).execute(&mut *connection) => {},
         }
-        // The original SQLx pool-return behavior: asynchronous health ping.
         drop(connection);
     });
     let body = async {

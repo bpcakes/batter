@@ -1,4 +1,3 @@
-//! Growth, limits and final ownership of the wiping buffer.
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
 use super::{ZeroizingBuffer, probe};
@@ -32,7 +31,6 @@ fn growth_stays_within_the_limit_and_a_refused_chunk_is_not_stored() {
     let mut buffer = ZeroizingBuffer::with_capacity(0);
     buffer.append(b"abcdef", 10).unwrap();
     buffer.append(b"ghi", 10).unwrap();
-    // Doubling six bytes would make twelve; the limit holds it to ten.
     assert_eq!(probe::take(), [probe::wiped(b"abcdef", 6)]);
     buffer.append(b"j", 10).unwrap();
     assert!(buffer.append(b"k", 10).is_err());
@@ -41,8 +39,6 @@ fn growth_stays_within_the_limit_and_a_refused_chunk_is_not_stored() {
     assert_eq!(probe::take(), [probe::wiped(b"abcdefghij", 10)]);
 }
 
-/// A completed body has at least filled its first allocation, so this is the
-/// documented bound on what a returned body keeps allocated.
 #[test]
 fn a_body_past_its_first_allocation_holds_at_most_twice_its_length() {
     const CEILING: usize = 4096;
@@ -65,8 +61,6 @@ fn a_body_past_its_first_allocation_holds_at_most_twice_its_length() {
     }
 }
 
-/// Production never writes past `filled`. Dirtying that tail here is what tells
-/// a whole-allocation wipe from one bounded by the written length.
 #[test]
 fn dropping_a_partly_filled_buffer_wipes_the_whole_allocation() {
     probe::take();
@@ -121,7 +115,6 @@ fn every_release_order_keeps_the_remaining_views_intact_until_the_last() {
     }
 }
 
-/// The last view is released on another thread, which is where its record is.
 #[test]
 fn a_returned_body_stays_intact_until_its_last_clone_or_slice_is_released() {
     probe::take();
@@ -146,9 +139,6 @@ fn a_returned_body_stays_intact_until_its_last_clone_or_slice_is_released() {
     assert!(probe::take().is_empty(), "one owner is released once");
 }
 
-/// A returned body is never unique, even through its only handle, so `Vec` and
-/// `BytesMut` conversions copy. The copy is the caller's to wipe, and the
-/// conversion still releases its share of the owner.
 #[test]
 fn conversions_copy_out_and_release_their_share_of_the_owner() {
     probe::take();

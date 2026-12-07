@@ -174,7 +174,6 @@ async fn dropped_service_owner_keeps_managed_driver_and_cleanup_alive() {
     let running = supervisor.start();
     running.status().wait_ready().await.unwrap();
     let observer = running.observer();
-    // Cancel a borrowed waiter without sending a stop request.
     {
         let waiter = running.wait();
         tokio::pin!(waiter);

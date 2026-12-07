@@ -38,22 +38,18 @@ pub struct CompareAndReplaySucceededJob<'a> {
     pub reason: &'a str,
 }
 
-/// Result of compare-and-replay.
 #[derive(Debug, Clone)]
 #[must_use = "callers must inspect whether the expected successful job was replayed"]
 #[non_exhaustive]
 pub enum CompareAndReplaySucceededJobOutcome {
-    /// The replay exists. `replay.disposition` distinguishes a newly inserted
-    /// replay from an idempotent retry that resolved to the existing replay.
     Replayed {
         source_job_id: Uuid,
         source_run_number: i32,
         replay: JobEnqueueOutcome,
     },
-    /// The exactly scoped source exists but no longer matches the successful
-    /// run observed by the caller.
-    ExpectationMismatch { actual: Box<JobQueueRecord> },
-    /// No source job exists in the exact requested scope.
+    ExpectationMismatch {
+        actual: Box<JobQueueRecord>,
+    },
     NotFound,
 }
 
@@ -187,7 +183,6 @@ async fn lock_eligible_replay_source_tx(
            )
          FOR NO KEY UPDATE"
     );
-    // Only the fixed column projection is interpolated; request values are bound.
     let row = sqlx::query_as::<_, ReplayCandidateRow>(sqlx::AssertSqlSafe(sql))
         .bind(request.source_job_id)
         .bind(request.scope.organization_id())
@@ -220,7 +215,6 @@ async fn load_replay_source_for_classification_tx(
          WHERE id = $1
            AND organization_id IS NOT DISTINCT FROM $2::uuid"
     );
-    // Only the fixed column projection is interpolated; request values are bound.
     let row = sqlx::query_as::<_, ReplayCandidateRow>(sqlx::AssertSqlSafe(sql))
         .bind(request.source_job_id)
         .bind(request.scope.organization_id())

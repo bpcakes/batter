@@ -1,8 +1,4 @@
 //! Client construction against the host certificate store, on Linux.
-//!
-//! The operating system verifier for HTTPS origins reads the host store, which
-//! on Linux follows `SSL_CERT_FILE` and `SSL_CERT_DIR`. The parent runs this
-//! test again in a child whose store is empty, so no other test sees it.
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
@@ -43,7 +39,6 @@ fn child() {
         .map(|error| error.to_string())
         .unwrap_or_default();
     assert_eq!(message, "the outbound HTTP client could not be built");
-    // A loopback origin is plain HTTP and never reads the host store.
     let local = SocketAddr::from(([127, 0, 0, 1], 9));
     let loopback = Origin::loopback(local).expect("a loopback origin");
     assert!(Client::new(loopback, connect_timeout()).is_ok());

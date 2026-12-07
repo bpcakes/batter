@@ -83,8 +83,6 @@ where
     .await
 }
 
-/// Initial intent phase with the transaction's consumer error type fixed.
-/// Consume with [`Self::queue`] before performing named queue operations.
 pub struct PgPolicyIntentScope<'a, T, P: PgFailurePolicy<T>> {
     inner: PgPolicyScope<'a, T, P>,
 }
@@ -115,8 +113,6 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
         self.inner.sql(work).await
     }
 
-    /// Fetch one native SQLx row; absence is `sqlx::Error::RowNotFound`.
-    /// Keeps the selected failure policy and phase ordering; output is provisional.
     pub async fn fetch_one<Q: batter_sqlx::PgNativeQuery>(
         &mut self,
         query: Q,
@@ -127,8 +123,6 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
         self.inner.fetch_one(query).await
     }
 
-    /// Fetch an optional native SQLx row.
-    /// Keeps the selected failure policy and phase ordering; output is provisional.
     pub async fn fetch_optional<Q: batter_sqlx::PgNativeQuery>(
         &mut self,
         query: Q,
@@ -139,8 +133,6 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
         self.inner.fetch_optional(query).await
     }
 
-    /// Fetch all native SQLx rows into an in-memory vector.
-    /// Keeps the selected failure policy and phase ordering; output is provisional.
     pub async fn fetch_all<Q: batter_sqlx::PgNativeQuery>(
         &mut self,
         query: Q,
@@ -151,8 +143,6 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
         self.inner.fetch_all(query).await
     }
 
-    /// Execute and discard rows/mappers, returning native affected-row information.
-    /// Keeps the selected failure policy and phase ordering; output is provisional.
     pub async fn execute<Q: batter_sqlx::PgNativeQuery>(
         &mut self,
         query: Q,
@@ -172,7 +162,6 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
         self.inner.recoverable_sql(work).await
     }
 
-    /// Record a required handoff. Known durable conflicts are consumer errors.
     pub async fn record_required_job_enqueue_intent(
         &mut self,
         intent: &JobEnqueueIntent<'_>,
@@ -190,7 +179,6 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
             .await
     }
 
-    /// Explicitly permit observing a conflict without requiring a handoff.
     pub async fn observe_job_enqueue_intent(
         &mut self,
         intent: &JobEnqueueIntent<'_>,
@@ -205,7 +193,6 @@ impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
             .await
     }
 
-    /// Irreversibly end intent recording for this transaction.
     pub fn queue(self) -> PgPolicyQueueScope<'a, T, P> {
         PgPolicyQueueScope { inner: self.inner }
     }
@@ -246,7 +233,6 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyQueueScope<'_, T, P> {
             .await
     }
 
-    /// Run application SQL with the runner-selected behavior and fixed error type.
     pub async fn sql<U>(
         &mut self,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<U, P::Error>,
@@ -254,8 +240,6 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyQueueScope<'_, T, P> {
         self.inner.sql(work).await
     }
 
-    /// Fetch one native SQLx row; absence is `sqlx::Error::RowNotFound`.
-    /// Keeps the selected failure policy and phase ordering; output is provisional.
     pub async fn fetch_one<Q: batter_sqlx::PgNativeQuery>(
         &mut self,
         query: Q,
@@ -266,8 +250,6 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyQueueScope<'_, T, P> {
         self.inner.fetch_one(query).await
     }
 
-    /// Fetch an optional native SQLx row.
-    /// Keeps the selected failure policy and phase ordering; output is provisional.
     pub async fn fetch_optional<Q: batter_sqlx::PgNativeQuery>(
         &mut self,
         query: Q,
@@ -278,8 +260,6 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyQueueScope<'_, T, P> {
         self.inner.fetch_optional(query).await
     }
 
-    /// Fetch all native SQLx rows into an in-memory vector.
-    /// Keeps the selected failure policy and phase ordering; output is provisional.
     pub async fn fetch_all<Q: batter_sqlx::PgNativeQuery>(
         &mut self,
         query: Q,
@@ -290,8 +270,6 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyQueueScope<'_, T, P> {
         self.inner.fetch_all(query).await
     }
 
-    /// Execute and discard rows/mappers, returning native affected-row information.
-    /// Keeps the selected failure policy and phase ordering; output is provisional.
     pub async fn execute<Q: batter_sqlx::PgNativeQuery>(
         &mut self,
         query: Q,
@@ -311,7 +289,6 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyQueueScope<'_, T, P> {
         self.inner.recoverable_sql(work).await
     }
 
-    /// Enqueue after leaving the intent phase. Output remains provisional.
     pub async fn enqueue_job(
         &mut self,
         request: &JobEnqueue<'_>,
@@ -326,7 +303,6 @@ impl<T, P: PgFailurePolicy<T>> PgPolicyQueueScope<'_, T, P> {
             .await
     }
 
-    /// Enqueue with an execution resource after leaving the intent phase.
     pub async fn enqueue_job_with_execution_resource(
         &mut self,
         request: &JobEnqueue<'_>,

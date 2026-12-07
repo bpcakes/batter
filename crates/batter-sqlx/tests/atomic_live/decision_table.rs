@@ -1,8 +1,3 @@
-//! Decision reads that create server objects: what committed, what never ran,
-//! statements whose result types a new connection does not know yet, statements
-//! previously prepared against another column order, named/scalar column checks,
-//! and texts without a command. Each case runs through `decision_case`, which
-//! gives it a schema of its own and tears that schema down after the body.
 use super::{
     decision_backend::{Backend, IDENTITY},
     decision_read::{code, profiled, profiled_on},
@@ -280,9 +275,6 @@ async fn decision_read_runs_custom_result_types_on_new_connections() -> Result {
         let owner = OperationOwner::new(Duration::from_secs(30))?;
         let read = || PgDecisionRead::within(database, owner.context(), BUDGET, "decision.kind");
         let select = format!("SELECT 'ready'::{kind} AS state");
-        // Each read opens a new connection, whose SQLx type cache does not know
-        // the enum: SQLx resolves the result OID between Parse and Bind with
-        // simple queries, which would destroy an unnamed statement.
         let row = read()?
             .fetch_one(PgDecisionQuery::new(AssertSqlSafe(select.clone())))
             .await?;
@@ -302,8 +294,6 @@ async fn decision_read_runs_custom_result_types_on_new_connections() -> Result {
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_describes_a_statement_prepared_elsewhere_on_its_own_connection() -> Result {
     decision_case(profiled_on, async |schema, _, database| {
-        // Two relations named flags with opposite column orders: the schema's,
-        // and a temporary one prepared on an earlier checkout of the same pool.
         let flags = schema.object("flags");
         schema
             .run(format!(
@@ -436,7 +426,6 @@ async fn decision_read_requires_one_matching_field_for_a_named_decision() -> Res
                 "reject an incompatible projection regardless of the field value"
             )?;
         }
-        // PgDecisionQuery::scalar also enforces single-column arity and NULL type compatibility.
         for bad_scalar in ["SELECT true, false", "SELECT NULL::integer"] {
             let err = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.scalar")?
                 .fetch_one(PgDecisionQuery::scalar::<Option<bool>>(bad_scalar))

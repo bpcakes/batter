@@ -1,7 +1,3 @@
-//! Parent-side driver: launch one child, wait for its printed markers, send
-//! real signals with `/bin/kill`, and check how it exits. Every wait has a
-//! failure guard; printed markers alone order the signals.
-
 use crate::{capture::Capture, launch};
 use std::{
     io::{self, Write},
@@ -11,7 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Failure guard for each marker and for the final exit.
 const GUARD: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(5);
 
@@ -29,7 +24,6 @@ impl StopSignal {
         }
     }
 
-    /// The same numbers on Linux and macOS.
     fn number(self) -> i32 {
         match self {
             Self::Term => 15,
@@ -40,17 +34,13 @@ impl StopSignal {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Exit {
-    /// The child survived every signal and its fixture test passed.
     Success,
-    /// The signal's default disposition terminated the child.
     KilledBy(StopSignal),
 }
 
 pub(crate) struct SignalledChild {
     child: Child,
     capture: Capture,
-    /// The child's only stdin writer. Launch authorization is its sole
-    /// input; its EOF tells the child that this parent is gone.
     authority: io::PipeWriter,
     scenario: &'static str,
     sent: Vec<StopSignal>,
@@ -86,7 +76,6 @@ impl SignalledChild {
         fixture
     }
 
-    /// Wait until the child has printed `event`, failing on exit, panic or guard.
     pub(crate) fn await_event(&mut self, event: &str) {
         let deadline = Instant::now() + GUARD;
         let mut exited = false;
@@ -113,10 +102,8 @@ impl SignalledChild {
         }
     }
 
-    /// Send one real signal to the still-running child.
     pub(crate) fn signal(&mut self, signal: StopSignal) {
         self.sent.push(signal);
-        // An unreaped child keeps its pid, so the signal cannot reach a reused one.
         if !matches!(self.child.try_wait(), Ok(None)) {
             self.fail("child was not running when the signal was due");
         }
@@ -163,13 +150,11 @@ impl SignalledChild {
         );
     }
 
-    /// Kill unless the child already exited, then reap. Repeatable.
     fn reap(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.child.try_wait()? {
             return Ok(status);
         }
         if let Err(error) = self.child.kill() {
-            // A kill can race natural exit; keep that exit when it is visible.
             return self.child.try_wait()?.ok_or(error);
         }
         self.child.wait()

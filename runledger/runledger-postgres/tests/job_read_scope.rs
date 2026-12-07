@@ -100,7 +100,6 @@ async fn assert_point_reads(pool: &DbPool, scope: JobReadScope, fixture: &Fixtur
 async fn exact_scopes_isolate_jobs_events_logs_and_intents() {
     let (pool, database) = setup_ephemeral_pool("job_read_scope", 4).await;
     let fixtures = fixtures(&pool).await;
-    // Expected indices are independent of the SQL predicate and scope conversion.
     let cases = [
         (JobReadScope::Global, vec![0]),
         (

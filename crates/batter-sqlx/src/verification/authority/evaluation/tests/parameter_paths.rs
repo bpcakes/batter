@@ -86,8 +86,6 @@ fn required_fixture() -> (Vec<ParameterObject>, AuthorityPolicy) {
     objects[7_002].name = "extension.placeholder".to_owned();
     let mut policy = AuthorityPolicyBuilder::default();
     for (ordinal, object) in objects.iter_mut().enumerate().skip(7_000) {
-        // The effective current role is 2, with role 3 inherited. Neither is
-        // reachable from the login root, so these are required-authority checks.
         object.acl = set_acl(if ordinal % 2 == 0 { 2 } else { 3 });
         policy.parameters.push(ParameterPolicy {
             parameter: ParameterName::new(&object.name).unwrap(),
@@ -112,7 +110,6 @@ fn required_fixture() -> (Vec<ParameterObject>, AuthorityPolicy) {
     objects[7_001].acl.clear();
     objects[7_002].custom = true;
     objects[7_002].context = None;
-    // Preserve the inventory size while making a selected identity absent.
     objects[9_997].name = "unselected_replacement".to_owned();
     objects[9_997].acl.clear();
     objects[9_999].acl.clear();
@@ -123,9 +120,6 @@ fn required_fixture() -> (Vec<ParameterObject>, AuthorityPolicy) {
 fn near_capacity_required_parameter_callers_remain_indexed() {
     let (objects, policy) = required_fixture();
     let (report, operations) = evaluate(objects, &policy);
-    // 10,000 captured objects visited twice, 4,000 declared probes and 3,000
-    // requirement classification probes. Only hidden/custom requirements skip
-    // the second lookup in has_privilege (2,998 ordinary privilege lookups).
     assert_eq!(operations, 20_000 + 4_000 + 3_000 + 2_998);
     let mut expected = Vec::new();
     for object in ["parameter_7000", "parameter_9997", "parameter_9999"] {
@@ -206,9 +200,6 @@ fn public_fixture() -> (Vec<ParameterObject>, AuthorityPolicy) {
 fn near_capacity_public_parameter_callers_remain_indexed() {
     let (objects, policy) = public_fixture();
     let (report, operations) = evaluate(objects, &policy);
-    // 4,000 grants + 3,001 overrides + 2,999 override allowances exactly fill
-    // the policy budget. Each PUBLIC target checks observability; all except
-    // two hidden targets also check existence. No role declarations/requirements.
     assert_eq!(operations, 20_000 + 7_001 + 6_999);
     let mut expected = Vec::new();
     for object in [

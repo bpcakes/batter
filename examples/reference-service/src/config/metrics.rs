@@ -1,26 +1,15 @@
-//! Opt-in metrics collector settings.
-//!
-//! Absent `BATTER_METRICS_OTLP_ENDPOINT` keeps the default silent behavior. An
-//! explicit value in a build without the `metrics-export` feature fails with a
-//! fixed configuration error instead of silently disabling export. Enabled
-//! export accepts only cleartext HTTP to a literal loopback address at
-//! `/v1/metrics`, without credentials, query or fragment, and rejects ambient
-//! `OTEL_*` configuration. No value is echoed in diagnostics.
-
 use batter::settings::{SettingsError, SettingsSource};
 
 pub(super) const NAMES: &[&str] = &["BATTER_METRICS_OTLP_ENDPOINT"];
 const NAME: &str = "BATTER_METRICS_OTLP_ENDPOINT";
 pub(super) const AMBIENT_PREFIXES: &[&str] = &["OTEL_"];
 
-/// Validated collector selection, still inert.
 pub(super) enum MetricsSettings {
     Disabled,
     #[cfg(feature = "metrics-export")]
     Otlp(url::Url),
 }
 
-/// Prepared diagnostic resources carried by the serving preparation.
 pub(crate) enum PreparedMetrics {
     Disabled,
     #[cfg(feature = "metrics-export")]
@@ -28,8 +17,6 @@ pub(crate) enum PreparedMetrics {
 }
 
 impl MetricsSettings {
-    /// `ambient_otel` reports whether the captured environment contained any
-    /// `OTEL_*` name; it matters only when export is enabled.
     pub(super) fn from_values(
         values: &SettingsSource,
         ambient_otel: AmbientTelemetry,

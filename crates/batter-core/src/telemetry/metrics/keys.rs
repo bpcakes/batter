@@ -1,12 +1,3 @@
-//! Pre-built metric keys, one write-once slot per possible series.
-//!
-//! Each cache is sized by the product of its closed label domains, so the
-//! caches together hold at most [`super::MAX_SERIES`] keys. A key is built,
-//! allocated and hashed once on its series' first observation; later
-//! observations register the cached key with the current recorder without
-//! allocating. Caching keys, not recorder handles, keeps recording correct when
-//! the application installs or scopes a different recorder later.
-
 use metrics::{Key, Label, Level, Metadata};
 use std::sync::OnceLock;
 
@@ -26,7 +17,6 @@ impl<const N: usize> KeyCache<N> {
         }
     }
 
-    /// The cached key for `index`, building it from static labels once.
     pub(super) fn key<const L: usize>(
         &self,
         index: usize,
@@ -39,11 +29,7 @@ impl<const N: usize> KeyCache<N> {
     }
 }
 
-/// Position of `value` in a closed domain; values are the domain's own
-/// `'static` literals, so a pointer match usually ends the scan. Every label
-/// comes from its domain's generated list (checked by the unit tests), so
-/// `None` would be a vocabulary defect; the sample is then skipped rather than
-/// panicking inside a destructor.
+// Return None instead of panicking on vocabulary mismatch: called from Drop.
 pub(super) fn index_of(values: &[&str], value: &str) -> Option<usize> {
     values
         .iter()

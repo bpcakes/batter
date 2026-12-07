@@ -39,8 +39,6 @@ pub(super) fn run_service_child() {
         })
         .with_unix_signals("signals");
         let owner = batter_core::service::start(specification, batter_core::service::NoDiagnostics);
-        // No executor yield: the parent sends the signal while this thread is
-        // blocked waiting for its acknowledgement byte.
         println!("start-returned");
         std::io::stdout().flush().unwrap();
         wait_for_parent();

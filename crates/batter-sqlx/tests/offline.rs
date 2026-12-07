@@ -14,7 +14,6 @@ use batter_sqlx::{FailureClass, PgLease, SqlxFailure, probe};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{error::Error, time::Duration};
 
-// Shared live support, compiled here for result combination and the observation clock.
 #[allow(
     dead_code,
     unused_imports,
@@ -37,7 +36,6 @@ fn diagnostics_hide_contents_and_keep_the_native_cause() {
     assert!(
         matches!(error.into_native(), sqlx::Error::Protocol(text) if text == "secret-protocol-marker")
     );
-    // Text that sounds transient never overrides the native variant.
     let error = SqlxFailure::from(sqlx::Error::InvalidArgument(
         "retry transient timeout".into(),
     ));
@@ -216,9 +214,6 @@ fn legacy_registration_signature_remains_exact() {
 use batter_sqlx::low_level::pool_in;
 use batter_sqlx::low_level::register_pool_close;
 
-/// The live decision runner combines its three step results (the body's, the
-/// pool close's and the schema removal's) with `support::Steps`. Combining keeps
-/// every error, in step order.
 #[test]
 fn decision_runner_steps_keep_every_error_when_combined() {
     let failed = |message: &str| -> support::Result {
@@ -248,8 +243,6 @@ async fn final_observation_cannot_outlive_its_remaining_budget() {
     use std::{pin::pin, time::Duration};
     use tokio::{sync::Notify, time::advance};
 
-    // Put the observation deadline between timer ticks. Even a pending sample
-    // must finish on the first poll at expiry, before the timer wakes it.
     advance(Duration::from_micros(500)).await;
     for ready_at_expiry in [false, true] {
         let deadline = tokio::time::Instant::now() + support::OBSERVE;

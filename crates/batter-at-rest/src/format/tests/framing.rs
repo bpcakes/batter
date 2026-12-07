@@ -38,7 +38,6 @@ fn inflated_nested_lengths_return_malformed_encoding_not_trailing_data() {
         .unwrap()
         .encode();
 
-    // 1. Inflated descriptor_length inside Envelope (in-place +1 bump, aligned +1 frame, empty).
     let mut inflated_descriptor_len = envelope_bytes.clone();
     inflated_descriptor_len[4..6]
         .copy_from_slice(&u16::try_from(DESCRIPTOR_BYTES + 1).unwrap().to_be_bytes());
@@ -67,7 +66,6 @@ fn inflated_nested_lengths_return_malformed_encoding_not_trailing_data() {
         Error::MalformedEncoding,
     );
 
-    // 2. Inflated and deflated wrapped_key_length inside Envelope and composite ATRS.
     let padded_wrapper = [wrapped_bytes.as_slice(), &[0x00]].concat();
     let padded_wrapper_envelope = encode_envelope_frame(&descriptor_bytes, &padded_wrapper);
     assert_eq!(
@@ -91,7 +89,6 @@ fn inflated_nested_lengths_return_malformed_encoding_not_trailing_data() {
         Error::MalformedEncoding
     );
 
-    // 3. Inflated and deflated envelope_length inside composite ATRS (in-place +1, aligned +1, max).
     let mut composite_inflated_envelope = composite.clone();
     composite_inflated_envelope[4..6].copy_from_slice(
         &u16::try_from(envelope_bytes.len() + 1)

@@ -84,7 +84,6 @@ async fn filtered_operation_retains_first_parent_for_failure_deadline_and_drop()
             );
         }
         tracing::dispatcher::with_default(&other.dispatch, || stranger.in_scope(|| drop(run)));
-        // Observation must record only its own span, never these inherited fields.
         tracing::dispatcher::with_default(&owner.dispatch, || {
             parent.in_scope(|| tracing::info!("parent unchanged"))
         });

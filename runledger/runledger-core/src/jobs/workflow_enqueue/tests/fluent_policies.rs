@@ -174,7 +174,6 @@ fn all_entry_points_share_duplicate_key_detection() {
             );
         }
     }
-    // Preserve the existing simple-job error precedence.
     let error = WorkflowDagBuilder::new("workflow", &payload)
         .external("step", &payload)
         .expect("valid workflow input")

@@ -6,8 +6,6 @@ use tokio::{
     task::JoinHandle,
 };
 
-/// Test-only transport fault: forward definition-disable commit, then discard
-/// the cancellation COMMIT acknowledgement after PostgreSQL has sent it.
 pub(super) struct CommitAckProxy {
     pub port: u16,
     stop: oneshot::Sender<()>,
@@ -28,8 +26,6 @@ impl CommitAckProxy {
             let server = TcpStream::connect((host.as_str(), port)).await?;
             let (mut client_read, mut client_write) = client.into_split();
             let (mut server_read, mut server_write) = server.into_split();
-            // Both copying futures are owned here. Returning drops them and all
-            // four socket halves; there are no detached relay descendants.
             tokio::select! {
                 _ = &mut stopping => Ok(false),
                 result = tokio::io::copy(&mut client_read, &mut server_write) => result.map(|_| false),

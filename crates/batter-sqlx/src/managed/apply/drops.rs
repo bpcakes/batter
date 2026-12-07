@@ -1,11 +1,3 @@
-//! Trigger drops and retirements, decided under the table's lock.
-//!
-//! `DROP TRIGGER` removes either trigger kind by name, so every drop here is
-//! decided from the trigger read again under the table's `ACCESS EXCLUSIVE`
-//! lock and must reach the relation that read named. Every lock the trigger
-//! statements need is taken first, one relation at a time, never waiting for
-//! one while holding another.
-
 use super::{execute, statement};
 use crate::managed::catalog::{self, LiveObject, Touched};
 use crate::managed::{
@@ -18,56 +10,11 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 mod tests;
 
-/// Rounds of taking the whole lock set before apply gives up. A round after a
-/// refusal first waits for the relation that refused, so rounds repeat only
-/// while other transactions keep holding a different relation of the set, or
-/// keep changing its partition trees.
 const LOCK_ROUNDS: usize = 32;
 
-/// Take every lock apply's trigger statements need on application tables
-/// before any of them runs, waiting for one relation at a time while holding
-/// none of the others.
-///
-/// A trigger retirement or drop needs `ACCESS EXCLUSIVE`, and every other
-/// pending trigger `SHARE ROW EXCLUSIVE`, on its table and, for a partitioned
-/// table, on every partition of its tree, which a row trigger's statements
-/// lock as well. Each relation gets its own `LOCK TABLE ONLY`: a recursive
-/// `LOCK TABLE` would hold the partitioned table while it waits for a
-/// partition. No fixed order is deadlock-free: a write routed through a
-/// partitioned table locks it before the partition it reaches, while a
-/// transaction that read a partition and then writes through its partitioned
-/// table already holds the partition. Apply therefore takes the whole set
-/// with `NOWAIT` inside a savepoint, partitioned tables before their
-/// partitions. When a relation refuses, it rolls the savepoint back,
-/// releasing everything the round took, and starts the next round by waiting
-/// for that relation alone. It never waits while holding another relation of
-/// the set, so it cannot complete a deadlock with such transactions; a
-/// session `lock_timeout` still bounds each wait.
-///
-/// The set is read again once a round holds all of it. While apply holds a
-/// partitioned table, no partition can join or leave its tree, so the second
-/// read is exact until commit. If it differs, because another session
-/// attached, created, detached or dropped a partition before apply locked its
-/// partitioned table, apply releases the round and takes the new set. After
-/// [`LOCK_ROUNDS`] rounds apply fails with the last refusal, or with
-/// [`ManagedApplyError::Capacity`] when the set changed in the last round.
-///
-/// The candidates are the trigger retirements the catalog shows as present
-/// and every pending trigger entry, exclusive when its holder must be
-/// dropped. Views and foreign tables are not locked, as in
-/// [`locked_trigger`]. Nor are foreign partitions, which `LOCK TABLE ONLY`
-/// refuses: a plain row trigger statement on their partitioned table locks
-/// them later, while holding the rest of the set. A constraint trigger cannot
-/// exist on a partition tree that has one.
-///
-/// Each `LOCK TABLE` needs `MAINTAIN`, `UPDATE`, `DELETE` or `TRUNCATE` on its
-/// relation, partitions included. The trigger statements need less there:
-/// `CREATE TRIGGER` needs `TRIGGER`, and `DROP TRIGGER` ownership of the
-/// named table only. A missing lock privilege fails the apply before any
-/// trigger statement runs; Batter grants nothing.
-///
-/// The returned set is what apply holds until commit. [`require_covered`]
-/// checks later trigger work against it.
+// Lock tables/partitions individually via `LOCK TABLE ONLY ... NOWAIT` inside
+// savepoint rounds (rollback & wait on single contender) to avoid partition-tree
+// deadlocks, then re-read to catch concurrent partition attaches/detaches.
 pub(super) async fn lock_trigger_tables(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
@@ -103,14 +50,8 @@ pub(super) async fn lock_trigger_tables(
     take_all(connection, &requests).await
 }
 
-/// Lock requests by table, by schema and name: whether any trigger statement
-/// on the table needs `ACCESS EXCLUSIVE`.
 type Requests<'m> = BTreeMap<(&'m str, &'m str), bool>;
 
-/// Coalesce `requests` by table before the partition walk, keeping
-/// `ACCESS EXCLUSIVE` when any request for the table needs it. Several
-/// pending triggers and retirements can share a table, and the walk starts
-/// once from every request it receives.
 fn coalesce<'m>(requests: impl IntoIterator<Item = (&'m QualifiedName, bool)>) -> Requests<'m> {
     let mut coalesced = Requests::new();
     for (table, exclusive) in requests {
@@ -121,16 +62,11 @@ fn coalesce<'m>(requests: impl IntoIterator<Item = (&'m QualifiedName, bool)>) -
     coalesced
 }
 
-/// A relation to lock, quoted as `LOCK TABLE ONLY` takes it, and whether
-/// `ACCESS EXCLUSIVE` (rather than `SHARE ROW EXCLUSIVE`) is needed on it.
 type Target = (String, bool);
 
-/// The relations apply holds for its trigger statements until commit.
 pub(super) struct LockSet(HashMap<String, bool>);
 
 impl LockSet {
-    /// Whether the set holds `relation`, in `ACCESS EXCLUSIVE` mode when
-    /// `exclusive`.
     fn holds(&self, relation: &str, exclusive: LockStrength) -> bool {
         let exclusive = exclusive == LockStrength::Exclusive;
         self.0
@@ -139,14 +75,8 @@ impl LockSet {
     }
 }
 
-/// A pending trigger entry checked by [`require_covered`]: its identity, the
-/// position of its table among the walked trees, and whether its drop needs
-/// `ACCESS EXCLUSIVE`.
 type Coverage<'m> = (&'m str, usize, bool);
 
-/// The first entry of `entries` with a member of its table's tree, in
-/// `trees`, that `locks` does not hold in the entry's mode. An entry whose
-/// table is no ordinary or partitioned table has no members and is covered.
 fn first_uncovered<'m>(
     locks: &LockSet,
     trees: &[Vec<String>],
@@ -171,21 +101,8 @@ fn first_uncovered<'m>(
         .map(|(identity, ..)| *identity)
 }
 
-/// Refuse trigger work in `pending` that `locks` does not cover, before any
-/// of it requests a lock.
-///
-/// `pending` and `live` come from the catalog read after the trigger
-/// retirements. Clones those retirements removed lie on partitions of a
-/// retired trigger's table, which the set holds in `ACCESS EXCLUSIVE` mode.
-/// Another session can have replaced a managed trigger since apply's first
-/// read, though. Its work may lie on a table outside the set, or need a drop
-/// where the set holds only `SHARE ROW EXCLUSIVE`, and requesting that lock
-/// while holding the set could complete a deadlock. Apply therefore fails
-/// with [`ManagedApplyError::IdentityMismatch`] for the first such entry. The
-/// retirements roll back with the transaction, and nothing is retried
-/// automatically. One catalog query walks the trees of all pending trigger
-/// tables, each table once, so the check adds a single round trip while the
-/// set's `ACCESS EXCLUSIVE` locks are held.
+// Fail fast if another session replaced a trigger onto an uncovered table or
+// stronger lock mode; requesting it while holding the lock set could deadlock.
 pub(super) async fn require_covered(
     connection: &mut PgConnection,
     locks: &LockSet,
@@ -233,7 +150,6 @@ pub(super) async fn require_covered(
     }
 }
 
-/// The relations `requests` stand for now, in lock order.
 async fn lock_targets(
     connection: &mut PgConnection,
     requests: &Requests<'_>,
@@ -243,7 +159,6 @@ async fn lock_targets(
         .map_err(statement)
 }
 
-/// The `LOCK TABLE ONLY` statement for `target`, without `NOWAIT`.
 fn lock_sql((relation, exclusive): &Target) -> String {
     let mode = if *exclusive {
         "ACCESS EXCLUSIVE"
@@ -253,21 +168,13 @@ fn lock_sql((relation, exclusive): &Target) -> String {
     format!("LOCK TABLE ONLY {relation} IN {mode} MODE")
 }
 
-/// Why a lock round ended without leaving apply holding the whole set.
 enum Retry {
-    /// A relation refused `NOWAIT`. The next round waits for it alone.
     Refused(Target, sqlx::Error),
-    /// The set changed before apply held it. The next round takes this one.
     Changed(Vec<Target>),
 }
 
-/// Take the lock set `requests` stand for in savepoint rounds, as described
-/// for [`lock_trigger_tables`].
-///
-/// The savepoint is always released, after a rollback to it when a round
-/// ended early, so the apply's later statements run in its top-level
-/// transaction and write rows whose `xmin` the identity check compares with
-/// it.
+// Always release the savepoint so later statements run in the top-level txn
+// and match its `xmin` during identity verification.
 async fn take_all(
     connection: &mut PgConnection,
     requests: &Requests<'_>,
@@ -305,7 +212,6 @@ async fn take_all(
         match retry {
             Retry::Refused(_, error) if round == LOCK_ROUNDS => return Err(statement(error)),
             Retry::Refused(target, _) => busy = Some(target),
-            // Every requested table is gone: there is nothing left to lock.
             Retry::Changed(current) if current.is_empty() => return Ok(LockSet(HashMap::new())),
             Retry::Changed(current) => {
                 targets = current;
@@ -316,9 +222,6 @@ async fn take_all(
     Err(ManagedApplyError::Capacity)
 }
 
-/// One lock round inside the savepoint: wait for `busy` alone, then take
-/// every other target with `NOWAIT`. `Some` reports the relation that
-/// refused.
 async fn take_round(
     connection: &mut PgConnection,
     targets: &[Target],
@@ -350,8 +253,6 @@ async fn take_round(
     Ok(None)
 }
 
-/// `LOCK TABLE ... NOWAIT` refused because another transaction holds a
-/// conflicting lock (SQLSTATE `55P03`).
 fn lock_not_available(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
@@ -359,19 +260,11 @@ fn lock_not_available(error: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "55P03")
 }
 
-/// How many retired objects `retire` dropped, by phase.
 pub(super) struct Retired {
     pub(super) triggers: usize,
     pub(super) routines: usize,
 }
 
-/// Drop every retired object that still exists as its kind: triggers of both
-/// kinds before the routines they may bind. `RESTRICT` semantics keep
-/// undeclared dependents fatal; only a trigger's own partition clones go with
-/// it. `DROP FUNCTION` and `DROP PROCEDURE` refuse the other routine kind
-/// themselves, but `DROP TRIGGER` removes either trigger kind by name, so a
-/// trigger is dropped only when the trigger read under its table's lock is
-/// of the retired kind.
 pub(super) async fn retire(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
@@ -421,7 +314,6 @@ pub(super) async fn retire(
     Ok(retired)
 }
 
-/// `DROP` of `identity` as an existing object of `kind`, without `CASCADE`.
 pub(in crate::managed) fn drop_statement(kind: ManagedObjectKind, identity: &Identity) -> String {
     let target = match identity {
         Identity::Trigger { table, name } => format!("{} ON {}", name.quoted(), table.quoted()),
@@ -430,10 +322,6 @@ pub(in crate::managed) fn drop_statement(kind: ManagedObjectKind, identity: &Ide
     format!("DROP {} {target}", kind.sql_keyword())
 }
 
-/// Whether a pending entry must first drop the live object holding its
-/// identity: PostgreSQL replaces neither a constraint trigger in place nor one
-/// trigger kind with the other, while `CREATE OR REPLACE` keeps routines and
-/// plain triggers in place.
 pub(in crate::managed) const fn drops_before_create(
     declared: ManagedObjectKind,
     holder: ManagedObjectKind,
@@ -442,34 +330,18 @@ pub(in crate::managed) const fn drops_before_create(
     match (declared, holder) {
         (Function | Procedure, _) | (Trigger, Trigger) => false,
         (Trigger | ConstraintTrigger, ConstraintTrigger) | (ConstraintTrigger, Trigger) => true,
-        // Routine and trigger identities never collide.
         (Trigger | ConstraintTrigger, Function | Procedure) => false,
     }
 }
 
-/// The relation a trigger drop is decided on, and the kind of the trigger
-/// holding the name there.
 #[derive(Clone, Copy)]
 struct Holder {
     relation: i64,
     kind: Option<ManagedObjectKind>,
 }
 
-/// Lock a trigger's table in `ACCESS EXCLUSIVE` mode, the lock `DROP TRIGGER`
-/// needs anyway, then read the kind of the trigger that holds `name` on it now.
-/// `None` means no relation holds the table's name.
-///
-/// `DROP TRIGGER` removes either kind by name, so a kind read before the lock
-/// could describe a trigger another session has since replaced. Under the
-/// lock no other session can create or drop a trigger on the table, and the
-/// READ COMMITTED read sees every replacement committed before it. `ONLY`
-/// keeps inheritance children and partitions out of this lock; dropping a
-/// partitioned table's trigger then locks its partitions as well. Both are
-/// normally held already, taken by [`lock_trigger_tables`]. Views and
-/// foreign tables cannot hold constraint triggers, and `LOCK TABLE` would
-/// also lock a view's base relations or refuse a foreign table, so their
-/// trigger is read without the lock; [`drop_trigger`] then rejects a drop that
-/// reached a relation replaced under the same name.
+// Lock table ACCESS EXCLUSIVE ONLY before re-reading trigger kind to avoid
+// TOCTOU replacement; skip locking views/foreign tables (verified on drop).
 async fn locked_trigger(
     connection: &mut PgConnection,
     table: &QualifiedName,
@@ -504,16 +376,8 @@ async fn locked_trigger(
     }))
 }
 
-/// Drop the trigger that `holder` describes under `identity` (rendered as
-/// `rendered`), and require that the drop reached the relation the decision
-/// was read from.
-///
-/// `DROP TRIGGER` resolves the table by name and keeps it locked until
-/// commit, so after the drop the name resolves to the relation it acted on.
-/// Another session can replace a view or foreign table, which apply reads
-/// without locking, by an ordinary table of the same name that holds a
-/// constraint trigger; that drop must not stand, so apply fails with
-/// [`ManagedApplyError::IdentityMismatch`] and the transaction rolls back.
+// Re-verify target relation after DROP TRIGGER: an unlocked view/foreign table
+// could be replaced concurrently by an ordinary table with a constraint trigger.
 async fn drop_trigger(
     connection: &mut PgConnection,
     identity: &Identity,
@@ -538,10 +402,6 @@ async fn drop_trigger(
     }
 }
 
-/// Drop the trigger holding a pending entry's name when PostgreSQL cannot
-/// replace it in place. `holder` is the kind that held the identity when
-/// apply read the catalog; it only proposes the drop, which is decided from
-/// the trigger read under the table's lock.
 pub(super) async fn drop_holder(
     connection: &mut PgConnection,
     object: &ManagedObject,

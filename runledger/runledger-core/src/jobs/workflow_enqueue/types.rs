@@ -40,21 +40,13 @@ impl FromStr for WorkflowStepExecutionKind {
     }
 }
 
-/// Validated execution configuration for a workflow step.
-///
-/// This copyable view is returned by [`WorkflowStepEnqueue::execution`]. A
-/// job step always carries its required job type and may carry queue settings;
-/// an external step cannot carry either.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkflowStepExecution<'a> {
-    /// A step backed by a queued job.
     Job(WorkflowJobStepExecution<'a>),
-    /// A step completed by an external actor.
     External,
 }
 
 impl WorkflowStepExecution<'_> {
-    /// Returns the durable execution-kind discriminator.
     #[must_use]
     pub const fn kind(self) -> WorkflowStepExecutionKind {
         match self {
@@ -64,10 +56,6 @@ impl WorkflowStepExecution<'_> {
     }
 }
 
-/// Validated queued-job configuration for a workflow step.
-///
-/// Instances are exposed through [`WorkflowStepExecution::Job`]. Their fields
-/// remain private so the builder validation boundary owns construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkflowJobStepExecution<'a> {
     job_type: JobType<'a>,
@@ -100,43 +88,36 @@ impl<'a> WorkflowJobStepExecution<'a> {
         }
     }
 
-    /// The required queued-job type.
     #[must_use]
     pub const fn job_type(self) -> JobType<'a> {
         self.job_type
     }
 
-    /// Optional queued-job priority override.
     #[must_use]
     pub const fn priority(self) -> Option<i32> {
         self.priority
     }
 
-    /// Optional queued-job retry-attempt override.
     #[must_use]
     pub const fn max_attempts(self) -> Option<i32> {
         self.max_attempts
     }
 
-    /// Optional queued-job timeout override, in seconds.
     #[must_use]
     pub const fn timeout_seconds(self) -> Option<i32> {
         self.timeout_seconds
     }
 
-    /// Optional initial queued-job stage.
     #[must_use]
     pub const fn stage(self) -> Option<JobStage> {
         self.stage
     }
 
-    /// Whether a handler may continue this queued-job step after success.
     #[must_use]
     pub const fn allows_handler_continuation(self) -> bool {
         self.allow_handler_continuation
     }
 
-    /// The optional single-permit resource owned while this job is leased.
     #[must_use]
     pub const fn execution_resource_key(self) -> Option<&'a str> {
         self.execution_resource_key
@@ -268,7 +249,6 @@ impl<'a> WorkflowStepEnqueue<'a> {
         self.execution.kind()
     }
 
-    /// Returns the validated execution configuration for this step.
     #[must_use]
     pub const fn execution(&self) -> WorkflowStepExecution<'a> {
         self.execution
@@ -324,7 +304,6 @@ impl<'a> WorkflowStepEnqueue<'a> {
         }
     }
 
-    /// Whether this job-backed step may return a successful handler continuation.
     #[must_use]
     pub const fn allows_handler_continuation(&self) -> bool {
         match self.execution {
@@ -333,7 +312,6 @@ impl<'a> WorkflowStepEnqueue<'a> {
         }
     }
 
-    /// The single-permit resource this job step must own while leased.
     #[must_use]
     pub const fn execution_resource_key(&self) -> Option<&'a str> {
         match self.execution {

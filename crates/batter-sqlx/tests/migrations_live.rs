@@ -53,7 +53,6 @@ async fn migration_preserves_native_history_and_retires_checksum_failure() -> Re
             .fetch_one(&fixture.pool)
             .await?;
         require!(pid == reused, "successful migration lost pool reuse")?;
-        // Native history makes a second exact application a no-op.
         PgLease::acquire(&fixture.pool, &context)
             .await?
             .migrate(&bundle)

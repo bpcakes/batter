@@ -1,6 +1,3 @@
-//! The per-operation requirement tables, separated so the inventory's shape and
-//! its data stay independently reviewable.
-
 use super::Requirement;
 use super::{
     ATTEMPTS, DEAD_LETTERS, DEFINITIONS, EVENTS, INTENTS, QUEUE, RESOURCE_CLAIMS,

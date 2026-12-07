@@ -1,8 +1,3 @@
-//! Own exchange execution and its interruption evidence at the same boundary.
-//!
-//! Consumers cannot mark a fence/provider call as started independently of
-//! executing it. The retained state survives destruction of interrupted work;
-//! it is observation for recovery, never proof of a remote effect.
 use super::phased::Action;
 use super::state::UnresolvedEffectState;
 use super::*;
@@ -13,7 +8,7 @@ use std::sync::Mutex;
 pub(super) struct Exchange {
     recovery: Mutex<Recovery>,
     #[cfg(test)]
-    hold_fence_ack: bool,
+    held_fence_ack: Option<std::sync::OnceLock<()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,7 +29,7 @@ impl Exchange {
         Self {
             recovery: Mutex::new(Recovery::Idle),
             #[cfg(test)]
-            hold_fence_ack: false,
+            held_fence_ack: None,
         }
     }
 
@@ -44,7 +39,6 @@ impl Exchange {
         operation: &OperationContext,
         snapshot: &EffectSnapshot,
     ) -> Result<Result<ReconcileOutcome, ProviderCallError>, BulkheadError<JobFailure>> {
-        // This operation is only meaningful for retained uncertain dispatch.
         if snapshot.state != ProviderEffectState::ReconcileNeeded || !snapshot.retention_active {
             return Err(BulkheadError::Operation(OperationError::Failed(
                 state_failure(StateError::Invariant),
@@ -68,8 +62,6 @@ impl Exchange {
             )
             .await;
         if matches!(result, Ok(Ok(ReconcileOutcome::Absent))) {
-            // Lookup completed without an effect. Subsequent local planning
-            // must not inherit an interrupted-provider recovery obligation.
             *self.recovery.lock().expect("exchange recovery") = Recovery::Idle;
         }
         result
@@ -117,9 +109,8 @@ impl Exchange {
                         return Ok(Sent::GenerationChanged);
                     }
                     #[cfg(test)]
-                    if self.hold_fence_ack {
-                        // Exercise committed SQL whose acknowledgement never reaches
-                        // work. This is not a simulated wire-level COMMIT failure.
+                    if let Some(held) = &self.held_fence_ack {
+                        held.set(()).expect("one committed dispatch fence");
                         std::future::pending::<()>().await;
                     }
                     *self.recovery.lock().expect("exchange recovery") = Recovery::Provider;
@@ -169,8 +160,15 @@ impl Exchange {
     #[cfg(test)]
     pub(super) fn with_held_fence_ack() -> Self {
         Self {
-            hold_fence_ack: true,
+            held_fence_ack: Some(std::sync::OnceLock::new()),
             ..Self::new()
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fence_ack_is_held(&self) -> bool {
+        self.held_fence_ack
+            .as_ref()
+            .is_some_and(|held| held.get().is_some())
     }
 }

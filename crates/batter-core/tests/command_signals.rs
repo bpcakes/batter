@@ -98,9 +98,6 @@ fn repeated_signals_cancel_work_once_and_leave_running_cleanup_alone() {
     }
 }
 
-/// Negative controls: the inert and unsignalled paths leave each signal's
-/// default disposition, which terminates the child. A shell background job
-/// that inherited an ignored SIGINT would make the INT case time out instead.
 #[test]
 fn unsignalled_paths_keep_the_default_signal_disposition() {
     for (scenario, ready) in [

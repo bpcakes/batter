@@ -27,9 +27,6 @@ pub(crate) fn native_options() {
         assert_eq!(options.get_application_name(), Some("configured app"));
         assert!(options.get_socket().is_none());
         assert!(options.get_options().is_none());
-        // Deliberate native URL exposure with fake credentials only. SQLx 0.9.1
-        // brackets a setter-provided IPv6 host, so every host round-trips; the
-        // separate native wire test below proves IPv6 endpoint consumption.
         let native_url = options.to_url_lossy();
         assert_eq!(native_url.host_str(), Some(native_host));
         let password = percent_encoding::percent_decode_str(native_url.password().unwrap())
@@ -213,9 +210,6 @@ fn inert_serving_preparation() {
     let address = listener.local_addr().unwrap();
     let settings = load(&[("BATTER_BIND", &address.to_string())]).unwrap();
 
-    // This function intentionally runs without a Tokio runtime. Spawning would
-    // panic, and attempting to bind the configured address would fail because
-    // this test owns it already.
     let prepared = batter_example_reference_service::runtime::prepare(settings).unwrap();
     assert_eq!(format!("{prepared:?}"), "PreparedServing([REDACTED])");
     drop(prepared);
@@ -233,7 +227,6 @@ fn environment_child(scenario: &str) {
         "valid-passfile-ignored" => {
             let settings = loaded.unwrap();
             let options = settings.connect_options_from_process().unwrap();
-            // Empty explicit maintenance password must not pick up the fake .pgpass value.
             assert!(options.to_url_lossy().password().is_none_or(str::is_empty));
             super::live_endpoint::check_no_passfile(&std::env::var("DATABASE_URL").unwrap());
             eprintln!("configuration-child:passfile-ignored");
@@ -314,7 +307,6 @@ pub(crate) async fn native_ipv6() {
             let mut password = vec![0; length as usize - 4];
             socket.read_exact(&mut password).await.unwrap();
             assert_eq!(password, b"fake%40pass:word\0");
-            // Intentionally end the fake server after authentication evidence.
         };
         let (connected, ()) = tokio::join!(options.connect(), server);
         assert!(connected.is_err());

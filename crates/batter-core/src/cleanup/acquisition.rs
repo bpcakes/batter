@@ -90,9 +90,6 @@ impl CleanupSlot<'_> {
         self.acquire_native(UdpSocket::bind(address)).await
     }
 
-    // Only supported native methods may enter this kernel. It polls the actual
-    // native future, retains its output, registers owned cleanup, and only then
-    // destroys the ready future. No user projection or finalizer builder runs.
     async fn acquire_native<R, E>(
         self,
         native: impl Future<Output = Result<R, E>>,

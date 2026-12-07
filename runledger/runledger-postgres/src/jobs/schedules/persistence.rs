@@ -3,12 +3,9 @@ use crate::{DbTx, Error, Result};
 use super::super::types::{JobScheduleRecord, JobScheduleUpsert};
 use super::row::{JobScheduleRow, job_schedule_from_row};
 
-/// Controls how an upsert handles an existing schedule's active state.
 #[derive(Clone, Copy)]
 pub(super) enum ScheduleActiveStatePolicy {
-    /// Retain the existing active state when the schedule name conflicts.
     PreserveStored,
-    /// Treat the input active state as authoritative when the schedule name conflicts.
     ApplyRequested,
 }
 
@@ -21,7 +18,6 @@ impl ScheduleActiveStatePolicy {
     }
 }
 
-/// Persists a validated schedule after the caller has performed its guards.
 pub(super) async fn persist_job_schedule_tx(
     tx: &mut DbTx<'_>,
     payload: &JobScheduleUpsert<'_>,

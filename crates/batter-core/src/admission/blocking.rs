@@ -1,5 +1,3 @@
-//! Bounded blocking work whose permit lives inside the blocking closure.
-
 use super::{Admission, AdmissionError, Bulkhead};
 use crate::{
     PanicPayload,
@@ -92,7 +90,6 @@ pub enum BlockingError {
 
 impl fmt::Debug for BlockingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Hand-written: a derived Debug would print the payload's legacy text.
         match self {
             Self::NotAdmitted(error) => f.debug_tuple("NotAdmitted").field(error).finish(),
             Self::NotStarted => f.write_str("NotStarted"),
@@ -261,9 +258,6 @@ impl Bulkhead {
         // can never leave the permit outside the closure.
         let call = BlockingCall::new(work, permit);
         let handle = runtime.spawn_blocking(move || call.run());
-        // Dropping the handle on interruption only detaches the task. A caught
-        // panic is translated inside the wait, so the wait still records it as
-        // a failure.
         let wait = context.run_internal("batter.blocking_wait", move |_| async move {
             match handle.await {
                 Ok(delivered) => delivered
@@ -291,9 +285,8 @@ impl Bulkhead {
     }
 }
 
-/// `Wait` admission can grant a permit after the deadline when its timer has
-/// not fired yet, and cancellation can race the grant; refuse both before
-/// handoff. A refused permit is released here.
+// `Wait` can grant a permit after deadline before its timer fires, or race
+// cancellation; refuse both before handoff and release the permit here.
 fn recheck(
     context: &OperationContext,
     permit: OwnedSemaphorePermit,
@@ -302,12 +295,6 @@ fn recheck(
     Ok(permit)
 }
 
-/// A `JoinError` is either a panic or a cancellation. Batter holds the only
-/// handle and never aborts it, so a cancellation means Tokio destroyed the
-/// closure unstarted during runtime shutdown. The closure's own panic arrives
-/// as a delivered outcome, so a panic here means a capture panicked while Tokio
-/// destroyed the closure unstarted, which `BlockingCall`'s `Drop` rethrows
-/// wrapped, or closing the blocking span panicked.
 fn join_failure(error: JoinError) -> BlockingError {
     match error.try_into_panic() {
         Ok(payload) => {
@@ -330,8 +317,8 @@ fn join_failure(error: JoinError) -> BlockingError {
     }
 }
 
-/// The closure handed to Tokio. It owns the permit, which its fields release
-/// only after `work` and its captures are destroyed.
+// The closure handed to Tokio. It owns the permit, which its fields release
+// only after `work` and its captures are destroyed.
 struct BlockingCall<F> {
     work: Option<F>,
     _permit: OwnedSemaphorePermit,
@@ -345,7 +332,6 @@ impl<F> BlockingCall<F> {
             work: Some(work),
             _permit: permit,
             dispatch: tracing::dispatcher::get_default(Dispatch::clone),
-            // Keep the caller's causality even when this span is filtered out.
             span: tracing::info_span!(target: "batter", "batter.blocking_work").or_current(),
         }
     }
@@ -401,15 +387,8 @@ impl<F> Drop for BlockingCall<F> {
     }
 }
 
-/// The closure's value or caught panic payload on its way back through Tokio,
-/// or, as `Delivered<Infallible>`, a capture's panic payload rethrown while
-/// Tokio destroys the closure unstarted.
-///
-/// When the wait was abandoned first, Tokio destroys this on the blocking
-/// thread, which has no default dispatcher of its own. A value can hold spans
-/// created inside `batter.blocking_work`, and closing them releases their
-/// parents through the thread's default dispatcher, so an undelivered outcome
-/// is destroyed under the captured one.
+// On abandoned waits Tokio drops this on a blocking thread with no default
+// dispatcher; drop under the captured dispatcher so inner spans close cleanly.
 struct Delivered<T> {
     outcome: Option<std::thread::Result<T>>,
     dispatch: Dispatch,

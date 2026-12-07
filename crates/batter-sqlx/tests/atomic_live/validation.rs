@@ -95,7 +95,6 @@ async fn atomic_scope_statement_counts_include_recovery_and_completion() -> Resu
                 PgAtomicTransaction::begin(&fixture.pool).await?
             };
             let count = if profile.is_some() { 5 } else { 4 };
-            // First, repeated and post-recovery scopes have the same cost.
             for _ in 0..2 {
                 let (owner, value) = counted(
                     count,
@@ -155,7 +154,6 @@ async fn profiled_scope_checks_external_schema_loss_before_work() -> Result {
         )?;
         let tx = PgAtomicTransaction::begin_profiled(&fixture.pool, &profile).await?;
         let (tx, ()) = tx.application(async |_| Ok::<_, sqlx::Error>(())).await?;
-        // No SQL runs through the owner between validation and this next scope.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema}")))
             .execute(&mut fixture.observer)
             .await?;

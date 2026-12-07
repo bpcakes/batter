@@ -1,7 +1,4 @@
 //! Origin, limit and request validation before any exchange exists.
-//!
-//! Nothing here connects: every refusal is reported by a constructor or by
-//! `RequestDraft::prepare`.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -190,7 +187,6 @@ fn a_second_body_is_refused() {
 
 #[test]
 fn a_json_serialization_failure_is_reported_at_preparation() {
-    // JSON object keys must be strings; a tuple key cannot be serialized.
     let unserializable = BTreeMap::from([((1_u8, 2_u8), "value")]);
     let draft = client().request(Method::POST, ["v1"]).json(&unserializable);
     assert_eq!(refusal(draft), Some(PrepareError::Json));
@@ -248,7 +244,6 @@ fn empty_and_dot_segments_are_refused() {
         (&[".."], PrepareError::DotSegment),
         (&["v1", ".", "items"], PrepareError::DotSegment),
         (&["v1", ".."], PrepareError::DotSegment),
-        // Servers that strip `;` path parameters would read these as above.
         (&["..;"], PrepareError::DotSegment),
         (&["v1", "..;x=1", "admin"], PrepareError::DotSegment),
         (&[".;x"], PrepareError::DotSegment),
@@ -257,7 +252,6 @@ fn empty_and_dot_segments_are_refused() {
         let draft = client().request(Method::GET, segments.iter().copied());
         assert_eq!(refusal(draft), Some(expected), "{segments:?}");
     }
-    // Only exact dot segments are refused; these stay ordinary segments.
     for segments in [
         &["..."][..],
         &[".hidden"],
@@ -274,8 +268,6 @@ fn empty_and_dot_segments_are_refused() {
 
 #[test]
 fn segments_that_url_parsing_would_rewrite_are_refused() {
-    // URL parsing deletes tab, line feed and carriage return before applying
-    // its dot-segment rules, so ".\t." would otherwise remove a path level.
     for segments in [
         &[".\t."][..],
         &["v1", "accounts", ".\t.", "admin"],
@@ -291,14 +283,12 @@ fn segments_that_url_parsing_would_rewrite_are_refused() {
             "{segments:?}"
         );
     }
-    // Other control characters are percent-encoded and stay inside the segment.
     let draft = client().request(Method::GET, ["a\u{1}b", "\u{7f}"]);
     assert_eq!(refusal(draft), None);
 }
 
 #[test]
 fn urls_that_are_not_http_uris_are_refused_before_an_exchange_exists() {
-    // reqwest would refuse these only when the request is executed.
     let long_segment = "a".repeat(70 * 1024);
     let draft = client().request(Method::GET, [long_segment.as_str()]);
     assert_eq!(refusal(draft), Some(PrepareError::InvalidUri));
@@ -307,7 +297,6 @@ fn urls_that_are_not_http_uris_are_refused_before_an_exchange_exists() {
         .request(Method::GET, ["v1"])
         .query("key", &long_value);
     assert_eq!(refusal(draft), Some(PrepareError::InvalidUri));
-    // A host that URL parsing accepts but an HTTP URI does not.
     assert_eq!(
         Origin::https("https://{{hostname}}/"),
         Err(OriginError::Unparseable)

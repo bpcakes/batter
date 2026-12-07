@@ -32,8 +32,6 @@ async fn cancelled_application_operation_and_snapshot_retire() -> Result {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let login = pool.connect_options().get_username().to_owned();
-            // This control observes cancellation while server work remains
-            // blocked, so no server clock may race that independent observation.
             let profile = batter_sqlx::PgSessionProfile::new(
                 &login,
                 &login,

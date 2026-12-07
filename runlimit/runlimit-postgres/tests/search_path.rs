@@ -1,14 +1,4 @@
 //! Live coverage of the `search_path` every limiter pins.
-//!
-//! A hostile schema sits ahead of `pg_catalog` on the pool's own
-//! `search_path`. It holds a same-signature or better-matching overload of
-//! every catalog function and operator the limiters' SQL uses, domains and
-//! tables named like the ones it uses, and each session also holds temporary
-//! tables named like the limiter's. Every hostile function and operator
-//! raises, so any statement that resolved one fails. Each limiter operation, including
-//! `migrate` and the low-level attempt seam under a caller-pinned
-//! transaction, must still decide correctly and leave the session's own path
-//! as it was. The limiter's schema has a name that needs quoting.
 
 #![allow(
     clippy::disallowed_methods,
@@ -42,7 +32,6 @@ use runlimit_postgres::{
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use support::{admin_pool, key_in_capacity_shard};
 
-/// A name unique to this test run, within PostgreSQL's 63-byte limit.
 fn unique(label: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -62,13 +51,6 @@ async fn administer(admin: &PgPool, sql: String) {
         .expect("administer the test schemas");
 }
 
-/// The hostile objects: each function raises, naming itself.
-///
-/// Functions cover every catalog function the limiters' SQL calls, at the
-/// argument types it passes, so each would beat or tie the catalog's on the
-/// caller's path. Operators cover comparison, arithmetic and concatenation
-/// over every type the statements compare or compute with, same-typed and
-/// mixed, so whichever the SQL uses has a hostile twin.
 fn hostile_objects(hostile: &str) -> String {
     let functions = [
         ("set_config", "text, text, boolean", "text"),
@@ -101,7 +83,6 @@ fn hostile_objects(hostile: &str) -> String {
         )
         .expect("write to a String");
     }
-    // Aggregates: `count(*)`, and `min` over the free-slot series.
     writeln!(
         sql,
         "CREATE FUNCTION {hostile}.step(bigint) RETURNS bigint LANGUAGE plpgsql AS \
@@ -113,7 +94,6 @@ fn hostile_objects(hostile: &str) -> String {
     )
     .expect("write to a String");
     for (index, (operator, left, right)) in hostile_operators().iter().enumerate() {
-        // `%` is a placeholder in a RAISE message.
         let shown = operator.replace('%', "%%");
         writeln!(
             sql,
@@ -139,10 +119,6 @@ fn hostile_objects(hostile: &str) -> String {
     sql
 }
 
-/// Comparison operators over every type the statements use, same-typed and
-/// mixed; arithmetic over the numeric ones and the mixed pairs; the
-/// difference of two timestamps, which a fixed window's renewal takes; and
-/// concatenation.
 fn hostile_operators() -> Vec<(&'static str, &'static str, &'static str)> {
     let types = [
         "bigint",
@@ -197,8 +173,6 @@ const LIMITER_TABLES: [&str; 5] = [
     "runlimit_attempts",
 ];
 
-/// A one-connection pool whose sessions search `path` and run `setup`, as an
-/// application's sessions might.
 async fn session_pool(path: &str, setup: &str) -> PgPool {
     let url = support::database_url();
     let setup = format!("SET search_path = {path};\n{setup}");
@@ -218,9 +192,6 @@ async fn session_pool(path: &str, setup: &str) -> PgPool {
         .expect("connect the session pool")
 }
 
-/// Sessions that search `hostile` ahead of `pg_catalog` and the limiter's
-/// schema, and hold temporary look-alikes of the limiter's tables, which the
-/// pinned path searches after the limiter's schema.
 async fn hostile_pool(path: &str) -> PgPool {
     let mut setup = String::new();
     for table in LIMITER_TABLES {
@@ -269,7 +240,6 @@ fn attempt_policy() -> AttemptPolicy {
     AttemptPolicy::new(
         PolicyId::new(unique("search_path.attempt")).unwrap(),
         ScopeId::new("identifier").unwrap(),
-        // A failure's delay outlasts the test, so a repeat admit is denied.
         period(60_000),
         period(120_000),
         period(600_000),
@@ -278,8 +248,6 @@ fn attempt_policy() -> AttemptPolicy {
     .unwrap()
 }
 
-/// Runs every limiter operation through `pool`, checking each decision and
-/// that the session's own `search_path` survives it.
 async fn exercise_every_operation(pool: &PgPool, schema: &PostgresSchema, path: &str) {
     PostgresLimiter::new(pool.clone(), schema.clone())
         .migrate()
@@ -332,8 +300,6 @@ async fn fixed_window_operations(pool: &PgPool, schema: &PostgresSchema) {
             .expect("denied check")
             .permits_request()
     );
-    // Move the stored window into the past, so the next check renews it,
-    // which takes the difference of its two timestamps.
     let admin = admin_pool(1).await;
     administer(
         &admin,
@@ -412,7 +378,6 @@ async fn attempt_operations(pool: &PgPool, schema: &PostgresSchema) {
             .expect("admit within the delay"),
         AttemptAdmission::Denied(_)
     ));
-    // The low-level seam's caller owns the transaction and pins its path.
     for (label, claimed) in [(&b"completed"[..], false), (&b"claimed"[..], true)] {
         let subject = hasher.hash_attempt_for(&policy, label);
         let AttemptAdmission::Admitted(receipt) = attempts.admit(subject).await.expect("admit")

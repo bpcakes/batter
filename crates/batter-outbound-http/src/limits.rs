@@ -1,5 +1,3 @@
-//! Validated transport limits.
-
 use std::time::Duration;
 
 /// The largest response body one exchange buffers.

@@ -23,8 +23,6 @@ struct Evidence {
     cleanup: Mutex<Vec<&'static str>>,
 }
 
-// Application fixture composes the same validated native constructors with
-// real local files. No second configuration validator or resource framework.
 fn start(
     pairs: &[(&str, &str)],
     directory: PathBuf,
@@ -64,13 +62,11 @@ fn start(
                             .map_err(|error| Box::new(error) as batter::BoxError)
                     });
                 }
-                // Simulate external removal: the second finalizer will really fail.
                 std::fs::remove_file(directory.join("second")).unwrap();
                 scope.stage("third.acquire").unwrap();
                 let _slot = scope.supervisor().reserve_cleanup("third").unwrap();
                 evidence.acquisitions.fetch_add(1, Ordering::SeqCst);
                 let missing = std::fs::File::open(directory.join("missing-secret-marker"));
-                // No finalizer or application task may be registered after failed acquisition.
                 let _file =
                     missing.map_err(|e| RedactedError::new("file", "acquisition failed", e))?;
                 evidence.spawns.fetch_add(1, Ordering::SeqCst);
@@ -103,7 +99,7 @@ async fn partial_startup_retains_real_failure_and_all_lifo_finalizer_outcomes() 
     let Err(StartupError::Failed(report)) = result else {
         panic!("expected startup report");
     };
-    assert_eq!(handle.status().readiness(), Readiness::Draining); // No running driver was transferred.
+    assert_eq!(handle.status().readiness(), Readiness::Draining);
     assert_eq!(evidence.acquisitions.load(Ordering::SeqCst), 3);
     assert_eq!(evidence.spawns.load(Ordering::SeqCst), 0);
     assert_eq!(*evidence.cleanup.lock().unwrap(), ["second", "first"]);
@@ -114,7 +110,7 @@ async fn partial_startup_retains_real_failure_and_all_lifo_finalizer_outcomes() 
     assert_eq!(cause.cause().kind(), io::ErrorKind::NotFound);
     assert!(cause.source().unwrap().is::<io::Error>());
     assert_eq!(report.stage, "third.acquire");
-    assert_eq!(report.cleanup.records.len(), 2); // Failed third acquisition never registered.
+    assert_eq!(report.cleanup.records.len(), 2);
     assert_eq!(report.cleanup.records[0].name, "second");
     assert_eq!(report.cleanup.records[0].outcome, CleanupOutcome::Failed);
     assert_eq!(

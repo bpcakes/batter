@@ -11,12 +11,7 @@ use axum::{
     routing::get,
 };
 use batter_axum::{
-    RequestInterruptionResponder,
-    RequestPolicy,
-    // This adapter's protected assembly is the one production composition that
-    // deliberately orders Batter's HTTP middleware itself: authenticated quota
-    // checking has to sit between admission and body extraction, which
-    // `HttpBoundary` does not express. See ADR-012 and the crate guide.
+    RequestInterruptionResponder, RequestPolicy,
     low_level::{RouterClient, operational_http_with_quota, request_admission},
     quota_observation::QuotaRecorder,
 };
@@ -32,10 +27,9 @@ use std::{
     sync::Arc,
 };
 
-mod test_client;
-// Compile-fail doctests that a selector cannot replace a deriver's fields.
 #[cfg(doctest)]
 mod derivation_contract;
+mod test_client;
 
 pub use test_client::TestClient;
 

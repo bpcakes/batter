@@ -260,7 +260,6 @@ fn application_policy(handle: ShutdownHandle) -> RequestPolicy {
         response_budget(Duration::from_secs(1)),
     )
     .with_failure_renderer(|failure, parts| {
-        // This is an application-provided extension, not a client header.
         let request_id = parts.extensions.get::<TrustedRequestId>().unwrap().0;
         (
             failure.status(),
@@ -323,7 +322,6 @@ async fn timeout_renderer_keeps_original_trusted_metadata_after_handler_takes_th
         .route(
             "/work",
             get(|mut request: Request<Body>| async move {
-                // The renderer must retain the original snapshot independently.
                 request.extensions_mut().remove::<TrustedRequestId>();
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 "late"

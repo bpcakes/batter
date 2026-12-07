@@ -1,20 +1,3 @@
-//! Private one-statement wire driver for [`super::PgDecisionRead`].
-//!
-//! `PgDecisionRead` extracts the query's owned SQL text and `PgArguments`
-//! before acquiring a connection, then runs the bound statement directly on
-//! `&mut PgConnection` without exposing or implementing [`sqlx::Executor`].
-//! Because `Bound::take_arguments` always supplies `Some(PgArguments)`, SQLx
-//! always uses the extended protocol (`Parse`, `Bind`, `Execute`), never its
-//! multi-command simple query protocol.
-//!
-//! Every response is drained through `CommandComplete` and `ReadyForQuery`
-//! before any row decoder runs:
-//! - a text with no command yields `EmptyQueryResponse` without `CommandComplete`
-//!   and fails closed with [`WireFailure::NoCommand`];
-//! - `fetch_single` tracks cardinality explicitly (`Zero`, `One`, `Multiple`)
-//!   and fails closed with [`WireFailure::MultipleRows`] when a completed
-//!   command yields more than one row.
-
 use super::{
     PgDecisionDecode, PgDecisionExecute,
     checked::{ExecuteRows, validate_void_row},
@@ -126,8 +109,6 @@ impl<'c> Prepared<'c> {
         .await
     }
 
-    /// Drain the driver stream through `CommandComplete` and `ReadyForQuery`
-    /// before releasing accumulated output to any caller row decoder.
     async fn collect<T>(
         self,
         sql: SqlStr,
@@ -156,7 +137,6 @@ impl fmt::Debug for Prepared<'_> {
     }
 }
 
-/// Owned SQL text and OID-bound parameters handed once to `PgConnection`.
 struct Bound {
     sql: SqlStr,
     supply: Supply,
@@ -181,7 +161,6 @@ impl SqlxExecute<'static, Postgres> for Bound {
         self.sql
     }
 
-    // Always describe on the decision connection itself.
     fn statement(&self) -> Option<&PgStatement> {
         None
     }

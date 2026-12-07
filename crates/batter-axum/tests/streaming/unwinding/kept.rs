@@ -1,12 +1,7 @@
-//! What a source yielded that its poll has yet to return, trailers or a
-//! stream error, when the source's own destruction unwinds as the body ends:
-//! it is destroyed where the source was, and the holder is told.
-
 use super::*;
 
 const UNRETURNED_DESTROYED: &str = "unreturned answer destroyed";
 
-/// The bytes of a trailer value, which mark their destruction.
 struct TrailerValue;
 
 impl AsRef<[u8]> for TrailerValue {
@@ -21,7 +16,6 @@ impl Drop for TrailerValue {
     }
 }
 
-/// A stream error, which marks its destruction.
 #[derive(Debug)]
 struct MarkedError;
 
@@ -39,12 +33,9 @@ impl Drop for MarkedError {
     }
 }
 
-/// At once, the last thing a source yields: trailers whose value is backed
-/// by [`TrailerValue`], or a [`MarkedError`].
 struct EndsAtOnce {
     with_trailers: bool,
     _destroyed: Marker,
-    /// Dropped after the marker: the source's destruction panics.
     _panics: PanicsWhenDestroyed,
 }
 
@@ -67,10 +58,6 @@ impl HttpBody for EndsAtOnce {
     }
 }
 
-/// The ending can also unwind in the source's own destructor, with nothing
-/// wrong with the subscriber. What the poll then never returns is destroyed
-/// where the source was: under the hand-over dispatcher and still inside the
-/// request span.
 #[test]
 fn an_answer_a_panicking_source_destructor_kept_back_is_destroyed_inside_the_request_span() {
     for with_trailers in [true, false] {
@@ -99,7 +86,6 @@ fn an_answer_a_panicking_source_destructor_kept_back_is_destroyed_inside_the_req
                 Poll::Ready(catch_unwind(AssertUnwindSafe(|| body.poll_frame(cx))).is_err())
             })
             .await;
-            // The response is still held.
             let at_end = response.body().is_end_stream();
             let mut poll = async || {
                 poll_fn(|cx| Pin::new(response.body_mut()).poll_frame(cx))
@@ -124,8 +110,6 @@ fn an_answer_a_panicking_source_destructor_kept_back_is_destroyed_inside_the_req
             .find(|line| line.contains(UNRETURNED_DESTROYED))
             .unwrap_or_else(|| panic!("trailers: {with_trailers}: {text}"));
         assert!(kept_back.contains("batter.http{"), "{text}");
-        // The poll that unwound returned nothing, so the body is not at a
-        // clean end: the next poll says so once, and only then is it over.
         assert!(!at_end, "trailers: {with_trailers}");
         assert_eq!(
             later,
@@ -133,14 +117,12 @@ fn an_answer_a_panicking_source_destructor_kept_back_is_destroyed_inside_the_req
             "trailers: {with_trailers}"
         );
         assert_eq!(exhausted, (true, Some(0)), "trailers: {with_trailers}");
-        // The ending had emitted its one event before the destructor ran.
         let outcome = if with_trailers { "completed" } else { "failed" };
         let level = if with_trailers { "INFO" } else { "WARN" };
         assert_finished(&capture, level, outcome);
     }
 }
 
-/// The bytes of a trailer value whose destruction always panics.
 struct TrailerValuePanics;
 
 impl AsRef<[u8]> for TrailerValuePanics {
@@ -155,10 +137,7 @@ impl Drop for TrailerValuePanics {
     }
 }
 
-/// Trailers at once, backed by [`TrailerValuePanics`], from a source whose
-/// own destruction panics too.
 struct BothPanic {
-    /// How long the poll that yields the trailers blocks first.
     blocks: std::time::Duration,
     _destroyed: Marker,
     _panics: PanicsWhenDestroyed,
@@ -183,11 +162,6 @@ impl HttpBody for BothPanic {
     }
 }
 
-/// The source and what it yielded are both the application's, and both
-/// destructors may panic in the same ending. The second one runs with the
-/// first unwind caught, so it replaces that panic: the holder catches an
-/// unwind as before, where a destructor panicking inside the first unwind
-/// would have aborted the process.
 #[test]
 fn a_kept_answer_whose_destructor_panics_after_the_sources_does_not_abort() {
     let capture = Capture::new();
@@ -231,11 +205,6 @@ fn a_kept_answer_whose_destructor_panics_after_the_sources_does_not_abort() {
     assert!(text.contains(DESTROYED), "{text}");
 }
 
-/// The same when the trailers arrive too late: the poll that yields them
-/// outlasts the idle bound, so the library rejects them and destroys them
-/// itself, with the source. They are destroyed apart from it, each with an
-/// unwind from the other caught. On real time, because a paused clock
-/// cannot move during a synchronous call.
 #[test]
 fn a_rejected_answer_whose_destructor_panics_after_the_sources_does_not_abort() {
     let capture = Capture::new();
@@ -286,7 +255,6 @@ fn a_rejected_answer_whose_destructor_panics_after_the_sources_does_not_abort() 
 
 const PAYLOAD_DESTROYED: &str = "superseded panic payload destroyed";
 
-/// A panic payload that marks its destruction.
 struct MarkedPayload;
 
 impl Drop for MarkedPayload {
@@ -295,7 +263,6 @@ impl Drop for MarkedPayload {
     }
 }
 
-/// Panics with a [`MarkedPayload`] when destroyed.
 struct PanicsWithAPayload;
 
 impl Drop for PanicsWithAPayload {
@@ -306,8 +273,6 @@ impl Drop for PanicsWithAPayload {
     }
 }
 
-/// Trailers at once, backed by [`TrailerValuePanics`], from a source whose
-/// own destruction panics with a [`MarkedPayload`].
 struct BothPanicWithPayloads {
     _panics: PanicsWithAPayload,
 }
@@ -328,10 +293,6 @@ impl HttpBody for BothPanicWithPayloads {
     }
 }
 
-/// When a second destructor's panic replaces the first, the first panic's
-/// payload is the application's as well. It is destroyed where the values
-/// were: under the dispatcher the body was handed over under, not under the
-/// request's.
 #[test]
 fn a_superseded_panic_payload_is_destroyed_under_the_hand_over_dispatcher() {
     let requests = Capture::new();
@@ -385,8 +346,6 @@ impl Drop for LeakedReplacement {
     }
 }
 
-/// A pending source whose destructor always panics, even during an active
-/// unwind, with a payload that records which dispatcher destroys it.
 struct PendingSourcePanicsOnDrop {
     panicking_payload: bool,
     _destroyed: Marker,
@@ -414,11 +373,6 @@ impl HttpBody for PendingSourcePanicsOnDrop {
     }
 }
 
-/// A handler that panics after hand-over while holding a response whose source
-/// destructor also panics preserves the original handler unwind instead of
-/// aborting, and disposes of the secondary panic payload under the hand-over
-/// dispatcher inside the request span—even if that payload's own destructor
-/// panics too.
 #[test]
 fn a_handler_unwind_disposes_a_panicking_sources_payload_under_the_hand_over_dispatcher() {
     for panicking_payload in [false, true] {

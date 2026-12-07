@@ -1,12 +1,3 @@
-//! Version-neutral RFC 9651 Structured Field encoding shared by every draft
-//! module.
-//!
-//! Each draft module spells its own field names and parameter keys; this
-//! module owns everything those spellings have in common: the policy-name
-//! String item, the Integer range, the whole-second policy window, and the one
-//! error type. Every draft therefore rejects a field they share with the same
-//! error.
-
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
@@ -32,21 +23,11 @@ pub const MAX_POLICY_NAME_LENGTH: usize = 128;
 /// draft module returns this one type.
 pub type HeaderField = (HeaderName, HeaderValue);
 
-/// One Structured Field list member: a policy-name String item followed by
-/// the Integer parameters a draft module appends in its own order.
-///
-/// Only [`Member::policy`] creates a member, so every parameter follows a
-/// validated name and every member a draft module emits shares that
-/// validation.
 pub(crate) struct Member {
     encoded: String,
 }
 
 impl Member {
-    /// Starts a member with the public policy name as a Structured Field
-    /// String, escaping `"` and `\`.
-    ///
-    /// Both drafts accept a String identifier, so this never emits a Token.
     pub(crate) fn policy(name: &str) -> Result<Self, EncodingError> {
         if name.is_empty() {
             return Err(EncodingError::EmptyPolicyName);
@@ -73,9 +54,6 @@ impl Member {
         Ok(Self { encoded })
     }
 
-    /// Appends `;key=value` after checking the Structured Field Integer range.
-    ///
-    /// `key` is a draft module's literal lowercase parameter key.
     pub(crate) fn integer(mut self, key: &'static str, value: u64) -> Result<Self, EncodingError> {
         if value > MAX_STRUCTURED_FIELD_INTEGER {
             return Err(EncodingError::StructuredFieldIntegerTooLarge {
@@ -86,16 +64,10 @@ impl Member {
         self.encoded.push(';');
         self.encoded.push_str(key);
         self.encoded.push('=');
-        // Writing into a String cannot fail.
         let _ = write!(self.encoded, "{value}");
         Ok(self)
     }
 
-    /// Pairs the encoded member with its field name.
-    ///
-    /// Every byte is either visible ASCII validated by [`Member::policy`] or a
-    /// literal from the Structured Field grammar, all of which `HeaderValue`
-    /// accepts, so this conversion cannot fail.
     pub(crate) fn into_field(self, name: HeaderName) -> HeaderField {
         let value = HeaderValue::try_from(self.encoded)
             .expect("validated policy names and Structured Field literals are visible ASCII");
@@ -103,10 +75,6 @@ impl Member {
     }
 }
 
-/// Encodes one `RateLimit-Policy` member, which both drafts spell
-/// `"name";q=N;w=S`: the name is validated first, then the quota, then the
-/// period's whole seconds, so the same invalid input fails the same way in
-/// either revision.
 pub(crate) fn quota_policy<P: RateLimitPolicy + ?Sized>(
     name: &str,
     policy: &P,
@@ -117,11 +85,6 @@ pub(crate) fn quota_policy<P: RateLimitPolicy + ?Sized>(
         .into_field(HeaderName::from_static("ratelimit-policy")))
 }
 
-/// The exact whole seconds of a policy's quota period.
-///
-/// Both drafts define the `RateLimit-Policy` window as a non-zero Integer
-/// number of seconds without sub-second precision. A [`QuotaPeriod`] is
-/// already nonzero, so the one remaining rule is an exact whole second.
 pub(crate) fn policy_window(period: QuotaPeriod) -> Result<u64, EncodingError> {
     if period.millis().is_multiple_of(1_000) {
         Ok(period.millis() / 1_000)

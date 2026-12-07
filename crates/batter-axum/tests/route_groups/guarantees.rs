@@ -1,5 +1,3 @@
-//! Existing boundary guarantees hold across route groups.
-
 use super::{
     capture::Capture,
     support::{

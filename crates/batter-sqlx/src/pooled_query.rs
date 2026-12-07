@@ -108,8 +108,6 @@ where
         query: Q,
         call: C,
     ) -> Result<C::Output, E> {
-        // Only Send library values enter the erased operation. The consumer's
-        // mapper runs after it completes, so its bounds are unchanged.
         let operation: SendFuture<'_, _> = Box::pin(pooled(
             self.pool,
             &self.context,
@@ -158,8 +156,6 @@ async fn pooled<Q: PgNativeQuery, C: NativeCall<Q>>(
     .await
 }
 
-// Selects the native helper without an async closure: the erased operation must
-// prove `Send`, which cannot be expressed for the future of an `AsyncFnOnce`.
 trait NativeCall<Q: PgNativeQuery>: Send {
     type Output: Send;
     fn call<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Self::Output>

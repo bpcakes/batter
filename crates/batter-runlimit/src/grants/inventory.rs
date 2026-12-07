@@ -1,11 +1,3 @@
-//! The supported operation-to-object inventory for this native source version.
-//!
-//! Each entry names the exact relation, the relation-level privileges PostgreSQL
-//! cannot express per column, and the column lists the native statements of this
-//! version read, insert and update. Entries are sorted by relation and column so
-//! a review diff stays readable, and a native query or migration change is
-//! expected to change this file.
-
 use batter_sqlx::verification::ObjectPrivilege;
 
 /// One independently selectable native Runlimit storage operation.

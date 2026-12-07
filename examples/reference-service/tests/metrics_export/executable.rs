@@ -1,5 +1,3 @@
-//! The production executable with export enabled keeps its exit contract.
-
 use crate::{
     PRIVATE,
     children::refused_address,
@@ -58,7 +56,6 @@ fn production_executable_exports_startup_cleanup_without_changing_its_exit() {
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    // Diagnostics are retained, never printed; the service failure line is unchanged.
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         "Error: reference service failed\n"

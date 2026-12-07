@@ -21,7 +21,6 @@ use batter_core::telemetry::metrics::catalog;
 
 #[tokio::test]
 async fn every_terminal_classification_returns_its_owned_value_and_records_once() {
-    // No Clone or Debug bound is needed for returned values.
     struct Payload(String);
     for (resolved, expected) in [
         (
@@ -188,7 +187,6 @@ async fn work_and_resolver_panics_propagate_and_do_not_publish_a_resolved_value(
         let capture = Capture::new();
         let child = std::sync::Arc::new(std::sync::Mutex::new(None));
         let saved = child.clone();
-        // The task panics in both phases, so an assertion inside it proves nothing.
         let resolver_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let resolving = resolver_ran.clone();
         let task = tokio::spawn(

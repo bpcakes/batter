@@ -4,15 +4,10 @@ use batter_axum::{
     low_level::{operational_http, request_admission},
 };
 
-/// The low-level layer compositions the observation tests exercise.
 #[derive(Clone, Copy, Debug)]
 pub enum Boundary {
-    /// Observation and generated correlation, without admission.
     Operational,
-    /// Admission alone, which observes nothing.
     Admission,
-    /// Admission inside observation and correlation, the order `HttpBoundary`
-    /// installs.
     Split,
 }
 

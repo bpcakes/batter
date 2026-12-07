@@ -55,7 +55,6 @@ async fn startup_requires_version_login_and_complete_parameters() {
     assert_eq!(transcript.end, End::BoundaryEof);
 }
 
-/// Accept the greeting bytes (or none), then fail the next write.
 struct BreakAfter(usize);
 
 impl AsyncWrite for BreakAfter {

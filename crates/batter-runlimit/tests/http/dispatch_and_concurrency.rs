@@ -86,7 +86,6 @@ async fn concurrent_requests_have_independent_admission_observations() {
     finish(running).await;
 }
 
-/// A layer that counts how often Axum builds the route it wraps.
 #[derive(Clone)]
 struct CountBuilds(Arc<AtomicUsize>);
 
@@ -103,8 +102,6 @@ impl<S> tower::Layer<S> for CountBuilds {
 async fn in_process_client_builds_application_layers_once_across_requests() {
     let running = running().await;
     let builds = Arc::new(AtomicUsize::new(0));
-    // A layer over a handler route is applied lazily, when Axum prepares the
-    // router. Served registration prepares it once; the test transport must too.
     let client = prepare(
         Quota::new(memory()),
         vec![policy("owner", 3)],

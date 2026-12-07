@@ -1,15 +1,3 @@
-//! Online index builds for bundled migrations whose ordinary `CREATE INDEX`
-//! statements would block queue writes on populated tables.
-//!
-//! The canonical migration SQL stays byte-identical and keeps its SQLx
-//! checksum. [`run_migrations_with_filtered_history`] records each declared
-//! migration under that checksum but executes only the residual statements in
-//! the migration transaction, then builds every declared index with
-//! `CREATE INDEX CONCURRENTLY` outside a transaction. A build that fails, or a
-//! process that dies between the recorded migration and the build, leaves a
-//! missing or `INVALID` index; the next protected startup drops and rebuilds
-//! it, and read-only verification reports it instead.
-
 use std::collections::HashSet;
 
 use sqlx::migrate::{Migrate, Migration};
@@ -34,32 +22,24 @@ pub(super) use lock::MigrationLock;
 pub use report::{OnlineIndexPreparation, OnlineIndexProblem};
 use session::ProfileTimeouts;
 
-/// One bundled index whose ordinary build blocks writes on a populated table.
 #[derive(Clone, Copy)]
 struct OnlineIndex {
     migration_version: i64,
     table: &'static str,
     name: &'static str,
-    /// The statement exactly as the canonical migration spells it, including
-    /// the terminating semicolon. Removing it leaves the residual migration.
     canonical_statement: &'static str,
-    /// The `pg_get_indexdef` rendering after `USING`, without schema
-    /// qualification, as PostgreSQL 18 renders the canonical build.
     expected_definition: &'static str,
-    /// The same canonical body with `quote_all_identifiers` enabled.
     expected_quoted_definition: &'static str,
 }
 
 impl OnlineIndex {
-    /// Whether the canonical statement keeps an existing index, so an external
-    /// migrator applying the canonical SQL adopts a prebuilt one.
     fn adoptable_by_canonical_sql(&self) -> bool {
         self.canonical_statement
             .starts_with("CREATE INDEX IF NOT EXISTS ")
     }
 
-    /// The canonical statement as a concurrent build. It never uses
-    /// `IF NOT EXISTS`, which would keep an `INVALID` leftover.
+    // The canonical statement as a concurrent build. It never uses
+    // `IF NOT EXISTS`, which would keep an `INVALID` leftover.
     fn concurrent_statement(&self) -> String {
         let body = self
             .canonical_statement
@@ -136,8 +116,6 @@ enum IndexState {
     Missing,
     Invalid(i64),
     Building,
-    /// A relation with the declared name that is not an index on the declared
-    /// table: another kind of relation, or an index elsewhere.
     Foreign,
     Valid(String),
 }
@@ -189,8 +167,6 @@ fn check_valid(
     }
 }
 
-/// The relation holding a declared index name, whatever its kind. The index
-/// columns are `NULL` for a relation that is not an index.
 #[derive(sqlx::FromRow)]
 struct DeclaredNameRow {
     oid: i64,
@@ -306,8 +282,6 @@ async fn table_exists(
         .await
 }
 
-/// Remove an inspected `INVALID` leftover under protected metadata locks,
-/// then build the declared index concurrently and check the result.
 async fn build_concurrently(
     conn: &mut PgConnection,
     database: &RunledgerDatabase,
@@ -333,10 +307,6 @@ async fn build_concurrently(
     }
 }
 
-/// Leave the declared index valid with the bundled definition. Runs outside
-/// any transaction so `CONCURRENTLY` is permitted, and with the profile's
-/// timeouts lifted only for the build so it can wait for in-flight
-/// transactions while the rest of the startup keeps the profile's bounds.
 async fn ensure_index_built(
     conn: &mut PgConnection,
     database: &RunledgerDatabase,
@@ -407,8 +377,6 @@ fn residual_sql(
     Ok(residual)
 }
 
-/// Record one pending migration under its canonical checksum while building
-/// its declared indexes concurrently after the residual statements commit.
 async fn apply_online(
     conn: &mut PgConnection,
     database: &RunledgerDatabase,
@@ -422,8 +390,6 @@ async fn apply_online(
         conn.apply("_sqlx_migrations", migration).await?;
         return Ok(());
     }
-    // Refuse a foreign relation under a declared name before recording
-    // anything; the migration would otherwise be recorded and its build fail.
     for index in &declared {
         match index_state(conn, database, index).await? {
             IndexState::Valid(definition) => {
@@ -453,9 +419,6 @@ async fn apply_online(
     Ok(())
 }
 
-/// Apply pending bundled migrations through Runledger's filtered history,
-/// building declared indexes online, then leave every declared index of an
-/// applied migration valid. The caller holds the migration lock.
 pub(super) async fn run_migrations_with_filtered_history(
     conn: &mut PgConnection,
     database: &RunledgerDatabase,
@@ -483,16 +446,12 @@ pub(super) async fn run_migrations_with_filtered_history(
         }
     }
 
-    // Every declared migration is applied now; repair an index lost between a
-    // recorded migration and its concurrent build.
     for index in &ONLINE_INDEXES {
         ensure_index_built(conn, database, index, IndexHistory::Recorded).await?;
     }
     Ok(())
 }
 
-/// Read-only check that every declared index of an applied migration is valid
-/// with the bundled definition.
 pub(super) async fn verify_applied_indexes(
     conn: &mut impl PgQueryExecutor,
     database: &RunledgerDatabase,
@@ -519,8 +478,6 @@ pub(super) async fn verify_applied_indexes(
     Ok(())
 }
 
-/// Both migration entry points reject conflicting, dirty or incompatible newer
-/// history before any index work, including a fence without SQLx history.
 async fn checked_history(
     conn: &mut PgConnection,
     database: &RunledgerDatabase,
@@ -591,9 +548,6 @@ async fn prepare_adoptable_indexes(
             }
             continue;
         }
-        // The index can only be built on the schema its migration expects:
-        // every earlier bundled migration must already be applied, which also
-        // covers a table the baseline has not created yet.
         let earlier_pending = expected
             .keys()
             .any(|version| *version < index.migration_version && !applied.contains(version));
@@ -603,7 +557,6 @@ async fn prepare_adoptable_indexes(
         }
         eligible.push(index);
     }
-    // Refuse occupied non-adoptable names before doing any preparation work.
     for index in eligible {
         match ensure_index_built(conn, database, index, IndexHistory::Pending).await? {
             BuildOutcome::Built => report.built.push(index.name),

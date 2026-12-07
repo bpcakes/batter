@@ -56,8 +56,6 @@ async fn round_of_work(
         )
         .await;
         if choices.next() & 1 == 0 {
-            // A receipt has no work/capacity ownership. The ledger and report
-            // must still include this task even when no result waiter survives.
             drop(receipt);
         } else {
             receipts.push(receipt);
@@ -84,8 +82,6 @@ async fn round_of_work(
     for receipt in receipts {
         receipt.wait().await.unwrap();
     }
-    // End-of-factory accounting is not a JoinHandle. Later root retries may
-    // still see Full until the wrapper releases its actual permit.
     while ledger.finished() != (round + 1) * 8 {
         tokio::task::yield_now().await;
     }

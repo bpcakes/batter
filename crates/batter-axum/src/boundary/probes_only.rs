@@ -1,5 +1,3 @@
-//! Library-owned probes-only HTTP composition with no guarded route groups.
-
 use super::{AssembledHttp, ProbePath, ProbeRegistrationError, probe::Probes};
 use crate::{
     ReadinessDecision, ReadinessPolicy, browser::PrivateResponsePolicy, low_level::operational_http,
@@ -21,7 +19,7 @@ use axum::{http::request::Parts, middleware, response::Response};
 /// empty probes-only boundary is unrepresentable and [`Self::assemble`] is
 /// synchronous and infallible. The assembled router has one fixed shape: server
 /// correlation and the single HTTP observer are outermost, followed by the
-/// optional [`PrivateResponsePolicy`] around every response the server emits
+/// optional [`PrivateResponsePolicy`] around every response the router returns
 /// (probe answers, `405` method rejections and `404` unmatched paths), with no
 /// admission gate anywhere. Unmatched paths answer `404` in every lifecycle
 /// phase rather than `503` while starting or draining. Assembly returns the
@@ -37,6 +35,37 @@ use axum::{http::request::Parts, middleware, response::Response};
 /// [`Self::rendered_readiness`] / [`Self::with_rendered_readiness`].
 ///
 /// # Worker health server recipe
+///
+/// Take the lifecycle status from the worker's supervisor before moving it into
+/// protected startup. The readiness probe then observes that supervisor's
+/// startup approval and drain.
+///
+/// ```no_run
+/// use batter_axum::{ProbeBoundary, ProbePath, ReadinessPolicy};
+/// use batter_core::startup::{ApplicationError, Startup};
+/// # async fn worker(
+/// #     supervisor: batter_core::lifecycle::Supervisor,
+/// #     context: batter_core::operation::OperationContext,
+/// #     cleanup: batter_core::cleanup::CleanupBudget,
+/// #     address: std::net::SocketAddr,
+/// # ) -> Result<(), batter_core::BoxError> {
+/// let readiness = ReadinessPolicy::lifecycle_only(supervisor.handle().status());
+/// let starting = Startup::protected(supervisor, context, cleanup, async move |scope| {
+///     let listener = tokio::net::TcpListener::bind(address).await?;
+///     ProbeBoundary::readiness(ProbePath::new("/health/ready")?, readiness)
+///         .assemble()
+///         .register_in(scope, "health-http", listener)?;
+///     Ok::<(), ApplicationError>(())
+/// })
+/// .start();
+/// let running = starting.finish().await?;
+/// running.wait_checked().await?;
+/// # Ok(()) }
+/// ```
+///
+/// The in-process test below uses a standalone shutdown handle so the test
+/// controls approval and drain. Readiness and the capabilities report both
+/// observe that handle's lifecycle.
 ///
 /// ```
 /// use axum::{
@@ -98,7 +127,6 @@ use axum::{http::request::Parts, middleware, response::Response};
 ///     })?
 ///     .with_response_policy(PrivateResponsePolicy::NoReferrer)
 ///     .assemble();
-/// // Inside protected startup: assembled.register_in(scope, "health-http", listener)?;
 /// let client = assembled.in_process();
 ///
 /// // While Starting: readiness is 503, capabilities is 200, unmatched is 404,
@@ -244,15 +272,21 @@ impl ProbeBoundary {
         }
     }
 
-    /// Give every response this server emits the selected private-response
-    /// policy: probe answers, `405` method rejections and `404` unmatched paths.
+    /// Give every response the assembled router returns the selected
+    /// private-response policy: probe answers, `405` method rejections and
+    /// `404` unmatched paths.
     ///
     /// Unlike [`HttpBoundary::with_probe_response_policy`](super::HttpBoundary::with_probe_response_policy),
     /// which covers probes only because route groups and fallbacks keep their
     /// own policies, a probes-only boundary has no guarded routes, so this
-    /// selection covers the entire surface without duplicating the policy in a
-    /// fallback renderer. A renderer may still apply the same policy itself;
+    /// selection covers every routed request without duplicating the policy in
+    /// a fallback renderer. A renderer may still apply the same policy itself;
     /// values are set, not appended, so headers stay single-valued.
+    ///
+    /// The guarantee ends at the router. A connection error the HTTP server
+    /// answers before any request reaches it, such as Hyper's HTTP/1 `400`
+    /// for a malformed request or `431` for oversized headers, carries neither
+    /// these headers nor a generated request ID, and emits no completion event.
     ///
     /// The selection is opt-in: without it, responses carry no private-response
     /// headers unless a renderer sets them. Selecting twice keeps the last
@@ -264,7 +298,7 @@ impl ProbeBoundary {
 
     /// Add an empty-body liveness probe at a distinct validated literal path.
     pub fn with_liveness(mut self, path: ProbePath) -> Result<Self, ProbeRegistrationError> {
-        self.probes.add_liveness(path)?;
+        self.probes = self.probes.add_liveness(path)?;
         Ok(self)
     }
 
@@ -282,7 +316,7 @@ impl ProbeBoundary {
     where
         F: Fn(&Parts) -> Response + Send + Sync + 'static,
     {
-        self.probes.add_rendered_liveness(path, render)?;
+        self.probes = self.probes.add_rendered_liveness(path, render)?;
         Ok(self)
     }
 
@@ -292,7 +326,7 @@ impl ProbeBoundary {
         path: ProbePath,
         policy: ReadinessPolicy<E>,
     ) -> Result<Self, ProbeRegistrationError> {
-        self.probes.add_readiness(path, policy)?;
+        self.probes = self.probes.add_readiness(path, policy)?;
         Ok(self)
     }
 
@@ -311,7 +345,7 @@ impl ProbeBoundary {
         E: Send + Sync + 'static,
         F: Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static,
     {
-        self.probes.add_rendered_readiness(path, policy, render)?;
+        self.probes = self.probes.add_rendered_readiness(path, policy, render)?;
         Ok(self)
     }
 

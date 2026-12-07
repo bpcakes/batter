@@ -1,10 +1,3 @@
-//! Bounded, library-owned recoverable-failure evidence.
-//!
-//! The history lives behind an [`Arc`] that the supervisor retains at
-//! registration, independently of the runner. Earlier evidence therefore
-//! survives a later panic, abort or lost waiter, and the completion report
-//! includes it without a second application join or observer polling.
-
 #[cfg(test)]
 mod tests;
 
@@ -206,7 +199,6 @@ impl fmt::Debug for PeriodicReader {
     }
 }
 
-/// The supervisor's independent retention of one component's history.
 pub(crate) struct RetainedHistory {
     name: &'static str,
     history: Arc<History>,
@@ -217,17 +209,8 @@ impl RetainedHistory {
         Self { name, history }
     }
 
-    /// Freeze the evidence for the completion report, reconciling the runner's
-    /// own marker with the coordinator's join evidence.
-    ///
-    /// A runner that never published leaves `completion` at `Pending`. So does
-    /// one the coordinator could not join: a published marker is the loop's
-    /// claim about itself, and a runner whose task was never observed cannot
-    /// support a termination claim even when it wrote one first.
-    ///
-    /// `unjoined` must name only registered components. Finite task labels are
-    /// a separate vocabulary that may repeat and may match a component name, so
-    /// the combined diagnostic list would misattribute a lost finite task.
+    // `unjoined` must list only registered components: finite task labels are a
+    // separate vocabulary that can collide with component names.
     pub(crate) fn into_record(self, unjoined: &[&'static str]) -> PeriodicRecord {
         let mut summary = self.history.snapshot();
         if unjoined.contains(&self.name) {
@@ -242,7 +225,6 @@ impl RetainedHistory {
 
 pub(super) type Cause = Arc<dyn Error + Send + Sync>;
 
-/// The one writer of a component's bounded evidence.
 pub(super) struct History {
     state: Mutex<PeriodicSummary>,
 }
@@ -269,8 +251,6 @@ impl History {
         self.lock().clone()
     }
 
-    /// Whether the publication lock is held right now. Failure-path tests use
-    /// this to prove that a displaced application error is destroyed outside it.
     #[cfg(test)]
     fn is_publishing(&self) -> bool {
         self.state.try_lock().is_err()
@@ -308,19 +288,12 @@ impl History {
         self.lock().completion = completion;
     }
 
-    /// Retain the concrete terminal cause before the runner's application
-    /// captures are destroyed. Only the loop's own ending writes this slot, so
-    /// no displaced value can be destroyed under the publication lock.
     pub(super) fn terminal(&self, invocation: u64, error: Cause) {
         self.lock().terminal_failure = Some(PeriodicFailureSample { invocation, error });
     }
 
-    /// Retain one recoverable failure in the bounded sample slots.
-    ///
-    /// A displaced cause is moved out of the guarded state and destroyed only
-    /// after the publication lock is released, so an application destructor can
-    /// never run under it. The caller already polls and destroys this future
-    /// inside the component's protected tracing dispatch.
+    // Move any displaced cause out and drop it after releasing the publication
+    // lock so an application destructor never runs under the lock.
     pub(super) fn recoverable(&self, invocation: u64, error: Cause) {
         let displaced = {
             let mut guard = self.lock();

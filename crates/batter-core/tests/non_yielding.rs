@@ -147,7 +147,6 @@ fn watchdog_rejects_child_panic_even_when_expected_stall_milestones_exist() {
     assert!(failure.contains("deliberate request failure"), "{failure}");
 }
 
-// Launch is a private stdin protocol tied to this process's actual PID.
 #[test]
 fn child_fixture() {
     if let Some(scenario) = launch::scenario() {

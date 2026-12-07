@@ -11,12 +11,7 @@ use runlimit_core::{
 };
 use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
 
-// Native checks can own pool acquisition and transactions (PostgreSQL); erase
-// them once so their state and type depth never enter the consumer's future.
 type NativeCheck<'a, E> = Pin<Box<dyn Future<Output = Result<BatchDecision, E>> + Send + 'a>>;
-// Admitted work often nests further adapters (atomic runners, queries). Erasing
-// it once ends the caller's layout and `Send` proof at this boundary; the work
-// future's own `Send` proof is checked separately where it is created.
 type AdmittedWork<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 /// A narrow bridge; native policy, storage, and error types stay upstream.
@@ -266,7 +261,6 @@ where
         .await
     }
 
-    /// Internal HTTP integration seam; callers do not coordinate an external recorder.
     pub(crate) async fn run_recorded<T, E, F, Fut>(
         &self,
         context: &OperationContext,
@@ -319,8 +313,6 @@ where
                 };
                 RunResult::Admitted {
                     admission,
-                    // A new child of the same parent: no reset of the total deadline.
-                    // Preflight prevents factory invocation if admission cancelled the parent.
                     work: context.run("quota.work", work).await,
                 }
             }

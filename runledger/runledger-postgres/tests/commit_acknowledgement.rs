@@ -126,8 +126,6 @@ async fn proxy_one_connection(listener: TcpListener, target: (String, u16)) -> i
             if commit_forwarded.load(Ordering::Acquire) {
                 commit_response.extend_from_slice(&buffer[..read]);
                 if contains_protocol_frame(&commit_response, BACKEND_COMMIT_COMPLETE) {
-                    // PostgreSQL has completed COMMIT, but SQLx sees EOF instead
-                    // of CommandComplete/ReadyForQuery.
                     client_writer.shutdown().await?;
                     return Ok(true);
                 }

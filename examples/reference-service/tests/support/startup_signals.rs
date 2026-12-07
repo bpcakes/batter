@@ -10,7 +10,6 @@ use tokio::net::{TcpListener, TcpStream};
 const PRIVATE: &str = "fixture-token";
 const SIGNAL_ACKNOWLEDGEMENT_BOUND: Duration = Duration::from_secs(2);
 
-/// Actual `runtime::run` blocked on schema SQL behind an independently observed lock.
 pub async fn schema(pool: PgPool, signal: Signal) -> ProbeResult {
     initialize_schema(&pool).await?;
     let endpoint = startup_process::endpoint(&pool);
@@ -26,8 +25,6 @@ pub async fn schema(pool: PgPool, signal: Signal) -> ProbeResult {
         .await
         .is_err()
     {
-        // Release the lock after explicitly terminating and reaping the child;
-        // its retained stream diagnostics are structurally redacted.
         let diagnostics = child.abort_diagnostics(&[&endpoint, PRIVATE]);
         blocker.rollback().await?;
         return Err(format!("child did not reach blocked postgres.schema: {diagnostics}").into());
@@ -78,12 +75,9 @@ pub async fn schema(pool: PgPool, signal: Signal) -> ProbeResult {
     outcome.map_err(Into::into)
 }
 
-/// Actual `runtime::run` held in native acquisition by a withheld handshake.
 pub async fn acquisition(signal: Signal) -> ProbeResult {
     let (listener, endpoint) = held_endpoint().await?;
     let child = StartupChild::start("postgres.acquire", &endpoint)?;
-    // Accept proves the initializer reached native acquisition after start
-    // installed signals. Withhold authentication to keep that real stage pending.
     let socket = match accept(&listener).await {
         Ok(socket) => socket,
         Err(_) => {
@@ -97,7 +91,6 @@ pub async fn acquisition(signal: Signal) -> ProbeResult {
     outcome.map_err(Into::into)
 }
 
-/// A signal-specific fixture plus the production executable at held acquisition.
 pub async fn executable(signal: Signal) -> ProbeResult {
     executable_process(
         signal,

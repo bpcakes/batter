@@ -172,10 +172,6 @@ mod tests {
                 .into_context();
             let result = retain(&context, "test.atomic", || {
                 std::future::poll_fn(|cx| {
-                    // Advance the paused clock within this poll, without yielding
-                    // between the simulated acknowledgement and its return value.
-                    // Polling advance applies its clock change before its yield;
-                    // the assertion verifies that prerequisite directly.
                     let before = tokio::time::Instant::now();
                     let mut advance =
                         std::pin::pin!(tokio::time::advance(Duration::from_millis(11)));

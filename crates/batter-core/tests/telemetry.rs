@@ -431,7 +431,6 @@ async fn finite_work_keeps_submitter_telemetry_after_receipt_drop_without_repare
             })
             .unwrap()
     });
-    // Its submitting span/subscriber and result waiter end before work resumes.
     drop(receipt);
     release.send(()).unwrap();
     let report = running.shutdown().await.unwrap();

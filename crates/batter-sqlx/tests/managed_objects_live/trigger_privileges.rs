@@ -1,10 +1,3 @@
-//! Privileges apply's table locks need beyond the trigger statements'. Every
-//! `LOCK TABLE` needs `MAINTAIN`, `UPDATE`, `DELETE` or `TRUNCATE` on its
-//! relation, while `CREATE TRIGGER` needs only `TRIGGER` and `DROP TRIGGER`
-//! only ownership of the named table. Without such a privilege, apply fails
-//! before any trigger statement runs and changes nothing. Batter grants
-//! nothing: here the superuser stands in for the table owner's own grant.
-
 use super::constraint_triggers::{DEFERRED, check_function, check_log};
 use super::trigger_drops::with_sqlstate;
 use super::trigger_lock_order::{parted_check_objects, partitions};
@@ -15,13 +8,11 @@ use batter_sqlx::managed::{
 };
 use batter_sqlx::verification::{Identifier, QualifiedName};
 
-/// Whether `outcome` is the lock step's refusal for a missing privilege.
 fn lock_denied(outcome: &std::result::Result<AppliedManagedObjects, ManagedApplyError>) -> bool {
     matches!(outcome, Err(error @ ManagedApplyError::Statement(_))
         if sqlstate(error).as_deref() == Some("42501"))
 }
 
-/// `check_record` and, when `trigger` is set, a plain trigger on `delegated`.
 fn delegated_objects(fixture: &Fixture, trigger: ObjectKind) -> Result<ManagedObjectManifest> {
     let trigger = trigger == ObjectKind::Trigger;
     let schema = fixture.schema();
@@ -41,10 +32,6 @@ fn delegated_objects(fixture: &Fixture, trigger: ObjectKind) -> Result<ManagedOb
         .manifest)
 }
 
-/// The applying login may create triggers on a table another role owns
-/// (`TRIGGER`), which `CREATE OR REPLACE TRIGGER` alone allows. Apply's
-/// `SHARE ROW EXCLUSIVE` lock on that table is refused until the owner also
-/// grants `MAINTAIN`.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_locks_need_a_lock_privilege_on_a_delegated_table() -> Result {
@@ -97,10 +84,6 @@ async fn managed_trigger_locks_need_a_lock_privilege_on_a_delegated_table() -> R
     .await
 }
 
-/// The applying login owns `parted`, so `DROP TRIGGER` on it may drop the
-/// clone on `parted_east`, which another role owns. Apply's
-/// `ACCESS EXCLUSIVE` lock on that partition is refused until its owner
-/// grants `MAINTAIN`.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_locks_need_a_lock_privilege_on_a_separately_owned_partition() -> Result {

@@ -26,17 +26,6 @@ use super::validation::workflow_dag_validation_error;
 use crate::jobs::transaction_isolation::{ReadCommittedTx, ensure_read_committed_tx};
 use crate::{DbPool, DbTx, Error, Result};
 
-/// Enqueues a workflow run in its own transaction.
-///
-/// Use this API for multi-step work with dependencies, fan-out/fan-in, external
-/// gates, cancellation as one logical run, or workflow-level idempotency. Build
-/// the payload with `WorkflowRunEnqueueBuilder` and
-/// `WorkflowStepEnqueueBuilder`.
-///
-/// Calls without an idempotency key always create a new workflow run. Calls
-/// with an idempotency key return the existing run only when the canonical
-/// enqueue request snapshot matches. Keyed rows without snapshots are rejected
-/// by the idempotency cutover.
 #[doc(alias = "dag")]
 #[doc(alias = "orchestration")]
 #[doc(alias = "dependencies")]
@@ -59,21 +48,6 @@ pub async fn enqueue_workflow_run(
     Ok(workflow_run)
 }
 
-/// Enqueues a workflow run and returns the existing run for an identical keyed retry.
-///
-/// Use this API when composing a workflow enqueue with other database writes in
-/// one transaction. For ordinary dependent work, prefer this workflow path over
-/// direct-job polling or handler-chained follow-up jobs.
-///
-/// Idempotency is strict for the submitted request snapshot. The snapshot is
-/// compared instead of live workflow step rows because steps and dependencies
-/// can be legitimately appended or mutated after initial enqueue. Strict
-/// workflow idempotency applies to keyed rows with an `enqueue_request`
-/// snapshot. New unkeyed rows also store snapshots for workflow recovery, while
-/// keyed legacy rows without snapshots are rejected by the idempotency cutover.
-/// Job-step stage is part of the canonical initial request after normalizing an
-/// omitted stage to `Queued`; changing the requested initial stage is treated as
-/// a different enqueue request.
 #[doc(alias = "dag")]
 #[doc(alias = "orchestration")]
 #[doc(alias = "dependencies")]
@@ -204,8 +178,6 @@ async fn enqueue_workflow_run_classified_tx_inner(
     let workflow_run_insert = insert_workflow_run_record_tx(tx, payload, &enqueue_request).await?;
     let workflow_run = workflow_run_insert.record;
     if !workflow_run_insert.inserted {
-        // Existing idempotent runs already have their steps and initial releases
-        // committed; never replay workflow initialization for a retry.
         return Ok(EnqueueActiveWorkflowOutcome::ExistingIdempotent(
             workflow_run,
         ));
@@ -227,8 +199,6 @@ async fn enqueue_workflow_run_classified_tx_inner(
     )
     .await?;
 
-    // The run was inserted by this transaction; lock it like every other
-    // multi-step mutation before releasing root steps.
     let run_lock = lock_workflow_run_row_tx(tx, workflow_run.id, None)
         .await?
         .ok_or_else(|| workflow_internal_state_error("enqueued workflow run disappeared"))?;

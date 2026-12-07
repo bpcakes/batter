@@ -176,8 +176,6 @@ impl JobCatalog {
             Self::validate_exact_schedule_sync_scope(scope, &entries)?;
         }
 
-        // Exact sync with empty specs still needs a transaction so it can
-        // deactivate every active schedule in the owned scope.
         if entries.is_empty() && matches!(&mode, ScheduleSyncMode::Additive) {
             return Ok(JobCatalogScheduleSyncReport {
                 synced_schedule_names: Vec::new(),

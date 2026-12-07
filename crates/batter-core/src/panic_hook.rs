@@ -5,7 +5,6 @@ use std::{
     panic::PanicHookInfo,
 };
 
-/// Bytes rendered on the stack so that one write carries the whole line.
 const LINE_CAPACITY: usize = 512;
 
 /// Construct a panic hook that reports where a panic happened, never what it carried.
@@ -123,7 +122,6 @@ pub fn redacting_panic_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 
     })
 }
 
-/// The only panic facts the hook renders. The payload has no way in.
 #[derive(Clone, Copy)]
 struct Site<'a> {
     file: &'a str,
@@ -137,16 +135,14 @@ impl<'a> Site<'a> {
     }
 }
 
-/// Write through a duplicate of descriptor 2, never through the `Stderr`
-/// lock; without a descriptor to spare, write nothing.
+// Write through a duplicate of descriptor 2, never through the `Stderr`
+// lock; without a descriptor to spare, write nothing.
 fn report(site: Option<Site<'_>>) {
     if let Ok(descriptor) = io::stderr().as_fd().try_clone_to_owned() {
         emit(&mut File::from(descriptor), site);
     }
 }
 
-/// Write the line with one `write_all` when it fits on the stack, otherwise
-/// directly in several writes. Errors are ignored.
 fn emit(output: &mut dyn Write, site: Option<Site<'_>>) {
     let mut line = [0_u8; LINE_CAPACITY];
     let mut cursor = Cursor::new(&mut line[..]);

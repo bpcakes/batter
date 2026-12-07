@@ -1,11 +1,3 @@
-//! The one deadline-bounded connection and transaction behind every limiter
-//! operation.
-//!
-//! Quota checks and expired-row cleanup differ only in how they name their
-//! phases and classify their failures. A [`Family`] carries that difference,
-//! so acquisition, timeout refresh, statement execution, commit and connection
-//! disposition exist once.
-
 use std::{future::Future, marker::PhantomData};
 
 use sqlx::{
@@ -28,7 +20,6 @@ mod schema_check;
 pub(crate) use bound::{Bound, fetch_all_on_caller_pinned, fetch_optional_on_caller_pinned};
 pub(crate) use schema_check::{SchemaCheck, pin_session};
 
-/// Whether the connection that produced a value may return to its pool.
 #[derive(Debug)]
 pub(crate) enum ConnectionOutcome<T> {
     Reusable(T),
@@ -44,8 +35,6 @@ impl<T> ConnectionOutcome<T> {
     }
 }
 
-/// How one family of bounded operations names its phases and classifies its
-/// failures.
 pub(crate) trait Family {
     type Phase: Copy;
     type Error;
@@ -55,20 +44,15 @@ pub(crate) trait Family {
     const PREPARING_COMMIT: Self::Phase;
     const STARTING_COMMIT: Self::Phase;
 
-    /// The phase reported when refreshing the server timeouts ahead of a
-    /// statement in `statement` fails.
     fn refreshing_timeouts(statement: Self::Phase) -> Self::Phase;
     fn timed_out_before_commit(phase: Self::Phase) -> Self::Error;
     fn failed_before_commit(error: sqlx::Error) -> Self::Error;
     fn commit_timed_out() -> Self::Error;
     fn commit_outcome_unknown(error: sqlx::Error) -> Self::Error;
-    /// The limiter's schema failed its check when the transaction opened.
     fn invalid_schema(error: SchemaPolicyError) -> Self::Error;
-    /// The schema passed its check, yet `search_path` was not pinned to it.
     fn schema_not_pinned() -> Self::Error;
 }
 
-/// Quota and attempt admission: failures say whether quota was consumed.
 pub(crate) enum Check {}
 
 impl Family for Check {
@@ -80,8 +64,6 @@ impl Family for Check {
     const PREPARING_COMMIT: CheckPhase = CheckPhase::PreparingCommit;
     const STARTING_COMMIT: CheckPhase = CheckPhase::StartingCommit;
 
-    // A check has no separate configuration phase: a refresh that fails is
-    // reported as the statement it was preparing.
     fn refreshing_timeouts(statement: CheckPhase) -> CheckPhase {
         statement
     }
@@ -111,7 +93,6 @@ impl Family for Check {
     }
 }
 
-/// Expired-row cleanup: failures say whether rows may have been removed.
 pub(crate) enum Maintenance {}
 
 impl Family for Maintenance {
@@ -154,18 +135,13 @@ impl Family for Maintenance {
     }
 }
 
-/// The transaction of a quota or attempt admission.
 pub(crate) type CheckTransaction<'c> = BoundedTransaction<'c, Check>;
 
-/// What dropping a guarded connection does with it.
 enum OnDrop {
-    /// Close the socket: the session may be busy, locked or mid-transaction.
     Close,
-    /// Return the idle session to its pool.
     ReturnToPool,
 }
 
-/// Retires a pooled connection unless its operation says it is reusable.
 pub(crate) struct ConnectionCancellationGuard {
     connection: PoolConnection<Postgres>,
     on_drop: OnDrop,
@@ -183,8 +159,6 @@ impl ConnectionCancellationGuard {
         &mut self.connection
     }
 
-    /// Ends the guarded operation, returning the connection to its pool only
-    /// when `outcome` says it is reusable.
     pub(crate) fn release<T>(mut self, outcome: ConnectionOutcome<T>) -> T {
         match outcome {
             ConnectionOutcome::Reusable(value) => {
@@ -209,8 +183,6 @@ impl Drop for ConnectionCancellationGuard {
     }
 }
 
-/// A guarded pooled connection and the deadline of the one operation it
-/// serves.
 pub(crate) struct BoundedConnection<F> {
     guard: ConnectionCancellationGuard,
     deadline: Instant,
@@ -219,11 +191,6 @@ pub(crate) struct BoundedConnection<F> {
 }
 
 impl<F: Family> BoundedConnection<F> {
-    /// Waits for a pooled connection within the acquisition budget.
-    ///
-    /// Pool contention does not consume the database-work budget. A survivor
-    /// receives a fresh deadline for begin, statements, locks, rollback, and
-    /// commit.
     pub(crate) async fn acquire(
         pool: &PgPool,
         config: PostgresConfig,
@@ -241,12 +208,6 @@ impl<F: Family> BoundedConnection<F> {
         })
     }
 
-    /// Begins the transaction, then sets its server timeouts, checks the
-    /// limiter's schema and pins `search_path` to it in one statement. A
-    /// [`BoundedTransaction`] therefore exists only once its path is pinned.
-    ///
-    /// A failed check leaves the path unchanged and drops the transaction,
-    /// which `SQLx` rolls back before the connection's next use.
     pub(crate) async fn begin(
         &mut self,
     ) -> Result<BoundedTransaction<'_, F>, ConnectionOutcome<F::Error>> {
@@ -289,7 +250,6 @@ impl<F: Family> BoundedConnection<F> {
         }
     }
 
-    /// Ends the operation and disposes of the connection as its result says.
     pub(crate) fn finish<T>(
         self,
         result: Result<ConnectionOutcome<T>, ConnectionOutcome<F::Error>>,
@@ -301,15 +261,8 @@ impl<F: Family> BoundedConnection<F> {
     }
 }
 
-/// Keeps every SQL phase on the same remaining operation budget. `PostgreSQL`
-/// timeouts are per statement/lock, so a value set once at BEGIN is stale after
-/// an earlier phase waits. Every statement and the commit therefore refresh
-/// them first, and no method exposes the underlying transaction.
-///
-/// The budget is confirmed when each refresh is computed and once more before
-/// a commit is attempted. It is not confirmed again between a refresh and the
-/// statement that follows it: a statement whose refresh used up the budget is
-/// still attempted, and it either completes or times out (`batter-pp9j`).
+// PostgreSQL timeouts are per statement/lock, so refresh before every phase
+// and hide the inner txn (`batter-pp9j`).
 pub(crate) struct BoundedTransaction<'c, F> {
     inner: Transaction<'c, Postgres>,
     deadline: Instant,
@@ -364,9 +317,6 @@ impl<F: Family> BoundedTransaction<'_, F> {
         before_commit::<F, _>(self.deadline, phase, query.0.fetch_one(&mut *self.inner)).await
     }
 
-    /// Commits within the remaining budget: refreshes the server timeouts,
-    /// then hands the commit to [`attempt_commit`], which confirms that budget
-    /// remains before it polls the commit at all.
     pub(crate) async fn commit(mut self) -> Result<(), ConnectionOutcome<F::Error>> {
         self.refresh_timeouts(F::PREPARING_COMMIT).await?;
         // `Transaction::commit` does nothing until polled, and dropping it
@@ -375,12 +325,8 @@ impl<F: Family> BoundedTransaction<'_, F> {
     }
 }
 
-/// Attempts `commit` only when budget remains at this instant.
-///
-/// With the deadline already passed, `commit` is dropped without being polled
-/// and the failure is a definite pre-commit timeout. From the first poll on, a
-/// deadline or an error is reported as an uncertain outcome, whether or not
-/// `COMMIT` reached the server: the client cannot tell the two apart.
+// Never poll `commit` past deadline (definite pre-commit timeout); once polled,
+// any deadline or error must report an uncertain outcome.
 async fn attempt_commit<F>(
     deadline: Instant,
     commit: impl Future<Output = Result<(), sqlx::Error>>,
@@ -400,18 +346,11 @@ where
 }
 
 impl BoundedTransaction<'_, Check> {
-    /// Rolls back a transaction whose denial is already a valid decision.
     pub(crate) async fn deny<D>(self, decision: D) -> ConnectionOutcome<D> {
         finish_denied_transaction(self.deadline, decision, self.inner.rollback()).await
     }
 }
 
-/// Rolls back a denied transaction and reports whether the connection can be
-/// reused.
-///
-/// The denial is already a valid decision, so a rollback failure or deadline
-/// never replaces it; the connection is discarded instead so closing it rolls
-/// the non-mutating transaction back.
 pub(crate) async fn finish_denied_transaction<D, R>(
     deadline: Instant,
     decision: D,
@@ -426,8 +365,8 @@ where
     }
 }
 
-/// Bounds one pre-commit step. A client deadline leaves the session busy, so
-/// the connection must close; a server-side timeout or error leaves it idle.
+// Bounds one pre-commit step. A client deadline leaves the session busy, so
+// the connection must close; a server-side timeout or error leaves it idle.
 async fn before_commit<F, T>(
     deadline: Instant,
     phase: F::Phase,

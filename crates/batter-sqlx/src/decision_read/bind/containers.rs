@@ -1,6 +1,3 @@
-//! Single-level `Option<T>` and one-dimensional PostgreSQL array container
-//! bindings for [`super::PgDecisionBind`].
-
 use super::{
     CheckedBind, EncodedArguments, PgDecisionBind,
     private::{

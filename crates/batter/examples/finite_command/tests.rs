@@ -27,8 +27,6 @@ fn context() -> OperationContext {
         .into_context()
 }
 
-/// In-process tests never install signal listeners: they start the same inert
-/// command that the executable root starts with signals.
 async fn finish(context: OperationContext, work: Work, cleanup: CleanupResult) -> Finished {
     command(context, work, cleanup)
         .unwrap()
@@ -126,7 +124,6 @@ async fn cancelled_command_still_awaits_successful_cleanup() {
     assert_closed(report.cleanup.as_ref().unwrap());
 }
 
-// Paused time: the idle work lets the clock advance to its own deadline.
 #[tokio::test(start_paused = true)]
 async fn expired_command_still_has_a_separate_cleanup_budget() {
     let context = context();
@@ -139,8 +136,6 @@ async fn expired_command_still_has_a_separate_cleanup_budget() {
     assert_closed(report.cleanup.as_ref().unwrap());
 }
 
-/// Re-executes this test binary as the executable root. Only the exact child
-/// arguments together with the mode variable select the child branch.
 #[test]
 fn executable_root_finalizes_after_sigint_or_sigterm() {
     if std::env::var_os(CHILD_MODE).is_some_and(|mode| mode == "root")
@@ -163,7 +158,6 @@ fn executable_root_finalizes_after_sigint_or_sigterm() {
     }
 }
 
-/// The real root path on the runtime `#[tokio::main]` builds for it.
 fn run_root_child() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -172,7 +166,6 @@ fn run_root_child() {
     let code = runtime
         .block_on(root(&[OsString::from("--until-signal")]))
         .unwrap();
-    // Interrupted work is not a success, even though cleanup completed.
     assert_eq!(code, ExitCode::FAILURE);
     println!("{CHILD_FINISHED}");
 }
@@ -229,7 +222,6 @@ impl SignalChild {
                     return Ok(output);
                 }
                 output.push_str(&line);
-                // The parent may stop listening; keep draining regardless.
                 let _ = line_tx.send(line);
             }
         });
@@ -278,7 +270,6 @@ impl SignalChild {
         }
     }
 
-    /// Wait until `deadline`, then kill and reap; join both drained pipes.
     fn finish(&mut self, deadline: Instant) -> ChildOutput {
         let mut timed_out = false;
         let status = loop {
@@ -300,7 +291,6 @@ impl SignalChild {
     }
 
     fn kill_and_reap(&mut self) -> ExitStatus {
-        // A kill can race with natural exit; the reap reports either.
         let _ = self.child.kill();
         self.child.wait().unwrap()
     }
@@ -308,7 +298,6 @@ impl SignalChild {
 
 impl Drop for SignalChild {
     fn drop(&mut self) {
-        // A failed assertion must not leave the child running or unreaped.
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             let _ = self.child.kill();
             let _ = self.child.wait();

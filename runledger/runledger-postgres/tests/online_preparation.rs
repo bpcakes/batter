@@ -1,8 +1,3 @@
-//! Live evidence for the external-preparation path on its own: it refuses a
-//! corrupted migration history before any build, drops and rebuilds an
-//! `INVALID` adoptable leftover, and refuses a foreign index under an
-//! adoptable name without dropping it.
-
 use std::time::Duration;
 
 use runledger_postgres::{
@@ -93,8 +88,6 @@ async fn preparation_refuses_a_failed_recorded_migration() {
 async fn preparation_rebuilds_an_invalid_adoptable_leftover() {
     let harness = Harness::fresh("online_prep_invalid").await;
     raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_CUTOVER).await;
-    // Leave an INVALID index with the bundled definition: a concurrent build
-    // cancelled while it waits for an open writer keeps its catalog entry.
     let holder = hold_writer_lock(&harness.pool).await;
     let mut builder = harness.pool.acquire().await.expect("builder connection");
     sqlx::raw_sql("SET statement_timeout = '300ms'")

@@ -112,7 +112,6 @@ async fn production_classifier_preserves_nonretryable_panics_after_finalization(
             assert!(!format!("{native:?}").contains("secret"));
         }
     }
-    // Ordinary application failures keep their retry policy.
     let owner = OperationOwner::new(Duration::from_secs(10))?;
     let mut callbacks = Phases {
         work: FailureMode::Error,

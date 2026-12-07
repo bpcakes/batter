@@ -1,10 +1,3 @@
-//! The scripted peer's reply state machine. `frontend.rs` decodes the client
-//! messages and `encode.rs` builds the backend replies.
-//!
-//! The adapter's own profile statements are recognized by their exact text and
-//! answered as a session that matches [`LOGIN`]'s profile; every other
-//! statement is the decision, answered as its `Script` says.
-
 use crate::encode::{
     BOOL, BOOL_ARRAY, INT8, INT8_ARRAY, TEXT, TEXT_ARRAY, data_row, error, error_with_routine,
     message, parameter_description, row, verification_row,
@@ -13,16 +6,12 @@ use crate::frontend::{Target, Wire};
 use crate::peer::{Script, StaleBindFailures, StalePlan};
 use std::collections::HashMap;
 
-/// Login and effective role of the profile every peer session satisfies: one
-/// trusted `public` schema, all four timeouts disabled, no custom settings.
 pub const LOGIN: &str = "decision";
-/// The profile verification statement, as the adapter sends it.
 pub const VALIDATION: &str = include_str!("../../src/profile/validation.sql");
 const APPLY: &str = include_str!("../../src/profile/apply.sql");
 const REVALIDATE: &str = include_str!("../../src/profile/revalidate_settings.sql");
 const VOID: u32 = 2278;
 
-/// What a prepared statement is, recognized from its text.
 #[derive(Clone, Copy)]
 enum Kind {
     Profile,
@@ -44,8 +33,6 @@ impl Kind {
 
 pub const PARAMETERIZED: &str = "SELECT $1::bigint";
 
-/// These fixture statements have known casts even when Parse omits type OIDs.
-/// Other scripted decision texts use the parameter types supplied by the client.
 fn described_parameters(sql: &str, declared: &[u32]) -> Vec<u32> {
     let inferred: &[u32] = match sql {
         VALIDATION => &[TEXT_ARRAY; 3],
@@ -69,52 +56,40 @@ struct Prepared {
     parameters: Vec<u32>,
 }
 
-/// The statement the unnamed portal is bound to.
 #[derive(Clone, Copy)]
 enum Portal {
     Unbound,
     Bound(Kind),
 }
 
-/// The transaction status a ReadyForQuery reports.
 #[derive(Clone, Copy)]
 enum Status {
     Idle,
     Block,
 }
 
-/// How a staged decision's held replies end.
 #[derive(Clone, Copy)]
 enum Ending {
     Commit,
     DeferredError,
 }
 
-/// What a connection does with its next frontend message.
 #[derive(Clone, Copy)]
 enum Session {
-    /// Replies are queued and written at Sync or after a simple query.
     Answering(Status),
-    /// A decision's replies wait for the test's release at the next Sync.
     Withholding,
-    /// A decision's row(s) were written; its CommandComplete is not queued yet.
     Acknowledging { rows: usize, ending: Ending },
-    /// The CommandComplete is queued; the rest waits for the release at Sync.
     Committing(Ending),
-    /// An error was queued; PostgreSQL skips messages until Sync.
     Failed,
-    /// Nothing more is answered; messages are only recorded.
     Silent,
 }
 
-/// When queued replies are written.
 pub enum Flush {
     Later,
     Now,
     AfterRelease,
 }
 
-/// One connection's protocol state.
 pub struct Conversation {
     script: Script,
     session: Session,
@@ -123,7 +98,6 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    /// The conversation and the replies to the startup message.
     pub fn start(script: Script) -> (Self, Vec<u8>) {
         let mut out = Vec::new();
         let session = match script {
@@ -147,7 +121,6 @@ impl Conversation {
         (conversation, out)
     }
 
-    /// Queue the replies to one message and say when to write them.
     pub fn respond(&mut self, wire: &Wire, out: &mut Vec<u8>) -> Flush {
         match (self.session, wire) {
             (Session::Silent, _) => Flush::Later,
@@ -210,7 +183,7 @@ impl Conversation {
                     parameter_description(out, &prepared.parameters);
                     let fields = columns(prepared.kind, self.script);
                     if fields.is_empty() {
-                        message(out, b'n', &[]); // NoData: the text holds no command
+                        message(out, b'n', &[]);
                     } else {
                         row_description(out, fields);
                     }
@@ -278,7 +251,6 @@ impl Conversation {
                     error(out, "ERROR", "26000");
                 }
             }
-            // ErrorResponse precedes BindComplete. Skip the rest of the batch.
             self.session = Session::Failed;
             if matches!(failures, StaleBindFailures::Once) {
                 self.script = Script::Row(42);
@@ -333,9 +305,9 @@ impl Conversation {
                     message(out, b'C', b"SELECT 1\0");
                 }
                 Script::CommandDone => message(out, b'C', b"DO\0"),
-                Script::Empty => message(out, b'I', &[]), // EmptyQueryResponse
+                Script::Empty => message(out, b'I', &[]),
                 Script::TruncatedDescribe => row(out, 1),
-                Script::StalePlanBind(..) => self.fail(out, "34000"), // decision portal never bound
+                Script::StalePlanBind(..) => self.fail(out, "34000"),
                 Script::StalePlanExecute(reason) => {
                     match reason {
                         StalePlan::ChangedResultType => {
@@ -373,7 +345,6 @@ impl Conversation {
         message(out, b'3', &[]);
     }
 
-    // Drop the replies queued since the last write and answer nothing more.
     fn silence(&mut self, out: &mut Vec<u8>) {
         out.clear();
         self.session = Session::Silent;
@@ -384,7 +355,6 @@ impl Conversation {
         self.session = Session::Failed;
     }
 
-    // Sync ends the implicit transaction an extended-protocol batch ran in.
     fn settle(&mut self, out: &mut Vec<u8>) {
         ready(out, Status::Idle);
         self.session = Session::Answering(Status::Idle);

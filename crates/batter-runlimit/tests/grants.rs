@@ -1,9 +1,4 @@
 //! Offline controls for the native Runlimit exact-role grant requirements.
-//!
-//! The expected privilege inventory below is written independently from
-//! `batter_runlimit::grants`: each statement was read off the native
-//! `runlimit-postgres` SQL for this source version. A change to the exported
-//! fragment that is not also a change to the native statements fails here.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -23,9 +18,6 @@ const EVERY_OPERATION: [RunlimitOperation; 5] = [
     RunlimitOperation::AuthenticationAttempts,
 ];
 
-/// Pinned native migration inventory. A native migration change must be paired
-/// with a grant-coverage review of the operations above, so updating these
-/// values without that review is the failure this control reports.
 const PINNED_MIGRATIONS: [(&str, &[(i64, &str)]); 3] = [
     (
         "fixed-window",
@@ -189,10 +181,6 @@ fn no_selection_grants_counter_key_capacity_or_ledger_authority() {
             "unexpected authority: {forbidden}"
         );
     }
-    // Relation-level privileges are only the one PostgreSQL cannot express per
-    // column: DELETE. No selection widens SELECT, INSERT or UPDATE to a whole
-    // relation; fixed-window cleanup identifies rows by primary key, never by a
-    // system column that would need relation-level SELECT.
     for statement in every.lines() {
         let relation_wide = statement.starts_with("GRANT UPDATE ON")
             || statement.starts_with("GRANT INSERT ON")
@@ -223,7 +211,6 @@ fn overlapping_and_reordered_selections_render_one_deterministic_plan() {
     repeated.extend(EVERY_OPERATION);
     assert_eq!(ascending, rendered(&policy("quotas"), repeated));
 
-    // The same composition reached through two fragments is also identical.
     let policy = policy("quotas");
     let split = ExactRoleManifest::new(policy.schema().clone(), DiscoveryScope::Declared)
         .unwrap()
@@ -268,8 +255,6 @@ fn empty_selections_and_contradictory_application_options_fail_closed() {
         Err(RunlimitGrantError::EmptySelection),
     ));
 
-    // The application cannot quietly widen one native relation to table-level
-    // UPDATE beside the fragment's column-scoped declarations.
     let policy = policy("quotas");
     let mut manifest = ExactRoleManifest::new(policy.schema().clone(), DiscoveryScope::Declared)
         .unwrap()
@@ -298,7 +283,6 @@ fn a_non_public_mixed_case_schema_is_quoted_and_never_shadowed() {
     assert!(mixed.starts_with("GRANT USAGE ON SCHEMA \"Quota Store\" TO \"quota_service\";\n"));
     assert!(mixed.contains("ON TABLE \"Quota Store\".\"runlimit_gcra\""));
     assert!(!mixed.contains("\"public\""));
-    // A same-named store in another schema is a different declared object.
     assert_ne!(
         mixed,
         rendered(&policy("quota store"), [RunlimitOperation::GcraAdmission]),
@@ -315,8 +299,6 @@ fn application_public_delivery_and_row_type_choices_reach_the_declarations() {
             .unwrap(),
         [RunlimitOperation::GcraAdmission],
     );
-    // PUBLIC delivery and row-type USAGE change what verification accepts, never
-    // the role-targeted grant plan.
     assert_eq!(strict, permissive);
 
     let compiled = |policy: &FragmentObjectPolicy| {

@@ -32,7 +32,6 @@ pub struct CommitUnconfirmed {
 }
 
 impl CommitUnconfirmed {
-    /// Stable machine-readable code for adapters that report non-query errors.
     pub const CODE: &'static str = "db.transaction_commit_unconfirmed";
     /// Client-safe message; it does not claim that the operation failed.
     pub const CLIENT_MESSAGE: &'static str = "Database transaction commit was not confirmed.";
@@ -41,13 +40,11 @@ impl CommitUnconfirmed {
         Self { operation, source }
     }
 
-    /// The library-authored description of the commit that was not confirmed.
     #[must_use]
     pub fn operation(&self) -> &str {
         self.operation
     }
 
-    /// The original SQLx error returned by `COMMIT`, for outage diagnostics.
     #[must_use]
     pub fn sqlx_error(&self) -> &sqlx::Error {
         &self.source

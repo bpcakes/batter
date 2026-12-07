@@ -40,8 +40,6 @@ impl<'a> DeclaredPolicies<'a> {
     }
 }
 
-/// Catalog-resolved policy used only for ACL evaluation. The original compiled
-/// policy remains the source of requested-object and required-privilege findings.
 #[derive(Debug)]
 pub(super) struct CatalogAuthorityPolicy(AuthorityPolicy);
 
@@ -131,8 +129,6 @@ fn add_public(
     );
 }
 
-/// Resolve defaults into ordinary exact policies once. The existing ACL
-/// evaluator then visits every discovered object, including unlisted objects.
 pub(super) async fn expand(
     evaluation: &mut Evaluation,
     snapshot: &CatalogSnapshot,
@@ -219,8 +215,6 @@ pub(super) async fn expand(
                 routine: name.clone(),
                 privileges: defaults.privileges.clone(),
                 allow_owner: defaults.allow_owner,
-                // Default definer authority remains limited by the explicit
-                // definer EXECUTE/owner/PUBLIC allowances above.
                 allow_security_definer: true,
             });
         }

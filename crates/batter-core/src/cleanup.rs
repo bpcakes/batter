@@ -360,7 +360,6 @@ impl CleanupStack {
         );
         let mut report = CleanupReport::default();
         loop {
-            // Let the shared skip path report pending hooks in reverse order.
             if Instant::now() >= work_deadline {
                 self.skip_remaining(&mut report, SkipReason::BudgetExhausted);
                 break;
@@ -369,8 +368,6 @@ impl CleanupStack {
                 break;
             };
             let name = hook.name;
-            // Armed as soon as the hook leaves the stack: from here its outcome
-            // is either observed below or reported as abandoned.
             let mut observation = PendingCleanupObservation {
                 name,
                 observed: false,

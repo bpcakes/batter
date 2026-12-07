@@ -8,23 +8,18 @@ use uuid::Uuid;
     about = "Read-only terminal UI for Runledger queue and workflow monitoring"
 )]
 pub struct Config {
-    /// PostgreSQL connection URL (or set DATABASE_URL).
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: String,
 
-    /// Scope all queries to this organization UUID. Omit for global (all orgs).
     #[arg(long)]
     pub org: Option<Uuid>,
 
-    /// Background refresh interval in milliseconds.
     #[arg(long, default_value_t = 2000)]
     pub refresh_ms: u64,
 
-    /// Maximum rows returned per list query.
     #[arg(long, default_value_t = 100, value_parser = parse_limit)]
     pub limit: i64,
 
-    /// Skip read-only schema compatibility check on startup.
     #[arg(long)]
     pub skip_schema_check: bool,
 }
