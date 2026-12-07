@@ -45,11 +45,13 @@ pub(super) mod private {
         -> Result<(), BoxDynError>;
     }
 
-    /// SQLx's element type for a supported slice-shaped parameter.
+    /// Slices accept the exact Rust element. Additional impls cover SQLx's
+    /// built-in mappings, which can normalize ownership and omit element nullability.
     pub trait CheckedElement<W> {}
+    impl<E: ExactElement<W>, W> CheckedElement<W> for E {}
 
-    /// Element of an owned vector or explicitly nullable slice. Preserve the Rust type and
-    /// its SQL nullability, erasing borrow lifetimes only in the type witness.
+    /// Preserve the input's Rust type and nullability, erasing borrow lifetimes
+    /// only in the compile-time witness.
     pub trait ExactElement<W> {}
     impl<T: 'static + ?Sized> ExactElement<&'static T> for &T {}
     impl<T: 'static + ToOwned + ?Sized> ExactElement<std::borrow::Cow<'static, T>>
@@ -61,7 +63,6 @@ pub(super) mod private {
     // BYTEA and numeric arrays share the slice witness. A single container
     // impl lets SQLx infer whether an integer literal denotes a byte or an
     // array element. PgDecisionBind still selects the actual wire encoder.
-    impl CheckedElement<u8> for u8 {}
     impl ExactElement<u8> for u8 {}
 
     pub trait ScalarElement: Sized {
@@ -265,14 +266,21 @@ macro_rules! impl_owned_scalar {
 }
 
 macro_rules! impl_owned_element {
-    ($($ty:ty => $wire:ty),* $(,)?) => { $(
-        impl private::CheckedElement<$wire> for $ty {}
+    ($($ty:ty $(=> $wire:ty)?),* $(,)?) => { $(
+        impl_owned_element!(@default $ty $(=> $wire)?);
         impl private::ExactElement<$ty> for $ty {}
         impl private::ScalarElement for $ty {
             fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_arr::<Self, _>(args, s) }
             fn encode_opt_elem_arr(s: Option<&[Option<Self>]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> { add_oid_arr::<Self, _>(args, s) }
         }
     )* };
+    (@default $ty:ty) => {
+        impl private::CheckedElement<$ty> for Option<$ty> {}
+    };
+    (@default $ty:ty => $wire:ty) => {
+        impl private::CheckedElement<$wire> for $ty {}
+        impl private::CheckedElement<$wire> for Option<$ty> {}
+    };
 }
 
 macro_rules! impl_borrowed_slice {
@@ -306,6 +314,7 @@ macro_rules! impl_borrowed_slice {
             }
         }
         impl private::CheckedElement<$element> for &$slice {}
+        impl private::CheckedElement<$element> for Option<&$slice> {}
         impl private::ScalarElement for &$slice {
             fn encode_arr<'r>(
                 s: Option<&'r [Self]>,
@@ -366,8 +375,7 @@ impl_owned_scalar!(
     Vec<u8>, Box<[u8]> => &'static [u8], Arc<[u8]> => &'static [u8],
 );
 impl_owned_element!(
-    bool => bool, i16 => i16, i32 => i32, i64 => i64, f32 => f32, f64 => f64, Uuid => Uuid,
-    String => String, Box<str> => String, Vec<u8> => Vec<u8>, Box<[u8]> => Vec<u8>,
+    bool, i16, i32, i64, f32, f64, Uuid, String, Box<str> => String, Vec<u8>, Box<[u8]> => Vec<u8>,
 );
 impl CheckedBind<&'static str> for &str {}
 impl CheckedBind<&'static str> for &&str {}
@@ -377,6 +385,7 @@ impl_cow!(str);
 impl_cow!([u8]);
 
 impl private::CheckedElement<String> for Cow<'_, str> {}
+impl private::CheckedElement<String> for Option<Cow<'_, str>> {}
 
 impl private::ScalarElement for Cow<'_, str> {
     fn encode_arr<'r>(
@@ -418,6 +427,7 @@ impl<const N: usize> private::NonOptional for &[u8; N] {
     }
 }
 impl<const N: usize> private::CheckedElement<Vec<u8>> for [u8; N] {}
+impl<const N: usize> private::CheckedElement<Vec<u8>> for Option<[u8; N]> {}
 impl<const N: usize> private::ExactElement<[u8; N]> for [u8; N] {}
 impl<const N: usize> private::ScalarElement for [u8; N] {
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {

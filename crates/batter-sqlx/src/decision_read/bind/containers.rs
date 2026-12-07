@@ -17,10 +17,6 @@ impl<S: ScalarElement> ArrayElement for S {
         S::dismantle_slice(items);
     }
 }
-// The expected slice element comes from SQLx. Its default scalar mapping
-// accepts nullable inputs, while an explicit Option keeps the exact inner type.
-impl<S: ScalarElement + CheckedElement<W>, W: ScalarElement> CheckedElement<W> for Option<S> {}
-impl<S: ScalarElement + ExactElement<W>, W> CheckedElement<Option<W>> for Option<S> {}
 
 impl<S: ScalarElement> ArrayElement for Option<S> {
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {

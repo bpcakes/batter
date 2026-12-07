@@ -483,6 +483,7 @@ def run_checked_decision_query_case(
 
     check_text_overrides(facade, cargo, case, target)
     check_vector_overrides(facade, cargo, case, target)
+    check_borrowed_slice_overrides(facade, cargo, case, target)
     check_query_targets(facade, cargo, case, target)
 
     api_negatives = [
@@ -631,9 +632,30 @@ pub fn borrowed(text: String) -> sqlx::PgDecisionQuery<sqlx::PgCheckedScalar<boo
     facade.execute(check, case)
 
 
+def check_borrowed_slice_overrides(facade, cargo: list[str], case: Path, target: Path) -> None:
+    (case / "src/lib.rs").write_text(f'''use batter::sqlx;
+type SliceParameter = bool;
+pub fn arrays(text: &[&str], bytes: &[&[u8]], docs: &[&serde_json::Value]) {{
+    let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#, &[1_i64], text, bytes, docs);
+}}
+pub fn borrow_then_move(text: String) {{
+    let _ = sqlx::decision_query_scalar!(r#"{BORROWED_VECTOR_SQL}"#, &[text.as_str()][..], text);
+}}
+''')
+    check = cargo + ["check", "--locked", "--offline", "--lib", "--target-dir", str(target)]
+    facade.execute(check, case)
+    config = case / "sqlx.toml"
+    overrides = '[macros.type-overrides]\n"TEXT[]" = "&[&str]"\n"BYTEA[]" = "&[&[u8]]"\n"JSONB[]" = "&[&serde_json::Value]"\n'
+    config.write_text(overrides)
+    facade.execute(check, case)
+    config.write_text(overrides.replace("&[&str]", "&[Option<&str>]"))
+    assert_check_fails(facade, cargo, case, target, "borrowed-slice-nullability", ("error[E0277]", "Option<&str>"), "--lib")
+    config.write_text("")
+
+
 def check_query_targets(facade, cargo: list[str], case: Path, target: Path) -> None:
     integration = case / "tests/account.rs"
-    source = f'''#![cfg(feature = "reporting")]
+    source = f'''#![cfg(all(feature = "reporting", not(debug_assertions)))]
 mod sqlx {{
     pub use ::sqlx::*;
     #[derive(Type)]
@@ -651,10 +673,11 @@ fn checked_account() {{
     package = ["-p", "facade-checked-decision-consumer"]
     check = cargo + ["check", "--locked", "--offline", "--target-dir", str(target), *package]
     integration.write_text(source.replace("42_i64", '"wrong"'))
-    # Either omission hides a bad bind in a feature-gated integration test.
-    facade.execute(check + ["--all-targets"], case)
-    facade.execute(check + ["--all-features"], case)
-    selection = ["--all-targets", "--all-features"]
+    # Each omitted selector hides this integration test's invalid bind.
+    facade.execute(check + ["--all-targets", "--all-features"], case)
+    facade.execute(check + ["--profile", "release", "--all-targets"], case)
+    facade.execute(check + ["--profile", "release", "--all-features"], case)
+    selection = ["--profile", "release", "--all-targets", "--all-features"]
     assert_check_fails(facade, cargo, case, target, "feature-gated-integration",
                        ("error[E0308]", "tests/account.rs", "i64"), *package, *selection)
     integration.write_text(source)

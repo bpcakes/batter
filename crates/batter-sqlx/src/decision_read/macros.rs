@@ -27,8 +27,10 @@ mod expand;
 /// feature can therefore reuse its offline build during an online check, even
 /// when `--all-features` reaches Cargo.
 ///
-/// Select the packages, targets, and feature sets that contain the queries you ship
-/// or test. For a package-local `.sqlx/`, run these commands from the package
+/// Select the packages, targets, features, and Cargo profile used by the build
+/// being verified. The example uses the shipping `release` profile. A development
+/// check can skip queries behind `#[cfg(not(debug_assertions))]`. For a
+/// package-local `.sqlx/`, run these commands from the package
 /// directory, substituting your package name. Use the same explicit, absolute
 /// `SQLX_OFFLINE_DIR` for offline verification and the shipped build. SQLx searches
 /// that directory before the package and workspace caches, while `prepare --check`
@@ -44,6 +46,11 @@ mod expand;
 /// `sqlx.toml` sets `common.database-url-var = "REPORTING_DATABASE_URL"`, use
 /// `for url_var in DATABASE_URL REPORTING_DATABASE_URL`. A successful CLI
 /// connection still allows a member with an absent or empty URL to use cached metadata.
+/// SQLx prepares queries on its own connections. For unqualified names, configure
+/// those connections with the effective role and ordered `search_path` that
+/// [`crate::PgSessionProfile`] applies at execution. Prefer schema-qualified
+/// references such as `SELECT worker.decide()`: two schemas in the same database
+/// can define `decide()` with different return types.
 ///
 /// ```sh
 /// fresh_schema_check() (
@@ -61,11 +68,12 @@ mod expand;
 /// done
 /// release_cache=$(CDPATH= cd -- "${SQLX_OFFLINE_DIR:-.sqlx}" && pwd -P) || exit 1
 /// export SQLX_OFFLINE_DIR="$release_cache"
+/// profile=release
 /// diff -qr .sqlx "$SQLX_OFFLINE_DIR" &&
 /// SQLX_OFFLINE=true fresh_schema_check \
-///   cargo check --locked -p my_consumer --all-targets --all-features &&
+///   cargo check --locked -p my_consumer --all-targets --all-features --profile "$profile" &&
 /// fresh_schema_check \
-///   cargo sqlx prepare --check -- --locked -p my_consumer --all-targets --all-features
+///   cargo sqlx prepare --check -- --locked -p my_consumer --all-targets --all-features --profile "$profile"
 /// ```
 ///
 /// For a shared workspace cache, run from the workspace root. Replace
@@ -74,9 +82,10 @@ mod expand;
 /// its connection URL to Cargo as `DATABASE_URL`, so members using that name
 /// must target that database. Verify packages separately with package-local
 /// caches if identical SQL needs different descriptions on different databases.
-/// If feature combinations compile different queries or are mutually exclusive,
-/// run both checks for each supported combination with the corresponding Cargo
-/// feature flags. SQLx can warn about unused metadata and still succeed when a
+/// Run both checks for each distinct set of queries selected by your shipping
+/// and test configurations, including custom profiles, feature combinations,
+/// and target triples when they affect conditional compilation.
+/// SQLx can warn about unused metadata and still succeed when a
 /// target containing a query was skipped.
 ///
 /// For incremental offline builds on stable Rust, track the metadata sources in
@@ -116,8 +125,10 @@ mod expand;
 /// For scalar `TEXT` parameters, `String` and `&String` are checked as
 /// `String`, including inside `Option`. Other text containers are checked as
 /// `&str`. Choose a compatible SQLx input mapping when using type overrides.
-/// Vector binds support SQLx's default slice inputs and configured owned
-/// inputs. For example, `Vec<Option<i64>>` binds to `bigint[]` with its
+/// Array binds support SQLx's default slice mappings and configured inputs
+/// that preserve the Rust element type. For example, `&[&str]` binds to
+/// `text[]` with its default `&[String]` mapping or `"TEXT[]" = "&[&str]"`
+/// in `sqlx.toml`. `Vec<Option<i64>>` binds to `bigint[]` with its
 /// default mapping or with `"INT8[]" = "Vec<Option<i64>>"` in `sqlx.toml`.
 /// An owned mapping checks the element type including `Option`. A nullable
 /// slice such as `&[Option<i64>]` binds with either the default `bigint[]`
