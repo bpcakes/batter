@@ -25,7 +25,9 @@ use crate::registry::JobRegistry;
 const LEASE_OWNER_MISMATCH_CODE: &str = "job.lease_owner_mismatch";
 const LEASE_MAINTENANCE_FAILED_CODE: &str = "job.lease_maintenance_failed";
 const HANDLER_PANIC_CODE: &str = "job.handler_panic";
-const HANDLER_PANIC_MESSAGE: &str = "Job handler panicked.";
+pub(super) const HANDLER_PANIC_MESSAGE: &str = "Job handler panicked.";
+/// The callback name of every interruption recorded for a job handler.
+pub(super) const HANDLER_CALLBACK: &str = "job_handler";
 const RUNNING_PROGRESS_PERSIST_FAILED_REASON: &str = "RUNNING_PROGRESS_PERSIST_FAILED";
 const UNSTARTED_CLAIM_RETRY_DELAY_MS: i32 = 1_000;
 const HEARTBEAT_LOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -315,6 +317,7 @@ impl ClaimedJobExecution {
             self.lease_identity(),
             timeout_deadline,
             invocation,
+            settlement.clone(),
         );
         let mut execution = Box::pin(
             AssertUnwindSafe(execute_job_handler(

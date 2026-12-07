@@ -1,8 +1,8 @@
 use super::*;
 use batter_runledger::{LateJobFinalization, LateJobSettlement};
 use runledger_core::jobs::{
-    JobContext, JobExecution, JobExecutionError, JobExecutionServices, JobExecutionUpdate,
-    JobHandler, JobInvocation, JobInvocationOwner,
+    JobCallbackInterruption, JobContext, JobExecution, JobExecutionError, JobExecutionServices,
+    JobExecutionUpdate, JobHandler, JobInvocation, JobInvocationOwner,
 };
 use std::{pin::Pin, task::Poll};
 use tokio::time::Instant;
@@ -29,6 +29,8 @@ enum Settlement {
     DropEndsInvocation,
     EndInvocation,
     Pending,
+    // The finalizer's own construction panics, before any future exists.
+    FactoryPanic,
 }
 
 struct LateProbe {
@@ -155,6 +157,9 @@ impl PhasedJobHandler for LateProbe {
         Self: 'f,
     {
         self.ordinary.store(true, Ordering::SeqCst);
+        if self.settlement == Settlement::FactoryPanic {
+            panic!("finalizer construction panic");
+        }
         Box::pin(async { Ok(JobCompletion::success()) })
     }
     fn settle_late<'a>(
@@ -162,6 +167,9 @@ impl PhasedJobHandler for LateProbe {
         scope: LateJobFinalization<'a, usize>,
     ) -> LateJobSettlement<'a, &'static str> {
         self.selected.store(true, Ordering::SeqCst);
+        if self.settlement == Settlement::FactoryPanic {
+            panic!("settlement construction panic");
+        }
         if self.settlement == Settlement::Decline {
             scope.decline()
         } else {
@@ -177,6 +185,7 @@ impl PhasedJobHandler for LateProbe {
 struct Services {
     deadline: Instant,
     invocation: JobInvocation,
+    reports: Mutex<Vec<JobCallbackInterruption>>,
 }
 #[async_trait]
 impl JobExecutionServices for Services {
@@ -189,6 +198,9 @@ impl JobExecutionServices for Services {
     fn invocation(&self) -> Option<JobInvocation> {
         Some(self.invocation.clone())
     }
+    fn record_contained_interruption(&self, interruption: JobCallbackInterruption) {
+        self.reports.lock().unwrap().push(interruption);
+    }
     async fn persist_progress(&self, _: JobExecutionUpdate<'_>) -> Result<(), JobExecutionError> {
         Ok(())
     }
@@ -199,6 +211,7 @@ fn fixture(work: Work, settlement: Settlement) -> (LateProbe, Services, JobConte
     let services = Services {
         deadline: Instant::now() + Duration::from_millis(200),
         invocation: owner.invocation(),
+        reports: Mutex::default(),
     };
     let probe = LateProbe {
         work,
@@ -243,6 +256,55 @@ async fn only_explicit_settlement_of_a_clean_late_value_can_recover() {
             work == Work::Late,
             "{work:?}"
         );
+        // A late return, even an error, or one that ended the invocation is
+        // not an interruption; a pending work future destroyed at its
+        // deadline or a work panic (polling or destroying) is.
+        assert_eq!(
+            *services.reports.lock().unwrap(),
+            match work {
+                Work::PollPanic | Work::DropPanic => vec![JobCallbackInterruption::Panicked],
+                Work::Missing => vec![JobCallbackInterruption::TimedOut],
+                _ => vec![],
+            },
+            "{work:?}"
+        );
+    }
+}
+
+// A work interruption is reported before finalization code runs, and a panic
+// in that code is finalization's own report, never a second work report.
+#[tokio::test]
+async fn finalizer_construction_panic_is_reported_once_after_work() {
+    for (work, expected) in [
+        (Work::Late, vec![JobCallbackInterruption::Panicked]),
+        (
+            Work::Missing,
+            vec![
+                JobCallbackInterruption::TimedOut,
+                JobCallbackInterruption::Panicked,
+            ],
+        ),
+    ] {
+        let (probe, services, context) = fixture(work, Settlement::FactoryPanic);
+        let handler = PhasedJob::new(Borrowed(&probe), Duration::from_millis(180)).unwrap();
+        let result = handler
+            .execute_with_services(JobExecution::new(&context, &services), Value::Null)
+            .await;
+        assert!(result.is_err(), "{work:?}");
+        assert_eq!(*services.reports.lock().unwrap(), expected, "{work:?}");
+        let Some(PhasedJobFailure::Phases(PhasedFailure::Report(report))) =
+            probe.failure.lock().unwrap().take()
+        else {
+            panic!("retained report")
+        };
+        assert!(matches!(
+            report
+                .finalization()
+                .classify()
+                .unwrap_err()
+                .returned_result(),
+            Err(CommandCause::Panicked(_))
+        ));
     }
 }
 
@@ -276,6 +338,19 @@ async fn failed_settlement_retains_both_phases_and_cannot_recover() {
         assert_eq!(
             result.is_ok(),
             settlement == Settlement::Accept,
+            "{settlement:?}"
+        );
+        // The late work value returned, so only an interrupted settlement is
+        // reported: a panic, or a future destroyed while pending.
+        assert_eq!(
+            *services.reports.lock().unwrap(),
+            match settlement {
+                Settlement::PollPanic | Settlement::DropPanic => {
+                    vec![JobCallbackInterruption::Panicked]
+                }
+                Settlement::Pending => vec![JobCallbackInterruption::TimedOut],
+                _ => vec![],
+            },
             "{settlement:?}"
         );
         if settlement != Settlement::Accept {
@@ -363,6 +438,39 @@ impl PhasedJobHandler for Borrowed<'_> {
     fn failed(&self, failure: Failure) -> JobFailure {
         self.0.failed(failure)
     }
+}
+
+// Ending the invocation cancels a pending work phase. The adapter destroys it
+// and reports it, although finalization never starts.
+#[tokio::test]
+async fn work_cancelled_while_pending_is_reported_without_finalization() {
+    let (probe, services, context) = fixture(Work::Missing, Settlement::Accept);
+    let handler = PhasedJob::new(Borrowed(&probe), Duration::from_millis(180)).unwrap();
+    let mut future = Box::pin(
+        handler.execute_with_services(JobExecution::new(&context, &services), Value::Null),
+    );
+    assert!(
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(probe.owner.lock().unwrap().take());
+    assert!(future.await.is_err());
+    assert_eq!(
+        *services.reports.lock().unwrap(),
+        [JobCallbackInterruption::Cancelled]
+    );
+    assert!(!probe.ordinary.load(Ordering::SeqCst), "no finalization");
+    let Some(PhasedJobFailure::Phases(PhasedFailure::Report(report))) =
+        probe.failure.lock().unwrap().take()
+    else {
+        panic!("retained report")
+    };
+    assert!(matches!(
+        report.work().classify().unwrap_err().returned_result(),
+        Err(CommandCause::Interrupted(Interruption::Cancelled))
+    ));
 }
 
 #[tokio::test]
