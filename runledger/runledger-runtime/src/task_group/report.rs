@@ -235,7 +235,7 @@ impl TaskGroup {
             }
         }
         let started = shutdown
-            .requested_at()
+            .allowance_started_at()
             .expect("a stop request sets the clock");
         let decision = self
             .shutdown_budget

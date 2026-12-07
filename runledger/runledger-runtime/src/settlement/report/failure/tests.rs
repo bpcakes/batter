@@ -128,6 +128,12 @@ async fn display_messages_are_unchanged() {
             "jobs runtime callback `reaped_observer` was interrupted while stopping",
         ),
         (
+            RuntimeShutdownFailure::EvictedStopInterruptions {
+                at_least: std::num::NonZeroU64::MIN,
+            },
+            "jobs runtime history evicted at least 1 stop-time interruption(s)",
+        ),
+        (
             RuntimeShutdownFailure::EarlierCallbackInterruptions { count: 3 },
             "jobs runtime observed 3 callback interruption(s) before stopping began",
         ),

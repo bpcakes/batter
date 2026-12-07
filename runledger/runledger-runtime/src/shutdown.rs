@@ -22,9 +22,38 @@ enum EnclosingClock {
 }
 
 struct ShutdownRequest {
+    // The epoch acknowledged to the enclosing supervisor.
     started_at: tokio::time::Instant,
+    // A failed owner-clock sample can require an earlier local deadline.
+    allowance_started_at: tokio::time::Instant,
     enclosing: EnclosingClock,
     cause: crate::RuntimeShutdownCause,
+}
+
+impl ShutdownRequest {
+    fn native(started_at: tokio::time::Instant, cause: crate::RuntimeShutdownCause) -> Self {
+        Self {
+            started_at,
+            allowance_started_at: started_at,
+            enclosing: EnclosingClock::Absent,
+            cause,
+        }
+    }
+
+    fn enclosing(
+        forwarded: tokio::time::Instant,
+        sampled_at: Option<tokio::time::Instant>,
+        captured_at: tokio::time::Instant,
+    ) -> Self {
+        // A live sample can clamp a future input. Capture only bounds deadlines.
+        let started_at = sampled_at.map_or(forwarded, |now| forwarded.min(now));
+        Self {
+            started_at,
+            allowance_started_at: forwarded.min(sampled_at.unwrap_or(captured_at)),
+            enclosing: EnclosingClock::Since(started_at),
+            cause: crate::RuntimeShutdownCause::Requested,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -55,16 +84,14 @@ impl ShutdownState {
         }
     }
 
-    fn record_request(
-        &mut self,
-        started: tokio::time::Instant,
-        cause: crate::RuntimeShutdownCause,
-        enclosing: EnclosingClock,
-    ) -> tokio::time::Instant {
+    fn record_request(&mut self, candidate: ShutdownRequest) -> tokio::time::Instant {
         match &mut self.request {
             Some(request) => {
-                request.started_at = request.started_at.min(started);
-                if let EnclosingClock::Since(parent_started) = enclosing {
+                request.started_at = request.started_at.min(candidate.started_at);
+                request.allowance_started_at = request
+                    .allowance_started_at
+                    .min(candidate.allowance_started_at);
+                if let EnclosingClock::Since(parent_started) = candidate.enclosing {
                     request.enclosing = match request.enclosing {
                         EnclosingClock::Absent => EnclosingClock::Since(parent_started),
                         EnclosingClock::Since(current) => {
@@ -74,14 +101,7 @@ impl ShutdownState {
                 }
                 request.started_at
             }
-            None => {
-                self.request = Some(ShutdownRequest {
-                    started_at: started,
-                    enclosing,
-                    cause,
-                });
-                started
-            }
+            None => self.request.insert(candidate).started_at,
         }
     }
 }
@@ -182,7 +202,7 @@ impl ShutdownSignal {
         };
         if state.request.is_none() {
             task_state.mark_initiating();
-            state.record_request(self.now_or_lower_bound(), cause, EnclosingClock::Absent);
+            state.record_request(ShutdownRequest::native(self.now_or_lower_bound(), cause));
         }
         drop(state);
         self.publish_request();
@@ -223,7 +243,7 @@ impl ShutdownSignal {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.request.is_none() {
-                state.record_request(self.now_or_lower_bound(), cause, EnclosingClock::Absent);
+                state.record_request(ShutdownRequest::native(self.now_or_lower_bound(), cause));
             }
         }
         self.publish_request();
@@ -238,7 +258,7 @@ impl ShutdownSignal {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let clamped = started.min(self.now_or_lower_bound());
-            state.record_request(clamped, cause, EnclosingClock::Absent);
+            state.record_request(ShutdownRequest::native(clamped, cause));
         }
         self.publish_request();
     }
@@ -270,6 +290,15 @@ impl ShutdownSignal {
             .map(|request| request.started_at)
     }
 
+    pub(crate) fn allowance_started_at(&self) -> Option<tokio::time::Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .request
+            .as_ref()
+            .map(|request| request.allowance_started_at)
+    }
+
     pub(crate) fn enclosing_clock(&self) -> EnclosingStopClock {
         EnclosingStopClock(self.state.clone())
     }
@@ -278,14 +307,21 @@ impl ShutdownSignal {
         &self,
         started: tokio::time::Instant,
     ) -> tokio::time::Instant {
+        self.request_enclosing_with_sample(started, || self.clock.sample())
+    }
+
+    fn request_enclosing_with_sample(
+        &self,
+        started: tokio::time::Instant,
+        sample: impl FnOnce() -> Option<tokio::time::Instant>,
+    ) -> tokio::time::Instant {
         let earliest = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let clamped = started.min(self.now_or_lower_bound());
-            state.record_request(
-                clamped,
-                crate::RuntimeShutdownCause::Requested,
-                EnclosingClock::Since(clamped),
-            )
+            state.record_request(ShutdownRequest::enclosing(
+                started,
+                sample(),
+                self.clock.captured_at,
+            ))
         };
         self.publish_request();
         earliest
@@ -309,7 +345,7 @@ impl ShutdownSignal {
         loop {
             updates.borrow_and_update();
             let started = self
-                .requested_at()
+                .allowance_started_at()
                 .expect("phase wait follows a stop request");
             let deadline = started
                 .checked_add(allowance)
@@ -384,15 +420,69 @@ mod tests {
             state.interruption_time(|| None),
             InterruptionTime::BeforeStop { sampled_at: None }
         ));
-        state.record_request(
+        state.record_request(ShutdownRequest::native(
             tokio::time::Instant::now(),
             crate::RuntimeShutdownCause::Requested,
-            EnclosingClock::Absent,
-        );
+        ));
         assert!(matches!(
             state.interruption_time(|| panic!("an existing stop needs no sample")),
             InterruptionTime::DuringStop
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_sample_uses_capture_only_for_the_local_allowance() {
+        use crate::settlement::{RuntimeShutdownObservations, TaskRegistry};
+        use crate::{
+            RuntimeCallbackFailure, RuntimeSettlement, RuntimeShutdownReport,
+            RuntimeShutdownSettlement,
+        };
+        use futures_util::FutureExt;
+        use tokio::time::{Instant, advance};
+
+        let (stop, _) = ShutdownSignal::channel();
+        let registry = TaskRegistry::supervised(stop.clone());
+        let captured = Instant::now();
+        advance(Duration::from_secs(2)).await;
+        let callback = Instant::now();
+        registry.record_callback(RuntimeCallbackFailure::TimedOut {
+            callback: "handler",
+        });
+        advance(Duration::from_secs(2)).await;
+        let forwarded = Instant::now();
+
+        assert_eq!(
+            stop.request_enclosing_with_sample(forwarded, || None),
+            forwarded
+        );
+        assert_eq!(stop.enclosing_clock().started_at(), Some(forwarded));
+        assert_eq!(stop.allowance_started_at(), Some(captured));
+        assert!(
+            stop.phase_elapsed(Duration::from_secs(3))
+                .now_or_never()
+                .is_some()
+        );
+        // A later successful forward must acknowledge the original stop again.
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(stop.handle().request_since(Instant::now()), forwarded);
+        let (observations, pending) = registry.settlement_snapshot();
+        assert!(pending.is_empty());
+        let report = RuntimeShutdownReport::from_observations(
+            stop.cause(),
+            Vec::new(),
+            observations,
+            RuntimeShutdownSettlement::Settled,
+            RuntimeShutdownObservations::default(),
+        );
+        let RuntimeSettlement::StoppedWithFailures(stopped) =
+            crate::low_level::classify_assuming_owned_callbacks(report)
+        else {
+            panic!("a strictly historical callback allows owned-callback cleanup")
+        };
+        assert_eq!(
+            stopped.report().latest_prior_callback_interruption_at(),
+            Some(callback)
+        );
     }
 
     fn test_task_id() -> tokio::task::Id {

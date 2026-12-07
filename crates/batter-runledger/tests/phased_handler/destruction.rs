@@ -101,6 +101,10 @@ async fn native_adapter_retains_callback_returns_and_destruction_panics() {
         assert!(
             matches!(run.exit, HandlerExit::Returned(Err(ref e)) if e.code == "test.phase_destruction")
         );
+        assert_eq!(
+            run.callback_interruptions,
+            [JobCallbackInterruption::Panicked; 2]
+        );
         assert!(final_destroyed.load(Ordering::SeqCst));
         let Some(PhasedJobFailure::Phases(PhasedFailure::Report(report))) =
             failure.lock().unwrap().take()

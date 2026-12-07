@@ -10,7 +10,7 @@ use batter_core::{
 };
 use batter_runledger::{
     JobFinalization, JobWork, PhasedJob, PhasedJobFailure, PhasedJobHandler,
-    test_support::{HandlerExit, HandlerInvocation},
+    test_support::{HandlerExit, HandlerInvocation, JobCallbackInterruption},
 };
 use runledger_core::{
     jobs::{JobCompletion, JobFailure, JobType},
@@ -154,6 +154,12 @@ async fn borrowed_services_finalize_success_error_panic_and_work_timeout() {
             .await;
         assert!(finalized.load(Ordering::SeqCst));
         assert!(run.exit_hook_panics.is_empty());
+        let expected = match mode {
+            Mode::WorkPanic => &[JobCallbackInterruption::Panicked][..],
+            Mode::WorkTimeout => &[JobCallbackInterruption::TimedOut][..],
+            _ => &[],
+        };
+        assert_eq!(run.callback_interruptions, expected);
         if matches!(mode, Mode::Success) {
             assert!(matches!(run.exit, HandlerExit::Returned(Ok(_))));
             assert_eq!(run.persisted.checkpoint, Some(json!(8)));

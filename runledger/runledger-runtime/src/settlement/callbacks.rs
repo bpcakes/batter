@@ -117,7 +117,7 @@ impl RuntimeCallbackHistory {
     }
 
     #[must_use]
-    pub(crate) const fn has_truncated_during_stop(self) -> bool {
+    pub(crate) const fn min_evicted_during_stop(self) -> Option<NonZeroU64> {
         match self {
             Self::None {
                 truncated_during_stop,
@@ -125,12 +125,15 @@ impl RuntimeCallbackHistory {
             | Self::Exact {
                 truncated_during_stop,
                 ..
-            } => truncated_during_stop > 0,
-            Self::UncertainBoundary { .. } => true,
+            } => NonZeroU64::new(truncated_during_stop),
+            Self::UncertainBoundary {
+                min_truncated_during_stop,
+                ..
+            } => Some(min_truncated_during_stop),
             Self::Unsampled {
                 min_truncated_during_stop,
                 ..
-            } => min_truncated_during_stop > 0,
+            } => NonZeroU64::new(min_truncated_during_stop),
         }
     }
 }

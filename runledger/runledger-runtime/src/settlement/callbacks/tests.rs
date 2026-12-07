@@ -16,14 +16,11 @@ fn report(history: &CallbackHistory, stop: &ShutdownSignal) -> RuntimeShutdownRe
     )
 }
 
-#[tokio::test(start_paused = true)]
-async fn unsampled_interruptions_share_the_rings_and_are_never_stop_time_evidence() {
-    let (stop, _) = ShutdownSignal::channel();
-    let mut history = CallbackHistory::default();
+async fn aborted_observer() -> RuntimeTaskRecord {
     let task = tokio::spawn(pending::<()>());
     let id = task.id();
     task.abort();
-    let abort = RuntimeTaskRecord {
+    RuntimeTaskRecord {
         task: "observer",
         id,
         abort_requested: true,
@@ -31,7 +28,14 @@ async fn unsampled_interruptions_share_the_rings_and_are_never_stop_time_evidenc
             task.await.expect_err("the pending observer was aborted"),
         )),
         disposition: RuntimeTaskDisposition::Observed,
-    };
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsampled_interruptions_share_the_rings_and_are_never_stop_time_evidence() {
+    let (stop, _) = ShutdownSignal::channel();
+    let mut history = CallbackHistory::default();
+    let abort = aborted_observer().await;
 
     // Alternate timed and untimed entries so both kinds also face eviction.
     let limit = MAX_RECENT_PRIOR_RECORDS;
@@ -84,4 +88,29 @@ async fn unsampled_interruptions_share_the_rings_and_are_never_stop_time_evidenc
     assert_eq!(frozen.descendants().len(), limit / 2);
     assert_eq!(frozen.unsampled_callback_failures().len(), limit / 2);
     assert_eq!(frozen.unsampled_aborts().len(), limit / 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn evicted_stop_time_abort_has_no_callback_identity() {
+    let (stop, _) = ShutdownSignal::channel();
+    let mut history = CallbackHistory::default();
+    let cutoff = Instant::now();
+    history.record_prior_abort(Some(cutoff), aborted_observer().await);
+    for _ in 0..MAX_RECENT_PRIOR_RECORDS {
+        history.record_prior_abort(None, aborted_observer().await);
+    }
+    let waiting = report(&history, &stop);
+    stop.request_enclosing_since(cutoff);
+    let RuntimeSettlement::Unsettled(unsettled) = waiting.classify_assuming_owned_callbacks()
+    else {
+        panic!("evicted stop-time evidence must deny cleanup")
+    };
+    assert!(
+        matches!(unsettled.failure(), RuntimeShutdownFailure::EvictedStopInterruptions { at_least }
+        if *at_least == NonZeroU64::MIN)
+    );
+    let report = unsettled.report();
+    assert!(report.callback_failures().is_empty());
+    assert!(report.descendants().is_empty());
+    assert_eq!(report.unsampled_aborts().len(), MAX_RECENT_PRIOR_RECORDS);
 }

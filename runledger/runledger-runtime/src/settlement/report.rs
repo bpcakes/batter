@@ -526,10 +526,8 @@ impl RuntimeShutdownReport {
         during_stop
             .or_else(|| {
                 self.callback_history()
-                    .has_truncated_during_stop()
-                    .then_some(RuntimeShutdownFailure::CallbackInterrupted {
-                        callback: "truncated_stop_history",
-                    })
+                    .min_evicted_during_stop()
+                    .map(|at_least| RuntimeShutdownFailure::EvictedStopInterruptions { at_least })
             })
             .or_else(|| self.earlier_callback_failure())
     }
