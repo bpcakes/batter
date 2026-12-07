@@ -154,3 +154,101 @@ async fn provider_work_expiry_leaves_the_final_state_reserve() -> Result<(), bat
     assert_eq!(returned_failure(run).code, CODE_STATE_UNAVAILABLE);
     Ok(())
 }
+
+struct AdmissionWaitProbe {
+    admission: Bulkhead,
+    use_wait_margin: bool,
+}
+#[async_trait]
+impl PhasedJobHandler for AdmissionWaitProbe {
+    type Output = AdmissionError;
+    type Error = JobFailure;
+    fn job_type(&self) -> JobType<'static> {
+        JobType::new("probe.admission_wait")
+    }
+    async fn work(&self, scope: JobWork<'_>, _: Value) -> Result<AdmissionError, JobFailure> {
+        let waits = self
+            .use_wait_margin
+            .then(|| super::super::phased::work_wait_budget(scope.context()));
+        let context = waits.as_ref().map_or(scope.context(), |w| w.context());
+        match self
+            .admission
+            .run(context, Admission::Wait, "probe.admission", |_| {
+                std::future::pending::<Result<(), JobFailure>>()
+            })
+            .await
+        {
+            Err(BulkheadError::NotAdmitted(error)) => {
+                if self.use_wait_margin {
+                    assert_eq!(
+                        scope.context().remaining(),
+                        super::super::phased::WORK_WAIT_MARGIN,
+                        "wait expired before the work-phase deadline"
+                    );
+                }
+                Ok(error)
+            }
+            other => panic!("held bulkhead must refuse admission on expiry: {other:?}"),
+        }
+    }
+    async fn finalize(
+        &self,
+        scope: JobFinalization<'_, AdmissionError, JobFailure>,
+    ) -> Result<JobCompletion, JobFailure> {
+        if self.use_wait_margin {
+            assert!(matches!(
+                scope.work().classify(),
+                Ok(AdmissionError::Interrupted(Interruption::DeadlineExceeded))
+            ));
+        } else {
+            assert!(matches!(
+                scope.work().classify().unwrap_err().returned_result(),
+                Err(CommandCause::Interrupted(Interruption::DeadlineExceeded))
+            ));
+        }
+        Err(JobFailure::timeout(
+            CODE_ADMISSION_INTERRUPTED,
+            "Provider admission timed out.",
+        ))
+    }
+    fn failed(&self, _: PhasedJobFailure<AdmissionError, JobFailure>) -> JobFailure {
+        JobFailure::timeout(CODE_ADMISSION_INTERRUPTED, "Provider admission timed out.")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_wait_margin_avoids_phase_interruption() -> Result<(), batter::BoxError> {
+    let worker = offline_worker().await?;
+    let holder = batter::operation::OperationOwner::new(Duration::from_secs(30))?;
+    let _held = worker
+        .admission
+        .hold(holder.context(), Admission::Wait)
+        .await?;
+    for use_wait_margin in [true, false] {
+        let (context, _) = owned_payload();
+        let handler = PhasedJob::new(
+            AdmissionWaitProbe {
+                admission: worker.admission.clone(),
+                use_wait_margin,
+            },
+            FINAL_STATE_RESERVE,
+        )?;
+        let run = HandlerInvocation::for_context(
+            FINAL_STATE_RESERVE + Duration::from_millis(400),
+            context,
+        )?
+        .execute(&handler, Value::Null)
+        .await;
+        let expected: &[runledger_core::jobs::JobCallbackInterruption] = if use_wait_margin {
+            &[]
+        } else {
+            &[runledger_core::jobs::JobCallbackInterruption::TimedOut]
+        };
+        assert_eq!(
+            run.contained_interruptions, expected,
+            "use_wait_margin={use_wait_margin}"
+        );
+        assert_eq!(returned_failure(run).code, CODE_ADMISSION_INTERRUPTED);
+    }
+    Ok(())
+}

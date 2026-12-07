@@ -292,10 +292,11 @@ async fn stale_terminal_sources(worker: &DeliveryWorker) -> Result<(), BoxError>
     Ok(())
 }
 
-/// Provider work expires while its only admission slot is held. The wait ends
-/// inside work, before the phase deadline, so no callback is interrupted, and
-/// the handler still commits the retained state with the final-state reserve,
-/// inside the native deadline, through the production `execute` path.
+/// Provider work expires while its only admission slot is held. The handler
+/// still commits the retained state with the final-state reserve, inside the
+/// native deadline, through the production `execute` path. The no-interruption
+/// wait margin is verified deterministically under paused time in
+/// `tests::phase_ownership`.
 async fn final_state_reserve_outlives_provider_work(
     worker: &DeliveryWorker,
 ) -> Result<(), BoxError> {
@@ -314,8 +315,6 @@ async fn final_state_reserve_outlives_provider_work(
             )
             .await;
     drop(held);
-    // A wait sharing the phase deadline would be destroyed and reported.
-    assert!(run.contained_interruptions.is_empty());
     // Returned rather than timed out: the state committed before the native deadline.
     let failure = returned_failure(run);
     assert_eq!(failure.kind, runledger_core::jobs::JobFailureKind::Timeout);
