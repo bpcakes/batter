@@ -304,8 +304,7 @@ async fn acknowledged_transactions_reuse_and_abandoned_transactions_retire() -> 
 )]
 async fn verification_uses_one_read_only_snapshot_and_preserves_ledger_policy() -> Result {
     use futures_util::FutureExt as _;
-    let url = std::env::var("DATABASE_URL")
-        .map_err(|_| std::io::Error::other("live checks require DATABASE_URL"))?;
+    let url = support::live_url("DATABASE_URL", "live checks require DATABASE_URL")?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect(&url)

@@ -10,7 +10,7 @@ use crate::encode::{
     message, parameter_description, row, verification_row,
 };
 use crate::frontend::{Target, Wire};
-use crate::peer::{Script, StalePlan};
+use crate::peer::{Script, StaleBindFailures, StalePlan};
 use std::collections::HashMap;
 
 /// Login and effective role of the profile every peer session satisfies: one
@@ -96,8 +96,8 @@ enum Session {
     Answering(Status),
     /// A decision's replies wait for the test's release at the next Sync.
     Withholding,
-    /// A decision's row was written; its CommandComplete is not queued yet.
-    Acknowledging(Ending),
+    /// A decision's row(s) were written; its CommandComplete is not queued yet.
+    Acknowledging { rows: usize, ending: Ending },
     /// The CommandComplete is queued; the rest waits for the release at Sync.
     Committing(Ending),
     /// An error was queued; PostgreSQL skips messages until Sync.
@@ -162,8 +162,8 @@ impl Conversation {
                 self.close(target, out);
                 Flush::Later
             }
-            (Session::Acknowledging(ending), _) => {
-                message(out, b'C', b"SELECT 1\0");
+            (Session::Acknowledging { rows, ending }, _) => {
+                message(out, b'C', format!("SELECT {rows}\0").as_bytes());
                 self.session = Session::Committing(ending);
                 self.respond(wire, out)
             }
@@ -195,11 +195,13 @@ impl Conversation {
                     self.fail(out, "42P05");
                     return Flush::Later;
                 }
-                let prepared = Prepared {
-                    kind: Kind::of(sql),
-                    parameters: described_parameters(sql, parameters),
+                let kind = Kind::of(sql);
+                let parameters = match (kind, self.script) {
+                    (Kind::Decision, Script::TruncatedDescribe) => Vec::new(),
+                    _ => described_parameters(sql, parameters),
                 };
-                self.statements.insert(name.clone(), prepared);
+                self.statements
+                    .insert(name.clone(), Prepared { kind, parameters });
                 message(out, b'1', &[]);
             }
             Wire::Describe(name) => match self.statements.get(name) {
@@ -265,7 +267,7 @@ impl Conversation {
     }
 
     fn bind(&mut self, kind: Kind, statement: &str, out: &mut Vec<u8>) {
-        if let (Kind::Decision, Script::StalePlan(reason)) = (kind, self.script) {
+        if let (Kind::Decision, Script::StalePlanBind(reason, failures)) = (kind, self.script) {
             match reason {
                 StalePlan::ChangedResultType => {
                     error_with_routine(out, "ERROR", "0A000", Some("RevalidateCachedQuery"));
@@ -276,9 +278,10 @@ impl Conversation {
                 }
             }
             // ErrorResponse precedes BindComplete. Skip the rest of the batch.
-            // A driver that sends the decision again would now receive a row.
             self.session = Session::Failed;
-            self.script = Script::Row(42);
+            if matches!(failures, StaleBindFailures::Once) {
+                self.script = Script::Row(42);
+            }
         } else {
             self.portal = Portal::Bound(kind);
             message(out, b'2', &[]);
@@ -312,11 +315,37 @@ impl Conversation {
                         Script::RowThenDeferredError(_) => Ending::DeferredError,
                         _ => Ending::Commit,
                     };
-                    self.session = Session::Acknowledging(ending);
+                    self.session = Session::Acknowledging { rows: 1, ending };
+                    return Flush::Now;
+                }
+                Script::RowsThenDeferredError(first, second) => {
+                    data_row(out, &[Some(first.to_be_bytes().to_vec())]);
+                    data_row(out, &[Some(second.to_be_bytes().to_vec())]);
+                    self.session = Session::Acknowledging {
+                        rows: 2,
+                        ending: Ending::DeferredError,
+                    };
                     return Flush::Now;
                 }
                 Script::Empty => message(out, b'I', &[]), // EmptyQueryResponse
-                Script::StalePlan(_) => self.fail(out, "34000"), // decision portal never bound
+                Script::TruncatedDescribe => row(out, 1),
+                Script::StalePlanBind(..) => self.fail(out, "34000"), // decision portal never bound
+                Script::StalePlanExecute(reason) => {
+                    match reason {
+                        StalePlan::ChangedResultType => {
+                            error_with_routine(
+                                out,
+                                "ERROR",
+                                "0A000",
+                                Some("RevalidateCachedQuery"),
+                            );
+                        }
+                        StalePlan::MissingStatement => {
+                            error(out, "ERROR", "26000");
+                        }
+                    }
+                    self.session = Session::Failed;
+                }
                 Script::Error => self.fail(out, "22012"),
                 Script::SilentExecution
                 | Script::SilentVerification

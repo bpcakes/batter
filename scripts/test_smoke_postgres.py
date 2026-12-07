@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest import mock
 
-from smoke_postgres import check_output, check_run, run_smoke
+from smoke_postgres import check_output, check_run, main as smoke_main, run_smoke
 
 
 # Real child processes exercise the same readiness/signal protocol as the smoke.
@@ -67,6 +67,18 @@ class ExitEvidence(unittest.TestCase):
                         'cleanup="other" outcome=Succeeded']:
             with self.subTest(cleanup=cleanup), self.assertRaisesRegex(RuntimeError, "pool cleanup"):
                 check_output(0, f'PostgreSQL lifecycle ready\nWARN cleanup observed {cleanup}\n')
+
+    def test_ambient_pghostaddr_is_rejected_before_running_smoke(self):
+        with mock.patch.dict(os.environ, {
+                    "DATABASE_URL": "postgres://fixture",
+                    "PGHOSTADDR": "192.0.2.1",
+                }, clear=True), \
+                mock.patch.object(sys, "argv", ["smoke_postgres.py", "--binary", sys.executable]), \
+                mock.patch("smoke_postgres.run_smoke") as invoked:
+            with self.assertRaises(SystemExit) as exited:
+                smoke_main()
+            self.assertNotEqual(exited.exception.code, 0)
+            invoked.assert_not_called()
 
 
 class ProcessEvidence(unittest.TestCase):

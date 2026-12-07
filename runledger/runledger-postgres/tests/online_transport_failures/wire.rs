@@ -13,6 +13,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -52,13 +53,29 @@ pub struct Relay {
     task: JoinHandle<io::Result<()>>,
 }
 
+fn upstream_target(options: &PgConnectOptions) -> (String, u16) {
+    assert!(
+        options.get_socket().is_none() && !options.get_host().starts_with('/'),
+        "TCP protocol relay tests require a TCP PostgreSQL fixture URL, not a Unix-domain socket"
+    );
+    let host = options
+        .to_url_lossy()
+        .query_pairs()
+        .find(|(key, _)| key == "hostaddr")
+        .map_or_else(
+            || options.get_host().to_owned(),
+            |(_, value)| value.into_owned(),
+        );
+    (host, options.get_port())
+}
+
 impl Relay {
     pub async fn start(options: &PgConnectOptions, fault: Fault) -> Self {
+        let upstream = upstream_target(options);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("relay listener");
         let address = listener.local_addr().expect("relay address");
-        let upstream = (options.get_host().to_owned(), options.get_port());
         let reached = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let delivered = Arc::new(Notify::new());
@@ -204,6 +221,7 @@ impl Relay {
             options: options
                 .clone()
                 .host("127.0.0.1")
+                .hostaddr(address.ip())
                 .port(address.port())
                 .ssl_mode(PgSslMode::Disable),
             reached,

@@ -63,6 +63,17 @@ class SqlxLiveControls(unittest.TestCase):
                 self.assertEqual(sqlx_live.main(), 1)
                 run.assert_not_called()
 
+    def test_ambient_pghostaddr_fails_before_invocation(self):
+        with patch.dict("os.environ", {
+                    "DATABASE_URL": "ordinary-redacted",
+                    "BATTER_SQLX_AUTH_ACCEPT_URL": "accepted-redacted",
+                    "BATTER_SQLX_ADMIN_URL": "admin-redacted",
+                    "PGHOSTADDR": "127.0.0.2",
+                }, clear=True), \
+                patch.object(sqlx_live, "run_parallel") as run:
+            self.assertEqual(sqlx_live.main(), 1)
+            run.assert_not_called()
+
     def test_main_discovers_then_executes_each_target(self):
         results = []
         for cases in sqlx_live.TARGETS.values():

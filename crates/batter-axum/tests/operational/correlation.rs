@@ -10,10 +10,7 @@ use axum::{
 use batter_axum::{
     CorrelationId, GuardedRouter, HttpBoundary, HttpFailure, ProbePath, RequestPolicy,
     ResponseConstructionBudget,
-    low_level::{
-        liveness, observe_http, operational_http, operational_http_with_quota, request_admission,
-        request_scope,
-    },
+    low_level::{operational_http, operational_http_with_quota, request_admission},
     quota_observation::{QuotaRecorder, QuotaTerminalFacts},
     render_infrastructure_failure,
 };
@@ -58,7 +55,7 @@ fn boundary(app: Router, handle: ShutdownHandle) -> Router {
         .with_infrastructure_json(),
         request_admission,
     ))
-    .route("/live", get(liveness))
+    .route("/live", get(|| async { StatusCode::OK }))
     .fallback(|| async { StatusCode::NOT_FOUND })
     .layer(middleware::from_fn(operational_http))
 }
@@ -345,7 +342,7 @@ async fn deadline_failure_uses_generated_id_even_when_info_spans_are_disabled() 
 }
 
 #[test]
-fn manual_request_scope_inside_operational_retains_identity_on_every_short_circuit() {
+fn manual_admission_inside_operational_retains_identity_on_every_short_circuit() {
     let capture = Capture::new();
     let responses = capture.block_on(async {
         let starting = ShutdownHandle::new_unapproved();
@@ -358,7 +355,7 @@ fn manual_request_scope_inside_operational_retains_identity_on_every_short_circu
             .route("/work", get(|| async { "unreachable" }))
             .route_layer(middleware::from_fn_with_state(
                 starting_policy,
-                request_scope,
+                request_admission,
             ))
             .layer(middleware::from_fn(operational_http));
         let starting = starting_app.oneshot(request("/work")).await.unwrap();
@@ -376,7 +373,7 @@ fn manual_request_scope_inside_operational_retains_identity_on_every_short_circu
             .route("/work", get(std::future::pending::<Response>))
             .route_layer(middleware::from_fn_with_state(
                 deadline_policy,
-                request_scope,
+                request_admission,
             ))
             .layer(middleware::from_fn(operational_http));
         let deadline = deadline_app.oneshot(request("/work")).await.unwrap();
@@ -681,41 +678,6 @@ async fn canonical_boundary_gates_default_custom_and_method_fallbacks_but_not_pr
             "nested fallback escaped admission while {phase}"
         );
     }
-}
-
-#[test]
-fn outer_observer_does_not_suppress_inner_operational_identity() {
-    let capture = Capture::new();
-    let (id, body) = capture.block_on(async {
-        let app = Router::new()
-            .route(
-                "/work",
-                get(
-                    |headers: HeaderMap,
-                     Extension(id): Extension<CorrelationId>,
-                     Extension(native): Extension<RequestId>| async move {
-                        assert_eq!(headers.get_all("x-request-id").iter().count(), 1);
-                        assert_eq!(headers["x-request-id"], *native.header_value());
-                        assert_eq!(id.as_str(), native.header_value().to_str().unwrap());
-                        id.to_string()
-                    },
-                ),
-            )
-            .layer(middleware::from_fn(operational_http))
-            .layer(middleware::from_fn(observe_http));
-        let response = app.oneshot(request("/work")).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        id_and_body(response).await
-    });
-    assert_eq!(body, id);
-    let text = capture.text();
-    let events = completion_fields(&text);
-    assert_eq!(events.len(), 1, "{text}");
-    assert!(
-        events[0].contains(&format!("request_id=\"{id}\"")),
-        "{text}"
-    );
-    assert!(!text.contains("secret-"), "{text}");
 }
 
 #[test]

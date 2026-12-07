@@ -1,6 +1,7 @@
 //! Scoped application work inside the existing managed transaction.
 
 use crate::managed::ConnectionDisposition;
+use crate::migration::NoTxMigrationPolicy;
 
 use super::{
     AppliedManagedObjects, ManagedApplyError, ManagedObjectManifest, PublicExecute, apply, catalog,
@@ -75,6 +76,7 @@ pub(crate) async fn migrate_and_apply_with<E>(
     migrator: &sqlx::migrate::Migrator,
     manifest: &ManagedObjectManifest,
     work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<(), E>,
+    no_tx: NoTxMigrationPolicy,
 ) -> Result<AppliedManagedObjects, ManagedApplyWithError<E>> {
     apply::migrate_and_apply(
         lease,
@@ -82,6 +84,7 @@ pub(crate) async fn migrate_and_apply_with<E>(
         manifest,
         async |connection, manifest| protected_work(connection, manifest, work).await,
         ConnectionDisposition::Close,
+        no_tx,
     )
     .await
 }

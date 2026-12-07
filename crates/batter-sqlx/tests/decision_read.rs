@@ -8,9 +8,9 @@
 //! nothing at once. The two deadline races that leave the reply unread can
 //! observe a TCP reset. Those cases check the received messages, the deadline
 //! decision and local pool disposition.
-//! `statement.rs` adds what reaches the wire as that statement, the refusal of
-//! drained query values before connecting, the physical cache requirement, empty
-//! commands, deadline precedence, the shared budget and argument encoding errors.
+//! `statement.rs` adds what reaches the wire as that statement, the physical
+//! cache requirement, empty commands, deadline precedence, first-poll budget
+//! activation, and checked scalar decoding vs mapper errors.
 //! `acknowledgement.rs` withholds the end of the response to check when rows
 //! reach mappers. A pooled-query control shows the pool-return handshake.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
@@ -28,28 +28,37 @@ mod observation;
 mod peer;
 #[path = "decision_read/protocol.rs"]
 mod protocol;
+#[path = "decision_read/stale_plan.rs"]
+mod stale_plan;
 #[path = "decision_read/statement.rs"]
 mod statement;
 
 use batter_core::operation::{Interruption, OperationContext, OperationOwner, RootDeadline};
 use batter_sqlx::{
-    FailureClass, PgDecisionError, PgDecisionRead, PgDecisionStage, PgProfiledPool, PgQueryHandle,
+    FailureClass, PgDecisionDecode, PgDecisionError, PgDecisionQuery, PgDecisionRead,
+    PgDecisionStage, PgProfiledPool, PgQueryHandle,
 };
 use frontend::Frontend;
 use peer::{End, MARKER, OBSERVE, Peer, Script};
 use protocol::VALIDATION;
-use sqlx::{
-    Postgres, Row,
-    postgres::{PgArguments, PgRow},
-    query::QueryScalar,
+use sqlx::{Row, postgres::PgRow};
+use std::{
+    error::Error,
+    fmt::Debug,
+    future::Future,
+    pin::{Pin, pin},
+    time::Duration,
 };
-use std::{error::Error, fmt::Debug, future::Future, pin::Pin, pin::pin, time::Duration};
 
 const SQL: &str = "SELECT 42::bigint AS decision";
 const BUDGET: Duration = Duration::from_secs(5);
 
-fn query() -> QueryScalar<'static, Postgres, i64, PgArguments> {
-    sqlx::query_scalar(SQL)
+fn query() -> PgDecisionQuery<impl PgDecisionDecode<Output = i64>> {
+    PgDecisionQuery::scalar(SQL)
+}
+
+fn unmapped() -> PgDecisionQuery {
+    PgDecisionQuery::new(SQL)
 }
 
 fn read<'pool>(
@@ -142,31 +151,6 @@ async fn idle(database: &PgProfiledPool) {
     .unwrap();
 }
 
-/// The executor drains a response before it returns a row, so the single-row
-/// fetches must keep its first row, not the last one they read.
-#[tokio::test]
-async fn single_row_fetches_return_the_first_of_several_rows() {
-    let peer = Peer::start(Script::Rows(1, 2)).await;
-    let database = peer.database();
-    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
-    let context = owner.context();
-    let one = read(&database, context).fetch_one(query()).await.unwrap();
-    assert_eq!(one, 1, "fetch_one returns the first row");
-    let optional = read(&database, context).fetch_optional(query()).await;
-    assert_eq!(
-        optional.unwrap(),
-        Some(1),
-        "fetch_optional returns the first row"
-    );
-    let mapped = sqlx::query(SQL).map(|row: PgRow| row.get::<i64, _>(0));
-    let first = read(&database, context).fetch_one(mapped).await.unwrap();
-    assert_eq!(first, 1, "a mapped fetch_one returns the first row");
-    let all = read(&database, context).fetch_all(query()).await;
-    assert_eq!(all.unwrap(), [1, 2], "fetch_all keeps every row in order");
-    assert_eq!(peer.accepted(), 4, "every read used its own connection");
-    database.pool().close().await;
-}
-
 fn interrupted(error: &PgDecisionError, expected: Interruption, at: PgDecisionStage) {
     assert!(
         matches!(error, PgDecisionError::Interrupted { reason, stage } if *reason == expected && *stage == at),
@@ -191,7 +175,7 @@ async fn every_fetch_shape_returns_its_result_and_retires_after_the_statement() 
     let all = read(&database, context).fetch_all(query()).await;
     assert_eq!(all.unwrap(), [42]);
     retired_after_statement(&peer, &database, 2).await;
-    let executed = read(&database, context).execute(sqlx::query(SQL)).await;
+    let executed = read(&database, context).execute(unmapped()).await;
     assert_eq!(executed.unwrap().rows_affected(), 1);
     retired_after_statement(&peer, &database, 3).await;
     assert_eq!(peer.accepted(), 4, "every read used its own connection");
@@ -209,7 +193,8 @@ async fn pooled_query_control_records_its_pool_return_handshake() {
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let queries =
         PgQueryHandle::within(database.pool(), owner.context(), BUDGET, "control", |e| e).unwrap();
-    assert_eq!(queries.fetch_one(query()).await.unwrap(), 7);
+    let native = || sqlx::query_scalar::<_, i64>(SQL);
+    assert_eq!(queries.fetch_one(native()).await.unwrap(), 7);
     let handshake = [
         Frontend::Query("BEGIN".into()),
         Frontend::Query("ROLLBACK".into()),
@@ -223,7 +208,7 @@ async fn pooled_query_control_records_its_pool_return_handshake() {
     peer.recorded(0, after_statement).await;
     assert_eq!(peer.transcript(0).end, End::Open, "returned, not retired");
     idle(&database).await;
-    assert_eq!(queries.fetch_one(query()).await.unwrap(), 7);
+    assert_eq!(queries.fetch_one(native()).await.unwrap(), 7);
     assert_eq!(peer.accepted(), 1, "the returned connection was reused");
     database.pool().close().await;
     assert_eq!(peer.ended(0).await.end, End::Terminated);
@@ -348,7 +333,7 @@ async fn interruptions_before_the_read_starts_never_connect() {
     );
     owner.cancel();
     let error = read(&database, owner.context())
-        .execute(sqlx::query(SQL))
+        .execute(unmapped())
         .await
         .unwrap_err();
     interrupted(
@@ -451,7 +436,7 @@ async fn result_observed_in_the_poll_that_cancels_or_expires_is_returned() {
     let peer = Peer::start(Script::Row(42)).await;
     let database = peer.database();
     let owner = OperationOwner::new(BUDGET).unwrap();
-    let cancelling = sqlx::query(SQL).map(|row: PgRow| {
+    let cancelling = PgDecisionQuery::new(SQL).map(|row: PgRow| {
         // SQLx has observed the whole result; cancel within this same poll.
         owner.cancel();
         row.get::<i64, _>(0)
@@ -463,7 +448,7 @@ async fn result_observed_in_the_poll_that_cancels_or_expires_is_returned() {
     let owner = OperationOwner::new(Duration::from_secs(2)).unwrap();
     let context = owner.context();
     let deadline = context.deadline().into_std();
-    let expiring = sqlx::query(SQL).map(|row: PgRow| {
+    let expiring = PgDecisionQuery::new(SQL).map(|row: PgRow| {
         // Block this poll until the deadline has passed, then return the value.
         std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
         std::thread::sleep(Duration::from_millis(20));
