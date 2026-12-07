@@ -324,7 +324,6 @@ async fn lock_compare_and_requeue_candidate_tx(
            )
          FOR NO KEY UPDATE"
     );
-    // Only the fixed column projection is interpolated; request values are bound.
     let row = sqlx::query_as::<_, CompareAndRequeueCandidateRow>(sqlx::AssertSqlSafe(sql))
         .bind(request.job_id)
         .bind(request.scope.organization_id())
@@ -371,7 +370,6 @@ async fn load_compare_and_requeue_candidate_for_classification_tx(
          WHERE id = $1
            AND organization_id IS NOT DISTINCT FROM $2::uuid"
     );
-    // Only the fixed column projection is interpolated; request values are bound.
     let row = sqlx::query_as::<_, CompareAndRequeueCandidateRow>(sqlx::AssertSqlSafe(sql))
         .bind(request.job_id)
         .bind(request.scope.organization_id())

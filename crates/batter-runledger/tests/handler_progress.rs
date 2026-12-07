@@ -23,7 +23,6 @@ use uuid::Uuid;
 
 const BUDGET: Duration = Duration::from_secs(10);
 
-/// Commits progress in a fixed sequence and reports each write's result.
 struct Writer(mpsc::UnboundedSender<Result<(), String>>);
 
 impl Writer {
@@ -59,9 +58,7 @@ impl JobExecutionHandler for Writer {
         self.0
             .send(result.map_err(|error| error.to_string()))
             .expect("test receives");
-        // A progress-only write keeps the committed checkpoint and total.
         self.write(execution, update(Some(4), None)).await;
-        // Retained total 10 rejects done 11; the update's own pair rejects -1.
         self.write(execution, update(Some(11), None)).await;
         self.write(execution, update(Some(-1), None)).await;
         if payload["mode"] == "expire" {
@@ -177,7 +174,6 @@ fn the_budget_is_accepted_like_any_operation_budget() {
     );
 }
 
-/// Reports the context it received.
 struct Identity;
 
 #[async_trait]
@@ -272,8 +268,6 @@ fn a_claimed_context_needs_a_positive_run_and_attempt() {
     assert!(HandlerInvocation::for_context(BUDGET, first).is_ok());
 }
 
-/// Writes the completed count in its payload without a total, as an attempt
-/// counting on from its checkpoint would, and reports the write's result.
 struct CountOn(mpsc::UnboundedSender<Result<(), String>>);
 
 #[async_trait]
@@ -305,8 +299,6 @@ impl JobExecutionHandler for CountOn {
 async fn a_resumed_attempt_writes_against_the_retained_progress() {
     let (report, mut reports) = mpsc::unbounded_channel();
     let handler = CountOn(report).into_job_handler();
-    // An earlier attempt committed 4 of 10 and the claimed cursor; the retry
-    // claimed the row with both.
     let retry = || {
         HandlerInvocation::for_context(BUDGET, claimed())
             .expect("claimed")
@@ -352,8 +344,6 @@ async fn a_resumed_attempt_writes_against_the_retained_progress() {
         "the write replaced done and kept the retained total"
     );
 
-    // Declared after a later checkpoint, the progress replaces only its own
-    // fields.
     let untouched = HandlerInvocation::for_context(BUDGET, claimed())
         .expect("claimed")
         .with_checkpoint(json!({ "cursor": 6 }))

@@ -330,7 +330,6 @@ impl DatabaseFixture {
 
     async fn open_pools(&mut self, plan: &ConnectionPlan) -> Result<(), sqlx::Error> {
         let resolved = plan.resolve(self.lease.database_url(), self.lease.database_name())?;
-        // Every pool is owned here before the first await; dispose closes them all.
         let pools = plan::construct(resolved, &mut self.pools);
         plan::check(&pools).await
     }

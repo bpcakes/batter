@@ -20,7 +20,6 @@ use support::complete;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), BoxError> {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     let policy = FixedWindowPolicy::new(
         PolicyId::new("api.submit")?,
@@ -28,7 +27,7 @@ async fn main() -> Result<(), BoxError> {
         1,
         Duration::from_secs(60),
     )?;
-    let hasher = KeyHasher::new([7; 32])?; // Deterministic test secret only.
+    let hasher = KeyHasher::new([7; 32])?;
     let quota = Quota::new(MemoryStore::new(MemoryStoreConfig::new(100)?));
     demonstrate_native_admission(&quota, &policy, &hasher).await?;
 
@@ -39,9 +38,6 @@ async fn main() -> Result<(), BoxError> {
         Ok(running.stopped())
     })?;
     let running = supervisor.start();
-    // Keep the body's failures inside this block as errors, never panics, so
-    // they cannot leave main before the supervisor has shut down; both
-    // outcomes reach `complete`, and the result is reported afterwards.
     let mut statuses = Vec::new();
     let served = async {
         running
@@ -51,8 +47,6 @@ async fn main() -> Result<(), BoxError> {
             .map_err(|_| std::io::Error::other("startup failed"))?;
         let response_budget = ResponseConstructionBudget::new(Duration::from_secs(1))?;
         let request_policy = RequestPolicy::new(running.operation_admission(), response_budget);
-        // Authentication returns the principal; the selector names its subject
-        // material and the boundary's deriver turns it into each policy's key.
         let boundary = HttpQuota::new(
             quota,
             vec![policy],
@@ -80,7 +74,6 @@ async fn main() -> Result<(), BoxError> {
                 }),
             ),
         );
-        // Production uses prepared.register_in(scope, listener). This finite demo uses its explicit test transport.
         let client = prepared.in_process();
         let peer: SocketAddr = "127.0.0.1:32100".parse()?;
         let probe = Request::builder().uri("/live").body(Body::empty())?;

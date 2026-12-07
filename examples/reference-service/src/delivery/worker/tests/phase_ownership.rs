@@ -73,7 +73,7 @@ async fn invocation_exit_reaches_provider_admission_and_calls() -> Result<(), ba
     let first = std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
     assert!(first.is_pending());
     let (work, waiting) = starts.recv().await.unwrap();
-    drop(run); // Native authority ends while work is pending.
+    drop(run);
     assert!(matches!(
         waiting.await?,
         Err(BulkheadError::NotAdmitted(AdmissionError::Interrupted(

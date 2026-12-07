@@ -118,10 +118,6 @@ async fn insert_job_succeeded_event_tx(
     Ok(())
 }
 
-/// Completes a leased job successfully.
-///
-/// Successful completion always persists `JobStage::Completed`. The optional
-/// completion update carries final progress, checkpoint, and output values.
 pub async fn complete_job_success(
     pool: &DbPool,
     job_id: Uuid,
@@ -138,7 +134,6 @@ pub async fn complete_job_success(
     .await
 }
 
-/// Completes an exact live job lease successfully.
 pub async fn complete_job_success_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -165,7 +160,6 @@ pub async fn complete_job_success_with_outcome(
     .await
 }
 
-/// Completes an exact live job lease successfully and returns its durable outcome.
 pub async fn complete_job_success_with_outcome_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,

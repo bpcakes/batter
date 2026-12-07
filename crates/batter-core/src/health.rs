@@ -188,8 +188,6 @@ impl<F, E> HealthMonitor<F, E> {
                 return;
             }
             self.publication.publish(observation);
-            // A fresh delay after completion/destruction, never an interval's
-            // catch-up schedule. Delayed polling cannot queue extra attempts.
             let next = Instant::now() + self.policy.probe_delay();
             tokio::select! {
                 biased;

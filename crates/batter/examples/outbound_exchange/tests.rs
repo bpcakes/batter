@@ -1,9 +1,3 @@
-//! Consumer-contract tests for the outbound example. Each fence decision for an
-//! outcome only the package can produce is driven by a real exchange against a
-//! test-owned loopback listener or a reserved connected client-side port; the
-//! mapping table adds the conservative `Unknown` values a caller may build by
-//! hand. Every client is built before its budget starts.
-
 use super::*;
 use batter::outbound_http::{
     ConnectFailure, MINIMUM_ATTEMPT, RESERVE, StartRefusal, UnknownReason,
@@ -55,8 +49,6 @@ async fn the_fixture_receipt_settles_the_fence_after_one_delivered_request() {
 
 #[tokio::test]
 async fn a_receipt_status_without_a_usable_body_keeps_the_fence_held() {
-    // The documented status arrived, but its body exceeds the receipt limit,
-    // so this application cannot read a receipt: the fence stays held.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = client(listener.local_addr().unwrap());
     let head = format!(
@@ -139,8 +131,6 @@ async fn a_budget_too_short_to_attempt_is_refused_unsent_and_still_recorded() {
 
 #[tokio::test]
 async fn parent_cancellation_in_flight_holds_the_fence_and_records_nothing() {
-    // The fixture reads the request and never answers. Cancelling the parent
-    // then cancels the work phase and the finalization phase together.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = client(listener.local_addr().unwrap());
     let (read, request_read) = oneshot::channel();
@@ -148,7 +138,6 @@ async fn parent_cancellation_in_flight_holds_the_fence_and_records_nothing() {
         let (mut stream, _) = listener.accept().await.unwrap();
         read_request(&mut stream).await.unwrap();
         let _ = read.send(());
-        // Keep the connection open without answering.
         let mut rest = [0; 64];
         while matches!(stream.read(&mut rest).await, Ok(count) if count > 0) {}
     });
@@ -179,7 +168,6 @@ async fn only_outcomes_that_prove_nothing_was_sent_release_the_fence() {
             .unwrap()
     };
     let limit = ResponseLimit::new(RESPONSE_LIMIT).unwrap();
-    // Real unsent outcomes: no caller can construct them.
     let not_started = request().send(Instant::now(), limit).await;
     let not_dispatched = request()
         .send(Instant::now() + Duration::from_secs(2), limit)

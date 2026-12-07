@@ -24,7 +24,6 @@ const CREATED_BUILD: &str =
     "CREATE INDEX CONCURRENTLY idx_job_queue_created_id ON job_queue(created_at DESC,id DESC)";
 const SNAPSHOT_BUILD: &str = "CREATE INDEX CONCURRENTLY idx_job_queue_missing_enqueue_request_snapshot ON job_queue(id) WHERE idempotency_key IS NOT NULL AND enqueue_request IS NULL";
 
-/// The canonical concurrent build for the index `invalid_index` leaves.
 fn canonical_build(prepare: bool) -> &'static str {
     if prepare {
         SNAPSHOT_BUILD
@@ -49,7 +48,6 @@ async fn invalid_index(pool: &PgPool, prepare: bool) -> &'static str {
     index
 }
 
-/// Leave `sql`'s concurrent build INVALID: a held writer outlasts its timeout.
 async fn interrupt_build(pool: &PgPool, sql: &'static str) {
     let writer = hold_writer_lock(pool).await;
     let mut builder = pool.acquire().await.expect("builder");
@@ -147,8 +145,6 @@ async fn preserves_replacement(prepare: bool) {
     assert_eq!(after, history);
 }
 
-/// Identity refusals are not lock refusals: retrying one would spend the
-/// five-second lock-retry budget before returning the same refusal.
 fn assert_prompt_refusal(refused_after: Duration) {
     assert!(
         refused_after < Duration::from_secs(4),
@@ -221,8 +217,6 @@ async fn relation_oid(pool: &PgPool, name: &str) -> i64 {
         .expect("relation oid")
 }
 
-/// A canonical INVALID index under the declared name is not the inspected one;
-/// only the exact-OID recheck under the repair locks can tell them apart.
 async fn refuses_changed_invalid_identity(prepare: bool) {
     let harness = Harness::fresh("online_repair_changed").await;
     let index = invalid_index(&harness.pool, prepare).await;
@@ -259,8 +253,6 @@ async fn refuses_changed_invalid_identity(prepare: bool) {
     assert_eq!(after, history);
 }
 
-/// Move the inspected index aside and leave a canonical INVALID build under
-/// the declared name, returning the replacement's OID.
 async fn swap_in_invalid_replacement(
     pool: &PgPool,
     index: &str,
@@ -279,7 +271,6 @@ async fn swap_in_invalid_replacement(
     replacement
 }
 
-/// The declared name's OID, the moved original's OID and the replacement's validity.
 async fn retained_identities(pool: &PgPool, index: &str, replacement: i64) -> (i64, i64, bool) {
     (
         relation_oid(pool, index).await,
@@ -323,9 +314,6 @@ async fn relation_absent(pool: &PgPool, name: &str) -> bool {
         .expect("relation lookup")
 }
 
-/// The documented operator recovery removes the inspected INVALID index while
-/// a startup is between inspection and repair. Nothing remains to lock, so the
-/// repair refuses the changed identity at once; the next startup builds it.
 async fn refuses_removed_invalid_identity(prepare: bool) {
     let harness = Harness::fresh("online_repair_removed").await;
     let index = invalid_index(&harness.pool, prepare).await;

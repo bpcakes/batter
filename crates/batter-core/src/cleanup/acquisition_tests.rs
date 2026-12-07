@@ -57,8 +57,6 @@ async fn raw_native_ready_resource_survives_future_destruction_panic_until_clean
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
 }
 
-/// Both supported finalizers only drop their capture, so skipping releases the
-/// resource while the report still lists the hook as not invoked.
 #[tokio::test]
 async fn skipped_drop_only_finalizers_release_their_resources_and_are_reported_skipped() {
     use crate::cleanup::SkipReason;

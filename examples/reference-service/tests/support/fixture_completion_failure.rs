@@ -94,7 +94,6 @@ async fn completion_case(
             .0
             .downcast::<ObservedRun<(), FixtureError>>()
             .expect("blocked admin close retains the completion owner");
-        // Both closes started, but neither has completed while checked out.
         assert!(diagnostic.is_closed() && session.is_closed());
         assert_eq!(diagnostic.size(), 1);
         assert_eq!(session.size(), 1);
@@ -173,8 +172,6 @@ async fn cancelled_run(
             let _entered = runtime.enter();
             FixtureSuite::new(harness).start(|_| Box::pin(async { Ok(()) }))
         };
-        // Real runtime cancellation before first poll, with no acquired lease or
-        // test-only driver hook. Admin pools belong to the surviving test runtime.
         drop(runtime);
         run
     })

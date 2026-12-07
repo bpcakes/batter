@@ -48,7 +48,6 @@ async fn combined_validation_rejects_each_setting_and_recovers_local_changes() -
                 Err::<(), _>(sqlx::Error::Protocol("retained rejection".into()))
             }).await?;
             assert!(matches!(rejection, Err(sqlx::Error::Protocol(message)) if message == "retained rejection"));
-            // The combined validation after recovery must observe restored state.
             let _ = tx.commit().await?;
         }
         Ok(())

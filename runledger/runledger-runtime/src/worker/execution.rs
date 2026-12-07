@@ -40,7 +40,6 @@ enum HeartbeatMaintenanceError {
     Persistence(runledger_postgres::Error),
 }
 
-/// Executes one claimed job and owns all state that belongs to that claim.
 pub(super) struct ClaimedJobExecution {
     pool: runledger_postgres::DbPool,
     registry: Arc<JobRegistry>,
@@ -431,8 +430,6 @@ impl ClaimedJobExecution {
     }
 }
 
-// Classify durable outcomes only. This function deliberately has no settlement
-// registry: deadline rejection cannot establish that execution was interrupted.
 fn map_handler_join(
     result: Result<Result<JobCompletion, JobFailure>, Box<dyn Any + Send>>,
     timeout_deadline: Instant,

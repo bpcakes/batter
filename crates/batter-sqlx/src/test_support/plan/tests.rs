@@ -75,7 +75,6 @@ fn password_login_replaces_only_credentials() {
     assert_eq!(identity(restricted), identity(&expected));
     assert_eq!(restricted.get_username(), "restricted");
     assert_eq!(password(restricted).as_deref(), Some("loginsecret"));
-    // The owner pool keeps its own credentials.
     assert_eq!(resolved[0].1.get_username(), "owner");
 }
 
@@ -158,7 +157,6 @@ fn an_unparseable_lease_url_keeps_its_native_parse_error() {
 
 #[tokio::test]
 async fn every_pool_registers_before_the_first_connectivity_check() {
-    // A closed loopback port: construction opens nothing, the check then fails.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -183,7 +181,6 @@ async fn every_pool_registers_before_the_first_connectivity_check() {
         check(&pools).await,
         Err(sqlx::Error::PoolTimedOut)
     ));
-    // Clones share the native owner, so closing the registry closes delivered pools.
     futures_util::future::join_all(registry.iter().map(PgPool::close)).await;
     assert!(pools.iter().all(PgPool::is_closed));
 }
@@ -202,7 +199,6 @@ async fn keys_select_their_own_pool_and_never_another_plans() {
     let foreign = second.pool(PlannedPool::lease_login(one()));
     let second = second.finish().unwrap();
     assert_ne!(first.id(), second.id());
-    // A clone is the same declaration, so its keys stay valid.
     assert_eq!(first.clone().id(), first.id());
     let options: PgConnectOptions = LEASE.parse().unwrap();
     let pools: Vec<PgPool> = (0..2)
@@ -210,7 +206,6 @@ async fn keys_select_their_own_pool_and_never_another_plans() {
         .collect();
     assert!(lookup(&pools, first.id(), owner).is_some_and(|pool| std::ptr::eq(pool, &pools[0])));
     assert!(lookup(&pools, first.id(), login).is_some_and(|pool| std::ptr::eq(pool, &pools[1])));
-    // `foreign` has index 0 in its own plan; it must not select `owner`.
     assert!(lookup(&pools, first.id(), foreign).is_none());
     assert!(lookup(&pools[..1], second.id(), foreign).is_some());
 }

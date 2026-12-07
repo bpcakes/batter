@@ -65,7 +65,6 @@ impl AcceptedIntentOutcome {
     }
 }
 
-/// Identity of the retained handoff that was observed conflicted.
 #[derive(Debug)]
 pub struct IntentConflict {
     intent_id: Uuid,
@@ -82,7 +81,6 @@ impl fmt::Display for IntentConflict {
 }
 impl std::error::Error for IntentConflict {}
 
-/// Canonical handoff rejection. Storage and known conflict stay distinct.
 pub enum RequiredIntentError {
     Conflict(IntentConflict),
     Storage(Error),

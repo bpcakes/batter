@@ -1,9 +1,5 @@
 //! `send_decided`: the application's decision is asked inside the exchange,
 //! after connection setup and before handoff.
-//!
-//! Every request goes to a loopback fault peer that counts connections, the
-//! bytes it reads, complete requests and closes, so each outcome is checked
-//! against what reached it.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -42,8 +38,6 @@ fn effect(client: &Client) -> PreparedRequest {
         .expect("a valid request")
 }
 
-/// A decision that records when it is invoked, not when it is first polled,
-/// and then allows.
 fn recorded(
     invoked: &AtomicBool,
 ) -> impl AsyncFnOnce(Instant) -> Verdict<&'static str, &'static str> + '_ {
@@ -53,8 +47,6 @@ fn recorded(
     }
 }
 
-/// The exchange ended, the peer closed its side, and not one request byte
-/// reached it: no byte read, so no complete request and no partial one.
 async fn assert_no_request(peer: &Peer) {
     peer.wait_closed(1).await;
     assert_eq!(peer.connections(), 1);
@@ -63,9 +55,6 @@ async fn assert_no_request(peer: &Peer) {
     assert_eq!(peer.received(), 0, "request bytes reached the peer");
 }
 
-/// The fixture behind `assert_no_request`: a request abandoned part-way is
-/// recorded and its bytes are counted, so "no request" means no request byte
-/// reached the peer.
 #[tokio::test]
 async fn the_peer_records_a_request_abandoned_part_way() {
     use tokio::io::AsyncWriteExt;
@@ -83,9 +72,6 @@ async fn the_peer_records_a_request_abandoned_part_way() {
     assert_eq!(peer.received(), partial.len());
 }
 
-/// The fixture behind the TLS setup checks accepts one ClientHello, whole or
-/// split across records, and rejects a request after it, another record
-/// type, a second handshake message and a cut record.
 #[test]
 fn the_client_hello_check_rejects_anything_but_one_hello() {
     let whole = [22, 3, 1, 0, 6, 1, 0, 0, 2, 0xaa, 0xbb];
@@ -150,7 +136,6 @@ async fn a_refused_connection_never_invokes_the_decision() {
 
 #[tokio::test]
 async fn a_stalled_tls_handshake_never_invokes_the_decision() {
-    // The connect timeout ends a handshake that never completes.
     let peer = Peer::start([Step::Sniff, Step::Hold]).await;
     let invoked = AtomicBool::new(false);
     let outcome = effect(&peer.tls_client(millis(300)))
@@ -169,8 +154,6 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
         !invoked.load(Ordering::SeqCst),
         "asked before TLS completed"
     );
-    // The connection carried its ClientHello, nothing after it and no
-    // request marker anywhere.
     peer.wait_closed(1).await;
     assert_client_hello_only(&peer.stream(0));
     assert_no_request_markers(&peer.stream(0), "/v1/effects");
@@ -193,10 +176,6 @@ async fn a_stalled_tls_handshake_never_invokes_the_decision() {
     assert_no_request_markers(&peer.stream(0), "/v1/effects");
 }
 
-/// A task that never leaves the exchange cooperative budget still sees the
-/// exchange deadline during a stalled TLS handshake, because the decided setup
-/// wait reads its stops directly. Every poll of the exchange here comes after
-/// the task's budget was spent.
 #[tokio::test(start_paused = true)]
 async fn a_setup_starved_of_budget_still_ends_at_the_exchange_deadline() {
     let peer = Peer::start([Step::Sniff, Step::Hold]).await;
@@ -211,7 +190,6 @@ async fn a_setup_starved_of_budget_still_ends_at_the_exchange_deadline() {
         }
         Poll::Ready(exchange.as_mut().poll(cx))
     };
-    // The first starved poll is still in setup, not refused at entry.
     let first = poll_fn(&mut poll_starved).await;
     assert!(
         first.is_pending(),
@@ -232,8 +210,6 @@ async fn the_decision_runs_on_the_established_connection_and_an_allowed_request_
     let deadline = after(Duration::from_secs(2));
     let outcome = request
         .send_decided(deadline, limit(1024), async |exchange_deadline| {
-            // The connection already exists; not one request byte reaches
-            // the peer while the decision runs.
             peer.wait_connections(1).await;
             tokio::time::sleep(millis(50)).await;
             Verdict::<_, ()>::Allow((exchange_deadline, peer.received()))
@@ -255,13 +231,10 @@ async fn the_decision_runs_on_the_established_connection_and_an_allowed_request_
     assert_eq!(request.body(), br#"{"effect":"example"}"#);
 }
 
-/// The caller's response limit reaches the handed-off exchange: a body larger
-/// than the limit is reported as too large, with the grant and the status.
 #[tokio::test]
 async fn an_allowed_request_keeps_the_callers_response_limit() {
     let peer = Peer::start([Step::Read, write(OK)]).await;
     let request = effect(&peer.client());
-    // The peer's body is six bytes.
     let outcome = request
         .send_decided(after(Duration::from_secs(2)), limit(4), async |_| {
             Verdict::<_, ()>::Allow("grant")
@@ -345,7 +318,6 @@ async fn a_decision_pending_at_the_deadline_is_dropped_and_undecided() {
     assert_no_request(&peer).await;
 }
 
-/// Clears its flag when the decision future that owns it is dropped.
 struct Alive(Arc<AtomicBool>);
 
 impl Drop for Alive {
@@ -354,13 +326,9 @@ impl Drop for Alive {
     }
 }
 
-/// How the peer ends a connection that carries no request yet. Either way it
-/// keeps reading, so a request written afterwards would reach it.
 #[derive(Clone, Copy, Debug)]
 enum Ending {
-    /// It ends its sending side (FIN).
     Close,
-    /// It answers before any request.
     Unsolicited,
 }
 
@@ -376,12 +344,6 @@ impl Ending {
     }
 }
 
-/// A verdict that follows the peer's end with no pause can go either way,
-/// because the exchange sees only an end its own idle read has returned. In
-/// every run, an outcome that claims unsent left no request byte at the peer,
-/// and any other outcome is a handoff. The private
-/// `transport/socket_decision_tests.rs` releases the verdict only after the
-/// client's read returned the end, and shows that case unsent.
 #[tokio::test]
 async fn a_peer_end_racing_the_verdict_never_claims_unsent_for_a_written_request() {
     for ending in [Ending::Close, Ending::Unsolicited] {
@@ -400,8 +362,6 @@ async fn a_peer_end_racing_the_verdict_never_claims_unsent_for_a_written_request
                 );
                 assert_no_request(&peer).await;
             } else {
-                // Handed off: `Unknown`, or `Responded` when the peer's early
-                // answer is read as the response.
                 assert!(
                     matches!(outcome, DecidedExchange::Handed("grant", _)),
                     "{ending:?}: {outcome:?}"
@@ -415,7 +375,6 @@ async fn a_peer_end_racing_the_verdict_never_claims_unsent_for_a_written_request
 async fn a_panicking_decision_propagates_from_a_spawned_exchange() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
     let request = effect(&peer.client());
-    // Spawning also shows that the exchange future is Send.
     let exchange = tokio::spawn(async move {
         request
             .send_decided(

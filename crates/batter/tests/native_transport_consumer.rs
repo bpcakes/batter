@@ -1,12 +1,6 @@
 //! Executed evidence that a facade consumer can compose the native Runlimit
 //! transport packages without declaring them, and that doing so stays visibly
 //! distinct from `batter::runlimit::http`.
-//!
-//! The application owns every trust-sensitive decision here: subject derivation,
-//! the exhaustive rejection mapping, the response status and which policy name
-//! is disclosed. Nothing in this file goes through Batter's protected
-//! quota-before-body assembly, and none of it acquires an operation deadline,
-//! admission ordering or telemetry from the foundation.
 
 use axum::{
     Extension, Router,
@@ -28,7 +22,6 @@ use batter::runlimit::native_transport::http::{draft_11::QuotaState, draft_12};
 use std::{convert::Infallible, time::Duration};
 use tower::ServiceExt;
 
-/// The disclosed policy name is an application choice, not a native identifier.
 const PUBLIC_NAME: &str = "reads";
 
 fn policy() -> FixedWindowPolicy {
@@ -41,8 +34,6 @@ fn policy() -> FixedWindowPolicy {
     .expect("validated fixed-window policy")
 }
 
-/// Derive the opaque subject from material this application trusts. The layer
-/// rebinds the unbound key to its own configured policy.
 fn subject(request: &Request<Body>, policy: &FixedWindowPolicy) -> Result<SubjectKey, Infallible> {
     let hasher = KeyHasher::new([11; 32]).expect("fixture key material");
     let owner = request
@@ -53,8 +44,6 @@ fn subject(request: &Request<Body>, policy: &FixedWindowPolicy) -> Result<Subjec
     Ok(hasher.hash_for(policy, owner).into_unbound_subject_key())
 }
 
-/// Every rejection category is named, so a new one becomes a compile error here
-/// rather than falling into a wildcard arm.
 fn reject(
     rejection: RateLimitRejection<
         Infallible,
@@ -64,8 +53,6 @@ fn reject(
     let (status, headers) = match rejection {
         RateLimitRejection::Key(never) => match never {},
         RateLimitRejection::Denied(Denial::QuotaExceeded(denial)) => {
-            // A denial does not state the quota that remains, so `-12` has no
-            // `RateLimit` field for it; its retry delay goes into Retry-After.
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::RETRY_AFTER,

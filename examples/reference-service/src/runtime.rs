@@ -339,8 +339,6 @@ fn check_application_shutdown(success: ShutdownSuccess) -> Result<(), BoxError> 
     Ok(())
 }
 
-/// Publish native close before returning the lazy pool. The explicit acquisition
-/// and schema stages that follow establish connectivity.
 fn register_pool(
     scope: &mut ProtectedStartupScope,
     pool_options: sqlx::postgres::PgPoolOptions,
@@ -455,7 +453,6 @@ mod tests {
             .unwrap();
         let invoked = Arc::new(AtomicBool::new(false));
         let flag = invoked.clone();
-        // Repeated selection fails before any listener is installed.
         let starting = Startup::scoped(supervisor, context(), cleanup_budget(), move |_| {
             Box::pin(async move {
                 flag.store(true, Ordering::SeqCst);

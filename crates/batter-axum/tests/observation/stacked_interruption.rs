@@ -128,7 +128,6 @@ async fn assert_case(mode: Boundary, finish: Finish, extensions: Extensions) {
         .with_subscriber(capture.dispatch.clone())
         .await
         .unwrap();
-    // Join native supervision before assertions, including a handler-only reply.
     handle.request();
     let report = running.wait().await.unwrap();
     assert!(report.is_success());

@@ -1,5 +1,3 @@
-//! Opt-in metrics collector settings in default and `metrics-export` builds.
-
 use crate::{load, source};
 use batter::settings::SettingsSource;
 use batter_example_reference_service::config::MaintenanceSettings;
@@ -16,8 +14,6 @@ fn assert_redacted(error: &batter::settings::SettingsError, field: &str) {
 #[test]
 fn unconfigured_export_is_disabled_and_maintenance_ignores_the_serving_name() {
     load(&[]).expect("export is opt-in");
-    // Captured environment may carry the serving-only name; dedicated maintenance
-    // overrides must not.
     let endpoint = "postgres://user@localhost/database?sslmode=disable";
     MaintenanceSettings::from_sources(
         None,
@@ -45,7 +41,6 @@ fn explicit_endpoint_without_the_feature_fails_instead_of_disabling_export() {
             "metrics export is not compiled into this build"
         );
     }
-    // Ambient OpenTelemetry names stay irrelevant without an explicit endpoint.
     let environment = source(&[("OTEL_EXPORTER_OTLP_HEADERS", "secret-marker")]);
     batter_example_reference_service::config::ServingSettings::from_sources(
         None,
@@ -111,7 +106,6 @@ mod enabled {
         let environment = source(&[("OTEL_EXPORTER_OTLP_HEADERS", "secret-marker")]);
         let error = ServingSettings::from_sources(None, environment, overrides).unwrap_err();
         assert_redacted(&error, "environment");
-        // Without an explicit endpoint the same ambient names are ignored.
         let environment = source(&[("OTEL_EXPORTER_OTLP_HEADERS", "secret-marker")]);
         ServingSettings::from_sources(None, environment, required())
             .expect("disabled export ignores OTEL_*");
@@ -131,7 +125,6 @@ mod enabled {
         .unwrap();
     }
 
-    /// Settings come only from injected sources; the live environment is hostile.
     pub(crate) fn ambient_child() {
         let settings = load(&[(NAME, VALID)]).expect("injected settings are valid");
         let error = batter_example_reference_service::runtime::prepare(settings).unwrap_err();

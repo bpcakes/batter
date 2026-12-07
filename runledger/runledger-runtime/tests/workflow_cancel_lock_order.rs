@@ -25,10 +25,6 @@ use support::{query_error_code, register_job_definition};
 
 mod support;
 
-// These tests observe blocking through SQL markers in pg_stat_activity. If a
-// marker changes, update the matching wait helper rather than weakening the
-// production SQL comments.
-
 async fn await_spawned_task<T>(
     handle: &mut JoinHandle<T>,
     timeout_duration: Duration,
@@ -1599,10 +1595,6 @@ async fn release_blocked_job_step_for_test(
     prerequisite: &WorkflowStepDbRecord,
     step: &WorkflowStepDbRecord,
 ) -> Uuid {
-    // This bypasses the normal release path deliberately: during the race under
-    // test, cancel owns the exclusive release advisory lock, so a real release
-    // would wait instead of inserting the late job row before cancel resumes.
-    // Keep this insert/update in sync with release_candidate_step_tx's job-step branch.
     let job_type = step
         .job_type
         .as_ref()

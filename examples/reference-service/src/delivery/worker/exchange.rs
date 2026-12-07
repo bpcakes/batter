@@ -1,8 +1,3 @@
-//! Own exchange execution and its interruption evidence at the same boundary.
-//!
-//! Consumers cannot mark a fence/provider call as started independently of
-//! executing it. The retained state survives destruction of interrupted work;
-//! it is observation for recovery, never proof of a remote effect.
 use super::phased::Action;
 use super::state::UnresolvedEffectState;
 use super::*;
@@ -44,7 +39,6 @@ impl Exchange {
         operation: &OperationContext,
         snapshot: &EffectSnapshot,
     ) -> Result<Result<ReconcileOutcome, ProviderCallError>, BulkheadError<JobFailure>> {
-        // This operation is only meaningful for retained uncertain dispatch.
         if snapshot.state != ProviderEffectState::ReconcileNeeded || !snapshot.retention_active {
             return Err(BulkheadError::Operation(OperationError::Failed(
                 state_failure(StateError::Invariant),
@@ -68,8 +62,6 @@ impl Exchange {
             )
             .await;
         if matches!(result, Ok(Ok(ReconcileOutcome::Absent))) {
-            // Lookup completed without an effect. Subsequent local planning
-            // must not inherit an interrupted-provider recovery obligation.
             *self.recovery.lock().expect("exchange recovery") = Recovery::Idle;
         }
         result
@@ -118,8 +110,6 @@ impl Exchange {
                     }
                     #[cfg(test)]
                     if self.hold_fence_ack {
-                        // Exercise committed SQL whose acknowledgement never reaches
-                        // work. This is not a simulated wire-level COMMIT failure.
                         std::future::pending::<()>().await;
                     }
                     *self.recovery.lock().expect("exchange recovery") = Recovery::Provider;

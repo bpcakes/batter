@@ -217,15 +217,11 @@ impl<E> ReadinessPolicy<E> {
         self.finish(decision, Response::default())
     }
 
-    /// Render a fresh decision with the application's renderer, then apply the
-    /// adapter-owned status, decision extension and severity.
     pub(crate) fn render(&self, parts: &Parts, renderer: &ReadinessRenderer) -> Response {
         let decision = self.decision();
         self.finish(decision, renderer(decision, parts).into_response())
     }
 
-    /// Replace the status and the decision and severity extensions, whatever a
-    /// renderer set, so only the decision and the severity policy select them.
     fn finish(&self, decision: ReadinessDecision, mut response: Response) -> Response {
         *response.status_mut() = readiness_status(decision);
         let extensions = response.extensions_mut();
@@ -235,7 +231,6 @@ impl<E> ReadinessPolicy<E> {
     }
 }
 
-/// An application renderer for readiness probe responses.
 pub(crate) type ReadinessRenderer =
     dyn Fn(ReadinessDecision, &Parts) -> PolicyResponse + Send + Sync;
 

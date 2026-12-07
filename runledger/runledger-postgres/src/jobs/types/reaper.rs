@@ -35,7 +35,6 @@ pub struct ReapedLeaseRecord {
     pub run_number: i32,
     pub attempt: i32,
     pub max_attempts: i32,
-    /// Checkpoint committed on the leased run before it was reaped.
     pub checkpoint: Option<Value>,
     pub worker_id: Option<String>,
     pub started_without_renewal_heartbeat: bool,
@@ -74,9 +73,7 @@ impl ReapExpiredLeaseCleanupOperation {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ReapExpiredLeaseCleanupError {
-    /// Bounded cleanup operation that failed after lease transitions committed.
     pub operation: ReapExpiredLeaseCleanupOperation,
-    /// Persistence error text for trusted operator diagnostics.
     pub error: String,
 }
 
@@ -97,9 +94,7 @@ pub struct ReapExpiredLeasesDetailedResult {
     pub reaped_leases: Vec<ReapedLeaseRecord>,
     pub deferred_row_error_count: usize,
     pub deferred_row_errors: Vec<ReapExpiredLeaseDeferredError>,
-    /// Quiesced reusable workflow claims removed in the bounded cleanup pass.
     pub workflow_active_claims_released: u64,
-    /// Stale execution-resource claims removed in the bounded cleanup pass.
     pub execution_resource_claims_released: u64,
     pub cleanup_errors: Vec<ReapExpiredLeaseCleanupError>,
 }

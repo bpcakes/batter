@@ -1,6 +1,3 @@
-//! Only the consuming methods on the two preflighted owners expose quota
-//! writes. Keeping them here gives them access to both owners' private fields.
-
 use std::collections::{BTreeSet, hash_map};
 
 use runlimit_core::{Allowance, BatchDecision, BatchError, CounterKey, Decision};
@@ -74,7 +71,6 @@ impl<A: BatchAlgorithm> PreflightedBatch<'_, A> {
         mut self,
         allowances: Vec<Allowance>,
     ) -> Result<(BatchDecision, BatchEffects), MemoryBatchError> {
-        // Both commit loops produce one allowance per write, so an empty result made no writes.
         let decision = BatchDecision::allowed(allowances)
             .map_err(|_| MemoryBatchError::InvalidBatch(BatchError::EmptyBatch))?;
         if let BatchEffects::Recorded(effects) = &mut self.effects {

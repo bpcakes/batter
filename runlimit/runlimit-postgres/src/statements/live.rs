@@ -1,10 +1,3 @@
-//! PostgreSQL's own check that every statement resolves where it runs.
-//!
-//! Each family's history migrates alone into an empty schema, and
-//! PostgreSQL prepares the family's statements there, under the
-//! `search_path` a limiter pins: it parses each one and resolves every name
-//! as it would at run time, without running it.
-
 use std::{
     collections::BTreeSet,
     str::FromStr as _,
@@ -24,16 +17,12 @@ use crate::{
     statements::{self, Statement},
 };
 
-/// Every published migration history; each installs alone.
 const HISTORIES: [BundledHistory; 3] = [
     BundledHistory::FixedWindow,
     BundledHistory::Gcra,
     BundledHistory::Attempts,
 ];
 
-/// The histories whose schema `statement` runs against: its family's, or
-/// every one for the session statements all transactions share. The match is
-/// exhaustive, so a new family names its history here.
 const fn histories_of(statement: Statement) -> &'static [BundledHistory] {
     match statement {
         Statement::FixedWindow(_) => &[BundledHistory::FixedWindow],
@@ -67,9 +56,6 @@ fn present_pghostaddr_panics_before_live_statement_check() {
     reject_ambient_hostaddr(HostAddressEnv::Present);
 }
 
-// The live suites' `tests/support` fixture is an integration-test module,
-// out of a unit test's reach, so this check provisions its own empty schema
-// and connects with the path a limiter pins, verified on connect.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn postgres_resolves_every_statement_in_its_familys_schema() {
@@ -97,8 +83,6 @@ async fn postgres_resolves_every_statement_in_its_familys_schema() {
         )
         .to_ascii_lowercase();
         administer(&admin, format!("CREATE SCHEMA {schema}")).await;
-        // A setup failure is kept like a preparation failure, so the schema
-        // is dropped before anything is reported.
         if let Err(failure) = check_history(&url, &schema, history, &inventory, &mut findings).await
         {
             findings
@@ -120,15 +104,12 @@ async fn postgres_resolves_every_statement_in_its_familys_schema() {
     );
 }
 
-/// What the check found: each statement prepared, and each failure.
 #[derive(Default)]
 struct Findings {
     prepared: BTreeSet<String>,
     failures: Vec<String>,
 }
 
-/// Connects inside the empty `schema`, checks `history` there, and closes
-/// the connection whatever the check found.
 async fn check_history(
     url: &str,
     schema: &str,
@@ -151,8 +132,6 @@ async fn check_history(
     checked
 }
 
-/// Verifies the search path, migrates `history` and prepares each statement
-/// that runs against it.
 async fn prepare_history(
     pool: &PgPool,
     schema: &PostgresSchema,
@@ -183,7 +162,6 @@ async fn prepare_history(
     Ok(())
 }
 
-/// Asks PostgreSQL to prepare `statement`, resolving every name in it.
 #[expect(
     clippy::disallowed_methods,
     reason = "PostgreSQL prepares each closed-set statement"
@@ -196,7 +174,6 @@ async fn prepare(pool: &PgPool, statement: Statement) -> Result<(), sqlx::Error>
         .map(drop)
 }
 
-/// Creates or drops the schema one history migrates into.
 #[expect(
     clippy::disallowed_methods,
     reason = "the live check administers its own schema"
@@ -208,7 +185,6 @@ async fn administer(admin: &PgPool, sql: String) {
         .expect("administer the check's schema");
 }
 
-/// The schemas `pool`'s connections search, implicit `pg_catalog` included.
 #[expect(
     clippy::disallowed_methods,
     reason = "the live check verifies its search path"

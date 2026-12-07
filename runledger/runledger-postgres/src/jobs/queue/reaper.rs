@@ -192,8 +192,6 @@ async fn defer_failed_row(
     error: &Error,
 ) -> Result<()> {
     log_sanitized_deferred_row_error(row, error);
-    // No workflow-step writes occur for a failed preparation. Keep the same
-    // per-row postponement and evidence as a rolled-back processing failure.
     sqlx::query!(
         "UPDATE job_queue
                      SET lease_expires_at = now() + ($3::bigint * interval '1 millisecond'),

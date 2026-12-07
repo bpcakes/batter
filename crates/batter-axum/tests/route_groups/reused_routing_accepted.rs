@@ -1,7 +1,3 @@
-//! Arrival-shaped requests, including the supported migration that copies
-//! application extensions by type, still route as fresh arrivals, and
-//! ordinary nested routing inside one dispatch keeps accumulating captures.
-
 use super::{
     capture::Capture,
     reused_routing::{Fixture, Label, REFUSAL_BODY, get_request, reusing},
@@ -43,7 +39,6 @@ async fn a_boundary_built_internal_failure_carries_no_refusal_marker() {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(response.extensions().get::<InProcessRefusal>().is_none());
     assert!(response.headers().contains_key("x-request-id"));
-    // The same sanitized body: only the marker separates a refusal from it.
     assert_eq!(body_text(response).await, REFUSAL_BODY);
 }
 
@@ -62,8 +57,6 @@ async fn a_dispatched_response_drops_a_refusal_marker_the_application_attached()
         .route(
             "/copied",
             get(move || async move {
-                // A marker read from an earlier refusal, beside the
-                // application's own response extension.
                 let mut response = "copied".into_response();
                 response.extensions_mut().insert(marker);
                 response.extensions_mut().insert(Label("kept"));
@@ -74,7 +67,6 @@ async fn a_dispatched_response_drops_a_refusal_marker_the_application_attached()
             "/forwarded",
             get(move || {
                 let (client, reused) = (forwarding.clone(), captured.clone());
-                // The inner client's refusal, returned whole.
                 async move { client.request(reusing("/view/9", reused)).await }
             }),
         );
@@ -92,9 +84,6 @@ async fn a_dispatched_response_drops_a_refusal_marker_the_application_attached()
     assert!(copied.headers().contains_key("x-request-id"));
     assert_eq!(body_text(copied).await, "copied");
 
-    // The handler ran, so this is a response the outer boundary built: it
-    // has the inner refusal's status and body, a correlation header, and no
-    // marker.
     let forwarded = outer.request(get_request("/forwarded")).await;
     assert_eq!(forwarded.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(forwarded.extensions().get::<InProcessRefusal>().is_none());
@@ -113,8 +102,6 @@ fn copying_application_extensions_by_type_routes_as_a_fresh_arrival() {
         let captured = fixture.captured(source).await;
         let source_id = captured.get::<CorrelationId>().unwrap().to_string();
 
-        // The supported migration: a fresh request with the application's
-        // own extension copied by type, never the whole map.
         let mut fresh = get_request("/view/9");
         fresh
             .extensions_mut()
@@ -133,7 +120,6 @@ fn copying_application_extensions_by_type_routes_as_a_fresh_arrival() {
         assert_eq!(count(&fixture.views), 1);
         (source_id, response_id, body_text(response).await)
     });
-    // The destination's own capture and pattern, not the source's.
     assert_eq!(
         body,
         "id=9;route=/view/{id};label=Some(\"carried\");peer=None"
@@ -169,8 +155,6 @@ fn nested_routing_inside_one_dispatch_keeps_every_capture() {
             "/outer/{outer_id}",
             GuardedRouter::new().nest("/inner/{inner_id}", item),
         );
-        // An admitted router is dispatched again after the native root
-        // fallback has already written an empty capture list.
         let admitted = GuardedRouter::from_router(
             Router::new().route(
                 "/declared/{declared_id}",
@@ -210,8 +194,6 @@ fn nested_routing_inside_one_dispatch_keeps_every_capture() {
     assert!(!text.contains("ERROR"), "{text}");
 }
 
-/// Send `body` to `path` through a service behind `limit` that hands each
-/// request to `client` whole.
 async fn forwarded_behind(
     limit: axum::extract::DefaultBodyLimit,
     client: &batter_axum::InProcessClient,
@@ -239,10 +221,6 @@ fn sized(path: &str, body: Vec<u8>) -> axum::extract::Request {
         .unwrap()
 }
 
-/// Axum settings that a layer outside the client writes into the request are
-/// not routing records. They reach the router like application extensions,
-/// a limit set inside the boundary replaces them, and the documented rebuild
-/// drops them.
 #[tokio::test]
 async fn a_body_limit_chosen_outside_the_client_reaches_the_router() {
     use axum::extract::DefaultBodyLimit;
@@ -258,22 +236,16 @@ async fn a_body_limit_chosen_outside_the_client_reaches_the_router() {
         .unwrap()
         .in_process();
     let ten = || b"ten bytes!".to_vec();
-    // Axum's default limit is 2 MiB.
     let large = || vec![b'x'; 2 * 1024 * 1024 + 1];
 
     let outer = forwarded_behind(DefaultBodyLimit::max(4), &client, "/size", ten()).await;
     assert_eq!(outer.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert!(outer.extensions().get::<InProcessRefusal>().is_none());
-    // A limit set inside the boundary overwrites the outer one.
     let inner = forwarded_behind(DefaultBodyLimit::max(4), &client, "/own-limit", ten()).await;
     assert_eq!(body_text(inner).await, "10");
-    // An outer `disable()` removes Axum's default limit for the boundary's
-    // extractors, which a served request would hit.
     let disabled = forwarded_behind(DefaultBodyLimit::disable(), &client, "/size", large()).await;
     assert_eq!(body_text(disabled).await, (2 * 1024 * 1024 + 1).to_string());
 
-    // A request built fresh, as the rebuild migration does, carries no such
-    // setting and gets the default limit.
     assert_eq!(
         body_text(client.request(sized("/size", ten())).await).await,
         "10"

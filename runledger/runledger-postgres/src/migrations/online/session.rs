@@ -1,18 +1,5 @@
 use sqlx::PgConnection;
 
-/// The session's profile timeouts, saved while a concurrent build runs
-/// without them and restored afterwards so whatever follows on that session
-/// runs under the profile again: the cutover validation in the protected
-/// runner, or the next build in external preparation.
-///
-/// A concurrent build waits for in-flight writers and older snapshots, so a
-/// profile timeout would cancel it and leave an `INVALID` index behind. In
-/// the protected runner the migration is already recorded by then, so only a
-/// later startup could replace that index. While these bounds are lifted,
-/// PostgreSQL checks for a disconnected client at most one second apart
-/// (preserving a tighter configured check). This detects a closed socket on
-/// supported Unix servers; it does not bound network failure detection or
-/// promise backend death when the client runtime itself disappears.
 pub(super) struct ProfileTimeouts {
     statement: String,
     lock: String,

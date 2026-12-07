@@ -1,4 +1,3 @@
-//! Sealed dispatch over native SQLx PostgreSQL query types.
 mod scope;
 mod sealed;
 pub(crate) use sealed::Dispatch;

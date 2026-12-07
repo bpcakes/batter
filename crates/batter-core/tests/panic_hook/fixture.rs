@@ -1,6 +1,3 @@
-//! Parent-side driver: launch one child scenario with standard output and
-//! standard error captured separately, wait for it to exit, and check both.
-
 use crate::{
     capture::Capture,
     child::{SECRET, SECRET_CORE},
@@ -14,26 +11,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Failure guard for the whole child run.
 const GUARD: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(5);
 const SITE_PREFIX: &str = "batter-fixture:site:";
 
-/// How a scenario's child is launched.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Launch {
-    /// `RUST_BACKTRACE` for the child; unset means `0`.
     pub(crate) backtrace: Option<&'static str>,
-    /// Lower the open-descriptor limit through `/bin/sh` before `exec`.
     pub(crate) descriptor_limit: Option<u32>,
 }
 
-/// How the child must end.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Exit {
-    /// The scenario's fixture test passed.
     Success,
-    /// A panic escaped the libtest test function.
     UncaughtPanic,
 }
 
@@ -44,7 +34,6 @@ pub(crate) struct Finished {
     stderr: Output,
 }
 
-/// Run one scenario to completion; kill it at the guard.
 pub(crate) fn run(scenario: &'static str, launch: Launch) -> Finished {
     let (input, mut authority) = io::pipe().expect("launch pipe");
     let (stdout, stdout_writer) = io::pipe().expect("stdout pipe");
@@ -135,13 +124,11 @@ impl Running {
         );
     }
 
-    /// Kill unless the child already exited, then reap. Repeatable.
     fn reap(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.child.try_wait()? {
             return Ok(status);
         }
         if let Err(error) = self.child.kill() {
-            // A kill can race natural exit; keep that exit when it is visible.
             return self.child.try_wait()?.ok_or(error);
         }
         self.child.wait()
@@ -171,13 +158,9 @@ impl Finished {
         );
     }
 
-    /// Check the exit, then the stdout protocol records. Standard output never
-    /// receives hook output, so its shared panic detector stays meaningful.
     pub(crate) fn expect(&self, exit: Exit, required: &[&str]) -> &Self {
         let exited_as_expected = match exit {
             Exit::Success => self.status.success(),
-            // libtest's failure status, which is also std's status for a
-            // panic escaping `main`.
             Exit::UncaughtPanic => self.status.code() == Some(101),
         };
         if !exited_as_expected {
@@ -189,7 +172,6 @@ impl Finished {
         self
     }
 
-    /// The panic sites the child recorded on stdout, in order, with repeats.
     pub(crate) fn sites(&self) -> Vec<String> {
         self.stdout
             .text()
@@ -199,8 +181,6 @@ impl Finished {
             .collect()
     }
 
-    /// Standard error is exactly one redacted line per recorded panic, in
-    /// order, so nothing else (a payload, thread name or backtrace) appears.
     pub(crate) fn expect_redacted(&self, panics: usize) -> &Self {
         let sites = self.sites();
         if sites.len() != panics {
@@ -216,7 +196,6 @@ impl Finished {
         self.expect_no_secret()
     }
 
-    /// Standard error is empty although the child recorded `panics` panics.
     pub(crate) fn expect_silent(&self, panics: usize) -> &Self {
         if self.sites().len() != panics {
             self.fail(&format!("expected {panics} recorded panic sites"));
@@ -227,7 +206,6 @@ impl Finished {
         self.expect_no_secret()
     }
 
-    /// Neither stream contains the secret or its distinctive core.
     pub(crate) fn expect_no_secret(&self) -> &Self {
         for (stream, output) in [("stdout", &self.stdout), ("stderr", &self.stderr)] {
             let text = output.text();

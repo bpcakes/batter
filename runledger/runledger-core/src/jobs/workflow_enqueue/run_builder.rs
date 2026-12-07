@@ -95,10 +95,6 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         }
     }
 
-    /// Creates a new run builder from a raw workflow identifier string with checked validation.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] when `workflow_type` is blank.
     pub fn try_new(
         workflow_type: &'a str,
         metadata: &'a serde_json::Value,
@@ -134,7 +130,6 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         self
     }
 
-    /// Clears any previously configured workflow organization scope.
     #[must_use]
     pub fn clear_organization_id(mut self) -> Self {
         self.organization_id = None;
@@ -169,7 +164,6 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         self
     }
 
-    /// Clears any previously configured idempotency key.
     #[must_use]
     pub fn clear_idempotency_key(mut self) -> Self {
         self.idempotency_key = None;
@@ -191,27 +185,18 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         self
     }
 
-    /// Clears any previously configured reusable active key.
     #[must_use]
     pub fn clear_active_key(mut self) -> Self {
         self.active_key = None;
         self
     }
 
-    /// Declares the workflow step whose successful output becomes the workflow result.
-    ///
-    /// The key must be non-blank and must match one of the workflow steps when
-    /// [`Self::try_build`] is called.
     #[must_use]
     pub fn result_step_key(mut self, result_step_key: StepKey<'a>) -> Self {
         self.result_step_key = Some(result_step_key);
         self
     }
 
-    /// Declares the workflow result step from a raw step-key string.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError::BlankResultStepKey`] when `result_step_key` is blank.
     pub fn try_result_step_key(
         mut self,
         result_step_key: &'a str,
@@ -223,7 +208,6 @@ impl<'a> WorkflowRunEnqueueBuilder<'a> {
         Ok(self)
     }
 
-    /// Clears any previously configured workflow result step.
     #[must_use]
     pub fn clear_result_step_key(mut self) -> Self {
         self.result_step_key = None;

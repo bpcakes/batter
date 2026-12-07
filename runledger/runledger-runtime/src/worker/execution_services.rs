@@ -13,7 +13,6 @@ use tokio::time::{Duration, Instant, timeout_at};
 
 use super::execution::is_lease_owner_mismatch_error;
 
-/// Borrowed only for the worker-owned handler future; it cannot outlive it.
 pub(super) struct LeaseExecutionServices<'a> {
     pool: &'a DbPool,
     identity: JobLeaseIdentity<'a>,

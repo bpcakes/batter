@@ -207,8 +207,6 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         return policy.render_failure(HttpFailure::Internal, &parts);
     };
     let root = batter_core::operation::RootDeadline::at(deadline);
-    // Only a recorded request can start an owned body, so only it takes the
-    // continuation that body starts from.
     let admitted = match admitted::recorded_under(&parts.extensions) {
         Some(correlation_id) => {
             batter_core::lifecycle::low_level::admit_root_with_continuation(&policy.admission, root)
@@ -220,7 +218,6 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         return policy.render_failure(HttpFailure::Unavailable, &parts);
     };
     let context = owner.into_context();
-    // One request-scoped capability owns both the policy and the original parts.
     let responder = RequestInterruptionResponder::from_policy(&policy, &parts);
     let mut request = Request::from_parts(parts, body);
     request.extensions_mut().insert(responder.clone());

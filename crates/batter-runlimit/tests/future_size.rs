@@ -1,12 +1,5 @@
 //! Canonical quota and attempt futures stay small and `Send` when consumers
 //! compose them.
-//!
-//! The workspace suite runs these checks unoptimized and the verification
-//! matrix repeats them with `--release`. Futures are built against lazy pools and
-//! dropped unpolled. Native checks, native admission and admitted work are each
-//! erased once, so consumer work state never enters the quota future. Each must
-//! also be `Send`, as Axum handlers and `tokio::spawn` require; a regression
-//! fails to compile.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -30,13 +23,10 @@ use runlimit_postgres::{PostgresLimiter, PostgresSchema};
 
 use std::{convert::Infallible, future::Future, num::NonZeroU32, time::Duration};
 
-/// A schema for limiters whose pools never reach a database.
 fn unconnected_schema() -> PostgresSchema {
     PostgresSchema::new("public").expect("public is a valid schema name")
 }
 
-/// Unerased, the pooled query and `run_atomic_in` futures alone measured 24-79 KB
-/// and `AttemptRunner::run` 28 KB.
 const CANONICAL: usize = 4 * 1024;
 
 fn bounded(name: &str, future: impl Future + Send) {
@@ -53,7 +43,6 @@ fn lazy_pool() -> sqlx::PgPool {
         .unwrap()
 }
 
-/// Register expiry cleanup on a supervisor that is never started.
 fn maintained(pool: sqlx::PgPool) -> MaintainedLimiter<PostgresLimiter> {
     let second = Duration::from_secs(1);
     let mut supervisor = Supervisor::new(
@@ -121,7 +110,6 @@ async fn quota_futures_erase_native_checks_and_admitted_work() {
             Ok::<_, Infallible>(1)
         }),
     );
-    // The canonical supervised limiter delegates each check unchanged.
     let maintained = Quota::new(maintained(pool.clone()));
     bounded(
         "Quota<MaintainedLimiter<PostgresLimiter>>::run",
@@ -129,7 +117,6 @@ async fn quota_futures_erase_native_checks_and_admitted_work() {
             Ok::<_, Infallible>(1)
         }),
     );
-    // Work state that lives across an await stays in the heap allocation.
     bounded(
         "Quota::run with 16 KiB of work state",
         memory.run(&context, Checks::new(&checks).unwrap(), |_| async {
@@ -138,8 +125,6 @@ async fn quota_futures_erase_native_checks_and_admitted_work() {
             Ok::<_, Infallible>(state[0])
         }),
     );
-    // The handler shape from the original report: quota around a pooled query
-    // and an atomic workflow, all under one parent operation budget.
     bounded(
         "Quota::run composing PgQueryHandle and run_atomic_in",
         memory.run(&context, Checks::new(&checks).unwrap(), |work| {

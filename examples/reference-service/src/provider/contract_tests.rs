@@ -219,7 +219,6 @@ async fn stalled_response(
             .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 128\r\nconnection: close\r\n\r\n{")
             .await?;
     }
-    // Keep the socket open until the exchange has returned its native error.
     let _ = released.await;
     drop(stream);
     Ok(())

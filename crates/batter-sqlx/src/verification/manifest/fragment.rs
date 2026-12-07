@@ -1,11 +1,3 @@
-//! Additive, object-only grant fragments published by libraries.
-//!
-//! A library that owns PostgreSQL relations knows which objects, columns and
-//! privileges its own statements require. It does not know, and must not
-//! decide, the application's database policy. [`GrantFragment`] carries only
-//! object declarations so a library can publish the first without touching the
-//! second.
-
 use super::AuthorityAllowance;
 use super::{
     ColumnGrantGroup, DeclarationPurpose, ExactRoleManifest, Identifier, MAX_MANIFEST_INPUTS,
@@ -236,7 +228,6 @@ impl FragmentObjectPolicy {
         Ok(self)
     }
 
-    /// Permit a role reachable from the login to own this schema.
     #[must_use]
     /// Migration: replaces `allow_schema_owner(allow)` with an explicit allowance.
     /// See [`AuthorityAllowance`] for a construction example.
@@ -246,7 +237,6 @@ impl FragmentObjectPolicy {
         self
     }
 
-    /// Permit a role reachable from the login to own the fragment's relations.
     #[must_use]
     /// Migration: replaces `allow_relation_owner(allow)` with an explicit allowance.
     /// See [`AuthorityAllowance`] for a construction example.
@@ -280,7 +270,6 @@ impl FragmentObjectPolicy {
         Ok(self)
     }
 
-    /// Retain PostgreSQL's default PUBLIC `USAGE` on the relations' row types.
     #[must_use]
     /// Migration: replaces `allow_row_type_public_usage(allow)` with an explicit allowance.
     /// See [`AuthorityAllowance`] for a construction example.

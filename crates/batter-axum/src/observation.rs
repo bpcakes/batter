@@ -1,5 +1,3 @@
-//! Response facts and tracing lifetime, independent of admission policy.
-
 #[cfg(test)]
 mod tests;
 
@@ -16,32 +14,14 @@ use std::{
 use tokio::time::Instant;
 use tracing::{Instrument, Level};
 
-/// Shared facts owned by the outermost HTTP observer.
-///
-/// Its presence is only the single-observer marker. Operational ownership uses
-/// a distinct extension, so an observer outside [`crate::low_level::operational_http`]
-/// cannot suppress correlation setup. Nested Batter middleware publishes facts
-/// here without taking ownership of a second completion event.
 #[derive(Clone, Default)]
 pub(super) struct ObservationState(Arc<Retained>);
 
 #[derive(Default)]
 struct Retained {
     facts: Mutex<ObservationFacts>,
-    /// The span this request's events and nested work belong to, published
-    /// while its observer is alive so an owned response body can enter it
-    /// again. The observer clears it when it finishes: a request extension or
-    /// admitted request kept beyond the response must neither keep the span
-    /// open nor release it under another dispatcher. Shared behind an `Arc`,
-    /// so a reader clones the span, which calls into the subscriber, only
-    /// after releasing this lock.
-    ///
-    /// This record holds no dispatcher. It is shared request metadata that a
-    /// layer may keep or copy into another request, so one here would keep a
-    /// subscriber alive beyond its observer and could reach a request that
-    /// observer never saw. An owned body takes its dispatcher from the span
-    /// published here while there is one, and otherwise from the private
-    /// record of its own request's admission.
+    // Shared behind Arc so readers clone the span (calling into the subscriber)
+    // outside the lock. Holds no dispatcher to avoid leaking subscribers across requests.
     context: Mutex<Option<Arc<tracing::Span>>>,
 }
 
@@ -82,7 +62,6 @@ impl ObservationState {
         crate::lock(&self.0.context)
     }
 
-    /// The observing request's span context, while its observer is alive.
     pub(super) fn span(&self) -> Option<tracing::Span> {
         let published = self.published().clone();
         published.map(|span| tracing::Span::clone(&span))

@@ -1,4 +1,3 @@
-//! Protected work/finalization sequencing inside a native handler invocation.
 mod late;
 use crate::{JobPhasesRejection, job_phases};
 use batter_core::{
@@ -260,8 +259,6 @@ struct Driver<'a, H> {
     execution: JobExecution<'a>,
     state: DriverState,
 }
-// The kernel owns entry into work and one finalizer (work preflight may refuse).
-// Keeping these states together excludes payload/settlement flag combinations.
 enum DriverState {
     Ready(Value),
     Working,

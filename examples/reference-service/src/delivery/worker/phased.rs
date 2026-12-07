@@ -1,4 +1,3 @@
-//! The native invocation owns borrowed work, retained intent and final-state SQL.
 use super::*;
 use super::{exchange::Exchange, state::UnresolvedEffectState};
 use batter::{
@@ -202,7 +201,6 @@ impl PhasedJobHandler for Invocation<'_> {
             Ok(action) => return self.finish(scope.execution(), action).await,
             Err(failure) => failure,
         };
-        // A result returned at the boundary is evidence even when it arrived late.
         if let Ok(action) = failure.returned_result() {
             return self.finish(scope.execution(), action).await;
         }

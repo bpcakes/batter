@@ -123,7 +123,6 @@ impl Drop for SettlementFuture<'_> {
     }
 }
 
-// Forward concrete futures so return and future destruction are independently tested.
 impl PhasedJobHandler for LateProbe {
     type Output = usize;
     type Error = &'static str;
@@ -261,7 +260,6 @@ async fn failed_settlement_retains_both_phases_and_cannot_recover() {
         Settlement::Pending,
     ] {
         let (probe, services, context) = fixture(Work::Late, settlement);
-        // A borrowed handler lets the test inspect retained evidence without a public escape hatch.
         let selected = &probe.selected;
         let ordinary = &probe.ordinary;
         let handler = PhasedJob::new(Borrowed(&probe), Duration::from_millis(180)).unwrap();
@@ -323,7 +321,6 @@ async fn failed_settlement_retains_both_phases_and_cannot_recover() {
     }
 }
 
-// Preserve the callback futures themselves across the borrowing test wrapper.
 struct Borrowed<'a>(&'a LateProbe);
 impl PhasedJobHandler for Borrowed<'_> {
     type Output = usize;

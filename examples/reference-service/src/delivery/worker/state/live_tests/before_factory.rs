@@ -13,9 +13,6 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
-// Operation span creation is after the bulkhead's admission recheck and before
-// OperationContext's preflight. Delay there to exercise refusal without ever
-// entering the admitted callback; no production test hook or global subscriber.
 struct ExpireBeforeFactory {
     operation: &'static str,
     deadline: Arc<Mutex<Option<Instant>>>,

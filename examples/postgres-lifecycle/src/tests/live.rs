@@ -1,6 +1,3 @@
-//! Explicit live checks: external provisioning and no test bypass. Only the
-//! schema-stage case applies the example's own migration and managed objects.
-//! Each pool is created inside protected startup through the example's owner.
 use crate::tests::ComponentResult;
 
 use super::*;
@@ -164,9 +161,6 @@ async fn task_database_error_survives_shutdown_and_pool_close() {
     assert_exit(result, ExitCode::FAILURE);
 }
 
-/// The managed constraint trigger checks a note when its writer commits, so a
-/// transaction can still correct a blank note, while a blank commit fails,
-/// including one whose row key changed after the blank insert.
 async fn note_checked_at_commit(pool: &sqlx::PgPool) -> Result<(), BoxError> {
     let mut transaction = pool.begin().await?;
     let id: i64 =
@@ -178,7 +172,6 @@ async fn note_checked_at_commit(pool: &sqlx::PgPool) -> Result<(), BoxError> {
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
-    // A blank note fails at commit, also when the row's key moved after insert.
     for moves_key in [false, true] {
         let mut transaction = pool.begin().await?;
         sqlx::query("INSERT INTO lifecycle.records (note) VALUES (' ')")
@@ -220,7 +213,6 @@ async fn schema_stage_applies_managed_objects_and_gates_readiness() {
                 let objects = schema::managed_objects()?;
                 let _ = schema::apply(&pool, &context, &objects).await?;
                 schema::verify_release(&pool, &context, &objects).await?;
-                // The managed trigger keeps updated_at current.
                 let id: i64 = sqlx::query_scalar(
                     "INSERT INTO lifecycle.records (note, updated_at)
                      VALUES ('created', '2000-01-01') RETURNING id",
@@ -238,12 +230,10 @@ async fn schema_stage_applies_managed_objects_and_gates_readiness() {
                     return Err("managed trigger did not run".into());
                 }
                 note_checked_at_commit(&pool).await?;
-                // A repeated startup re-executes nothing.
                 let again = schema::apply(&pool, &context, &objects).await?;
                 if again.created_or_replaced() != 0 {
                     return Err("an unchanged startup re-executed managed objects".into());
                 }
-                // Out-of-band DDL fails the readiness gate until the next apply.
                 sqlx::query("DROP TRIGGER records_touch_updated_at ON lifecycle.records")
                     .execute(&pool)
                     .await?;

@@ -1,12 +1,3 @@
-//! The decision phase over real loopback sockets, composed from the
-//! production pieces: the transport's guard, hyper's HTTP/1 handshake and the
-//! decision phase. The client's reads are observed, and the decision is
-//! released only after the exchange's own idle read has returned what the
-//! peer sent, so each case shows the property itself: an end that read
-//! returned before an allow verdict, with no stop ready, leaves the request
-//! unsent. A verdict that races the peer, with nothing observed, is the public
-//! race test in `tests/decided.rs`.
-
 use super::{
     AsyncRead, AsyncWrite, Context, Gate, Guarded, Pin, Poll, ReadBuf, decision_tests::handoffs,
 };
@@ -27,18 +18,13 @@ pub(super) const GRANT: &str = "grant";
 
 pub(super) type Decided = DecidedExchange<&'static str, &'static str>;
 
-/// What the observed side's reads have returned so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Seen {
-    /// This many bytes and no end.
     Bytes(usize),
-    /// End of stream, after this many bytes.
     Ended(usize),
 }
 
 impl Seen {
-    /// The state after a read that returned `read` bytes into a buffer with
-    /// room, where zero is end of stream.
     fn after(self, read: usize) -> Self {
         match (self, read) {
             (Self::Bytes(total), 0) => Self::Ended(total),
@@ -47,7 +33,6 @@ impl Seen {
         }
     }
 
-    /// How many bytes the reads have returned.
     pub(super) fn bytes(self) -> usize {
         match self {
             Self::Bytes(total) | Self::Ended(total) => total,
@@ -55,19 +40,16 @@ impl Seen {
     }
 }
 
-/// A transport whose reads publish what they returned.
 pub(super) struct Observed<I> {
     inner: I,
     seen: watch::Sender<Seen>,
 }
 
-/// `inner` with its reads observed, and what they return.
 pub(super) fn observed<I>(inner: I) -> (Observed<I>, watch::Receiver<Seen>) {
     let (seen, observer) = watch::channel(Seen::Bytes(0));
     (observing(inner, seen), observer)
 }
 
-/// `inner` with its reads published through `seen`.
 pub(super) fn observing<I>(inner: I, seen: watch::Sender<Seen>) -> Observed<I> {
     Observed { inner, seen }
 }
@@ -109,20 +91,17 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Observed<I> {
     }
 }
 
-/// Whether the decision has been asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Asked {
     NotYet,
     Asked,
 }
 
-/// A decision that reports being asked and allows once released.
 pub(super) struct Released {
     asked: watch::Sender<Asked>,
     release: oneshot::Receiver<()>,
 }
 
-/// A decision, a receiver of its asked state, and the sender that allows it.
 pub(super) fn released() -> (Released, watch::Receiver<Asked>, oneshot::Sender<()>) {
     let (asked, asked_state) = watch::channel(Asked::NotYet);
     let (allow, release) = oneshot::channel();
@@ -134,8 +113,6 @@ impl Future for Released {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.asked.send_replace(Asked::Asked);
-        // Only a sent release, after the observation that authorises it,
-        // allows; a dropped sender is a broken fixture, never a verdict.
         match Pin::new(&mut self.release).poll(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Verdict::Allow(GRANT)),
             Poll::Ready(Err(_)) => panic!("the release was dropped without being sent"),
@@ -144,7 +121,6 @@ impl Future for Released {
     }
 }
 
-/// A gate five seconds out that is never cancelled.
 pub(super) fn open_gate() -> Gate<impl Fn() -> bool> {
     Gate {
         deadline: Instant::now() + Duration::from_secs(5),
@@ -164,20 +140,14 @@ pub(super) fn limit() -> ResponseLimit {
     ResponseLimit::new(1024).unwrap()
 }
 
-/// How the peer ends its side while the decision waits.
 #[derive(Clone, Copy, Debug)]
 enum Ending {
-    /// It sends FIN and keeps reading.
     Close,
-    /// It answers before any request.
     Unsolicited,
 }
 
 const EARLY_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
 
-/// Decide over plain TCP while the peer ends its side by `ending`, releasing
-/// the decision only once the client's idle read has returned that end.
-/// Returns the outcome and every byte the peer received.
 async fn allowed_after(ending: Ending) -> (Decided, Vec<u8>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -223,7 +193,6 @@ async fn allowed_after(ending: Ending) -> (Decided, Vec<u8>) {
             }
         }
         allow.send(()).unwrap();
-        // Everything the client sends until it closes the connection.
         let mut received = Vec::new();
         let _ = peer.read_to_end(&mut received).await;
         received
@@ -231,9 +200,6 @@ async fn allowed_after(ending: Ending) -> (Decided, Vec<u8>) {
     tokio::join!(client, peer)
 }
 
-/// A FIN or an early answer that the exchange's own idle read returned before
-/// the verdict leaves the allowed request unsent, with no request byte at the
-/// peer.
 #[tokio::test(flavor = "current_thread")]
 async fn an_end_the_idle_read_returned_leaves_the_allowed_request_unsent() {
     tokio::time::timeout(Duration::from_secs(10), async {

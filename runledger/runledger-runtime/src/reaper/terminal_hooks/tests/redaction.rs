@@ -148,7 +148,6 @@ async fn terminal_hook_join_helpers_omit_the_payload() {
         ),
     ];
     for payload in SentinelPayload::ALL {
-        // Each helper is safe even when handed a join error it does not expect.
         for (helper, message) in helpers {
             let error = panicked_join_error(payload).await;
             let log = LogBuffer::default();

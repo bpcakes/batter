@@ -102,7 +102,6 @@ impl ScopeSavepoint {
     }
 }
 
-/// Revalidate the same transaction after arbitrary scoped SQL.
 pub(crate) async fn validate_transaction(
     connection: &mut PgConnection,
     expected_xid: &str,

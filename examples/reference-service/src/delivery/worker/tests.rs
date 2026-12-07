@@ -17,8 +17,6 @@ use uuid::Uuid;
 fn terminal_projection_covers_every_retained_state_and_native_budget_pair() {
     use crate::delivery::{DeliveryState as Job, ProviderEffectState as Effect};
 
-    // Explicit oracle: native termination cannot overwrite terminal provider
-    // truth, and exhaustion requires both dead-lettering and a spent budget.
     for (job, attempts_spent, unresolved) in [
         (Job::Pending, false, None),
         (Job::Pending, true, None),
@@ -264,9 +262,6 @@ fn admission_failures_preserve_distinct_native_causes() {
     }
 }
 
-/// Custom services that predate the exit signal and keep the trait default.
-/// Neither the worker nor the handler test facility builds them; the control
-/// below pins the handler's refusal of them.
 struct Legacy(std::time::Instant);
 
 #[async_trait]
@@ -286,10 +281,6 @@ impl runledger_core::jobs::JobExecutionServices for Legacy {
     }
 }
 
-/// Custom services whose invocation ended before phases were derived. The
-/// worker ends an invocation only after destroying the handler future, and the
-/// facility cannot start an ended one, so neither builds them; the control
-/// below pins the handler's mapping of them to budget exhaustion.
 struct Ended(std::time::Instant, runledger_core::jobs::JobInvocation);
 
 #[async_trait]
@@ -315,7 +306,6 @@ impl runledger_core::jobs::JobExecutionServices for Ended {
 type ProbeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type ProbeBody<T> = Box<dyn for<'a> FnOnce(JobExecution<'a>) -> ProbeFuture<'a, T> + Send>;
 
-/// A handler that runs one probe body and keeps its output for the test.
 struct Probe<T> {
     body: Mutex<Option<ProbeBody<T>>>,
     output: Arc<Mutex<Option<T>>>,
@@ -344,9 +334,6 @@ impl<T: Send + 'static> JobExecutionHandler for Probe<T> {
     }
 }
 
-/// Runs `body` with the execution of one invocation of `context`, driven by
-/// the handler test facility as the worker drives a handler, and returns its
-/// output once that invocation has ended.
 pub(super) async fn in_invocation<T: Send + 'static>(
     budget: Duration,
     context: JobContext,
@@ -371,7 +358,6 @@ pub(super) async fn in_invocation<T: Send + 'static>(
     output.expect("probe output")
 }
 
-/// The handler's own failure, observed before the deadline without hook panics.
 pub(super) fn returned_failure(run: HandlerRun) -> JobFailure {
     assert!(run.exit_hook_panics.is_empty());
     match run.exit {
@@ -420,14 +406,12 @@ async fn rejected_derivation_starts_no_state_or_provider_work() -> Result<(), ba
     let handler = worker.clone().into_job_handler();
     let (context, payload) = owned_payload();
     let value = serde_json::to_value(&payload)?;
-    // Exactly the reserve leaves no provider time.
     let run = HandlerInvocation::for_context(FINAL_STATE_RESERVE, context.clone())?
         .execute(&handler, value.clone())
         .await;
     let failure = returned_failure(run);
     assert_eq!(failure.kind, runledger_core::jobs::JobFailureKind::Timeout);
     assert_eq!(failure.code, CODE_OPERATION_BUDGET_EXHAUSTED);
-    // An invocation that already ended leaves none either, whatever its deadline.
     let owner = runledger_core::jobs::JobInvocationOwner::new();
     let ended = Ended(
         (tokio::time::Instant::now() + Duration::from_secs(10)).into_std(),
@@ -447,7 +431,6 @@ async fn rejected_derivation_starts_no_state_or_provider_work() -> Result<(), ba
         .expect_err("services without an exit claim are refused");
     assert_eq!(failure.kind, runledger_core::jobs::JobFailureKind::Terminal);
     assert_eq!(failure.code, CODE_OPERATION_PHASES_UNAVAILABLE);
-    // A derivable invocation reaches retained state, unreachable offline.
     let run = HandlerInvocation::for_context(Duration::from_secs(10), context)?
         .execute(&handler, value)
         .await;

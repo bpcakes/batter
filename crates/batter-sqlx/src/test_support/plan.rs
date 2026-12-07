@@ -1,5 +1,3 @@
-//! Declared fixture capacity and the login each managed pool authenticates as.
-
 use std::{
     fmt,
     sync::atomic::{AtomicU64, Ordering},
@@ -13,7 +11,6 @@ use sqlx::{
 
 use super::FixtureError;
 
-// Plan identities only distinguish declarations; they carry no authority.
 static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
 
 /// Declared application capacity for one lease, validated before acquisition.
@@ -110,8 +107,6 @@ impl ConnectionPlan {
         }
     }
 
-    /// Resolve every declared pool's native options for one lease. Pure: no
-    /// pool is constructed, no connection is attempted and no caller code runs.
     pub(super) fn resolve(
         &self,
         lease_url: &str,
@@ -128,8 +123,6 @@ impl ConnectionPlan {
     ) -> Result<Vec<(PgPoolOptions, PgConnectOptions)>, sqlx::Error> {
         reject_ambient_hostaddr_with(hostaddr_env)?;
         let lease: PgConnectOptions = lease_url.parse()?;
-        // SQLx lets a `dbname` query parameter override the URL path, and the
-        // harness keeps the admin URL's query when it builds the lease URL.
         if lease.get_database() != Some(lease_name) {
             return Err(sqlx::Error::Configuration(Box::new(LeaseDatabaseMismatch)));
         }
@@ -155,9 +148,6 @@ fn ambient_hostaddr_env() -> HostAddressEnv {
     }
 }
 
-/// Refuse ambient `PGHOSTADDR` before fixture template or lease connections.
-/// SQLx 0.9.1 reads ambient `PGHOSTADDR` into `hostaddr` and prefers it over
-/// the fixture URL host, whereas `postgres-test-harness` ignores it.
 pub(super) fn reject_ambient_hostaddr() -> Result<(), sqlx::Error> {
     reject_ambient_hostaddr_with(ambient_hostaddr_env())
 }
@@ -224,7 +214,6 @@ pub struct PoolKey {
     index: usize,
 }
 
-/// Select a pool by key, refusing keys issued by a different plan.
 pub(super) fn lookup(pools: &[PgPool], plan: u64, key: PoolKey) -> Option<&PgPool> {
     if key.plan == plan {
         pools.get(key.index)
@@ -376,8 +365,6 @@ impl fmt::Display for AmbientHostAddress {
 
 impl std::error::Error for AmbientHostAddress {}
 
-/// Construct each resolved pool and register it before constructing the next,
-/// so a construction panic never leaves an earlier pool unregistered.
 pub(super) fn construct(
     resolved: Vec<(PgPoolOptions, PgConnectOptions)>,
     registry: &mut Vec<PgPool>,
@@ -391,8 +378,6 @@ pub(super) fn construct(
     pools
 }
 
-/// Check one connection per pool in declaration order, stopping at the first
-/// failure. SQLx runs `after_connect` inside this cancellable acquisition.
 pub(super) async fn check(pools: &[PgPool]) -> Result<(), sqlx::Error> {
     for pool in pools {
         drop(pool.acquire().await?);

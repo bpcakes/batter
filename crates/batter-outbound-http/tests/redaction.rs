@@ -1,8 +1,4 @@
 //! Request, response and refused-input values never reach Debug or Display.
-//!
-//! Each place a value can enter carries its own marker. The peer's raw
-//! request shows that the markers were really sent, so their absence from
-//! formatted output is redaction, not loss.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -44,7 +40,6 @@ fn assert_error_hidden(error: &impl std::error::Error) {
     assert_debug_hidden(error);
 }
 
-/// A request carrying a marker in every value it can hold.
 fn marked(client: &Client) -> RequestDraft {
     client
         .request(Method::POST, ["v1", SEGMENT])
@@ -53,7 +48,6 @@ fn marked(client: &Client) -> RequestDraft {
         .body(HeaderValue::from_static("text/plain"), BODY)
 }
 
-/// Fails with a marker in the serializer's own message.
 struct Unserializable;
 
 impl Serialize for Unserializable {
@@ -189,7 +183,6 @@ async fn decided_outcomes_show_no_application_request_or_received_values() {
         .await;
     assert_eq!(handed.label(), "handed.responded");
     assert_debug_hidden(&handed);
-    // The control: the values were received and stay readable.
     let DecidedExchange::Handed(grant, Handed::Responded(response)) = &handed else {
         panic!("{handed:?}");
     };
@@ -210,7 +203,6 @@ async fn decided_outcomes_show_no_application_request_or_received_values() {
     assert_debug_hidden(&Verdict::<&str, &str>::Allow(GRANT));
 }
 
-/// The control: every request marker was on the wire.
 async fn assert_request_carried_markers(peer: &Peer) {
     let request = peer.single_request().await;
     for marker in [SEGMENT, QUERY, HEADER, BODY] {
@@ -250,7 +242,6 @@ async fn responded_outcomes_show_no_received_values() {
         assert_debug_hidden(response);
         assert_debug_hidden(response.body());
         assert_debug_hidden(response.headers());
-        // The control: the values were received and stay readable.
         assert_eq!(
             response.headers()[HeaderName::from_static("x-echo")],
             RESPONSE

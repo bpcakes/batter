@@ -14,10 +14,6 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    /// Charges `check` to this active window, or denies it when the stored
-    /// usage and the cost exceed the limit. Usage above the limit, which no
-    /// path writes, leaves nothing to spend, so it fails closed as a denial
-    /// in every build.
     pub(crate) fn evaluate(
         self,
         check: &Check<'_>,
@@ -29,8 +25,6 @@ impl Entry {
         self.used
             .checked_add(check.cost())
             .and_then(|used| {
-                // Usage above the limit cannot pay for the check; it reads
-                // as ordinary exhaustion rather than as a storage error.
                 let allowance = Allowance::from_usage(limit, used, replenishes_after).ok()?;
                 Some((Self { used }, allowance))
             })
@@ -41,8 +35,6 @@ impl Entry {
         self.evaluate(check, expires, now).err()
     }
 
-    /// Charges a check that [`Self::denial`] admitted during preflight, under
-    /// the same shard locks and clock sample.
     pub(crate) fn charge(self, check: &Check<'_>, expires: u128, now: u128) -> (Self, Allowance) {
         self.evaluate(check, expires, now)
             .expect("a preflighted check is admitted at commit under the same locks and clock")
@@ -68,8 +60,6 @@ mod fixed_window {
 
     pub(crate) struct FixedWindowAlgorithm;
 
-    /// Single-use, non-`Copy` fixed-window consumption proof constructed only
-    /// by [`FixedWindowAlgorithm::evaluate`].
     pub(crate) struct PendingConsumption {
         counter_key: CounterKey,
         allowance: Allowance,
@@ -364,8 +354,6 @@ mod tests {
         Allowance::new(capacity(capacity_value), available, replenishes_after).unwrap()
     }
 
-    /// Shapes a one-check batch into the decision its single check would have
-    /// produced, so the single and batch paths can be compared exactly.
     fn single_decision(batch: &BatchDecision) -> Decision {
         match batch.view() {
             BatchDecisionView::Allowed {
@@ -670,8 +658,6 @@ mod tests {
         assert!(store.check(&second_check).unwrap().permits_request());
     }
 
-    // No path writes usage above the limit; if storage held it, the check
-    // would fail closed as a denial, the same in every build profile.
     #[test]
     fn corrupt_quota_state_fails_closed() {
         let policy = policy("auth.login", "client", 3, Duration::from_secs(60));

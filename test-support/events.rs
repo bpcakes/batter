@@ -1,4 +1,3 @@
-//! Private synchronous evidence storage. Never expose a guard to assertions.
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]

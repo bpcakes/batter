@@ -1,10 +1,5 @@
-//! Exact canonical renderings, independent of the session's quoting setting.
-
 use super::OnlineIndex;
 
-/// Compare immutable catalog text with declared PostgreSQL 18 renderings.
-/// Quoting belongs to the expected definition, never to a normalization pass
-/// over live SQL. No session setting or caller cleanup protocol is required.
 pub(super) fn definition_matches(index: &OnlineIndex, definition: &str, schema: &str) -> bool {
     for (quote, expected, type_name) in [
         ("", index.expected_definition, "job_status"),

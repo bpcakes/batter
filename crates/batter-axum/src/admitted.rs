@@ -1,5 +1,3 @@
-//! The admitted request's context, read through one typed extractor.
-
 use crate::{
     CorrelationId, HttpFailure, RequestInterruptionResponder, correlation,
     observation::ObservationState, streaming::BodyStart,
@@ -15,55 +13,21 @@ use batter_core::{
 };
 use std::{error::Error, fmt};
 
-/// What admission records for one admitted request.
-///
-/// Only this crate can name the type, so no application layer can insert,
-/// replace or remove the record by type. Admission replaces any record a
-/// request arrives with, and the renderer filter removes it from renderer
-/// metadata so that redispatched metadata is not admitted.
 #[derive(Clone)]
 pub(crate) struct Admission {
     context: OperationContext,
     correlation_id: CorrelationId,
     interruption: RequestInterruptionResponder,
-    /// This request's owned-body start: the proof of its admission, from
-    /// which one owned response body starts its own lifetime without a second
-    /// readiness decision, and the request method, which decides whether a
-    /// response carries content. Every clone of the record shares the one
-    /// allocation, so repeated extraction cannot multiply the proof.
     pub(crate) start: BodyStart,
-    /// Read-only drain and forced-cancellation observation for that body.
     pub(crate) shutdown: ShutdownSignal,
-    /// The observation record this request's extensions carried, whose span
-    /// an owned response body re-enters. The observer publishes that span
-    /// only while it is alive, and the record names no dispatcher.
     pub(crate) observation: Option<ObservationState>,
-    /// The dispatcher this request was admitted under. Its owned body's
-    /// completion event goes there where the request has no span to name
-    /// one: its subscriber enabled none, or its observer finished before a
-    /// start that is then refused. It is read here, beside the correlation
-    /// the event carries, so it is this request's whatever shared metadata
-    /// its extensions carry. It is held weakly: this record is a request
-    /// extension, which a layer may copy and keep, and none of the library's
-    /// request records may keep a subscriber alive.
     pub(crate) dispatch: tracing::dispatcher::WeakDispatch,
 }
 
-/// The server correlation under which admission records `extensions`'
-/// request, if the operational wrapper that generated it owns the request.
-/// Admission reads it first, so a request that will not be recorded takes
-/// neither a continuation nor a body-start record.
 pub(crate) fn recorded_under(extensions: &Extensions) -> Option<CorrelationId> {
     correlation::server_correlation(extensions)
 }
 
-/// Record the admitted request for [`AdmittedRequest`].
-///
-/// Only a request inside the operational wrapper that generated its server
-/// correlation is recorded: `recorded` carries that correlation, read by
-/// [`recorded_under`], and the continuation admission returned. Without one,
-/// any record copied from another request is removed and nothing replaces it,
-/// so the extractor rejects and no owned body can start.
 pub(crate) fn record(
     request: &mut Request,
     context: OperationContext,
@@ -223,11 +187,6 @@ impl Admission {
         &self.correlation_id
     }
 
-    /// The authority to start this request's owned body: once per request,
-    /// across every extracted copy, and only while its response is being
-    /// constructed, which the request's own context outlives by nothing.
-    /// After that a request kept by the application, or a second extraction,
-    /// cannot start work that admission would now refuse.
     pub(crate) fn start_continuation(&self, deadline: RootDeadline) -> Option<OperationOwner> {
         let continuation = self.start.take_continuation();
         self.context.check().ok()?;

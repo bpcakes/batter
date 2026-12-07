@@ -1,5 +1,3 @@
-//! Optional live execution services, separate from the serializable job context.
-
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,15 +17,11 @@ pub struct JobExecutionUpdate<'a> {
     pub checkpoint: Option<&'a Value>,
 }
 
-/// A live execution operation failed.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum JobExecutionError {
-    /// The exact run/attempt/worker no longer holds a live lease.
     LeaseLost,
-    /// The runtime's handler deadline has elapsed.
     DeadlineElapsed,
-    /// Persistence did not acknowledge a successful commit.
     PersistenceFailed,
     InvalidProgress(JobProgressValidationError),
     InvalidCheckpoint(serde_json::Error),
@@ -167,7 +161,6 @@ pub struct JobExecution<'a> {
 }
 
 impl<'a> JobExecution<'a> {
-    /// Binds an execution snapshot to services supplied by a custom runtime.
     #[must_use]
     pub fn new(context: &'a JobContext, services: &'a dyn JobExecutionServices) -> Self {
         Self { context, services }
@@ -216,8 +209,6 @@ impl<'a> JobExecution<'a> {
         self.context.checkpoint.as_ref()
     }
 
-    /// Decodes the resume snapshot. Applications still own checkpoint versions
-    /// and domain validation; an absent checkpoint is distinct from malformed JSON.
     pub fn checkpoint<T: DeserializeOwned>(&self) -> Result<Option<T>, serde_json::Error> {
         self.checkpoint_value()
             .cloned()
@@ -240,7 +231,6 @@ impl<'a> JobExecution<'a> {
         self.services.persist_progress(update).await
     }
 
-    /// Serializes and durably commits a checkpoint without changing progress.
     pub async fn save_checkpoint<T: Serialize + Sync + ?Sized>(
         &self,
         checkpoint: &T,

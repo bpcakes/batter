@@ -1,6 +1,3 @@
-//! How an owned body ends: its outcome, the error that tells the transport,
-//! and the wakeups a pending body waits on.
-
 use crate::unwind::{Unwound, destroy, discard_superseded};
 use batter_core::operation::Interruption;
 use std::{
@@ -12,7 +9,6 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 
-/// How an owned body ended, as its completion event names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BodyEnd {
     Completed,
@@ -45,8 +41,6 @@ impl BodyEnd {
     }
 }
 
-/// The error a library-ended body yields, so the transport truncates the
-/// message. It carries only the body's outcome.
 #[derive(Debug)]
 pub(super) struct BodyInterrupted(pub(super) BodyEnd);
 
@@ -69,15 +63,12 @@ enum EmptyRetry {
     Paced(Pin<Box<Sleep>>),
 }
 
-/// The wakeups a pending body needs, allocated on its first pending poll.
-/// Both hold the waker of the task that polled last.
 pub(super) struct Wake {
     pub(super) idle_deadline: Instant,
     empty_retry: EmptyRetry,
     runtime: tokio::runtime::Id,
     timer: Pin<Box<Sleep>>,
     cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
-    /// The bound the timer expires at.
     timeout: BodyEnd,
 }
 
@@ -163,9 +154,6 @@ impl Wake {
     }
 }
 
-/// Consume the ending in one operation under the hand-over dispatcher. Only
-/// a successful teardown returns the kept value. A destructor that panics
-/// leaves its payload here while the remaining values are destroyed.
 pub(super) fn destroy_values<S, R: IntoIterator, K>(
     source: S,
     rejected: R,

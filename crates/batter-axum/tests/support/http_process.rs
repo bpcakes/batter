@@ -1,4 +1,3 @@
-//! Both HTTP targets use the same launch authority and success evidence.
 #[allow(dead_code, reason = "shared support; this crate uses part of it")]
 #[path = "../../../../test-support/process/capture.rs"]
 mod capture;
@@ -16,8 +15,6 @@ mod watchdog;
 
 pub use watchdog::{ChildRun, ExpectedExit};
 
-// Complete diagnostic phases, shared by both fixture drivers. Individual waits
-// may be tighter; they must never grant a fresh phase allowance.
 pub const STARTUP: std::time::Duration = std::time::Duration::from_secs(1);
 pub const EXERCISE: std::time::Duration = std::time::Duration::from_secs(2);
 pub const TEARDOWN: std::time::Duration = std::time::Duration::from_millis(3500);
@@ -25,8 +22,6 @@ const MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const PARENT: std::time::Duration = std::time::Duration::from_secs(8);
 pub const REPORT_DELAY: std::time::Duration = std::time::Duration::from_millis(2200);
 
-// A real finalizer completes after the exercise allowance, within teardown.
-// This policy is only for the delayed-report success controls.
 pub fn delayed_report_budget() -> batter_core::lifecycle::ShutdownBudget {
     use std::time::Duration;
     let short = Duration::from_millis(100);
@@ -47,8 +42,6 @@ pub fn run(name: &str) -> ChildRun {
     assert!(STARTUP + EXERCISE + TEARDOWN + MARGIN < PARENT);
     assert!(PARENT < launch::EMERGENCY_LIMIT);
     let policy = match name {
-        // These children park forever immediately after emitting the marker.
-        // Allow slow launches their full budget, then observe the actual stall.
         "http-stall" | "stall" => timing::WaitPolicy::AfterEvent {
             event: "http-runtime-stalled",
             startup: PARENT,

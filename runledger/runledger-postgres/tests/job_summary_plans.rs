@@ -157,9 +157,6 @@ async fn assert_summary_plan(
     let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF)
                 EXECUTE \"{}\" ({organization}, {status_sql}, {type_sql}, 20, '2026-01-01 00:16:40+00', '00000000-0000-0000-0000-000000000000')", name.replace('"', "\"\""))))
                 .fetch_one(pool).await.expect("explain");
-    // A selective custom plan may use the existing type/status/time index,
-    // applying the UUID tie-break as a residual filter. That is valid bounded
-    // access too; the independent expected rows above verify full semantics.
     assert!(
         has_cursor_index_condition(&plan, status.is_none() && job_type.is_none()),
         "{mode} {scope:?}: {plan}"

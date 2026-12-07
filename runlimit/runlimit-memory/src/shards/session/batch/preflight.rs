@@ -8,8 +8,6 @@ use crate::{MemoryBatchError, shards::PrehashedCounterKey, store::FixedWindowAlg
 mod commit;
 mod gcra;
 
-/// Constructed after every member passes preflight. Private fields keep the
-/// original locks and algorithm-specific writes together through commit.
 pub(in crate::shards::session) struct PreflightedBatch<'a, A: BatchAlgorithm> {
     locked: LockedBatch<'a, A>,
     effects: BatchEffects,

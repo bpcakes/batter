@@ -61,9 +61,6 @@ async fn assert_upgrade_required(pool: &PgPool) -> ProbeResult {
 }
 
 async fn initialize_previous_schema(pool: &PgPool) -> ProbeResult {
-    // Fixture-only initialization of the precise pre-index schema. Inspect the
-    // public bundled migrations; never run/undo the raw upstream migrator on a
-    // shared pool. The upgrade itself uses the public cutover-aware entrypoint.
     let previous_version = 202608240002;
     let mut connection = pool.acquire().await?;
     connection.close_on_drop();

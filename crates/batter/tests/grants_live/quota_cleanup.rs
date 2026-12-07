@@ -1,10 +1,3 @@
-//! Each quota family's expiry cleanup under a login holding only that selection.
-//!
-//! Cleanup is independently selectable, so a role that also admits proves
-//! nothing about it: admission reads the capacity ledger's `row_count` and
-//! cleanup never does, so a cleanup query that acquired that dependency would
-//! pass under the combined role and still break a cleanup-only consumer.
-
 use super::policy::{Composition, PublicPolicy};
 use super::support::{
     Fixture, Result, limiter_schema, quote, require, require_denied, require_within_policy,
@@ -13,12 +6,6 @@ use batter::runlimit::grants::RunlimitOperation;
 use batter::runlimit::postgres::{PostgresGcraLimiter, PostgresLimiter};
 use sqlx::PgPool;
 
-/// Prove each family's expiry cleanup under a login holding only that selection.
-///
-/// The owner seeds an already-expired counter, the restricted login's own
-/// `cleanup_expired` has to delete it, and the login is refused both the
-/// admission insert and the capacity ledger's `row_count` that only admission
-/// reads. A role combining admission with cleanup proves none of that.
 pub(crate) async fn exercise_cleanup_only(
     fixture: &mut Fixture,
     quotas: &str,
@@ -68,8 +55,6 @@ pub(crate) async fn exercise_cleanup_only(
                 quote(quotas),
                 family.counters()
             ),
-            // No cleanup selection holds relation-level SELECT, which a system
-            // column read would need and which would expose every column.
             format!("SELECT ctid FROM {}.{}", quote(quotas), family.counters()),
         ] {
             require_denied(&pool, &forbidden).await?;
@@ -89,8 +74,6 @@ pub(crate) async fn exercise_cleanup_only(
     Ok(())
 }
 
-/// The two independently selectable quota families, as the cleanup proofs need
-/// them: their selections, their counter and capacity relations.
 #[derive(Clone, Copy)]
 pub(crate) enum Family {
     FixedWindow,
@@ -133,7 +116,6 @@ impl Family {
         }
     }
 
-    /// Counter columns that no cleanup statement reads.
     const fn unread_counter_columns(self) -> &'static [&'static str] {
         match self {
             Self::FixedWindow => &["used", "policy_id", "scope_id", "window_started_at"],
@@ -155,9 +137,6 @@ impl Family {
     }
 }
 
-/// Seed one already-expired counter from the owner. The subject digest is
-/// derived from `subject`, which callers keep unique so no two seeds share a
-/// row.
 pub(crate) async fn seed_expired_counter(
     owner: &PgPool,
     quotas: &str,
@@ -187,7 +166,6 @@ pub(crate) async fn seed_expired_counter(
     Ok(())
 }
 
-/// How many counters seeded for `subject` remain.
 pub(crate) async fn seeded_rows(
     owner: &PgPool,
     quotas: &str,

@@ -1,5 +1,3 @@
-//! Request preparation: every construction failure happens here.
-
 use crate::{
     client::Client,
     decided::{DecidedExchange, Verdict},
@@ -20,9 +18,6 @@ use std::fmt;
 use tokio::time::Instant;
 use url::Url;
 
-/// Headers whose values the exchange owns. Framing and hop-by-hop headers
-/// would change how the request is delimited or routed, and `Content-Type`
-/// travels with its body.
 fn reserved(name: &HeaderName) -> bool {
     [
         HOST,
@@ -196,7 +191,6 @@ impl RequestDraft {
                 path.push("");
             }
         }
-        // Every segment must survive URL normalization as exactly one segment.
         let expected = (segments.len() + usize::from(trailing_slash)).max(1);
         if url.path_segments().map(Iterator::count) != Some(expected) {
             return Err(PrepareError::Build);

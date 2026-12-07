@@ -1,22 +1,14 @@
-//! Answers a source gives at the edge of its bounds: late ones, which the
-//! library refuses and destroys under protection, and empty frames, which are
-//! no progress.
-
 use super::*;
 use futures_util::{FutureExt, StreamExt};
 
-/// What a slow source's late poll finally returns.
 #[derive(Clone, Copy, Debug)]
 enum Late {
     Frame,
     Error,
     Pending,
-    /// An error holding a span opened during that poll, inside the request
-    /// span, which records its destruction.
     Spanned,
 }
 
-/// An application error that holds a span and reports where it is destroyed.
 #[derive(Debug)]
 struct SpannedError(#[allow(dead_code, reason = "held for its destruction")] tracing::Span);
 
@@ -34,10 +26,6 @@ impl Drop for SpannedError {
     }
 }
 
-/// Answers its first poll with a frame and, if it `waits`, its second with
-/// `Pending`, waking itself at once; its next poll blocks the task for
-/// `blocks` before answering with `late`, as synchronous work inside a poll
-/// may.
 struct SlowToAnswer {
     polls: u8,
     waits: bool,
@@ -76,12 +64,6 @@ impl HttpBody for SlowToAnswer {
     }
 }
 
-/// The bounds are checked again once the source answers: a frame returned by
-/// a poll that outlasted the idle bound, or the total bound, is not accepted,
-/// whether the poll began inside an armed wait or straight after a delivered
-/// frame, whose wait then starts with that poll; and an error returned then,
-/// as a step interrupted by the body's own deadline yields, is reported as
-/// that bound. On real time, because a paused clock cannot move during a poll.
 #[test]
 fn a_frame_returned_by_a_poll_that_outlasted_a_bound_is_not_accepted() {
     let blocks = Duration::from_millis(400);
@@ -138,12 +120,6 @@ fn a_frame_returned_by_a_poll_that_outlasted_a_bound_is_not_accepted() {
     }
 }
 
-/// An answer the source gave too late is destroyed by the library, not the
-/// transport, so like the source it is destroyed under the handler's
-/// subscriber and inside the request span, even when the transport polls
-/// under another subscriber. A span it holds then releases its parents in the
-/// registry that recorded them; under the transport's registry, which never
-/// saw them, that registry panics.
 #[test]
 fn a_late_answer_is_destroyed_under_the_handlers_subscriber() {
     let capture = Capture::new();
@@ -197,10 +173,6 @@ fn a_late_answer_is_destroyed_under_the_handlers_subscriber() {
     assert!(!foreign.contains("late answer destroyed"), "{foreign}");
 }
 
-/// A source always ready with empty data frames makes no progress: Hyper
-/// discards each and polls again at once, without yielding. The idle bound
-/// still ends the body, and the task yields meanwhile, so other work on a
-/// current-thread runtime keeps running.
 #[test]
 fn a_source_of_empty_frames_is_ended_at_the_idle_bound_and_yields() {
     let capture = Capture::new();
@@ -246,8 +218,6 @@ fn a_source_of_empty_frames_is_ended_at_the_idle_bound_and_yields() {
     assert!(event.contains("bytes=0"), "{event}");
 }
 
-/// Even when the source wakes the task early, its first empty frame gets
-/// an immediate retry and subsequent empty frames let the clock advance.
 #[test]
 fn empty_frame_retries_are_immediate_then_paced() {
     for empty_count in [1, 4] {
@@ -298,7 +268,6 @@ fn empty_frame_retries_are_immediate_then_paced() {
     }
 }
 
-/// The empty buffer of a swallowed frame, which reports its destruction.
 struct LoggedEmpty;
 
 impl AsRef<[u8]> for LoggedEmpty {
@@ -313,9 +282,6 @@ impl Drop for LoggedEmpty {
     }
 }
 
-/// A swallowed empty frame never reaches the transport, so the library
-/// destroys it as it polls the source: under the handler's subscriber and
-/// inside the request span, even when the transport polls under another.
 #[test]
 fn a_swallowed_empty_frame_is_destroyed_under_the_handlers_subscriber() {
     let capture = Capture::new();
@@ -357,7 +323,6 @@ fn a_swallowed_empty_frame_is_destroyed_under_the_handlers_subscriber() {
     assert_finished(&capture, "INFO", "completed");
 }
 
-/// The empty buffer of a swallowed frame whose destruction panics.
 struct PanickingEmpty;
 
 impl AsRef<[u8]> for PanickingEmpty {
@@ -372,9 +337,6 @@ impl Drop for PanickingEmpty {
     }
 }
 
-/// Destroying a swallowed empty frame runs application code after the poll
-/// returned. A transport that catches that unwind and only then destroys the
-/// body still sees the panic named, not a departed peer.
 #[test]
 fn a_swallowed_empty_frame_that_panics_when_destroyed_is_observed_as_panicked() {
     let capture = Capture::new();
@@ -406,8 +368,6 @@ fn a_swallowed_empty_frame_that_panics_when_destroyed_is_observed_as_panicked() 
     assert!(event.contains("bytes=0"), "{event}");
 }
 
-/// Data, then a final empty frame after which the source reports its end, as
-/// a full body mapped frame by frame can.
 struct EndsWithEmpty {
     polls: u8,
 }
@@ -433,8 +393,6 @@ impl HttpBody for EndsWithEmpty {
     }
 }
 
-/// A final empty frame ends the message at once, as Hyper ends it, so a next
-/// poll that comes only after the idle bound still finds the body completed.
 #[test]
 fn a_final_empty_frame_completes_the_body_at_once() {
     let capture = Capture::new();

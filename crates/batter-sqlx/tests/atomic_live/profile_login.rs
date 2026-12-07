@@ -63,8 +63,6 @@ fn profile(login: &str, role: &str, schema: &str) -> Result<PgSessionProfile> {
 }
 
 async fn check_profiles(pool: &PgPool, login: &str, role: &str, schema: &str) -> Result {
-    // The wrong declared login equals current_user, so accidentally selecting
-    // current_user instead of session_user cannot satisfy this regression.
     let valid = profile(login, role, schema)?;
     let mismatched = profile(role, role, schema)?;
     let mut connection = bounded(pool.acquire()).await??;
@@ -85,8 +83,6 @@ async fn check_profiles(pool: &PgPool, login: &str, role: &str, schema: &str) ->
         return Err(std::io::Error::other("mismatched login must reject direct setup").into());
     };
     assert_mismatch(&error, login, role)?;
-    // A direct native reset failure leaves disposition to its caller.
-    // Close this connection instead of returning its rejected state.
     bounded(connection.close()).await??;
     check_protected_work(pool, &mismatched, login, role).await
 }
@@ -139,8 +135,6 @@ fn assert_mismatch(error: &sqlx::Error, login: &str, role: &str) -> Result {
     let sqlx::Error::Configuration(cause) = error else {
         return Err(std::io::Error::other("login rejection must be configuration failure").into());
     };
-    // reset_and_apply wraps the native mismatch; protected runners retain it
-    // through PgTransactionError::Query. Check the actual cause on both paths.
     let original = cause
         .downcast_ref::<SqlxFailure>()
         .map_or(error, SqlxFailure::native);

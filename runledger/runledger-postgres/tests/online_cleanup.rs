@@ -1,5 +1,3 @@
-//! Distinct operation and advisory-unlock errors survive both entry points.
-
 use runledger_postgres::{
     PgSessionProfile, PgSessionTimeouts, SchemaCompatibilityError,
     migrate_after_idempotency_cutover, prepare_online_indexes_for_external_migrator,
@@ -79,8 +77,6 @@ async fn both_entry_points_retain_independent_operation_and_unlock_failures() {
             Some("42501")
         );
         assert!(unlock.to_string().contains("pg_advisory_unlock"));
-        // Confirm local session retirement independently; the error itself
-        // makes no promise about backend death across network/runtime failure.
         wait_for("failed-unlock session and its locks to retire", || async {
             sqlx::query_scalar::<_, bool>(
                 "SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid = $1)

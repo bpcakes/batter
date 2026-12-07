@@ -1,16 +1,7 @@
-//! The decision phase's documented order within one poll: the idle
-//! connection, then the decision, then the cancellation future and then the
-//! timer, with the gate read after both stop sources. The timer cannot report
-//! its own poll, so each test first polls it with a waker of its own. Tokio
-//! 1.54.1 drops that waker inside the exchange's poll of the timer, when that
-//! poll registers another (`runtime/time/entry.rs:145`,
-//! `sync/task/atomic_waker.rs`), so the waker's last drop marks the timer poll.
-
 use super::*;
 use std::sync::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// What one exchange poll touched, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Read,
@@ -21,8 +12,6 @@ enum Step {
 
 type Log = Arc<Mutex<Vec<Step>>>;
 
-/// Record `step` unless it repeats the last one, so several reads in a row
-/// count once.
 fn record(log: &Log, step: Step) {
     let mut steps = log.lock().unwrap();
     if steps.last() != Some(&step) {
@@ -30,7 +19,6 @@ fn record(log: &Log, step: Step) {
     }
 }
 
-/// Duplex I/O that records each read the connection makes.
 struct Logged {
     inner: DuplexStream,
     log: Log,
@@ -65,7 +53,6 @@ impl AsyncWrite for Logged {
     }
 }
 
-/// A waker whose last drop records the timer's poll.
 struct RecordsOnLastDrop(Log);
 
 #[allow(
@@ -82,8 +69,6 @@ impl Drop for RecordsOnLastDrop {
     }
 }
 
-/// One poll of a pending decision drives the idle connection, then the
-/// decision, then the cancellation future and then the timer, as documented.
 #[tokio::test(start_paused = true)]
 async fn one_poll_drives_the_connection_then_the_decision_then_cancellation_then_the_timer() {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
@@ -136,7 +121,6 @@ async fn one_poll_drives_the_connection_then_the_decision_then_cancellation_then
     drop(peer);
 }
 
-/// What the cancellation waiter saw when the exchange polled it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Observed {
     NotPolled,
@@ -144,8 +128,6 @@ enum Observed {
     Cancelled,
 }
 
-/// A waker whose last drop sets the cancellation flag. The timer below holds
-/// its last reference until the exchange's own poll of the timer replaces it.
 struct CancelsOnLastDrop(Arc<AtomicBool>);
 
 #[allow(
@@ -162,14 +144,6 @@ impl Drop for CancelsOnLastDrop {
     }
 }
 
-/// The stop sources are polled in their documented order, cancellation and
-/// then the timer, and the gate is read after both. Here the stop arrives
-/// during the timer poll itself. The timer was first polled with a waker of
-/// its own whose last drop sets the cancellation flag, and the timer drops
-/// that waker when the exchange's poll registers another (Tokio 1.54.1
-/// `runtime/time/entry.rs` and `sync/task/atomic_waker.rs`). The cancellation
-/// waiter, polled before the timer, must have seen the flag clear, and the gate
-/// read after the timer must end that same poll.
 #[tokio::test(start_paused = true)]
 async fn a_cancellation_arriving_during_the_timer_poll_ends_that_poll() {
     let cancel = Arc::new(AtomicBool::new(false));

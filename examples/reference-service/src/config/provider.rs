@@ -12,7 +12,6 @@ pub(super) const NAMES: &[&str] = &[
     "BATTER_PROVIDER_CAPACITY",
 ];
 
-/// Validated, inert inputs for the selected reference effect protocol.
 pub(super) struct ProviderSettings {
     base_url: Url,
     token: SecretString,

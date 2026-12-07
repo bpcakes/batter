@@ -1,4 +1,3 @@
-// Attach HTTP-owned controls to the exact shared implementation.
 include!("../../../../test-support/process/watchdog.rs");
 
 fn ordinary_command(args: &[&str]) -> ChildRun {

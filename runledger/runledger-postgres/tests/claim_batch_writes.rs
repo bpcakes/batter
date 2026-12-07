@@ -37,7 +37,6 @@ async fn seed_batch(pool: &DbPool) {
     for _ in 0..8 {
         support::enqueue_test_job(pool, JOB_TYPE, None, &payload).await;
     }
-    // Exercise different run/attempt identities in one batch, including retries.
     sqlx::raw_sql(
         "WITH numbered AS (
             SELECT id, row_number() OVER (ORDER BY id)::int AS n FROM job_queue
@@ -187,7 +186,6 @@ async fn batches_preserve_audit_and_use_three_statements_for_all_claim_variants(
 async fn batch_workflow_update_preserves_status_guards_and_first_start() {
     let (pool, database) = setup_ephemeral_pool("claim_batch_workflow", 1).await;
     seed_batch(&pool).await;
-    // Model pre-existing terminal and blocked steps to exercise the update fence.
     sqlx::raw_sql(
         "UPDATE workflow_steps SET
             status = CASE step_key
@@ -265,7 +263,6 @@ async fn every_batch_write_failure_rolls_back_leases_resources_workflows_and_aud
         ("job_attempts", "INSERT"),
         ("job_events", "INSERT"),
     ] {
-        // An AFTER STATEMENT failure happens after all rows have been written.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE FUNCTION reject_claim_batch() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN RAISE EXCEPTION 'injected claim batch failure'; END $$;

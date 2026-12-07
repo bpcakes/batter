@@ -1,4 +1,3 @@
-//! Borrowing execution kernel for adapters that own the containing invocation.
 use super::{PhaseOutcome, PhasedFailure, PhasedReport};
 use crate::{
     command,

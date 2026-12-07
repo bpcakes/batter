@@ -1,5 +1,3 @@
-//! Library-owned probes-only HTTP composition with no guarded route groups.
-
 use super::{AssembledHttp, ProbePath, ProbeRegistrationError, probe::Probes};
 use crate::{
     ReadinessDecision, ReadinessPolicy, browser::PrivateResponsePolicy, low_level::operational_http,

@@ -100,8 +100,6 @@ impl Bulkhead {
         self.semaphore.close();
     }
 
-    /// Admit under `admission` without recording; each caller records exactly
-    /// one decision around it.
     async fn admit(
         &self,
         context: &OperationContext,

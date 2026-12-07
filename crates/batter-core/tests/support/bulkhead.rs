@@ -1,4 +1,3 @@
-//! Hold capacity by parking real admitted work, never by exposing its permit.
 use super::bulkhead_foundation::{
     admission::{Admission, AdmissionError, Bulkhead, BulkheadError},
     operation::{OperationContext, OperationError},

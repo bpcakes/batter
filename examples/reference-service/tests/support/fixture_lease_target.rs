@@ -1,5 +1,3 @@
-//! A lease URL that selects another database is refused before any pool
-//! exists, and both fixture paths retain that refusal.
 use std::{
     error::Error,
     sync::{
@@ -19,13 +17,8 @@ use super::{ProbeResult, fixture_run};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
-// Harness project names allow at most 16 ASCII characters.
 const PROJECT: &str = "batter_retarget";
 
-/// A harness whose admin URL also names the admin database in a `dbname`
-/// query parameter. Harness administration honours that parameter, but the
-/// harness keeps the query in every lease URL, where SQLx applies it over the
-/// lease path. Returns the harness and the unmodified admin URL.
 async fn retargeting_harness() -> Result<(PostgresHarness, String), BoxError> {
     let (url, options) = super::live_endpoint::from_process()?;
     let admin = url.expose_secret().to_owned();
@@ -52,7 +45,6 @@ async fn retargeting_harness() -> Result<(PostgresHarness, String), BoxError> {
     Ok((harness, admin))
 }
 
-/// Eager, so a constructed pool connects on its own without any check.
 fn counted_plan(connections: &Arc<AtomicUsize>) -> Result<ConnectionPlan, FixtureError> {
     let counter = Arc::clone(connections);
     let mut plan = ConnectionPlan::declare(0);
@@ -86,7 +78,6 @@ fn is_mismatch(error: &sqlx::Error) -> bool {
 
 pub async fn mismatch_retained() -> ProbeResult {
     let (harness, admin) = retargeting_harness().await?;
-    // Reclaim only tagged, inactive residue of this probe's own project.
     cleanup_stale_databases(&admin, PROJECT, Duration::ZERO).await?;
     let observer = PgPoolOptions::new()
         .max_connections(1)
@@ -119,7 +110,6 @@ pub async fn mismatch_retained() -> ProbeResult {
         "low-level acquisition must report the refusal after awaited cleanup"
     );
     drained?;
-    // An eager pool connects as soon as it exists, so neither path built one.
     assert_eq!(owned_connections.load(Ordering::SeqCst), 0);
     assert_eq!(low_level_connections.load(Ordering::SeqCst), 0);
     assert_eq!(residue?, Vec::<String>::new());
@@ -128,7 +118,6 @@ pub async fn mismatch_retained() -> ProbeResult {
 
 type OwnedOutcome = (FixtureReport<(), FixtureError>, Arc<sqlx::Error>);
 
-/// The body handles the delivered refusal; the report must still retain it.
 async fn owned_refusal(
     harness: PostgresHarness,
     connections: &Arc<AtomicUsize>,
@@ -183,7 +172,6 @@ async fn low_level_refusal(
     let suite = FixtureSuite::new(harness);
     let result = suite.empty(&plan).await;
     let result = match result {
-        // A regression that acquired anyway still releases its lease here.
         Ok(fixture) => {
             fixture.finish(Ok::<(), FixtureError>(())).await?;
             return Err("low-level acquisition must refuse the retargeted lease".into());

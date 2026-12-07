@@ -101,7 +101,6 @@ async fn summaries_and_statuses_preserve_scope_exact_filters_and_cursor_boundari
             .id,
         Uuid::from_u128(8)
     );
-    // A cursor still works after its anchor is deleted; a newer row cannot shift the next page.
     let mut scan = filter(JobReadScope::Global);
     scan.after = Some(JobSummaryCursor {
         created_at: timestamp,

@@ -31,7 +31,6 @@ fn ready_policy() -> RequestPolicy {
 #[test]
 fn response_overrides_below_info_are_filtered_without_changing_the_response() {
     for mode in [Boundary::Operational, Boundary::Split] {
-        // WARN is a positive control for this same subscriber and response.
         for level in [Level::WARN, Level::DEBUG, Level::TRACE] {
             let capture = Capture::new();
             capture.block_on(async {
@@ -144,7 +143,6 @@ fn outermost_observer_emits_once_with_the_retained_response_override() {
             let text = capture.text();
             assert_no_secrets(&text);
             let events = completions(&text);
-            // The nested wrapper observes nothing again; the outer one emits.
             assert_eq!(events.len(), 1, "{text}");
             for event in events {
                 assert_completion(event, 503, "server_error", "/work", "GET");

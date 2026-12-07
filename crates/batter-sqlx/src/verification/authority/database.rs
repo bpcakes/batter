@@ -380,8 +380,6 @@ async fn load_types(
     .await
     .map_err(|error| VerificationError::Native(error.into()))
     .and_then(bounded_rows)?;
-    // Read each authority source once, preserving every selected type identity.
-    // Arrays and multiranges may share authority without sharing policy scope.
     let source_oids = objects
         .iter()
         .map(|(_, _, _, source, _, _)| *source)
@@ -572,7 +570,7 @@ fn map_privilege(kind: AclKind, privilege: &str) -> Option<ObjectPrivilege> {
     }
 }
 
-/// Reject the sentinel before any truncated result is evaluated.
+// Reject the sentinel before any truncated result is evaluated.
 pub(super) fn bounded_rows<T>(rows: Vec<T>) -> Result<Vec<T>, VerificationError> {
     if rows.len() > 10_000 {
         Err(VerificationError::CatalogCapacity)

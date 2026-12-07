@@ -14,9 +14,7 @@ use std::fmt;
 /// }
 /// ```
 pub struct RollbackFailure {
-    /// Original operation or scope-classification failure.
     pub operation: Error,
-    /// Original SQLx error returned while rolling back that operation.
     pub rollback: sqlx::Error,
 }
 

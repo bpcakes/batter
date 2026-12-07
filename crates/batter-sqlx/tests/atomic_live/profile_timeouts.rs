@@ -26,7 +26,6 @@ async fn values(connection: &mut PgConnection) -> Result<(i64, i64)> {
 }
 
 async fn discard_all(connection: &mut PgConnection) -> Result {
-    // DISCARD ALL also deallocates the server's prepared statements.
     connection.clear_cached_statements().await?;
     sqlx::raw_sql("DISCARD ALL").execute(connection).await?;
     Ok(())
@@ -51,7 +50,6 @@ async fn transaction_profiles_distinguish_startup_defaults_session_settings_and_
         let login = fixture.pool.connect_options().get_username().to_owned();
         let mut connection = bounded(fixture.pool.acquire()).await??;
         assert_eq!(values(&mut connection).await?, (20_000, 30_000));
-        // DISCARD ALL alone clears session SET values and restores startup defaults.
         discard_all(&mut connection).await?;
         assert_eq!(values(&mut connection).await?, (10_000, 15_000));
         for (idle, total) in [(11_000, 22_000), (0, 22_000), (11_000, 0), (0, 0)] {
@@ -64,7 +62,6 @@ async fn transaction_profiles_distinguish_startup_defaults_session_settings_and_
             .await?;
             assert_eq!(values(&mut connection).await?, (idle as i64, total as i64));
         }
-        // Startup options still survive a subsequent DISCARD ALL.
         discard_all(&mut connection).await?;
         assert_eq!(values(&mut connection).await?, (10_000, 15_000));
         Ok(())

@@ -14,9 +14,6 @@ impl Drop for ReadDuringDrop {
             let _ = sent.send(reader.is_healthy());
         });
         self.threads.lock().unwrap().push(thread);
-        // Bound the negative control: if publication holds its mutex across
-        // this destructor, the read times out, then proceeds once Drop returns.
-        // Join outside publication below; no blocked thread is abandoned.
         self.read_completed.store(
             received.recv_timeout(Duration::from_secs(1)) == Ok(true),
             Ordering::SeqCst,
