@@ -433,8 +433,6 @@ async fn process_claimed_job_catches_main_handler_panic() {
         .finish();
     let (shutdown, _) = crate::shutdown::ShutdownSignal::channel();
     let settlement = crate::settlement::TaskRegistry::supervised(shutdown.clone());
-    // A panic in an already admitted handler during drain also retains a
-    // callback diagnostic. Inspect that path independently of durable policy.
     shutdown.request();
     super::super::process_claimed_job_with_terminal_observers(
         pool.clone(),

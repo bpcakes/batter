@@ -60,20 +60,8 @@ impl LockedWorkflowStepState {
     }
 }
 
-/// Proof that the current transaction holds a workflow-run row `FOR UPDATE`.
-///
-/// Completion and whole-run step lockers take the run row first: job-backed
-/// completion holds the job row, then the
-/// shared release advisory lock, then this row; cancellation holds job rows and
-/// the exclusive advisory lock before it. A transaction that held a step row
-/// before its run row could wait on a whole-run step locker that already holds
-/// the run, and step-row order alone cannot prevent that because step ids follow
-/// insertion order, not dependency order. Taking the run row in its final mode
-/// also prevents a `FOR SHARE` to `FOR UPDATE` upgrade between two completions.
-///
-/// Only the run-row lock functions construct this value, and step-row lockers,
-/// dependency release and status recompute require it. It describes the
-/// transaction that produced it; never carry it into another transaction.
+// Lock order: job row -> advisory lock -> run row FOR UPDATE -> step rows
+// (never FOR SHARE->FOR UPDATE). Bound to the producing transaction only.
 #[derive(Debug)]
 pub(crate) struct WorkflowRunRowLock {
     workflow_run_id: Uuid,
@@ -86,8 +74,6 @@ impl WorkflowRunRowLock {
     }
 }
 
-/// Locks the workflow-run row `FOR UPDATE`, returning `None` when the run does
-/// not exist or is outside `organization_id`.
 pub(in crate::jobs::workflows) async fn lock_workflow_run_row_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
@@ -110,11 +96,6 @@ pub(in crate::jobs::workflows) async fn lock_workflow_run_row_tx(
     Ok(locked.map(|workflow_run_id| WorkflowRunRowLock { workflow_run_id }))
 }
 
-/// Cancellation's completed lock-acquisition phase.
-///
-/// The contained transaction capability is only available after cancellation
-/// has established the required isolation and acquired every workflow lock in
-/// its deadlock-avoidance order.
 pub(in crate::jobs::workflows) struct CancelWorkflowLockPhase<'tx, 'db> {
     read_committed_tx: ReadCommittedTx<'tx, 'db>,
     locked_steps: Vec<LockedWorkflowStepState>,
@@ -198,8 +179,6 @@ pub(in crate::jobs::workflows) async fn lock_workflow_run_release_shared_tx(
 
     match lock_result {
         Ok(_) => {
-            // Restore defensively so release/recompute work that follows in this
-            // transaction uses the caller's original lock-wait policy.
             set_local_lock_timeout_tx(
                 tx,
                 &previous_lock_timeout,
@@ -228,10 +207,7 @@ fn is_release_lock_timeout_error(error: &sqlx::Error) -> bool {
         .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014"))
 }
 
-/// Prepares one reaper run before any batch workflow-step mutation. The caller
-/// isolates failure in a preparation savepoint and retains successful locks
-/// outside every later row savepoint. Row contention defers this run's rows;
-/// NOWAIT does not bound table locks, so retain the usual acquisition cap too.
+// Retain `lock_timeout` alongside NOWAIT: NOWAIT does not bound table locks.
 pub(crate) async fn lock_workflow_run_for_reaper_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
@@ -263,8 +239,6 @@ pub(crate) async fn lock_workflow_run_for_reaper_tx(
         .ok_or_else(|| workflow_internal_state_error("reaper job lost its workflow run"))
 }
 
-// Releases take a shared advisory lock so independent releases on the same run
-// can proceed together; cancellation takes the exclusive form above.
 pub(in crate::jobs::workflows) async fn try_lock_workflow_run_release_shared_tx(
     tx: &mut DbTx<'_>,
     workflow_run_id: Uuid,
@@ -343,8 +317,6 @@ pub(in crate::jobs::workflows) async fn acquire_cancel_workflow_lock_phase_tx<'t
     .await?;
     lock_workflow_run_release_exclusive_after_jobs_tx(read_committed_tx.as_tx(), workflow_run_id)
         .await?;
-    // Catch job rows inserted by releases that committed while cancel was
-    // waiting on the advisory lock.
     lock_workflow_step_jobs_for_update_tx(
         read_committed_tx.as_tx(),
         workflow_run_id,

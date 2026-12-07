@@ -32,7 +32,6 @@ async fn verification_cross_schema_aliases_preserve_scope_and_exact_policy() -> 
             && finding.object.as_deref() == Some(alias.as_str())
             && finding.subject.as_deref() == Some(names.login_b.as_str())),
             "selected multirange vanished when its ACL source lived outside the scope")?;
-        // Source names must not leak into the selected scope's policy identities.
         require!(!denied.findings().iter().any(|finding| finding.object.as_deref() == Some(source.as_str())),
             "ACL source was confused with the selected policy object")?;
         policy.defaults.types.privileges = vec![AllowedPrivilege::privilege(ObjectPrivilege::Usage)];

@@ -19,11 +19,8 @@ pub enum MetricKind {
 
 #[derive(Clone, Copy)]
 enum Label {
-    /// An operation or task name, or one of the foundation placeholders.
     Name(&'static str),
-    /// A closed foundation vocabulary.
     Closed(&'static str, &'static [&'static str]),
-    /// The decision vocabulary selected by the preceding admission label.
     Decision,
 }
 
@@ -160,7 +157,6 @@ fn decisions(admission: &str) -> Option<&'static [&'static str]> {
 
 fn valid_labels(shape: &MetricShape, key: &Key) -> bool {
     let mut labels = key.labels();
-    // Decision vocabularies depend on the admission value that precedes them.
     let mut previous = None;
     for expected in shape.labels {
         let Some(label) = labels.next() else {

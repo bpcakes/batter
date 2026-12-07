@@ -130,7 +130,6 @@ async fn runner_cannot_commit_after_caught_operation_cancellation() -> Result {
                     batter_sqlx::PgScopeFailure::OperationAbandoned
                 ))
             ));
-            // Even deliberately swallowing the cancellation cannot resurrect the owner.
             Ok::<_, PgScopeError<sqlx::Error>>(91)
         })
         .await;

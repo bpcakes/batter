@@ -1,5 +1,3 @@
-//! One snapshot of retained intent lineage, without payload or diagnostic access.
-
 use crate::jobs::JobScope;
 use crate::{Error, PgTransactionalExecutor, QueryError, QueryErrorCategory, Result};
 use runledger_core::jobs::{JobStatus, JobTypeName};
@@ -12,9 +10,7 @@ use sqlx::types::Uuid;
 /// and preserve the original idempotency request before deciding to retry.
 #[derive(Clone, Debug)]
 pub enum IntentReconciliation {
-    /// No retained intent was visible for this ID in the exact requested scope.
     NotFound,
-    /// Intent, promoted job and current definition read in one SQL snapshot.
     Retained(RetainedIntent),
 }
 
@@ -30,19 +26,15 @@ pub struct RetainedIntent {
 }
 
 impl RetainedIntent {
-    /// Observed database identity.
     pub fn id(&self) -> Uuid {
         self.id
     }
-    /// Validated job type shared by the intent and any promoted job.
     pub fn job_type(&self) -> &JobTypeName {
         &self.job_type
     }
-    /// Exact scope selected and observed by the reader.
     pub fn scope(&self) -> JobScope {
         self.scope
     }
-    /// Retained promotion state and its phase-specific correlation.
     pub fn state(&self) -> &IntentCorrelationState {
         &self.state
     }
@@ -55,15 +47,11 @@ impl RetainedIntent {
 /// A promoted observation always includes a job of the same type and scope.
 #[derive(Clone, Debug)]
 pub enum IntentCorrelationState {
-    /// Awaiting promotion, including deferred attempts.
     Pending,
-    /// Promotion retained a conflict; this is not an accepted handoff.
     Conflicted,
-    /// The retained intent is linked to this matching job.
     Promoted(CorrelatedJob),
 }
 
-/// Selected metadata of the promoted job in the same snapshot as the intent.
 #[derive(Clone, Debug)]
 pub struct CorrelatedJob {
     id: Uuid,
@@ -71,15 +59,12 @@ pub struct CorrelatedJob {
     run_number: i32,
 }
 impl CorrelatedJob {
-    /// Observed database identity.
     pub fn id(&self) -> Uuid {
         self.id
     }
-    /// Job status observed in the same snapshot as the intent.
     pub fn status(&self) -> JobStatus {
         self.status
     }
-    /// Positive run identity at observation time.
     pub fn run_number(&self) -> i32 {
         self.run_number
     }
@@ -92,11 +77,9 @@ pub struct CorrelatedDefinition {
     enabled: bool,
 }
 impl CorrelatedDefinition {
-    /// Current application-declared definition version.
     pub fn version(&self) -> i32 {
         self.version
     }
-    /// Whether the current definition accepts dispatch.
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }

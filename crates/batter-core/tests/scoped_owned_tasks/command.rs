@@ -57,9 +57,6 @@ async fn command_owner_loss_preserves_dispatch_through_work_and_cleanup_destruct
     assert!(!ambient.text().contains("command.cleanup"));
 }
 
-/// Lose the owner while cleanup is still running, so the coordinator's
-/// completed report is unclaimed and Tokio destroys it outside every polled
-/// future, on this thread under the ambient registry.
 async fn unclaimed_report_drops_under_driver_dispatch<T, E>(
     name: &'static str,
     complete: fn(DropMarker) -> Result<T, E>,
@@ -100,7 +97,6 @@ async fn unclaimed_report_drops_under_driver_dispatch<T, E>(
         )
         .start_without_signals()
     });
-    // Work has returned the marker into its report; cleanup is waiting.
     entering.await.unwrap();
     drop(owner);
     release.send(()).unwrap();

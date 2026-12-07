@@ -231,7 +231,6 @@ async fn parent_cancellation_interrupts_both_phases() {
 #[tokio::test(start_paused = true)]
 async fn work_panic_cannot_bypass_finalization_and_finalization_panic_keeps_work() {
     let parent = parent();
-    // Finalization panics on purpose, so an assertion inside it proves nothing.
     let saw_work_panic = Arc::new(AtomicBool::new(false));
     let seen = saw_work_panic.clone();
     let running = PhasedOperation::new(

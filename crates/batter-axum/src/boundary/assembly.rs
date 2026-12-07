@@ -1,5 +1,3 @@
-//! Validation and composition of the route groups one boundary assembles.
-
 use super::{
     BoundaryAssemblyError, GroupPolicy, GuardedRouter, ProbePath,
     declared::{Admitted, DeclaredRouter, Dispatch, Inspection},
@@ -9,7 +7,6 @@ use super::{
 use crate::{browser::PrivateResponsePolicy, low_level::operational_http};
 use axum::{Router, middleware};
 
-/// One route group's native routes and admitted routers during assembly.
 pub(super) struct Assembling {
     name: &'static str,
     policy: GroupPolicy,
@@ -18,7 +15,6 @@ pub(super) struct Assembling {
     declared: Vec<Declared>,
 }
 
-/// A router admitted with its inventory, and its inspection copy.
 struct Declared {
     router: Router,
     patterns: Vec<String>,
@@ -50,7 +46,6 @@ impl Assembling {
         }
     }
 
-    /// Every pattern that can route a request into this group.
     fn all_patterns(&self) -> Vec<String> {
         self.declared
             .iter()
@@ -60,8 +55,6 @@ impl Assembling {
             .collect()
     }
 
-    /// Install the group's policy around its native routes, and around each
-    /// admitted router together with its own observer.
     fn install(self, admitted: &mut Vec<Admitted>) -> Router {
         let Self {
             policy,
@@ -85,22 +78,6 @@ impl Assembling {
     }
 }
 
-/// Validate the groups, the default one first, then compose them.
-///
-/// When a probe response policy is selected, it is installed around the probe
-/// routers before anything is merged into them, so it covers every probe
-/// method — including the method fallback that answers an unsupported method
-/// without running a renderer — while reaching no group route and no
-/// unmatched-path fallback. `MethodRouter::layer` wraps that fallback and
-/// keeps its `Allow` header, so statuses are unchanged.
-///
-/// Named groups are merged into the probes and the default group last, with
-/// correlation and the single observer outermost on every route. Admitted
-/// routers are never merged into that router. When there are any, its only
-/// fallback is a [`Dispatch`], which offers them each request that no native
-/// route matched; one serves the request, inside its group's policy and its own
-/// observer, only when it routes it to a declared pattern. The default group's
-/// fallbacks move behind that dispatch, with their policy and the observer.
 pub(super) async fn assemble(
     probes: Router,
     probe_policy: Option<PrivateResponsePolicy>,
@@ -112,7 +89,6 @@ pub(super) async fn assemble(
     let mut groups = groups.into_iter();
     let default = groups.next().expect("the default group is assembled first");
     let mut admitted = Vec::new();
-    // Only the probe routes exist here, so this reaches exactly them.
     let mut router = match probe_policy {
         Some(policy) => probes.layer(policy),
         None => probes,
@@ -122,9 +98,6 @@ pub(super) async fn assemble(
     }
     let default = default.install(&mut admitted);
     if let Some(fallback) = fallback {
-        // Root dispatch starts without native path captures. Declared routes
-        // still receive their group's policy; only a genuinely unmatched path
-        // reaches the metadata renderer outside admission.
         let fallbacks = fallback
             .into_router()
             .layer(middleware::from_fn(operational_http));
@@ -152,8 +125,6 @@ pub(super) async fn assemble(
         .fallback_service(Dispatch::new(admitted, fallbacks)))
 }
 
-/// Reject inventory mismatches, then probe collisions in any group, then
-/// overlapping group paths, then admitted routes overlapping their own group.
 async fn validate(
     groups: &[Assembling],
     probes: &[ProbePath],
@@ -196,12 +167,6 @@ async fn validate(
     Ok(())
 }
 
-/// Whether an admitted router's declared routes share a request path with the
-/// group's native routes or with another admitted router of the group.
-///
-/// Admitted routers are consulted only after native routing finds no route, so
-/// a native route would silently take such a path, and among admitted routers
-/// the first one consulted would, instead of Axum's route priority deciding.
 async fn declared_overlap(group: &Assembling) -> bool {
     for (index, declared) in group.declared.iter().enumerate() {
         if inventory::share_path(&declared.patterns, &group.patterns).await {

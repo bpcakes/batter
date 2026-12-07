@@ -1,5 +1,3 @@
-//! Release ordering is enforced under the ledger lock, including legacy adoption.
-
 use super::{Fixture, Role, catalog_state, pid};
 use crate::support::{Result, require};
 use batter_sqlx::managed::{
@@ -108,8 +106,6 @@ async fn managed_release_refuses_downgrades_and_revision_conflicts() -> Result {
                 .any(|f| f.kind == FindingKind::ManagedObjectRevisionMismatch),
             "verification missed a stale revision"
         )?;
-        // A higher revision may carry identical content, including an explicit
-        // rollback release later choosing an earlier function body.
         let next = manifest(fixture, 3, 20)?;
         require!(
             next.digest() == current.digest(),
@@ -193,7 +189,6 @@ async fn managed_release_legacy_adoption_requires_matching_baseline_and_is_atomi
         let baseline = manifest(fixture, 7, 10)?;
         let next = manifest(fixture, 8, 20)?;
         let _ = fixture.apply(&pool, &baseline).await?;
-        // Recreate the exact v1 ledger shape and retained content.
         fixture
             .admin(&format!(
                 "ALTER TABLE {}.managed_objects DROP COLUMN release_revision",

@@ -1,8 +1,3 @@
-//! A blocking run keeps the tracing dispatcher captured at its first poll for
-//! the closure's execution and for its destruction, and the runtime checked at
-//! that poll for its result wait, however later polls or the destroying caller
-//! are scoped.
-
 use crate::blocking_support::{Logs, bulkhead, fresh, gated, owner};
 use crate::bulkhead_testing::BulkheadTestExt;
 use batter_core::{
@@ -35,7 +30,6 @@ async fn blocking_work_runs_under_the_dispatcher_captured_at_first_poll() {
     let mut call = Box::pin(bulkhead.run_blocking(&context, Admission::Wait, || {
         tracing::info!(marker = "blocking.event", "blocking work ran");
     }));
-    // The first poll queues for the held permit under `first`.
     let pending = tracing::dispatcher::with_default(&first.dispatch, || {
         call.as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -43,13 +37,11 @@ async fn blocking_work_runs_under_the_dispatcher_captured_at_first_poll() {
     });
     assert!(pending);
     drop(held);
-    // Admission and handoff happen in later polls scoped to `later`.
     assert!(call.with_subscriber(later.dispatch.clone()).await.is_ok());
     assert_eq!(markers(&first, "blocking.event"), 1, "{}", first.text());
     assert_eq!(markers(&later, "blocking.event"), 0, "{}", later.text());
 }
 
-/// Logs when the closure that captured it is destroyed.
 struct Announce;
 
 impl Drop for Announce {
@@ -93,14 +85,11 @@ fn a_wait_call_finished_elsewhere_keeps_the_runtime_checked_at_first_poll() {
         .block_on(bulkhead.hold(&context, Admission::Reject))
         .unwrap();
     let mut call = Box::pin(bulkhead.run_blocking(&context, Admission::Wait, || 7_u8));
-    // The first poll checks `first` and queues for the held permit.
     let pending = first.block_on(std::future::poll_fn(|cx| {
         Poll::Ready(call.as_mut().poll(cx).is_pending())
     }));
     assert!(pending);
     drop(held);
-    // No `enable_time`: a result-wait timer built from this context would
-    // panic after the closure was already handed to Tokio.
     let later = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -112,9 +101,6 @@ fn a_wait_call_finished_elsewhere_keeps_the_runtime_checked_at_first_poll() {
     );
 }
 
-/// An outcome Tokio destroys after its caller abandoned it. It holds a span
-/// created inside the closure, logs inside that span, closes it and only then
-/// reports its destruction, so every close it causes is already logged.
 struct Leftover {
     span: tracing::Span,
     destroyed: Option<oneshot::Sender<()>>,
@@ -141,9 +127,6 @@ impl Drop for Leftover {
     }
 }
 
-/// First-polls a gated closure under `first` inside a caller span, abandons
-/// its wait under `later`, then releases the closure and waits until Tokio
-/// destroys the undelivered outcome that `finish` builds from a `Leftover`.
 async fn abandon_then_destroy<T: Send + 'static>(
     finish: impl FnOnce(Leftover) -> T + Send + 'static,
 ) -> (Logs, Logs) {
@@ -154,7 +137,6 @@ async fn abandon_then_destroy<T: Send + 'static>(
     let (destroyed, destroyed_rx) = oneshot::channel();
     let (mut gate, work) = gated(move || finish(Leftover::new(destroyed)));
     let mut call = Box::pin(bulkhead.run_blocking(owner.context(), Admission::Reject, work));
-    // The caller span is dropped here, so only the closure's spans keep it open.
     let handed_off = tracing::dispatcher::with_default(&first.dispatch, || {
         tracing::info_span!("caller.request").in_scope(|| {
             call.as_mut()
@@ -169,8 +151,6 @@ async fn abandon_then_destroy<T: Send + 'static>(
         call.with_subscriber(later.dispatch.clone()).await,
         Err(BlockingError::Abandoned(Interruption::Cancelled))
     ));
-    // The join handle is gone, so Tokio destroys the outcome on the blocking
-    // thread, which has no default dispatcher.
     gate.release();
     tokio::time::timeout(Duration::from_secs(30), destroyed_rx)
         .await

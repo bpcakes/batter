@@ -4,8 +4,6 @@ use super::super::super::policy::{
 use super::GrantAuthority;
 use std::collections::{HashMap, HashSet};
 
-/// Index one already-expanded PUBLIC policy, keeping empty exact targets.
-/// Built once per inspection phase, never once per inspected object or grant.
 pub(in super::super) struct PublicPolicy {
     grants: HashMap<PublicObject, HashMap<ObjectPrivilege, bool>>,
     relations: HashSet<QualifiedName>,

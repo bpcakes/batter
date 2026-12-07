@@ -1,8 +1,3 @@
-//! Test-owned protected composition for borrowed-waiter and owner loss.
-//!
-//! `runtime::run` does not expose its startup owner, so these children compose
-//! the same validated native options, `pool_in` and startup-owned Unix signals
-//! directly. They add no control API to the production root.
 use super::{
     ProbeResult,
     startup_process::{self, Signal, StartupChild},
@@ -50,7 +45,6 @@ fn start() -> Held {
     let supervisor =
         settings.supervisor(ShutdownBudget::new(second * 2, second, second, cleanup).unwrap());
     let handle = supervisor.handle();
-    // Resolves Ok only if readiness is ever acknowledged.
     let readiness = tokio::spawn(async move { handle.status().wait_ready().await });
     let connection = settings
         .connect_options_from_process()
@@ -80,7 +74,6 @@ fn start() -> Held {
             scope
                 .reserve_cleanup("test.dependent")?
                 .register(move || async move {
-                    // LIFO requires this dependent to finish before pool close.
                     witness.store(!dependent.is_closed(), Ordering::SeqCst);
                     Ok(())
                 });
@@ -131,7 +124,6 @@ async fn check(
         ]
     );
     assert!(dependent_saw_open_pool.load(Ordering::SeqCst));
-    // Canonical local close evidence: closed, no accounted size, later PoolClosed.
     assert!(pool.is_closed());
     assert_eq!(pool.size(), 0);
     assert!(matches!(pool.acquire().await, Err(sqlx::Error::PoolClosed)));
@@ -156,7 +148,6 @@ pub async fn waiter_loss_child() {
                 .expect("initializer reached its held stage")
                 .expect("initializer published its pool"),
         }
-        // The select borrow ends here; the pinned handoff future remains alive.
     };
     assert!(
         timeout(Duration::from_millis(100), observer.wait())
@@ -190,7 +181,6 @@ pub async fn owner_loss_child() {
         .await
         .expect("initializer reached its held stage")
         .expect("initializer published its pool");
-    // Retain only the observer. Owner destruction requests drain without a signal.
     drop(starting);
     startup_process::event(OWNER_DROPPED);
     let report = failed(

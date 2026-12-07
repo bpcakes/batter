@@ -1,10 +1,3 @@
-//! A library-owned lifetime for a response whose body outlives its handler.
-//!
-//! Admission's boundary ends when a response is constructed: the request
-//! context is cancelled, the completion event is emitted and Hyper polls the
-//! body on its own connection task. [`AdmittedRequest::into_streaming_response`]
-//! gives that body an owner of its own instead.
-
 mod budget;
 mod end;
 mod poll;
@@ -305,16 +298,11 @@ impl AdmittedRequest {
     {
         let admission = self.into_admission();
         let started = Instant::now();
-        // The budget was representable when validated; an unrepresentable
-        // deadline now yields an already expired body rather than a panic.
         let deadline = started.checked_add(budget.total()).unwrap_or(started);
         let (owner, refused) =
             if let Some(owner) = admission.start_continuation(RootDeadline::at(deadline)) {
                 (owner, false)
             } else {
-                // A second call for this request, or one after its response was
-                // constructed: admission's decision no longer covers new work, so
-                // a body with content ends at its first poll, truncated.
                 let refused = OperationOwner::at(RootDeadline::at(started));
                 refused.cancel();
                 (refused, true)
@@ -416,7 +404,6 @@ enum Source {
     Refused(Body),
 }
 
-// Axum boxes this body on hand-over. Keep its live resources in that allocation.
 #[allow(
     clippy::large_enum_variant,
     reason = "the transport already boxes the owned body"
@@ -437,21 +424,14 @@ struct LiveBody {
     dispatch: tracing::Dispatch,
     source_span: tracing::Span,
     context: Option<tracing::Span>,
-    /// The request's dispatcher, which the completion event and the span's
-    /// release belong to: the one that owns `context` where there is such a
-    /// span, since a span must close, and release its parent, in the
-    /// registry that owns it, and otherwise the one the request was admitted
-    /// under, if it still existed at the hand-over. When neither exists,
-    /// the hand-over dispatcher owns the completion event.
+    // Spans must close (and release their parent) in the registry that owns them,
+    // not necessarily the hand-over dispatcher.
     request_dispatch: Option<tracing::Dispatch>,
     correlation_id: CorrelationId,
     started: Instant,
     idle: Duration,
     wake: Option<Wake>,
     bytes: u64,
-    /// The length the built response declared at the hand-over: its
-    /// `Content-Length`, else its body's exact size. A transport stops polling
-    /// once it has written a declared length, without asking for the end.
     declared: Option<u64>,
     initial_size: SizeHint,
 }
@@ -466,27 +446,14 @@ impl OwnedBody {
         }
     }
 
-    /// Record the end once: cancel the scope, emit the event, then destroy the
-    /// application's body inside its hand-over span. The event and the request span's
-    /// release run under the request's dispatcher, the application's body is
-    /// destroyed under the one current at the hand-over; they differ only when
-    /// the handler switched subscribers.
     fn finish(&mut self, end: BodyEnd) {
         self.finish_destroying(end, std::iter::empty::<()>(), ());
     }
 
-    /// End the body for `end` and hand back `value`, which the source
-    /// produced and the poll has yet to return. Until then it stays the
-    /// application's: if the ending unwinds, it is destroyed like the
-    /// source, under the hand-over dispatcher and span.
     fn finish_holding<T>(&mut self, end: BodyEnd, value: T) -> T {
         self.finish_destroying(end, std::iter::empty::<()>(), value)
     }
 
-    /// End the body for `end`, destroying `rejected`, an answer the source
-    /// gave too late, together with the source: after the event, under the
-    /// hand-over dispatcher and span. `kept` is handed
-    /// back if all of that returned, and destroyed the same way if not.
     fn finish_destroying<T: IntoIterator, K>(&mut self, end: BodyEnd, rejected: T, kept: K) -> K {
         self.end_body(end, rejected, kept, end::propagate)
     }
@@ -549,8 +516,6 @@ impl OwnedBody {
         self.reject(end, std::iter::empty::<()>())
     }
 
-    /// End the body for `end` instead of passing on `rejected`, which the
-    /// library, not the transport, then destroys under protection.
     fn reject<T: IntoIterator>(
         &mut self,
         end: BodyEnd,
@@ -562,7 +527,6 @@ impl OwnedBody {
 }
 
 impl LiveBody {
-    /// A declaration is fulfilled only at its exact byte count.
     fn yielded_end(&self) -> BodyEnd {
         if self.declared.is_some_and(|length| self.bytes != length) {
             BodyEnd::Failed
@@ -571,8 +535,6 @@ impl LiveBody {
         }
     }
 
-    /// Run application code for this body under the captured dispatcher,
-    /// which is held until the body has ended.
     fn application<T>(&self, application: impl FnOnce() -> T) -> T {
         tracing::dispatcher::with_default(&self.dispatch, application)
     }
@@ -612,8 +574,6 @@ impl LiveBody {
         self.release_admission(admission, unwind::discard_after_panic);
     }
 
-    /// One absolute idle deadline covers polling, releasing the previous
-    /// wait and preparing the frame. Only a new frame gets a fresh deadline.
     fn idle_deadline(&self) -> Instant {
         self.wake.as_ref().map_or_else(
             || {
@@ -635,8 +595,8 @@ impl LiveBody {
         }
     }
 
-    /// Register the poller under the hand-over dispatcher, then check the
-    /// bounds again since replacing a waker can run its destructor.
+    // Register the poller under the hand-over dispatcher, then check the
+    // bounds again since replacing a waker can run its destructor.
     fn wait(
         &mut self,
         cx: &mut Context<'_>,
@@ -694,9 +654,6 @@ impl HttpBody for OwnedBody {
             BodyPhase::Exhausted => return Poll::Ready(None),
             BodyPhase::Live(_) => {}
         }
-        // A poll that unwinds was the body's last poll of its source: the
-        // scope is cancelled at once and the unwind remembered, whoever
-        // catches it.
         match catch_unwind(AssertUnwindSafe(|| this.poll_source(cx))) {
             Ok(polled) => polled,
             Err(panic) => {

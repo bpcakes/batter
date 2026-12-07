@@ -8,58 +8,46 @@ use super::CatalogError;
 
 pub use runledger_core::jobs::JobDefinitionSettings as JobCatalogDefaults;
 
-/// Per-job definition values that override [`JobCatalogDefaults`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JobCatalogDefinitionOverrides {
-    /// Optional definition version override.
     version: Option<i32>,
-    /// Optional maximum-attempts override.
     max_attempts: Option<i32>,
-    /// Optional execution timeout override, in seconds.
     default_timeout_seconds: Option<i32>,
-    /// Optional queue priority override.
     default_priority: Option<i32>,
-    /// Optional enabled-state override.
     is_enabled: Option<bool>,
 }
 
 impl JobCatalogDefinitionOverrides {
-    /// Creates empty job-specific definition overrides.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Overrides the definition version written for this job.
     #[must_use]
     pub fn version(mut self, version: i32) -> Self {
         self.version = Some(version);
         self
     }
 
-    /// Overrides the default maximum attempts written for this job.
     #[must_use]
     pub fn max_attempts(mut self, max_attempts: i32) -> Self {
         self.max_attempts = Some(max_attempts);
         self
     }
 
-    /// Overrides the default execution timeout, in seconds, written for this job.
     #[must_use]
     pub fn timeout_seconds(mut self, default_timeout_seconds: i32) -> Self {
         self.default_timeout_seconds = Some(default_timeout_seconds);
         self
     }
 
-    /// Overrides the default queue priority written for this job.
     #[must_use]
     pub fn priority(mut self, default_priority: i32) -> Self {
         self.default_priority = Some(default_priority);
         self
     }
 
-    /// Overrides whether this job should be synced as enabled.
     #[must_use]
     pub fn enabled(mut self, is_enabled: bool) -> Self {
         self.is_enabled = Some(is_enabled);
@@ -79,7 +67,6 @@ impl JobCatalogDefinitionOverrides {
         ) {
             return Err("default_timeout_seconds");
         }
-        // default_priority intentionally accepts zero and negative values.
         Ok(())
     }
 
@@ -96,7 +83,6 @@ impl JobCatalogDefinitionOverrides {
     }
 }
 
-/// Single-source registry of job handlers, definition defaults, schedules, and enqueue helpers.
 #[derive(Debug, Clone)]
 pub struct JobCatalog {
     pub(super) defaults: JobCatalogDefaults,
@@ -128,13 +114,11 @@ impl fmt::Debug for CatalogJob {
     }
 }
 
-/// Explicit owned job-type scope used by [`JobCatalog::sync_definitions_exact`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobCatalogSyncScope {
     pub(super) job_types: BTreeSet<JobTypeName>,
 }
 
-/// Result returned by [`JobCatalog::sync_definitions`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobCatalogSyncReport {
@@ -144,7 +128,6 @@ pub struct JobCatalogSyncReport {
     pub disabled_catalog_job_types: Vec<JobTypeName>,
 }
 
-/// Result returned by [`JobCatalog::sync_definitions_exact`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobCatalogExactSyncReport {
@@ -181,7 +164,6 @@ pub struct JobCatalogScheduleSyncScope {
     pub(super) schedule_names: BTreeSet<String>,
 }
 
-/// Result returned by catalog schedule sync methods.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobCatalogScheduleSyncReport {
@@ -262,10 +244,6 @@ impl JobCatalogScheduleSyncScope {
 }
 
 impl JobCatalogSyncScope {
-    /// Builds a scope containing one owned job type.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::InvalidExactSyncScopeJobType`] when `job_type` is invalid.
     pub fn job_type(job_type: impl Into<String>) -> Result<Self, CatalogError> {
         Self::job_types([job_type])
     }

@@ -23,8 +23,6 @@ struct DestructionProbe {
     final_destroyed: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Failure>>>,
 }
-// Spell out async_trait's future ABI so the callback itself can panic on Drop
-// after returning. An async-body guard would panic before returning its value.
 impl PhasedJobHandler for DestructionProbe {
     type Output = usize;
     type Error = &'static str;

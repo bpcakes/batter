@@ -1,7 +1,3 @@
-//! Owned bodies over real sockets, through the registered server: the body's
-//! own ending against the server's forced connection close, and a peer that
-//! goes away.
-
 use super::support::{assert_finished, budget, finished};
 use crate::capture::Capture;
 use axum::{
@@ -39,8 +35,6 @@ use tokio::{
 
 const WAIT: Duration = Duration::from_secs(10);
 const DRAIN: Duration = Duration::from_millis(50);
-/// The server closes connection I/O halfway through this, one second after
-/// forced cancellation; a body that ends itself is well inside that.
 const CANCEL: Duration = Duration::from_secs(2);
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
@@ -96,7 +90,6 @@ impl Served {
         client
     }
 
-    /// Shut down, requiring a joined server and a run finalizer.
     async fn shut_down(&self) -> Duration {
         let started = Instant::now();
         self.handle.request();
@@ -121,7 +114,6 @@ async fn read_until(client: &mut TcpStream, marker: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// One frame, then pending forever.
 fn stuck() -> Body {
     Body::from_stream(stream::unfold(true, |first| async move {
         if !first {
@@ -141,8 +133,6 @@ async fn wait_for_finished(capture: &Capture) {
     .unwrap();
 }
 
-/// A pending owned body is woken by forced cancellation and ends itself, so
-/// the connection closes without waiting for the server's forced close.
 #[test]
 fn a_pending_owned_body_ends_itself_at_forced_cancellation_before_the_forced_close() {
     let capture = Capture::new();
@@ -164,15 +154,11 @@ fn a_pending_owned_body_ends_itself_at_forced_cancellation_before_the_forced_clo
         elapsed < DRAIN + CANCEL / 2,
         "the body waited for the forced close: {elapsed:?}"
     );
-    // Truncated: the chunked message never received its final chunk.
     assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
     assert!(!text.ends_with("0\r\n\r\n"), "{text}");
     assert_finished(&capture, "WARN", "cancelled");
 }
 
-/// A peer that stops reading leaves the body unpolled, so only the server's
-/// forced close ends it. The body is then destroyed after its scope was
-/// cancelled and reports that, not a peer that went away.
 #[test]
 fn a_stalled_reader_is_ended_by_the_forced_close_and_observed_as_cancelled() {
     let capture = Capture::new();
@@ -183,7 +169,6 @@ fn a_stalled_reader_is_ended_by_the_forced_close_and_observed_as_cancelled() {
             "/",
             route(move |admitted: AdmittedRequest| async move {
                 admitted.into_streaming_response(budget(600, 300), move |_scope| {
-                    // Always ready: far more than both socket buffers hold.
                     Body::from_stream(stream::repeat_with(move || {
                         counted.fetch_add(1, Ordering::SeqCst);
                         Ok::<_, Infallible>(Bytes::from(vec![0_u8; 1 << 20]))
@@ -242,7 +227,6 @@ fn a_peer_that_goes_away_destroys_the_body_which_is_observed_as_dropped() {
         read_until(&mut client, b"first;").await;
         client.shutdown().await.unwrap();
         drop(client);
-        // Observed while the process is still serving, before any shutdown.
         wait_for_finished(&capture).await;
         assert_finished(&capture, "INFO", "dropped");
         served.shut_down().await;
@@ -250,8 +234,6 @@ fn a_peer_that_goes_away_destroys_the_body_which_is_observed_as_dropped() {
     assert_eq!(finished(&capture).len(), 1);
 }
 
-/// Hyper learns a sized body's end from `is_end_stream` and never polls for
-/// it. The owner observes that end while pulling the last data frame.
 #[test]
 fn a_sized_owned_body_keeps_its_length_and_is_observed_as_completed() {
     let capture = Capture::new();
@@ -280,9 +262,6 @@ fn a_sized_owned_body_keeps_its_length_and_is_observed_as_completed() {
     assert!(event.contains("bytes=5"), "{event}");
 }
 
-/// Hyper writes a declared length and then stops polling, without asking
-/// the stream for its end, so a body that produced that length completed even
-/// though its source never ends.
 #[test]
 fn a_streamed_body_that_produced_its_declared_length_is_observed_as_completed() {
     let capture = Capture::new();
@@ -316,8 +295,6 @@ fn a_streamed_body_that_produced_its_declared_length_is_observed_as_completed() 
     assert_eq!(finished(&capture).len(), 1);
 }
 
-/// Serve `source` behind a declared length of ten bytes and return what the
-/// peer read before the connection ended.
 fn served_short(capture: &Capture, source: fn() -> Body) -> String {
     capture.block_on(async {
         let served = serve(GuardedRouter::new().route(
@@ -331,7 +308,6 @@ fn served_short(capture: &Capture, source: fn() -> Body) -> String {
         .await;
         let mut client = served.request().await;
         let mut bytes = Vec::new();
-        // Hyper aborts the message, so the read may end in a reset.
         let _ = timeout(WAIT, client.read_to_end(&mut bytes)).await.unwrap();
         wait_for_finished(capture).await;
         served.shut_down().await;
@@ -339,15 +315,10 @@ fn served_short(capture: &Capture, source: fn() -> Body) -> String {
     })
 }
 
-/// Whether a response head carries exactly this header line.
 fn declares(head: &str, line: &str) -> bool {
     head.lines().any(|header| header.eq_ignore_ascii_case(line))
 }
 
-/// The peer received less than the declared length, and the owner reports a
-/// failure rather than a completed message. The connection may end before a
-/// complete head arrives; one that did arrive is the 200 declaring ten bytes,
-/// not another answer in its place.
 fn assert_short_and_failed(capture: &Capture, text: &str) {
     if let Some((head, body)) = text.split_once("\r\n\r\n") {
         assert!(head.starts_with("HTTP/1.1 200 "), "{text}");
@@ -359,8 +330,6 @@ fn assert_short_and_failed(capture: &Capture, text: &str) {
     assert_eq!(finished(capture).len(), 1);
 }
 
-/// A source that yields its end short of its declared length makes Hyper
-/// abort the message instead of finishing it.
 #[test]
 fn a_body_that_ended_before_its_declared_length_is_observed_as_failed() {
     let capture = Capture::new();
@@ -372,8 +341,6 @@ fn a_body_that_ended_before_its_declared_length_is_observed_as_failed() {
     assert_short_and_failed(&capture, &text);
 }
 
-/// An empty source with a ten-byte declaration is discovered on the first
-/// pull. Hyper can close before the head is flushed or after declaring ten.
 #[test]
 fn an_empty_source_cannot_complete_a_positive_declared_length() {
     let capture = Capture::new();
@@ -387,9 +354,6 @@ fn an_empty_source_cannot_complete_a_positive_declared_length() {
     assert!(event.contains("bytes=0"), "{event}");
 }
 
-/// Serve an HTTP/1.0 request a body that the library's idle bound ends after
-/// its first frame, declaring `length` when given. Returns what the peer read
-/// before its stream ended and whether it ended in an orderly way.
 fn served_to_http10(capture: &Capture, length: Option<&'static str>) -> (String, bool) {
     capture.block_on(async {
         let served = serve(GuardedRouter::new().route(
@@ -420,16 +384,10 @@ fn served_to_http10(capture: &Capture, length: Option<&'static str>) -> (String,
     })
 }
 
-/// Hyper answers an HTTP/1.0 request in HTTP/1.0, where a body without a
-/// declared length is delimited by closing the connection. A body the library
-/// ends there reaches the peer as a clean close after the data it produced,
-/// indistinguishable on the wire from a complete message: the documented
-/// limit of the truncation guarantee.
 #[test]
 fn an_interrupted_body_without_a_declared_length_reaches_an_http10_peer_as_a_clean_close() {
     let capture = Capture::new();
     let (text, orderly) = served_to_http10(&capture, None);
-    // An orderly end of stream, as a complete close-delimited message ends.
     assert!(orderly, "{text}");
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("HTTP/1.0 200 "), "{text}");
@@ -440,10 +398,6 @@ fn an_interrupted_body_without_a_declared_length_reaches_an_http10_peer_as_a_cle
     assert_finished(&capture, "WARN", "idle_timeout");
 }
 
-/// The documented remedy for that limit: with a declared `Content-Length`,
-/// Hyper frames the HTTP/1.0 message by it, so the same interrupted body
-/// reaches the peer shorter than declared, which it can tell from a complete
-/// message however the stream ends.
 #[test]
 fn a_declared_length_keeps_an_interrupted_body_visible_to_an_http10_peer() {
     let capture = Capture::new();
@@ -453,12 +407,10 @@ fn a_declared_length_keeps_an_interrupted_body_visible_to_an_http10_peer() {
     let head = head.to_ascii_lowercase();
     assert!(declares(&head, "content-length: 10"), "{text}");
     assert!(!head.contains("transfer-encoding"), "{text}");
-    // Six of the ten declared bytes.
     assert_eq!(body, "first;");
     assert_finished(&capture, "WARN", "idle_timeout");
 }
 
-/// One frame, after which the source reports its end without yielding it.
 struct EndsShort {
     sent: bool,
 }
@@ -482,8 +434,6 @@ impl http_body::Body for EndsShort {
     }
 }
 
-/// Hyper reads `is_end_stream` after the short frame, ends the message there
-/// and destroys the body without polling it again.
 #[test]
 fn a_body_that_reported_its_end_before_its_declared_length_is_observed_as_failed() {
     let capture = Capture::new();
@@ -491,7 +441,6 @@ fn a_body_that_reported_its_end_before_its_declared_length_is_observed_as_failed
     assert_short_and_failed(&capture, &text);
 }
 
-/// Data, then trailers, then pending: the source never yields its end.
 struct Trailed {
     frames: u8,
 }
@@ -516,8 +465,6 @@ impl http_body::Body for Trailed {
     }
 }
 
-/// Trailers are a body's last frame: Hyper writes them and destroys the body
-/// without polling again, so the owner records a completed body.
 #[test]
 fn a_body_that_ended_with_trailers_is_observed_as_completed() {
     let capture = Capture::new();
@@ -526,7 +473,6 @@ fn a_body_that_ended_with_trailers_is_observed_as_completed() {
             "/",
             route(|admitted: AdmittedRequest| async move {
                 admitted.into_streaming_response(budget(600, 300), |_scope| {
-                    // Hyper writes only the trailer fields a response declares.
                     (
                         [(header::TRAILER, "x-digest")],
                         Body::new(Trailed { frames: 0 }),

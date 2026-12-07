@@ -55,8 +55,6 @@ pub async fn probe() -> ProbeResult {
         .is_ok();
     let unlocked = lock.rollback().await;
     let report = run.into_report().await?;
-    // The failed consuming cleanup retains a native error, not a reusable lease.
-    // Reclaim the injected residual through upstream's owner-aware public API.
     let recovered = cleanup_stale_databases(&url, "batter_faults", Duration::ZERO).await;
     let absence = fixture_run::absent(&observer, &name).await;
     observer.close().await;
@@ -146,8 +144,6 @@ pub async fn deferred_and_consuming() -> ProbeResult {
         .max_connections(1)
         .connect(&url)
         .await?;
-    // A distinct resource owns the deferred queue error. The consuming lease
-    // cannot be reused to manufacture an independent second cleanup failure.
     let deferred = harness.empty_database().await?;
     let deferred_name = deferred.database_name().to_owned();
     let (ready_sender, ready_receiver) = oneshot::channel();
@@ -161,13 +157,10 @@ pub async fn deferred_and_consuming() -> ProbeResult {
                 .send(fixture.database_name().to_owned())
                 .expect("observer alive");
             release_receiver.await.expect("catalog lock acknowledged");
-            // No client ever connected to the deferred database; its quiescence
-            // precedes explicit handoff to the native queue.
             deferred
                 .defer_cleanup()
                 .await
                 .map_err(FixtureError::Harness)?;
-            // External shutdown must not consume the deferred failure/barrier.
             body_harness
                 .shutdown()
                 .await

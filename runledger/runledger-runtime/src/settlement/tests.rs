@@ -65,8 +65,6 @@ async fn join_notification_does_not_own_the_registry_it_notifies() {
     let retained = weak.upgrade();
     let cycle = retained.is_some();
     release.send(()).expect("callback remains alive");
-    // Keep an observed old registry alive while finishing the task, so the
-    // regression fails without itself deadlocking inside Shared's notifier lock.
     if let Some(inner) = retained {
         tokio::time::timeout(Duration::from_secs(1), TaskRegistry(inner).wait())
             .await
@@ -234,8 +232,6 @@ async fn shutdown_boundaries_harvest_finished_joins_without_ready_notifications(
         while !task.is_finished() {
             tokio::task::yield_now().await;
         }
-        // Model a completion whose notification is held by another collector
-        // or has not yet reached the ready queue. The actual join is finished.
         let held = std::mem::take(
             &mut *registry
                 .0
@@ -255,7 +251,6 @@ async fn shutdown_boundaries_harvest_finished_joins_without_ready_notifications(
         assert_eq!(records.len(), 1);
         assert!(!records[0].abort_requested);
         assert!(records[0].error.is_none());
-        // Delayed notification delivery must not duplicate a completed record.
         registry
             .0
             .signal

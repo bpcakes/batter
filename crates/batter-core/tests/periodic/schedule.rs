@@ -1,5 +1,3 @@
-//! Immediate-first, serial, missed-tick-skipping cadence and per-run budgets.
-
 use super::support::*;
 use batter_core::{
     operation::OperationContext,
@@ -62,8 +60,6 @@ async fn short_interval_overrun(recoverable: RunOutcome) {
         .unwrap();
         let running = supervisor.start();
         entered.notified().await;
-        // Hold the first invocation across several deadlines, all within
-        // Tokio's five-ms missed-tick tolerance, then let fast runs proceed.
         tokio::time::advance(Duration::from_millis(4)).await;
         release.notify_one();
         for _ in 0..16 {
@@ -77,8 +73,6 @@ async fn short_interval_overrun(recoverable: RunOutcome) {
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
-        // Sub-ms deadlines share Tokio's timer resolution, but still cannot
-        // turn a single wakeup into a burst of overdue invocations.
         assert_eq!(
             schedule.starts(),
             [
@@ -123,13 +117,7 @@ async fn the_first_invocation_is_immediate_and_later_ones_follow_the_interval() 
     let success = running.shutdown_checked().await.unwrap();
     assert_eq!(
         schedule.starts(),
-        vec![
-            Duration::ZERO,
-            SECOND,
-            SECOND * 2,
-            SECOND * 3,
-            // Drain itself destroys the loop, so no later tick is admitted.
-        ],
+        vec![Duration::ZERO, SECOND, SECOND * 2, SECOND * 3,],
     );
     assert_eq!(schedule.overlapped(), 0);
     assert_eq!(success.report().periodic[0].summary.succeeded, 4);
@@ -148,7 +136,6 @@ async fn an_overrun_never_overlaps_and_replays_no_burst_of_missed_work() {
         move |_| {
             let started = recorded.started(origin);
             async move {
-                // Each run takes two and a half intervals.
                 sleep(Duration::from_millis(2_500)).await;
                 drop(started);
                 succeeded()
@@ -160,7 +147,6 @@ async fn an_overrun_never_overlaps_and_replays_no_burst_of_missed_work() {
     running.status().wait_ready().await.unwrap();
     sleep(Duration::from_millis(9_000)).await;
     drop(running.shutdown_checked().await.unwrap());
-    // Four serial runs in nine seconds, not nine queued ticks.
     assert_eq!(
         schedule.starts(),
         vec![
@@ -189,7 +175,6 @@ async fn one_long_pause_produces_exactly_one_overdue_invocation() {
             let attempt = first.fetch_add(1, Ordering::SeqCst);
             async move {
                 if attempt == 0 {
-                    // One long pause spans five and a half intervals.
                     sleep(Duration::from_millis(5_500)).await;
                 }
                 drop(started);
@@ -206,7 +191,6 @@ async fn one_long_pause_produces_exactly_one_overdue_invocation() {
         schedule.starts(),
         vec![
             Duration::ZERO,
-            // Exactly one overdue invocation, then the schedule realigns.
             Duration::from_millis(5_500),
             Duration::from_millis(6_000),
             Duration::from_millis(7_000),
@@ -240,7 +224,6 @@ async fn a_budget_longer_than_the_interval_bounds_one_run_without_overlapping() 
     sleep(Duration::from_millis(4_500)).await;
     let success = running.shutdown_checked().await.unwrap();
     let summary = &success.report().periodic[0].summary;
-    // Two-second runs fit inside a three-second budget.
     assert_eq!(summary.deadline_exceeded, 0);
     assert!(summary.succeeded >= 2);
     assert_eq!(schedule.overlapped(), 0);
@@ -262,7 +245,6 @@ async fn each_run_gets_a_fresh_budget_after_an_expired_one() {
             async move {
                 observed.lock().unwrap().push(scope.remaining());
                 if attempt == 0 {
-                    // Exhaust the first run's own budget.
                     sleep(SECOND * 2).await;
                 }
                 succeeded()
@@ -277,7 +259,6 @@ async fn each_run_gets_a_fresh_budget_after_an_expired_one() {
     let summary = &success.report().periodic[0].summary;
     assert_eq!(summary.deadline_exceeded, 1);
     assert_eq!(summary.succeeded, 1);
-    // The later run started from a complete budget, not the expired remainder.
     assert_eq!(*remaining.lock().unwrap(), vec![SECOND, SECOND]);
 }
 
@@ -293,7 +274,6 @@ async fn a_child_scope_cannot_outlive_its_own_run() {
         move |scope: OperationContext| {
             let recorded = recorded.clone();
             async move {
-                // A child budget far beyond the run's own cannot extend it.
                 let Ok(child) = scope.child(SECOND * 600) else {
                     return escalated(0);
                 };
@@ -301,7 +281,6 @@ async fn a_child_scope_cannot_outlive_its_own_run() {
                     .lock()
                     .unwrap()
                     .push((child.context().deadline() == scope.deadline(), {
-                        // Cancelling this run's child cannot cancel the run.
                         child.cancel();
                         scope.check()
                     }));

@@ -111,7 +111,6 @@ fn assert_denied_preflight_preserves_every_shard_and_entry<A>(
         .unwrap();
     let shards = BoundedShards::<A::Entry>::new(config);
 
-    // Seed two active entries: one with remaining quota and one exhausted.
     let active_with_room = Check::new(subject(1).bind(enforced_multi));
     let exhausted = Check::new(subject(2).bind(enforced_single));
     let new_key = Check::new(subject(3).bind(enforced_multi));
@@ -130,8 +129,6 @@ fn assert_denied_preflight_preserves_every_shard_and_entry<A>(
     assert_eq!(baseline.shards[0].used, 2);
     assert_eq!(baseline.shards[0].entries.len(), 2);
 
-    // 1. Enforced quota denial after an earlier allowed member yields no
-    //    PreflightedBatch and leaves every stored entry unchanged.
     let quota_denied_checks = [active_with_room, exhausted];
     let denied = execute_batch::<A, _>(&shards, &clock, None, &quota_denied_checks).unwrap();
     assert!(matches!(
@@ -144,8 +141,6 @@ fn assert_denied_preflight_preserves_every_shard_and_entry<A>(
     ));
     assert_eq!(capture_snapshot(&shards), baseline);
 
-    // 2. Shadow quota denial after an earlier allowed member leaves every
-    //    stored entry unchanged.
     let shadow_checks = [
         Check::new(subject(1).bind(shadow_multi)),
         Check::new(subject(2).bind(shadow_single)),
@@ -157,8 +152,6 @@ fn assert_denied_preflight_preserves_every_shard_and_entry<A>(
     ));
     assert_eq!(capture_snapshot(&shards), baseline);
 
-    // 3. Storage-capacity denial after an earlier allowed member leaves every
-    //    stored entry unchanged.
     let capacity_decision =
         execute_batch::<A, _>(&shards, &clock, None, &[active_with_room, new_key]).unwrap();
     assert!(matches!(
@@ -171,8 +164,6 @@ fn assert_denied_preflight_preserves_every_shard_and_entry<A>(
     ));
     assert_eq!(capture_snapshot(&shards), baseline);
 
-    // 4. Storage-capacity denial at an earlier index supersedes a later quota
-    //    denial and leaves every stored entry unchanged.
     let precedence_decision =
         execute_batch::<A, _>(&shards, &clock, None, &[new_key, exhausted]).unwrap();
     assert!(matches!(
@@ -185,11 +176,8 @@ fn assert_denied_preflight_preserves_every_shard_and_entry<A>(
     ));
     assert_eq!(capture_snapshot(&shards), baseline);
 
-    // 5. Single-check denied preflight yields no PreflightedSingle and leaves
-    //    every stored entry unchanged.
     assert_single_preflight_denied::<A>(&shards, &clock, &exhausted, &baseline);
 
-    // 6. Advancing time within the window still leaves denied entries untouched.
     clock.advance(Duration::from_millis(10));
     let _ = execute_batch::<A, _>(&shards, &clock, None, &quota_denied_checks).unwrap();
     assert_eq!(capture_snapshot(&shards), baseline);
@@ -250,8 +238,6 @@ fn assert_consumes<Owner, Output>(_: fn(Owner) -> Output) {}
 
 #[test]
 fn commit_consumes_the_preflighted_owner_and_tokens_are_single_use() {
-    // Compile-time !Copy and !Clone assertions: adding Copy or Clone to any
-    // token or preflighted owner causes an E0034 method-resolution ambiguity.
     trait NotCopy {
         fn assert_not_copy() {}
     }
@@ -285,7 +271,6 @@ fn commit_consumes_the_preflighted_owner_and_tokens_are_single_use() {
     PhantomData::<PreflightedBatch<'_, GcraAlgorithm>>::assert_not_copy();
     PhantomData::<PreflightedBatch<'_, GcraAlgorithm>>::assert_not_clone();
 
-    // Both terminal write paths require a whole preflighted owner by value.
     assert_consumes::<PreflightedSingle<'_, FixedWindowAlgorithm>, _>(
         PreflightedSingle::<FixedWindowAlgorithm>::commit,
     );
@@ -299,7 +284,6 @@ fn commit_consumes_the_preflighted_owner_and_tokens_are_single_use() {
         PreflightedBatch::<GcraAlgorithm>::commit,
     );
 
-    // Also verify a denied evaluation produces no token for either algorithm.
     let config = MemoryStoreConfig::new(1).unwrap();
     let fw_shards = BoundedShards::<<FixedWindowAlgorithm as QuotaAlgorithm>::Entry>::new(config);
     let fw_policy = FixedWindowPolicy::new(

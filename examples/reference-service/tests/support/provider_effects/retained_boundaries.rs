@@ -3,7 +3,6 @@ use super::*;
 use batter_example_reference_service::delivery::{QueryError, StorageError};
 use serde_json::Value;
 
-/// Corrupt each identity input independently before any worker can load it.
 pub(super) async fn identity(
     pool: &PgPool,
     fixture: &ProviderFixture,
@@ -54,8 +53,6 @@ pub(super) async fn identity(
                     row.job_status == "DEAD_LETTERED" && row.effect_state == "MANUAL_RESOLUTION"
                 })
                 .await?;
-            // This code distinguishes load rejection from the later request
-            // constructor rejecting an invalid provider key.
             if retained.attempt != 1
                 || retained.outcome_code.as_deref() != Some("retained_state_invariant")
                 || retained.last_error_code.as_deref()
@@ -84,7 +81,6 @@ pub(super) async fn identity(
     }).await
 }
 
-/// A dispatch lower bound never delays the keyed GET that resolves uncertainty.
 pub(super) async fn reconciliation(
     pool: &PgPool,
     fixture: &ProviderFixture,

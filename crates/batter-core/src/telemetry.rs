@@ -8,9 +8,6 @@ use std::future::Future;
 use tokio::time::Instant;
 use tracing::Span;
 
-/// Define a closed label vocabulary once: an exhaustive `const fn` mapping and
-/// its published value list are generated from the same arms, so a new enum
-/// variant cannot compile without a label that is also in the list.
 macro_rules! closed_domain {
     (
         $(#[$attr:meta])*
@@ -105,14 +102,9 @@ impl Outcome {
     }
 }
 
-/// Whether a finished operation boundary is an application operation for
-/// metrics. Tracing observes both kinds identically.
 #[derive(Clone, Copy)]
 pub(crate) enum Boundary {
-    /// An application operation.
     Operation,
-    /// A foundation-owned wait (admission, backoff) or a retry attempt, whose
-    /// owning boundary records its own metric.
     Internal,
 }
 

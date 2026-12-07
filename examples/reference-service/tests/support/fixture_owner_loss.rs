@@ -37,7 +37,7 @@ pub async fn waiter_loss() -> ProbeResult {
     });
     let (connection, pool, name) = tokio::time::timeout(BOUND, receive).await??;
     tokio::time::timeout(BOUND, pool.close_event()).await?;
-    drop(run); // Only report observation is lost. The cleanup driver is live.
+    drop(run);
     let pending = tokio::time::timeout(Duration::from_millis(40), pool.close())
         .await
         .is_err();
@@ -93,8 +93,6 @@ pub async fn runtime_loss() -> ProbeResult {
                 .unwrap_or_else(|_| panic!("waiter receiver alive"));
             let _ = stopped.await;
         });
-        // Actual runtime destruction cancels the cleanup driver and drops its
-        // captured native lease. Upstream Drop can queue destructive cleanup.
     });
     let mut run = tokio::time::timeout(BOUND, receive_run).await??;
     let (connection, pool, name) = tokio::time::timeout(BOUND, receive_resource).await??;
@@ -112,8 +110,6 @@ pub async fn runtime_loss() -> ProbeResult {
         .is_err_and(|error| error.is_cancelled());
     let repeated = run.wait().await.is_err_and(|error| error.is_cancelled());
     let drained = harness.drain_deferred_cleanup().await;
-    // Keep the checkout alive: database disappearance comes from native lease
-    // Drop, not successful Pool::close or the fixture driver's finish path.
     let removed_while_held = wait_absent(&admin, &name).await;
     drop(connection);
     admin.close().await;

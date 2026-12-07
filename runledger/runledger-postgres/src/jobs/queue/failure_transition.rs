@@ -1,10 +1,3 @@
-//! Durable queue, attempt, audit-event, and workflow effects for failed leases.
-//!
-//! Live handler failures and already-locked expired leases intentionally retain
-//! separate entry points: their queue predicates, retry timestamps, audit
-//! payloads, and statement ordering differ. Shared writes live here so both
-//! paths evolve together without weakening either path's fencing semantics.
-
 use chrono::{DateTime, Utc};
 use runledger_core::jobs::{JobTypeName, WorkflowStepStatus};
 use serde_json::Value;
@@ -106,11 +99,6 @@ impl RetryTimingSource {
     }
 }
 
-/// The durable outcome of reconciling policy backoff with an optional handler
-/// lower bound. The variants deliberately encode the audit relationship:
-/// policy-only retries have no handler timestamp, policy-won retries retain a
-/// superseded handler timestamp, and handler-won retries use that timestamp as
-/// their effective schedule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ResolvedRetryTiming {
     PolicyOnly {

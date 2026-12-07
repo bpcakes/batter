@@ -1,5 +1,3 @@
-//! Real-TCP serving of a probes-only worker health server via `Startup::protected`.
-
 use super::{LeaseObservers, SECOND, worker_health_boundary};
 use batter_core::{
     cleanup::CleanupBudget,

@@ -1,24 +1,18 @@
-//! Bounded diagnostics for catch-up coalescing.
-
 use chrono::{DateTime, Utc};
 use cron::Schedule;
 use runledger_postgres::jobs::JobScheduleRecord;
 use tracing::warn;
 use uuid::Uuid;
 
-/// Most dropped occurrences counted for one warning. Counting stops here and
-/// the warning reports "at least" this many, so a per-second cron after a long
-/// outage costs a bounded scan instead of one step per missed second.
+// Cap counted missed occurrences to bound scan cost after long outages.
 pub(super) const DROPPED_OCCURRENCE_COUNT_CAP: usize = 1_000;
 
-/// Cron occurrences that a coalesced cursor will never materialize.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DroppedOccurrences {
     Exactly(usize),
     AtLeast(usize),
 }
 
-/// One coalesced materialization, reported after its transaction commits.
 #[derive(Debug)]
 pub(super) struct CoalescedSchedule {
     schedule_id: Uuid,
@@ -73,13 +67,6 @@ impl CoalescedSchedule {
     }
 }
 
-/// Counts cron occurrences strictly after the materialized `scheduled_for` and
-/// not later than `now`, the pass clock, given as `candidates` from
-/// `cron.after(&scheduled_for)`.
-///
-/// With jitter, one such occurrence can be the future fire the cursor moved
-/// to; `is_next_fire` identifies it so it is not counted. Consumes at most
-/// [`DROPPED_OCCURRENCE_COUNT_CAP`] + 2 candidates.
 pub(super) fn count_dropped_occurrences(
     candidates: impl Iterator<Item = DateTime<Utc>>,
     now: DateTime<Utc>,

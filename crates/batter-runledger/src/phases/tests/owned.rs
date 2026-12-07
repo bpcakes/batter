@@ -58,8 +58,6 @@ async fn owner_drop_can_start_finalization_before_native_invocation_exit() {
         )
         .start();
     let observer = running.observer();
-    // The worker destroys the handler (and thus its owner) before ending the
-    // invocation. Hold that window open explicitly, independent of scheduling.
     drop(running);
     ready.await.unwrap();
     services.end();

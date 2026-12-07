@@ -1,5 +1,3 @@
-//! Inert route inventories that validate assembly without polling application code.
-
 use super::{
     ProbePath,
     pattern::{SharedPath, shared_path},
@@ -23,11 +21,6 @@ async fn report_guarded_route_match() -> Response {
     response
 }
 
-/// Build a library-owned router that only reports whether a pattern matched.
-///
-/// Every pattern was already registered by an application router, and an
-/// admitted router may have been built without Axum's 0.7 syntax checks, so
-/// those checks are not repeated here.
 fn inventory<'a>(patterns: impl IntoIterator<Item = &'a String>) -> Router {
     patterns
         .into_iter()
@@ -52,7 +45,6 @@ fn inspection(path: &str) -> Result<Request, axum::http::Error> {
         .body(Body::empty())
 }
 
-/// Whether any guarded route pattern can match a reserved probe path.
 pub(super) async fn claims_probe(patterns: &[String], probes: &[ProbePath]) -> bool {
     let inventory = inventory(patterns);
     for path in probes {
@@ -65,7 +57,6 @@ pub(super) async fn claims_probe(patterns: &[String], probes: &[ProbePath]) -> b
     false
 }
 
-/// Return the first pair of groups, in declaration order, sharing a request path.
 pub(super) async fn overlapping_groups(
     groups: &[(&'static str, &[String])],
 ) -> Option<(&'static str, &'static str)> {
@@ -79,13 +70,11 @@ pub(super) async fn overlapping_groups(
     None
 }
 
-/// Whether any pattern of `first` and any pattern of `second` share a request path.
 pub(super) async fn share_path(first: &[String], second: &[String]) -> bool {
     for first in first {
         for second in second {
             let shared = match shared_path(first, second) {
                 SharedPath::Disjoint => false,
-                // Axum accepted both patterns, so this is unreachable; fail closed.
                 SharedPath::Unanalyzed => true,
                 SharedPath::Witness(path) => witnessed(first, second, &path).await,
             };
@@ -97,10 +86,6 @@ pub(super) async fn share_path(first: &[String], second: &[String]) -> bool {
     false
 }
 
-/// Confirm a constructed path with native routing of each pattern alone.
-///
-/// Fail closed when a request URI cannot preserve the witness path: native
-/// route registration accepts such literals, and merging them can still panic.
 async fn witnessed(first: &String, second: &String, path: &str) -> bool {
     let (Ok(first_request), Ok(second_request)) = (inspection(path), inspection(path)) else {
         return true;

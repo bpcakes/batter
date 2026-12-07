@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[error("retained application failure")]
 struct Failure(u32);
 
-/// Records whether the publication lock was held while it was destroyed.
 #[derive(thiserror::Error)]
 #[error("displaced application failure")]
 struct DropWitness {
@@ -61,7 +60,6 @@ fn bounded_samples_retain_the_first_and_last_concrete_causes() {
     let last = summary.last_failure.expect("last cause is retained");
     assert_eq!(first.invocation, 1);
     assert_eq!(last.invocation, 4);
-    // Identity survives without an `E: Clone` bound or text conversion.
     assert_eq!(
         first
             .error
@@ -71,7 +69,6 @@ fn bounded_samples_retain_the_first_and_last_concrete_causes() {
         1,
     );
     assert_eq!(last.error.downcast_ref::<Failure>().unwrap().0, 4);
-    // One retained failure is never counted twice.
     assert_eq!(summary.recoverable_failures, summary.unsampled_failures + 2);
 }
 
@@ -127,7 +124,6 @@ fn counters_saturate_and_report_saturation_instead_of_wrapping() {
     assert_eq!(summary.invocations, u64::MAX);
     assert_eq!(summary.succeeded, u64::MAX);
     assert!(summary.saturated);
-    // Saturation of one counter does not stop the others from advancing.
     history.deadline_exceeded();
     assert_eq!(history.snapshot().deadline_exceeded, 1);
 }
@@ -162,7 +158,6 @@ fn a_displaced_cause_is_destroyed_outside_the_publication_lock() {
         }),
     );
     assert_eq!(observed.load(Ordering::SeqCst), NOT_DESTROYED);
-    // This replacement displaces the witness and must destroy it afterwards.
     history.recoverable(3, cause(3));
     assert_eq!(observed.load(Ordering::SeqCst), OUTSIDE_LOCK);
     assert_eq!(history.snapshot().last_failure.unwrap().invocation, 3);
@@ -202,18 +197,14 @@ fn an_unjoined_runner_cannot_keep_its_published_termination_marker() {
     history.recoverable(2, cause(2));
     history.acknowledged();
     history.finished(PeriodicCompletion::Stopped);
-    // The coordinator never observed this runner's task, so its own claim
-    // about having stopped cannot stand in the report.
     let record = RetainedHistory::new("lease.renewal", history.clone())
         .into_record(&["dependency.health", "lease.renewal"]);
     assert_eq!(record.summary.completion, PeriodicCompletion::Pending);
     assert!(!record.summary.is_complete());
-    // Earlier evidence survives that reconciliation.
     assert_eq!(record.summary.succeeded, 1);
     assert_eq!(record.summary.recoverable_failures, 1);
     assert_eq!(record.summary.first_failure.unwrap().invocation, 2);
     assert!(record.summary.acknowledged);
-    // A joined runner keeps the marker it published.
     let joined = RetainedHistory::new("lease.renewal", history).into_record(&["other.component"]);
     assert_eq!(joined.summary.completion, PeriodicCompletion::Stopped);
 }
@@ -224,8 +215,6 @@ fn retained_terminal_evidence_survives_a_reset_completion_marker() {
     history.admitted();
     history.terminal(1, cause(5));
     history.finished(PeriodicCompletion::Fatal);
-    // The coordinator could not join this runner, so its marker is reset, but
-    // the terminal cause it already retained must still be reported.
     let record = RetainedHistory::new("storage.pruning", history).into_record(&["storage.pruning"]);
     let summary = record.summary;
     assert_eq!(summary.completion, PeriodicCompletion::Pending);
@@ -254,7 +243,6 @@ fn terminal_completions_are_reported_as_failures() {
         (PeriodicCompletion::Pending, false),
     ] {
         let history = History::new();
-        // One admitted run that advanced no classified counter at all.
         history.admitted();
         history.finished(completion);
         let summary = history.snapshot();

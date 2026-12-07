@@ -1,5 +1,3 @@
-//! Transport regressions shared with the reference provider's private client.
-
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -44,7 +42,6 @@ pub async fn assert_bundled_tls(client: reqwest::Client) {
             });
             assert!(client.get(&endpoint).send().await.unwrap_err().is_connect());
 
-            // Positive control: the same fixture succeeds only with explicit trust.
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert.der().clone()).unwrap();
             let mut config = rustls::ClientConfig::builder_with_provider(provider)

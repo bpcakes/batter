@@ -15,11 +15,6 @@ use tokio::sync::oneshot;
 
 type Timer = Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>;
 
-// Poll the actual production work future. For the nested-boundary case, let
-// its deadline pass after the phase driver checked it but before Bulkhead
-// checks it, with the real fence transaction waiting for an effect-row lock.
-// For the outer case, hold the waiting fence until the phase deadline destroys
-// it; otherwise the work's earlier wait budget would return its action first.
 struct BetweenPolls<'a> {
     work: Pin<Box<dyn Future<Output = Result<Action, JobFailure>> + Send + 'a>>,
     invocation: &'a Invocation<'a>,
@@ -226,9 +221,6 @@ pub(super) async fn interruption(worker: &DeliveryWorker) -> Result<(), BoxError
 }
 
 async fn committed_fence(worker: &DeliveryWorker) -> Result<(), BoxError> {
-    // Commit the real fenced write, then withhold the work result. This models
-    // the durable side of a lost acknowledgement without claiming to emulate
-    // PostgreSQL's wire-level COMMIT response timing.
     let (context, payload) = claimed(&worker.pool).await?;
     let handler = PhasedJob::new(
         CommittedFence(Invocation {

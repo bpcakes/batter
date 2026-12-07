@@ -1,4 +1,3 @@
-//! Durable acceptance is isolated here; production initialization enqueues nothing.
 use super::{
     ProbeResult,
     fixture_diagnostics::ProbeError,

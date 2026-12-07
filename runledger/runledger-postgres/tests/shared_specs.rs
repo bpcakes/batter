@@ -1,4 +1,3 @@
-//! API-only acceptance: this target imports no runtime or provider clients.
 use runledger_core::jobs::{JobContract, JobDefinitionSettings, JobSpec, JobSpecs, JobType};
 use runledger_postgres::jobs::{
     JobDefinitionCatalogSyncMode, JobDefinitionUpsert, JobEnqueue, JobEnqueueDisposition,
@@ -126,7 +125,6 @@ async fn api_only_submission_preserves_snapshot_outcomes_and_operator_disables()
             .await
             .is_err()
     );
-    // Explicit exact mode restores code-owned enabled state, just as the legacy catalog does.
     let mut tx = pool.begin().await.expect("begin exact");
     sync_catalog_job_definitions_exact_tx(
         &mut tx,

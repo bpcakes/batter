@@ -17,9 +17,6 @@ fn tcp_registration_preserves_explicit_target_type_arguments() {
         TcpListener,
     ) -> Result<(), RegistrationError>;
 
-    // These are the public TCP signatures before generic listeners were added.
-    // Inferred calls alone do not catch an added named type parameter: existing
-    // callers may explicitly select just the registration authority.
     let _: Register = register_http_in::<Supervisor>;
     let _: Register = register_http_with_connect_info_in::<Supervisor>;
     let _: RegisterAssembled = AssembledHttp::register_in::<Supervisor>;

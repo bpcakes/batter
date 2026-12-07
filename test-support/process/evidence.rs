@@ -97,9 +97,6 @@ impl Output {
     }
 
     pub fn require_final_event(&self, event: &str) -> Result<(), String> {
-        // Truncation cannot prove absence. A panic before startup is more
-        // informative than missing evidence; a later panic must not erase a
-        // complete startup record that still needs timestamp validation.
         self.check_capture_limit()?;
         if self.observed(event).is_some() {
             return Ok(());
@@ -123,13 +120,9 @@ impl Output {
     ) -> Result<Option<Instant>, String> {
         self.check_capture_limit()?;
         match self.observed(name) {
-            // Evidence time, not the scheduling of the polling thread, decides
-            // whether startup succeeded. Later panic diagnostics do not erase
-            // that event; final validation still rejects the child's panic.
             Some(at) if at <= deadline => Ok(Some(at)),
             Some(_) => Err(format!("child emitted {name} after its deadline: {self:?}")),
             None => {
-                // With no startup record, fail promptly on a known child panic.
                 self.check()?;
                 if now >= deadline {
                     Err(format!("child did not emit {name}: {self:?}"))
@@ -142,8 +135,6 @@ impl Output {
 
     pub fn validate(&self, required: &[&str], forbidden: &[&str]) -> Result<(), String> {
         self.check()?;
-        // A kill can interrupt emission. An unfinished protocol record cannot
-        // prove absence of a forbidden event, even if earlier evidence exists.
         let tail = &self.bytes[self.parsed..];
         if !tail.is_empty() && (tail.starts_with(EVENT_PREFIX) || EVENT_PREFIX.starts_with(tail)) {
             return Err(format!("incomplete fixture record: {self:?}"));

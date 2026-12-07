@@ -245,8 +245,6 @@ async fn schedule_active_after_plain_upsert_tx(
     name: &str,
     insert_is_active: bool,
 ) -> Result<bool> {
-    // Plain upserts preserve stored is_active on conflict; only inserts use the
-    // payload value. Keep this aligned with upsert_job_schedule_tx.
     let stored_is_active = sqlx::query_scalar::<_, bool>(
         "SELECT is_active
          FROM job_schedules

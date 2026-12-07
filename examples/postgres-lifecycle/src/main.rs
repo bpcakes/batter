@@ -37,7 +37,6 @@ fn process_result(result: Result<(), BoxError>) -> Result<(), ProcessFailure> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     report_exit(run().await, &mut std::io::stderr().lock())
 }
@@ -46,9 +45,6 @@ fn report_exit(result: Result<(), BoxError>, diagnostics: &mut impl Write) -> Ex
     match process_result(result) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            // Retain the complete failure for an application-selected trusted
-            // sink. Only this known wrapper's fixed Display reaches stderr.
-            // A failed diagnostic write must not turn a failure into success.
             let _ = writeln!(diagnostics, "Error: {failure}");
             ExitCode::FAILURE
         }
@@ -59,7 +55,6 @@ async fn run() -> Result<(), BoxError> {
     tracing_subscriber::fmt().with_target(false).try_init()?;
     let database_url = std::env::var("DATABASE_URL")?;
     let supervisor = Supervisor::new(support::shutdown_budget());
-    // The root owns the complete startup allowance; the probe derives a child.
     let context = batter::operation::OperationOwner::new(Duration::from_secs(15))?.into_context();
     let probe_parent = context.clone();
     let startup = Startup::scoped(
@@ -70,14 +65,11 @@ async fn run() -> Result<(), BoxError> {
             Box::pin(async move {
                 let result: Result<(), BoxError> = async {
                     scope.stage("postgres.acquire")?;
-                    // Parse the application-owned endpoint before native construction.
                     let connection: PgConnectOptions = database_url.parse()?;
                     let pool = database_pool(scope, connection)?;
                     scope.stage("postgres.probe")?;
-                    // The pool is lazy: this bounded probe establishes connectivity.
                     let probe = probe_parent.child(Duration::from_secs(5))?.into_context();
                     batter::sqlx::probe(&pool, &probe).await?;
-                    // Setup and readiness share one manifest value.
                     let objects = schema::managed_objects()?;
                     scope.stage("postgres.schema")?;
                     let setup = probe_parent.child(Duration::from_secs(10))?.into_context();
@@ -108,8 +100,6 @@ async fn run() -> Result<(), BoxError> {
     serve(startup).await
 }
 
-/// Reserve before construction, so a rejected name cannot strand a pool; the
-/// adapter publishes native close before returning the lazy pool.
 fn database_pool(
     scope: &mut ProtectedStartupScope,
     connection: PgConnectOptions,

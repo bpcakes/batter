@@ -1,12 +1,4 @@
 //! Canonical PostgreSQL futures stay small and `Send` when consumers compose them.
-//!
-//! The workspace suite runs these checks unoptimized and the verification
-//! matrix repeats them with `--release`. Futures are built against a lazy pool
-//! and dropped unpolled, so no database is involved. Each entry point erases its
-//! whole operation once on first poll; its future keeps only its arguments and
-//! one pointer, however large the native or callback state behind it. Each must
-//! also be `Send`, as Axum handlers and `tokio::spawn` require; a regression
-//! fails to compile.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -18,8 +10,6 @@ use batter_sqlx::{
 };
 use std::{future::Future, time::Duration};
 
-/// Arguments (including a native query value) plus one pointer. Unerased,
-/// these futures measured 2.6-79 KB on Rust 1.98.1.
 const ERASED: usize = 1024;
 
 fn bounded(name: &str, future: impl Future + Send) {
@@ -30,7 +20,6 @@ fn bounded(name: &str, future: impl Future + Send) {
     );
 }
 
-// The eight-bind scalar shape from the original consumer report.
 fn query() -> sqlx::query::QueryScalar<'static, sqlx::Postgres, i64, sqlx::postgres::PgArguments> {
     (1..=8).fold(
         sqlx::query_scalar("SELECT $1::bigint + $2 + $3 + $4 + $5 + $6 + $7 + $8"),
@@ -189,7 +178,6 @@ async fn atomic_runner_futures_keep_callback_state_behind_one_allocation() {
             scope.fetch_one(query()).await
         }),
     );
-    // Callback state that lives across an await stays in the heap allocation.
     bounded(
         "run_atomic_in with 16 KiB of callback state",
         batter_sqlx::run_atomic_in(pool, context, "size.atomic", async |_| {

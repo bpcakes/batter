@@ -1,5 +1,3 @@
-//! The send paths and their phase-owned transport classification.
-
 use crate::{
     client::Client,
     decided::{Handed, NotAsked},
@@ -39,13 +37,11 @@ pub const MINIMUM_ATTEMPT: Duration = Duration::from_millis(50);
 
 const PREALLOCATE_MAX: usize = 1024 * 1024;
 
-/// The sole sender and the sole connection that hyper's handshake returns.
 pub(crate) type Connected<I> = (
     http1::SendRequest<Full<Bytes>>,
     http1::Connection<I, Full<Bytes>>,
 );
 
-/// The production I/O below HTTP/1: the gated TCP stream, under gated TLS for HTTPS.
 type Owned<'g> = TokioIo<Box<dyn Io + 'g>>;
 
 pub(crate) async fn run<C, F>(
@@ -80,7 +76,6 @@ where
     }
 }
 
-/// Entry: derive the exchange deadline and its gate, or refuse to start.
 fn open<F: Fn() -> bool>(deadline: Instant, is_cancelled: F) -> Result<Gate<F>, StartRefusal> {
     let Some(exchange_deadline) = deadline.checked_sub(RESERVE) else {
         return Err(StartRefusal::DeadlineTooClose);
@@ -98,8 +93,6 @@ fn open<F: Fn() -> bool>(deadline: Instant, is_cancelled: F) -> Result<Gate<F>, 
     Ok(gate)
 }
 
-/// DNS, TCP, TLS and HTTP/1 setup under one connect timeout, ending at
-/// `connect_deadline`, and the exchange gate.
 async fn establish<'g, C, F>(
     client: &Client,
     gate: &'g Gate<F>,
@@ -120,7 +113,6 @@ where
     await_setup(connect, gate, connect_deadline, timer, cancelled).await
 }
 
-/// Setup cannot produce a response or post-handoff uncertainty.
 enum SetupFailure {
     Stopped(StartRefusal),
     Connection(ConnectFailure),
@@ -142,7 +134,6 @@ impl SetupFailure {
     }
 }
 
-/// Wait for the owned setup, retaining direct clock checks after its last poll.
 async fn await_setup<T, S, C, F>(
     connect: S,
     gate: &Gate<F>,
@@ -187,7 +178,6 @@ where
     }
 }
 
-/// Consume the sole sender and drive its sole connection until classification.
 pub(crate) async fn send_on<C, F, I>(
     (mut sender, connection): Connected<I>,
     request: http::Request<Full<Bytes>>,
@@ -214,10 +204,6 @@ where
     }
 }
 
-/// After handoff, drive the connection until a response head, then read its
-/// body. A ready reply wins, then cancellation, then the timer. Driving the
-/// connection may read a reply after stopping, but every transport
-/// write/flush checks the gate, including inside TLS.
 async fn conclude<P, C, D>(
     pending: P,
     driver: &mut Driver<D>,
@@ -257,18 +243,12 @@ fn not_dispatched(failure: ConnectFailure) -> Exchange {
     Exchange::NotDispatched(NotDispatched::new(failure))
 }
 
-/// The exchange's own connection driver, polled only inside its future.
 enum Driver<D> {
-    /// The connection future has not completed.
     Running(D),
-    /// The connection future completed: the connection closed, failed or shut
-    /// down. It was dropped at this transition and is never polled again; data
-    /// it already published stays usable.
     Finished,
 }
 
 impl<D: Future + Unpin> Driver<D> {
-    /// Poll a running connection once, dropping it as soon as it completes.
     fn poll(&mut self, cx: &mut Context<'_>) {
         if let Self::Running(connection) = self
             && Pin::new(connection).poll(cx).is_ready()
@@ -278,8 +258,8 @@ impl<D: Future + Unpin> Driver<D> {
     }
 }
 
-/// Drive both halves in this task. Re-poll the receiver after the connection
-/// so a response it just published is observed before interruption.
+// Drive both halves in this task. Re-poll the receiver after the connection
+// so a response it just published is observed before interruption.
 async fn drive<F: Future, D: Future + Unpin>(future: F, driver: &mut Driver<D>) -> F::Output {
     tokio::pin!(future);
     poll_fn(|cx| {
@@ -314,8 +294,6 @@ async fn read_body<C: Future<Output = ()>, D: Future + Unpin>(
         return Body::TooLarge;
     }
     let capacity = declared.map_or(0, |length| (length as usize).min(PREALLOCATE_MAX));
-    // Every path out of this loop, and dropping this future, releases `buffer`
-    // through its wiping destructor unless `into_bytes` has given it to the body.
     let mut buffer = ZeroizingBuffer::with_capacity(capacity);
     loop {
         tokio::select! {

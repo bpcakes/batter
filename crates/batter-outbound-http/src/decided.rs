@@ -1,6 +1,3 @@
-//! The closed outcome of an exchange that asks the application's decision after
-//! connection setup and before handoff.
-
 use crate::exchange::{
     Body, BodyFailure, ConnectFailure, NotDispatched, NotStarted, Response, StartRefusal,
     UnknownReason,
@@ -267,7 +264,6 @@ impl<A, R> fmt::Debug for DecidedExchange<A, R> {
     }
 }
 
-/// Stands in for an application value that `Debug` never formats.
 struct Elided;
 
 impl fmt::Debug for Elided {

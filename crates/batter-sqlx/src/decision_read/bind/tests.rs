@@ -359,8 +359,6 @@ fn jsonb_bind_frame_limit_accounts_for_prior_arguments_and_frame_overhead() {
     );
     assert!(MAX_BIND_PARAMS_BYTES < usize::try_from(i32::MAX).unwrap());
 
-    // 96 KiB of prior encoded arguments + 4-byte length prefix under a 128 KiB
-    // Bind frame budget: a 40 KiB JSON value fits alone yet fails once prior bytes count.
     let budget = 128 * 1024;
     let mut ok_buf = PgArgumentBuffer::default();
     ok_buf.resize(96 * 1024 + 4, 0);

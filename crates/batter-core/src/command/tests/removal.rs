@@ -1,5 +1,3 @@
-//! Listener removal on every completion path, and when nothing is installed.
-
 use super::{
     Marker, assert_removed_once, budget, entries, failed_report, injected, parent, push,
     start_injected, succeeded,
@@ -81,7 +79,6 @@ async fn factory_and_poll_panics_remove_listeners_once() {
     }
 }
 
-/// Paused time: with every task idle the clock reaches the work deadline.
 #[tokio::test(start_paused = true)]
 async fn deadline_expiry_removes_listeners_once() {
     let (source, sender, log) = injected();
@@ -161,7 +158,6 @@ async fn queued_delivery_path_removes_listeners_once() {
     assert_removed_once(&sender, &log);
 }
 
-/// A factory whose destruction is logged and whose invocation is recorded.
 fn probed(
     context: OperationContext,
     log: &super::Log,
@@ -187,7 +183,6 @@ async fn installation_failure_destroys_the_factory_uninvoked_and_spawns_nothing(
     let result = signals::start_with(command, || {
         Err::<signals::NoSignals, _>(io::Error::other("install-marker"))
     });
-    // Synchronously, before this test yields to any spawned task.
     assert_eq!(entries(&log), ["factory-destroyed"]);
     assert_eq!(Handle::current().metrics().num_alive_tasks(), alive);
     let Err(error) = result else {

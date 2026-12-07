@@ -1,4 +1,3 @@
-//! Forward native socket operations unchanged, acknowledging actual handle drop.
 use super::resource::Events;
 use axum::serve::Listener;
 use std::{

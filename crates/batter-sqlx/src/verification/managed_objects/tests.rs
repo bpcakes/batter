@@ -40,7 +40,6 @@ fn manifest(policy: PublicExecute) -> ManagedObjectManifest {
     .unwrap()
 }
 
-/// Ledger rows exactly as a successful apply of `manifest` records them.
 fn applied_rows(manifest: &ManagedObjectManifest) -> Vec<LedgerRow> {
     let mut rows = manifest
         .objects()
@@ -94,7 +93,6 @@ fn row_comparison_reports_missing_mismatched_unexpected_and_set_rows() {
     rows.retain(|row| row.identity != touch);
     let mut findings = Vec::new();
     compare_rows(&manifest, &rows, &mut findings);
-    // The set row no longer agrees with the object rows either.
     assert_eq!(
         kinds(&findings),
         [
@@ -155,7 +153,6 @@ fn row_comparison_reports_missing_mismatched_unexpected_and_set_rows() {
         );
     }
 
-    // Another manifest's set digest is a set finding even when rows agree.
     let unmanaged = ManagedObjectManifest::new(
         ManagedRevision::new(1).expect("valid revision"),
         ledger(),
@@ -219,7 +216,6 @@ fn catalog_comparison_detects_drift_absence_kind_and_present_retirements() {
         );
     }
 
-    // Without a recorded row there is no recorded hash to drift from.
     let unrecorded = rows
         .iter()
         .filter(|row| row.identity != total)
@@ -249,8 +245,6 @@ fn catalog_comparison_detects_drift_absence_kind_and_present_retirements() {
         )]
     );
 
-    // A procedure or aggregate under the retired function's identity is a
-    // different object, not the retired one.
     for kind in [Some(ManagedObjectKind::Procedure), None] {
         present.get_mut(&retired).unwrap().kind = kind;
         let mut findings = Vec::new();
@@ -370,7 +364,6 @@ fn constraint_triggers_compare_like_every_other_kind() {
     compare_catalog(&manifest, &rows, &live_objects, &hashes, &mut findings);
     assert!(findings.is_empty(), "{findings:?}");
 
-    // A row recorded as a plain trigger is a kind mismatch.
     let mut plain_row = rows.clone();
     plain_row
         .iter_mut()
@@ -387,8 +380,6 @@ fn constraint_triggers_compare_like_every_other_kind() {
         )]
     );
 
-    // Another rendering (for example re-created NOT DEFERRABLE, or disabled),
-    // absence, and a plain trigger holding the name are all drift.
     let oid = live_objects[&check].oid;
     let mut changed = hashes.clone();
     changed.get_mut(&oid).unwrap()[0] ^= 1;
@@ -409,7 +400,6 @@ fn constraint_triggers_compare_like_every_other_kind() {
         );
     }
 
-    // A retired constraint trigger is present only as a constraint trigger.
     let retired = manifest.retirements()[0].identity().to_owned();
     let mut present = live_objects.clone();
     present.insert(
@@ -437,7 +427,6 @@ fn constraint_triggers_compare_like_every_other_kind() {
 
 #[test]
 fn public_execute_candidates_are_live_routines_of_their_declared_kind() {
-    // Plain and constraint triggers never hold EXECUTE.
     let plain = manifest(PublicExecute::Revoke);
     let (plain_live, _) = live(&plain);
     assert_eq!(
@@ -451,7 +440,6 @@ fn public_execute_candidates_are_live_routines_of_their_declared_kind() {
         public_execute_candidates(&constraint, &live_objects),
         HashMap::from([(100, total)])
     );
-    // A procedure under the declared function's identity is not a candidate.
     live_objects.get_mut(total).unwrap().kind = Some(ManagedObjectKind::Procedure);
     assert!(public_execute_candidates(&constraint, &live_objects).is_empty());
 }

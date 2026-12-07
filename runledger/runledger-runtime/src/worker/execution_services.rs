@@ -16,7 +16,6 @@ use super::execution::{HANDLER_CALLBACK, HANDLER_PANIC_MESSAGE, is_lease_owner_m
 use crate::RuntimeCallbackFailure;
 use crate::settlement::TaskRegistry;
 
-/// Borrowed only for the worker-owned handler future; it cannot outlive it.
 pub(super) struct LeaseExecutionServices<'a> {
     pool: &'a DbPool,
     identity: JobLeaseIdentity<'a>,

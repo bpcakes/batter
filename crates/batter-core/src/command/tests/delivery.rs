@@ -1,5 +1,3 @@
-//! Where a delivery lands relative to the factory, work, its return and cleanup.
-
 use super::{
     Marker, assert_removed_once, budget, entries, failed_report, injected, parent, push,
     start_injected, succeeded,
@@ -118,7 +116,6 @@ async fn delivery_during_work_removes_listeners_before_cleanup_and_spares_the_pa
     );
 }
 
-/// Deliberately no derives: the value is neither `Clone` nor `Debug`.
 struct Exported {
     rows: u32,
 }
@@ -156,8 +153,6 @@ async fn success_moves_an_uncloneable_value_out_after_listeners_are_removed() {
     assert_removed_once(&sender, &log);
 }
 
-/// Work whose only poll makes a delivery visible and then returns, as a
-/// signal arriving just before work completes.
 struct DeliveredOnReturn {
     delivery: mpsc::UnboundedSender<()>,
 }
@@ -197,8 +192,6 @@ async fn delivery_visible_when_work_returns_is_a_late_cancellation_not_success()
     assert_removed_once(&sender, &log);
 }
 
-/// Work that spends the task's cooperative budget in its final poll, makes a
-/// delivery visible and then returns, so a budget-gated check would miss it.
 struct BudgetSpentOnReturn {
     filler: mpsc::UnboundedReceiver<()>,
     drained: Arc<AtomicUsize>,
@@ -209,8 +202,6 @@ impl Future for BudgetSpentOnReturn {
     type Output = Result<u32, Infallible>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // The filler holds more items than one budget, so Pending here means
-        // the budget is spent, not that the channel is empty.
         while self.filler.poll_recv(cx).is_ready() {
             self.drained.fetch_add(1, Ordering::SeqCst);
         }
@@ -254,7 +245,6 @@ async fn delivery_visible_after_work_spends_its_budget_is_still_a_late_cancellat
     assert_removed_once(&sender, &log);
 }
 
-/// Reports, while the work future is destroyed, what a descendant observes.
 struct DestructionWitness {
     descendant: OperationContext,
     seen: Option<oneshot::Sender<Result<(), Interruption>>>,
@@ -263,15 +253,11 @@ struct DestructionWitness {
 impl Drop for DestructionWitness {
     fn drop(&mut self) {
         if let Some(seen) = self.seen.take() {
-            // The receiver outlives the command; a lost report fails the test.
             let _ = seen.send(self.descendant.check());
         }
     }
 }
 
-/// The coordinator cancels the command's context after work on every path, so
-/// a cleanup hook cannot tell whether the signal itself cancelled. Observing
-/// during work-future destruction can: only the signal branch has run then.
 #[tokio::test]
 async fn delivery_itself_cancels_descendants_before_work_is_destroyed() {
     let (source, sender, log) = injected();
@@ -308,9 +294,6 @@ async fn delivery_itself_cancels_descendants_before_work_is_destroyed() {
     assert_removed_once(&sender, &log);
 }
 
-/// Installation precedes the deadline; the deadline passes before the
-/// coordinator's first poll. A queued delivery is still a cancellation, and the
-/// parent is expired rather than cancelled.
 #[tokio::test(start_paused = true)]
 async fn queued_delivery_is_a_cancellation_even_after_the_deadline_passed() {
     let (source, sender, log) = injected();
@@ -323,7 +306,6 @@ async fn queued_delivery_is_a_cancellation_even_after_the_deadline_passed() {
     });
     let owner = start_injected(command, source);
     sender.send(()).unwrap();
-    // Moves the paused clock past the deadline, then yields to the coordinator.
     tokio::time::advance(Duration::from_secs(2)).await;
     let report = failed_report(owner.finish().await);
     assert!(!invoked.load(Ordering::SeqCst));

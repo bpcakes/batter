@@ -1,10 +1,7 @@
-//! Application result retention around the library-owned shutdown and cleanup.
-
 use super::Outcome;
 use batter::lifecycle::{RunningSupervisor, ShutdownFailure};
 use std::{fmt, future::Future};
 
-/// Retain both independent failures without printing either error's contents.
 pub(super) struct WorkAndShutdownFailure {
     pub(super) work: Box<dyn std::error::Error + Send + Sync>,
     pub(super) shutdown: ShutdownFailure,
@@ -18,7 +15,6 @@ impl fmt::Display for WorkAndShutdownFailure {
 
 impl fmt::Debug for WorkAndShutdownFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // ShutdownFailure's own Debug is redacted; never format the work error.
         f.debug_struct("WorkAndShutdownFailure")
             .field("shutdown", &self.shutdown)
             .finish_non_exhaustive()

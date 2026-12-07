@@ -35,7 +35,6 @@ impl JobExecutionHandler for CompletedHandler {
         execution: JobExecution<'_>,
         _: Value,
     ) -> Result<JobCompletion, JobFailure> {
-        // The handler owns and joins its application child before returning.
         tokio::spawn(async {})
             .await
             .expect("application child joined");
@@ -122,7 +121,6 @@ async fn exercise(outcome: Outcome, during_shutdown: bool) {
         .into_job_handler(),
     );
     let mut config = test_config();
-    // Keep heartbeats out of the controlled progress-write lease-loss path.
     config.lease_ttl_seconds = 60;
     let supervisor = Supervisor::builder(&pool, config)
         .expect("runtime")
@@ -134,8 +132,6 @@ async fn exercise(outcome: Outcome, during_shutdown: bool) {
     let shutdown = supervisor.shutdown_handle();
     let driver = tokio::spawn(supervisor.run_until_shutdown_report(
         RuntimeShutdownSignal::pending(),
-        // Handler progress is controlled by explicit gates. Keep the runtime
-        // shutdown budget as a deadlock guard, not a competing timing assertion.
         RuntimeShutdownBudget::new(SHUTDOWN_GRACE, SHUTDOWN_ABORT).expect("budget"),
     ));
     tokio::time::timeout(Duration::from_secs(5), entered.notified())

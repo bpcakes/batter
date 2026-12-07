@@ -90,7 +90,6 @@ async fn verification_required_privileges_follow_current_inheritance() -> Result
         let column_only = inspect(&pool, &policy).await?;
         require!(column_only.findings().iter().filter(|item| item.kind == FindingKind::MissingPrivilege).count() == 1,
             "column-only grant did not distinguish the table requirement")?;
-        // Required ledger permissions remain inspectable without reading it.
         policy.required_privileges.truncate(1);
         require!(has(&inspect(&pool, &policy).await?, FindingKind::MissingPrivilege,
             "required_records", ObjectPrivilege::Select), "revoked required SELECT was hidden")?;

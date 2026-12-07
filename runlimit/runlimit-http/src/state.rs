@@ -1,5 +1,3 @@
-//! The input of the `-11` `RateLimit` encoder.
-
 use runlimit_core::{Admitted, AdmittedView, Allowance, QuotaDenial};
 
 /// The quota state a `-11` `RateLimit` field can describe.
@@ -48,18 +46,12 @@ impl From<Admitted> for QuotaState {
     }
 }
 
-/// The two service-limit values `-11` encodes, before range checking.
 pub(crate) struct ServiceLimit {
-    /// Quota units still available; zero for an exhausted quota.
     pub(crate) available: u64,
-    /// Whole seconds within which no more than `available` can be used,
-    /// rounded up.
     pub(crate) effective_window: u64,
 }
 
 impl QuotaState {
-    /// Derives the service-limit values: the one mapping from a quota state to
-    /// `-11` `RateLimit` values.
     pub(crate) const fn service_limit(self) -> ServiceLimit {
         match self {
             Self::Available(allowance) => ServiceLimit {

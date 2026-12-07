@@ -3,7 +3,6 @@ use uuid::Uuid;
 
 use crate::format;
 
-/// TUI query scope: `None` means all organizations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scope {
     pub organization_id: Option<Uuid>,

@@ -171,7 +171,6 @@ pub async fn bulkhead_preflight(case: Case, delay: u64) {
         Err(AdmissionError::Interrupted(Interruption::Cancelled)) => {}
         Err(_) => panic!("unexpected bulkhead cancellation race outcome"),
     }
-    // Preflight/acquisition is not atomic: work still uses its operation boundary.
     let result = context
         .run("after-admission", |_| async { Ok::<_, Infallible>(()) })
         .await;

@@ -1,12 +1,5 @@
-//! A connection whose destruction is still running when Axum counts it
-//! finished: Hyper destroys the pending body or in-flight handler it holds
-//! only after that, so the server waits for it or is aborted.
-
 use super::*;
 
-/// Destroying it hands its worker over with `block_in_place`, as a destructor
-/// doing blocking work may, and waits for `release` or `hold`, then records
-/// that it finished.
 struct SlowDrop {
     release: std::sync::mpsc::Receiver<()>,
     hold: Duration,
@@ -21,7 +14,6 @@ impl Drop for SlowDrop {
     }
 }
 
-/// One frame, then pending, owning a [`SlowDrop`].
 struct SlowlyDestroyed {
     first: bool,
     _guard: SlowDrop,
@@ -44,15 +36,12 @@ impl http_body::Body for SlowlyDestroyed {
     }
 }
 
-/// What Hyper still holds when it ends the connection: a pending response
-/// body, or an in-flight handler future.
 #[derive(Clone, Copy)]
 enum Holder {
     Body,
     Handler,
 }
 
-/// A served [`SlowDrop`] that sets `destroyed` once its destruction finished.
 struct SlowRoute {
     release: std::sync::mpsc::Sender<()>,
     entered: Arc<AtomicBool>,
@@ -82,9 +71,6 @@ fn slowly_destroyed_route(
                 })
             }),
         ),
-        // A fallback is outside the route layer's admission, so forced
-        // cancellation does not end it: Hyper still holds it in flight when
-        // the gate fails the connection's I/O.
         Holder::Handler => {
             let reached = entered.clone();
             router
@@ -99,7 +85,6 @@ fn slowly_destroyed_route(
     (router, SlowRoute { release, entered })
 }
 
-/// Wait until Hyper holds the slowly destroyed value.
 async fn holding(client: &mut TcpStream, holder: Holder, entered: &AtomicBool) {
     match holder {
         Holder::Body => {
@@ -115,11 +100,6 @@ async fn holding(client: &mut TcpStream, holder: Holder, entered: &AtomicBool) {
     }
 }
 
-/// Axum counts a closed connection finished before Hyper destroys the pending
-/// body or in-flight handler it still holds. A destructor still running then
-/// holds the server open: finished within the allowance, the dependency
-/// finalizer runs only after it; still running at the abort deadline, the
-/// wrapper is aborted and cleanup is skipped instead of running beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn cleanup_waits_for_a_slow_body_destructor_or_is_skipped_at_the_abort_deadline() {
     slow_destructor(register_http_in::<Supervisor>, Holder::Body).await;
@@ -140,8 +120,6 @@ async fn slow_destructor(register: RegisterHttp, holder: Holder) {
     still_destroying_at_the_abort_deadline(register, holder).await;
 }
 
-/// Closed one second after forced cancellation; destroyed 400 ms later, well
-/// before the abort deadline.
 async fn destroyed_within_the_allowance(register: RegisterHttp, holder: Holder) {
     let destroyed = Arc::new(AtomicBool::new(false));
     let observed = Arc::new(Mutex::new(None));
@@ -184,7 +162,6 @@ async fn destroyed_within_the_allowance(register: RegisterHttp, holder: Holder) 
     drop(client);
 }
 
-/// Still being destroyed at the abort deadline, until released afterwards.
 async fn still_destroying_at_the_abort_deadline(register: RegisterHttp, holder: Holder) {
     let destroyed = Arc::new(AtomicBool::new(false));
     let mut route = None;
@@ -199,7 +176,6 @@ async fn still_destroying_at_the_abort_deadline(register: RegisterHttp, holder: 
     holding(&mut client, holder, &route.entered).await;
     let report = served.shut_down().await;
     let still_destroying = !destroyed.load(Ordering::SeqCst);
-    // Release the destructor even if assertions fail.
     let _ = route.release.send(());
     timeout(WAIT, async {
         while !destroyed.load(Ordering::SeqCst) {

@@ -136,18 +136,13 @@ fn a_receipt_that_outlives_its_removed_subject_cannot_complete_a_later_lease() {
     let hasher = KeyHasher::new([7; 32]).unwrap();
     let subject = hasher.hash_attempt_for(&policy, b"user");
     let first = receipt(store.admit(subject).unwrap());
-    // The first lease expires at 20 and its failure clears at 120, so this
-    // admission's cleanup removes the subject before storing it again.
     clock.set(120);
     let second = receipt(store.admit(subject).unwrap());
-    // A success removes the subject a second time.
     assert!(matches!(
         store.complete(second, AttemptOutcome::Success).unwrap(),
         AttemptCompletionResult::Applied(done) if done.consecutive_failures() == 0
     ));
     let third = receipt(store.admit(subject).unwrap());
-    // A sequence restarting with the stored subject would number these leases
-    // alike and let the first receipt clear the third.
     assert_eq!(
         store.complete(first, AttemptOutcome::Success).unwrap(),
         AttemptCompletionResult::Stale
@@ -162,8 +157,6 @@ fn a_receipt_that_outlives_its_removed_subject_cannot_complete_a_later_lease() {
     ));
 }
 
-/// A lease is granted whole or not at all, and one that ends exactly at the
-/// end of representable time still expires there.
 #[test]
 fn a_lease_deadline_past_representable_time_is_refused_and_a_held_lease_still_expires() {
     #[derive(Clone)]
@@ -183,7 +176,6 @@ fn a_lease_deadline_past_representable_time_is_refused_and_a_held_lease_still_ex
     let policy = policy();
     let hasher = KeyHasher::new([7; 32]).unwrap();
     let subject = hasher.hash_attempt_for(&policy, b"user");
-    // The 20 ms lease ends at the last instant, which is still representable.
     let first = receipt(store.admit(subject).unwrap());
     *clock.0.lock().unwrap() = end.saturating_sub(Duration::from_millis(1));
     assert!(matches!(
@@ -191,8 +183,6 @@ fn a_lease_deadline_past_representable_time_is_refused_and_a_held_lease_still_ex
         AttemptAdmission::Denied(AttemptDenial::Busy { retry_after })
             if retry_after.duration() == Duration::from_millis(1)
     ));
-    // At its deadline the lease has expired, so its receipt is stale. No new
-    // lease fits after that instant, and none is granted.
     *clock.0.lock().unwrap() = end;
     for _ in 0..2 {
         assert!(matches!(
@@ -227,7 +217,7 @@ fn bounded_storage_reclaims_quiet_subjects_and_never_evicts_live_lease() {
         store.admit(second).unwrap(),
         AttemptAdmission::Denied(AttemptDenial::StorageCapacity)
     ));
-    clock.set(120); // bounded cursor may wrap on a subsequent operation
+    clock.set(120);
     for _ in 0..2 {
         if matches!(store.admit(second).unwrap(), AttemptAdmission::Admitted(_)) {
             return;
@@ -380,8 +370,6 @@ fn completion_error_can_only_report_poisoned_state() {
 
 #[test]
 fn cleanup_examines_sixteen_keys_per_admission_then_resumes_and_wraps() {
-    // A 2000 ms lease keeps held reservations live for the whole test, while a
-    // completed failure becomes reclaimable 1000 ms after it is recorded.
     let clock = TestClock::default();
     let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(20).unwrap())
         .with_clock(clock.clone())
@@ -396,10 +384,6 @@ fn cleanup_examines_sixteen_keys_per_admission_then_resumes_and_wraps() {
     )
     .unwrap();
     let hasher = KeyHasher::new([7; 32]).unwrap();
-    // Storage orders one policy's entries by opaque subject digest. Inserting in
-    // that order makes every setup cleanup examine exactly the previously inserted
-    // key, so the cursor rests on the second-largest key afterwards; the first
-    // admission into the empty store examines nothing.
     let mut subjects: Vec<_> = (0..20u8)
         .map(|index| hasher.hash_attempt_for(&policy, [index]))
         .collect();
@@ -418,7 +402,6 @@ fn cleanup_examines_sixteen_keys_per_admission_then_resumes_and_wraps() {
             AttemptCompletionResult::Applied(_)
         ));
     }
-    // Two busy re-admissions move the cursor onto the largest key, then wrap it.
     for _ in 0..2 {
         assert!(matches!(
             store.admit(live[15]).unwrap(),
@@ -427,13 +410,10 @@ fn cleanup_examines_sixteen_keys_per_admission_then_resumes_and_wraps() {
     }
     clock.set(1000);
     let newcomer = hasher.hash_attempt_for(&policy, b"newcomer");
-    // The wrapped scan examines only the sixteen smallest keys, all live leases,
-    // so the full store denies although four reclaimable entries follow them.
     assert!(matches!(
         store.admit(newcomer).unwrap(),
         AttemptAdmission::Denied(AttemptDenial::StorageCapacity)
     ));
-    // The next scan resumes after the sixteenth key and reclaims all four.
     let admitted = receipt(store.admit(newcomer).unwrap());
     assert!(matches!(
         store.admit(live[0]).unwrap(),

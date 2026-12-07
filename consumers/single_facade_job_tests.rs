@@ -7,8 +7,6 @@ use tokio::time::{advance, timeout};
 
 const INVOCATION_TIME: Duration = Duration::from_secs(10);
 
-/// The handler the catalog registers, with what it records and each
-/// invocation's end as its observer task sees it.
 fn greet() -> (
     PhasedJob<Greet>,
     UnboundedReceiver<String>,
@@ -23,7 +21,6 @@ fn greet() -> (
     )
 }
 
-/// Drives `handler` once through the worker's own dispatch, without a worker.
 async fn drive(budget: Duration, handler: impl JobHandler, payload: Value) -> HandlerExit {
     let run = HandlerInvocation::new(budget)
         .expect("budget")
@@ -46,7 +43,6 @@ async fn a_greeting_is_recorded_and_native_exit_has_a_cancelled_work_scope() {
     let exit = drive(INVOCATION_TIME, handler, json!({"name": "valid"})).await;
     assert!(matches!(exit, HandlerExit::Returned(Ok(_))), "{exit:?}");
     assert_eq!(recorded.recv().await.as_deref(), Some("valid"));
-    // The observer waits for native exit and checks work-scope cancellation.
     let ended = timeout(INVOCATION_TIME, endings.recv()).await;
     assert!(matches!(ended, Ok(Some(()))), "{ended:?}");
 }

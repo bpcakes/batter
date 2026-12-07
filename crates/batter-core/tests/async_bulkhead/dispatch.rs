@@ -1,5 +1,3 @@
-//! Pending admission owns uncalled captures under the first-poll dispatcher.
-
 use super::{Admission, BulkheadTestExt, bulkhead, owner, poll_pending};
 use std::{
     io::{self, Write},
@@ -100,7 +98,6 @@ async fn pending_waiter_destroys_uncalled_captures_and_nested_spans_under_first_
         ))
     });
     tracing::dispatcher::with_default(&first, || poll_pending(waiter.as_mut()));
-    // Each child retains its parent; only the uncalled callback owns the child.
     assert!(
         first_logs.text().is_empty(),
         "captures must remain in the waiter"

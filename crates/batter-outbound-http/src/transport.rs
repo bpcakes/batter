@@ -1,5 +1,3 @@
-//! Owned TCP/TLS transport. No connection driver or writer is spawned.
-
 use crate::{client::Client, exchange::StartRefusal, origin::Scheme};
 use std::{
     io::{self, IoSlice},
@@ -16,8 +14,8 @@ use tokio_rustls::TlsConnector;
 
 mod dial;
 
-/// Shared by the handoff gate and both sides of TLS. A TLS read can flush
-/// encrypted records, so guarding only the plaintext writer is insufficient.
+// Shared by the handoff gate and both sides of TLS. A TLS read can flush
+// encrypted records, so guarding only the plaintext writer is insufficient.
 pub(crate) struct Gate<F> {
     pub(crate) deadline: Instant,
     pub(crate) is_cancelled: F,
@@ -77,7 +75,6 @@ pub(crate) async fn connect<'a, F: Fn() -> bool + Sync>(
 
 type Secured<'a, I, F> = Guarded<'a, tokio_rustls::client::TlsStream<Guarded<'a, I, F>>, F>;
 
-/// Keep both guards in the same assembly used by production and TLS fault tests.
 async fn secure<'a, I, F>(
     io: I,
     config: std::sync::Arc<rustls::ClientConfig>,

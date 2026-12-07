@@ -9,46 +9,27 @@ use super::step_validation::{
 };
 use super::types::{WorkflowRunEnqueue, WorkflowStepExecutionKind};
 
-/// Dependency input used by [`validate_workflow_dag`].
 #[derive(Debug, Clone, Copy)]
 pub struct WorkflowDagDependencyValidationInput<'a> {
-    /// The prerequisite step that must release before the dependent step can run.
     pub prerequisite_step_key: StepKey<'a>,
 }
 
-/// Step input used by [`validate_workflow_dag`].
-///
-/// This DTO lets callers validate a workflow DAG without first constructing a
-/// full [`WorkflowRunEnqueue`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WorkflowDagStepValidationInput<'a> {
-    /// Unique key for this step within the workflow.
     pub step_key: StepKey<'a>,
-    /// Whether this step is a queued job or an external gate.
     pub execution_kind: WorkflowStepExecutionKind,
-    /// Job type for queued job steps.
-    ///
-    /// External steps must leave this as `None`.
     pub job_type: Option<JobType<'a>>,
-    /// Optional queue priority override for queued job steps.
     pub priority: Option<i32>,
-    /// Optional max-attempts override for queued job steps.
     pub max_attempts: Option<i32>,
-    /// Optional timeout override, in seconds, for queued job steps.
     pub timeout_seconds: Option<i32>,
-    /// Initial job stage for queued job steps.
     pub stage: Option<JobStage>,
-    /// Whether a queued job step may continue as another handler-owned run.
     pub allow_handler_continuation: bool,
-    /// Optional single-permit resource owned while a queued job is leased.
     pub execution_resource_key: Option<&'a str>,
-    /// Dependencies declared by this step.
     pub dependencies: Vec<WorkflowDagDependencyValidationInput<'a>>,
 }
 
 impl<'a> WorkflowDagStepValidationInput<'a> {
-    /// Creates a lightweight DAG step with optional queue settings disabled.
     #[must_use]
     pub fn new(
         step_key: StepKey<'a>,
@@ -70,37 +51,30 @@ impl<'a> WorkflowDagStepValidationInput<'a> {
         }
     }
 
-    /// Sets the optional queue-priority override used by validation.
     #[must_use]
     pub const fn priority(mut self, priority: Option<i32>) -> Self {
         self.priority = priority;
         self
     }
 
-    /// Sets the optional positive max-attempts override used by validation.
     #[must_use]
     pub const fn max_attempts(mut self, max_attempts: Option<i32>) -> Self {
         self.max_attempts = max_attempts;
         self
     }
 
-    /// Sets the optional positive timeout override, in seconds.
     #[must_use]
     pub const fn timeout_seconds(mut self, timeout_seconds: Option<i32>) -> Self {
         self.timeout_seconds = timeout_seconds;
         self
     }
 
-    /// Sets the queued job's initial stage.
     #[must_use]
     pub const fn stage(mut self, stage: Option<JobStage>) -> Self {
         self.stage = stage;
         self
     }
 
-    /// Sets whether the job-backed step may use successful handler continuation.
-    ///
-    /// External steps cannot enable this setting.
     #[must_use]
     pub const fn allow_handler_continuation(mut self, allow: bool) -> Self {
         self.allow_handler_continuation = allow;
@@ -117,96 +91,60 @@ impl<'a> WorkflowDagStepValidationInput<'a> {
     }
 }
 
-/// Error returned by workflow DAG validation helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WorkflowDagValidationError {
-    /// The workflow did not include any steps.
     EmptySteps,
-    /// The workflow type was blank.
     BlankWorkflowType,
-    /// A step key was blank.
     BlankStepKey {
-        /// Index of the step with the blank key.
         step_index: usize,
     },
-    /// A job step had no usable job type.
     BlankStepJobType {
-        /// The step whose job type was blank or missing.
         step_key: String,
     },
-    /// The workflow idempotency key was blank.
     BlankIdempotencyKey,
-    /// The reusable workflow active key was blank.
     BlankActiveKey,
     /// The reusable workflow active key exceeded 512 bytes.
     ActiveKeyTooLong,
-    /// The workflow result step key was blank.
     BlankResultStepKey,
-    /// The workflow result step key does not match any step.
     UnknownResultStepKey {
-        /// The missing result step key.
         step_key: String,
     },
-    /// A step max-attempts override was zero or negative.
     NonPositiveStepMaxAttempts {
-        /// The step with the invalid max-attempts override.
         step_key: String,
-        /// The invalid max-attempts value.
         max_attempts: i32,
     },
-    /// A step timeout override was zero or negative.
     NonPositiveStepTimeoutSeconds {
-        /// The step with the invalid timeout override.
         step_key: String,
-        /// The invalid timeout value in seconds.
         timeout_seconds: i32,
     },
     /// A job step execution-resource key was blank or exceeded 512 bytes.
     InvalidStepExecutionResourceKey {
-        /// The step with the invalid resource key.
         step_key: String,
     },
-    /// An external step incorrectly supplied a job type.
     ExternalStepJobTypeNotAllowed {
-        /// The external step with a job type.
         step_key: String,
     },
-    /// An external step incorrectly supplied queue execution settings.
     ExternalStepQueueSettingsNotAllowed {
-        /// The external step with queue settings.
         step_key: String,
     },
-    /// A dependency prerequisite step key was blank.
     BlankDependencyStepKey {
-        /// The step that owns the blank dependency.
         step_key: String,
     },
-    /// The workflow declared the same step key more than once.
     DuplicateStepKey {
-        /// The duplicate step key.
         step_key: String,
     },
-    /// A dependency references a prerequisite step that does not exist in the workflow.
     MissingDependency {
-        /// The step that owns the dependency.
         step_key: String,
-        /// The missing prerequisite step key.
         prerequisite_step_key: String,
     },
-    /// A step depends on itself.
     SelfDependency {
-        /// The self-dependent step key.
         step_key: String,
     },
-    /// A step declares the same prerequisite more than once.
     DuplicateDependency {
-        /// The step that owns the duplicate dependency.
         step_key: String,
-        /// The duplicated prerequisite step key.
         prerequisite_step_key: String,
     },
-    /// The workflow dependency graph contains a cycle.
     CycleDetected,
 }
 
@@ -461,9 +399,6 @@ pub fn validate_workflow_step_append(
 
     let mut new_step_key_to_index: BTreeMap<&str, usize> = BTreeMap::new();
     for (build_step_index, step) in new_steps.iter().enumerate() {
-        // Public builders already enforce this shape. Revalidate at the append
-        // boundary as defense in depth for crate-internal construction and to
-        // preserve the indexed DAG error mapping owned by this API.
         validate_step_enqueue(step).map_err(|error| {
             WorkflowDagValidationError::from_step_validation_error(error, build_step_index)
         })?;

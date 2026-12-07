@@ -4,8 +4,6 @@ use super::*;
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn admission_and_completion_share_restricted_role_schema_and_rls_settings() {
     let f = ProfileFixture::new().await;
-    // Contaminate the session through the native escape hatch. Mandatory release
-    // and acquisition hooks must restore policy before the native limiter runs.
     let mut connection = f.database.pool().acquire().await.unwrap();
     sqlx::raw_sql("RESET ROLE; SET search_path = public; SET app.tenant = 'wrong'")
         .execute(&mut *connection)

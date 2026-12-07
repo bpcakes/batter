@@ -1,11 +1,3 @@
-//! Work that the catalog read after a retirement adds beyond apply's lock
-//! set. Retiring a trigger makes apply read the catalog again, because a
-//! partitioned table's retirement drops its partition clones. Another session
-//! can replace a managed trigger before that read, which then adds a drop on a
-//! table apply did not lock, or on one it holds only in `SHARE ROW EXCLUSIVE`
-//! mode. Requesting that lock while holding the set could deadlock, so apply
-//! refuses the work with `IdentityMismatch` and changes nothing.
-
 use crate::verification::LockStatus;
 
 use super::constraint_triggers::{check_function, check_log};
@@ -23,8 +15,6 @@ use batter_sqlx::verification::{Identifier, QualifiedName};
 use sqlx::AssertSqlSafe;
 use tokio::sync::Notify;
 
-/// The plain trigger `beta_audit` on `beta`, firing on `beta_events`, and the
-/// plain trigger `alpha_audit` on `alpha`, declared or retired.
 fn coverage_objects(
     fixture: &Fixture,
     retire_alpha: AlphaDisposition,
@@ -61,8 +51,6 @@ fn coverage_objects(
         .manifest)
 }
 
-/// The number of triggers named `name` in `schema`, and how many of them are
-/// constraint triggers.
 async fn triggers_named(observer: &sqlx::PgPool, schema: &str, name: &str) -> Result<(i64, i64)> {
     Ok(bounded(
         sqlx::query_as(
@@ -79,18 +67,6 @@ async fn triggers_named(observer: &sqlx::PgPool, schema: &str, name: &str) -> Re
     .await??)
 }
 
-/// Apply `change`, which retires `alpha_audit` and declares `beta_audit` with
-/// `beta_events`, while:
-/// 1. a reader holds `alpha`, so apply first waits for it alone;
-/// 2. meanwhile another session replaces `beta_audit` by a constraint
-///    trigger, and a second reader reads `beta`;
-/// 3. the first reader commits;
-/// 4. once apply has finished or waits for `beta`, the second reader writes
-///    `alpha` and commits.
-///
-/// The read after the retirement then wants `beta_audit` dropped. Apply must
-/// refuse that work, leave the catalog as the other sessions left it, and
-/// converge on the next apply.
 async fn coverage_race(fixture: &mut Fixture, beta_events: &str) -> Result {
     let schema = fixture.schema().to_owned();
     fixture.add_migration(check_log(&schema));
@@ -175,7 +151,6 @@ async fn coverage_race(fixture: &mut Fixture, beta_events: &str) -> Result {
     require_converges(fixture, &pools, &schema, &change).await
 }
 
-/// Fail unless `outcome` refuses the work on `beta` with `IdentityMismatch`.
 fn require_refused(
     outcome: std::result::Result<AppliedManagedObjects, ManagedApplyError>,
     beta: &str,
@@ -192,9 +167,6 @@ fn require_refused(
     }
 }
 
-/// The refused apply left both triggers as the other sessions left them, and
-/// the next apply of `change` retires `alpha_audit` and restores the plain
-/// `beta_audit`.
 async fn require_converges(
     fixture: &Fixture,
     pools: &RacePools,
@@ -223,18 +195,12 @@ async fn require_converges(
     )
 }
 
-/// `beta_audit` is unchanged, so `beta` is not in the lock set. The read after
-/// retiring `alpha_audit` finds the concurrent constraint trigger and would
-/// drop it, locking `beta` while apply holds `alpha`.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_retirement_refuses_new_work_on_an_unlocked_table() -> Result {
     Fixture::run(async |fixture| coverage_race(fixture, "INSERT").await).await
 }
 
-/// `beta_audit` changes, so apply holds `beta` in `SHARE ROW EXCLUSIVE` mode.
-/// The read after retiring `alpha_audit` finds the concurrent constraint
-/// trigger, whose drop needs `ACCESS EXCLUSIVE` on `beta`.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_retirement_refuses_new_work_needing_a_stronger_lock() -> Result {

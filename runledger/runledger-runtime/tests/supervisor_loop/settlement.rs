@@ -132,8 +132,6 @@ async fn exercise(exit: Exit, during_shutdown: bool) {
     let shutdown = supervisor.shutdown_handle();
     let driver = tokio::spawn(supervisor.run_until_shutdown_report(
         RuntimeShutdownSignal::pending(),
-        // Fixture gates establish the interruption mode. The runtime budget
-        // is only a deadlock guard and must not race loaded database work.
         RuntimeShutdownBudget::new(SHUTDOWN_GRACE, SHUTDOWN_ABORT).expect("validated budget"),
     ));
     tokio::time::timeout(Duration::from_secs(5), entered.notified())
@@ -167,7 +165,6 @@ async fn exercise(exit: Exit, during_shutdown: bool) {
         .await
         .expect("report within deadline")
         .expect("report driver joined");
-    // Always settle the independently retained application child before assertions.
     let child_was_alive = if let Some((child, release)) = child {
         let alive = !child.is_finished();
         release.send(()).expect("release detached child");
@@ -262,9 +259,6 @@ impl JobHandler for DestructorPanicHandler {
     }
 }
 
-// The panic happens while the worker is running a claimed job, so the driver has
-// to be the one that waits: `shutdown_report` would stop the loops before the job
-// was ever claimed. Its own coverage lives in the supervisor unit tests.
 #[tokio::test]
 async fn an_escaped_worker_destructor_panic_fails_the_shutdown_report() {
     let (pool, database) = setup_ephemeral_pool("runtime_escaped_worker_panic", 6).await;

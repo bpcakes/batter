@@ -45,8 +45,6 @@ pub async fn autovacuum_retains_lease() -> ProbeResult {
     let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_progress_vacuum WHERE pid = $1 AND datname = $2 AND relid::bigint = $3)")
         .bind(pid).bind(&name).bind(relation).fetch_one(&catalog).await?;
     let retained = fixture_run::present(&catalog, &name).await?;
-    // Stop further ordinary autovacuum launches before retrying. This native DDL
-    // conflicts with the current worker, whose cancellation is server-owned.
     let mut maintenance = PgConnection::connect_with(&options).await?;
     tokio::time::timeout(
         BOUND,
@@ -99,8 +97,6 @@ async fn wait_worker(
 ) -> Result<i32, Box<dyn std::error::Error + Send + Sync>> {
     Ok(tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            // Follow the intended cost-limited table vacuum while most heap
-            // scanning remains, never a launcher visit or an unrelated table.
             let pid = sqlx::query_scalar("SELECT v.pid FROM pg_stat_progress_vacuum v JOIN pg_stat_activity a USING (pid) WHERE v.datname = $1 AND v.relid::bigint = $2 AND a.backend_type = 'autovacuum worker' AND v.heap_blks_total > 0 AND v.heap_blks_scanned < v.heap_blks_total / 2")
                 .bind(name).bind(relation).fetch_optional(catalog).await?;
             if let Some(pid) = pid { return Ok::<_, sqlx::Error>(pid); }

@@ -1,13 +1,3 @@
-//! PostgreSQL 18 `Bind` message frame ceiling and pre-allocation wire-size
-//! preflight for [`super::PgDecisionBind`] parameters.
-//!
-//! PostgreSQL 18 caps the entire incoming `Bind` message at
-//! [`PQ_LARGE_MESSAGE_LIMIT`] (`MaxAllocSize - 1`), not `i32::MAX` per
-//! parameter. [`EncodedArguments`] tracks the cumulative encoded byte count at
-//! the query level and checks both the 4-byte parameter length prefix and each
-//! parameter's wire preflight *before* calling `PgArguments::add`, preventing
-//! SQLx from reallocating a near-full `PgArgumentBuffer` on a rejected bind.
-
 use sqlx::{
     Arguments, Encode, Postgres, Type,
     encode::IsNull,
@@ -17,30 +7,19 @@ use sqlx::{
 use std::{borrow::Cow, cell::Cell, sync::Arc};
 use uuid::Uuid;
 
-/// PostgreSQL 18 `PQ_LARGE_MESSAGE_LIMIT` (`MaxAllocSize - 1`, i.e.
-/// `0x3fff_ffff - 1`), the maximum 4-byte length word accepted by
-/// `pq_getmessage` for an incoming `Bind` message.
+// PostgreSQL 18 PQ_LARGE_MESSAGE_LIMIT (`MaxAllocSize - 1`), max 4-byte Bind length.
 pub(super) const PQ_LARGE_MESSAGE_LIMIT: usize = 0x3fff_fffe;
 
-/// Worst-case SQLx `Bind` message bytes outside `PgArguments`'s encoded
-/// parameter buffer, counted inside the 4-byte length word:
-/// - `4`: 4-byte message length word itself
-/// - `1`: unnamed portal (`"\0"`)
-/// - `18`: longest SQLx named statement (`"sqlx_s_4294967295\0"`)
-/// - `2 + 2`: one binary parameter format code (`1_u16`, `1_i16`)
-/// - `2`: `u16` parameter count
-/// - `2 + 2`: one binary result format code (`1_u16`, `1_i16`)
+// Worst-case SQLx Bind overhead inside length word: 4 (len) + 1 (portal)
+// + 18 (max stmt name) + 4 (param fmt) + 2 (param count) + 4 (result fmt).
 pub(super) const BIND_FRAME_OVERHEAD: usize =
     4 + 1 + "sqlx_s_4294967295\0".len() + 2 + 2 + 2 + 2 + 2;
 
-/// Maximum cumulative byte length of `PgArgumentBuffer` so the enclosing SQLx
-/// `Bind` message never exceeds [`PQ_LARGE_MESSAGE_LIMIT`].
 pub(super) const MAX_BIND_PARAMS_BYTES: usize = PQ_LARGE_MESSAGE_LIMIT - BIND_FRAME_OVERHEAD;
 
 pub(super) const BIND_FRAME_LIMIT_ERR: &str =
     "decision bind parameters exceed PostgreSQL Bind message size limit";
 
-/// Query-level parameter encoding state for [`super::super::PgDecisionQuery`].
 pub(crate) enum ArgumentsState {
     Encoded(EncodedArguments),
     Failed(BoxDynError),
@@ -137,15 +116,10 @@ impl EncodedArguments {
     }
 }
 
-/// Preflight check that a sealed bind value's binary payload fits within the
-/// remaining bytes of `PgArgumentBuffer` (excluding the outer 4-byte parameter
-/// length word checked by [`EncodedArguments::add_oid_bound`]).
 pub(super) trait WireBudget {
     fn check_remaining(&self, remaining: usize) -> Result<(), BoxDynError>;
 }
 
-/// Exact binary payload byte length of one native PostgreSQL 1D array element
-/// (excluding the element's 4-byte length prefix written by `PgBindIter`).
 pub(super) trait ElementWireLen {
     fn elem_wire_len(&self) -> usize;
 }

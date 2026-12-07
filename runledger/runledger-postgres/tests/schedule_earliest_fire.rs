@@ -1,4 +1,3 @@
-//! The scheduler's earliest-active-fire hint and the index serving it.
 use batter_sqlx::verification::{
     DiscoveryScope, ExactRoleManifest, FragmentObjectPolicy, Identifier,
 };
@@ -86,8 +85,6 @@ fn scheduled_dispatch_grants(role: &Identifier) -> String {
 
 #[tokio::test]
 async fn earliest_active_schedule_fire_runs_under_the_scheduled_dispatch_grants() {
-    // The scheduler falls back to its poll interval when this read fails, so a
-    // missing privilege would only show as a warning; prove the grant instead.
     let (pool, database) = setup_ephemeral_pool("postgres_schedule_earliest_grants", 1).await;
     support::register_test_job_definition(&pool, JOB_TYPE).await;
     let base = fixed_utc("2026-05-26T12:00:00Z");

@@ -34,7 +34,6 @@ pub struct CatalogWorkflowDagBuilder<'a, 'catalog> {
 }
 
 impl JobCatalog {
-    /// Starts a workflow DAG builder that validates step job types against the catalog.
     #[must_use]
     pub fn workflow_dag<'a>(
         &self,
@@ -49,28 +48,24 @@ impl JobCatalog {
 }
 
 impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
-    /// Sets the organization scope for the workflow run and its steps by default.
     #[must_use]
     pub fn organization_id(mut self, organization_id: Uuid) -> Self {
         self.inner = self.inner.organization_id(organization_id);
         self
     }
 
-    /// Clears the workflow-level organization scope.
     #[must_use]
     pub fn clear_organization_id(mut self) -> Self {
         self.inner = self.inner.clear_organization_id();
         self
     }
 
-    /// Sets the workflow idempotency key.
     #[must_use]
     pub fn idempotency_key(mut self, idempotency_key: &'a str) -> Self {
         self.inner = self.inner.idempotency_key(idempotency_key);
         self
     }
 
-    /// Clears the workflow idempotency key.
     #[must_use]
     pub fn clear_idempotency_key(mut self) -> Self {
         self.inner = self.inner.clear_idempotency_key();
@@ -88,17 +83,12 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
         self
     }
 
-    /// Clears the reusable active workflow key.
     #[must_use]
     pub fn clear_active_key(mut self) -> Self {
         self.inner = self.inner.clear_active_key();
         self
     }
 
-    /// Declares the step whose successful output becomes the workflow result.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::WorkflowBuild`] when the step key is blank.
     pub fn result_step(mut self, step_key: &'a str) -> Result<Self, CatalogError> {
         self.inner = self
             .inner
@@ -107,7 +97,6 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
         Ok(self)
     }
 
-    /// Clears the workflow result step.
     #[must_use]
     pub fn clear_result_step(mut self) -> Self {
         self.inner = self.inner.clear_result_step();
@@ -153,10 +142,6 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
         Ok(self)
     }
 
-    /// Adds a step completed by an external actor; no catalog job is required.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::WorkflowBuild`] for a blank or duplicate key.
     pub fn external(mut self, step_key: &'a str, payload: &'a Value) -> Result<Self, CatalogError> {
         self.inner = self
             .inner
@@ -165,11 +150,6 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
         Ok(self)
     }
 
-    /// Adds success dependencies to an existing workflow step.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::WorkflowBuild`] when the underlying workflow
-    /// builder rejects the dependency edge.
     pub fn after_success<I>(self, step_key: &'a str, prerequisites: I) -> Result<Self, CatalogError>
     where
         I: IntoIterator<Item = &'a str>,
@@ -183,11 +163,6 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
             })
     }
 
-    /// Adds terminal-state dependencies to an existing workflow step.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::WorkflowBuild`] when the underlying workflow
-    /// builder rejects the dependency edge.
     pub fn after_terminal<I>(
         self,
         step_key: &'a str,
@@ -215,10 +190,6 @@ impl<'a, 'catalog> CatalogWorkflowDagBuilder<'a, 'catalog> {
         self.try_build()
     }
 
-    /// Builds the workflow enqueue payload.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::WorkflowBuild`] when final workflow validation fails.
     pub fn try_build(self) -> Result<WorkflowRunEnqueue<'a>, CatalogError> {
         self.inner.try_build().map_err(CatalogError::WorkflowBuild)
     }

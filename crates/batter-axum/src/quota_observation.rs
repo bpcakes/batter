@@ -235,7 +235,6 @@ mod tests {
         writer.finish(QuotaTerminalFacts::Allowed);
         assert!(QuotaRecorder::take(&mut original).is_none());
 
-        // This clone still contains the extension, unlike the original request.
         let mut after = Request::new(Body::empty());
         *after.extensions_mut() = before.extensions().clone();
         assert!(QuotaRecorder::take(&mut before).is_none());
@@ -262,7 +261,6 @@ mod tests {
                         return false;
                     };
                     writer.start().finish(QuotaTerminalFacts::Allowed);
-                    // A later claimant must not be allowed to replace a dropped writer.
                     true
                 })
             })

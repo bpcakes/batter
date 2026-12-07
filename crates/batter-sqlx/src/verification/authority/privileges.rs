@@ -68,9 +68,6 @@ impl IndexedAcl {
     }
 }
 
-// The arguments are the complete immutable inspection context for one ACL
-// object; keeping them explicit avoids hiding policy or PUBLIC semantics in a
-// second object abstraction.
 #[expect(
     clippy::too_many_arguments,
     reason = "the complete immutable inspection context for one ACL object"

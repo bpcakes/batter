@@ -67,8 +67,6 @@ async fn verification_temporary_namespace_requests_are_incomplete() -> Result {
             policy.required_privileges.push(RequiredPrivilege { object: PublicObject::Schema(Identifier::new(&schema)?), privilege });
         }
         incomplete(&inspect(&pool, &policy).await?)?;
-        // Alias and other-session names must not bypass the boundary or depend
-        // on which checkout happens to be selected from a pool.
         let other = fixture.login(&names.login_b).await?;
         exec(&other, "CREATE TEMP TABLE other_records(id integer)".into()).await?;
         let other_schema: String = sqlx::query_scalar("SELECT nspname::text FROM pg_namespace WHERE oid=pg_my_temp_schema()")
@@ -80,8 +78,6 @@ async fn verification_temporary_namespace_requests_are_incomplete() -> Result {
             incomplete(&verify_migrations(&pool, &batter_core::operation::OperationOwner::new(Duration::from_secs(10))?.into_context(), &migrations).await?)?;
             incomplete(&inspect_combined(&pool, &migrations, &AuthorityPolicyBuilder::default()).await?)?;
         }
-        // An authority request must be rejected before even a missing ordinary
-        // ledger can produce unrelated migration findings.
         let missing = MigrationPolicy::new(QualifiedName::new(&names.schema_a, "absent_ledger")?, [])?;
         incomplete(&inspect_combined(&pool, &missing, &policy).await?)?;
         let database: String = sqlx::query_scalar("SELECT current_database()::text").fetch_one(&pool).await?;
@@ -90,8 +86,6 @@ async fn verification_temporary_namespace_requests_are_incomplete() -> Result {
         require!(public_temp, "temporary-scope fixture requires initial PUBLIC TEMP")?;
         let changed: Result = async {
             exec(&mut fixture.admin, format!("REVOKE TEMP ON DATABASE {} FROM PUBLIC", quote(&database))).await?;
-            // Existing temporary objects still have native USAGE after TEMP is
-            // revoked, including after switching to a role without TEMP.
             exec(&pool, format!("SET ROLE {}", quote(&names.settable))).await?;
             let native: (bool, bool) = sqlx::query_as("SELECT has_schema_privilege(pg_my_temp_schema(), 'USAGE'), has_schema_privilege(pg_my_temp_schema(), 'CREATE')")
                 .fetch_one(&pool).await?;

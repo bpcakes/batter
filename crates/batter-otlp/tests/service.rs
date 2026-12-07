@@ -21,7 +21,6 @@ use batter_otlp::{
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use std::time::Duration;
 
-// One scenario checks startup, cleanup, export and the second installation.
 #[expect(
     clippy::too_many_lines,
     reason = "one scenario checks startup, cleanup, export and the second installation"
@@ -87,8 +86,6 @@ async fn owned_worker_exports_after_cleanup_and_second_installation_is_rejected(
         owner.request_shutdown();
         cleaning.await.unwrap();
         if first {
-            // Cleanup is complete, but the periodic request is still in flight.
-            // Finalization must retain it under its original attempt deadline.
             assert!(
                 tokio::time::timeout(Duration::from_millis(25), owner.wait())
                     .await
@@ -96,7 +93,7 @@ async fn owned_worker_exports_after_cleanup_and_second_installation_is_rejected(
             );
             assert_eq!(collector.requests().len(), 1, "no early final export");
             collector.set(collector::Behavior::Accept);
-            collector.release(); // The stalled periodic request returns 503.
+            collector.release();
         }
         let completion = tokio::time::timeout(second * 3, owner.wait())
             .await

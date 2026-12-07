@@ -1,4 +1,3 @@
-//! Version-specific observation of Axum 0.8.9's native connection shutdown.
 use std::time::Duration;
 
 pub const FILTER: &str = "info,axum::serve=trace";

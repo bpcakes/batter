@@ -50,11 +50,6 @@ impl ShutdownSignal {
         self.request_with(crate::RuntimeShutdownCause::Requested);
     }
 
-    /// Commit one terminal signal poll as one arbitration event.
-    ///
-    /// Error/panic evidence, first cause, and initiating-task identity are published
-    /// under the same lock. There is deliberately no separate error-recording
-    /// operation that could expose a half-committed signal trigger.
     pub(crate) fn request_after_signal_trigger(
         &self,
         task_state: &crate::shutdown_signal::ShutdownSignalTaskState,

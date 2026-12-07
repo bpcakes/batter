@@ -81,7 +81,6 @@ impl Shared {
     }
 }
 
-/// Real loopback HTTP provider with an acceptance-before-response barrier.
 pub struct ProviderFixture {
     address: std::net::SocketAddr,
     shared: Arc<Shared>,

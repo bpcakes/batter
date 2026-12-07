@@ -26,8 +26,6 @@ pub async fn bounded<T>(future: impl Future<Output = T>) -> Result<T> {
     let value = timeout(LOCAL, future)
         .await
         .map_err(|_| std::io::Error::other("local operation exceeded two-second budget"))?;
-    // Tokio polls the inner future before checking its timeout. A late ready
-    // result must not establish completion within the declared local budget.
     require!(
         started.elapsed() <= LOCAL,
         "local completion exceeded two-second budget",
@@ -35,9 +33,6 @@ pub async fn bounded<T>(future: impl Future<Output = T>) -> Result<T> {
     Ok(value)
 }
 
-/// Poll within one observation window. Each sample also has the local query
-/// bound. Tokio may poll ready work at expiry, so check the clock both before
-/// starting a sample and before accepting its evidence.
 pub async fn observe<T>(
     expired: &'static str,
     mut sample: impl AsyncFnMut() -> Result<Option<T>>,
@@ -57,8 +52,6 @@ pub async fn observe<T>(
     .ok_or_else(|| std::io::Error::other(expired))?
 }
 
-// No provisioning: two native control connections and one one-slot pool in an
-// externally supplied disposable database. Session locks require no schema DDL.
 pub struct Fixture<T = i32> {
     pub pool: PgPool,
     pub observer: PgConnection,
@@ -109,7 +102,6 @@ impl<T> Fixture<T> {
         body: Result,
         wait_for_retired: impl AsyncFnOnce(&mut PgConnection, &mut Vec<T>) -> Result,
     ) -> Result {
-        // Drive each cleanup even if a preceding one failed; retain both causes.
         let unlock =
             bounded(sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut self.blocker))
                 .await
@@ -117,9 +109,6 @@ impl<T> Fixture<T> {
         let blocker_close = bounded(self.blocker.close())
             .await
             .and_then(|result| result.map_err(Into::into));
-        // Closing the blocker also releases its locks if the unlock query failed.
-        // The ordinary-return control still owns pool-accounted sessions; close
-        // those after unlock before waiting for their independent disappearance.
         let pool_close = bounded(self.pool.close()).await;
         let count = self.retired.len();
         let disappeared = wait_for_retired(&mut self.observer, &mut self.retired).await;
@@ -194,20 +183,13 @@ pub fn combine(body: Result, cleanup: Result) -> Result {
         .map_err(|error| Box::new(error) as BoxError)
 }
 
-/// What each step of a live decision case returned, kept apart until they are
-/// combined. The runner in `atomic_live/decision_schema.rs` fills it; the
-/// offline target tests the combination.
 #[allow(
     dead_code,
     reason = "shared support; only the live decision runner and the offline target use step results"
 )]
 pub struct Steps {
-    /// The body's result, or the failure that kept it from running: the
-    /// profile or the schema's creation.
     pub body: Result,
-    /// Closing the profiled pool. Nothing to close when the profile failed.
     pub closed: Result,
-    /// Removing the case schema. Nothing to remove when none was created.
     pub removed: Result,
 }
 
@@ -216,14 +198,11 @@ pub struct Steps {
     reason = "shared support; only the live decision runner and the offline target use step results"
 )]
 impl Steps {
-    /// Every step's result, combined so that none is lost.
     pub fn combined(self) -> Result {
         combine(combine(self.body, self.closed), self.removed)
     }
 }
 
-/// Every error a combined result holds, in the order it was combined: each
-/// side of a combination is walked, and anything else is one error.
 #[allow(
     dead_code,
     reason = "shared support; only the offline target reads a combination"
@@ -256,7 +235,6 @@ struct Cause(BoxError);
 
 impl std::fmt::Display for Cause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Test-owned assertion messages are safe; native causes remain internal.
         if let Some(error) = self.0.downcast_ref::<std::io::Error>() {
             write!(f, "{error}")
         } else {

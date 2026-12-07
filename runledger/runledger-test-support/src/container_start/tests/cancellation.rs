@@ -64,8 +64,6 @@ async fn cancelled_waiter(image: PostgresImage, running: bool) {
         reached,
         release: tokio::sync::Notify::new(),
     });
-    // Capture this task-local gate in the real start_postgres attempt, before
-    // it moves into its owned task. No other fixture attempt sees this gate.
     let waiter = tokio::spawn(CLEANUP_GATE.scope(gate.clone(), start_postgres(image)));
     let name = tokio::time::timeout(Duration::from_secs(60), observed.recv())
         .await
@@ -84,8 +82,6 @@ async fn cancelled_waiter(image: PostgresImage, running: bool) {
     );
     assert!(!waiter.is_finished(), "startup waiter is still pending");
 
-    // Cancellation is acknowledged while cleanup is held, so a timing race
-    // cannot let cleanup finish before the waiter is destroyed.
     waiter.abort();
     assert!(waiter.await.expect_err("waiter cancelled").is_cancelled());
     assert!(docker.inspect_container(id, None).await.is_ok());
@@ -113,8 +109,6 @@ async fn cancelled_waiter(image: PostgresImage, running: bool) {
         }
     })
     .await;
-    // Clean a deliberately regressed candidate before reporting its failure.
-    // This happens only after the independent absence observation has failed.
     if removed.is_err() {
         let _ = docker
             .remove_container(

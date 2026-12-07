@@ -1,8 +1,7 @@
 use super::{AuthorityPolicy, DiscoveryScope, PublicObject, RoutineSignature};
 
-/// PostgreSQL reserves the pg_ prefix. Session namespaces and the pg_temp
-/// lookup alias have a different authority model from ordinary namespace ACLs.
-/// Reject the whole requested inspection rather than silently dropping them.
+// `pg_` / `pg_temp` namespaces follow a different authority model than regular
+// ACLs; fail closed by rejecting the whole inspection rather than filtering.
 pub(crate) fn temporary_namespace(schema: &str) -> bool {
     schema == "pg_temp" || schema.starts_with("pg_temp_") || schema.starts_with("pg_toast_temp_")
 }

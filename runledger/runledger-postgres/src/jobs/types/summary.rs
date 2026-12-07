@@ -27,7 +27,6 @@ pub struct JobSummaryFilter<'a> {
     pub after: Option<JobSummaryCursor>,
 }
 
-/// Operational fields without payload, checkpoint, output, or free-form errors.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct JobSummary {
@@ -48,7 +47,6 @@ pub struct JobSummary {
 }
 
 impl JobSummary {
-    /// Continue a scan after this row, normally the last row in a full page.
     #[must_use]
     pub const fn cursor(&self) -> JobSummaryCursor {
         JobSummaryCursor {
