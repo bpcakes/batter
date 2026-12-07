@@ -100,7 +100,7 @@ const WORKER_ID: &str = "test-support";
 /// assert!(matches!(run.exit, HandlerExit::Returned(Ok(_))));
 /// assert_eq!(run.persisted.checkpoint, Some(serde_json::json!(2)));
 /// assert!(run.exit_hook_panics.is_empty());
-/// // Both phases returned, so no interruption reached the worker's history.
+/// // Both phase futures returned and were destroyed without panic.
 /// assert!(run.contained_interruptions.is_empty());
 /// # Ok::<(), Box<dyn std::error::Error>>(()) })?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -509,8 +509,9 @@ pub struct HandlerRun {
     /// order. A supervised worker records each one as an interruption of the
     /// job handler, which disqualifies conservative dependency cleanup when
     /// that supervisor's stop is classified; the standalone worker loop
-    /// discards them. [`crate::PhasedJob`] reports its interrupted phases here; it
-    /// is empty when every callback that started returned.
+    /// discards them. [`crate::PhasedJob`] reports a phase that panics during
+    /// destruction even after returning. Phases that return and are destroyed
+    /// without panic contribute no report of their own.
     pub contained_interruptions: Vec<JobCallbackInterruption>,
 }
 

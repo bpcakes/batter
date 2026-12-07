@@ -84,8 +84,9 @@ impl From<JobExecutionError> for JobFailure {
 /// boundary or deadline can return an ordinary result after one of them was
 /// interrupted. The runtime cannot see that from the returned result, so the
 /// adapter reports it through [`JobExecution::record_contained_interruption`].
-/// There is no variant for a callback that returned, even late or with an
-/// error, or for one that never started: neither was interrupted.
+/// A callback that returns, even late or with an error, and whose future is
+/// destroyed without panic needs no report. A panic during destruction after
+/// return is [`Self::Panicked`]. A callback that never started needs no report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobCallbackInterruption {
     /// Constructing, polling or destroying the callback future panicked.
@@ -265,11 +266,15 @@ impl<'a> JobExecution<'a> {
     /// its own callback, such as an operation, retry attempt or timeout that
     /// destroys a sub-future and lets the callback return, is part of that
     /// callback's returned result: it is reported only if the application calls
-    /// this itself. Returning an ordinary error is not itself an interruption: a
-    /// handler whose driven callbacks all returned has nothing to report, whereas
-    /// each interrupted callback must be reported regardless of whether the
-    /// handler goes on to return `Ok` or `Err`. The borrow ends with the
-    /// invocation, so a report cannot arrive after the outcome is persisted.
+    /// this itself.
+    ///
+    /// Report each interrupted callback once, using the first cause that
+    /// interrupted it. If a timeout or cancellation ends a pending callback
+    /// and destroying its future also panics, report the timeout or cancellation.
+    /// If the callback returned `Ok` or `Err`, even late, report
+    /// [`JobCallbackInterruption::Panicked`] only if destroying its future panics.
+    /// This rule applies regardless of the handler's own return value. The
+    /// borrow ends with the invocation, so every report precedes persistence.
     ///
     /// ```
     /// use runledger_core::jobs::{

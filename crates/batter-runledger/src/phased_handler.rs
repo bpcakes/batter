@@ -162,10 +162,13 @@ pub trait PhasedJobHandler: Send + Sync {
 /// [`JobExecution::record_contained_interruption`] as soon as its future is
 /// destroyed, before `failed` runs: a panic while creating, polling or
 /// destroying a phase future, or a phase future destroyed while pending at its
-/// deadline or after cancellation. The worker records it exactly as a handler
-/// panic or timeout, so with conservative registration it disqualifies
-/// dependency cleanup. A phase that returned, even late or with an error, and a
-/// phase that never started report nothing. Reporting does not alter the
+/// deadline or after cancellation. Each interrupted phase produces one report.
+/// If destruction also panics, the first interruption determines the report
+/// and the phase outcome retains the destruction panic. The worker records
+/// the report as a handler panic or timeout, which disqualifies dependency
+/// cleanup under conservative registration. A phase that returned, even late or with an error,
+/// reports nothing if its future was destroyed without panic. A phase that
+/// never started also reports nothing. Reporting does not alter the
 /// handler's return value, so `failed` still classifies the durable outcome
 /// when the handler returns before the native deadline and while its lease
 /// remains valid; otherwise the worker may interrupt finalization before

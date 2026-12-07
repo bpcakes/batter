@@ -23,7 +23,7 @@ use runledger_runtime::{
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
 use std::{future::pending, time::Duration};
-use tokio::time::{Instant, sleep};
+use tokio::time::{sleep, timeout};
 
 const JOB_TYPE: JobType<'static> = JobType::new("test.phased_worker");
 // The work phase ends one reserve before the two-second native deadline.
@@ -133,20 +133,22 @@ async fn run_one_job_then_stop(work: Work) -> RuntimeSettlement {
     ));
 
     // The interruption, if any, is history from before the stop request.
-    let guard = Instant::now() + OUTCOME_GUARD;
-    let record = loop {
-        let record = get_job_by_id(&pool, None, job).await.unwrap().unwrap();
-        if record.status == JobStatus::DeadLettered {
-            break record;
+    let record = timeout(OUTCOME_GUARD, async {
+        loop {
+            let record = get_job_by_id(&pool, None, job).await.unwrap().unwrap();
+            if record.status == JobStatus::DeadLettered {
+                break record;
+            }
+            sleep(Duration::from_millis(25)).await;
         }
-        assert!(Instant::now() < guard, "job reached no durable outcome");
-        sleep(Duration::from_millis(25)).await;
-    };
+    })
+    .await
+    .expect("job reached no durable outcome");
     // The application's classification, not the worker's panic or timeout code.
     assert_eq!(record.last_error_code.as_deref(), Some(FAILED_CODE));
 
     shutdown.request_shutdown();
-    let report = tokio::time::timeout(REPORT_GUARD, driver)
+    let report = timeout(REPORT_GUARD, driver)
         .await
         .expect("bounded stop")
         .expect("stop driver joined");
