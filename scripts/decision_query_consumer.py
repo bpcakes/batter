@@ -455,6 +455,7 @@ def run_checked_decision_query_case(
     check_vector_overrides(facade, cargo, case, target)
     check_borrowed_slice_overrides(facade, cargo, case, target)
     check_query_targets(facade, cargo, case, target)
+    check_query_args_collision(facade, cargo, case, target)
 
     api_negatives = [
         (
@@ -659,6 +660,24 @@ fn checked_account() {{
                        ("error[E0308]", "tests/account.rs", "i64"), *package, *selection)
     integration.write_text(source)
     facade.execute(check + selection, case)
+
+
+def check_query_args_collision(facade, cargo: list[str], case: Path, target: Path) -> None:
+    sql = 'SELECT 1::integer AS "n!"'
+    write_sqlx_cache(case, [*baseline_entries(), query_entry(sql, [], [col(0, "n!", "Int4")], [False])])
+    main = case / "src/main.rs"
+    for query_macro in ("sqlx::query_scalar", "batter::sqlx::decision_query_scalar"):
+        source = f'''fn main() {{
+    #[allow(non_upper_case_globals, dead_code)]
+    const query_args: () = ();
+    let _ = {query_macro}!(r#"{sql}"#);
+}}
+'''
+        main.write_text(source)
+        assert_check_fails(facade, cargo, case, target, query_macro,
+                           ("error[E0308]", "`query_args` is interpreted as a constant"))
+        main.write_text(source.replace("const query_args:", "const QUERY_ARGS:"))
+        facade.execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
 
 
 def assert_check_fails(
