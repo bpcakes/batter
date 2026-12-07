@@ -1,7 +1,3 @@
-//! Runtime counterparts to SQLx's checked parameter and result types.
-//! For online metadata preparation, install the PostgreSQL citext extension in
-//! the preparation database's search path. The live case also supports an
-//! existing installation and only owns objects in its disposable case schema.
 use super::{
     decision_backend::DecisionFixture,
     decision_read::{close, profiled_on},
@@ -14,6 +10,7 @@ use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(5);
 
+// Online SQLx preparation must see the citext extension on its search path.
 async fn compare_accounts(database: &PgProfiledPool, owner: &OperationOwner) -> Result {
     let read = || PgDecisionRead::within(database, owner.context(), BUDGET, "decision.account");
     let bare = read()?

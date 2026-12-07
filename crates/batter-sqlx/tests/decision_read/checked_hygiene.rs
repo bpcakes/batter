@@ -1,5 +1,3 @@
-//! Macro hygiene, temporary drop ordering, source-borrow erasure, and
-//! deferred-error precedence tests for checked decision queries.
 use super::{
     Frontend, OperationOwner, Peer, PgDecisionError, Script,
     checked::{BUDGET, assert_checked_wire},
@@ -70,7 +68,6 @@ async fn checked_macros_erase_borrows_and_avoid_caller_item_collisions() {
     let owner = OperationOwner::new(BUDGET).unwrap();
     let context = owner.context();
 
-    // Borrow then move the same String across two binds.
     let owned = String::from("same-value");
     let move_query = decision_query_execute!(
         "SELECT pg_notify($1::text, $2::text)",
@@ -88,7 +85,6 @@ async fn checked_macros_erase_borrows_and_avoid_caller_item_collisions() {
     )
     .await;
 
-    // Borrow then mutate the same String across two binds.
     let mut mutable = String::from("v1");
     let mutate_query =
         decision_query_execute!("SELECT pg_notify($1::text, $2::text)", mutable.as_str(), {
@@ -118,7 +114,6 @@ async fn checked_macros_drop_temporaries_before_next_bind_and_across_await() {
     let owner = OperationOwner::new(BUDGET).unwrap();
     let context = owner.context();
 
-    // Temporary RefCell borrow drops before borrow_mut in the next bind.
     let cell = RefCell::new(String::from("before"));
     let refcell_query = decision_query_execute!(
         "SELECT pg_notify($1::text, $2::text)",
@@ -143,7 +138,7 @@ async fn checked_macros_drop_temporaries_before_next_bind_and_across_await() {
     )
     .await;
 
-    // Temporary MutexGuard drops before an `.await` in the next bind, keeping the spawned future Send.
+    // Holding the mutex guard across the next bind's await would make the spawned future non-Send.
     let spawned = tokio::spawn(async {
         let mutex = Mutex::new(String::from("locked"));
         decision_query_execute!(

@@ -36,13 +36,10 @@ pub(super) mod private {
         -> Result<(), BoxDynError>;
     }
 
-    /// Slices accept the exact Rust element. Additional impls cover SQLx's
-    /// built-in mappings, which can normalize ownership and omit element nullability.
+    // SQLx's default slice mappings can erase element ownership and nullability.
     pub trait CheckedElement<W> {}
     impl<E: ExactElement<W>, W> CheckedElement<W> for E {}
 
-    /// Preserve the input's Rust type and nullability, erasing borrow lifetimes
-    /// only in the compile-time witness.
     pub trait ExactElement<W> {}
     impl<T: 'static + ?Sized> ExactElement<&'static T> for &T {}
     impl<T: 'static + ToOwned + ?Sized> ExactElement<std::borrow::Cow<'static, T>>
@@ -51,9 +48,7 @@ pub(super) mod private {
     }
     impl<E: ExactElement<W>, W> ExactElement<Option<W>> for Option<E> {}
 
-    // BYTEA and numeric arrays share the slice witness. A single container
-    // impl lets SQLx infer whether an integer literal denotes a byte or an
-    // array element. PgDecisionBind still selects the actual wire encoder.
+    // BYTEA shares the slice witness with numeric arrays so SQLx can infer the width of integer literals.
     impl ExactElement<u8> for u8 {}
 
     pub trait ScalarElement: Sized {
@@ -171,9 +166,7 @@ pub(super) mod private {
 /// ```
 pub trait PgDecisionBind: private::Sealed {}
 
-/// SQLx input type for this value's PostgreSQL wire type. A trait parameter
-/// lets a described SQL type constrain an unsuffixed numeric input during
-/// inference. This relation is private to the adapter.
+// The described parameter type constrains unsuffixed numeric literals through W.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot bind as the SQLx input type `{W}`",

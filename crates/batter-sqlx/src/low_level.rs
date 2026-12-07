@@ -19,15 +19,7 @@ use sqlx::{
 };
 
 pub use crate::atomic::PgAtomicTransaction;
-/// Unchecked macro-expansion support for [`crate::decision_query_execute!`] and
-/// [`crate::decision_query_scalar!`].
-///
-/// Lives under `low_level` (`#[doc(hidden)]`) because Rust requires
-/// `#[macro_export]` targets to be `pub` on `$crate` and SQLx's compile-time
-/// macros evaluate to the same types as runtime `sqlx::query*()`. Calling these
-/// items directly bypasses compile-time SQL/metadata checking while still
-/// producing `PgChecked*` markers; callers who bypass the macros own all SQL,
-/// parameter, and output verification and receive no semver guarantee.
+/// Unstable macro support. Direct callers must verify the SQL, bind types, and result shape themselves.
 #[doc(hidden)]
 pub use crate::decision_read::macro_support as __decision_query;
 

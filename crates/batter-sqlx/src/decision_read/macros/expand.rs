@@ -1,17 +1,4 @@
-//! Internal expansion helper for checked decision query macros.
-//!
-//! Evaluates and encodes each argument in strict left-to-right `let`
-//! statements via [`crate::low_level::__decision_query::CheckedArgs::bind`],
-//! dropping every argument's temporaries (including `RefCell` borrows, mutex
-//! guards, and iteratively dismantled owned `serde_json::Value`s) before the
-//! next expression evaluates. Each binding uses a `@ _` identifier pattern so
-//! caller-scope constants or unit structs can never collide as path patterns,
-//! and retains only a `'static` zero-sized `ArgWitness` for the uncalled
-//! `::sqlx::query*!` compile-time check closures. Chunked 16- and 4-argument
-//! peeling arms keep macro recursion depth well below Rust's default
-//! `recursion_limit = 128` for statements with hundreds of parameters.
-
-/// Internal expansion helper for checked decision query macros.
+// Separate statements drop bind temporaries before the next expression can borrow or move the same value.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __decision_query_expand {
@@ -230,17 +217,12 @@ macro_rules! __decision_query_expand {
         )
     }};
 
-    // SQLx also emits relative paths such as sqlx::types::Uuid. Give those
-    // paths the native crate inside the witness, after caller binds evaluate.
+    // SQLx emits relative sqlx::types paths even when the caller imports Batter's sqlx facade.
     (@witness $query:ident($($tokens:tt)*)) => {
         || {
             mod sqlx {
                 pub(super) use ::sqlx::*;
-                // SQLx 0.9.1 invokes wrap_same on WrapSame<Expected, Argument>.
-                // Its blanket autoref fallback leaves the witness for a Vec
-                // ambiguous when Expected is a slice. Match that receiver by
-                // value to infer the slice element from SQLx's metadata. Other
-                // input shapes use SQLx's own matching, including configured Vecs.
+                // Matching by value precedes SQLx's autoref fallback, which leaves Vec elements ambiguous for slice parameters.
                 #[allow(dead_code)]
                 pub(super) trait SliceParameter<'a, E: 'a>: Sized {
                     fn wrap_same(self) -> &'a [E] {

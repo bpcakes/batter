@@ -1,4 +1,3 @@
-//! Checked scalar and execute protocol tests.
 use super::{End, OperationOwner, Peer, PgDecisionError, PgProfiledPool, Script, read};
 use crate::{
     encode,
@@ -70,7 +69,6 @@ async fn checked_scalar_macros_preserve_protocol_and_sources() {
     )
     .await;
 
-    // Concatenated literals and borrowed temporary arguments live cleanly across check + bind.
     let label = 7_i64;
     let concat_query = decision_query_scalar!("SELECT " + r#"$1::bigint AS "value!""#, label,);
     assert_eq!(
@@ -90,7 +88,6 @@ async fn checked_scalar_macros_preserve_protocol_and_sources() {
     )
     .await;
 
-    // External SQL file source matches the exact same checked wire contract.
     let file_query = decision_query_scalar!(file = "tests/decision_read/checked_scalar.sql", 9_i64);
     assert_eq!(
         read(&database, context)
@@ -116,7 +113,6 @@ async fn checked_execute_accepts_void_and_no_rows_and_rejects_non_void_drift() {
     let owner = OperationOwner::new(BUDGET).unwrap();
     let context = owner.context();
 
-    // VOID-returning routine (e.g. pg_notify): exact-once left-to-right eval AND wire payload order.
     let void_peer = Peer::start(Script::VoidRow).await;
     let void_db = void_peer.database();
     let order = Cell::new(Vec::<u8>::new());
@@ -155,7 +151,6 @@ async fn checked_execute_accepts_void_and_no_rows_and_rejects_non_void_drift() {
     .await;
     void_db.pool().close().await;
 
-    // Zero-column DO block (`NoData` + `CommandComplete("DO")`).
     let done_peer = Peer::start(Script::CommandDone).await;
     let done_db = done_peer.database();
     let do_query = decision_query_execute!("DO $$ BEGIN NULL; END $$");
@@ -178,8 +173,6 @@ async fn checked_execute_accepts_void_and_no_rows_and_rejects_non_void_drift() {
     .await;
     done_db.pool().close().await;
 
-    // Runtime schema drift: a checked execute receiving a non-VOID row must fail closed,
-    // while text-built `PgDecisionQuery::new` still permits execute on row-returning SQL.
     let drift_peer = Peer::start(Script::Row(42)).await;
     let drift_db = drift_peer.database();
     let err = read(&drift_db, context)

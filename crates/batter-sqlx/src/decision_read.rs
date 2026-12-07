@@ -313,42 +313,9 @@ impl<'pool> PgDecisionRead<'pool> {
         read.await
     }
 
-    /// Execute an unmapped statement and return affected-row information after
-    /// `CommandComplete` and `ReadyForQuery`.
-    ///
-    /// Accepts runtime-built [`PgDecisionQuery::new`] (`D = ()`) and
-    /// compile-time-checked [`crate::decision_query_execute!`]
-    /// (`D = PgCheckedExecute`). A conditional write decided by its row count
-    /// commits in its own implicit transaction; after an interruption at
-    /// [`PgDecisionStage::Statement`] it may have committed. Queries carrying
-    /// a row decoder (`scalar`, `column`, `map`, `try_map`,
-    /// [`crate::decision_query_scalar!`]) are
-    /// rejected at compile time instead of discarding their decoder.
-    ///
-    /// Migration: For a final decision, replace `query.execute_on(connection)`,
-    /// `query.execute_with(executor)`, or a `PgNativeQuery` argument with
-    /// `decision.execute(query)` taking [`crate::decision_query_execute!`] or
-    /// an unmapped [`PgDecisionQuery::new`].
-    ///
-    /// ```no_run
-    /// # async fn example(database: &batter_sqlx::PgProfiledPool,
-    /// #     context: &batter_core::operation::OperationContext, id: i64)
-    /// # -> Result<bool, Box<dyn std::error::Error>> {
-    /// let decision = batter_sqlx::PgDecisionRead::within(
-    ///     database, context, std::time::Duration::from_millis(500), "request.claim",
-    /// )?;
-    /// let claimed = decision
-    ///     .execute(
-    ///         batter_sqlx::PgDecisionQuery::new(
-    ///             "UPDATE requests SET state = 'sending' WHERE id = $1 AND state = 'pending'",
-    ///         )
-    ///         .bind(id),
-    ///     )
-    ///     .await?
-    ///     .rows_affected()
-    ///     == 1;
-    /// # Ok(claimed) }
-    /// ```
+    /// Returns the affected-row count for an unmapped or checked statement after `ReadyForQuery`.
+    /// A write interrupted at [`PgDecisionStage::Statement`] may have committed.
+    /// Migration: replace `execute_on` or `execute_with` with `decision.execute(query)`.
     pub async fn execute<D: PgDecisionExecute>(
         self,
         query: PgDecisionQuery<D>,

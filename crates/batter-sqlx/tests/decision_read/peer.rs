@@ -26,9 +26,7 @@ pub enum Script {
     RowThenCommit(i64),
     RowThenDeferredError(i64),
     RowsThenDeferredError(i64, i64),
-    /// Answer the decision with one PostgreSQL `VOID` column and one empty row.
     VoidRow,
-    /// Answer the decision with zero columns (`NoData`) and `CommandComplete("DO")`.
     CommandDone,
     Empty,
     TruncatedDescribe,

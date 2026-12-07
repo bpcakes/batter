@@ -14,6 +14,7 @@ from pathlib import Path
 DECIDE_SQL = 'SELECT app.decide_handoff($1, $2) AS "allowed!"'
 DECIDE_3ARG_SQL = 'SELECT app.decide_handoff($1, $2, $3) AS "allowed!"'
 CLAIM_SQL = "SELECT app.claim_handoff($1)"
+NO_COLUMNS_SQL = "DO $$ BEGIN NULL; END $$"
 TEXT_EXECUTE_SQL = "SELECT app.record_handoff($1)"
 LEGACY_JSON_SQL = 'SELECT json_typeof($1::json) AS "kind!"'
 JSON_FIRST_SQL = 'SELECT jsonb_typeof($1) = $2 AS "matched!"'
@@ -66,6 +67,7 @@ def baseline_entries() -> list[tuple[str, dict]]:
     return [
         query_entry(DECIDE_SQL, ["Uuid", "Jsonb"], [col(0, "allowed!", "Bool")], [None]),
         query_entry(CLAIM_SQL, ["Uuid"], [col(0, "claim_handoff", "Void")], [None]),
+        query_entry(NO_COLUMNS_SQL, [], [], []),
         query_entry(TEXT_EXECUTE_SQL, ["Text"], [col(0, "record_handoff", "Void")], [None]),
         query_entry(LEGACY_JSON_SQL, ["Json"], [col(0, "kind!", "Text")], [None]),
         query_entry(JSON_FIRST_SQL, ["Jsonb", "Text"], [col(0, "matched!", "Bool")], [None]),
@@ -246,7 +248,6 @@ async fn checked_macro_enforces_jsonb_depth_boundary_with_sqlx_json_enabled() {
     let database = lazy_database(&listener);
     let owner = OperationOwner::new(Duration::from_secs(5)).unwrap();
 
-    // Depth 128 exceeds the 127-container cap and fails before acquisition with the exact cause.
     let over_query = decision_query_scalar!(
         r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,
         Uuid::nil(),
@@ -278,7 +279,6 @@ async fn checked_macro_enforces_jsonb_depth_boundary_with_sqlx_json_enabled() {
         "depth 128 must fail before opening a socket"
     );
 
-    // Depth 127 is at the accepted boundary and must pass encoding into acquisition.
     let ok_query = decision_query_scalar!(
         r#"SELECT app.decide_handoff($1, $2) AS "allowed!""#,
         Uuid::nil(),
@@ -456,6 +456,7 @@ def run_checked_decision_query_case(
     check_borrowed_slice_overrides(facade, cargo, case, target)
     check_query_targets(facade, cargo, case, target)
     check_query_args_collision(facade, cargo, case, target)
+    check_decision_capabilities(facade, cargo, case, target)
 
     api_negatives = [
         (
@@ -533,6 +534,35 @@ def run_checked_decision_query_case(
     for label, source, expected in api_negatives:
         (case / "src/main.rs").write_text(source)
         assert_check_fails(facade, cargo, case, target, label, expected)
+
+
+def check_decision_capabilities(facade, cargo: list[str], case: Path, target: Path) -> None:
+    execute = f'sqlx::decision_query_execute!("{NO_COLUMNS_SQL}")'
+    scalar = f'sqlx::decision_query_scalar!(r#"{LEGACY_JSON_SQL}"#, serde_json::Value::Null)'
+    cases = [
+        ("fetch-execute", f"read.fetch_one({execute}).await", ("E0277", "PgDecisionDecode")),
+        ("execute-scalar", f"read.execute({scalar}).await", ("E0277", "PgDecisionExecute")),
+        ("bind-execute", f"{execute}.bind(1_i64)", ("E0599", "PgDecisionBindable")),
+        ("scalar-without-columns", f'sqlx::decision_query_scalar!("{NO_COLUMNS_SQL}")', ("E0308", "QueryScalar")),
+        ("execute-runtime-scalar", 'read.execute(sqlx::PgDecisionQuery::scalar::<i64>("SELECT 1")).await',
+         ("E0277", "PgDecisionExecute")),
+        ("execute-native", 'read.execute(::sqlx::query("SELECT 1")).await', ("E0308", "PgDecisionQuery")),
+        ("take-arguments", '::sqlx::Execute::take_arguments(&mut sqlx::PgDecisionQuery::new("SELECT 1"))',
+         ("E0277", "Execute")),
+    ]
+    for label, expr, diagnostic in cases:
+        (case / "src/main.rs").write_text(f'''use batter::sqlx;
+async fn example(read: sqlx::PgDecisionRead<'_>) {{ let _ = {expr}; }}
+fn main() {{}}
+''')
+        assert_check_fails(facade, cargo, case, target, label, diagnostic)
+
+    for marker, items in [("PgDecisionBindable", ""), ("PgDecisionDecode", "type Output = ();"),
+                          ("PgDecisionExecute", "")]:
+        (case / "src/main.rs").write_text(
+            f"struct Forged;\nimpl batter::sqlx::{marker} for Forged {{ {items} }}\nfn main() {{}}\n"
+        )
+        assert_check_fails(facade, cargo, case, target, f"sealed-{marker}", ("E0277", "Forged"))
 
 
 def check_text_overrides(facade, cargo: list[str], case: Path, target: Path) -> None:
