@@ -20,13 +20,8 @@ pub enum Readiness {
     Stopped,
 }
 
-/// Root shutdown control; clones refer to the same process lifecycle.
-/// Completion observation requires an owned driver: call
-/// [`super::RunningSupervisor::observer`] after [`super::Supervisor::start`]. A
-/// control handle can exist without a driver, so it cannot construct a completion
-/// observer or application-readiness approval. Give readiness consumers
-/// [`LifecycleStatus`] and operation entrypoints [`OperationAdmission`] instead
-/// of cloning this root authority.
+/// Root shutdown control for the process lifecycle; prefer [`LifecycleStatus`] or
+/// [`OperationAdmission`] for read-only or admission-only callers.
 ///
 /// ```compile_fail,E0599
 /// use batter_core::lifecycle::ShutdownHandle;
@@ -69,23 +64,16 @@ impl ShutdownHandle {
         self.shared.expire_readiness();
     }
 
-    /// Create an independent lifecycle that deliberately has no readiness
-    /// approval capability and therefore remains Starting until shutdown.
-    ///
-    /// This is for cancellation-only composition and tests. Use
-    /// [`Self::new_with_readiness_approval`] whenever admission may become Ready.
+    /// Create a standalone lifecycle with no readiness approval (stays `Starting` until shutdown).
+    /// Use [`Self::new_with_readiness_approval`] whenever admission may become `Ready`.
     pub fn new_unapproved() -> Self {
         Self {
             shared: Arc::new(Shared::new(Supervision::Standalone)),
         }
     }
 
-    /// Create an independent lifecycle together with its one application-
-    /// readiness decision.
-    ///
-    /// This lower-level composition path has no owned process driver. Prefer
-    /// [`super::Supervisor::start`] for supervised work; it keeps approval
-    /// paired inside [`super::UnapprovedSupervisor`].
+    /// Create a standalone lifecycle paired with its single readiness approval capability.
+    /// Prefer [`super::Supervisor::start`] for supervised processes.
     ///
     /// ```
     /// use batter_core::lifecycle::{Readiness, ShutdownHandle};
@@ -119,21 +107,15 @@ impl ShutdownHandle {
         }
     }
 
-    /// Create standalone read-only shutdown observation.
-    ///
-    /// This neither registers nor acknowledges a component. A direct registered
-    /// component must obtain its running observer by consuming the
-    /// [`ComponentStartup`] supplied to its factory.
+    /// Create a standalone read-only shutdown observer without registering a component.
+    /// Registered components must consume their supplied [`ComponentStartup`] instead.
     pub fn signal(&self) -> ShutdownSignal {
         ShutdownSignal::observing(self.shared.clone())
     }
 }
 
-/// Read-only process readiness and lifecycle status.
-///
-/// This projection cannot approve readiness, request shutdown, admit operations,
-/// or observe component cancellation. Use it for probes, status publication, and
-/// readiness waiters.
+/// Read-only process readiness and lifecycle status for probes and readiness waiters.
+/// Cannot approve readiness, request shutdown, admit operations, or cancel components.
 ///
 /// ```
 /// use batter_core::lifecycle::{Readiness, ShutdownHandle};
@@ -187,21 +169,15 @@ impl LifecycleStatus {
         matches!(self.readiness(), Readiness::Draining | Readiness::Stopped)
     }
 
-    /// Wait until readiness is acknowledged, or return the drain/stopped state
-    /// if startup cannot become ready. Cancelling this waiter changes no state.
-    /// Dropping an unstarted supervisor wakes this waiter with `Draining`.
+    /// Wait until ready, or return the drain/stopped state if startup cannot complete.
+    /// Cancelling this waiter changes no state; dropping an unstarted supervisor yields `Draining`.
     pub async fn wait_ready(&self) -> Result<(), Readiness> {
         self.shared.wait_ready().await
     }
 }
 
-/// Readiness-gated admission for transient operations.
-///
-/// A successful admission returns an [`crate::operation::OperationContext`]
-/// whose cancellation travels downward from process forced cancellation. The
-/// context cannot request process shutdown, and this capability cannot approve
-/// readiness. A readiness read is the admission point: drain racing after that
-/// read does not cancel the admitted context until forced cancellation.
+/// Readiness-gated admission for transient operations; admitted operations inherit process
+/// forced cancellation and cannot request shutdown or approve readiness.
 ///
 /// ```
 /// use batter_core::lifecycle::ShutdownHandle;
@@ -242,17 +218,8 @@ pub struct OperationAdmission {
 }
 
 impl OperationAdmission {
-    /// Admit one operation only while the process is Ready.
-    ///
-    /// A past deadline is accepted and will fail at the operation boundary, as
-    /// with [`crate::operation::RootDeadline::at`]. The returned error is the
-    /// observed non-ready lifecycle state and carries no application cause.
-    ///
-    /// Migration: replaces the removed `admit(deadline)`, which returned a context
-    /// that could cancel itself. The returned [`crate::operation::OperationOwner`]
-    /// now holds that authority; call `into_context()` to hand work a context
-    /// without it, and build the deadline with
-    /// [`crate::operation::RootDeadline::after`] or `at`.
+    /// Admit an operation only while `Ready`, returning an [`crate::operation::OperationOwner`].
+    /// Past deadlines fail at the operation boundary; returns the non-ready state on rejection.
     pub fn admit_root(
         &self,
         deadline: crate::operation::RootDeadline,
@@ -283,11 +250,8 @@ impl OperationAdmission {
     }
 }
 
-/// Read-only drain and forced-cancellation observation.
-///
-/// This value carries no component-start or application-readiness authority.
-/// Registered components receive [`ComponentStartup`] and consume its one
-/// acknowledgement before entering their running phase.
+/// Read-only drain and forced-cancellation observer without startup or readiness authority.
+/// Registered components receive [`ComponentStartup`] instead.
 ///
 /// ```compile_fail,E0599
 /// use batter_core::lifecycle::ShutdownHandle;
@@ -442,13 +406,7 @@ impl PeriodicAdmission {
     }
 }
 
-/// One application-readiness decision for a lifecycle.
-///
-/// This capability is non-cloneable and [`Self::approve`] consumes it, so safe
-/// Rust cannot approve the same decision twice. Ordinary supervised composition
-/// receives it paired inside [`super::UnapprovedSupervisor`]; the standalone
-/// constructor on [`ShutdownHandle`] returns it explicitly for low-level
-/// integrations without an owned driver.
+/// Single-use capability granting one application-readiness decision via [`Self::approve`].
 ///
 /// ```compile_fail,E0599
 /// use batter_core::lifecycle::ReadinessApproval;
@@ -477,13 +435,8 @@ impl ReadinessApproval {
     }
 }
 
-/// Proof that a registered component resolved its startup obligation.
-///
-/// Component futures return `Result<ComponentExit, BoxError>`. The value is
-/// produced only by [`RunningComponent::stopped`] after acknowledgement or by
-/// [`ComponentStartup::abandon`] before it, so a component that runs to
-/// completion without doing either cannot type-check. It carries no data and
-/// cannot be constructed or cloned by applications.
+/// Unforgeable proof that a component resolved its startup obligation via
+/// [`RunningComponent::stopped`] or [`ComponentStartup::abandon`].
 ///
 /// ```compile_fail,E0423
 /// use batter_core::lifecycle::ComponentExit;
@@ -499,13 +452,8 @@ impl ComponentExit {
     }
 }
 
-/// The running phase of an acknowledged component.
-///
-/// It offers the component's drain and cancellation observation directly, and
-/// [`Self::stopped`] is the only way to produce the [`ComponentExit`] proof
-/// after acknowledgement. Lower-level drivers that take a plain signal can
-/// clone one with [`Self::signal`]; the proof stays with this value, which is
-/// neither cloneable nor reusable after it has been consumed.
+/// Running-phase capability of an acknowledged component with shutdown observation.
+/// Consume with [`Self::stopped`] to produce [`ComponentExit`].
 ///
 /// ```compile_fail,E0599
 /// use batter_core::lifecycle::RunningComponent;
@@ -580,25 +528,15 @@ impl RunningComponent {
         self.shutdown.abort_deadline()
     }
 
-    /// Produce the exit proof once the component's running work has finished.
-    ///
-    /// Returning it before drain was requested is an unexpected exit and
-    /// initiates shutdown, exactly like any other early success.
+    /// Consume this capability to produce `ComponentExit` when running work finishes.
+    /// Returning before drain is requested counts as an unexpected exit and initiates shutdown.
     pub fn stopped(self) -> ComponentExit {
         ComponentExit(())
     }
 }
 
-/// The one pending startup obligation of a registered critical component.
-///
-/// Observe shutdown during initialization through [`Self::shutdown`]. After the
-/// listener, worker, or other component is actually usable, consume this value
-/// with [`Self::acknowledge_started`]. The returned [`RunningComponent`] carries
-/// the observation authority needed by the running component and is the only
-/// source of the [`ComponentExit`] proof a component future must return after
-/// acknowledging. A component that observes drain before it is usable exits
-/// with [`Self::abandon`] instead. A component future therefore cannot return
-/// success without either acknowledging or explicitly abandoning its startup.
+/// Single-use startup capability for a registered critical component.
+/// Call [`Self::acknowledge_started`] once ready, or [`Self::abandon`] on early drain.
 ///
 /// ```no_run
 /// use batter_core::{BoxError, lifecycle::{ComponentExit, ComponentStartup}};
@@ -613,8 +551,6 @@ impl RunningComponent {
 /// }
 /// ```
 ///
-/// A component that neither acknowledges nor abandons cannot produce the proof:
-///
 /// ```compile_fail,E0308
 /// use batter_core::{BoxError, lifecycle::{ComponentExit, ComponentStartup}};
 /// async fn never_acknowledges(startup: ComponentStartup) -> Result<ComponentExit, BoxError> {
@@ -622,9 +558,6 @@ impl RunningComponent {
 ///     Ok(())
 /// }
 /// ```
-///
-/// The capability is intentionally non-cloneable, and acknowledgement consumes
-/// it so safe Rust cannot acknowledge the same registration twice:
 ///
 /// ```compile_fail,E0599
 /// use batter_core::lifecycle::ComponentStartup;
@@ -658,22 +591,16 @@ impl ComponentStartup {
         &self.shutdown
     }
 
-    /// Record actual component initialization and enter the running phase.
-    ///
-    /// Acknowledgement during drain remains recorded but cannot revive readiness.
-    /// Dropping this value without calling this method or [`Self::abandon`]
-    /// leaves startup pending, and the component future then has no exit proof.
+    /// Record initialization and transition to `RunningComponent`.
+    /// Acknowledging during drain does not revive readiness.
     pub fn acknowledge_started(self) -> RunningComponent {
         let Self { shutdown, pending } = self;
         pending.acknowledge();
         RunningComponent { shutdown }
     }
 
-    /// Exit without initializing, typically because drain was observed first.
-    ///
-    /// The readiness gate stays pending, so the process cannot become Ready
-    /// without this component. Returning the proof before drain was requested
-    /// is an unexpected exit and initiates shutdown.
+    /// Exit without initializing, leaving the readiness gate pending.
+    /// Returning before drain is requested initiates shutdown as an unexpected exit.
     pub fn abandon(self) -> ComponentExit {
         ComponentExit(())
     }

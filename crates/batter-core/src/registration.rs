@@ -1,9 +1,6 @@
-//! Constrained registration authority for owned startup and native adapters.
-//!
-//! [`Registration`] can add supervised work and reserve finalization, but it
-//! cannot start, replace, or extract the enclosing supervisor. Applications use
-//! [`crate::startup::ProtectedStartupScope`] as the canonical startup target;
-//! direct [`crate::lifecycle::Supervisor`] support preserves adapter composition.
+//! Constrained registration authority for startup and native adapters.
+//! [`Registration`] registers work and cleanup via [`crate::startup::ProtectedStartupScope`]
+//! or [`crate::lifecycle::Supervisor`] without exposing process control.
 
 use crate::{
     BoxError, RegistrationError,
@@ -16,11 +13,8 @@ use crate::{
 };
 use std::future::Future;
 
-/// A borrowed, registration-only view of an existing supervisor.
-///
-/// The view has no public constructor and exposes no conversion, dereference, or
-/// access to the enclosing supervisor. Reborrow it with [`Self::registration`]
-/// when several adapter helpers are called in sequence.
+/// Borrowed, registration-only view of a supervisor without process-control authority.
+/// Reborrow via [`Self::registration`] across sequential adapter calls.
 ///
 /// ```compile_fail,E0521
 /// # fn cannot_escape(scope: &mut batter_core::startup::ProtectedStartupScope) {
@@ -52,8 +46,7 @@ impl<'a> Registration<'a> {
     }
 
     /// Register an owned native runtime without exposing process control.
-    /// Validation precedes invocation of the managed factory, exactly as for
-    /// [`Supervisor::register_managed`].
+    /// Validates inputs before invoking the factory, matching [`Supervisor::register_managed`].
     pub fn register_managed<F, R>(
         &mut self,
         name: &'static str,
@@ -81,9 +74,8 @@ impl<'a> Registration<'a> {
         self.supervisor.register_periodic(name, policy, work)
     }
 
-    /// Reserve a validated finalizer name before acquiring a dependency.
-    /// The returned slot borrows the actual supervisor cleanup stack and can be
-    /// held across the native acquisition await.
+    /// Reserve a validated finalizer name before dependency acquisition.
+    /// The returned slot borrows the cleanup stack across acquisition awaits.
     pub fn reserve_cleanup(
         &mut self,
         name: &'static str,
@@ -101,12 +93,8 @@ pub(crate) mod private {
     pub trait Sealed {}
 }
 
-/// A sealed target accepted by Batter's native adapter registration helpers.
-///
-/// Applications cannot implement this trait. Supported targets are
-/// [`Supervisor`], [`Registration`], and
-/// [`crate::startup::ProtectedStartupScope`]. The returned view never grants
-/// process start, cleanup extraction, or supervisor replacement authority.
+/// Sealed target accepted by Batter's native adapter registration helpers
+/// ([`Supervisor`], [`Registration`], [`crate::startup::ProtectedStartupScope`]).
 ///
 /// ```compile_fail,E0277
 /// struct Forged;

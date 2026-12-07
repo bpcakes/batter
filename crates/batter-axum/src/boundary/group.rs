@@ -23,35 +23,10 @@ const NAME_MAX_LEN: usize = 96;
 
 type RejectionRenderer = dyn Fn(MutationRejection, &Parts) -> PolicyResponse + Send + Sync;
 
-/// Browser policy that [`HttpBoundary`](crate::HttpBoundary) installs for one route group.
-///
-/// Every browser policy applies one [`PrivateResponsePolicy`] to every response
-/// the group returns, including admission, deadline and mutation rejections.
-/// The constructor names the mutation choice: [`Self::with_mutation_checks`]
-/// checks a [`MutationPolicy`] on every request whose method is not `GET`,
-/// `HEAD`, `OPTIONS` or `TRACE`, and [`Self::without_mutation_checks`] states
-/// in a [`MutationCheckWaiver`] why the group needs no check. An empty browser
-/// policy cannot be constructed.
-///
-/// The choice also decides which requests may present ambient browser
-/// credentials. Handlers read cookies only through
-/// [`BrowserCredentials`](crate::browser::BrowserCredentials), which the
-/// group's policy grants on every safe-method request, on a mutation that
-/// passed its checks, and on a mutation the application declared it verifies
-/// itself, but refuses on a mutation in a group whose mutating routes accept
-/// no ambient credentials. Cookie sessions on an unchecked group are therefore
-/// a visible waiver, not a silent default.
-///
-/// The checks are browser signals, not authentication, authorization, CORS or
-/// complete CSRF protection. Batter selects no rejection body: the renderer
-/// maps the sanitized [`MutationRejection`] into the application's envelope and
-/// receives the request metadata, including a
-/// [`CorrelationId`](crate::CorrelationId) and the admitted
-/// `OperationContext` extension, but not the body or any private request
-/// record that [`InProcessClient::request`](crate::InProcessClient::request)
-/// lists.
-/// Redispatching cloned metadata cannot mutate the original request's
-/// observation, and the new request is not admitted without admission of its own.
+/// Per-group browser policy applying a [`PrivateResponsePolicy`] to all group responses
+/// and gating unsafe-method mutation checks and
+/// [`BrowserCredentials`](crate::browser::BrowserCredentials) access. Checks validate browser
+/// signals only—not authentication, authorization, CORS, or full CSRF protection.
 ///
 /// ```
 /// use axum::response::IntoResponse;
@@ -74,13 +49,9 @@ type RejectionRenderer = dyn Fn(MutationRejection, &Parts) -> PolicyResponse + S
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
-/// There is no empty or default browser policy:
-///
 /// ```compile_fail,E0599
 /// let empty = batter_axum::BrowserPolicy::default();
 /// ```
-///
-/// and no unchecked policy that does not state its waiver:
 ///
 /// ```compile_fail,E0061
 /// use batter_axum::{BrowserPolicy, browser::PrivateResponsePolicy};
@@ -105,55 +76,25 @@ struct MutationGuard {
     render: Box<RejectionRenderer>,
 }
 
-/// Why a route group's browser policy checks no browser mutation signals.
-///
-/// [`BrowserPolicy::without_mutation_checks`] requires one, so every unchecked
-/// browser group records its reason at the call site, and the reason decides
-/// whether the group's mutations may present ambient browser credentials
-/// through [`BrowserCredentials`](crate::browser::BrowserCredentials).
+/// Declared reason a browser group skips mutation checks in
+/// [`BrowserPolicy::without_mutation_checks`]; controls whether unsafe-method requests
+/// in that group may read [`BrowserCredentials`](crate::browser::BrowserCredentials).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MutationCheckWaiver {
-    /// The group's mutating routes accept no ambient browser credentials: they
-    /// authenticate with credentials a cross-site page cannot make the browser
-    /// attach, such as a bearer token.
-    ///
-    /// Batter enforces the claim for cookies it presents: extracting
-    /// [`BrowserCredentials`](crate::browser::BrowserCredentials) on any method
-    /// other than `GET`, `HEAD`, `OPTIONS` or `TRACE` in this group answers
-    /// [`BrowserCredentialsRejection::UncheckedMutation`](crate::browser::BrowserCredentialsRejection::UncheckedMutation),
-    /// a sanitized 500. Safe-method requests still present cookies.
+    /// Mutating routes in this group authenticate without ambient cookies (e.g. bearer tokens).
+    /// Extracting [`BrowserCredentials`](crate::browser::BrowserCredentials) on unsafe methods
+    /// rejects with `UncheckedMutation` (sanitized 500); safe methods still present cookies.
     NoAmbientCredentials,
-    /// The application verifies every mutating request in the group that
-    /// presents ambient credentials through its own protocol, for example a
-    /// synchronizer token it issues and compares, or a cross-site form post
-    /// that it verifies against its own state value.
-    ///
-    /// Mutations in this group present cookies through
-    /// [`BrowserCredentials`](crate::browser::BrowserCredentials) without any
-    /// Batter check. The verification is application policy that Batter
-    /// neither performs nor observes; prefer
-    /// [`BrowserPolicy::with_mutation_checks`] whenever a [`MutationPolicy`]
-    /// can express the request's legitimate origin.
+    /// The application verifies mutating requests itself (e.g. synchronizer tokens). Unsafe
+    /// methods still present [`BrowserCredentials`](crate::browser::BrowserCredentials) without
+    /// Batter checks; prefer [`BrowserPolicy::with_mutation_checks`] when possible.
     ApplicationChecksMutations,
 }
 
 impl BrowserPolicy {
-    /// Apply private-response headers without checking browser mutation
-    /// signals, for the reason `waiver` states.
-    ///
-    /// With [`MutationCheckWaiver::NoAmbientCredentials`] the group's mutations
-    /// cannot read cookies through
-    /// [`BrowserCredentials`](crate::browser::BrowserCredentials); with
-    /// [`MutationCheckWaiver::ApplicationChecksMutations`] they can, and the
-    /// application owns their verification.
-    ///
-    /// Migration: the one-argument `without_mutation_checks(response)` now
-    /// takes the waiver as its second argument. Pass
-    /// `MutationCheckWaiver::NoAmbientCredentials` when the group's mutating
-    /// routes read no cookie; when they authenticate with a cookie, prefer
-    /// [`Self::with_mutation_checks`], and pass
-    /// `MutationCheckWaiver::ApplicationChecksMutations` only when the
-    /// application verifies those requests itself.
+    /// Apply `response` headers without browser mutation checks for the declared `waiver`.
+    /// `NoAmbientCredentials` blocks [`BrowserCredentials`](crate::browser::BrowserCredentials) on
+    /// unsafe methods; `ApplicationChecksMutations` allows them under application verification.
     pub fn without_mutation_checks(
         response: PrivateResponsePolicy,
         waiver: MutationCheckWaiver,
@@ -164,12 +105,8 @@ impl BrowserPolicy {
         }
     }
 
-    /// Apply private-response headers and check every unsafe-method request.
-    ///
-    /// `render` runs synchronously for a rejected request inside the group's
-    /// admission and private-response headers, and must not block the runtime.
-    /// A request that passes the checks may present cookies through
-    /// [`BrowserCredentials`](crate::browser::BrowserCredentials).
+    /// Apply `response` headers and check unsafe-method requests synchronously via `render`.
+    /// `render` must not block; passing requests expose `BrowserCredentials`.
     pub fn with_mutation_checks<F>(
         response: PrivateResponsePolicy,
         mutation: MutationPolicy,
@@ -190,10 +127,8 @@ impl BrowserPolicy {
     }
 }
 
-/// Request policy and optional browser policy for one guarded route group.
-///
-/// A [`RequestPolicy`] converts into a group policy without browser policy, so
-/// `HttpBoundary::new(request_policy)` keeps its meaning.
+/// Request and optional browser policy for one guarded route group.
+/// A [`RequestPolicy`] converts into a `GroupPolicy` with no browser policy.
 #[derive(Clone)]
 #[must_use = "pass the group policy to HttpBoundary::new or RouteGroup::new"]
 pub struct GroupPolicy {
@@ -277,15 +212,9 @@ fn is_safe(method: &Method) -> bool {
     )
 }
 
-/// Named guarded routes with their own [`GroupPolicy`].
-///
-/// Add a group with [`HttpBoundary::with_group`](crate::HttpBoundary::with_group).
-/// The routes passed to `assemble` form the group named `default`, which alone
-/// owns fallbacks. A named group must declare at least one route and no root or
-/// nested fallback; its unmatched paths reach the default group's fallback,
-/// and unsupported methods on its routes stay inside its own layers. Assembly
-/// rejects route groups whose routes can match the same request path, even
-/// with different methods.
+/// Named guarded route group with its own [`GroupPolicy`], added via
+/// [`HttpBoundary::with_group`](crate::HttpBoundary::with_group). Must declare at least one
+/// route and no fallback; assembly rejects routes that overlap another group on any path.
 ///
 /// ```
 /// use axum::{
@@ -334,9 +263,6 @@ fn is_safe(method: &Method) -> bool {
 /// # Ok(()) }
 /// ```
 ///
-/// A bare Axum router exposes no route inventory, so it cannot join a group
-/// without [`GuardedRouter::from_router`](crate::GuardedRouter::from_router):
-///
 /// ```compile_fail,E0308
 /// # use batter_axum::{RequestPolicy, RouteGroup};
 /// # fn invalid(policy: RequestPolicy) {
@@ -351,10 +277,8 @@ pub struct RouteGroup {
 }
 
 impl RouteGroup {
-    /// Name guarded routes and select the policy installed around them.
-    ///
-    /// Names are 1–96 ASCII alphanumeric, `.`, `_` or `-` bytes and identify
-    /// the group in sanitized assembly errors.
+    /// Create a named route group with `policy` around `routes`.
+    /// `name` must be 1–96 ASCII alphanumeric, `.`, `_`, or `-` bytes.
     pub fn new(name: &'static str, policy: impl Into<GroupPolicy>, routes: GuardedRouter) -> Self {
         Self {
             name,

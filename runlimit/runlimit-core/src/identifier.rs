@@ -26,10 +26,7 @@ fn validate(value: &str) -> Result<(), IdentifierError> {
     Ok(())
 }
 
-/// An invalid policy or scope identifier.
-///
-/// Identifiers are deliberately restricted to short ASCII tokens. This keeps
-/// storage keys portable and avoids visually confusable policy namespaces.
+/// Error returned when a policy or scope identifier violates the ASCII token rules.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum IdentifierError {
     /// The identifier was empty.
@@ -59,12 +56,8 @@ pub enum IdentifierError {
 macro_rules! identifier_type {
     ($name:ident, $description:literal) => {
         #[doc = $description]
-        ///
-        /// Values contain between 1 and 128 bytes and may use ASCII letters,
-        /// digits, `-`, `.`, `_`, `:`, and `/`. Identifiers are case-sensitive.
-        ///
-        /// With the `serde` feature, this type uses a Serde string and applies
-        /// the same validation when deserializing.
+        /// Validated identifier (1-128 ASCII bytes: letters, digits, `-`, `.`, `_`, `:`, `/`).
+        /// Case-sensitive; with `serde`, deserializes from a string with the same validation.
         #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub struct $name(Box<str>);
 
@@ -73,9 +66,7 @@ macro_rules! identifier_type {
             ///
             /// # Errors
             ///
-            /// Returns an error when the value is empty, longer than 128
-            /// bytes, or contains a character outside the documented token
-            /// alphabet.
+            /// Returns an error if empty, over 128 bytes, or containing disallowed characters.
             pub fn new(value: impl Into<String>) -> Result<Self, IdentifierError> {
                 let value = value.into();
                 validate(&value)?;

@@ -1,7 +1,5 @@
-//! Process panic-hook ownership, checked in source because the hook is
-//! process-global: no Batter library installs, takes or replaces it, and every
-//! checked-in executable root that consumes Batter installs the redacting hook
-//! as its first statement, except three named tooling roots.
+//! Source check verifying that only declared executable roots install the process panic hook,
+//! never Batter library crates.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 

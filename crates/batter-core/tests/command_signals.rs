@@ -1,6 +1,4 @@
-//! Real SIGTERM and SIGINT against finite commands, each case in a fresh child
-//! process launched through the shared fixture protocol. The parent sends a
-//! signal only after the child printed the marker that makes it meaningful.
+//! Integration tests for SIGTERM/SIGINT against finite commands in child processes.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 

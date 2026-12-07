@@ -1,10 +1,6 @@
 //! Storage-agnostic job execution and workflow-enqueue contracts.
-//!
-//! Handler results use [`JobCompletion`] for terminal success or bounded
-//! continuation and [`JobFailure`] for failures, including optional retry
-//! not-before lower bounds. Workflow builders carry result-step declarations,
-//! reusable active keys, execution-resource keys, and the explicit
-//! handler-continuation opt-in consumed by `runledger-postgres`.
+//! Handlers return [`JobCompletion`] or [`JobFailure`]; workflow builders declare result
+//! steps, active keys, resource keys, and continuation opt-in for `runledger-postgres`.
 
 mod dead_letter;
 mod execution;

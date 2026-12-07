@@ -73,11 +73,8 @@ pub trait JobExecutionHandler: Send + Sync {
     }
 }
 
-/// Binds an execution-services handler to existing registries and catalogs.
-///
-/// Custom runtimes must call `JobHandler::execute_with_services`. Calling the
-/// legacy `execute` directly returns `job.execution_services_required`; it
-/// cannot fabricate a deadline or a live lease for the adapted handler.
+/// Binds an execution-services handler to registries and catalogs. Runtimes must call
+/// `execute_with_services`; legacy `execute` returns `job.execution_services_required`.
 pub struct ExecutionHandlerAdapter<H>(H);
 
 #[async_trait]

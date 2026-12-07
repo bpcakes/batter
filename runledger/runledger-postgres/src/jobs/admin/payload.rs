@@ -38,11 +38,8 @@ struct JobPayloadUuidArrayFieldUpdateCandidate {
     enqueue_request: Option<Value>,
 }
 
-/// Updates one UUID-array payload field on a direct, unclaimed pending job.
-///
-/// Returns a classified rejection when the row is already claimed or terminal,
-/// belongs to a workflow step, or has an idempotency request snapshot that this
-/// API cannot keep consistent.
+/// Updates one UUID-array payload field on an unclaimed pending direct job.
+/// Rejects claimed, terminal, workflow-step, or idempotency-keyed snapshot rows.
 pub async fn update_job_payload_uuid_array_field(
     pool: &DbPool,
     organization_id: Uuid,

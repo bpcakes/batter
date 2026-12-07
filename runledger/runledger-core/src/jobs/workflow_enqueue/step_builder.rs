@@ -9,24 +9,9 @@ use super::types::{
     WorkflowStepEnqueue, WorkflowStepExecution, WorkflowStepExecutionKind,
 };
 
-/// Builder for [`WorkflowStepEnqueue`].
+/// Builder for [`WorkflowStepEnqueue`] configuring per-step execution options and
+/// DAG edges via [`Self::depends_on_success`] and [`Self::depends_on_terminal`].
 ///
-/// Use this builder to configure optional per-step execution settings and
-/// dependencies. Use [`Self::depends_on_success`] and
-/// [`Self::depends_on_terminal`] to model workflow DAG edges instead of
-/// manually polling jobs or enqueueing child jobs from handlers.
-///
-/// Defaults:
-/// - `organization_id`: `None`
-/// - `priority`: `None`
-/// - `max_attempts`: `None`
-/// - `timeout_seconds`: `None`
-/// - `stage`: `Some(JobStage::Queued)`
-/// - `allow_handler_continuation`: `false`
-/// - `execution_resource_key`: `None`
-/// - `dependencies`: empty
-///
-/// # Examples
 /// ```rust
 /// use runledger_core::jobs::{JobStage, JobType, StepKey, WorkflowStepEnqueueBuilder};
 ///
@@ -59,11 +44,8 @@ pub struct WorkflowStepEnqueueBuilder<'a> {
 }
 
 impl<'a> WorkflowStepEnqueueBuilder<'a> {
-    /// Creates a new step builder with required fields and default options.
+    /// Creates a step builder with default options (`stage` defaults to `Some(JobStage::Queued)`).
     ///
-    /// The default stage is `Some(JobStage::Queued)`.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobStage, JobType, StepKey, WorkflowStepEnqueueBuilder};
     ///
@@ -141,14 +123,8 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Requires exclusive ownership of one durable resource while this step's
-    /// job is leased.
-    ///
-    /// Keys must be non-blank and at most 512 bytes. Resource scope is global
-    /// across workflow and organization boundaries, so callers should
-    /// namespace keys when independent tenants must not contend. External
-    /// steps cannot own execution resources and are rejected at
-    /// [`Self::try_build`].
+    /// Requires exclusive ownership of a global `resource_key` (non-blank, max 512 bytes) while
+    /// leased. External steps cannot own resources and fail in [`Self::try_build`].
     #[must_use]
     pub fn execution_resource(mut self, resource_key: &'a str) -> Self {
         self.execution_resource_key = Some(resource_key);
@@ -197,12 +173,8 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Sets max retry attempts override for this step.
+    /// Sets the max retry attempts override (must be `> 0`, validated in [`Self::try_build`]).
     ///
-    /// The value must be positive (`> 0`); this is enforced when [`Self::try_build`]
-    /// is called.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobType, StepKey, WorkflowStepEnqueueBuilder};
     ///
@@ -226,12 +198,8 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Sets timeout override (in seconds) for this step.
+    /// Sets the step timeout in seconds (must be `> 0`, validated in [`Self::try_build`]).
     ///
-    /// The value must be positive (`> 0`); this is enforced when [`Self::try_build`]
-    /// is called.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobType, StepKey, WorkflowStepEnqueueBuilder};
     ///
@@ -281,12 +249,8 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Explicitly allows this job-backed step to return
-    /// [`JobCompletion::continue_after`](crate::jobs::JobCompletion::continue_after).
-    ///
-    /// Continuation is disabled by default so a handler cannot accidentally
-    /// keep a workflow active indefinitely. The opt-in is persisted with the
-    /// step; external steps cannot enable it.
+    /// Allows this job-backed step to return `JobCompletion::continue_after`.
+    /// Disabled by default and forbidden for external steps.
     #[must_use]
     pub fn allow_handler_continuation(mut self) -> Self {
         self.allow_handler_continuation = true;
@@ -314,11 +278,8 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Adds dependencies released when prerequisite steps reach a terminal state.
+    /// Appends dependencies released when `prerequisite_step_keys` reach any terminal state.
     ///
-    /// Appends to any existing dependencies in call order.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{StepKey, JobType, WorkflowDependencyReleaseMode, WorkflowStepEnqueueBuilder};
     ///
@@ -341,11 +302,8 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         )
     }
 
-    /// Adds dependencies released only when prerequisite steps succeed.
+    /// Appends dependencies released only when `prerequisite_step_keys` succeed.
     ///
-    /// Appends to any existing dependencies in call order.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{StepKey, JobType, WorkflowDependencyReleaseMode, WorkflowStepEnqueueBuilder};
     ///
@@ -386,13 +344,9 @@ impl<'a> WorkflowStepEnqueueBuilder<'a> {
         self
     }
 
-    /// Finalizes the builder and returns a validated [`WorkflowStepEnqueue`].
+    /// Validates the step and returns a [`WorkflowStepEnqueue`].
+    /// Returns [`WorkflowBuildError`] on empty fields or invalid/duplicate/self dependencies.
     ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] if required fields are empty or
-    /// dependencies are invalid (blank, duplicate, or self-referential).
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{JobType, StepKey, WorkflowStepEnqueueBuilder};
     ///

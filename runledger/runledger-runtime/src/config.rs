@@ -42,10 +42,8 @@ impl IntentPromoterConfig {
         }
     }
 
-    /// Reads intent-specific settings from the environment.
-    ///
-    /// `JOBS_INTENT_PROMOTER_POLL_INTERVAL_MS` defaults to 500 milliseconds and
-    /// `JOBS_INTENT_PROMOTER_BATCH_SIZE` defaults to 16.
+    /// Reads `JOBS_INTENT_PROMOTER_POLL_INTERVAL_MS` (default `500` ms) and
+    /// `JOBS_INTENT_PROMOTER_BATCH_SIZE` (default `16`) from the environment.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_lookup(|name| std::env::var(name).ok())
@@ -70,13 +68,8 @@ impl IntentPromoterConfig {
         }
     }
 
-    /// Reads intent-specific settings from the environment, inheriting worker
-    /// settings for variables that are absent or invalid.
-    ///
-    /// This is the environment-composition policy used by
-    /// [`crate::Supervisor::builder_from_env`]. It preserves the default
-    /// coupling between worker claiming and intent promotion while allowing
-    /// either promoter control to be overridden independently.
+    /// Reads intent-promoter settings from the environment, falling back to `config` for absent or
+    /// invalid variables (used by [`crate::Supervisor::builder_from_env`]).
     #[must_use]
     pub fn from_env_with_jobs_config_defaults(config: &JobsConfig) -> Self {
         Self::from_lookup_with_jobs_config_defaults(config, |name| std::env::var(name).ok())

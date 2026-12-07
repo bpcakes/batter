@@ -11,19 +11,9 @@ use axum::{
 };
 use tower::ServiceExt;
 
-/// An in-process request transport over a caller-composed [`Router`].
-///
-/// This is the low-level counterpart of the protected
-/// [`InProcessClient`](crate::InProcessClient), for a composition that
-/// [`HttpBoundary`](crate::HttpBoundary) cannot express, such as
-/// `batter-runlimit`'s authenticated quota assembly. It is not equivalent to
-/// that client. It establishes nothing about the router it dispatches:
-/// correlation, the single observer, admission, probe placement, route-group
-/// policy and authentication are present only if the caller composed them into
-/// the router, in the order the helpers of this module document. Prefer
-/// [`AssembledHttp::in_process`](crate::AssembledHttp::in_process), whose
-/// client proves that composition. A `RouterClient` cannot become an
-/// `InProcessClient`:
+/// In-process transport over a caller-composed [`Router`], prepared once and polled in the
+/// caller's task. Unlike [`InProcessClient`](crate::InProcessClient), it proves no router layers;
+/// [`request`](Self::request) rejects non-arrival requests with [`InProcessRefusal`].
 ///
 /// ```compile_fail,E0277
 /// fn cannot_claim_the_protected_client(
@@ -32,27 +22,6 @@ use tower::ServiceExt;
 ///     client.into()
 /// }
 /// ```
-///
-/// What it owns is the transport's entry contract, which
-/// [`InProcessClient::request`](crate::InProcessClient::request) delegates to:
-///
-/// - The router is prepared once, at construction, with the
-///   `Router::with_state(())` preparation that pinned Axum 0.8.9 performs
-///   inside its make-service conversions, so a layer wrapping a lazily built
-///   endpoint is constructed here and never again per request.
-/// - [`request`](Self::request) accepts only an arrival-shaped request. It
-///   refuses one whose extensions carry an Axum routing record or one of
-///   Batter's own private request records before the router is polled, with
-///   the sanitized internal failure carrying [`InProcessRefusal`].
-/// - That marker is removed from every dispatched response, so a response
-///   carries it only when the same call refused the request.
-/// - Nothing is spawned: the request is polled, and its future destroyed,
-///   inside the caller's task.
-///
-/// Like the protected client, it is a request transport, not a server, and
-/// establishes no accepted connection, listener, TLS handshake, peer, body
-/// streaming or stopped detached descendant. It keeps its router private, is
-/// not a Tower service and cannot be served:
 ///
 /// ```compile_fail,E0277
 /// async fn cannot_serve(
@@ -76,9 +45,6 @@ use tower::ServiceExt;
 ///     let _ = client.prepared;
 /// }
 /// ```
-///
-/// Each conversion and accessor that could hand the router back has its own
-/// control:
 ///
 /// ```compile_fail,E0599
 /// fn cannot_take_the_router(client: batter_axum::low_level::RouterClient) {
@@ -109,9 +75,6 @@ use tower::ServiceExt;
 ///     dereferences_to_a_router::<batter_axum::low_level::RouterClient>();
 /// }
 /// ```
-///
-/// A bare router has none of the boundary's layers, yet a routing record,
-/// here inserted by hand, is still refused before it runs:
 ///
 /// ```
 /// use axum::{
@@ -148,68 +111,17 @@ pub struct RouterClient {
 }
 
 impl RouterClient {
-    /// Prepare `router` once, exactly as a served router is prepared.
-    ///
-    /// Pinned Axum 0.8.9 `Router::into_make_service` and
-    /// `Router::into_make_service_with_connect_info` both call
-    /// `Router::with_state(())` so that endpoints become routes eagerly instead
-    /// of once per request. This uses the same preparation and then clones the
-    /// prepared router per request. Recheck it whenever the Axum pin changes.
+    /// Prepare `router` once at construction (matching Axum `into_make_service` via
+    /// `Router::with_state(())`) and clone the prepared router per request.
     pub fn new(router: Router) -> Self {
         Self {
             prepared: router.with_state(()),
         }
     }
 
-    /// Dispatch one arrival-shaped request through the router and return its
-    /// response.
-    ///
-    /// This is the entry contract of
-    /// [`InProcessClient::request`](crate::InProcessClient::request), which
-    /// documents the detected records, the refusal and the migration.
-    /// In short: a request whose extensions carry the path-parameter record
-    /// that [`RawPathParams`] reads (any result except its missing-parameters
-    /// rejection), [`MatchedPath`], [`NestedPath`] or [`OriginalUri`] is
-    /// refused whole before the router, any layer or any application code is
-    /// polled, and nothing is stripped. The refusal is
-    /// [`render_infrastructure_failure`] for [`HttpFailure::Internal`] with no
-    /// correlation identifier, carrying [`InProcessRefusal`], plus one ERROR
-    /// event with a fixed message and no request-derived field on the caller's
-    /// dispatch. Application extensions, such as a chosen
-    /// [`ConnectInfo`](axum::extract::ConnectInfo), are accepted and reach the
-    /// router untouched. The marker is removed from every dispatched response.
-    ///
-    /// A request is refused the same way when its extensions carry one of
-    /// the private request records that only this crate's layers write,
-    /// which [`InProcessClient::request`](crate::InProcessClient::request)
-    /// lists. None of those types can be named or built outside this crate,
-    /// so one is present only in a request a Batter layer already processed,
-    /// or in a map copied from one. That covers a map with no Axum record
-    /// left, for example the map of a dispatch no pattern matched, such as
-    /// `OPTIONS *`, after the caller removed its `OriginalUri`, or one
-    /// captured behind [`operational_http`](super::operational_http) or
-    /// [`operational_http_with_quota`](super::operational_http_with_quota)
-    /// around a service that is not a `Router`. It also covers a live request that a service behind
-    /// one of those wrappers hands to this client whole, although no router
-    /// ran.
-    ///
-    /// A map captured behind [`request_admission`](super::request_admission)
-    /// alone carries none: outside `operational_http` that layer inserts only
-    /// its public `OperationContext` and
-    /// [`RequestInterruptionResponder`](crate::RequestInterruptionResponder),
-    /// which are accepted like any application extension. The protected
-    /// boundary's admission gives its admitted routes fresh values, but
-    /// renderers still receive the arriving metadata: its rendered probes
-    /// and metadata-only fallback renderer, which run outside admission, and
-    /// admission's own failure and interruption renderers receive the
-    /// earlier request's context and responder (the interruption case is
-    /// read from the code, not tested). A caller-composed router
-    /// that does not admit the request again hands that context to its
-    /// handlers. The context is cancelled once the earlier request has
-    /// finished.
-    ///
-    /// The refusal precedes everything inside the router, including
-    /// authentication or a quota check it composes.
+    /// Dispatch one arrival-shaped request through the router and return its response.
+    /// Refuses requests carrying Axum routing extensions or private Batter records before
+    /// polling the router via [`render_infrastructure_failure`] with [`InProcessRefusal`].
     pub async fn request(&self, request: Request<Body>) -> Response {
         let (mut parts, body) = request.into_parts();
         if carries_routing_record(&mut parts).await

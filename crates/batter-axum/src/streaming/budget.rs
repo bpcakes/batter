@@ -2,22 +2,8 @@ use batter_core::ConfigurationError;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Validated bounds for one owned response body.
-///
-/// `total` bounds the whole body from the moment the handler hands it over.
-/// `idle` bounds each wait for the body's next frame, from the poll that first
-/// asks for it, so a source that stops producing, or spends that long inside
-/// one poll, is ended long before a generous total. Both are required: a body
-/// that outlives its handler has no other bound.
-///
-/// A stream meant to run indefinitely still needs a total: choose the longest
-/// connection the service accepts, at most one year. Reaching it ends the
-/// body with an error at its next poll and is logged at WARN. What a peer
-/// then sees is the transport's to decide; the cases exercised are listed at
-/// [`AdmittedRequest::into_streaming_response`](crate::AdmittedRequest::into_streaming_response).
-/// A stream whose peer should instead see a clean end finishes by itself
-/// shortly before, for example when [`BodyScope::context`](crate::BodyScope::context)'s `remaining()`
-/// runs low.
+/// Validated `total` and `idle` bounds for one owned streaming response body. Reaching either
+/// bound ends the body with an error on its next poll.
 ///
 /// ```
 /// use batter_axum::BodyBudget;
@@ -39,9 +25,8 @@ pub struct BodyBudget {
 }
 
 impl BodyBudget {
-    /// Validate a positive total of at most one year (365 days) that Tokio can
-    /// represent as a deadline, and a positive idle bound shorter than it.
-    /// A longer total is rejected as [`ConfigurationError::TooLarge`].
+    /// Validate positive `total` (at most 365 days, representable as a Tokio deadline) and `idle`
+    /// shorter than `total`; rejects larger totals with [`ConfigurationError::TooLarge`].
     pub fn new(total: Duration, idle: Duration) -> Result<Self, ConfigurationError> {
         const TOTAL: &str = "HTTP body total budget";
         const IDLE: &str = "HTTP body idle budget";

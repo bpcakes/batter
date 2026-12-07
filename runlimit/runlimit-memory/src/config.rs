@@ -5,11 +5,7 @@ const DEFAULT_MAX_EXPIRED_REMOVALS: usize = 8;
 const DEFAULT_MAX_BATCH_SIZE: usize = 32;
 
 /// Configuration for a hard-bounded [`MemoryStore`](crate::MemoryStore).
-///
-/// With the `serde` feature, this is an object containing `max_keys`,
-/// `shard_count`, `max_expired_removals_per_check`, and `max_batch_size`.
-/// Only `max_keys` is required when deserializing; omitted bounds use the same
-/// defaults as the constructors.
+/// With `serde`, only `max_keys` is required; omitted fields use constructor defaults.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemoryStoreConfig {
     max_keys: usize,
@@ -19,13 +15,7 @@ pub struct MemoryStoreConfig {
 }
 
 impl MemoryStoreConfig {
-    /// Creates a configuration with a global hard maximum of `max_keys` stored
-    /// counters.
-    ///
-    /// The store uses one shard by default so the entire configured capacity is
-    /// available regardless of key distribution. Increasing the shard count
-    /// trades some capacity utilization under uneven key distribution for
-    /// greater lock concurrency.
+    /// Creates a single-shard configuration with a hard maximum of `max_keys` stored counters.
     ///
     /// # Errors
     ///
@@ -43,17 +33,11 @@ impl MemoryStoreConfig {
         })
     }
 
-    /// Sets the number of independently locked shards.
-    ///
-    /// The global key capacity is divided into fixed per-shard capacities. A
-    /// full shard denies a new key even when another shard has unused capacity.
-    /// An atomic batch that targets more distinct keys at a shard than its
-    /// fixed capacity is rejected as structurally unsatisfiable.
+    /// Sets the number of independently locked shards, dividing `max_keys` across fixed shards.
     ///
     /// # Errors
     ///
-    /// Returns an error when the shard count is zero or greater than the
-    /// configured global key capacity.
+    /// Returns an error when `shard_count` is zero or exceeds `max_keys`.
     pub fn with_shard_count(mut self, shard_count: usize) -> Result<Self, MemoryStoreConfigError> {
         if shard_count == 0 {
             return Err(MemoryStoreConfigError::ZeroShardCount);
@@ -68,11 +52,7 @@ impl MemoryStoreConfig {
         Ok(self)
     }
 
-    /// Sets the maximum expired entries removed from a shard per check that
-    /// targets it.
-    ///
-    /// An atomic batch receives this cleanup allowance for each check in the
-    /// batch, applied to that check's shard.
+    /// Sets the maximum expired entries removed from a shard per check (per check in a batch).
     ///
     /// # Errors
     ///
@@ -88,11 +68,11 @@ impl MemoryStoreConfig {
         Ok(self)
     }
 
-    /// Sets the largest atomic batch accepted by the store.
+    /// Sets the largest atomic batch accepted; returns an error when `maximum` is zero.
     ///
     /// # Errors
     ///
-    /// Returns an error when `maximum` is zero.
+    /// Returns an error if `maximum` is zero.
     pub fn with_max_batch_size(mut self, maximum: usize) -> Result<Self, MemoryStoreConfigError> {
         if maximum == 0 {
             return Err(MemoryStoreConfigError::ZeroBatchSize);

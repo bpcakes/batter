@@ -1,18 +1,6 @@
-//! Framework-neutral contracts shared by Runlimit storage backends.
-//!
-//! This crate defines anchored fixed-window and GCRA policies, opaque subject
-//! keys, checks, and backend-independent decisions. It deliberately contains
-//! no async runtime, transport framework, or persistence integration.
-//!
-//! Applications own subject normalization and policy selection. Raw subjects
-//! should be converted to policy-bound [`PolicySubject`] values with
-//! [`KeyHasher`] before they cross into a storage backend.
-//! Async application adapters can use [`Limiter`] for generic dispatch across
-//! storage backends without requiring boxed futures.
-//!
-//! The optional `serde` feature provides validated policy and response-metadata
-//! wire types. Opaque [`SubjectKey`], [`CounterKey`], and
-//! [`PolicyFingerprint`] values intentionally remain non-serializable.
+//! Framework-neutral rate-limiting contracts: anchored fixed-window and GCRA policies,
+//! opaque keys, checks, decisions, and the [`Limiter`] trait without runtime or storage
+//! coupling. Opaque keys and fingerprints deliberately omit Serde serialization.
 
 pub mod attempts;
 mod batch;

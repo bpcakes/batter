@@ -333,10 +333,8 @@ pub struct WorkflowStepDependencySpec<'a> {
 }
 
 impl WorkflowStepDependencySpec<'_> {
-    /// The release mode used when evaluating or persisting this dependency.
-    ///
-    /// An omitted mode retains the historical `ON_TERMINAL` behavior while
-    /// [`Self::release_mode`] remains unchanged for canonical input handling.
+    /// Returns the effective release mode for evaluation and persistence, defaulting to
+    /// `ON_TERMINAL` when [`Self::release_mode`] is omitted.
     #[must_use]
     pub const fn effective_release_mode(&self) -> WorkflowDependencyReleaseMode {
         match self.release_mode {

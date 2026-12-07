@@ -4,22 +4,14 @@ use axum::{Router, serve::Listener};
 use batter_core::{RegistrationError, registration::RegistrationTarget};
 use std::fmt;
 
-/// A router with the boundary applied, sealed against recovering that router.
-///
-/// Assembly has exactly two outcomes: registration for protected serving, or
-/// consumption into an opaque [`InProcessClient`]. No layer or route can be
-/// added outside the observer, because the router cannot be recovered at all.
-/// A bare [`Router`] cannot be passed where this is expected:
+/// A router sealed with the HTTP boundary so no route or layer can be added outside it.
+/// Must be registered for serving or consumed into an [`InProcessClient`].
 ///
 /// ```compile_fail,E0308
 /// fn serve(assembled: batter_axum::AssembledHttp) -> axum::Router {
 ///     assembled
 /// }
 /// ```
-///
-/// That control only rejects an identity return, so each conversion and
-/// accessor trait that could reintroduce the router has its own control, and so
-/// does reading the field directly:
 ///
 /// ```compile_fail,E0277
 /// fn converts_into_a_router<T: Into<axum::Router>>() {}
@@ -51,18 +43,11 @@ use std::fmt;
 /// }
 /// ```
 ///
-/// Each of the following is a separate control, so one returning escape cannot
-/// hide behind another that is still absent. The pre-cutover `into_router`
-/// escape is gone:
-///
 /// ```compile_fail,E0599
 /// fn cannot_take_the_router(assembled: batter_axum::AssembledHttp) {
 ///     let _ = assembled.into_router();
 /// }
 /// ```
-///
-/// A route cannot be appended to the assembly either, which the control above
-/// would not establish on its own:
 ///
 /// ```compile_fail,E0599
 /// use axum::routing::get;
@@ -71,8 +56,6 @@ use std::fmt;
 ///     let _ = assembled.route("/late", get(|| async { "outside the boundary" }));
 /// }
 /// ```
-///
-/// Neither can a second observer, or any other layer, be wrapped around it:
 ///
 /// ```compile_fail,E0599
 /// fn cannot_wrap_the_assembly(assembled: batter_axum::AssembledHttp) {
@@ -84,8 +67,6 @@ use std::fmt;
 /// }
 /// ```
 ///
-/// It cannot be handed to `axum::serve`:
-///
 /// ```compile_fail,E0277
 /// async fn cannot_serve_directly(
 ///     listener: tokio::net::TcpListener,
@@ -94,9 +75,6 @@ use std::fmt;
 ///     axum::serve(listener, assembled).await.unwrap();
 /// }
 /// ```
-///
-/// And it is not a request service of its own, which the `axum::serve` control
-/// does not establish because that path needs the make-service conversion:
 ///
 /// ```compile_fail,E0277
 /// fn requires_a_request_service<S: tower::Service<axum::extract::Request>>() {}
@@ -111,15 +89,8 @@ pub struct AssembledHttp {
 }
 
 impl AssembledHttp {
-    /// Register the assembled server through constrained registration authority.
-    ///
-    /// `listener` is any bound [`axum::serve::Listener`]: a
-    /// [`tokio::net::TcpListener`], a Unix listener, or an application-owned
-    /// listener that completes its own TLS handshakes. Certificates, protocol
-    /// versions and handshake policy stay with that listener; the boundary,
-    /// listener transfer, startup acknowledgement, graceful drain and
-    /// conservative cleanup after wrapper abortion are unchanged.
-    /// See [`crate::low_level::register_http_in`] for the serving contract.
+    /// Registers the assembled server using `listener` (any [`axum::serve::Listener`], including
+    /// TCP, Unix, or custom TLS listeners); see [`crate::low_level::register_http_in`].
     ///
     /// ```no_run
     /// use axum::serve::Listener;
@@ -147,14 +118,8 @@ impl AssembledHttp {
         serving::register_http_in(target, name, listener, self.router)
     }
 
-    /// Register with the listener's own direct peer available to handlers.
-    ///
-    /// A [`tokio::net::TcpListener`] and a TLS listener over TCP both supply
-    /// [`ConnectInfo<SocketAddr>`](axum::extract::ConnectInfo) holding the
-    /// accepted socket's address and port; another listener supplies its own
-    /// address type. Forwarded headers are never interpreted.
-    /// See [`crate::low_level::register_http_with_connect_info_in`] for the contract and
-    /// for a worked generic-listener signature.
+    /// Registers the server exposing the listener's direct peer address (ignoring forwarded
+    /// headers); see [`crate::low_level::register_http_with_connect_info_in`].
     pub fn register_with_connect_info_in<T: RegistrationTarget + ?Sized>(
         self,
         target: &mut T,
@@ -164,18 +129,8 @@ impl AssembledHttp {
         serving::register_http_with_connect_info_in(target, name, listener, self.router)
     }
 
-    /// Consume the assembly into an opaque in-process request client.
-    ///
-    /// The client dispatches requests through this exact boundary without a
-    /// listener, connection or peer. It keeps the router private, so this is
-    /// not a way to recover one: see [`InProcessClient`] for what it refuses.
-    /// An in-process response proves response construction, never serving
-    /// compatibility; keep real socket tests for that.
-    ///
-    /// Migration: replaces the removed `into_router`. A test that called
-    /// `assemble(..).await?.into_router()` and dispatched with Tower's `oneshot`
-    /// calls `in_process()` and [`InProcessClient::request`] instead; a serving
-    /// composition registers the assembly directly with [`Self::register_in`].
+    /// Consumes the assembly into an opaque [`InProcessClient`] that dispatches requests through
+    /// the boundary without a socket; proves response construction, not serving compatibility.
     ///
     /// ```
     /// use axum::{body::Body, extract::Request, http::StatusCode, routing::get};

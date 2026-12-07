@@ -1,7 +1,5 @@
 statements! {
-    /// Sets the transaction's statement and lock timeouts, checks the
-    /// limiter's schema and, when it passes, pins the transaction's
-    /// `search_path` to it.
+    /// Sets transaction timeouts, validates the limiter schema, and pins `search_path` to it.
     OPEN_TRANSACTION_SQL = r"
 WITH checked (schema_missing, has_usage, public_can_create) AS MATERIALIZED (
     SELECT

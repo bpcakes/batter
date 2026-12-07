@@ -12,18 +12,9 @@ use axum::{
 use std::convert::Infallible;
 use tower::{Layer, Service};
 
-/// Guarded application routes whose identities remain visible to [`HttpBoundary`].
-///
-/// This is the canonical application-router builder. It mirrors the Axum
-/// operations that preserve route identity while retaining every declared path
-/// separately from the native router. That retained inventory lets boundary
-/// assembly reject probe collisions and overlapping route groups without
-/// executing application services. It also records whether a root or nested
-/// fallback was declared, because only the default route group may own one.
-/// Arbitrary [`Router::nest_service`] input is deliberately absent because an
-/// opaque service exposes no route inventory; use [`Self::nest`] with another
-/// `GuardedRouter` instead. A router built by another router builder joins
-/// through [`Self::from_router`] with a declared [`RouteInventory`].
+/// Application router builder that retains route identities for `HttpBoundary` collision
+/// and overlap checks. Arbitrary `nest_service` is omitted; nest another `GuardedRouter` via
+/// [`Self::nest`] or wrap an external router with [`Self::from_router`].
 ///
 /// ```
 /// use axum::{http::StatusCode, routing::get};
@@ -37,16 +28,12 @@ use tower::{Layer, Service};
 /// # let _ = guarded;
 /// ```
 ///
-/// Opaque nested services cannot enter the protected path:
-///
 /// ```compile_fail,E0599
 /// use axum::Router;
 /// use batter_axum::GuardedRouter;
 ///
 /// let guarded = GuardedRouter::new().nest_service("/api", Router::new());
 /// ```
-///
-/// [`HttpBoundary`]: super::HttpBoundary
 #[must_use = "pass the guarded routes to HttpBoundary::assemble"]
 pub struct GuardedRouter<S = ()> {
     pub(super) router: Router<S>,
@@ -69,34 +56,9 @@ where
         }
     }
 
-    /// Admit a router built by another router builder, serving only its
-    /// declared routes.
-    ///
-    /// A router converted from another builder, for example an OpenAPI router
-    /// through `Router::from`, exposes no route inventory, so the application
-    /// declares the patterns it serves. Awaited assembly routes a path of each
-    /// declared pattern through a library-owned inspection copy of the router,
-    /// whose every route and fallback only reports what matched, and returns
-    /// [`BoundaryAssemblyError::RouteInventoryMismatch`] unless that path
-    /// reaches the route registered with exactly that pattern. The same copy
-    /// rejects any route of the router, declared or not, that matches a probe
-    /// path. No application handler, fallback or middleware service is called
-    /// or polled; preparing the copy does run, once, the constructors of
-    /// application layers that Axum applies lazily to handlers, even when
-    /// assembly is then rejected.
-    ///
-    /// When serving, a request reaches the admitted router only if the router
-    /// would route it to a declared pattern; every other request is routed as
-    /// though the router were absent. An undeclared route or the router's own
-    /// fallback therefore never serves a request, and group overlap is decided
-    /// from the declared patterns: they must not share a request path with a
-    /// probe, another group or another route set of their own group. The
-    /// router then runs inside its group's policy like any guarded route, with
-    /// native routing, path parameters and `MatchedPath`. Assembly prepares it
-    /// once, as Axum prepares a router it serves, so its layers are built once
-    /// and shared by all of its requests. [`Self::nest`], [`Self::merge`],
-    /// [`Self::layer`], [`Self::route_layer`] and [`Self::with_state`] carry the
-    /// admitted router and its inventory along.
+    /// Wrap an externally built router so `HttpBoundary` serves only its `inventory` routes.
+    /// Assembly inspects routes without calling handlers (Axum layer constructors still run
+    /// once) and returns `BoundaryAssemblyError::RouteInventoryMismatch` on conflicts.
     ///
     /// ```
     /// use axum::{Router, extract::Path, routing::get};
@@ -127,8 +89,6 @@ where
     /// # let _ = assembled.in_process();
     /// # Ok(()) }
     /// ```
-    ///
-    /// [`BoundaryAssemblyError::RouteInventoryMismatch`]: super::BoundaryAssemblyError::RouteInventoryMismatch
     pub fn from_router(router: Router<S>, inventory: RouteInventory) -> Self {
         Self {
             declared: vec![DeclaredRouter::new(router, inventory)],
@@ -191,10 +151,8 @@ where
         self
     }
 
-    /// Set the guarded fallback without treating it as an explicit route identity.
-    ///
-    /// Only the default route group, passed to [`HttpBoundary::assemble`](super::HttpBoundary::assemble), can
-    /// contain a root or nested fallback.
+    /// Set the guarded fallback without recording an explicit route identity; only the default
+    /// group passed to [`HttpBoundary::assemble`](super::HttpBoundary::assemble) may own one.
     pub fn fallback<H, T>(mut self, handler: H) -> Self
     where
         H: Handler<T, S>,

@@ -14,14 +14,8 @@ pub enum FailureClass {
     Other,
 }
 
-/// Original SQLx cause with fixed default diagnostics.
-///
-/// Debug and Display omit native contents, including SQL, credentials and server
-/// messages. `source`, [`Self::native`] and [`Self::into_native`] deliberately
-/// expose the original error for trusted inspection. Error-chain reporters and
-/// SQLx's own tracing are application-owned and can disclose those contents.
-/// Operation interruption remains a separate `OperationError::Interrupted`;
-/// neither this wrapper nor its classification authorizes automatic retries.
+/// Redacted wrapper around `sqlx::Error` whose `Debug`/`Display` omit SQL, credentials, and
+/// server messages; [`Self::native`] and `source` retain the cause without authorizing retry.
 pub struct SqlxFailure(sqlx::Error);
 
 impl SqlxFailure {

@@ -5,13 +5,8 @@ use std::{future::Future, pin::Pin};
 pub(super) type FinalFuture<'a, E> =
     Pin<Box<dyn Future<Output = Result<JobCompletion, E>> + Send + 'a>>;
 
-/// A successful work value returned after its shortened deadline, with no
-/// cancellation, polling panic or destruction panic. Only the adapter issues it.
-/// The original invocation deadline still bounds settlement.
-///
-/// This is authority to attempt application settlement, not evidence that any
-/// remote effect or database commit succeeded. Consume it with [`Self::settle`]
-/// to propose a callback, or [`Self::decline`] to retain strict phase behavior.
+/// Authority to settle a late, unpanicked work value within the invocation deadline.
+/// Consume with [`Self::settle`] to propose settlement or [`Self::decline`] to finalize.
 ///
 /// ```compile_fail,E0451
 /// fn forge(execution: runledger_core::jobs::JobExecution<'_>,
@@ -37,9 +32,8 @@ impl<'a, T> LateJobFinalization<'a, T> {
     pub fn value(&self) -> &T {
         self.value
     }
-    /// Propose settlement using this value and invocation. The adapter drives
-    /// the returned future directly and checks both return and destruction.
-    /// A successful return alone cannot publish a recovered completion.
+    /// Propose a settlement callback for the late value; the adapter drives the future and
+    /// checks both return and destruction before publishing completion.
     pub fn settle<E, F, Fut>(self, callback: F) -> LateJobSettlement<'a, E>
     where
         F: FnOnce(Self) -> Fut,
@@ -53,14 +47,13 @@ impl<'a, T> LateJobFinalization<'a, T> {
     }
 }
 
-/// An opaque settlement proposal consumed only by [`super::PhasedJob`].
-/// Constructed through [`LateJobFinalization`]; it is neither a completion
-/// proof nor an independently runnable future. No invocation may execute it
-/// outside the adapter's finalization phase.
+/// Opaque settlement proposal built via [`LateJobFinalization`] and consumed by
+/// [`super::PhasedJob`]; cannot be run outside the adapter's finalization phase.
 ///
 /// ```compile_fail,E0423
 /// let forged = batter_runledger::LateJobSettlement::<()>(None);
 /// ```
+///
 /// ```compile_fail,E0277
 /// async fn bypass(proposal: batter_runledger::LateJobSettlement<'_, ()>) {
 ///     proposal.await;

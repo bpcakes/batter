@@ -20,13 +20,8 @@ use super::types::{
     JobEnqueue, JobEnqueueDisposition, JobEnqueueOutcome, JobQueueRecord, JobScope,
 };
 
-/// An idempotent request to execute a successful direct job again as a fresh
-/// logical job.
-///
-/// This operation does not mutate the source row. Replay creates a new job ID
-/// and copies only the source payload and effective execution settings;
-/// progress, checkpoint, output, terminal timestamps, workflow ownership, and
-/// the original idempotency key are never copied.
+/// Idempotent request to replay a succeeded direct job as a new logical job ID.
+/// Copies only payload and settings; never mutates the source row or copies prior state.
 #[derive(Debug, Clone)]
 pub struct CompareAndReplaySucceededJob<'a> {
     pub scope: JobScope,
@@ -261,12 +256,8 @@ async fn lock_replay_source_tx(
     }
 }
 
-/// Creates a fresh direct job from an exactly scoped successful source.
-///
-/// The caller transaction must use `READ COMMITTED`. This function neither
-/// commits nor rolls back. Idempotent retries with the same source run,
-/// `replay_request_key`, and reason return the existing replay job. Reusing a
-/// replay key with a different reason returns
+/// Replays a scoped succeeded job into a new direct job within a `READ COMMITTED` transaction.
+/// Same-reason retries return the existing replay; a new reason returns
 /// `job.replay_idempotency_conflict`.
 pub async fn compare_and_replay_succeeded_job_tx(
     tx: &mut DbTx<'_>,
@@ -355,11 +346,8 @@ async fn compare_and_replay_succeeded_job_read_committed_tx(
     })
 }
 
-/// Pool-owning convenience wrapper for [`compare_and_replay_succeeded_job_tx`].
-///
-/// Request identity is validated before this function acquires a connection or
-/// begins a transaction. The caller-owned transaction API independently runs
-/// the same validator so neither entry point can bypass the contract.
+/// Pool-owning wrapper for [`compare_and_replay_succeeded_job_tx`].
+/// Validates request identity before acquiring a connection or starting a transaction.
 pub async fn compare_and_replay_succeeded_job(
     pool: &DbPool,
     request: CompareAndReplaySucceededJob<'_>,

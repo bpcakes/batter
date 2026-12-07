@@ -26,10 +26,8 @@ pub(crate) mod decided;
 
 use buffer::ZeroizingBuffer;
 
-/// Time kept free at the end of the caller's deadline, apart from scheduling
-/// delay and blocking polls such as macOS certificate verification or growing a
-/// large response buffer. This lets classification precede an outer timer.
-/// Reserve recording time separately.
+/// Margin kept before the caller's deadline so outcome classification precedes an outer
+/// timer (best-effort across blocking polls); reserve outcome-recording time separately.
 pub const RESERVE: Duration = Duration::from_millis(50);
 
 /// The shortest window in which connection establishment will begin.

@@ -3,14 +3,8 @@ use batter_sqlx::PgProfiledPool;
 pub use batter_sqlx::{PgProfileError, PgSessionProfile, PgSessionTimeouts};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-/// A pool whose acquisitions establish the declared database profile. There is
-/// deliberately no constructor from an arbitrary pool or arbitrary hook. Existing
-/// SET ROLE/search_path/tenant hooks must become explicit profile declarations.
-///
-/// `pool()` serves ordinary SQLx/native Runledger APIs with exactly the same
-/// profile used by `run_atomic`, migrations and schema verification. Connections
-/// are normalized before entering the idle queue, including for native fast
-/// acquisition paths; callers cannot replace the pool hooks.
+/// A database pool whose connections enforce the declared Runledger profile.
+/// Connections are normalized before entering the idle queue and cannot override pool hooks.
 ///
 /// ```compile_fail,E0308
 /// async fn unprofiled(pool: &sqlx::PgPool) {
@@ -29,17 +23,8 @@ impl std::fmt::Debug for RunledgerDatabase {
 }
 
 impl RunledgerDatabase {
-    /// Share an existing profiled pool without creating capacity or a finalizer.
-    /// Migration: replace `RunledgerDatabase::connect` and
-    /// `RunledgerDatabase::connect_lazy` with `batter_sqlx::pool_in` followed by
-    /// `RunledgerDatabase::from_profiled(pool.clone())`. Standalone native owners
-    /// can explicitly select [`crate::low_level`], retaining cleanup obligations.
-    ///
-    /// The profile must name exactly one authoritative schema: Runledger's
-    /// unqualified queries must never fall back into another schema. Rejection
-    /// creates no Runledger capability and leaves registered pool cleanup intact.
-    /// Application SQL and Runledger now share the same capacity, immutable
-    /// profile and closure. Distinct authority still requires distinct pools.
+    /// Shares an existing profiled pool without creating extra capacity or a finalizer.
+    /// Requires exactly one authoritative schema; distinct authorities need distinct pools.
     ///
     /// ```no_run
     /// # fn example(pool: batter_sqlx::PgProfiledPool) -> Result<(), sqlx::Error> {
@@ -103,10 +88,8 @@ impl RunledgerDatabase {
         Ok(())
     }
 
-    /// Native access for ordinary APIs. Acquisitions enforce this database's
-    /// profile. Raw SQL remains an escape hatch, not an atomic result guarantee.
-    /// Even native `try_acquire`/`try_begin`/`try_begin_with` receive sessions
-    /// restored before idle admission, without running acquisition hooks.
+    /// Returns the underlying pool configured with this database's profile.
+    /// Raw SQL via this pool bypasses `run_atomic` outcome guarantees.
     pub fn pool(&self) -> &DbPool {
         self.database.pool()
     }

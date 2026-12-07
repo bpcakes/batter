@@ -1,31 +1,6 @@
-//! Consumer-declared PostgreSQL routines and triggers applied after migrations.
-//!
-//! A routine body edited as a copy inside an append-only migration log hides
-//! every change in a restated whole definition, and two branches that restate
-//! one routine silently race. A [`ManagedObjectManifest`] instead declares the
-//! current source of each managed routine and of each trigger or constraint
-//! trigger that binds one, plus explicit [`Retirement`]s. Versioned migrations
-//! keep tables, columns, constraints, policies and data changes.
-//!
-//! A constraint trigger belongs in the manifest, not in a migration: a
-//! migration commits before the apply transaction, so it could bind only a
-//! function body that is already installed. Apply instead drops and re-creates
-//! a pending constraint trigger in the transaction that installs its function.
-//!
-//! The manifest is pure: it validates every entry without a connection. The
-//! same value then drives both library-owned phases:
-//!
-//! - [`crate::PgLease::migrate_and_apply`] runs the application-selected SQLx
-//!   migrator and then applies the manifest in one transaction on the same
-//!   connection. There is no apply-only entry point, so objects can never be
-//!   applied to a schema the migrations have not reached.
-//! - [`crate::verification::VerificationPlan::with_managed_objects`] compares
-//!   the ledger written by apply with the manifest and recomputes every live
-//!   catalog definition, read-only, inside the verifier's snapshot.
-//!
-//! Batter applies and verifies the declared set only. The object source,
-//! ownership transfer, grants other than the declared [`PublicExecute`] policy,
-//! migration selection and provisioning stay with the application.
+//! Consumer-declared PostgreSQL routines, triggers, and [`Retirement`]s applied after
+//! migrations. Validates [`ManagedObjectManifest`] purely before transactional apply or
+//! read-only verification; ownership and extra grants stay application-owned.
 //!
 //! ```
 //! use batter_sqlx::managed::{ManagedObject, ManagedObjectManifest, ManagedRevision, PublicExecute, Retirement};
@@ -105,39 +80,25 @@ pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_MANIFEST_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const SET_ROW: &str = "manifest";
 
-/// The PostgreSQL object kind a managed entry or retirement names.
-///
-/// The enum is exhaustive so consumers review every kind apply can execute.
-/// Migration: [`Self::ConstraintTrigger`] was added after `Function`,
-/// `Procedure` and `Trigger`; an exhaustive `match` over those three adds a
-/// `ManagedObjectKind::ConstraintTrigger` arm, usually beside `Trigger`.
+/// PostgreSQL object kind named by a managed entry or retirement.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ManagedObjectKind {
     /// A routine created with `CREATE OR REPLACE FUNCTION`.
     Function,
     /// A routine created with `CREATE OR REPLACE PROCEDURE`.
     Procedure,
-    /// A table trigger created with `CREATE OR REPLACE TRIGGER`. Replacing a
-    /// trigger leaves it enabled for origin sessions; a disabled, replica or
-    /// always state set afterwards is drift.
+    /// Table trigger created with `CREATE OR REPLACE TRIGGER` (always enabled for origin
+    /// sessions after replace).
     Trigger,
-    /// A constraint trigger created with `CREATE CONSTRAINT TRIGGER`.
-    /// PostgreSQL cannot replace one in place, so apply drops the trigger
-    /// holding its name, as read under the table's lock, and re-creates it
-    /// from source in the transaction that installs the routines it binds;
-    /// the lock is `ACCESS EXCLUSIVE`, blocking reads and writes, until commit. Like [`Self::Trigger`],
-    /// it is always re-created enabled for origin sessions, and its
-    /// deferrability is part of its rendered definition. It shares
-    /// PostgreSQL's per-table trigger name space and its identity form with
-    /// [`Self::Trigger`].
+    /// Constraint trigger created with `CREATE CONSTRAINT TRIGGER`; apply drops and re-creates
+    /// it under `ACCESS EXCLUSIVE` on the table (enabled for origin sessions) in the same
+    /// transaction as its bound routines.
     ConstraintTrigger,
 }
 
 impl ManagedObjectKind {
-    /// Return the lowercase name recorded in the ledger's `kind` column.
-    ///
-    /// These names enter ledgers and set digests and never change:
-    /// `function`, `procedure`, `trigger` and `constraint_trigger`.
+    /// Return the stable lowercase ledger `kind` string (`function`, `procedure`, `trigger`, or
+    /// `constraint_trigger`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Function => "function",
@@ -201,20 +162,9 @@ impl Identity {
     }
 }
 
-/// One validated managed routine or trigger and its complete source statement.
-///
-/// Construction checks, without a connection, that the source is exactly one
-/// statement of the declared kind whose header names the declared,
-/// schema-qualified identity: `CREATE OR REPLACE` for functions, procedures and
-/// triggers, and `CREATE CONSTRAINT TRIGGER` (which has no `OR REPLACE` form)
-/// for constraint triggers. Quotes, comments, dollar quotes and
-/// `BEGIN ATOMIC` bodies are recognized the way PostgreSQL and `psql` do;
-/// argument lists, return types and bodies are left to PostgreSQL, and apply
-/// rejects a statement that does not create exactly the declared identity.
-///
-/// A routine identity is the structural [`RoutineSignature`] PostgreSQL uses to
-/// tell overloads apart, so it lists the exact catalog types of the input
-/// arguments. A trigger identity, plain or constraint, is its table and name.
+/// Validated managed routine or trigger with its complete `CREATE` statement. Validates
+/// statement count, header, and [`RoutineSignature`] or table-and-name identity offline;
+/// PostgreSQL validates bodies and types at apply.
 ///
 /// ```
 /// use batter_sqlx::managed::{ManagedObject, ManagedObjectError};
@@ -250,11 +200,8 @@ pub struct ManagedObject {
 }
 
 impl ManagedObject {
-    /// Declare a function from its complete `CREATE OR REPLACE FUNCTION` statement.
-    ///
-    /// # Errors
-    /// Returns a source or namespace [`ManagedObjectError`] when the statement is
-    /// not exactly one function definition naming `signature`.
+    /// Declare a function from a single `CREATE OR REPLACE FUNCTION` statement naming
+    /// `signature`. Returns [`ManagedObjectError`] on invalid source or namespace.
     pub fn function(
         signature: RoutineSignature,
         source: impl Into<Cow<'static, str>>,
@@ -266,11 +213,8 @@ impl ManagedObject {
         )
     }
 
-    /// Declare a procedure from its complete `CREATE OR REPLACE PROCEDURE` statement.
-    ///
-    /// # Errors
-    /// Returns a source or namespace [`ManagedObjectError`] when the statement is
-    /// not exactly one procedure definition naming `signature`.
+    /// Declare a procedure from a single `CREATE OR REPLACE PROCEDURE` statement naming
+    /// `signature`. Returns [`ManagedObjectError`] on invalid source or namespace.
     pub fn procedure(
         signature: RoutineSignature,
         source: impl Into<Cow<'static, str>>,
@@ -282,15 +226,8 @@ impl ManagedObject {
         )
     }
 
-    /// Declare a trigger from its complete `CREATE OR REPLACE TRIGGER` statement.
-    ///
-    /// The statement's `ON` clause must name `table` schema-qualified. A
-    /// `CREATE CONSTRAINT TRIGGER` statement is rejected here; declare it with
-    /// [`Self::constraint_trigger`].
-    ///
-    /// # Errors
-    /// Returns a source or namespace [`ManagedObjectError`] when the statement is
-    /// not exactly one trigger definition naming `name` on `table`.
+    /// Declare a plain trigger from one `CREATE OR REPLACE TRIGGER` statement on `table`
+    /// (rejects `CREATE CONSTRAINT TRIGGER`). Returns [`ManagedObjectError`] on invalid source.
     pub fn trigger(
         table: QualifiedName,
         name: Identifier,
@@ -303,26 +240,9 @@ impl ManagedObject {
         )
     }
 
-    /// Declare a constraint trigger from its complete `CREATE CONSTRAINT TRIGGER`
-    /// statement.
-    ///
-    /// The header must be `CREATE CONSTRAINT TRIGGER name timing event
-    /// [OR ...] ON schema.table`; `OR REPLACE`, which PostgreSQL refuses for
-    /// constraint triggers, is rejected. This pure check is looser than
-    /// PostgreSQL's: like [`Self::trigger`] it accepts `BEFORE`, `AFTER` or
-    /// `INSTEAD OF` as the timing, while PostgreSQL accepts only `AFTER` and
-    /// `FOR EACH ROW` and rejects the other forms when apply runs the
-    /// statement, before `COMMIT`. `FROM`, deferrability, `WHEN` and the
-    /// function are PostgreSQL's to validate as well.
-    ///
-    /// PostgreSQL cannot replace a constraint trigger in place, so apply drops
-    /// whichever trigger holds `name` on `table`, as read under the table's
-    /// `ACCESS EXCLUSIVE` lock, and runs this statement in the transaction that
-    /// installs the manifest's routines, after them; no other session observes
-    /// the re-created trigger bound to an earlier body of a routine the
-    /// manifest declares. Only a new, changed or drifted entry executes: its
-    /// drop holds `ACCESS EXCLUSIVE` on `table` until commit, blocking reads
-    /// and writes, and creating it without a drop holds `SHARE ROW EXCLUSIVE`.
+    /// Declare a constraint trigger from one `CREATE CONSTRAINT TRIGGER` statement on `table`
+    /// (rejects `OR REPLACE`). Apply drops any existing trigger under `ACCESS EXCLUSIVE` and
+    /// re-creates it after routines; returns [`ManagedObjectError`] on invalid source.
     ///
     /// ```
     /// use batter_sqlx::managed::{ManagedObject, ManagedObjectError, ManagedObjectKind};
@@ -351,10 +271,6 @@ impl ManagedObject {
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    ///
-    /// # Errors
-    /// Returns a source or namespace [`ManagedObjectError`] when the statement is
-    /// not exactly one constraint trigger definition naming `name` on `table`.
     pub fn constraint_trigger(
         table: QualifiedName,
         name: Identifier,
@@ -391,10 +307,8 @@ impl ManagedObject {
         self.kind
     }
 
-    /// Return the canonical identity recorded in the ledger and in findings.
-    ///
-    /// Routines use [`RoutineSignature::as_str`]; triggers and constraint
-    /// triggers use `"name" ON "schema"."table"` with every identifier quoted.
+    /// Return the canonical identity recorded in ledgers and findings ([`RoutineSignature::as_str`]
+    /// for routines, quoted `"name" ON "schema"."table"` for triggers).
     pub fn identity(&self) -> &str {
         &self.rendered
     }
@@ -426,24 +340,9 @@ impl fmt::Debug for ManagedObject {
     }
 }
 
-/// An explicit instruction to drop a routine or trigger the application no longer declares.
-///
-/// Removing an entry from a manifest only stops managing it; the object stays
-/// in the database. Apply drops a retired object only when it still exists as
-/// the retired kind (a procedure or aggregate under a retired function's
-/// identity, or a plain trigger under a retired constraint trigger's, is left
-/// alone), triggers of both kinds before routines, and never with `CASCADE`,
-/// so any object that still depends on it, declared or not, makes the whole
-/// apply fail instead of disappearing. `DROP TRIGGER` removes either trigger
-/// kind by name, so apply decides a trigger retirement from the trigger it
-/// reads under the table's `ACCESS EXCLUSIVE` lock: the retirement is
-/// kind-exact even when another session replaced the trigger after apply first
-/// read the catalog, and a drop that reached a relation replaced under the same
-/// name fails the apply instead of standing. A trigger cloned onto a partition
-/// belongs to its partitioned table and is retired there.
-/// A retirement may not name an identity the same manifest declares: replacing
-/// a routine whose return type or argument names change belongs in a versioned
-/// migration that drops it, after which apply creates the new definition.
+/// Explicit instruction to drop a routine or trigger no longer declared in the manifest.
+/// Apply drops only matching kinds without `CASCADE` (triggers under `ACCESS EXCLUSIVE`
+/// before routines) and rejects retiring an identity declared in the same manifest.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Retirement {
     kind: ManagedObjectKind,
@@ -462,13 +361,8 @@ impl Retirement {
         Self::new(ManagedObjectKind::Procedure, Identity::Routine(signature))
     }
 
-    /// Retire a plain trigger by its table and name.
-    ///
-    /// Only a plain trigger is dropped, decided under the table's lock; a
-    /// constraint trigger holding the name is left in place, and verification
-    /// does not report it. Migration: earlier releases reported constraint
-    /// triggers as plain triggers, so a `Retirement::trigger` aimed at one
-    /// dropped it; retire it with [`Self::constraint_trigger`].
+    /// Retire a plain trigger by `table` and `name`. Leaves any constraint trigger with that
+    /// name untouched (use [`Self::constraint_trigger`] instead).
     pub fn trigger(table: QualifiedName, name: Identifier) -> Self {
         Self::new(
             ManagedObjectKind::Trigger,
@@ -476,11 +370,8 @@ impl Retirement {
         )
     }
 
-    /// Retire a constraint trigger by its table and name.
-    ///
-    /// Apply drops it with `DROP TRIGGER`, holding `ACCESS EXCLUSIVE` on
-    /// `table` until commit, only when the trigger it reads under that lock is
-    /// a constraint trigger; a plain trigger holding the name is left alone.
+    /// Retire a constraint trigger by `table` and `name`, dropping it under `ACCESS EXCLUSIVE`
+    /// only if the locked trigger is a constraint trigger.
     pub fn constraint_trigger(table: QualifiedName, name: Identifier) -> Self {
         Self::new(
             ManagedObjectKind::ConstraintTrigger,
@@ -511,29 +402,20 @@ impl Retirement {
     }
 }
 
-/// Whether apply removes PostgreSQL's default `EXECUTE` grant to `PUBLIC`.
-///
-/// PostgreSQL grants `EXECUTE` on every new routine to `PUBLIC`. There is no
-/// default choice: a manifest states either that Batter revokes it from every
-/// managed routine, or that the application owns that grant itself.
+/// Policy for whether apply revokes PostgreSQL's default `EXECUTE` grant to `PUBLIC` on
+/// managed routines (explicit choice required; no default).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PublicExecute {
-    /// Apply revokes `EXECUTE` from `PUBLIC` on every managed routine on which
-    /// `PUBLIC` holds it, and verification reports any managed routine that
-    /// `PUBLIC` can still execute. No other grant is made or removed.
+    /// Revoke `EXECUTE` from `PUBLIC` on all managed routines during apply and flag any
+    /// retained `PUBLIC` `EXECUTE` during verification; touches no other grants.
     Revoke,
     /// Batter neither revokes nor checks `PUBLIC`'s `EXECUTE`; PostgreSQL
     /// defaults, default privileges and the application's own grants decide it.
     Unmanaged,
 }
 
-/// SHA-256 digest of a manifest's policy, entries and retirements.
-///
-/// The digest covers the [`PublicExecute`] policy, every entry's kind, identity
-/// and source checksum, and every retirement's kind and identity, in sorted
-/// identity order. It does not cover the ledger name, so a build can embed it
-/// in release evidence independently of where the ledger lives. Its `Display`
-/// form is lowercase hexadecimal.
+/// SHA-256 digest of a manifest's [`PublicExecute`] policy, sorted entries, and retirements
+/// (excluding ledger name), formatted as lowercase hex by `Display`.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct ManagedObjectDigest([u8; 32]);
 

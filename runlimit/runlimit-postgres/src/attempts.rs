@@ -1,29 +1,6 @@
-//! Durable outcome-aware attempts. Exactly one verification lease may be active
-//! per policy/subject; crashed or abandoned attempts advance failure state.
-//! Standalone calls own bounded transactions. Host transactions use the explicit
-//! [`low_level`] seam and must publish results only after acknowledged commit.
-//!
-//! Admission decodes the locked row once into `runlimit_core`'s `AttemptState`
-//! and evaluates it with that type's `admit`, the transition the memory backend
-//! also calls. Completion has to lock the row, sample the clock and check its
-//! fence in one statement, so that statement applies the live-lease case of
-//! `AttemptState::complete` in SQL and looks its delay up in the bound
-//! `AttemptPolicy::delay_schedule`. Neither path restates expiry, the quiet
-//! period or the backoff formula. A [`PgAttemptClaim`] is this backend's one
-//! extension of that transition: it validated the lease while taking the row
-//! lock, which hides the row from admission until its transaction ends, so its
-//! completion applies even after the lease deadline.
-//!
-//! Every evaluation samples the server clock. A `Busy` or `Backoff` denial
-//! rolls back and a stale completion matches no row, so neither changes the
-//! subject's row; a `StorageCapacity` denial has no row for the subject and
-//! commits only the bounded cleanup of expired rows. Of the two choices
-//! `AttemptState` gives a backend for a regressing clock, this one re-evaluates
-//! the stored row at the earlier instant: after a backwards step behind a
-//! lease deadline, a lease already reported expired is live again until that
-//! deadline, for admission and for its own receipt. Earlier releases behave
-//! the same; `batter-ctk7.22` tracks evaluating against an instant that never
-//! decreases.
+//! Durable outcome-aware attempts with one active verification lease per policy and subject.
+//! Standalone calls own bounded transactions; host transactions use [`low_level`] and must
+//! publish results only after acknowledged commit.
 use crate::{
     CheckError, CheckPhase, MigrateError, PostgresConfig, PostgresSchema,
     base::{BundledHistory, PgLimiterBase},
@@ -45,25 +22,15 @@ use std::{fmt, sync::Arc, time::Duration};
 
 mod row;
 
-/// Isolated migration history; install only when opting into attempt policies.
-///
-/// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// Isolated migration history for attempt policies; does not pin `search_path`.
+/// Run with `search_path` set to the target [`PostgresSchema`] followed by `pg_temp`.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
 )]
 pub static ATTEMPTS_MIGRATOR: Migrator = sqlx::migrate!("./attempts-migrations");
-/// SQL suitable for a new forward-only application-owned migration.
-///
-/// Unlike [`PostgresAttemptLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// Forward-only SQL for application-owned migrations; does not pin `search_path`.
+/// Run with `search_path` set to the target [`PostgresSchema`] followed by `pg_temp`.
 pub const CREATE_RUNLIMIT_ATTEMPTS_SQL: &str =
     include_str!("../attempts-migrations/20260921000001_create_runlimit_attempts.sql");
 const DEADLINE_RANGE: &str = "attempt lease expiry exceeds the storage range";
@@ -75,11 +42,8 @@ pub struct PgAttemptReceipt {
     subject: [u8; 32],
     token: String,
 }
-/// A live receipt fenced to the exact PostgreSQL transaction that locked it.
-/// Completion may outlive its admission lease while the transaction retains
-/// the row lock. Claiming transactionally rotates its private token, so rolling
-/// back a containing savepoint invalidates the escaped claim even when the
-/// outer transaction ID stays the same. The original reservation then expires.
+/// Live receipt fenced to the PostgreSQL transaction holding its row lock.
+/// Completion may outlive the lease while locked; savepoint rollback invalidates the claim.
 pub struct PgAttemptClaim {
     receipt: PgAttemptReceipt,
     transaction_id: String,
@@ -114,14 +78,8 @@ impl fmt::Debug for PostgresAttemptLimiter {
     }
 }
 impl PostgresAttemptLimiter {
-    /// Creates a limiter over the tables in `schema`; install its isolated
-    /// migration before serving requests. Every operation the limiter owns
-    /// runs under a `search_path` pinned to `schema`; see [`PostgresSchema`].
-    ///
-    /// Migration: `PostgresAttemptLimiter::new(pool)` became `PostgresAttemptLimiter::new(pool, schema)`.
-    /// Pass the schema the limiter's tables already live in: the one
-    /// [`Self::migrate`] previously ran in under the pool's `search_path`
-    /// (often `public`); a different schema starts from empty tables.
+    /// Creates a limiter over the attempt tables in `schema` (see [`PostgresSchema`]); requires
+    /// the isolated attempts migration to be installed beforehand.
     pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
             base: PgLimiterBase::new(pool, schema),
@@ -170,20 +128,12 @@ impl PostgresAttemptLimiter {
     pub const fn config(&self) -> PostgresConfig {
         self.base.config()
     }
-    /// Installs attempt tables. Shared application migrators must also ignore
-    /// missing migrations, or vendor [`CREATE_RUNLIMIT_ATTEMPTS_SQL`] instead.
-    ///
-    /// The migration runs in the limiter's [`PostgresSchema`] on one
-    /// connection pinned to it, which is always closed afterwards, so neither
-    /// the pinned path nor a migration advisory lock reaches the pool.
+    /// Installs attempt tables in [`PostgresSchema`]; shared migrators must ignore missing
+    /// versions or vendor [`CREATE_RUNLIMIT_ATTEMPTS_SQL`].
     ///
     /// # Errors
-    /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
-    /// check, and [`MigrateError::Migration`] for database or migration
-    /// errors.
     ///
-    /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
-    /// that error is now [`MigrateError::Migration`].
+    /// Returns [`MigrateError`] if schema validation or migration execution fails.
     pub async fn migrate(&self) -> Result<(), MigrateError> {
         self.base.migrate(BundledHistory::Attempts).await
     }
@@ -192,18 +142,12 @@ impl PostgresAttemptLimiter {
             observe_attempt_safely(observer, event);
         }
     }
-    /// Admits one bounded verification lease, using database time after locks.
-    /// An unpolled future performs no work. Dropping a receipt leaves its lease
-    /// to expire as a failure; it never refunds or resets the subject.
-    /// A capacity denial may still commit cleanup of at most 16 already-expired
-    /// rows, allowing repeated calls to converge after an operational cap is
-    /// lowered. It creates no reservation or failure transition. That denial
-    /// remains authoritative even when cleanup's commit acknowledgement is lost;
-    /// the uncertain connection is retired and a later call can repeat cleanup.
+    /// Admits one bounded verification lease using database time; dropping a receipt leaves
+    /// it to expire as a failure. Never automatically retry an uncertain [`CheckError`] commit.
     ///
     /// # Errors
-    /// [`CheckError`] distinguishes no committed effect from uncertain commit.
-    /// Never automatically retry an uncertain admission.
+    ///
+    /// Returns [`CheckError`] on database, deadline, or uncertain commit failures.
     pub async fn admit(
         &self,
         subject: AttemptSubject<'_>,
@@ -230,12 +174,12 @@ impl PostgresAttemptLimiter {
         }
         result
     }
-    /// Completes a receipt in an owned transaction, returning acknowledged state.
-    /// The distinct result from [`low_level::complete_in`] remains staged.
-    /// A stale receipt never resets newer failure state.
+    /// Completes a receipt in an owned transaction; stale receipts never reset newer failure
+    /// state. Errors distinguish pre-commit failures from uncertain commits.
     ///
     /// # Errors
-    /// Returns bounded database failures, explicitly distinguishing uncertain commit.
+    ///
+    /// Returns an error on database, deadline, or uncertain commit failures.
     pub async fn complete(
         &self,
         receipt: PgAttemptReceipt,

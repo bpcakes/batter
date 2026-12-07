@@ -222,27 +222,9 @@ impl JobEnqueueIntentPromotionReport {
     }
 }
 
-/// Records a durable enqueue intent in a caller-owned transaction.
-///
-/// This operation never reads or locks `job_definitions`. It requires
-/// PostgreSQL `READ COMMITTED` isolation because an idempotency conflict is
-/// resolved by reading the row that won the unique-key race. Concurrent calls
-/// for the same `(job_type, organization_id, idempotency_key)` may wait for the
-/// transaction that first claimed that unique key to commit or roll back. The
-/// caller must include that wait in its transaction lock ordering and timeout
-/// budget.
-///
-/// Call this before any operation in the same transaction that can lock a
-/// `job_queue` row. In particular, do not enqueue, recover, or explicitly lock
-/// a job first and then record an intent. Queue retention locks intent rows
-/// before job rows; recording first preserves that canonical order and avoids
-/// an inverse lock cycle with retention.
-///
-/// The returned lifecycle status is a point-in-time observation. A shared key
-/// lock protects an existing intent from deletion for the rest of the caller
-/// transaction without blocking promotion's non-key status update, so the
-/// status may change before the transaction ends. Use intent reads and metrics
-/// to observe subsequent promotion or conflict.
+/// Records a durable enqueue intent in a `READ COMMITTED` caller transaction.
+/// Must be called before any operation that locks `job_queue` to avoid lock cycles.
+/// Returned status is a point-in-time observation and may promote before commit.
 pub async fn record_job_enqueue_intent_tx(
     tx: &mut DbTx<'_>,
     intent: &JobEnqueueIntent<'_>,
@@ -268,9 +250,7 @@ pub(crate) async fn record_job_enqueue_intent_in_transaction<
 }
 
 /// Records a durable enqueue intent in an owned transaction.
-///
-/// The returned lifecycle status is a point-in-time observation; promotion can
-/// change it after this call returns.
+/// Returned status is a point-in-time observation; promotion may advance it after return.
 pub async fn record_job_enqueue_intent(
     pool: &DbPool,
     intent: &JobEnqueueIntent<'_>,
@@ -578,21 +558,8 @@ pub async fn list_job_enqueue_intents_with_scope(
         .collect()
 }
 
-/// Returns durable intent backlog and promotion signals grouped by job type.
-///
-/// Legacy scope: no organization filter aggregates all scopes; an organization
-/// selects only that tenant. Prefer [`get_job_enqueue_intent_metrics_with_scope`].
-///
-/// Each lifecycle population is aggregated behind its own selective predicate.
-/// `pending_count`, `retrying_count`, `max_promotion_attempts`, and
-/// `oldest_pending_at` describe only intents that are currently pending;
-/// attempts made by terminal promoted or conflicted intents are not backlog.
-/// `conflicted_24h` and `promoted_24h` are rolling operational signals; full
-/// terminal evidence remains available through the intent read/list APIs. Job
-/// types represented only by terminal intents older than 24 hours are omitted
-/// because every returned signal for them would be zero. Results use stable
-/// job-type ordering and the requested page must be in the shared `1..=1000`
-/// limit range with a non-negative offset.
+/// Returns intent backlog and 24h signals by job type (`limit` in `1..=1000`).
+/// Legacy scope (`None` aggregates all); prefer [`get_job_enqueue_intent_metrics_with_scope`].
 pub async fn get_job_enqueue_intent_metrics(
     pool: &DbPool,
     filter: &JobEnqueueIntentMetricsFilter<'_>,
@@ -707,22 +674,8 @@ pub async fn get_job_enqueue_intent_metrics_with_scope(
         .collect()
 }
 
-/// Promotes a bounded batch of pending intents for enabled, allowed job types.
-///
-/// The requested limit must be in `1..=1000` and is then capped at 24 so one
-/// transaction cannot create enough savepoint subtransactions to push
-/// PostgreSQL into subtransaction overflow. Promotion waits at most five
-/// seconds for every lock wait and at most twenty-five seconds for the complete
-/// owned transaction while preserving any stricter session settings. The total
-/// cap prevents repeated lock waits or non-locking statements from holding the
-/// shared retention fence indefinitely. PostgreSQL terminates the promotion
-/// session if that total cap expires; SQLx discards the disconnected pooled
-/// session and the error is returned for retry. A fence-acquisition timeout
-/// likewise aborts the owned transaction; row-level promotion failures are
-/// deferred through the normal retry path. An idle pass performs one
-/// non-locking eligibility query and returns without opening a transaction or
-/// acquiring the retention fence. Work committed after that query is picked up
-/// on the next configured pass.
+/// Promotes up to `limit.min(24)` pending intents (`limit` in `1..=1000`) for allowed types.
+/// Caps lock waits at 5s and total transaction time at 25s, discarding timed-out sessions.
 pub async fn promote_job_enqueue_intents_for_types(
     pool: &DbPool,
     allowed_job_types: &[JobType<'_>],
@@ -1156,15 +1109,8 @@ async fn mark_intent_retry_deferred_tx(
     ensure_one_intent_updated(result.rows_affected(), intent_id, "defer")
 }
 
-/// Deletes a bounded batch of old promoted intents.
-///
-/// Pending and conflicted rows are never selected. Runledger does not schedule
-/// this cleanup automatically; the embedding application owns its retention
-/// window. This cutoff cleanup removes the retention fence from every linked
-/// job whose intent it deletes, but it is not coordinated with job retention.
-/// Queue retention that needs atomic fence removal must instead call
-/// [`delete_promoted_job_enqueue_intents_for_jobs_tx`] for its exact selected job
-/// IDs before deleting those jobs in the same transaction.
+/// Deletes a bounded batch of old promoted intents without coordinating job retention.
+/// Use [`delete_promoted_job_enqueue_intents_for_jobs_tx`] for atomic queue-retention cleanup.
 pub async fn delete_promoted_job_enqueue_intents_before(
     pool: &DbPool,
     cutoff: DateTime<Utc>,
@@ -1195,39 +1141,9 @@ pub async fn delete_promoted_job_enqueue_intents_before(
     Ok(result.rows_affected())
 }
 
-/// Deletes promoted intents linked to an exact set of jobs in a caller-owned
-/// retention transaction.
-///
-/// This operation requires PostgreSQL `READ COMMITTED` isolation so intent
-/// deletion observes promotions that commit before the exclusive retention
-/// fence is acquired. Stronger isolation levels retain an older transaction
-/// snapshot and are rejected before any retention lock is taken.
-///
-/// After selecting candidate IDs without row locks, call this as the retention
-/// transaction's first lock-taking operation, before locking or deleting the
-/// same `job_queue` rows. The helper takes the exclusive side of the
-/// enqueue-intent promotion fence, deletes existing promoted intent links, then
-/// locks existing queue rows in UUID order. Concurrent promotions finish before
-/// those intent or job row locks are taken, and new promotions wait until the
-/// retention transaction ends. Taking intent locks before job locks matches the
-/// duplicate-recorder order and prevents a recorder/retention lock-order cycle.
-/// The fence prevents a pending intent from becoming linked between the intent
-/// cleanup and the caller's queue delete.
-/// Exact IDs are required because an intent may have converged on an older
-/// existing job, so matching retention cutoffs alone cannot reliably order the
-/// two deletes. Pending and conflicted intents are never deleted. At most 1,000
-/// job IDs may be supplied per call; an empty slice is a no-op. Keep the
-/// transaction short and commit promptly to release the fence. Because exact
-/// cleanup cannot skip requested IDs, the helper may wait for a concurrent
-/// promotion, a matching job-row lock, or an intent-row lock held by a duplicate
-/// recorder. Runledger keeps its timeout caps active from fence acquisition
-/// through intent deletion. The exclusive fence may wait up to thirty seconds
-/// for a promotion transaction, whose total lifetime is capped at twenty-five
-/// seconds. After acquiring the fence, each job- or intent-row lock wait is
-/// capped at five seconds. Each statement is capped at thirty-five seconds.
-/// Stricter caller settings are preserved. A timeout or deadlock aborts the
-/// transaction; callers must roll it back and may retry the complete retention
-/// transaction.
+/// Deletes promoted intents for up to 1,000 exact job IDs under `READ COMMITTED`.
+/// Call before locking or deleting `job_queue` rows; acquires the exclusive promotion fence.
+/// Rejects stronger isolation levels and caps lock waits to avoid retention deadlocks.
 pub async fn delete_promoted_job_enqueue_intents_for_jobs_tx(
     tx: &mut DbTx<'_>,
     job_ids: &[Uuid],

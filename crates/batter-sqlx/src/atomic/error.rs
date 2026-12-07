@@ -188,9 +188,7 @@ impl<E: Error + 'static> Error for PgScopeFailure<E> {
     }
 }
 
-/// Commit was not acknowledged. This never authorizes replay or returns an owner.
-/// Cancellation of the commit future produces no returned value at all and must
-/// also be reconciled by the application as an uncertain outcome.
+/// Commit was not acknowledged; never authorizes replay or returns an owner.
 pub struct CommitUnconfirmed(pub(crate) PgTransactionError);
 
 impl CommitUnconfirmed {

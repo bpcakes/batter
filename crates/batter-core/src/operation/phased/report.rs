@@ -48,19 +48,14 @@ impl<T, E, U, F> fmt::Debug for PhasedReport<T, E, U, F> {
     }
 }
 
-/// Proof that both phases succeeded, with no late interruption/destruction panic.
-/// Values are shared without requiring `Clone`; formatting never visits them.
-///
-/// Migration: `RunningPhasedOperation::wait` and `PhasedObserver::wait` now return
-/// `PhasedSuccess` instead of `SharedPhasedReport` on success. Access `work()` and
-/// `finalization()` directly.
-/// Migration: `PhasedReport::is_success` is removed; the result types now
-/// distinguish accepted values from failed evidence.
+/// Shared proof that both phases succeeded without late interruption or destruction panic.
+/// Values do not require `Clone`, and formatting never visits them.
 ///
 /// ```compile_fail,E0423
 /// use batter_core::operation::PhasedSuccess;
 /// let forged = PhasedSuccess(std::sync::Arc::new((1, 2)));
 /// ```
+///
 /// ```compile_fail,E0308
 /// use batter_core::operation::{PhasedSuccess, PhasedFailure};
 /// fn forge(success: PhasedSuccess<(), ()>) -> PhasedFailure<(), (), (), ()> {
@@ -89,9 +84,7 @@ impl<T, U> fmt::Debug for PhasedSuccess<T, U> {
     }
 }
 
-/// Shared proof that at least one phase failed. Both outcomes remain inspectable.
-/// Migration: `SharedPhasedReport` on the error path is now `FailedPhasedReport`;
-/// callers cannot construct it from a successful report or successful values.
+/// Shared report proving at least one phase failed while retaining both phase outcomes.
 ///
 /// ```compile_fail,E0423
 /// use batter_core::operation::{FailedPhasedReport, PhasedReport};
@@ -118,9 +111,7 @@ impl<T, E, U, F> fmt::Debug for FailedPhasedReport<T, E, U, F> {
     }
 }
 
-/// Failure of the complete contract, retaining both outcomes or coordinator failure.
-/// Migration: `PhasedFailure::Report` accepts only `FailedPhasedReport`, not a
-/// general `SharedPhasedReport`. Success cannot be relabeled as failed evidence.
+/// Failure of a phased operation, retaining either both phase outcomes or a coordinator error.
 pub enum PhasedFailure<T, E, U, F> {
     /// At least one phase failed, was interrupted, or panicked during destruction.
     Report(FailedPhasedReport<T, E, U, F>),

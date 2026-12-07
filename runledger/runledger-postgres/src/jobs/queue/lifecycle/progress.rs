@@ -245,12 +245,7 @@ pub async fn mark_job_running(
     .await
 }
 
-/// Marks an exact live lease as running and atomically persists its checkpoint
-/// and progress.
-///
-/// This is intentionally an update-taking transition rather than a zero-input
-/// `mark_running` operation: a caller must commit the initial durable resume
-/// state in the same transaction as `RUNNING`.
+/// Marks an exact live lease as `RUNNING` and atomically persists initial progress/checkpoint.
 pub async fn mark_job_running_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,

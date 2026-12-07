@@ -217,15 +217,8 @@ fn is_acyclic(mut indegree: Vec<usize>, adjacency: &[Vec<usize>]) -> bool {
     visited == indegree.len()
 }
 
-/// Validates a workflow DAG from lightweight validation inputs.
-///
-/// This helper checks workflow shape only. It does not check whether job types
-/// have registered storage definitions or runtime handlers.
-///
-/// # Errors
-/// Returns [`WorkflowDagValidationError`] for blank identifiers, an empty step
-/// list, invalid external-step queue fields, duplicate steps, missing
-/// prerequisites, duplicate dependencies, self-dependencies, or cycles.
+/// Validates workflow DAG shape from lightweight inputs (skips job registration checks).
+/// Returns [`WorkflowDagValidationError`] on empty, invalid, missing, or cyclic graph inputs.
 pub fn validate_workflow_dag(
     workflow_type: WorkflowType<'_>,
     steps: &[WorkflowDagStepValidationInput<'_>],
@@ -300,15 +293,8 @@ pub fn validate_workflow_dag(
     Ok(())
 }
 
-/// Validates a complete workflow enqueue payload.
-///
-/// This adapts [`WorkflowRunEnqueue`] into [`WorkflowDagStepValidationInput`]
-/// and then applies [`validate_workflow_dag`]. It also validates the optional
-/// workflow idempotency key.
-///
-/// # Errors
-/// Returns [`WorkflowDagValidationError`] when the payload has a blank
-/// idempotency key or fails DAG validation.
+/// Validates a [`WorkflowRunEnqueue`] payload via [`validate_workflow_dag`] and its keys.
+/// Returns [`WorkflowDagValidationError`] on blank idempotency keys or invalid DAGs.
 pub fn validate_workflow_run_enqueue(
     payload: &WorkflowRunEnqueue<'_>,
 ) -> Result<(), WorkflowDagValidationError> {
@@ -379,16 +365,8 @@ pub fn validate_workflow_run_enqueue(
     Ok(())
 }
 
-/// Validates steps that are about to be appended to an existing workflow.
-///
-/// `existing_step_keys` should contain the step keys already persisted for the
-/// workflow. `new_steps` are checked for valid step enqueue fields, duplicate
-/// keys within the append batch, and collisions with existing keys.
-///
-/// # Errors
-/// Returns [`WorkflowDagValidationError`] when the append batch is empty, any new
-/// step is invalid, a new step key duplicates another new step, or a new step key
-/// already exists in the workflow.
+/// Validates `new_steps` being appended to a workflow with `existing_step_keys`.
+/// Returns [`WorkflowDagValidationError`] on empty batches, invalid steps, or duplicate keys.
 pub fn validate_workflow_step_append(
     existing_step_keys: &BTreeSet<super::super::identifiers::StepKeyName>,
     new_steps: &[super::types::WorkflowStepEnqueue<'_>],

@@ -3,29 +3,15 @@ mod validation;
 use sqlx::{Connection, PgConnection};
 use std::{collections::BTreeMap, fmt, time::Duration};
 
-/// Validated set of all four PostgreSQL server session timeouts.
-///
-/// Each duration must be an exact whole number of milliseconds in
-/// `0..=i32::MAX`. Zero explicitly disables that timeout, even over a nonzero
-/// startup or role/database default. Use [`Self::new`] to declare all four
-/// bounds or [`Self::disabled`] to explicitly disable all four (`0ms`).
-///
-/// `idle_in_transaction_session_timeout` bounds each idle interval inside a
-/// transaction; `transaction_timeout` bounds the entire transaction.
-/// PostgreSQL ignores a statement or idle timeout when a nonzero transaction
-/// timeout is shorter or equal; relative values are application policy, not
-/// parent/child operation deadlines.
-///
-/// There is deliberately no `Default` implementation, so a caller cannot omit
-/// timeouts silently:
+/// Validated PostgreSQL session timeouts (`0..=i32::MAX` whole milliseconds; `0` explicitly
+/// disables). Construct via [`Self::new`] or [`Self::disabled`] (no `Default`;
+/// `transaction_timeout` supersedes equal/longer statement and idle timeouts).
 ///
 /// ```compile_fail,E0599
 /// use batter_sqlx::PgSessionTimeouts;
 ///
 /// let _ = PgSessionTimeouts::default();
 /// ```
-///
-/// Fields are private so unvalidated durations cannot bypass construction:
 ///
 /// ```compile_fail,E0451
 /// use batter_sqlx::PgSessionTimeouts;
@@ -46,12 +32,8 @@ pub struct PgSessionTimeouts {
 }
 
 impl PgSessionTimeouts {
-    /// Declare all four PostgreSQL server timeouts in exact whole milliseconds
-    /// within `0..=i32::MAX`.
-    ///
-    /// Zero explicitly disables that timeout, even over a nonzero startup
-    /// default. All four values are applied after session reset and verified at
-    /// scope boundaries.
+    /// Declare all four PostgreSQL server timeouts in exact whole milliseconds within
+    /// `0..=i32::MAX`. Zero explicitly disables that timeout over any nonzero default.
     pub const fn new(
         statement: Duration,
         lock: Duration,
@@ -82,12 +64,8 @@ impl PgSessionTimeouts {
         })
     }
 
-    /// Explicitly disable all four PostgreSQL server timeouts (`0ms`).
-    ///
-    /// This still applies and verifies `0ms` for all four settings after
-    /// session reset, overriding any nonzero startup or role/database defaults.
-    /// Use this only when cooperative operation contexts or application policy
-    /// bound execution instead of server timeouts.
+    /// Explicitly disable all four PostgreSQL server timeouts (`0ms`), overriding any
+    /// nonzero startup or role defaults.
     #[must_use = "pass the declared timeouts to PgSessionProfile::new"]
     pub const fn disabled() -> Self {
         Self {
@@ -131,15 +109,8 @@ impl PgSessionTimeouts {
     }
 }
 
-/// Explicit policy re-established after session reset. Names are quoted as
-/// identifiers; setting values are bound parameters. No setup callback can run
-/// application SQL before the policy is checked.
-/// PostgreSQL 18 is the minimum supported server.
-///
-/// Search-path schemas are a trust declaration: only include schemas whose
-/// object creators you trust. `pg_catalog` is implicitly searched first and
-/// `pg_temp` is explicitly last. The first supplied schema receives unqualified
-/// DDL. All supplied schemas must exist and be usable by the effective role.
+/// PostgreSQL 18+ session policy re-established and verified after session reset.
+/// Only include trusted schemas in `search_path`; `pg_catalog` is first and `pg_temp` last.
 ///
 /// ```no_run
 /// # async fn example(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
@@ -193,32 +164,8 @@ impl fmt::Debug for PgSessionProfile {
 }
 
 impl PgSessionProfile {
-    /// Declare roles, an ordered trusted schema path, and all four validated
-    /// server timeouts.
-    ///
-    /// All four timeout values in `timeouts` are applied after reset and
-    /// checked at scope boundaries, including explicit zeros from
-    /// [`PgSessionTimeouts::disabled`] or [`PgSessionTimeouts::new`]. No policy
-    /// is inferred from SQLx hooks or the authenticated user's privileges.
-    ///
-    /// The minimum supported server is PostgreSQL 18. Unsupported settings fail
-    /// setup before application access, including when set to zero.
-    ///
-    /// Server termination does not cancel Rust work or release a held pool lease.
-    /// Use [`crate::run_atomic_profiled_in`] for a cooperative operation budget.
-    /// Arbitrary SQL can alter settings before revalidation; this is not a sandbox.
-    ///
-    /// Migration: `PgSessionProfile::with_timeouts` has been removed and
-    /// `PgSessionProfile::new` now takes a validated [`PgSessionTimeouts`] as
-    /// its fourth argument instead of raw timeout durations. Replace
-    /// `PgSessionProfile::with_timeouts(..., statement, lock, idle, transaction)`
-    /// with `PgSessionProfile::new(..., PgSessionTimeouts::new(statement, lock, idle, transaction)?)`,
-    /// and replace former five-argument `PgSessionProfile::new(..., statement, lock)`
-    /// calls with explicit [`PgSessionTimeouts::new`] bounds or
-    /// [`PgSessionTimeouts::disabled`] when all four timeouts are intentionally
-    /// disabled.
-    ///
-    /// Passing raw statement and lock timeouts to `new` does not compile:
+    /// Declare roles, a trusted `search_path`, and validated [`PgSessionTimeouts`] for
+    /// PostgreSQL 18+. Use [`crate::run_atomic_profiled_in`] for cooperative Rust budgets.
     ///
     /// ```compile_fail,E0061
     /// use batter_sqlx::PgSessionProfile;
@@ -232,8 +179,6 @@ impl PgSessionProfile {
     ///     Duration::from_secs(5),
     /// );
     /// ```
-    ///
-    /// The former `with_timeouts` spelling has been removed:
     ///
     /// ```compile_fail,E0599
     /// use batter_sqlx::PgSessionProfile;
@@ -288,12 +233,9 @@ impl PgSessionProfile {
         })
     }
 
-    /// Declare a custom dotted setting (for example an application tenant GUC),
-    /// application_name, or timezone. Authority, path, transaction defaults and
-    /// timeouts cannot be overridden through this extension point. Values must
-    /// round-trip through current_setting exactly. Names are ASCII-lowercased
-    /// before validation; case-variant duplicates are rejected. Values are not
-    /// normalized. See [`Self::reset_and_apply`] for setup-error logging limits.
+    /// Declare a custom dotted GUC, `application_name`, or `timezone` (ASCII-lowercased;
+    /// case-variant duplicates and policy-managed settings are rejected). Values must
+    /// round-trip verbatim through `current_setting` (see [`Self::reset_and_apply`]).
     pub fn with_setting(
         mut self,
         name: impl Into<String>,
@@ -331,16 +273,9 @@ impl PgSessionProfile {
         self.timeouts
     }
 
-    /// Reset an exclusively owned idle session, then establish and verify policy.
-    /// This performs no application work and returns no lasting validity witness.
-    /// The resource owner must retire the connection on failure/cancellation.
-    ///
-    /// Every failure is returned as [`sqlx::Error::Configuration`] containing a
-    /// [`crate::SqlxFailure`]. Default Debug/Display, including SQLx pool-hook
-    /// error logs, omit native contents. Trusted callers can downcast that
-    /// payload and inspect `SqlxFailure::native()` or its error source. This does
-    /// not redact error-chain reporters, independent SQLx query/notice logging,
-    /// or PostgreSQL server logs; configure those separately.
+    /// Reset an idle session and apply/verify this profile; retire the connection on failure or
+    /// cancellation. Failures return [`sqlx::Error::Configuration`] wrapping a redacted
+    /// [`crate::SqlxFailure`] (`SqlxFailure::native()` exposes the underlying cause).
     pub async fn reset_and_apply(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
         async {
             sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;

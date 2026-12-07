@@ -1,20 +1,6 @@
-//! Protected startup through shutdown and independent diagnostic finalization.
-//!
-//! [`start_with_readiness`] also owns an optional absolute readiness deadline
-//! and transfers typed initialization output once, after readiness. Its
-//! [`StartingService::into_ready`] retains full completion on failure. Existing
-//! unit-output consumers may use [`start`]. Owners and observers expose current
-//! lifecycle status and a retained first-readiness outcome.
-//!
-//! [`start`] consumes an inert [`crate::startup::ScopedStartup`], installs explicitly supplied
-//! diagnostics, and owns both until completion. It accepts no arbitrary service
-//! future: only the protected startup/driver path can release diagnostics for
-//! finalization. Owner loss requests drain; borrowed wait cancellation does not.
-//! Diagnostic panics retain their payload separately from the original service
-//! result. The runtime must outlive all phases; synchronous or non-yielding
-//! diagnostic code cannot be preempted by an asynchronous deadline. The
-//! executable root that calls [`start`] installs [`crate::redacting_panic_hook`]
-//! as the first statement of `main`; the service installs no panic hook.
+//! Protected service lifecycle from [`crate::startup::ScopedStartup`] through diagnostic
+//! finalization via [`start`] or [`start_with_readiness`]. Dropping the owner requests drain;
+//! binaries must install [`crate::redacting_panic_hook`] at the start of `main`.
 //!
 //! ```no_run
 //! use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor},
@@ -50,17 +36,9 @@ pub use report::{DiagnosticOutcome, ServiceCompletion, ServiceOutcome};
 use crate::completion::wait_published;
 use tokio::sync::watch;
 
-/// Lower-level extension seam for supported diagnostic adapters.
-///
-/// Installation must be synchronous and inert with respect to application work.
-/// The returned future owns periodic work and must await `completion` before
-/// collecting its final snapshot or closing resources. It must bound its own
-/// I/O and retain transport failures in `Report`. Implementations may run before
-/// startup's first poll and must not drive or cancel the service themselves.
-/// These obligations belong to adapter implementations; use a supported adapter
-/// for the protected consumer path. A custom implementation can violate them.
-/// Installation and future panics are isolated, but blocking/non-yielding code,
-/// aborting panics and runtime death cannot be shielded.
+/// Extension seam for diagnostic adapters (prefer supported adapters).
+/// Installation must be synchronous and inert; the task awaits `completion` before
+/// finalizing `Report`, bounds its own I/O, and never drives or cancels the service.
 pub trait Diagnostics: Send + 'static {
     /// Adapter-owned report, retained separately from the service result.
     type Report: Send + Sync + 'static;
@@ -83,10 +61,8 @@ pub trait Diagnostics: Send + 'static {
 pub struct DiagnosticCompletion(watch::Receiver<Option<CompletionCoverage>>);
 
 impl DiagnosticCompletion {
-    /// Wait for retained startup failure cleanup or running-driver completion.
-    /// The witness describes report coverage, not global process quiescence.
-    /// Panics if runtime destruction prevents publication. Cancelling this wait
-    /// does not cancel service execution or cleanup.
+    /// Wait for service completion retention before diagnostic finalization.
+    /// Cancelling does not stop the service; panics if runtime shutdown prevents publication.
     pub async fn wait(self) -> RetainedCompletion {
         RetainedCompletion(
             wait_published(self.0)

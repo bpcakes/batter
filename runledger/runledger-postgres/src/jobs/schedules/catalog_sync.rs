@@ -7,21 +7,9 @@ use super::super::types::{
 use super::persistence::{ScheduleActiveStatePolicy, persist_job_schedule_tx};
 use super::validation::validate_job_schedule_upsert;
 
-/// Upserts catalog-owned schedules inside an existing transaction.
-///
-/// On conflict, catalog sync preserves insert-only fields such as
-/// `organization_id`, preserves the scheduler cursor unless the cron expression
-/// changes, and applies each entry's `is_active` value as the desired active
-/// state. This differs from [`crate::jobs::upsert_job_schedule_tx`], which intentionally
-/// preserves the stored active state on conflict.
-///
-/// Entries are upserted one at a time so callers can add per-entry error context
-/// around failures.
-///
-/// # Errors
-/// Returns an error if any entry fails validation or persistence. The caller is
-/// responsible for adding per-entry context if it needs to report the failing
-/// schedule name.
+/// Upserts catalog-owned schedules one by one inside an existing transaction.
+/// Unlike [`crate::jobs::upsert_job_schedule_tx`], applies `is_active` on conflict while
+/// preserving `organization_id` and unchanged cron cursors.
 pub async fn sync_catalog_job_schedules_tx(
     tx: &mut DbTx<'_>,
     entries: &[JobScheduleCatalogSyncEntry<'_>],
@@ -66,13 +54,8 @@ async fn upsert_catalog_job_schedule_tx(
     .await
 }
 
-/// Deactivates enabled schedules whose names are in `scope_names` but absent
-/// from `present_names`.
-///
-/// Schedules outside `scope_names` are never modified.
-///
-/// # Errors
-/// Returns an error if PostgreSQL rejects the update.
+/// Deactivates enabled schedules in `scope_names` that are absent from `present_names`.
+/// Schedules outside `scope_names` are left untouched.
 pub async fn deactivate_schedules_absent_from_names_tx(
     tx: &mut DbTx<'_>,
     scope_names: &[String],

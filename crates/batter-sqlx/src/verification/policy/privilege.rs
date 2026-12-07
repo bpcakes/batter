@@ -64,10 +64,7 @@ pub struct RelationPolicy {
     pub columns: Vec<ColumnPolicy>,
     /// Permit a role reachable by the login to own this relation.
     pub allow_owner: bool,
-    /// Explicitly allow the default PUBLIC USAGE on this relation's
-    /// composite row type. PostgreSQL creates that type with PUBLIC USAGE;
-    /// the allowance is kept on the relation policy so ordinary table policy
-    /// does not require a duplicate `TypePolicy` entry.
+    /// Allow the default `PUBLIC` `USAGE` grant on this relation's composite row type.
     pub allow_row_type_public_usage: bool,
 }
 
@@ -162,14 +159,9 @@ pub struct RolePolicy {
     /// Permit a reachable role with `BYPASSRLS`.
     pub allow_bypass_rls: bool,
     /// Roles for which reachable `ADMIN` authority is explicitly permitted.
-    ///
-    /// An allowed target is still treated as a role the login can grant back
-    /// to itself. Its attributes, predefined capabilities, ownership and ACL
-    /// authority therefore remain subject to the rest of this policy.
+    /// Allowed targets remain subject to attribute, capability, ownership, and ACL policy.
     pub allowed_admin_roles: Vec<Identifier>,
-    /// Explicitly permitted PostgreSQL predefined roles. Role names with a
-    /// `pg_` prefix are not treated as predefined without this catalog-known
-    /// allowlist entry.
+    /// Explicitly permitted PostgreSQL predefined roles (`pg_*` requires catalog confirmation).
     pub allowed_predefined_roles: Vec<Identifier>,
 }
 

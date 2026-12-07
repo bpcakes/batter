@@ -13,98 +13,10 @@ mod forced_close;
 
 pub use forced_close::ForcedCloseIo;
 
-/// Register an already-bound native Axum server as a supervised critical task
-/// through constrained registration authority.
-///
-/// This is the companion to [`batter_core::startup::Startup::scoped`]: it
-/// prevents the adapter from receiving process-start or cleanup-extraction
-/// authority. A direct [`Supervisor`](batter_core::lifecycle::Supervisor) is
-/// also a registration target. The listener type is inferred, preserving
-/// explicit target arguments such as `register_http_in::<Supervisor>(...)`.
-///
-/// `listener` is any bound [`axum::serve::Listener`]: [`tokio::net::TcpListener`],
-/// [`tokio::net::UnixListener`], or an application-owned listener such as one
-/// that completes TLS handshakes before yielding a connection. Batter owns no
-/// transport policy. Binding, certificates, private keys, protocol versions,
-/// ALPN, client-certificate rules and handshake concurrency stay with the
-/// application's listener. Axum 0.8.9 additionally requires the listener's
-/// address type to implement [`Debug`].
-///
-/// Bind the listener and finish router/resource initialization in [`batter_core::startup::Startup`]
-/// before calling this. Registration transfers listener ownership, does not poll
-/// the server, and releases it on registration failure or abandoned startup.
-/// Cancelling a borrowed startup waiter leaves the owner intact. Dropping the
-/// startup owner requests drain; the live coordinator releases the registered
-/// listener before awaiting dependent startup cleanup. Observers can await that
-/// cleanup report without retaining running ownership.
-/// The task acknowledges startup when it runs, then serves until native drain.
-/// Application approval and a running supervisor are still required for readiness.
-/// After startup transfers the running owner, use
-/// [`batter_core::lifecycle::RunningSupervisor::wait_checked`] to propagate an
-/// unsuccessful process report; registration alone proves no clean shutdown.
-///
-/// The task prepares the router once when it starts serving, through Axum's
-/// make-service conversion, and every connection serves a clone of that
-/// prepared router. Axum builds a [`Router::layer`] layer separately for each
-/// route and method, so state a layer creates when built, such as a
-/// `ConcurrencyLimitLayer` semaphore, is shared by all connections for that
-/// route and method; it is neither rebuilt per connection nor one server-wide
-/// value.
-///
-/// Axum internally spawns connection and graceful-signal tasks, and its graceful
-/// return waits for every connection. A connection can outlast drain without
-/// limit: a response body that stays pending, a peer that stops reading a large
-/// response, or a request head that never completes. The registered task
-/// therefore wraps the listener, so every accepted connection's reads and
-/// writes fail once forced cancellation is halfway to the supervisor's
-/// [abort deadline](batter_core::lifecycle::ShutdownSignal::abort_deadline).
-/// The first half of the cancel allowance lets cancelled handlers write their
-/// interruption responses. In the second, Hyper ends each remaining connection
-/// in that connection's own task. Axum's graceful wait returns before that task
-/// destroys the handler future or response body the connection still holds, so
-/// the registered task also waits until every accepted connection's service,
-/// response futures and response bodies are destroyed: the wrapper is then
-/// joined, not aborted, and dependent cleanup runs with `forced_cancellation`
-/// reported, never beside such a destructor. One still running at the abort
-/// deadline leaves the wrapper to be aborted and cleanup skipped. The peer sees a truncated
-/// message or a closed connection; an HTTP/1.0 peer receiving a body without a
-/// declared length cannot tell that close from the message's end.
-///
-/// A zero cancel allowance leaves no such interval, so the I/O is never closed,
-/// and a connection task that never yields cannot be ended this way. In both
-/// cases the wrapper is aborted, which does not prove its descendants stopped,
-/// and the supervisor conservatively skips cleanup. A connection upgraded
-/// over HTTP/1 leaves Axum's connection accounting at the upgrade, and Hyper
-/// destroys its service and response body there, so the completion wait does
-/// not include it either (the cause is read from Hyper's source; a joined
-/// shutdown beside a live upgraded connection is exercised): the task
-/// that holds it belongs to the application and is never joined here, and its
-/// I/O fails only if this server is still running when the close happens,
-/// which that connection itself does not prolong.
-/// The I/O inside an HTTP/1 upgrade is the listener's wrapped in
-/// [`ForcedCloseIo`], which is the type to name when recovering it by
-/// downcast, and which returns the listener's own. None of this is claimed
-/// for an HTTP/2 upgrade, which is one stream of a connection the server
-/// keeps driving and has no socket of its own (read from Hyper's source;
-/// HTTP/2 is not exercised).
-/// Request deadlines/observations do not bound streaming bodies or WebSockets.
-/// The native server retries accept errors; it does not report them as task exits.
-/// No bind policy, signals, budgets, subscriber or runtime are installed here.
-///
-/// A custom listener's `accept` is polled only inside this registered task, and
-/// Axum's trait requires it to handle and retry its own accept errors rather
-/// than return them, so accept failures never reach the component exit. When
-/// drain arrives, the accept in progress — including a handshake driven inside
-/// it — is dropped without being awaited, and the listener is released before
-/// connection completion is awaited. Work the listener spawned onto the runtime
-/// instead of polling inside `accept` is a detached descendant: exactly like
-/// Axum's own connection tasks, registration proves nothing about its
-/// termination, and a wrapper abort or panic still conservatively skips cleanup.
-///
-/// This helper does not install [`axum::extract::ConnectInfo`]. Use
-/// [`register_http_with_connect_info_in`] when middleware or handlers need the
-/// listener's own peer address.
-/// See the runnable `http_service` example for owned startup and signal composition.
+/// Register a bound [`axum::serve::Listener`] and router as a supervised critical task.
+/// Transfers listener ownership, acknowledges startup, and forcibly closes lingering I/O at
+/// half the cancel allowance (a zero allowance aborts the task and skips cleanup). Does not
+/// install `ConnectInfo` (see [`register_http_with_connect_info_in`]) or bound upgrades.
 ///
 /// ```no_run
 /// use axum::{Router, routing::get};
@@ -126,10 +38,6 @@ pub use forced_close::ForcedCloseIo;
 /// }
 /// ```
 ///
-/// Any other bound listener registers through the same helper. An application
-/// that owns a TLS listener writes the accept and handshake policy itself and
-/// keeps Batter's lifecycle contract:
-///
 /// ```no_run
 /// use axum::{Router, routing::get, serve::Listener};
 /// use batter_core::registration::RegistrationTarget;
@@ -149,13 +57,6 @@ pub use forced_close::ForcedCloseIo;
 ///     Ok(())
 /// }
 /// ```
-///
-/// Migration: `batter_axum::register_http_in` moved to
-/// `batter_axum::low_level::register_http_in` with the same caller obligations.
-///
-/// Migration: `batter_axum::low_level::register_http`, the direct-supervisor
-/// signature of this helper, is removed. Pass the same `&mut Supervisor` here;
-/// the contract is unchanged.
 pub fn register_http_in<T: RegistrationTarget + ?Sized>(
     target: &mut T,
     name: &'static str,
@@ -165,31 +66,8 @@ pub fn register_http_in<T: RegistrationTarget + ?Sized>(
     register_http_impl(target.registration(), name, listener, application)
 }
 
-/// Register a native Axum server with the listener's own peer available to the router.
-///
-/// This opt-in companion to [`register_http_in`] installs
-/// [`axum::extract::ConnectInfo<L::Addr>`](axum::extract::ConnectInfo) using
-/// Axum's native make-service conversion, which prepares the router once exactly
-/// as [`register_http_in`] describes. For a [`tokio::net::TcpListener`] the
-/// extension stays `ConnectInfo<SocketAddr>`: middleware and handlers receive
-/// the accepted socket's remote address, including its port. For another
-/// listener it carries whatever that listener reports as the accepted peer, so
-/// a TLS listener over TCP still yields the direct TCP peer. Behind a proxy
-/// this is the proxy's address; forwarded headers are not interpreted.
-/// Authentication, proxy trust and any application middleware that replaces
-/// extensions remain application-owned.
-///
-/// Pinned Axum 0.8.9 implements `Connected` for a plain listener only for
-/// `TcpListener`, and generically for [`axum::serve::TapIo`]. This helper
-/// therefore wraps the listener with an empty
-/// [`tap_io`](axum::serve::ListenerExt::tap_io), which changes no accepted
-/// connection and no reported address. Applications need no such wrapper of
-/// their own, and the extra address bounds are Axum's `Connected` requirements.
-///
-/// Listener transfer, startup acknowledgement, graceful drain, released pending
-/// accepts, forced connection close and conservative cleanup after wrapper
-/// abortion have the same contract as [`register_http_in`]. No custom connection-info type or
-/// make-service is accepted.
+/// Companion to [`register_http_in`] installing `ConnectInfo<L::Addr>` from the listener's
+/// accepted peer address; forwarded proxy headers are not interpreted.
 ///
 /// ```no_run
 /// use axum::{Router, extract::ConnectInfo, routing::get};
@@ -210,9 +88,6 @@ pub fn register_http_in<T: RegistrationTarget + ?Sized>(
 /// }
 /// ```
 ///
-/// An application-owned TLS listener that reports the accepted TCP socket keeps
-/// the same `ConnectInfo<SocketAddr>` handlers:
-///
 /// ```no_run
 /// use axum::{Router, extract::ConnectInfo, routing::get, serve::Listener};
 /// use batter_core::registration::RegistrationTarget;
@@ -231,9 +106,6 @@ pub fn register_http_in<T: RegistrationTarget + ?Sized>(
 ///     Ok(())
 /// }
 /// ```
-///
-/// Migration: `batter_axum::register_http_with_connect_info_in` moved to
-/// `batter_axum::low_level::register_http_with_connect_info_in` with the same caller obligations.
 pub fn register_http_with_connect_info_in<T: RegistrationTarget + ?Sized>(
     target: &mut T,
     name: &'static str,

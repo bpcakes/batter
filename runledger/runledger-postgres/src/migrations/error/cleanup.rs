@@ -4,14 +4,8 @@ use sqlx::migrate::MigrateError;
 
 use super::SchemaCompatibilityError;
 
-/// Both an owned migration/preparation operation and its lock release failed.
-///
-/// The original operation error retains any index phase, recorded version and
-/// session-restoration failure. The unlock error is independent of it. Neither
-/// failure authorizes replay or proves remote session termination; connection
-/// retirement remains armed. Direct `Debug` and `Display` redact both causes.
-/// Accessors and `Error::source()` (the operation error) are for trusted
-/// inspection: chain-walking reporters can disclose native SQL/error details.
+/// Both an owned migration operation and its lock release failed (connection retires).
+/// Default `Debug`/`Display` redact both causes; inspect via accessors or `Error::source()`.
 ///
 /// ```rust,no_run
 /// # async fn demo(db: &runledger_postgres::RunledgerDatabase) {

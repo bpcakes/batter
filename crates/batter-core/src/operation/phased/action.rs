@@ -2,11 +2,8 @@ use std::{future::Future, pin::Pin};
 
 type ActionFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
-/// An owned async closure executed with the library's current phase scope.
-///
-/// Implemented for `async move |scope| { ... }` with a `Send` future. Output
-/// cannot borrow the scope. Manual implementations are sealed; the library
-/// supplies the phase and boxes its future. See [`super::PhasedOperation`].
+/// Sealed async closure trait executed with a phase scope (`async move |scope| { ... }`
+/// returning a `Send` future); see [`super::PhasedOperation`].
 pub trait PhaseAction<S, T, E>:
     for<'a> AsyncFnOnce(&'a mut S) -> Result<T, E> + Send + 'static
 {

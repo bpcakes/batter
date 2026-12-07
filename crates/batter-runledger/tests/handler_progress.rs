@@ -1,10 +1,4 @@
-//! Progress persistence and declaration contracts of the worker-free handler
-//! drive: the in-memory row merges like the queue row, refuses writes at the
-//! deadline, starts from the declared checkpoint and retained progress, which
-//! bounds a resumed attempt's writes, a budget is accepted like any root
-//! budget, and a claimed context reaches the handler unchanged once its run
-//! and attempt are positive. Exit and dispatch contracts are in
-//! `src/test_support/invocation_tests.rs`.
+//! Tests for progress persistence and declaration contracts of the worker-free handler driver.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 

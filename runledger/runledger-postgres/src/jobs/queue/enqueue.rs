@@ -119,19 +119,8 @@ pub(super) enum IntentEnqueueResolution {
     },
 }
 
-/// Enqueues a job and returns the existing job id for an identical keyed retry.
-///
-/// Use this for one independent unit of retried work. If the work has
-/// dependencies, fan-out/fan-in, or needs to be canceled as one logical run, use
-/// the workflow DAG APIs instead: build a `WorkflowRunEnqueue` with
-/// `WorkflowRunEnqueueBuilder` and `WorkflowStepEnqueueBuilder`, then call
-/// `enqueue_workflow_run` or `enqueue_workflow_run_tx`.
-///
-/// Idempotency is strict for the submitted request snapshot, including the
-/// requested initial stage and schedule. Later runtime mutations of those
-/// fields do not affect retries because keyed rows compare the stored original
-/// request. Unkeyed rows do not store snapshots, and keyed rows without
-/// snapshots are rejected by the idempotency cutover.
+/// Enqueues a job in `tx` and returns the existing ID for an identical keyed retry.
+/// Idempotency compares the full canonical request snapshot; use workflow APIs for DAGs.
 pub async fn enqueue_job_with_outcome_tx(
     tx: &mut DbTx<'_>,
     payload: &JobEnqueue<'_>,
@@ -156,18 +145,8 @@ where
     .await
 }
 
-/// Enqueues a job that must exclusively own one durable execution resource
-/// while leased.
-///
-/// Jobs blocked by an existing owner remain pending and consume neither an
-/// attempt nor a returned claim slot. Claim ordering is evaluated within a
-/// worker's allowed job-type set, so workers with different type filters can
-/// choose different heads for the same resource; the resource claim still
-/// enforces mutual exclusion. Keys must be non-blank and at most 512 bytes.
-/// Their scope is global across organizations; namespace them in the
-/// application when tenants must not coordinate. For an idempotently keyed
-/// job, the resource key is part of the canonical enqueue request and cannot
-/// change on retry.
+/// Enqueues a job requiring exclusive ownership of one global execution resource key.
+/// Key must be non-blank, at most 512 bytes, and part of the canonical idempotency request.
 pub async fn enqueue_job_with_execution_resource_tx(
     tx: &mut DbTx<'_>,
     payload: &JobEnqueue<'_>,
@@ -742,15 +721,8 @@ fn legacy_job_idempotency_snapshot_missing_error(job_type: &str, job_id: Uuid) -
     ))
 }
 
-/// Enqueues a job in its own transaction.
-///
-/// Use this for one independent unit of retried work. For dependent work, use
-/// the workflow DAG APIs instead of polling job state or enqueueing follow-up
-/// jobs from handlers.
-///
-/// Calls without an idempotency key always create a new job. Calls with an
-/// idempotency key return the existing job id only when the canonical request
-/// snapshot matches.
+/// Enqueues a job in its own transaction, reusing existing IDs on matching keyed retries.
+/// Use workflow DAG APIs instead of polling or child-job enqueueing for dependent work.
 pub async fn enqueue_job(pool: &DbPool, payload: &JobEnqueue<'_>) -> Result<Uuid> {
     let mut tx = pool
         .begin()
@@ -763,9 +735,8 @@ pub async fn enqueue_job(pool: &DbPool, payload: &JobEnqueue<'_>) -> Result<Uuid
     Ok(id)
 }
 
-/// Enqueues a job and commits its own transaction, reporting Inserted/Existing.
-/// Identical keyed requests reuse the existing row; changed requests still fail.
-/// Returned state is an observation at commit, not a lock held after return.
+/// Enqueues a job in its own transaction and reports `Inserted` or `Existing`.
+/// Returned state is a point-in-time observation at commit; changed keyed requests fail.
 pub async fn enqueue_job_with_outcome(
     pool: &DbPool,
     payload: &JobEnqueue<'_>,

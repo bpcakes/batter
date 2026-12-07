@@ -76,14 +76,9 @@ impl<T, E> fmt::Debug for PhasedJobFailure<T, E> {
     }
 }
 
-/// Application phases registered through [`PhasedJob`]. Both callbacks may
-/// borrow `self` and native execution services across awaits.
-///
-/// The adapter owns ordering, phase deadlines, child cancellation, destruction
-/// and failure retention. An early `?` or panic in work still reaches finalization
-/// while the invocation remains live. The final completion is accepted only
-/// when both phases succeed, unless [`Self::settle_late`] explicitly settles a
-/// qualifying late value. Application error/retry policy stays in `failed`.
+/// Work and finalization callbacks registered through [`PhasedJob`].
+/// Finalization runs even if work errors or panics while live; use [`Self::settle_late`]
+/// to recover a late value, and classify application failures in `failed`.
 #[async_trait]
 pub trait PhasedJobHandler: Send + Sync {
     /// Provisional work output, available to finalization by reference.
@@ -99,15 +94,9 @@ pub trait PhasedJobHandler: Send + Sync {
         &self,
         scope: JobFinalization<'_, Self::Output, Self::Error>,
     ) -> Result<JobCompletion, Self::Error>;
-    /// Optionally settle a retained successful value after work's shortened
-    /// deadline. Default: decline recovery and call [`Self::finalize`].
-    ///
-    /// Called only without work cancellation or panic. An accepted proposal
-    /// replaces ordinary finalization; errors, interruption and destruction
-    /// panics still reach [`Self::failed`] with both phase outcomes. The adapter
-    /// accepts recovery only after successful finalization and a final native
-    /// authority check. Settlement cannot make application writes and native
-    /// completion persistence atomic.
+    /// Optionally settle a late successful work value; defaults to calling [`Self::finalize`].
+    /// Accepted proposals replace finalization after a final authority check; errors or panics
+    /// still reach [`Self::failed`].
     ///
     /// ```
     /// # use batter_runledger::{LateJobFinalization, LateJobSettlement};
@@ -139,43 +128,13 @@ pub trait PhasedJobHandler: Send + Sync {
     }
 }
 
-/// A native handler whose work/finalization sequence is owned by the adapter.
-/// Register this value directly with the native registry or catalog.
-///
-/// Migration: `job_phases` was removed. Move work and finalization into
-/// `PhasedJobHandler` and register this adapter. No deprecated shim is kept
-/// because exposing the phase pair restores skipped or reordered finalization.
+/// Native handler adapter owning ordered work/finalization phases and phase deadlines.
+/// Interrupted phases report via [`JobExecution::record_contained_interruption`]; work needing
+/// a recoverable timeout must use an earlier child deadline than the phase backstop.
 ///
 /// ```compile_fail,E0432
 /// use batter_runledger::job_phases;
 /// ```
-///
-/// No separately cancellable phase runner is exposed on the consumer path.
-/// The native worker owns the entire invocation. Lease loss, the native deadline
-/// or task destruction ends that authority and may interrupt finalization; this
-/// does not promise asynchronous Drop, detached-task joins or remote rollback.
-/// It cannot run finalization after native invocation death. Custom runtimes
-/// must obey `JobHandler::execute_with_services`'s ownership contract.
-///
-/// A phase the adapter interrupts is reported to the native runtime through
-/// [`JobExecution::record_contained_interruption`] as soon as its future is
-/// destroyed, before `failed` runs: a panic while creating, polling or
-/// destroying a phase future, or a phase future destroyed while pending at its
-/// deadline or after cancellation. Each interrupted phase produces one report.
-/// If destruction also panics, the first interruption determines the report
-/// and the phase outcome retains the destruction panic. The worker records
-/// the report as a handler panic or timeout, which disqualifies dependency
-/// cleanup under conservative registration. A phase that returned, even late or with an error,
-/// reports nothing if its future was destroyed without panic. A phase that
-/// never started also reports nothing. Reporting does not alter the
-/// handler's return value, so `failed` still classifies the durable outcome
-/// when the handler returns before the native deadline and while its lease
-/// remains valid; otherwise the worker may interrupt finalization before
-/// `failed` runs or supersede its returned failure with `job.timeout_exceeded`
-/// or a lease-loss abort. The phase deadline is therefore a backstop: work that turns
-/// an expired wait into its own result needs an earlier budget, such as
-/// `scope.context().child_until(earlier)`. A wait that shares the phase deadline
-/// can lose to the adapter, which checks the deadline before polling work.
 ///
 /// ```
 /// use batter_runledger::{PhasedJob, PhasedJobHandler, PhasedJobFailure, JobWork, JobFinalization};
@@ -207,10 +166,11 @@ pub trait PhasedJobHandler: Send + Sync {
 /// # let _ = handler;
 /// # Ok::<(), batter_core::ConfigurationError>(())
 /// ```
-/// Work cannot access finalization or forge its scope:
+///
 /// ```compile_fail,E0599
 /// fn early(work: batter_runledger::JobWork<'_>) { work.finalization(); }
 /// ```
+///
 /// ```compile_fail,E0451
 /// fn forge(execution: runledger_core::jobs::JobExecution<'_>,
 ///     context: &batter_core::operation::OperationContext) {
@@ -222,11 +182,8 @@ pub struct PhasedJob<H> {
     reserve: Duration,
 }
 impl<H: PhasedJobHandler> PhasedJob<H> {
-    /// Validate a positive, clock-representable reserve of at most one year
-    /// before registration. Per-invocation checks reject deadlines that leave
-    /// no work time before any callback runs.
-    /// Migration: `job_phases(execution, Duration::ZERO)` had no reserve; this
-    /// protected handler requires a positive reserve for finalization.
+    /// Wrap `handler` with a positive finalization reserve (at most one year).
+    /// Rejects zero or out-of-range reserves before registration.
     pub fn new(handler: H, reserve: Duration) -> Result<Self, ConfigurationError> {
         OperationPhases::validate_reserve(reserve)?;
         Ok(Self { handler, reserve })

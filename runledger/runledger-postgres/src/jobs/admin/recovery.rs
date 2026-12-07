@@ -72,13 +72,8 @@ const fn cancellation_scope_predicate(scope: JobCancellationScope) -> (bool, Opt
 }
 
 /// Cancels a pending or leased job within an explicit authorization scope.
-/// Owns a READ COMMITTED transaction independently of the session default.
-/// A begin failure retains its SQLx source under the fixed internal
-/// [`QueryErrorKind::TransactionBeginFailed`] classification, never a statement-level
-/// business/validation code. A failed operation is rolled back explicitly; if rollback
-/// also fails, [`crate::Error::RollbackFailure`] retains both causes. A commit error is
-/// the separate [`crate::Error::CommitUnconfirmed`] outcome: it does not prove that
-/// cancellation failed, that it rolled back, or that replay is safe.
+/// Owns a `READ COMMITTED` transaction; [`crate::Error::CommitUnconfirmed`] never proves
+/// cancellation failed or that replay is safe.
 pub async fn cancel_job_with_scope(
     pool: &DbPool,
     scope: JobCancellationScope,
@@ -113,10 +108,8 @@ pub async fn cancel_job_with_scope(
     Ok(record)
 }
 
-/// Cancels a pending or leased job using the legacy nullable scope.
-///
-/// `Some(organization_id)` matches that exact organization, while `None` is an
-/// admin wildcard across global and organization-owned jobs.
+/// Cancels a pending or leased job using a legacy nullable scope.
+/// `Some(id)` matches one organization; `None` is an admin wildcard across all scopes.
 pub async fn cancel_job(
     pool: &DbPool,
     organization_id: Option<Uuid>,
@@ -402,15 +395,8 @@ async fn update_compare_and_requeue_candidate_tx(
     .await
 }
 
-/// Atomically requeues an exactly observed canceled or dead-lettered job in an
-/// internally owned `READ COMMITTED` transaction.
-///
-/// Prefer this convenience API when recovery does not need to compose with
-/// other database changes. Use [`compare_and_requeue_job_tx`] when the mutation
-/// must be part of a caller-owned transaction.
-///
-/// Every normal [`CompareAndRequeueJobOutcome`] is committed before it is
-/// returned. Database errors are rolled back before returning to the caller.
+/// Atomically requeues an observed canceled or dead-lettered job in an owned transaction.
+/// Use [`compare_and_requeue_job_tx`] to compose within a caller-owned transaction.
 pub async fn compare_and_requeue_job(
     pool: &DbPool,
     request: CompareAndRequeueJob<'_>,
@@ -426,20 +412,9 @@ pub async fn compare_and_requeue_job(
     finish_owned_transaction(tx, OPERATION, COMMIT_OPERATION, result).await
 }
 
-/// Atomically requeues an exactly scoped canceled or dead-lettered job only if
-/// its terminal status and run number still match the caller's observation.
-/// `state_policy` explicitly controls whether committed progress/checkpoint
-/// state is carried into the new run or cleared.
-///
-/// The caller transaction must use `READ COMMITTED`. A mismatch against a live
-/// row is read without taking a row lock. If cancellation fenced a leased
-/// handler whose original lease window is still active, this returns
-/// [`CompareAndRequeueJobOutcome::CancellationNotQuiesced`] instead of starting
-/// an overlapping run.
-///
-/// The caller owns `tx`; this function neither commits nor rolls it back.
-/// Missing rows, stale expectations, active cancellation fences, and workflow
-/// rejections do not leave the job row locked in the caller transaction.
+/// Atomically requeues a canceled or dead-lettered job if status and run number match.
+/// Requires `READ COMMITTED`; returns [`CompareAndRequeueJobOutcome::CancellationNotQuiesced`]
+/// if an active lease is still fencing the job. Caller owns `tx`.
 pub async fn compare_and_requeue_job_tx(
     tx: &mut DbTx<'_>,
     request: CompareAndRequeueJob<'_>,

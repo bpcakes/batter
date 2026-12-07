@@ -7,17 +7,9 @@ use std::{convert::Infallible, fmt, panic::AssertUnwindSafe};
 use tokio::{sync::OwnedSemaphorePermit, task::JoinError};
 use tracing::{Dispatch, Span};
 
-/// Why [`Bulkhead::run_blocking`] did not return the closure's value.
-///
-/// Each variant states whether the closure ran and whether it still holds
-/// bulkhead capacity. The enum is exhaustive on purpose: match every variant
-/// in its own arm, because merging [`Self::NotAdmitted`] with
-/// [`Self::Abandoned`] erases the fact that abandoned work is still running.
-/// An application error returned by the closure is not a `BlockingError`; it
-/// stays concrete inside `Ok(Err(error))`.
-///
-/// There are no `From` conversions, so `?` cannot turn an unrelated admission
-/// or interruption failure into one of these outcomes:
+/// Why [`Bulkhead::run_blocking`] did not return the closure's value; application errors stay
+/// in `Ok(Err(error))`. Variants are intentionally exhaustive (distinguishing unstarted from
+/// still-running work), and formatting never inspects a retained panic payload.
 ///
 /// ```compile_fail,E0277
 /// use batter_core::{admission::BlockingError, operation::OperationContext};
@@ -39,51 +31,24 @@ use tracing::{Dispatch, Span};
 ///     Ok(())
 /// }
 /// ```
-///
-/// `Debug` and `Display` never inspect a retained panic payload; read it
-/// explicitly through [`PanicPayload::try_inspect`].
 #[derive(thiserror::Error)]
 pub enum BlockingError {
-    /// Admission was refused or interrupted, including by the context check
-    /// after a permit was granted. The closure was destroyed uncalled, was
-    /// never handed to Tokio and used no capacity.
+    /// Admission was refused or interrupted before handoff; the closure was destroyed uncalled and
+    /// used no bulkhead capacity.
     #[error("blocking work was not admitted and never started")]
     NotAdmitted(#[source] AdmissionError),
-    /// The closure was admitted and handed to Tokio, which destroyed it
-    /// uncalled because its runtime was shutting down; its permit was
-    /// released. Batter never aborts the task, so runtime shutdown is the only
-    /// cause, and Tokio does not guarantee it: a busy blocking thread still
-    /// runs queued closures during shutdown.
-    ///
-    /// A caller can see this only while the runtime's blocking pool is shutting
-    /// down and its time driver has not yet shut down, which depends on the
-    /// runtime flavor. A multi-thread runtime, the `#[tokio::main]` default,
-    /// shuts its pool down while workers still poll its own tasks, on a plain
-    /// drop as well as `Runtime::shutdown_timeout` or `shutdown_background`, so
-    /// those tasks, and calls polled elsewhere, can receive it. A
-    /// current-thread runtime's own tasks never do; only a call that is not one
-    /// of its tasks, such as one polled on another thread under
-    /// `Handle::enter`, can, during `shutdown_timeout` or `shutdown_background`.
-    /// Once the time driver has shut down, a poll panics in the deadline timer
-    /// instead, unless it first observes cancellation, or a deadline that had
-    /// already passed when the context was checked; that returns
-    /// [`Self::NotAdmitted`] before handoff and [`Self::Abandoned`] after it
-    /// (see [`Bulkhead::run_blocking`]).
+    /// The closure was admitted and handed to Tokio, then destroyed unstarted because the runtime
+    /// was shutting down; its permit was released.
     #[error("blocking work was dropped unstarted because its runtime is shutting down")]
     NotStarted,
-    /// The closure was admitted and handed to Tokio, then cancellation or the
-    /// deadline ended this wait. The closure may be queued, running or
-    /// finished; it keeps its permit until it returns or unwinds, and its value
-    /// or panic is destroyed unobserved. Its external effects are unknown, so
-    /// this is not permission to replay it.
+    /// Wait ended by cancellation or deadline after Tokio handoff; the closure may still run and
+    /// keeps its permit until it returns. External effects are unknown, so do not blindly replay.
     #[error(
         "stopped waiting for blocking work; it may still be running and holds its capacity until it returns"
     )]
     Abandoned(#[source] Interruption),
-    /// The closure panicked, or its captures panicked while being destroyed;
-    /// its permit was released after the closure and its captures were
-    /// destroyed. The original payload is retained, and formatting never
-    /// inspects it.
+    /// The closure or its captures panicked; its permit was released after teardown. Retains the
+    /// panic payload without exposing it in `Debug` or `Display`.
     #[error("blocking work panicked")]
     Panicked(PanicPayload),
 }
@@ -100,77 +65,10 @@ impl fmt::Debug for BlockingError {
 }
 
 impl Bulkhead {
-    /// Run synchronous CPU work or blocking I/O on Tokio's blocking pool while
-    /// holding one permit of this bulkhead until `work` returns.
-    ///
-    /// Admission follows [`Self::run`]: the same [`Admission`] policy, the
-    /// same context preflight and the same single bulkhead decision. After a
-    /// permit is granted the context is checked again, so a cancellation, or a
-    /// deadline that passed before its timer fired, still refuses the call. A
-    /// refusal returns [`BlockingError::NotAdmitted`] and destroys `work`
-    /// uncalled; the closure is never handed to Tokio.
-    ///
-    /// Otherwise the permit moves, in the same poll, into the closure handed to
-    /// [`tokio::task::spawn_blocking`]. It is released only after `work`
-    /// returns or unwinds and its captures are destroyed, and before the result
-    /// is delivered, so capacity is already free when `Ok` or
-    /// [`BlockingError::Panicked`] arrives. `work` must finish its work before
-    /// it returns: anything returned as `T` that still has work to do, such as
-    /// a future from `|| async move { .. }`, a `JoinHandle` or a thread handle,
-    /// runs outside the bulkhead, and awaiting a returned future runs it on the
-    /// caller's async thread. Use [`Self::run`] for async work.
-    ///
-    /// The context bounds only the wait, with [`OperationContext::run`]'s
-    /// precedence; a result that becomes ready in the same poll as an
-    /// interruption is discarded. Cancellation, the deadline or dropping this
-    /// future abandons the result, never the work: the closure may be queued,
-    /// running or finished, and it keeps its permit until it returns
-    /// ([`BlockingError::Abandoned`]). Batter never aborts it. An abandoned
-    /// value or panic payload is destroyed unobserved.
-    ///
-    /// `work` runs under the tracing dispatcher captured at first poll, in a
-    /// `batter.blocking_work` span whose parent is the caller's span at
-    /// handoff. A closure that Tokio destroys unstarted is destroyed under the
-    /// same dispatcher and span, and the span itself is closed under that
-    /// dispatcher, so the caller's span is released there too. An abandoned
-    /// value or panic payload, including a capture's panic while Tokio
-    /// destroys the closure unstarted, is also destroyed under that dispatcher,
-    /// even when Tokio destroys it on the blocking thread after the wait ended.
-    /// It is destroyed outside `batter.blocking_work`, but a span it holds
-    /// keeps that span and the caller's open until then. A delivered value is
-    /// the caller's to destroy. The closure receives no context; to stop long
-    /// work early, move a `context.clone()` in and call
-    /// [`OperationContext::check`] between steps.
-    ///
-    /// This is not process-owned work. Drain, dependent cleanup and shutdown
-    /// reports neither wait for nor report an abandoned closure, and Tokio
-    /// cannot terminate one. Runtime destruction waits for started closures
-    /// unless the application root uses `Runtime::shutdown_timeout`, which
-    /// leaves them running.
-    ///
-    /// Capacity counts admitted closures, queued or running, not threads.
-    /// Tokio's blocking pool defaults to 512 threads plus an unbounded queue
-    /// and is shared with `tokio::fs`, DNS resolution and other
-    /// `spawn_blocking` callers.
-    ///
-    /// # Panics
-    ///
-    /// When first polled outside a Tokio runtime, or on a runtime built without
-    /// its time driver (`enable_time`), before admission; later polls keep the
-    /// result wait in that runtime, even from another context, so the deadline
-    /// fires only while that runtime's time driver runs. When polled after that
-    /// runtime has shut its time driver down, in its deadline timer (Tokio's own
-    /// panic), whether waiting for admission or for the result, unless the call
-    /// first observes cancellation, or a deadline that had already passed when
-    /// the context was checked before that timer's first poll; a handed-off
-    /// closure keeps its permit until it returns. After queueing the closure, when the operating
-    /// system refuses to create a blocking thread (Tokio's own panic); the
-    /// queued closure keeps its permit until it runs or the runtime shuts down.
-    ///
-    /// # Examples
-    ///
-    /// This replaces a hand-written helper that enters the bulkhead, moves the
-    /// permit into `spawn_blocking` and awaits the join:
+    /// Run synchronous `work` on Tokio's blocking pool while holding one bulkhead permit until it
+    /// returns and its captures are destroyed. `context` bounds only the wait: interruption or
+    /// dropping the future abandons the result without aborting `work`, which keeps its permit
+    /// until completion. Panics without a time-enabled Tokio runtime or if thread creation fails.
     ///
     /// ```
     /// use batter_core::{

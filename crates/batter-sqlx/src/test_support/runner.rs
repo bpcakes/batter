@@ -27,10 +27,8 @@ pub struct FixtureDatabase {
 }
 
 impl FixtureDatabase {
-    /// Native pools in declaration order, for inspection such as close checks.
-    /// Indexes are unambiguous only for `ConnectionPlan::new`, where every pool
-    /// uses the lease login; for a `ConnectionPlan::declare` plan select pools
-    /// with [`Self::pool`], since an index can reach the owner pool by mistake.
+    /// Native pools in declaration order; for `ConnectionPlan::declare`, select by key with
+    /// [`Self::pool`] to avoid confusing owner and login pools.
     pub fn pools(&self) -> &[PgPool] {
         &self.pools
     }
@@ -45,22 +43,10 @@ impl FixtureDatabase {
     }
 }
 
-/// Borrowed allocation scope for one owned fixture run.
+/// Borrowed allocation scope for an owned fixture run; leases and declared pools register
+/// before waits/checks and remain retained until body exit. Exceeding the harness
+/// lease limit returns an error; join app tasks and close pools before body exit.
 ///
-/// Native acquisition producers register with the independent driver before
-/// their delivery waiter can be cancelled. Producers publish leases/templates
-/// before delivery; every declared pool registers, in declaration order and with
-/// no await in between, before the first connectivity check. An eager
-/// `min_connections` pool's background `after_connect` may already run during
-/// construction. Body exit cannot skip
-/// joining those producers and cleaning their leases. A run retains leases until body exit and rejects batches
-/// exceeding the harness simultaneous-lease limit rather than waiting on its own
-/// held permits. Shared harness owners must release their native capacity for
-/// waiting acquisitions to progress; observation cancellation does not stop them.
-/// Use separate runs for successive batches. Application operations must still be joined before return;
-/// detached server sessions require separate positive quiescence observation.
-///
-/// The allocation scope cannot be moved into a detached task:
 /// ```compile_fail,E0521
 /// use batter_sqlx::test_support::{ConnectionPlan, FixtureError, FixtureSuite};
 /// use sqlx::postgres::PgPoolOptions;
@@ -81,10 +67,8 @@ pub struct FixtureScope {
 }
 
 impl FixtureScope {
-    /// Retain a stable upstream template. Initializer policy remains caller-owned.
-    /// Initializers must explicitly close any pools they create before returning.
-    /// Preparation is an owned producer, so its initializer must be Send and static.
-    /// Cancelling this waiter does not cancel preparation or discard its failure.
+    /// Retain a reusable upstream template; the initializer (`Send + 'static`) must close its
+    /// pools before returning, and cancelling the waiter does not abort preparation.
     pub async fn template<F, Fut>(
         &mut self,
         spec: TemplateSpec,
@@ -120,10 +104,8 @@ impl FixtureScope {
         .await
     }
 
-    /// Register an empty database, then every declared lazy pool, before the first
-    /// connectivity check. Cancelling during the checks leaves the database and
-    /// all its pools registered. SQLx owns background minimum-connection
-    /// maintenance; an eager `min_connections` pool may connect as soon as it exists.
+    /// Register an empty database and all declared pools before running connectivity checks;
+    /// cancelling during checks leaves the database and pools registered for cleanup.
     pub async fn empty(&self, plan: &ConnectionPlan) -> Result<FixtureDatabase, FixtureError> {
         let harness = self.harness.clone();
         self.acquire(plan, async move { harness.empty_database().await })
@@ -236,11 +218,8 @@ impl FixtureScope {
     }
 }
 
-/// A waiter for independently running body/cleanup tasks in the current runtime.
-///
-/// Cancelling `wait` does not abort the driver; another wait observes the same
-/// result. Dropping this handle detaches the driver and loses its report. Runtime
-/// destruction or internal driver failure has no cleanup-completion guarantee.
+/// Handle to an independently running fixture body and cleanup driver; cancelling `wait`
+/// does not abort the driver, while dropping the handle detaches it and loses the report.
 #[must_use = "await the fixture report to observe body and cleanup failures"]
 pub struct FixtureRun<T, E> {
     state: RunState<T, E>,
@@ -253,11 +232,8 @@ enum RunState<T, E> {
 }
 
 impl<T, E> FixtureRun<T, E> {
-    /// Observe for at most `bound`; `Ok(None)` means pending, never clean reuse.
-    /// Only this observation expires; the body and cleanup driver remain owned.
-    /// Cancelling this future likewise leaves `wait`/`wait_for` resumable. A native
-    /// driver JoinError remains distinct from timeout and SQLx close's unit result.
-    /// See [`super::SessionObserver`] for an example.
+    /// Wait up to `bound` for driver completion (`Ok(None)` means still pending, not clean).
+    /// Cancelling or timing out leaves the run resumable; see [`super::SessionObserver`].
     pub async fn wait_for(
         &mut self,
         bound: std::time::Duration,
@@ -268,9 +244,8 @@ impl<T, E> FixtureRun<T, E> {
         }
     }
 
-    /// Snapshot database phases and all observation errors recorded so far.
-    /// Empty progress can mean the body or acquisition producers are still active.
-    /// Completed entries still require inspection of the final report and drain.
+    /// Snapshot current database cleanup phases and observation errors; inspect the final
+    /// `FixtureReport` after completion to confirm all cleanup and drain outcomes.
     pub fn cleanup_progress(&self) -> Vec<super::DatabaseProgress> {
         self.progress
             .lock()
@@ -303,15 +278,8 @@ impl<T, E> FixtureRun<T, E> {
 }
 
 impl FixtureSuite {
-    /// Start an owned body and cleanup driver before returning its waiter.
-    ///
-    /// The body borrows its allocation scope. Every registered database is cleaned
-    /// after body completion/panic, even when an acquisition waiter is abandoned.
-    /// The driver joins native lease/template producers before cleaning databases
-    /// concurrently and draining deferred cleanup. Producer failures remain in the
-    /// report even if the body handled the delivered error. Server shutdown remains
-    /// caller-owned; clones may still have active leases or runs.
-    /// Neither native operation descendants nor retired sessions are implicitly joined.
+    /// Run an owned fixture body and cleanup driver, cleaning every registered database even
+    /// on panic or abandoned acquisition. Caller owns server shutdown and app task joining.
     ///
     /// ```no_run
     /// use batter_sqlx::test_support::{ConnectionPlan, FixtureSuite};

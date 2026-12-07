@@ -1,24 +1,10 @@
 use crate::BoxError;
 use std::{error::Error, fmt};
 
-/// Dynamic application failure for protected initializers that combine
-/// unrelated error types with `?`.
-///
-/// `?` converts every error that converts into [`BoxError`]: any concrete
-/// `Error + Send + Sync + 'static`, `BoxError` itself, `&str` and `String`.
-/// The box is retained unchanged, so a concrete cause remains reachable through
-/// [`Self::downcast_ref`], [`Self::get_ref`] and [`Self::into_inner`], and as the
-/// `source()` of [`super::InitializationError::Application`]. A third-party
-/// dynamic error converts through its own `Into<BoxError>` implementation,
-/// which may wrap its head error so that it is no longer directly
-/// downcastable; apply `?` to the concrete error to keep it downcastable.
-///
-/// Formatting is fixed text and never inspects the cause. The type does not
-/// implement `std::error::Error`: that keeps the blanket `From` conversion
-/// coherent. [`super::InitializationError`]`<ApplicationError>` implements it
-/// instead, so the protected startup failure still propagates with `?`.
-/// Prefer a concrete error type when callers match on it; this type is for
-/// initializers that would otherwise need an adapter.
+/// Dynamic error for protected initializers combining unrelated error types with `?`.
+/// Retains any `Into<BoxError>` unchanged for [`Self::downcast_ref`] and
+/// [`Self::into_inner`]. Formatting is fixed redacted text; `std::error::Error` is
+/// implemented on [`super::InitializationError`]`<ApplicationError>` instead.
 ///
 /// ```
 /// use batter_core::startup::{ApplicationError, InitializationError};

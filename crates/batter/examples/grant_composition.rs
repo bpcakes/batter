@@ -1,6 +1,4 @@
-//! Compose one exact role from the native Runledger and Runlimit grant
-//! requirements plus an application's own objects, using only a `batter`
-//! dependency.
+//! Compose one exact role from Runledger, Runlimit, and application grant requirements.
 
 use batter::sqlx::verification::AuthorityAllowance;
 

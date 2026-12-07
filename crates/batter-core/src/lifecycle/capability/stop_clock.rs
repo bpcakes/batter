@@ -1,19 +1,8 @@
 use super::ShutdownSignal;
 
 impl ShutdownSignal {
-    /// When the owning supervisor stops waiting for cooperative cancellation
-    /// and requests abort of unfinished direct tasks: its recorded stop time
-    /// plus its drain and cancel allowances.
-    ///
-    /// `None` before drain is requested, and always for a standalone handle,
-    /// which no supervisor budget governs. A component that owns descendants
-    /// can use the remaining interval to end them itself, so that it returns
-    /// joined rather than aborted; an abort makes the supervisor skip
-    /// dependent cleanup. This is an observation, not a guarantee: a tighter
-    /// stop clock can move the instant earlier, never later, so read it again
-    /// after waiting or wait for that move with
-    /// [`Self::abort_deadline_before`]; scheduling delay can pass it
-    /// unnoticed; and an abandoned driver cancels without phases.
+    /// Deadline when the supervisor requests abort of unfinished direct tasks, or `None` before
+    /// drain or on a standalone handle. May move earlier; watch [`Self::abort_deadline_before`].
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget,
@@ -37,15 +26,8 @@ impl ShutdownSignal {
         self.shared.abort_deadline()
     }
 
-    /// Wait until [`Self::abort_deadline`] is earlier than `known`, and return
-    /// the new instant.
-    ///
-    /// The deadline moves only earlier, when a component reveals a stop time
-    /// before the recorded one, such as a native runtime that had already
-    /// begun stopping. Work scheduled against a deadline it read waits on this
-    /// beside that work and reschedules when it resolves. It resolves at once
-    /// if the deadline is already earlier, and never for a standalone handle,
-    /// which no supervisor budget governs. Read-only: waiting changes nothing.
+    /// Wait until [`Self::abort_deadline`] moves earlier than `known` and return the new instant.
+    /// Never resolves on a standalone handle; read-only.
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};
@@ -69,20 +51,7 @@ impl ShutdownSignal {
         self.shared.abort_before(known).await
     }
 
-    /// When forced cooperative cancellation was first requested: when the
-    /// owning supervisor's drain phase ended, or when an emergency stop, such
-    /// as an abandoned driver's, requested it. The drain phase ends when its
-    /// allowance runs out if a direct task outlasts it, and earlier once every
-    /// direct task has finished.
-    ///
-    /// `None` until then. The supervisor's driver records the instant as it
-    /// requests the cancellation, before anyone can observe it, so work that
-    /// shares the cancel allowance with the operations cancelled then, such as
-    /// closing connections halfway to [`Self::abort_deadline`], measures from
-    /// here rather than from its own, possibly later, observation of
-    /// [`Self::cancelled`]. The driver's own scheduling delay can still make
-    /// the instant later than the drain allowance. Read-only, like the
-    /// deadline.
+    /// Timestamp when forced cooperative cancellation was first requested, or `None` before then.
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};

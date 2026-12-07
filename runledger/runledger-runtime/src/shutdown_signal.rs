@@ -16,41 +16,10 @@ mod owner;
 
 pub(crate) const TASK_NAME: &str = "shutdown_signal";
 
-/// An owned, supervised input that requests runtime shutdown.
-///
-/// Use [`Self::ctrl_c`] for Ctrl-C, [`Self::fallible`] for a signal that can
-/// fail, or [`Self::infallible`] for a notification with no error result.
-/// Signal errors are retained in the shutdown report. Completion or a caught
-/// polling panic publishes stop as soon as it is observed, before guarded
-/// destruction. Its destruction and join remain tracked settlement obligations. Polling and
-/// destruction panics are retained as joins of the `shutdown_signal` descendant;
-/// neither unwinds the native settlement owner. When both operations panic,
-/// [`crate::RuntimeShutdownReport::signal_panic`] retains both observations.
-/// Dropping an unsubmitted signal also contains destruction panic and emits a
-/// redacted diagnostic; no report exists before submission.
-///
-/// Custom futures must be cancellation-safe: another stop source may win and
-/// drop the signal. They must not leave detached application work using runtime
-/// dependencies. If the budget force-aborts a custom signal, its cancelled join
-/// is retained and dependency cleanup is denied. Only the library-authored
-/// [`Self::ctrl_c`] and [`Self::pending`] listeners can account for owner
-/// cancellation after their guarded destruction joins. Like any Tokio task, a
-/// signal must yield; a blocking poll or destructor cannot be forcibly stopped
-/// by an async shutdown budget.
-/// On Unix, [`Self::ctrl_c`] also requires signal support on the captured Tokio
-/// runtime. Custom runtime builders must call
-/// [`tokio::runtime::Builder::enable_io`] or
-/// [`tokio::runtime::Builder::enable_all`]. If that prerequisite is absent,
-/// Tokio panics while registering the listener; Runledger contains the panic as
-/// signal-panic and descendant-join evidence rather than unwinding settlement.
-/// Containment requires unwinding to reach this owner's boundary: it cannot
-/// recover from `panic = "abort"`, an aborting panic hook, or a double panic
-/// entirely inside application code before its poll or destructor unwinds.
-/// `catch_unwind` does not suppress the process-global panic hook; Runledger
-/// redacts its own diagnostics, while hook policy belongs to the embedding
-/// process.
-///
-/// A fallible future cannot accidentally be declared infallible:
+/// Owned, supervised input that triggers runtime shutdown (`ctrl_c`, `fallible`, or
+/// `infallible`). Custom futures must be cancellation-safe; force-aborting a custom signal
+/// denies cleanup. On Unix, [`Self::ctrl_c`] requires Tokio I/O/signal driver support;
+/// contained poll or drop panics are recorded as `shutdown_signal` join failures.
 ///
 /// ```compile_fail
 /// use runledger_runtime::RuntimeShutdownSignal;
@@ -121,11 +90,8 @@ impl ShutdownSignalTaskState {
 }
 
 impl RuntimeShutdownSignal {
-    /// Wait for Ctrl-C, preserving signal-handler setup errors in the report.
-    /// The handler is installed on the runtime captured by the supervisor.
-    /// On Unix, a custom captured runtime must enable I/O (or all drivers) so
-    /// Tokio's signal driver is available. Missing signal-driver support is
-    /// retained as signal-panic and descendant-join evidence.
+    /// Waits for Ctrl-C, retaining setup errors in the shutdown report. On Unix, the
+    /// supervisor's captured Tokio runtime must have I/O (or all) drivers enabled.
     pub fn ctrl_c() -> Self {
         Self::from_runtime_future(tokio::signal::ctrl_c(), |result| {
             result.err().map(RuntimeShutdownSignalError::new)
@@ -220,9 +186,8 @@ impl RuntimeShutdownSignal {
     }
 }
 
-/// Panic observations from one signal. Every variant contains an observed
-/// failure; absence of a panic is represented by `None` on the report.
-/// Formatting redacts message contents. Explicit field access exposes them.
+/// Signal polling and/or destruction panics observed on one signal future.
+/// Formatting redacts panic messages; access fields directly to inspect them.
 #[derive(Clone)]
 pub enum RuntimeShutdownSignalPanic {
     Poll {

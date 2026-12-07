@@ -1,8 +1,6 @@
-//! Stable execution outcomes on ordinary `tracing` spans.
-//!
-//! Batter never installs a global subscriber and never automatically records
-//! application errors, request bodies, identities, URLs, or panic payloads.
-//! Operation names must be developer-controlled constants, not user input.
+//! Execution outcome spans on `tracing` without global subscriber installation.
+//! Never records errors, bodies, identities, URLs, or panic payloads; pass constant
+//! operation names only.
 
 use std::future::Future;
 use tokio::time::Instant;
@@ -30,19 +28,9 @@ macro_rules! closed_domain {
 pub mod metrics;
 pub(crate) mod record;
 
-/// Retain the current tracing subscriber while polling and destroying a future.
-///
-/// The subscriber is captured when this function is called, even if the returned
-/// future is never polled. All of the owned future is destroyed under that
-/// subscriber, including captured values and nested instrumented spans. Wrap
-/// outside [`tracing::Instrument::instrument`] to protect span destruction too.
-///
-/// This does not capture or enter the current span; instrument the future when
-/// it needs that parent context. It does not spawn work, allocate on the heap,
-/// install a global subscriber, or extend the lifetime of a Tokio runtime.
-/// Borrowed and non-`Send` futures are accepted; a `Send` future remains `Send`.
-/// To capture at the first poll of an async entry point, call this inside its
-/// async body rather than when constructing that entry point's future.
+/// Bind the current `tracing` subscriber to `future` for both polling and destruction.
+/// Captures the subscriber at call time (even if unpolled) without entering any span or
+/// allocating; wrap outside [`tracing::Instrument::instrument`] to cover span drops.
 ///
 /// ```
 /// use batter_core::telemetry::with_current_dispatch;

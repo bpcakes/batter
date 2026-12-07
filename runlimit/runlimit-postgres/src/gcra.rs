@@ -21,55 +21,26 @@ use crate::{
     transaction::{self, BoundedConnection, CheckTransaction, ConnectionOutcome},
 };
 
-/// Independent, opt-in GCRA storage migration. Strict host migrators may vendor
-/// this SQL into their own migration stream; no fixed-window tables are needed.
-///
-/// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// Opt-in GCRA storage migration SQL for strict host migrators. Execute with
+/// `search_path` set to the limiter's [`PostgresSchema`] followed by `pg_temp`.
 pub const CREATE_RUNLIMIT_GCRA_SQL: &str =
     include_str!("../gcra-migrations/20260922000000_create_runlimit_gcra.sql");
 
-/// Additive shard/expiry index for bounded cleanup under regressing clocks.
-/// Strict host migrators apply this after [`CREATE_RUNLIMIT_GCRA_SQL`], under
-/// the same `search_path`.
+/// Additive shard/expiry index SQL for bounded cleanup; apply after
+/// [`CREATE_RUNLIMIT_GCRA_SQL`] under the same `search_path`.
 pub const INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL: &str =
     include_str!("../gcra-migrations/20260922000001_index_runlimit_gcra_shard_expiry.sql");
 
-/// Raw GCRA migrator with `SQLx`'s strict defaults. Prefer
-/// [`PostgresGcraLimiter::migrate`] for cancellation-safe pooled migration.
-///
-/// Unlike [`PostgresGcraLimiter::migrate`], this does not check or pin the schema: run
-/// it on a connection whose `search_path` is the schema the limiters take as
-/// their [`PostgresSchema`], then `pg_temp` (for example
-/// `SET search_path = "quotas", pg_temp`), so the tables are created where
-/// they read.
+/// Raw GCRA migrator with `SQLx` defaults; prefer [`PostgresGcraLimiter::migrate`].
+/// Execute with `search_path` set to the limiter's [`PostgresSchema`], then `pg_temp`.
 #[expect(
     clippy::disallowed_types,
     reason = "sqlx::migrate! embeds each migration as a sqlx::SqlStr"
 )]
 pub static GCRA_MIGRATOR: Migrator = sqlx::migrate!("./gcra-migrations");
 
-/// Replica-safe GCRA quotas using the same exact arithmetic as the memory store.
-///
-/// Each opaque policy/subject key stores a scaled theoretical arrival time.
-/// Time comes from PostgreSQL and is clamped to the latest committed observation
-/// in each affected shard. Full replenishment releases quota continuously; a
-/// scheduled [`Self::cleanup_expired`] releases storage slots.
-///
-/// The independent GCRA v1 protocol locks its 256 persistent capacity shards in
-/// ascending order before observing logical keys. The fingerprint/subject XOR
-/// shard derivation, row-lock order, and 65,536-row hard ceiling must not change
-/// during rolling deployment. Shards deliberately serialize their admission
-/// transactions, including different keys in the same shard.
-///
-/// Commit errors have the existing [`CheckError::consumption`] semantics and
-/// are never replayed. Cancellation may race with commit; dropping a future
-/// returns no evidence of consumption and closes its connection. Prefer the
-/// configured deadlines over a shorter outer timeout. Observer callbacks run
-/// after releasing database connections.
+/// Replica-safe `PostgreSQL` GCRA limiter using 256 persistent shards; expired slots
+/// are freed via [`Self::cleanup_expired`]. Inspect [`CheckError::consumption`] on errors.
 #[derive(Clone)]
 pub struct PostgresGcraLimiter {
     base: PgLimiterBase<dyn Observer>,
@@ -82,14 +53,8 @@ impl fmt::Debug for PostgresGcraLimiter {
 }
 
 impl PostgresGcraLimiter {
-    /// Creates a limiter over the tables in `schema` with default
-    /// operational bounds. Migrate before use. Every operation runs under a
-    /// `search_path` pinned to `schema`; see [`PostgresSchema`].
-    ///
-    /// Migration: `PostgresGcraLimiter::new(pool)` became `PostgresGcraLimiter::new(pool, schema)`.
-    /// Pass the schema the limiter's tables already live in: the one
-    /// [`Self::migrate`] previously ran in under the pool's `search_path`
-    /// (often `public`); a different schema starts from empty tables.
+    /// Creates a GCRA limiter using tables in `schema` with default bounds.
+    /// Call [`Self::migrate`] before use; operations pin `search_path` to `schema`.
     pub const fn new(pool: PgPool, schema: PostgresSchema) -> Self {
         Self {
             base: PgLimiterBase::new(pool, schema),
@@ -120,27 +85,20 @@ impl PostgresGcraLimiter {
         self.base.config()
     }
 
-    /// Applies only the independent GCRA migrations.
-    ///
-    /// Every migrator sharing `SQLx` history must ignore unrelated versions.
-    /// The migration runs in the limiter's [`PostgresSchema`] on one
-    /// connection pinned to it, which is always closed afterwards.
+    /// Applies GCRA migrations in [`PostgresSchema`]; shared migrators must ignore unrelated versions.
     ///
     /// # Errors
-    /// Returns [`MigrateError::InvalidSchema`] for a schema that fails its
-    /// check, and [`MigrateError::Migration`] for `SQLx` migration or
-    /// acquisition failures.
     ///
-    /// Migration: `migrate` used to return `sqlx::migrate::MigrateError`;
-    /// that error is now [`MigrateError::Migration`].
+    /// Returns [`MigrateError::InvalidSchema`] or [`MigrateError::Migration`].
     pub async fn migrate(&self) -> Result<(), MigrateError> {
         self.base.migrate(BundledHistory::Gcra).await
     }
 
-    /// Checks and consumes one GCRA quota. Denials consume nothing.
+    /// Checks and consumes one GCRA quota; denials consume nothing.
     ///
     /// # Errors
-    /// Returns classified pre-commit or uncertain-commit failures.
+    ///
+    /// Returns [`CheckError`] on database, deadline, or uncertain commit failures.
     pub async fn check(&self, check: &Check<'_, GcraPolicy>) -> Result<Decision, CheckError> {
         self.base
             .observed_check(check, || {
@@ -149,12 +107,12 @@ impl PostgresGcraLimiter {
             .await
     }
 
-    /// Consumes a validated nonempty batch atomically, preserving input order.
-    /// Shadow-denied batches consume no member. Mixed modes and duplicate keys
-    /// are rejected before acquiring a connection.
+    /// Atomically consumes a validated nonempty batch in input order; shadow-denied batches
+    /// consume nothing. Rejects mixed modes and duplicate keys before acquiring a connection.
     ///
     /// # Errors
-    /// Returns structural batch failures or classified database failures.
+    ///
+    /// Returns [`BatchCheckError`] on invalid batches, database errors, or uncertain commits.
     pub async fn check_all(
         &self,
         checks: &[Check<'_, GcraPolicy>],
@@ -176,11 +134,11 @@ impl PostgresGcraLimiter {
         connection.finish(result)
     }
 
-    /// Removes at most `maximum_rows` expired counters and releases their slots.
-    /// Busy shards are skipped. A zero limit performs no database work.
+    /// Removes up to `maximum_rows` expired counters, skipping busy shards (no-op if zero).
     ///
     /// # Errors
-    /// Returns bounded maintenance failures; an uncertain commit may have deleted rows.
+    ///
+    /// An uncertain commit error may still have deleted rows.
     pub async fn cleanup_expired(&self, maximum_rows: u32) -> Result<u64, MaintenanceError> {
         self.base
             .observed_cleanup(maximum_rows, cleanup_transaction)

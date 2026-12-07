@@ -9,13 +9,8 @@ impl AuthorityPolicyBuilder {
         }
     }
 
-    /// Validate and normalize this draft into an immutable executable policy.
-    ///
-    /// Set-like names and identical privilege atoms are canonicalized as
-    /// documented on [`AuthorityPolicyBuilder`]. Duplicate keyed declarations,
-    /// conflicting grant options, incompatible privileges, relation/sequence
-    /// identity conflicts, contradictions, and capacity excess return a
-    /// [`PolicyError`] without acquiring a database connection.
+    /// Validate and compile this draft into an immutable policy without I/O.
+    /// Canonicalizes sets per [`AuthorityPolicyBuilder`]; returns [`PolicyError`] on conflicts.
     pub fn build(self) -> Result<AuthorityPolicy, PolicyError> {
         self.try_into()
     }
@@ -138,9 +133,7 @@ impl AuthorityPolicy {
     }
 
     /// Return a mutable draft initialized from this policy.
-    ///
-    /// The returned builder is not executable until [`AuthorityPolicyBuilder::build`]
-    /// succeeds again.
+    /// Must pass [`AuthorityPolicyBuilder::build`] before execution.
     pub fn to_builder(&self) -> AuthorityPolicyBuilder {
         AuthorityPolicyBuilder {
             required_privileges: self.required_privileges.clone(),

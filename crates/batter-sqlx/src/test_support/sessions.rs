@@ -8,27 +8,9 @@ use tokio::sync::watch;
 
 use super::{DatabaseCleanup, DatabaseFixture, FixtureError};
 
-/// A separately budgeted admin pool and bounded session observation policy.
-///
-/// Install with `FixtureSuite::with_session_observer` before starting a run. The
-/// pool must target the same server, outside every disposable database and every
-/// closing application pool. The caller owns its capacity and eventual close.
-/// Stop all producers of new database connections before body exit. Observation
-/// is a point-in-time absence witness, not a fence against future connections.
-///
-/// On failure, cleanup retains the lease and waits for [`Self::retry_with`].
-/// Each explicitly requested attempt retains its failure in progress and the
-/// final report. Dropping this control does not release parked leases; a live
-/// driver can remain pending indefinitely. Runtime death has no completion guarantee.
-/// A missing database is an unresolved target, not proof of session absence on
-/// the intended server. Use separate controls for independently recovered runs;
-/// share one only when their retry and observer-pool lifetime policies are shared.
-/// Server identity is a caller precondition, not inferred from database names:
-/// an identically named database on another cluster could pass the catalog query.
-/// Use the native PostgreSQL catalog with normal session-identity visibility.
-/// Parked leases retain upstream admission permits. If they exhaust a shared
-/// harness's capacity, new runs can wait indefinitely for acquisition; arrange
-/// recovery before waiting for more leases. Retention is not a liveness guarantee.
+/// Admin pool and bounded session-absence policy for `FixtureSuite::with_session_observer`.
+/// Pool must target the same server outside all disposable databases; failed checks park
+/// leases (holding harness permits) until [`Self::retry_with`] supplies a working pool.
 ///
 /// ```no_run
 /// # async fn example(suite: batter_sqlx::test_support::FixtureSuite, admin: sqlx::PgPool) {
@@ -68,16 +50,8 @@ impl SessionObserver {
         Ok(Self { pool, bound })
     }
 
-    /// Retry parked observations with this admin pool after repairing their cause.
-    /// Replacing a pool does not close its sessions. If an earlier observer was
-    /// inside a disposable database, close that pool and witness backend exit
-    /// before retrying with a correctly targeted admin pool.
-    /// This broadcasts to every database using this control, including other runs.
-    /// Requests not yet consumed coalesce. A request during an active attempt does
-    /// not cancel it: if it fails, the latest request authorizes another attempt
-    /// immediately. A successful attempt needs no retry. A database starting its
-    /// first attempt uses the latest pool without an extra queued attempt. Each
-    /// database still requires its own positive absence witness before deletion.
+    /// Replace the observer admin pool and trigger a retry for all parked databases sharing
+    /// this control (coalescing pending requests; does not close the replaced pool).
     pub fn retry_with(&self, pool: PgPool) {
         self.pool.send_replace(pool);
     }
@@ -98,9 +72,8 @@ pub enum CleanupPhase {
     Complete,
 }
 
-/// Historical per-database progress. Clones retain errors, never resource ownership.
-/// Debug prints only phase and failure count; identities and causes stay inspectable
-/// through the fields, without being formatted automatically.
+/// Per-database cleanup progress snapshot; `Debug` prints only phase and failure count,
+/// while fields expose identities and retained errors without owning resources.
 #[derive(Clone)]
 pub struct DatabaseProgress {
     /// Disposable database identity.

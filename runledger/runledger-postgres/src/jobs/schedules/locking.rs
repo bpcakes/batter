@@ -9,24 +9,9 @@ const SCHEDULE_EXACT_SYNC_STATEMENT_TIMEOUT_MS: i64 = 30_000;
 const SCHEDULE_DUE_CLAIM_LOCK_TIMEOUT: &str = "1s";
 const SCHEDULE_DUE_CLAIM_LOCK_TIMEOUT_MS: i64 = 1_000;
 
-/// Applies transaction-local bounds and locks `job_schedules` for exact
-/// schedule sync.
-///
-/// Call this before catalog exact schedule upserts and absent-schedule
-/// deactivation. The lock serializes overlapping exact syncs for the same table
-/// and prevents additive schedule writes from interleaving with the exact sync
-/// window. Scheduler claims acquire their table-level write lock before row
-/// locks, so due-schedule claims and fire-cursor updates can also wait behind
-/// this lock instead of deadlocking with exact sync. It caps `lock_timeout` at
-/// 5 seconds and `statement_timeout` at 30
-/// seconds for the current transaction, preserving stricter caller settings.
-/// The `lock_timeout` cap is restored after the table lock is acquired; the
-/// `statement_timeout` cap intentionally remains active until the transaction
-/// ends so the whole exact-sync critical section stays bounded. Call this in a
-/// short-lived transaction dedicated to exact schedule sync.
-///
-/// # Errors
-/// Returns an error if PostgreSQL rejects the timeout update or table lock.
+/// Locks `job_schedules` for exact schedule sync within a short-lived transaction.
+/// Caps `lock_timeout` at 5s during acquisition and `statement_timeout` at 30s for the
+/// rest of the transaction, preserving stricter caller settings.
 pub async fn prepare_schedule_exact_sync_critical_section_tx(tx: &mut DbTx<'_>) -> Result<()> {
     cap_local_statement_timeout_tx(
         tx,

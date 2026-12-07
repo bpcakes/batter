@@ -42,10 +42,8 @@ impl std::fmt::Display for JobProgressValidationError {
 
 impl std::error::Error for JobProgressValidationError {}
 
-/// Validates the supplied progress values against the durable nonnegative and
-/// done-at-most-total invariant. Missing values impose no constraint here.
-/// Persistence implementations must first merge partial updates with the locked
-/// durable row, then validate the effective values with this same function.
+/// Validates that supplied progress counts are non-negative and `done <= total`.
+/// Merge partial updates with the locked durable row before calling.
 pub const fn validate_job_progress(
     progress_done: Option<i64>,
     progress_total: Option<i64>,
@@ -95,44 +93,8 @@ impl JobProgress {
 }
 
 /// A handler's in-process completion result.
-///
-/// Direct jobs may return a continuation disposition without enqueue-time
-/// configuration. A workflow job step may do so only when it was persisted
-/// with
-/// [`WorkflowStepEnqueueBuilder::allow_handler_continuation`](crate::jobs::WorkflowStepEnqueueBuilder::allow_handler_continuation).
-/// Continuation is invalid for external workflow steps and cannot carry final
-/// output.
-///
-/// Its serde representation supports same-version use and reading valid older
-/// stored values with newer Runledger versions. Legacy partial or invalid progress
-/// requires repair as described below. It is not a rolling-upgrade wire
-/// protocol: an older consumer cannot safely interpret dispositions introduced
-/// by a newer Runledger version.
-///
-/// # Migrating legacy persisted completions
-///
-/// Earlier public fields allowed serializing partial progress, such as
-/// `progress_done: 4` with `progress_total: null`. Deserialization now requires
-/// both counts to be absent/null, or both to be non-negative `i64` values with
-/// `progress_done <= progress_total`.
-///
-/// Before deploying strict readers, update or stop legacy writers so they no
-/// longer produce invalid pairs, then back up and repair application-stored
-/// completions. Read JSON into [`serde_json::Value`] (or an application-owned
-/// legacy DTO) first so rejected values remain available for inspection. Supply
-/// missing or corrected counts from authoritative application state; do not
-/// guess an unknown total or clamp invalid counts. If the counts cannot be
-/// recovered, retain the record for manual repair, or explicitly discard its
-/// progress update by setting **both** fields to null. Discarding the update
-/// loses its counts; it does not reset progress already persisted on the job.
-///
-/// Preserve the disposition, checkpoint, output, and any application metadata.
-/// Validate each repaired value as `JobCompletion` before persisting the repaired
-/// JSON and enabling strict readers. Leave other deserialization failures for
-/// inspection rather than replacing the completion with success.
-///
-/// This example repairs a missing total after the application has established
-/// that the job has ten work items:
+/// Continuations cannot carry output and require persisted opt-in for workflow job steps.
+/// Progress counts must be both absent/null or both non-negative with `done <= total`.
 ///
 /// ```
 /// use runledger_core::jobs::{JobCompletion, JobCompletionDisposition};
@@ -250,27 +212,16 @@ impl JobCompletion {
         }
     }
 
-    /// Successfully finishes this bounded slice and makes the same logical job
-    /// immediately eligible for another run.
-    ///
+    /// Completes this bounded slice and makes the logical job immediately eligible to run again.
     /// Workflow job steps require a persisted handler-continuation opt-in.
     #[must_use]
     pub fn continue_now() -> Self {
         Self::continue_after(Duration::ZERO)
     }
 
-    /// Successfully finishes this bounded slice and schedules the same logical
-    /// job for another run after `delay`.
-    ///
-    /// The persistence boundary stores delays as signed 64-bit microseconds,
-    /// rounding positive sub-microsecond values up to one microsecond. The
-    /// delay and resulting PostgreSQL timestamp must both be representable;
-    /// otherwise the runtime dead-letters the completion with
-    /// `job.invalid_continuation_delay` instead of replaying the handler.
-    ///
-    /// Continuations cannot carry final output; that state is not constructible
-    /// through this API and is rejected during deserialization. Workflow job
-    /// steps require a persisted handler-continuation opt-in.
+    /// Completes this bounded slice and schedules another run after `delay`.
+    /// Delays round up to 1 microsecond; unrepresentable delays or timestamps dead-letter with
+    /// `job.invalid_continuation_delay`. Workflow job steps require continuation opt-in.
     #[must_use]
     pub fn continue_after(delay: Duration) -> Self {
         Self {
@@ -590,16 +541,9 @@ pub enum JobRetryTiming {
     At(DateTime<Utc>),
 }
 
-/// A handler failure and optional retry not-before request.
-///
-/// Messages are persisted verbatim in queue, attempt, dead-letter and event
-/// records, and may be logged or displayed. Use a deliberately non-sensitive
-/// message; never interpolate error `Display`/`Debug` output or credentials.
-/// Caught main-handler panics are redacted; application-created failures are not.
-///
-/// Construct failures with [`Self::new`] or the kind-specific constructors.
-/// Retry timing is deliberately private because it is a lower bound combined
-/// with persistence policy, not an exact schedule override.
+/// A handler failure with an optional retry lower bound, constructed via [`Self::new`].
+/// Messages are persisted verbatim and never redacted—do not include credentials or raw
+/// error `Display`/`Debug` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobFailure {
     pub kind: JobFailureKind,
@@ -611,11 +555,8 @@ pub struct JobFailure {
 }
 
 impl JobFailure {
-    /// Constructs a failure whose message is persisted verbatim.
-    ///
-    /// Do not include error `Display`/`Debug` output or credentials. For example,
-    /// use `JobFailure::new(JobFailureKind::Terminal, "job.invalid_input",
-    /// "Job input did not pass validation.")` rather than formatting the error.
+    /// Constructs a failure whose `message` is persisted verbatim.
+    /// Never include credentials or raw error `Display`/`Debug` output.
     #[must_use]
     pub fn new(
         kind: JobFailureKind,
@@ -665,15 +606,9 @@ impl JobFailure {
         self
     }
 
-    /// Requests that another attempt not run before `delay` has elapsed when
-    /// this failure remains retryable.
-    ///
-    /// The failed attempt still consumes the job's attempt budget. A positive
-    /// sub-millisecond delay is rounded up to one millisecond by persistence.
-    /// Zero supplies no additional lower bound. A winning delay that cannot be
-    /// represented is converted into a terminal `job.invalid_retry_timing`
-    /// failure by the runtime. The effective schedule is the later of ordinary
-    /// policy backoff and this lower bound.
+    /// Sets a lower bound of `delay` before retrying (still consumes attempt budget).
+    /// Positive sub-millisecond delays round up to 1 ms; effective retry time is `max(policy,
+    /// delay)`. Unrepresentable delays become terminal `job.invalid_retry_timing` failures.
     #[must_use]
     pub fn retry_not_before_delay(mut self, delay: Duration) -> Self {
         self.retry_timing = Some(JobRetryTiming::After(delay));
@@ -690,11 +625,8 @@ impl JobFailure {
         self
     }
 
-    /// Requests that another attempt not run before `retry_not_before`.
-    ///
-    /// The failed attempt still consumes the job's attempt budget. The
-    /// timestamp is a lower bound; the effective schedule is the later of
-    /// ordinary policy backoff and this hint.
+    /// Sets a lower-bound timestamp before retrying (still consumes attempt budget).
+    /// The effective retry time is the later of policy backoff and `retry_not_before`.
     #[must_use]
     pub fn retry_not_before(mut self, retry_not_before: DateTime<Utc>) -> Self {
         self.retry_timing = Some(JobRetryTiming::At(retry_not_before));
@@ -713,14 +645,11 @@ pub struct JobContext {
     pub run_number: i32,
     pub attempt: i32,
     pub organization_id: Option<Uuid>,
-    /// Lease owner recorded on both `job_queue` and `job_attempts` for this
-    /// attempt. Native handler execution and both dead-letter delivery paths
-    /// use this identity; [`JobDeadLetterOrigin`](crate::jobs::JobDeadLetterOrigin)
-    /// separately identifies the component delivering a dead-letter hook.
+    /// Lease owner recorded on `job_queue` and `job_attempts` for this attempt.
+    /// Used by native execution and dead-letter hooks (`JobDeadLetterOrigin` gives hook source).
     pub worker_id: String,
-    /// Durable resume checkpoint captured for this run. Handler execution
-    /// receives the checkpoint stored before execution; dead-letter hooks
-    /// receive the latest checkpoint committed before terminal persistence.
+    /// Durable resume checkpoint for this run (prior checkpoint for handlers, or latest
+    /// committed checkpoint for dead-letter hooks).
     #[serde(default)]
     pub checkpoint: Option<serde_json::Value>,
 }

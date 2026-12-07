@@ -1,9 +1,7 @@
 use tokio::sync::watch;
 
-/// Current initialization state of one supervisor instance.
-///
-/// Initialization establishes local loop state, not database connectivity, handler
-/// success or durable execution. A stopped instance never becomes initialized again.
+/// Initialization state of one supervisor instance (local loop setup only, not database
+/// or handler health). A stopped instance never becomes initialized again.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RuntimeStartup {
@@ -26,10 +24,8 @@ impl RuntimeStartupObserver {
         self.state.borrow().clone()
     }
 
-    /// Wait for initialized or stopped state. Cancel and resume without losing state.
-    ///
-    /// A successful observation is not permanent readiness; applications must also
-    /// observe runtime termination and apply their own dependency and business policy.
+    /// Waits until the supervisor is initialized or stopped (cancellation-safe). Observing
+    /// initialization does not guarantee ongoing liveness or dependency health.
     pub async fn wait_initialized(&self) -> Result<(), RuntimeStartupStopped> {
         let mut state = self.state.clone();
         loop {

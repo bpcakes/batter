@@ -1,20 +1,6 @@
-//! Drive one job handler invocation in a test, without a worker, queue or
-//! database.
-//!
-//! [`HandlerInvocation`] builds the real [`JobExecution`] a handler receives
-//! from the Runledger worker: services that own the invocation's exit signal,
-//! one monotonic deadline a declared budget after execution starts, and
-//! in-memory progress persistence with the queue row's merge rule, starting
-//! from the checkpoint and progress the declared row retains. It drives
-//! the handler through [`JobHandler::execute_with_services`], the worker's own
-//! dispatch, destroys the handler future, ends the invocation and returns an
-//! exhaustive [`HandlerExit`]. Nothing here schedules retries, continuations
-//! or dead letters: durable outcome policy stays in the worker, and the
-//! returned exit is the evidence that policy would be applied to.
-//!
-//! Selected by this crate's `test-support` feature, so it is reachable as
-//! `batter::runledger::test_support` with the facade's `runledger-test-support`
-//! feature. Like `native::test_support`, it belongs in `[dev-dependencies]`.
+//! Worker-free test driver for single job handler invocations (`test-support` feature).
+//! [`HandlerInvocation`] dispatches via [`JobHandler::execute_with_services`] with real
+//! [`JobExecution`] services and returns [`HandlerExit`] without durable retry scheduling.
 
 use batter_core::{ConfigurationError, operation::RootDeadline};
 use runledger_core::jobs::{
@@ -38,25 +24,9 @@ use uuid::Uuid;
 
 const WORKER_ID: &str = "test-support";
 
-/// One handler invocation declared for a test: a budget, the claimed job's
-/// context with its checkpoint, and the progress its row retains.
-///
-/// [`Self::execute`] is the whole drive. It creates one [`JobInvocationOwner`]
-/// for the invocation, so [`JobExecution::invocation`] is always `Some` and
-/// [`crate::PhasedJob`] never reports [`crate::JobPhasesRejection::Unsupported`];
-/// it sets the native deadline `budget` after the returned future is first
-/// polled and enforces it as the worker does; it destroys the handler future
-/// before it ends the invocation, on every exit and when the future itself is
-/// destroyed; and it returns the contained exit-hook panics instead of
-/// dropping them, with every callback interruption the handler reported
-/// through [`JobExecution::record_contained_interruption`]. No end, drop or
-/// join obligation is left with the test.
-///
-/// Pass the value a catalog registers: `handler.into_job_handler()` for a
-/// [`runledger_core::jobs::JobExecutionHandler`] or
-/// [`runledger_core::jobs::TypedJobHandler`]. The handler is dispatched through
-/// [`JobHandler::execute_with_services`], so an adapted handler is never asked
-/// to run without services.
+/// Test declaration for one job invocation with a budget, context, and retained progress.
+/// [`Self::execute`] dispatches via [`JobHandler::execute_with_services`], enforces the
+/// deadline, drops the handler future before ending the invocation, and surfaces panics.
 ///
 /// ```
 /// use runledger_core::jobs::{
@@ -105,8 +75,6 @@ const WORKER_ID: &str = "test-support";
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
-/// Nothing a handler or test reaches can end the invocation early:
-///
 /// ```compile_fail,E0616
 /// fn cannot_reach_the_owner(invocation: batter_runledger::test_support::HandlerInvocation) {
 ///     let _ = invocation.budget;
@@ -122,11 +90,8 @@ pub struct HandlerInvocation {
 }
 
 impl HandlerInvocation {
-    /// Declare one invocation whose native deadline is `budget` after
-    /// [`Self::execute`] is first polled.
-    ///
-    /// The budget is accepted as any operation budget is: zero and durations
-    /// longer than one year are rejected here, before any handler runs.
+    /// Declare an invocation whose deadline starts `budget` after [`Self::execute`] is polled.
+    /// Rejects zero budgets and durations longer than one year.
     pub fn new(budget: Duration) -> Result<Self, ConfigurationError> {
         Self::for_context(
             budget,
@@ -141,18 +106,8 @@ impl HandlerInvocation {
         )
     }
 
-    /// Declare one invocation of a job the worker claimed with `context`,
-    /// whose native deadline is `budget` after [`Self::execute`] is first
-    /// polled.
-    ///
-    /// Use it for a handler that reads the job's identity: its organization, a
-    /// later run or attempt, or the lease (job, run, attempt and worker) that
-    /// fences the handler's own durable writes. The handler receives `context`
-    /// unchanged, including its checkpoint, which [`Self::with_checkpoint`]
-    /// then replaces alone. A claimed job's run number and attempt are always
-    /// positive, so a context with either at or below zero is rejected here,
-    /// as is a budget [`Self::new`] rejects. Whether the identity names a
-    /// durable row stays the handler's concern: there is no lease here.
+    /// Declare an invocation with a specific claimed `context` and `budget`.
+    /// Rejects invalid budgets (like [`Self::new`]) and non-positive run or attempt numbers.
     ///
     /// ```
     /// use batter_runledger::test_support::{HandlerExit, HandlerInvocation};
@@ -239,11 +194,8 @@ impl HandlerInvocation {
         })
     }
 
-    /// Resume from a durable checkpoint, as a later run or attempt would.
-    ///
-    /// The handler reads it through [`JobExecution::checkpoint`], and it stays
-    /// the persisted checkpoint until the handler commits another. The progress
-    /// the row retained with it is declared by [`Self::with_progress`]:
+    /// Set the initial checkpoint readable via [`JobExecution::checkpoint`] until replaced.
+    /// Pair with [`Self::with_progress`] to seed retained row progress.
     ///
     /// ```
     /// use batter_runledger::test_support::{HandlerExit, HandlerInvocation, PersistedProgress};
@@ -309,17 +261,8 @@ impl HandlerInvocation {
         self
     }
 
-    /// Resume with the progress the job row retained from an earlier attempt
-    /// or run.
-    ///
-    /// A retry keeps the row's `progress_done` and `progress_total`, as a
-    /// continuation that preserves its checkpoint does, and the worker merges
-    /// each write with them before validating it: a write that omits the total
-    /// is still bounded by the retained one. The declared pair starts this
-    /// invocation's row the same way, and [`HandlerRun::persisted`] reports it
-    /// when the handler commits nothing. A pair the row itself would reject is
-    /// refused here with the native error. Only the progress is replaced, so
-    /// the order of this call and [`Self::with_checkpoint`] does not matter:
+    /// Seed retained `progress_done` and `progress_total` to merge with handler writes.
+    /// Rejects invalid pairs with the native error; reported in [`HandlerRun::persisted`].
     ///
     /// ```
     /// use batter_runledger::test_support::{HandlerExit, HandlerInvocation};
@@ -400,34 +343,16 @@ impl HandlerInvocation {
         Ok(self)
     }
 
-    /// The context the handler will receive: the one [`Self::for_context`]
-    /// declared, or from [`Self::new`] a fresh job identity, run 1, attempt 1,
-    /// no organization and worker `test-support`; either with the declared
-    /// checkpoint.
+    /// Return the `JobContext` passed to the handler (custom from [`Self::for_context`] or
+    /// synthetic run 1 / attempt 1 from [`Self::new`]).
     #[must_use]
     pub fn context(&self) -> &JobContext {
         &self.context
     }
 
-    /// Drive `handler` once to its exit.
-    ///
-    /// The exit is classified as the worker classifies it: a result or panic
-    /// observed strictly before the deadline is returned as such, and one
-    /// observed at or after it is [`HandlerExit::TimedOut`], even when the
-    /// handler crossed the deadline without yielding. As in the worker, nothing
-    /// preempts a handler that never yields: the drive completes only once the
-    /// handler next returns or yields. The dispatch call itself runs inside the
-    /// unwind boundary, as in the worker, so a handler that panics while
-    /// constructing its future is [`HandlerExit::Panicked`] too. Every caught
-    /// payload, including a late one, is released as [`JobInvocationHookPanics`]
-    /// releases notification payloads, so an opaque payload's destructor never
-    /// runs inside the drive. As in the worker, whose unwind boundary also covers
-    /// polling only, a destructor that panics while the drive destroys the
-    /// handler future is not contained: that panic reaches the caller.
-    /// Destroying the returned future before it completes ends the invocation
-    /// exactly as a worker task abort does: the handler future is dropped
-    /// first, so work awaited inside it stops without observing cancellation,
-    /// while spawned work holding a derived context is cancelled.
+    /// Drive `handler` to completion or deadline, matching worker dispatch and timeout rules.
+    /// Exits at or after the deadline report [`HandlerExit::TimedOut`]; pre-deadline panics
+    /// report [`HandlerExit::Panicked`], while drop panics propagate to the caller.
     pub async fn execute<H: JobHandler + ?Sized>(self, handler: &H, payload: Value) -> HandlerRun {
         let Self {
             budget,
@@ -487,17 +412,10 @@ pub struct HandlerRun {
     /// The durable progress and checkpoint after the last committed write, or
     /// the declared progress and checkpoint when the handler committed none.
     pub persisted: PersistedProgress,
-    /// Waiter-wake and exit-hook panics contained when the invocation ended.
-    /// The worker retains these as callback evidence; a test should assert
-    /// that they are empty rather than drop them.
+    /// Waiter-wake and exit-hook panics contained at invocation end; assert empty in tests.
     pub exit_hook_panics: JobInvocationHookPanics,
-    /// Callback interruptions the handler contained and reported, in report
-    /// order. A supervised worker records each one as an interruption of the
-    /// job handler, which disqualifies conservative dependency cleanup when
-    /// that supervisor's stop is classified; the standalone worker loop
-    /// discards them. [`crate::PhasedJob`] reports a phase that panics during
-    /// destruction even after returning. Phases that return and are destroyed
-    /// without panic contribute no report of their own.
+    /// Contained callback interruptions reported by the handler in report order.
+    /// Includes [`crate::PhasedJob`] phase drop panics and disqualifies conservative cleanup.
     pub contained_interruptions: Vec<JobCallbackInterruption>,
 }
 
@@ -507,25 +425,17 @@ pub struct HandlerRun {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use = "an exit that is not inspected proves nothing about the handler"]
 pub enum HandlerExit {
-    /// The handler returned this result and it was observed strictly before
-    /// the deadline. The worker applies its durable outcome policy to it;
-    /// this facility does not.
+    /// Handler result observed strictly before the deadline (no durable policy applied).
     Returned(Result<JobCompletion, JobFailure>),
     /// No result was observed strictly before the deadline. The handler
     /// future was destroyed; the worker records `job.timeout_exceeded`.
     TimedOut,
-    /// The handler panicked before the deadline, with this message. The worker
-    /// records `job.handler_panic`. A payload other than a string is reported
-    /// as `non-string panic payload`, and its allocation is retained rather
-    /// than dropped, as [`JobInvocationHookPanics`] retains opaque payloads:
-    /// its destructor could itself panic.
+    /// Pre-deadline panic message; non-string payloads leak rather than dropping.
     Panicked(String),
 }
 
-/// The durable progress fields of the job row after the invocation.
-///
-/// Each committed [`JobExecution::persist_progress`] replaced the fields it
-/// supplied and retained the others, as the queue row does.
+/// Retained job progress after the invocation, merged across [`JobExecution::persist_progress`]
+/// writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedProgress {
     /// Completed work: the latest committed value, starting from the declared

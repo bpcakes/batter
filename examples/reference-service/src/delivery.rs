@@ -1,11 +1,6 @@
 //! Owner-scoped, generation-fenced delivery submission and reconciliation.
-//!
-//! A submission inserts its command identity, delivery row, and Runledger job
-//! in one opaque Batter transaction. Exact replay reads the committed identity;
-//! it never starts a second enqueue. Interruption while the transaction disposition
-//! remains unknown is reported as uncertain. After commit or rollback acknowledgement,
-//! interruption during lease normalization preserves the known application outcome,
-//! although the checked-out connection is retired from the pool.
+//! Submissions insert command identity, delivery, and Runledger job in one transaction;
+//! exact replay reads the committed identity, and unknown disposition is reported uncertain.
 //!
 //! ```no_run
 //! use batter::operation::OperationContext;

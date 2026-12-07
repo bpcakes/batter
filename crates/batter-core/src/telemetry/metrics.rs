@@ -1,129 +1,6 @@
-//! Optional bounded-cardinality metrics through the [`metrics`] facade.
-//!
-//! Enable the `metrics` feature to record foundation outcomes into the
-//! recorder explicitly selected by the application root. Use the optional OTLP
-//! adapter through [`crate::service::start`], or supply a recorder to the
-//! lower-level [`install`] path. There is no ambient exporter discovery or
-//! global subscriber installation. Without a recorder, the
-//! facade's no-op recorder discards every observation.
-//!
-//! Batter records through `metrics` 0.24, re-exported as [`facade`].
-//! [`install`] accepts only a recorder built on that version, so a recorder
-//! from another major version fails to compile on the canonical path, and it
-//! publishes the catalog descriptions only after the recorder exists. An
-//! exporter that installs itself globally bypasses both checks and must share
-//! this major version; that path is a lower-level escape hatch.
-//!
-//! # Catalog
-//!
-//! | Name | Kind | Unit | Labels |
-//! |------|------|------|--------|
-//! | [`OPERATION_COMPLETIONS`] | counter | count | `operation`, `outcome` |
-//! | [`OPERATION_DURATION`] | histogram | seconds | `operation`, `outcome` |
-//! | [`RETRY_ATTEMPTS`] | counter | count | `operation`, `outcome` |
-//! | [`RETRY_EXECUTIONS`] | counter | count | `operation`, `result` |
-//! | [`ADMISSION_DECISIONS`] | counter | count | `admission`, `decision` |
-//! | [`TASK_EXITS`] | counter | count | `kind`, `task`, `outcome` |
-//! | [`CLEANUP_HOOKS`] | counter | count | `outcome` |
-//! | [`SHUTDOWNS`] | counter | count | `cause`, `result` |
-//! | [`SHUTDOWN_DURATION`] | histogram | seconds | `result` |
-//! | [`LABELS_COALESCED`] | counter | count | `domain`, `reason` |
-//!
-//! Each boundary that has been polled increments its counter by exactly one
-//! when it finishes, including `dropped` when its future is destroyed first and
-//! `panicked` when it is destroyed while its thread unwinds. An operation,
-//! retry, admission or supervisor-drive future dropped before its first poll
-//! does no work and records nothing. Registered cleanup hooks are different:
-//! a `CleanupStack` destroyed without closing, including one moved into a
-//! never-polled `close` future, records each hook as `dropped`, matching its
-//! existing abandonment warning. A whole retry execution is one
-//! [`RETRY_EXECUTIONS`] result, recorded after discarded errors and owned
-//! callbacks (including jitter samplers) are destroyed. A destructor panic
-//! before return records `panicked`; destruction of the returned value or error
-//! belongs to the caller and does not change that result.
-//! An attempt counts in [`RETRY_ATTEMPTS`] only
-//! once the boundary invokes its factory, so an interruption that wins the
-//! race first is not an attempt; neither counts as an operation.
-//! Foundation-owned waits (bulkhead waiting, retry backoff) are recorded only
-//! by their owning decision. The `run_blocking` result wait is tracing-only: a
-//! `run_blocking` call polled inside a timer-enabled Tokio runtime records
-//! exactly one bulkhead decision, before handoff, and no operation completion,
-//! so a handed-off closure that panics or is abandoned still counts only as
-//! `admitted`. Adapter boundaries are ordinary
-//! operations, for example `http.response_construction` for each admitted
-//! Axum request, and their names share the operation table. A polled
-//! supervisor drive records one shutdown: its report's result after it
-//! publishes `Stopped` and destroys its owned shutdown future, before the report
-//! is returned, or
-//! `dropped`/`panicked` (with cause `none` before a cause was selected) when
-//! the driver is destroyed first, after the supervisor's own queued work and
-//! cleanup are destroyed and recorded. Publishing `Stopped` never waits for
-//! recorder code; flush the exporter after awaiting the driver's completion
-//! (for example `wait_checked`), not on observing readiness. Its duration runs
-//! from the lifecycle stop instant that every drain budget uses to the final
-//! report; abandoned drivers have no report and record no duration. A startup
-//! that fails before its running driver records its cleanup hooks, not a
-//! shutdown.
-//!
-//! Recording follows the boundary's own ordering and never runs inside the
-//! admission lock. A task exit is recorded after a failure closes process
-//! admission; root admission closes when drain is requested, shortly after.
-//! Process admission decisions, accepted or rejected, are recorded when the
-//! submitter's decision is complete; an accepted task cannot start before its
-//! decision is recorded. Root admission is recorded after its decision is
-//! complete. Root-admitted work is not supervised, so its decision and
-//! operations are not ordered with shutdown and may be recorded after
-//! `Stopped`. Histograms receive one sample per finished boundary.
-//! Aggregation, buckets, temporality and export are the recorder's policy.
-//!
-//! # Label domains
-//!
-//! Every label value is either a closed foundation vocabulary ([`OUTCOMES`],
-//! [`RETRY_RESULTS`], [`ADMISSIONS`] with [`BULKHEAD_DECISIONS`],
-//! [`PROCESS_DECISIONS`] and [`ROOT_DECISIONS`], [`TASK_KINDS`],
-//! [`TASK_OUTCOMES`], [`CLEANUP_OUTCOMES`], [`SHUTDOWN_CAUSES`],
-//! [`SHUTDOWN_RESULTS`], [`COALESCE_REASONS`]) or an operation/task name
-//! admitted through a fixed-capacity table. Names use the component
-//! registration vocabulary: 1 to [`MAX_NAME_LEN`] ASCII alphanumeric, `.`, `_`
-//! or `-` bytes. Other names record [`INVALID_NAME`]; valid names beyond
-//! [`NAME_CAPACITY`] distinct values per domain record [`OVERFLOW_NAME`].
-//! Coalescing is reported through [`LABELS_COALESCED`], never by logging.
-//!
-//! The vocabulary structurally rejects URLs, paths, queries, e-mail addresses
-//! and error text, but it cannot recognize an identifier embedded in an
-//! otherwise valid name such as `order.12345`. Pass developer-controlled
-//! constants. Each distinct name occupies one slot; slots are first-come and
-//! never evicted, so names admitted early (including adapter names or leaked
-//! runtime names) can force later names into [`OVERFLOW_NAME`] for the life of
-//! the process, while the series count stays bounded. Cleanup names are not
-//! emitted, and shutdown causes omit their component names.
-//!
-//! Therefore the number of distinct series Batter can create is at most
-//! [`MAX_SERIES`], independent of traffic. Batter retains `2 * NAME_CAPACITY`
-//! write-once name slots and at most [`MAX_SERIES`] pre-built series keys,
-//! and no other observation storage. A series' key is allocated once, on its
-//! first observation; later observations of it do not allocate.
-//!
-//! # Failure boundary
-//!
-//! Recording is synchronous, happens after the boundary result is known, runs
-//! outside admission locks, and never returns an error, retries, logs or
-//! queues. This recording module owns no buffer or flush: a slow or unavailable collector,
-//! a saturated exporter queue, or a recorder that drops samples cannot change
-//! a returned result or an admission decision, and rejected-request storms do
-//! not create Batter-owned write queues or database prerequisites. The
-//! recorder decides how its own buffering drops or coalesces; choose one with
-//! bounded aggregation. The optional OTLP adapter owns flush through protected
-//! service completion; other recorders leave that ordering to the application.
-//!
-//! Timing uses [`std::time::Duration`] from a monotonic clock, which cannot be
-//! negative; clock regression saturates to zero. Samples are finite seconds.
-//!
-//! Recorder code runs synchronously inside the finishing boundary, including in
-//! destructors. As with `tracing` subscribers, Batter does not isolate recorder
-//! code that blocks, panics, or allocates without bound, nor runtime death or
-//! non-yielding destructors. These metrics are best-effort diagnostics, not an
-//! authoritative audit record.
+//! Optional bounded-cardinality foundation metrics via the `metrics` 0.24 [`facade`].
+//! Install an application-root recorder via [`crate::service::start`] or [`install`];
+//! recording is synchronous, non-blocking, and bounds series at [`MAX_SERIES`].
 //!
 //! ```
 //! use batter_core::operation::OperationOwner;
@@ -221,9 +98,7 @@ static SHUTDOWN_DURATION_KEYS: KeyCache<{ SHUTDOWN_RESULTS.len() }> =
     KeyCache::new(SHUTDOWN_DURATION);
 static COALESCE_KEYS: KeyCache<COALESCE_SERIES> = KeyCache::new(LABELS_COALESCED);
 
-/// Upper bound on distinct series across the whole catalog. It is also the
-/// total size of Batter's pre-built key caches, its only other retained
-/// observation storage besides the name tables.
+/// Maximum number of distinct metric series across the foundation catalog.
 pub const MAX_SERIES: usize = OPERATION_SERIES * 3
     + RETRY_SERIES
     + BULKHEAD_DECISIONS.len()
@@ -260,18 +135,9 @@ pub(crate) enum Coalesce {
     Capacity,
 }
 
-/// Install `recorder` as the process-wide metrics recorder, then publish the
-/// catalog's names, units and descriptions to it.
-/// Catalog publication targets this recorder even inside a local recorder scope;
-/// subsequent observations continue to follow the facade's scoped dispatch.
-///
-/// This is the lower-level application-root path for a custom recorder:
-/// descriptions cannot be sent before the recorder exists, and a recorder built
-/// on another `metrics` major version does not implement [`facade::Recorder`].
-/// Install exactly once, before the supervisor starts; a second installation
-/// returns the rejected recorder. The optional OTLP adapter calls this during
-/// [`crate::service::start`]; pass its prepared exporter directly to that function
-/// without manually installing another recorder first.
+/// Install `recorder` as the process-wide metrics recorder and publish catalog
+/// descriptions. Call once before startup; a second call returns the rejected recorder.
+/// Prefer passing an OTLP exporter directly to [`crate::service::start`].
 ///
 /// ```
 /// use batter_core::telemetry::metrics::{facade, install};

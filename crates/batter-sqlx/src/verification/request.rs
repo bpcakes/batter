@@ -17,12 +17,7 @@ pub enum SqlxLedgerMode {
     InstalledSubset,
 }
 
-/// An exact SQLx 0.9 migration-ledger request.
-///
-/// This type retains only versions and checksums. Applications that start from
-/// native SQLx migrations must include `Simple` and `ReversibleUp` migrations,
-/// exclude `ReversibleDown`, and pass the resulting metadata here. Batter does
-/// not run a migrator or retain migration SQL.
+/// SQLx 0.9 migration-ledger versions and checksums (`Simple` and `ReversibleUp` only).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SqlxMigrationManifest {
     ledger: QualifiedName,
@@ -88,11 +83,7 @@ pub struct SchemaInspectionPolicy {
 }
 
 impl SchemaInspectionPolicy {
-    /// Construct an explicit schema scope and exact stored `search_path` value.
-    ///
-    /// PostgreSQL stores function-local settings as `name=value` strings. This
-    /// checker deliberately compares that representation exactly rather than
-    /// accepting equivalent SQL spellings.
+    /// Construct an explicit schema scope and exact stored `name=value` `search_path` string.
     pub fn new(
         schemas: impl IntoIterator<Item = Identifier>,
         expected_search_path: impl Into<String>,
@@ -195,10 +186,7 @@ impl<'a> MigrationInspection<'a> {
     }
 }
 
-/// An invalid semantic composition in a [`VerificationPlan`].
-///
-/// Migration: exhaustive matches on `PlanError` must now handle
-/// `ManagedObjectsAlreadySelected` and `ConflictingLedger`.
+/// Invalid semantic composition in a [`VerificationPlan`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlanError {
     /// A generic authority policy or compiled exact role was already selected.
@@ -207,9 +195,7 @@ pub enum PlanError {
     MigrationAlreadySelected,
     /// A schema-inspection policy was already selected.
     SchemaInspectionAlreadySelected,
-    /// Authority requires the migration or managed-object ledger's
-    /// schema-qualified identity to be a sequence, while ledger verification
-    /// requires a relation.
+    /// Authority declares a ledger identity as a sequence, while verification requires a relation.
     ConflictingRelationKind,
     /// A managed-object manifest was already selected.
     ManagedObjectsAlreadySelected,
@@ -238,17 +224,8 @@ impl fmt::Display for PlanError {
 
 impl std::error::Error for PlanError {}
 
-/// A non-empty selection of already validated verification components.
-///
-/// Every constructor selects the first component, so an empty plan cannot be
-/// represented. Composition rejects a second authority, migration, schema or
-/// managed-object component instead of silently replacing the earlier
-/// selection. The four semantic axes are independently optional: either
-/// authority form may be combined with either migration form, schema
-/// inspection and a managed-object manifest in one snapshot. Composition
-/// rejects an authority policy that declares a ledger's identity as a sequence
-/// because PostgreSQL relations and sequences share one schema namespace, and
-/// a managed-object ledger that is also the migration ledger.
+/// Non-empty selection of validated verification components evaluated in one snapshot.
+/// Rejects duplicate axes, sequence-typed ledgers, and shared migration/managed ledgers.
 ///
 /// ```compile_fail
 /// use batter_sqlx::verification::VerificationPlan;
@@ -316,14 +293,8 @@ impl<'a> VerificationPlan<'a> {
     }
 
     /// Verify one managed-object manifest's ledger and live catalog definitions.
-    ///
-    /// The ledger is locked in `ACCESS SHARE` mode before the snapshot, so the
-    /// verifying role needs `USAGE` on the ledger schema and `SELECT` on the
-    /// ledger, plus catalog reads; it needs no ownership. Findings cover a
-    /// missing or misshapen ledger, the set digest, missing, unexpected and
-    /// checksum-mismatched rows, drift of live definitions from the hashes
-    /// apply recorded, retired objects that still exist, and `PUBLIC`
-    /// `EXECUTE` on managed routines under [`crate::managed::PublicExecute::Revoke`].
+    /// Locks the ledger in `ACCESS SHARE`; requires schema `USAGE` and ledger `SELECT`.
+    /// Reports shape, digest, row, live-drift, retired-object, and `PUBLIC` `EXECUTE` findings.
     ///
     /// ```no_run
     /// use batter_sqlx::verification::{verify, VerificationPlan, VerificationStatus};

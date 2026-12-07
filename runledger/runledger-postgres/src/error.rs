@@ -17,16 +17,9 @@ pub enum QueryErrorCategory {
     Internal,
 }
 
-/// Stable semantic kinds for database errors that drive runtime policy.
-///
-/// Human- and machine-readable error codes remain available through
-/// [`QueryError::code`]. This enum is deliberately smaller: it covers errors
-/// whose handling must stay compile-checked across Runledger crates instead of
-/// depending on duplicated string literals.
-/// A failed `BEGIN` is a kind here because nothing ran. An unconfirmed `COMMIT`
-/// is deliberately not: its outcome is unknown, so it is the top-level
-/// [`crate::Error::CommitUnconfirmed`] variant that a `QueryError` match cannot
-/// absorb. Neither a kind nor its SQLSTATE authorizes replay.
+/// Stable semantic error kinds that drive runtime policy.
+/// Unconfirmed commits are [`crate::Error::CommitUnconfirmed`], never a `QueryErrorKind`.
+/// Neither a kind nor its SQLSTATE authorizes replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryErrorKind {
     JobLeaseOwnerMismatch,
@@ -374,11 +367,7 @@ impl QueryError {
     }
 
     /// Returns the underlying SQLx error for trusted diagnostics.
-    ///
-    /// Public [`Display`](fmt::Display) and [`Debug`](fmt::Debug) output for
-    /// [`QueryError`] is sanitized, but the returned source may contain raw
-    /// database details. Do not log or expose it on untrusted boundaries without
-    /// redaction.
+    /// The returned source is unredacted; do not expose it across untrusted boundaries.
     #[must_use]
     pub fn source_arc(&self) -> Option<Arc<sqlx::Error>> {
         self.source.clone()

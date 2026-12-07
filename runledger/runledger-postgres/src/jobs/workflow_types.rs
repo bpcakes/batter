@@ -30,10 +30,8 @@ pub struct WorkflowRunDbRecord {
 #[non_exhaustive]
 pub enum EnqueueActiveWorkflowOutcome {
     Inserted(WorkflowRunDbRecord),
-    /// The active key is still owned by a prior non-quiesced workflow run.
-    ///
-    /// This can be a terminal canceled run whose live handler lease has not
-    /// quiesced yet.
+    /// Active key is held by a prior non-quiesced run, including a terminal canceled run
+    /// whose live handler lease has not yet quiesced.
     ExistingActive(WorkflowRunDbRecord),
     ExistingIdempotent(WorkflowRunDbRecord),
 }
@@ -167,12 +165,8 @@ pub struct WorkflowStepDependencyDbRecord {
     pub created_at: DateTime<Utc>,
 }
 
-/// Legacy workflow-run list filter with nullable admin visibility.
-///
-/// `None` for `organization_id` retains its historical meaning: the caller can
-/// inspect global and organization-owned runs. Prefer
-/// [`WorkflowRunReadListFilter`] for new code so the visibility decision is
-/// explicit.
+/// Legacy workflow-run list filter where `None` `organization_id` grants admin visibility
+/// across global and org runs. Prefer [`WorkflowRunReadListFilter`].
 #[derive(Debug, Clone)]
 pub struct WorkflowRunListFilter<'a> {
     pub organization_id: Option<Uuid>,
@@ -182,12 +176,8 @@ pub struct WorkflowRunListFilter<'a> {
     pub offset: i64,
 }
 
-/// Legacy workflow-run count filter with nullable admin visibility.
-///
-/// `None` for `organization_id` retains its historical meaning: the caller can
-/// inspect global and organization-owned runs. Prefer
-/// [`WorkflowRunReadCountFilter`] for new code so the visibility decision is
-/// explicit.
+/// Legacy workflow-run count filter where `None` `organization_id` grants admin
+/// visibility across global and org runs. Prefer [`WorkflowRunReadCountFilter`].
 #[derive(Debug, Clone)]
 pub struct WorkflowRunCountFilter<'a> {
     pub organization_id: Option<Uuid>,
@@ -195,12 +185,8 @@ pub struct WorkflowRunCountFilter<'a> {
     pub workflow_type: Option<&'a str>,
 }
 
-/// Explicit visibility capability for workflow reads.
-///
-/// This is intentionally a read capability, not a mutation or cancellation
-/// capability. `Global` matches only rows whose `organization_id` is `NULL`,
-/// `Organization` matches one exact organization, and `Admin` may inspect both
-/// global and organization-owned rows.
+/// Explicit read-only visibility capability (`Global`, `Organization`, or `Admin`).
+/// Grants no mutation or cancellation permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowRunReadScope {
     Global,
@@ -209,10 +195,8 @@ pub enum WorkflowRunReadScope {
 }
 
 impl WorkflowRunReadScope {
-    /// Returns the exact organization for [`Self::Organization`].
-    ///
-    /// This returns `None` for both [`Self::Global`] and [`Self::Admin`]; match
-    /// on the scope when those two visibility capabilities must remain distinct.
+    /// Returns the organization ID for [`Self::Organization`], or `None` for
+    /// [`Self::Global`] and [`Self::Admin`].
     #[must_use]
     pub const fn organization_id(self) -> Option<Uuid> {
         match self {
@@ -323,16 +307,11 @@ impl fmt::Debug for WorkflowRunHandle {
 
 #[derive(Debug, Clone, Copy)]
 pub struct WorkflowRunWaitOptions {
-    /// Maximum time to wait for a declared result. `None` opts into waiting
-    /// indefinitely. A zero timeout performs one bounded storage lookup and
-    /// returns `Timeout` if the result is not already committed.
+    /// Maximum wait duration (`None` waits indefinitely; `0` performs one lookup and returns
+    /// `Timeout` if uncommitted).
     pub timeout: Option<Duration>,
-    /// Fallback polling cadence while waiting. Values below 1ms are rounded up.
-    ///
-    /// A waiting handle first tries to hold a dedicated PostgreSQL LISTEN
-    /// connection, then falls back to polling if LISTEN cannot be established.
-    /// Size connection pools for concurrent waiters, especially when opting
-    /// into unbounded waits.
+    /// Fallback polling cadence while waiting (values below 1ms are rounded up).
+    /// Waiters prefer a dedicated PostgreSQL LISTEN connection; size pools for concurrency.
     pub poll_interval: Duration,
 }
 

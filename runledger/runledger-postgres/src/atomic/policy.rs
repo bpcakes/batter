@@ -10,12 +10,8 @@ use crate::{
 };
 use batter_sqlx::{PgFailurePolicy, PgPolicyScope, PgScopeRolledBack, PgScopedSql};
 
-/// Run a workflow with one consumer error type for SQL and named operations.
-///
-/// All failure-policy methods are required, including uncertain completion.
-/// Named methods use the consumer's `From<Error>` / `From<RequiredIntentError>`
-/// implementations. The intent-to-queue transition remains consuming, and the
-/// foundation runner retains loss causes independently of consumer error handling.
+/// Runs a workflow using one consumer error type across SQL and named operations.
+/// All `PgFailurePolicy` handlers are required, including uncertain commit outcomes.
 ///
 /// ```no_run
 /// use runledger_postgres::{PgFailurePolicy, RequiredIntentError, RunledgerDatabase};
@@ -48,10 +44,8 @@ pub async fn run_atomic_with<T, P: PgFailurePolicy<T>>(
     .await
 }
 
-/// Run named intent/queue operations and SQL with fail-fast rollback behavior.
-/// Ordinary rejection closes the whole transaction; explicit recoverable SQL
-/// remains available through the phase's `recoverable_sql` method. The same
-/// mandatory uncertainty policy and consuming phase transition apply.
+/// Runs intent/queue operations and SQL with fail-fast rollback on ordinary rejections.
+/// Use `recoverable_sql` on the phase for recoverable SQL; uncertainty policy still applies.
 ///
 /// ```no_run
 /// use runledger_postgres::{PgFailurePolicy, PgScopeRolledBack, RequiredIntentError, RunledgerDatabase};
@@ -88,9 +82,8 @@ pub struct PgPolicyIntentScope<'a, T, P: PgFailurePolicy<T>> {
 }
 
 impl<'a, T, P: PgFailurePolicy<T>> PgPolicyIntentScope<'a, T, P> {
-    /// Read one snapshot of intent/job/definition metadata without payload access.
-    /// See [`super::PgIntentScope::reconcile_job_enqueue_intent`] for migration,
-    /// visibility and uncertainty semantics. Failure follows the selected policy.
+    /// Reads one snapshot of intent, job, and definition metadata without payload access.
+    /// Follows [`super::PgIntentScope::reconcile_job_enqueue_intent`] and the active policy.
     pub async fn reconcile_job_enqueue_intent(
         &mut self,
         scope: crate::jobs::JobScope,
@@ -217,9 +210,8 @@ pub struct PgPolicyQueueScope<'a, T, P: PgFailurePolicy<T>> {
 }
 
 impl<T, P: PgFailurePolicy<T>> PgPolicyQueueScope<'_, T, P> {
-    /// Read one snapshot of intent/job/definition metadata without payload access.
-    /// See [`super::PgIntentScope::reconcile_job_enqueue_intent`] for migration,
-    /// visibility and uncertainty semantics. Failure follows the selected policy.
+    /// Reads one snapshot of intent, job, and definition metadata without payload access.
+    /// Follows [`super::PgIntentScope::reconcile_job_enqueue_intent`] and the active policy.
     pub async fn reconcile_job_enqueue_intent(
         &mut self,
         scope: crate::jobs::JobScope,

@@ -1,10 +1,7 @@
 use std::fmt;
 
 /// A value-free failure from key validation, format validation, or cryptography.
-///
-/// Variants intentionally carry no source value. `Display` and `Debug` can
-/// therefore be sent through ordinary error plumbing without exposing key
-/// material, plaintext, or application context identifiers.
+/// Variants carry no source values, so `Display` and `Debug` never expose secrets or contexts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     /// A master key did not contain exactly 32 bytes.

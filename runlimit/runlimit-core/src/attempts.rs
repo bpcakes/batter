@@ -25,10 +25,8 @@ pub use evaluation::{
 };
 pub use state::{AttemptLease, AttemptState, FailedAttempts, StorageFenced};
 
-/// Validated exponential-backoff policy with exactly one in-flight attempt.
-/// Every failure doubles the previous delay, up to the cap. Success resets
-/// retry state; abandonment and expired leases count as failures. Audit history
-/// is application-owned and is never removed by this policy.
+/// Validated exponential-backoff policy allowing one in-flight attempt; failures double
+/// delay up to the cap (including expired leases), and success resets retry state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttemptPolicy {
     id: PolicyId,
@@ -52,10 +50,11 @@ pub enum AttemptPolicyError {
 }
 
 impl AttemptPolicy {
-    /// Constructs a policy. All timing is whole milliseconds.
+    /// Constructs an attempt policy from whole-millisecond timings.
     ///
     /// # Errors
-    /// Rejects a maximum below the initial delay or quiet expiry below the cap.
+    ///
+    /// Fails if the maximum delay is below the initial delay or quiet expiry is below the cap.
     pub fn new(
         id: PolicyId,
         scope: ScopeId,
@@ -117,11 +116,7 @@ impl AttemptPolicy {
     pub const fn fingerprint(&self) -> PolicyFingerprint {
         self.fingerprint
     }
-    /// Delay after this many consecutive failures; zero means no delay.
-    ///
-    /// This is the only derivation of the backoff schedule. [`AttemptState`]
-    /// transitions call it, and [`Self::delay_schedule`] tabulates it for
-    /// storage that cannot.
+    /// Returns the backoff delay after `failures` consecutive failures (`0` means no delay).
     pub fn delay(&self, failures: u32) -> Duration {
         NonZeroU32::new(failures).map_or(Duration::ZERO, |failures| {
             self.failure_delay(failures).duration()
@@ -135,18 +130,8 @@ impl AttemptPolicy {
             self.maximum_delay,
         )
     }
-    /// [`Self::delay`] tabulated for storage that applies a failure where this
-    /// crate cannot run, such as inside one database statement.
-    ///
-    /// Element `n - 1` is `delay(n)`. The table ends at the first failure count
-    /// that reaches the cap, so it is never empty and has at most 65 elements;
-    /// every larger count waits the last element. Bind the table instead of
-    /// writing the formula a second time. Each element is a [`QuotaPeriod`],
-    /// a nonzero whole-millisecond delay no longer than the maximum delay, so
-    /// storage converts it with [`QuotaPeriod::millis_i64`] without failing.
-    ///
-    /// Migration: `delay_schedule` returned `Vec<Duration>`; call
-    /// [`QuotaPeriod::duration`] on an element for the former value.
+    /// Tabulates [`Self::delay`] as non-empty [`QuotaPeriod`] entries (at most 65) where
+    /// index `n - 1` is `delay(n)` up to the cap; higher counts reuse the last entry.
     ///
     /// ```
     /// # use std::time::Duration;
@@ -198,12 +183,7 @@ impl AttemptSubject<'_> {
     pub const fn policy(&self) -> &AttemptPolicy {
         self.policy
     }
-    /// The storage identity: this policy's fingerprint and the subject key.
-    ///
-    /// Backends identify stored attempt state by this value, as quota backends
-    /// use [`Check::counter_key`](crate::Check::counter_key). It names a
-    /// subject, not a lock: how a backend serializes admissions is its own
-    /// choice.
+    /// Returns the `CounterKey` combining this policy's fingerprint and the subject key.
     pub const fn counter_key(&self) -> CounterKey {
         CounterKey::new(self.policy.fingerprint, self.subject)
     }
@@ -262,10 +242,12 @@ pub struct AttemptCompletion {
 #[error("successful completion requires zero failures and delay; failure requires both nonzero")]
 pub struct AttemptCompletionError;
 impl AttemptCompletion {
-    /// Constructs internally consistent completion metadata.
+    /// Constructs completion metadata, rejecting success with failure state or failure
+    /// without a nonzero count and delay.
     ///
     /// # Errors
-    /// Rejects success with failure state or failure without a nonzero delay/count.
+    ///
+    /// Returns an error if success carries failure state or failure lacks a nonzero count and delay.
     pub fn new(
         outcome: AttemptOutcome,
         consecutive_failures: u32,

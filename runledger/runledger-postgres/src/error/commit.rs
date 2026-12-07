@@ -1,17 +1,8 @@
 use std::fmt;
 
 /// An owned transaction whose `COMMIT` did not confirm success.
-///
-/// This is an unknown outcome, not a failed one: the server may have committed
-/// before the acknowledgement was lost, or a deferred constraint may have rolled
-/// the transaction back. It is a top-level [`crate::Error`] variant, never a
-/// [`crate::QueryError`] classification, so exhaustive matches must decide what
-/// to do with it and SQLSTATE-based business/validation handling cannot absorb
-/// it. Nothing here authorizes replay. Establish the durable outcome with an
-/// independent read, or repeat only operations that are idempotent by key.
-///
-/// Formatting omits the SQLx source because native diagnostics may contain
-/// secrets; [`Self::operation`] is fixed library text.
+/// Outcome is unknown (commit or rollback may have occurred) and never authorizes replay.
+/// Verify state independently; formatting omits raw SQLx diagnostics to protect secrets.
 ///
 /// ```
 /// use runledger_postgres::Error;

@@ -1,16 +1,6 @@
-//! Application-owned trusted request metadata.
-//!
-//! The production server accepts only the direct TCP peer supplied by Axum's
-//! native [`axum::extract::ConnectInfo`]. It does not interpret `Forwarded`,
-//! `X-Forwarded-For`, `X-Real-IP`, `traceparent`, `tracestate`, or a client
-//! request ID. Deployments behind a proxy therefore observe the proxy address;
-//! no trusted-proxy mode is implemented.
-//!
-//! Request metadata is diagnostic/admission input, not application authority or
-//! execution lifetime. Handlers extract the authenticated [`crate::delivery::OwnerId`],
-//! this metadata, and Batter's [`AdmittedRequest`](batter::axum::AdmittedRequest)
-//! with the request's [`batter::operation::OperationContext`] separately and pass
-//! each value explicitly:
+//! Application-owned trusted request metadata from [`axum::extract::ConnectInfo`].
+//! Ignores forwarding/trace headers; handlers extract [`crate::delivery::OwnerId`] and
+//! [`batter::operation::OperationContext`] separately as diagnostic and admission inputs.
 //!
 //! ```
 //! use axum::Extension;
@@ -58,18 +48,9 @@ impl std::fmt::Debug for TrustedPeer {
     }
 }
 
-/// Server correlation plus trusted transport metadata for one request.
-///
-/// This type deliberately contains no owner, principal, tenant, quota grant,
-/// cancellation token, or deadline. [`Self::correlation_id`] returns Batter's
-/// server-generated value unchanged; it never falls back to a header.
-///
-/// There is intentionally no public constructor. Production middleware creates
-/// this value only after combining the admitted request's server-owned
-/// [`CorrelationId`] with native [`ConnectInfo<SocketAddr>`]. An in-process
-/// caller must insert that exact ConnectInfo extension and thereby owns the
-/// synthetic transport-trust assertion; extractor-only mock fallback does not
-/// construct this type.
+/// Server-generated [`CorrelationId`] and native [`ConnectInfo<SocketAddr>`] peer metadata.
+/// Created only by middleware or in-process `ConnectInfo` insertion; carries no authority
+/// or deadline, and [`Self::correlation_id`] never falls back to headers.
 #[derive(Clone)]
 pub struct TrustedRequestMetadata {
     correlation_id: CorrelationId,
@@ -96,13 +77,8 @@ impl std::fmt::Debug for TrustedRequestMetadata {
     }
 }
 
-/// Explicit direct-peer trust policy used by the production listener.
-///
-/// The only supported mode trusts the accepted socket's peer IP and ignores all
-/// forwarding and trace headers. Constructing this policy does not install
-/// middleware or grant application authority. Serving settings select this mode
-/// in code and carry it through preparation; it is not parsed from an
-/// environment setting and does not imply a planned proxy mode.
+/// Explicit direct-peer trust policy for the production listener.
+/// Trusts only the accepted socket peer IP and ignores all forwarding and trace headers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TrustedPeerPolicy {
     _private: (),

@@ -10,32 +10,10 @@ use super::types::{
     WorkflowStepEnqueue,
 };
 
-/// High-level builder for workflow DAG enqueue payloads.
+/// Fluent builder for workflow DAG enqueue payloads using raw string identifiers.
+/// Validates graph shape on build (not job-type registration); use [`Self::step`] with
+/// [`WorkflowStepEnqueueBuilder`] for per-step options.
 ///
-/// Compose jobs, external steps, and dependency edges in a fluent chain. Use
-/// [`Self::step`] with a validated [`WorkflowStepEnqueueBuilder`] result for
-/// per-step organizations, queue settings, continuations, execution resources,
-/// or hand-authored dependencies. The lower-level builders remain available.
-///
-/// This helper accepts raw string identifiers for ergonomics. It validates the
-/// workflow shape before enqueueing, but it does not prove at compile time that
-/// a job type is registered with storage or with a runtime handler. Use the
-/// [`Self::step`] with the low-level step builder for explicit [`StepKey`]
-/// and [`JobType`](crate::jobs::JobType) values.
-///
-/// # Validation Timing
-///
-/// | Call | Fails immediately | Deferred until [`Self::build`] / [`Self::try_build`] |
-/// | --- | --- | --- |
-/// | [`Self::new`] | never | blank workflow type |
-/// | [`Self::try_new`] | blank workflow type | empty step list and dependency graph errors |
-/// | [`Self::job`] | blank step key, blank job type, duplicate step key | job type registration is not checked by this builder |
-/// | [`Self::after_success`] / [`Self::after_terminal`] | blank target step key, blank prerequisite step key, unknown target step | missing prerequisite step, self-dependency, duplicate dependency, cycle |
-/// | [`Self::step`] / [`Self::external`] | invalid or duplicate step key (configured steps are already shape-validated) | dependency graph errors |
-/// | [`Self::idempotency_key`] | never | blank idempotency key |
-/// | [`Self::active_key`] | never | blank key or key longer than 512 bytes |
-///
-/// # Examples
 /// ```rust
 /// use runledger_core::jobs::WorkflowDagBuilder;
 ///
@@ -63,10 +41,8 @@ pub struct WorkflowDagBuilder<'a> {
 }
 
 impl<'a> WorkflowDagBuilder<'a> {
-    /// Creates a new workflow DAG builder with the required fields.
-    ///
-    /// Blank `workflow_type` values are rejected when [`Self::build`] or
-    /// [`Self::try_build`] is called.
+    /// Creates a workflow DAG builder; blank `workflow_type` values are rejected on
+    /// [`Self::build`] or [`Self::try_build`].
     #[must_use]
     pub fn new(workflow_type: &'a str, metadata: &'a serde_json::Value) -> Self {
         Self {
@@ -107,12 +83,8 @@ impl<'a> WorkflowDagBuilder<'a> {
         self
     }
 
-    /// Sets a reusable coordination key for one active workflow cycle.
-    ///
-    /// The key is shared across workflow types in the same organization/global
-    /// scope. It must be non-blank and at most 512 bytes, checked at build time.
-    /// Use the request with `enqueue_or_get_active_workflow`; this key is
-    /// independent of permanent request idempotency.
+    /// Sets a non-blank coordination key (max 512 bytes, checked on build) for
+    /// `enqueue_or_get_active_workflow`, scoped across workflow types per org or globally.
     #[must_use]
     pub fn active_key(mut self, active_key: &'a str) -> Self {
         self.inner = self.inner.active_key(active_key);
@@ -136,15 +108,8 @@ impl<'a> WorkflowDagBuilder<'a> {
         self
     }
 
-    /// Adds a job step to the workflow.
-    ///
-    /// `step_key` and `job_type` are raw string identifiers. This method rejects
-    /// blank values and duplicate step keys, but it does not check whether
-    /// `job_type` has a registered job definition or runtime handler.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] when the step key or job type is blank, or
-    /// when `step_key` was already added.
+    /// Adds a job step without checking whether `job_type` is registered.
+    /// Returns [`WorkflowBuildError`] on blank keys or a duplicate `step_key`.
     pub fn job(
         mut self,
         step_key: &'a str,
@@ -157,16 +122,9 @@ impl<'a> WorkflowDagBuilder<'a> {
         Ok(self)
     }
 
-    /// Adds a configured job or external step built with [`WorkflowStepEnqueueBuilder`].
+    /// Adds a pre-built step from [`WorkflowStepEnqueueBuilder`], preserving its settings.
+    /// Returns [`WorkflowBuildError::DuplicateStepKey`] if `step`'s key already exists.
     ///
-    /// Preserves all step settings and dependencies. More edges can be appended
-    /// with [`Self::after_success`] or [`Self::after_terminal`]. Prerequisites
-    /// may be added later; the complete graph is validated at build time.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError::DuplicateStepKey`] if the step already exists.
-    ///
-    /// # Examples
     /// ```rust
     /// use runledger_core::jobs::{WorkflowDagBuilder, WorkflowStepEnqueueBuilder};
     /// let payload = serde_json::json!({"account": "a"});
@@ -188,12 +146,8 @@ impl<'a> WorkflowDagBuilder<'a> {
         Ok(self)
     }
 
-    /// Adds a step completed by an external actor, without queued-job settings.
-    ///
-    /// Use [`Self::step`] to supply a configured external step.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] for a blank or duplicate step key.
+    /// Adds an external-actor step without queued-job settings (use [`Self::step`] to
+    /// configure options). Errors with [`WorkflowBuildError`] on blank or duplicate keys.
     pub fn external(
         self,
         step_key: &'a str,
@@ -218,17 +172,8 @@ impl<'a> WorkflowDagBuilder<'a> {
         Ok(())
     }
 
-    /// Adds success-only dependencies to an existing step.
-    ///
-    /// The target `step_key` must already have been added.
-    /// Prerequisite step keys may be added later in the chain, but every
-    /// prerequisite must exist before [`Self::build`] or [`Self::try_build`]
-    /// succeeds.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] when the target or any prerequisite step key
-    /// is blank, when the target step has not been added, or when
-    /// dependency validation fails at build time.
+    /// Adds success-only prerequisites to an existing `step_key` (prerequisites may be added
+    /// later). Errors with [`WorkflowBuildError`] on blank keys or an unknown target step.
     pub fn after_success<I>(
         self,
         step_key: &'a str,
@@ -244,17 +189,8 @@ impl<'a> WorkflowDagBuilder<'a> {
         )
     }
 
-    /// Adds terminal-state dependencies to an existing step.
-    ///
-    /// The target `step_key` must already have been added.
-    /// Prerequisite step keys may be added later in the chain, but every
-    /// prerequisite must exist before [`Self::build`] or [`Self::try_build`]
-    /// succeeds.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] when the target or any prerequisite step key
-    /// is blank, when the target step has not been added, or when
-    /// dependency validation fails at build time.
+    /// Adds terminal-state prerequisites to an existing `step_key` (prerequisites may be
+    /// added later). Errors with [`WorkflowBuildError`] on blank keys or an unknown target.
     pub fn after_terminal<I>(
         self,
         step_key: &'a str,
@@ -314,32 +250,14 @@ impl<'a> WorkflowDagBuilder<'a> {
         Ok(self)
     }
 
-    /// Finalizes the builder and returns a validated [`WorkflowRunEnqueue`].
-    ///
-    /// This validates the workflow type, idempotency and active keys, non-empty step list,
-    /// per-step enqueue fields, missing prerequisite steps, duplicate
-    /// dependencies, self-dependencies, and cycles. It does not check whether job
-    /// types have registered storage definitions or runtime handlers.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] if any required field is empty, dependency
-    /// keys are invalid, dependencies reference missing steps, or the dependency
-    /// graph contains a cycle.
+    /// Validates the workflow shape and returns [`WorkflowRunEnqueue`] (skips job registration
+    /// checks). Returns [`WorkflowBuildError`] on invalid fields, missing steps, or cycles.
     pub fn build(self) -> Result<WorkflowRunEnqueue<'a>, WorkflowBuildError> {
         self.try_build()
     }
 
-    /// Finalizes the builder and returns a validated [`WorkflowRunEnqueue`].
-    ///
-    /// This validates the workflow type, idempotency and active keys, non-empty step list,
-    /// per-step enqueue fields, missing prerequisite steps, duplicate
-    /// dependencies, self-dependencies, and cycles. It does not check whether job
-    /// types have registered storage definitions or runtime handlers.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError`] if any required field is empty, dependency
-    /// keys are invalid, dependencies reference missing steps, or the dependency
-    /// graph contains a cycle.
+    /// Validates the workflow shape and returns [`WorkflowRunEnqueue`] (skips job registration
+    /// checks). Returns [`WorkflowBuildError`] on invalid fields, missing steps, or cycles.
     pub fn try_build(self) -> Result<WorkflowRunEnqueue<'a>, WorkflowBuildError> {
         for step in &self.inner.steps {
             validate_step_enqueue(step)?;

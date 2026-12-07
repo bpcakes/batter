@@ -1,6 +1,4 @@
-//! Every draft module shares one validation and one integer range, so a
-//! field both encode fails with the same error whichever revision a caller
-//! selects; only `-11` encodes a window, so only it can reject one. The `-11` [`QuotaState`] input is checked here too.
+//! Integration tests verifying shared validation, RFC 9651 bounds, and [`QuotaState`] checks.
 
 #[path = "fixtures/decisions.rs"]
 mod fixtures;

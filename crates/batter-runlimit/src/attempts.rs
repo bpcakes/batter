@@ -1,11 +1,6 @@
-//! Pre-authentication admission, bounded verification, and atomic outcome writes.
-//!
-//! [`AttemptRunner`](crate::attempts::AttemptRunner) reserves one native attempt before invoking verification.
-//! Verification receives the original operation lineage, but no database scope.
-//! The application makes its final decision inside the atomic callback, where it
-//! can check replay state and current account status. Both accepted and rejected
-//! decisions commit their application writes together with native attempt state.
-//! Operational errors instead roll back. No automatic replay or quota refund.
+//! Pre-authentication admission, bounded verification, and atomic outcome persistence.
+//! [`AttemptRunner`](crate::attempts::AttemptRunner) commits both accepted and rejected
+//! decisions with native attempt state, rolling back only operational errors.
 //!
 //! ```no_run
 //! use batter_core::operation::OperationContext;
@@ -40,8 +35,6 @@
 //! # Ok(()) }
 //! ```
 //!
-//! Attempt receipts and separate completion cannot escape the runner:
-//! An arbitrary hook-bearing pool cannot construct the canonical owner:
 //! ```compile_fail,E0308
 //! fn unprofiled(pool: sqlx::PgPool) {
 //!     let runner = batter_runlimit::attempts::AttemptRunner::new(pool);
@@ -53,7 +46,7 @@
 //!     let receipt = runner.receipt();
 //! }
 //! ```
-//! An application callback must distinguish durable rejection from operational error:
+//!
 //! ```compile_fail
 //! # async fn wrong(runner: &batter_runlimit::attempts::AttemptRunner,
 //! # context: &batter_core::operation::OperationContext,
@@ -79,9 +72,8 @@ type NativeAdmission<'a> = Pin<
     Box<dyn Future<Output = Result<AttemptAdmission<PgAttemptReceipt>, CheckError>> + Send + 'a>,
 >;
 
-/// The application's final decision, made under the owned database transaction.
-/// A rejected authentication is a durable business outcome, not an instruction
-/// to roll back its failure audit or consecutive-failure transition.
+/// Application authentication decision under the transaction; `Rejected` commits failure
+/// state rather than rolling back.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Authentication<T, R> {
     /// Fully accepted after all transactional checks.
@@ -108,9 +100,8 @@ impl<T, R> Authentication<T, R> {
     }
 }
 
-/// Application output and native retry-state evidence from the same transaction.
-/// It is confirmed only as the runner's `Ok` result. In `PgAtomicError::Uncertain`
-/// it remains provisional, just like every other atomic body output.
+/// Application decision and native retry state from the same transaction (provisional on
+/// `PgAtomicError::Uncertain`).
 pub struct AttemptCompletionOutput<T, R> {
     authentication: Authentication<T, R>,
     completion: AttemptCompletion,
@@ -245,24 +236,8 @@ impl<T: 'static, R: 'static, V: Error + 'static, E: Error + 'static> Error
     }
 }
 
-/// Canonical PostgreSQL attempt owner, independent of authenticated HTTP quota.
-/// Construction is inert. The caller explicitly installs the native attempts
-/// migration and supplies a profile-owned pool with application tables in the
-/// same database. Both native admission and atomic completion establish that
-/// owner's declared policy. Exactly one authoritative schema is supported;
-/// application tables elsewhere must be qualified. Native admission retains its
-/// own operation-budget timeouts; the profile supplies baseline session policy.
-///
-/// The runner owns reserve -> verify -> claim -> decide/write -> finish -> commit.
-/// A claimed receipt locks its native row until transaction disposition; expiry
-/// after a successful claim does not invalidate that transaction's decision.
-///
-/// A never-polled run invokes nothing. Cancellation during verification leaves
-/// a native lease for conservative recovery; cancellation during commit cannot
-/// establish rollback. Acknowledged results are retained before the operation
-/// resolver runs, without any intervening await. Dropping the outer future still
-/// loses the caller's result; detached work and arbitrary external effects are
-/// not supervised or rolled back.
+/// Canonical PostgreSQL attempt owner executing reserve, verify, claim, decide/write, and
+/// commit. Requires the native attempts migration and a single authoritative schema.
 pub struct AttemptRunner {
     database: PgProfiledPool,
     limiter: PostgresAttemptLimiter,
@@ -270,9 +245,8 @@ pub struct AttemptRunner {
 }
 
 impl AttemptRunner {
-    /// Bind admission and completion to one immutable profile-owned pool.
-    /// Reject fallback schemas before execution: native attempt queries must
-    /// not resolve missing authoritative tables in another ordinary schema.
+    /// Bind admission and completion to one pool; rejects profiles without exactly one trusted
+    /// schema.
     pub fn new(database: PgProfiledPool) -> Result<Self, sqlx::Error> {
         if database.profile().trusted_schemas().len() != 1 {
             return Err(sqlx::Error::Protocol(
@@ -294,23 +268,15 @@ impl AttemptRunner {
         self
     }
 
-    /// Observe native admission and committed completion without exposing raw
-    /// subjects or application data. Completion is emitted only after commit
-    /// acknowledgement. Observer panics cannot replace the durable outcome.
+    /// Attach an attempt observer invoked after commit without exposing raw subjects or data.
     pub fn with_observer(mut self, observer: Arc<dyn AttemptObserver>) -> Self {
         self.limiter = self.limiter.with_observer(observer.clone());
         self.observer = Some(observer);
         self
     }
 
-    /// Admit before expensive verification, then decide and persist atomically.
-    ///
-    /// `verify` returns a candidate, including ordinary invalid-credential
-    /// evidence as appropriate. `decide` performs final replay/status checks and
-    /// application writes. Its `Ok(Authentication::Rejected(..))` commits failure
-    /// state and audit; its `Err(..)` rolls the whole workflow back. No application
-    /// SQL capability exists during verification. Policies, subject normalization,
-    /// credential meaning, session and audit SQL remain application decisions.
+    /// Reserve an attempt, run `verify` without SQL scope, then atomically `decide` and commit.
+    /// `Ok(Authentication::Rejected(..))` commits failure state; `Err(..)` rolls back.
     pub async fn run<C, T, R, V, E, Verify, Verified>(
         &self,
         context: &OperationContext,

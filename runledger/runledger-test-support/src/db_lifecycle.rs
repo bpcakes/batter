@@ -23,10 +23,8 @@ pub struct TestDbConnectionBudgetPermit {
     _permit: OwnedSemaphorePermit,
 }
 
-/// Opens a separate writable database with the bundled SQLx migration history.
-/// A process-owned container clones its sealed, migrated template. An external
-/// cluster applies the migrations to the new database. Pass both returned
-/// values to [`teardown_ephemeral_pool`] to await removal.
+/// Opens an isolated, migrated writable database and returns a pool plus teardown handle
+/// to pass to [`teardown_ephemeral_pool`].
 pub async fn setup_ephemeral_pool(
     prefix: &str,
     max_connections: u32,

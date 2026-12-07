@@ -1,8 +1,7 @@
-//! Caller-owned acquisition glue. This is not the protected native acquisition path.
-//! The callback owns all resources until it returns the pair, including any
-//! awaits or native-future destructor panics between acquisition and pairing.
+//! Lower-level caller-owned acquisition glue. Unlike native slot acquisition, the callback
+//! owns all resources—including cancellation and panics—until it returns the paired handle
+//! and finalizer.
 //!
-//! Generic callbacks cannot enter the canonical slot API:
 //! ```compile_fail,E0599
 //! use batter_core::cleanup::CleanupSlot;
 //! async fn invalid(slot: CleanupSlot<'_>) {
@@ -19,14 +18,8 @@ use std::{
     pin::pin,
 };
 
-/// A caller-owned acquisition's handle paired with its owned finalizer.
-/// Migration: `cleanup::Acquired` moved to `cleanup::low_level::Acquired`.
-///
-/// Construct this at the successful return boundary of an acquisition factory
-/// passed to [`acquire_pair`]. There is no accessor that can release the
-/// handle before its finalizer is registered. The factory still owns partial
-/// acquisitions, cancellation and panic before it returns this pair; this type
-/// does not prove that the finalizer closes the right remote resource.
+/// A handle paired with its owned finalizer, constructed at the return of an [`acquire_pair`]
+/// factory. The factory remains responsible for partial state before this pair is returned.
 ///
 /// ```compile_fail,E0616
 /// use batter_core::cleanup::low_level::Acquired;
@@ -44,31 +37,16 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), BoxError>> + Send + 'static,
 {
-    /// Pair the application handle with the owned cleanup operation.
-    /// Migration: `cleanup::Acquired::new` moved to `cleanup::low_level::Acquired::new`.
-    /// No finalizer is run on drop. See [`acquire_pair`] for execution.
+    /// Pair an acquired handle with its owned finalizer (not run on drop; see [`acquire_pair`]).
     pub fn new(handle: T, finalizer: F) -> Self {
         Self { handle, finalizer }
     }
 }
 
-/// Lower-level pair handoff; the callback still owns native acquisition.
-/// Migration: `CleanupSlot::acquire(factory)` is now `low_level::acquire_pair(slot, factory)`.
-/// Prefer [`CleanupSlot::acquire_semaphore`] or [`CleanupSlot::bind_udp`].
-///
-/// On successful factory completion, registration and handle return happen
-/// in the same poll, with no user callback or await between them. Subsequent
-/// caller failure or cancellation therefore cannot leave the returned
-/// handle unregistered. Finalizers still run LIFO under the owning command,
-/// startup or supervisor, or an explicitly driven cleanup stack.
-///
-/// Dropping this future before completion drops the caller factory. Native
-/// acquisition may already have succeeded inside it; the caller owns that gap. A never-polled future invokes
-/// no factory. Use [`CleanupSlot::register`] only for lower-level manual handoff.
-///
-/// # Errors
-/// Returns the original acquisition error unchanged; no finalizer is added.
-/// Factory panics propagate into the enclosing execution boundary.
+/// Lower-level pair handoff: runs `acquire`, then registers the finalizer and returns the
+/// handle in the same poll; prefer [`CleanupSlot::acquire_semaphore`] or
+/// [`CleanupSlot::bind_udp`]. Dropping before completion abandons `acquire` to the caller;
+/// returns `acquire` errors unchanged without registering cleanup.
 ///
 /// ```
 /// use batter_core::cleanup::{low_level::{Acquired, acquire_pair}, CleanupBudget, CleanupStack};

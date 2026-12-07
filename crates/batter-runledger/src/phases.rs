@@ -36,10 +36,7 @@ pub(crate) fn job_phases(
 /// Why the handler invocation could not supply phases. No application work has run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobPhasesRejection {
-    /// The execution services make no exit claim: their
-    /// `JobExecutionServices::invocation` returned `None`, as custom services
-    /// written before it existed do. Linked cancellation could never fire, so
-    /// the bridge refuses them; the services must own a `JobInvocationOwner`.
+    /// Execution services returned `None` from `invocation` (must own a `JobInvocationOwner`).
     Unsupported,
     /// The native invocation had already ended.
     Ended,

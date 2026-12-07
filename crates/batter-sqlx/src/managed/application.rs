@@ -11,19 +11,16 @@ use crate::{
 use sqlx::PgConnection;
 use std::{collections::BTreeMap, fmt};
 
-/// A failed managed apply with application SQL. Formatting never prints a
-/// concrete application or native cause; inspect fields/source explicitly.
-/// No variant authorizes replay. Committed migrations are not rolled back.
+/// Failure from managed apply with application SQL; committed migrations are not rolled back.
+/// Formatting redacts causes and no variant authorizes replay; inspect fields/source.
 pub enum ManagedApplyWithError<E> {
     /// Native migration/apply failure, including unconfirmed native COMMIT.
     Apply(ManagedApplyError),
-    /// Application refusal after its savepoint was rolled back and the original
-    /// transaction revalidated. No managed COMMIT was sent; retirement ends the
-    /// uncommitted managed transaction, not the already committed migrations.
+    /// Application callback refusal after savepoint rollback and original transaction
+    /// revalidation; managed object changes were not committed (prior migrations remain).
     Application(E),
-    /// The original transaction could not be re-established or verified. A
-    /// callback that issued COMMIT may already have published effects. Preserve
-    /// its refusal too, if it returned one. Never classify this as known rollback.
+    /// Original transaction could not be re-established or verified; a callback `COMMIT` may
+    /// have taken effect (never classify as known rollback).
     Unconfirmed {
         /// Retained continuity/recovery failure.
         error: PgTransactionError,

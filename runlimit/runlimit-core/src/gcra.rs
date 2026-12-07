@@ -1,8 +1,6 @@
-//! Exact, storage-independent GCRA transition arithmetic for backend authors.
-//!
-//! Time is whole milliseconds in a backend-owned epoch. The backend must use
-//! one clock authority, clamp regressing observations, serialize transitions,
-//! and persist an allowance only after every member of an atomic batch passes.
+//! Exact, storage-independent GCRA transition arithmetic in whole epoch milliseconds.
+//! Backends must use one clock authority, clamp clock regressions, serialize transitions,
+//! and persist allowances only after every member of an atomic batch passes.
 
 use std::time::Duration;
 
@@ -35,14 +33,11 @@ pub struct PendingAllowance {
     pub allowance: Allowance,
 }
 
-/// Evaluates one validated check without changing any state.
-///
-/// `tat_scaled` is the previously persisted theoretical arrival time for the
-/// same configuration fingerprint, or `None` for a missing/expired counter.
+/// Evaluates one validated check without mutating state, given prior `tat_scaled` (or `None`).
 ///
 /// # Errors
 ///
-/// Returns [`ArithmeticOverflow`] for unrepresentable clock-relative state.
+/// Returns [`ArithmeticOverflow`] if the clock-relative state overflows.
 pub fn evaluate(
     check: &Check<'_, GcraPolicy>,
     now_millis: u128,

@@ -22,11 +22,8 @@ impl<T, E> PhaseOutcome<T, E> {
         })
     }
 
-    /// Accepted success or the complete failed-phase evidence.
-    ///
-    /// Migration: `PhaseOutcome::result` is replaced by `classify`; its `Ok`
-    /// now proves no late interruption or destruction panic occurred. Inspect
-    /// [`PhaseFailure::returned_result`] explicitly for a value retained on failure.
+    /// Return `Ok` only if the phase succeeded without late interruption or destruction panic;
+    /// otherwise return complete failure evidence (see [`PhaseFailure::returned_result`]).
     pub fn classify(&self) -> Result<&T, &PhaseFailure<T, E>> {
         self.0.as_ref()
     }
@@ -65,16 +62,12 @@ impl<T, E> PhaseFailure<T, E> {
         self.result.as_ref()
     }
 
-    /// Interruption observed at the return boundary, before future destruction.
-    /// Migration: `PhaseOutcome::interruption_after_return` now belongs to the
-    /// failed evidence returned by [`PhaseOutcome::classify`].
+    /// Interruption observed at the return boundary before future destruction.
     pub fn interruption_after_return(&self) -> Option<Interruption> {
         self.interruption
     }
 
-    /// Independent panic while destroying the future or uncalled factory.
-    /// Migration: `PhaseOutcome::destruction_panic` now belongs to the failed
-    /// evidence returned by [`PhaseOutcome::classify`].
+    /// Independent panic raised while destroying the future or uncalled factory.
     pub fn destruction_panic(&self) -> Option<&PanicPayload> {
         self.destruction.as_ref()
     }

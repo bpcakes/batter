@@ -9,24 +9,9 @@ use super::{
 };
 
 impl JobCatalog {
-    /// Upserts every catalog job into `job_definitions`.
-    ///
-    /// The catalog owns the synced definition fields: repeated syncs overwrite
-    /// `version`, `max_attempts`, `default_timeout_seconds`, and
-    /// `default_priority` for registered jobs. Effectively enabled catalog jobs
-    /// preserve an existing disabled row so operator pauses survive worker
-    /// restarts; effectively disabled catalog jobs explicitly write
-    /// `is_enabled = false`.
-    /// Safe to call repeatedly. Does not delete or disable definitions absent from the catalog.
-    /// Use [`Self::sync_definitions_exact`] with an explicit scope when removed
-    /// catalog entries should be disabled.
-    ///
-    /// Syncs that disable catalog jobs briefly lock `job_schedules` and
-    /// `job_definitions` so active schedule checks and definition disables are
-    /// evaluated against a stable write boundary.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when defaults are invalid or persistence fails.
+    /// Idempotently upserts catalog jobs into `job_definitions` without removing absent jobs.
+    /// Enabled entries preserve operator-disabled rows; disabled entries set `is_enabled = false`
+    /// (briefly locking `job_schedules` and `job_definitions`). Errors on bad defaults or DB fail.
     pub async fn sync_definitions(
         &self,
         pool: &DbPool,
@@ -60,25 +45,9 @@ impl JobCatalog {
         })
     }
 
-    /// Upserts catalog jobs, then disables enabled `job_definitions` rows in
-    /// `scope` whose job type is absent from the catalog.
-    ///
-    /// This is the stricter startup mode for applications that want the catalog
-    /// to be the active job-definition source of truth. It never deletes rows,
-    /// never operates outside the supplied owned job-type set, and rejects active
-    /// schedules that still reference a job type it would disable. Unlike
-    /// [`Self::sync_definitions`], exact sync restores catalog entries'
-    /// effective `is_enabled` value from catalog defaults and job-specific
-    /// overrides.
-    ///
-    /// Exact sync briefly locks `job_schedules` and `job_definitions` before it
-    /// checks active schedules or disables definitions, so it is heavier than the
-    /// additive sync path.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when the scope is invalid, the catalog is empty,
-    /// a catalog job is outside the scope, active schedules still reference
-    /// absent scoped jobs, or persistence fails.
+    /// Upserts catalog jobs, restores `is_enabled`, and disables absent scoped DB definitions
+    /// (briefly locking `job_schedules` and `job_definitions`). Fails if `scope`/catalog is
+    /// invalid, catalog jobs sit outside `scope`, or active schedules reference disabled jobs.
     pub async fn sync_definitions_exact(
         &self,
         pool: &DbPool,

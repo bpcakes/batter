@@ -16,14 +16,9 @@ const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-ty
 const NO_REFERRER: &str = "no-referrer";
 const SAME_ORIGIN: &str = "same-origin";
 
-/// Private-response headers with one typed referrer choice.
-///
-/// Every value overwrites `Cache-Control: no-store` and
-/// `X-Content-Type-Options: nosniff`. Only `Referrer-Policy` varies, and only
-/// between the two policies that never send referrer information to another
-/// origin; weaker, raw, empty and comma-listed policies are unrepresentable.
-/// The policy is itself a Tower layer: one `layer` call applies all three
-/// headers to every inner response. Choose it deliberately per route group:
+/// Tower layer setting `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and a strict
+/// `Referrer-Policy` (`same-origin` or `no-referrer`) on every inner response. Preserves inner
+/// `no-referrer`; apply after route assembly (outside mutation checks, inside observation).
 ///
 /// ```
 /// use axum::{Router, middleware, routing::get};
@@ -42,74 +37,13 @@ const SAME_ORIGIN: &str = "same-origin";
 /// # let _ = app;
 /// ```
 ///
-/// Apply the layer after assembling the private routes and fallback. Put
-/// application mutation-rejection middleware inside it so rejections receive
-/// the headers; put [`crate::low_level::operational_http`] outside it if those
-/// statuses should be observed. An outer middleware that short-circuits without calling the
-/// inner service cannot be changed by this layer. Inner service errors pass
-/// through without headers; Axum routers are infallible.
-///
-/// # Referrer choice
-///
-/// `Referrer-Policy` is a response field that browsers apply to later request
-/// fields; it adds no request check. It becomes the initial policy of a
-/// document or worker created from this response and replaces the policy for
-/// the next request of a redirect. Stylesheets may also apply it to their own
-/// subresource requests. Other responses, such as JSON, are unaffected, and the
-/// request that fetched this response already followed its initiator's policy.
-///
-/// The document's policy selects `Referer` for the navigations and subresource
-/// requests it starts. `Origin` is a separate request field, and CORS-mode
-/// requests, the default for script `fetch`, never consult the referrer policy
-/// for it. Only requests outside CORS mode with a method other than `GET` or
-/// `HEAD` do, notably HTML form submissions: they carry `Origin: null` whenever
-/// the policy withholds the origin. `Sec-Fetch-Site` never depends on this
-/// policy.
-///
-/// - [`Self::SameOriginReferrer`] sends the page URL, without fragment, as
-///   `Referer` only to its own origin. Same-origin form posts keep the
-///   serialized origin that [`MutationPolicy::exact_origin`] requires; a form
-///   posting to another origin carries `Origin: null` and cannot satisfy that
-///   target's exact-origin policy.
-/// - [`Self::NoReferrer`] omits `Referer` everywhere. Same-origin navigations
-///   lose it too, and destination documents see an empty `document.referrer`.
-///   Every form post, including a same-origin one, carries `Origin: null`,
-///   which [`MutationPolicy::exact_origin`] rejects. Such pages need CORS-mode
-///   `fetch` mutations, which keep the serialized origin, or a custom-marker
-///   [`MutationPolicy`].
-///
-/// The field sets only the document's initial policy. A `<meta name="referrer">`
-/// element can change the document's policy, and `referrerpolicy` attributes,
-/// `rel="noreferrer"` and `fetch` options can select another policy for
-/// individual requests; Batter cannot constrain page content. This policy also
-/// does not protect against malicious caches or configure CSP, HSTS, CORS, or
-/// browser history.
-///
-/// # Overwrite and nesting
-///
-/// Existing `Cache-Control`, `X-Content-Type-Options` and `Referrer-Policy`
-/// fields are replaced by one field each, with one exception: if
-/// `Referrer-Policy` is present and every field is exactly `no-referrer`, the
-/// strictest value, [`Self::SameOriginReferrer`] keeps one `no-referrer` field
-/// instead of weakening it. An outer private-response layer therefore cannot
-/// weaken an inner [`Self::NoReferrer`] selection unless middleware between them
-/// rewrites the field.
-///
-/// Weaker policies have no representation:
-///
 /// ```compile_fail,E0599
 /// let weaker = batter_axum::browser::PrivateResponsePolicy::StrictOriginWhenCrossOrigin;
 /// ```
-///
-/// [`MutationPolicy`]: super::MutationPolicy
-/// [`MutationPolicy::exact_origin`]: super::MutationPolicy::exact_origin
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PrivateResponsePolicy {
-    /// `Referrer-Policy: same-origin`, the default.
-    ///
-    /// It withholds referrers from every other origin while keeping exact-origin
-    /// HTML form mutations working. [`private_response`] and
-    /// [`apply_private_response_headers`] apply this value.
+    /// `Referrer-Policy: same-origin` (default), withholding referrers cross-origin while keeping
+    /// exact-origin HTML form submissions working.
     #[default]
     SameOriginReferrer,
     /// `Referrer-Policy: no-referrer`, which also withholds same-origin referrers
@@ -118,10 +52,7 @@ pub enum PrivateResponsePolicy {
 }
 
 impl PrivateResponsePolicy {
-    /// Overwrite the private-response headers in one header map.
-    ///
-    /// Use this for a response assembled outside a layered router; the layer
-    /// applies the same replacement.
+    /// Overwrite `Cache-Control`, `X-Content-Type-Options`, and `Referrer-Policy` in `headers`.
     ///
     /// ```
     /// use axum::http::{HeaderMap, HeaderValue, header};
@@ -171,10 +102,8 @@ impl<S> Layer<S> for PrivateResponsePolicy {
     }
 }
 
-/// Service produced by layering a [`PrivateResponsePolicy`].
-///
-/// It applies [`PrivateResponsePolicy::apply`] to every inner response and
-/// returns inner service errors unchanged.
+/// Tower service produced by [`PrivateResponsePolicy`], applying [`PrivateResponsePolicy::apply`]
+/// to every inner response and passing service errors through unchanged.
 #[derive(Clone, Debug)]
 pub struct PrivateResponseService<S> {
     inner: S,
@@ -224,12 +153,8 @@ where
     }
 }
 
-/// Overwrite the private-response headers with the default referrer choice.
-///
-/// This compatibility function is exactly
-/// [`PrivateResponsePolicy::SameOriginReferrer`] applied with
-/// [`PrivateResponsePolicy::apply`]; see that type for the referrer
-/// consequences. Call the policy directly to state the choice.
+/// Compatibility helper applying [`PrivateResponsePolicy::SameOriginReferrer`] via
+/// [`PrivateResponsePolicy::apply`] to `headers`.
 ///
 /// ```
 /// use axum::http::{HeaderMap, header};
@@ -245,14 +170,8 @@ pub fn apply_private_response_headers(headers: &mut HeaderMap) {
     PrivateResponsePolicy::SameOriginReferrer.apply(headers);
 }
 
-/// Axum middleware applying the default private-response headers.
-///
-/// This compatibility middleware behaves like
-/// `.layer(PrivateResponsePolicy::SameOriginReferrer)`. It ignores router
-/// state, so it cannot select [`PrivateResponsePolicy::NoReferrer`], even when
-/// a policy is passed through `middleware::from_fn_with_state`. New
-/// compositions should layer a [`PrivateResponsePolicy`] to state the referrer
-/// choice; the same placement rules apply.
+/// Compatibility middleware applying `PrivateResponsePolicy::SameOriginReferrer` (ignores router
+/// state; prefer layering [`PrivateResponsePolicy`] directly to choose the referrer policy).
 ///
 /// ```
 /// use axum::{Router, middleware, routing::get};

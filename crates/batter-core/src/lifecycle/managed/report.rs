@@ -177,9 +177,8 @@ impl ManagedOutcome {
                 .is_some_and(ManagedSettlement::is_success)
     }
 
-    /// Whether dependency cleanup is permitted by the retained evidence.
-    /// An initialization error may still permit cleanup after native cooperation;
-    /// a panic or uncertain coordinator/native termination never does.
+    /// Whether retained evidence permits dependency cleanup.
+    /// Always `false` after a panic or uncertain coordinator/native termination.
     pub fn allows_dependency_cleanup(&self) -> bool {
         self.finished
             && self.failures.is_empty()
@@ -212,9 +211,8 @@ impl ManagedObserver {
         self.completion.borrow().clone()
     }
 
-    /// Wait for final settlement, including after a supervisor's bounded report
-    /// marked it pending. This does not retroactively run skipped finalizers.
-    /// Runtime death before publication cannot manufacture a complete report.
+    /// Await final native settlement, even if a bounded report marked it pending.
+    /// Does not retroactively run skipped finalizers.
     pub async fn wait(&self) -> ManagedOutcome {
         let mut completion = self.completion.clone();
         loop {

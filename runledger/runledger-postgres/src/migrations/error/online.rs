@@ -80,13 +80,8 @@ pub enum OnlineIndexPhase {
 }
 
 /// Retained online-index execution context with redacted default diagnostics.
-///
-/// A recorded version means its history was observed or its application was
-/// acknowledged before this attempt. It does not prove the current index state,
-/// undo effects, or authorize replay. `None` identifies external preparation,
-/// which has not recorded the index's migration. Restoration failure after a
-/// successful build is distinct from a build failure; a second restoration
-/// failure is retained alongside the primary cause.
+/// Recorded version (`None` for external preparation) does not prove index state or
+/// authorize replay.
 ///
 /// ```rust,no_run
 /// # async fn demo(db: &runledger_postgres::RunledgerDatabase) {

@@ -2,11 +2,8 @@ use std::fmt;
 
 use crate::{PolicyFingerprint, SubjectKey};
 
-/// The complete logical identity of one stored rate-limit counter.
-///
-/// Backends must use both the policy configuration fingerprint and opaque
-/// subject key when comparing, ordering, locking, or persisting counters.
-/// This storage key deliberately does not implement Serde traits.
+/// Logical identity of a stored counter (`policy_fingerprint` + `subject`). Backends must
+/// key on both components; deliberately does not implement Serde traits.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CounterKey {
     fingerprint: PolicyFingerprint,
@@ -27,19 +24,12 @@ impl CounterKey {
         self.fingerprint
     }
 
-    /// Returns an unbound copy of the opaque subject key.
-    ///
-    /// This accessor exists for storage-backend integration. Binding the
-    /// returned key to a policy is an explicit new binding, independent of
-    /// the fingerprint retained by this counter key.
+    /// Returns an unbound copy of the opaque subject key for storage-backend integration.
     pub const fn subject(self) -> SubjectKey {
         self.subject
     }
 
-    /// Returns the stable `fingerprint || subject` byte representation.
-    ///
-    /// This fixed-width encoding deliberately has no framing because both
-    /// components are exactly 32 bytes.
+    /// Returns the unframed 64-byte `fingerprint || subject` encoding (32 bytes each).
     pub fn to_bytes(self) -> [u8; 64] {
         let mut bytes = [0_u8; 64];
         bytes[..32].copy_from_slice(self.fingerprint.as_bytes());

@@ -72,9 +72,8 @@ pub async fn get_job_metrics_with_scope(
         .collect::<Result<Vec<_>>>()
 }
 
-/// Returns continuation-specific canary and runaway-loop signals by job type.
-/// Legacy read: `None` aggregates all scopes; `Some(id)` selects one tenant.
-/// Prefer [`get_job_continuation_metrics_with_scope`] for explicit visibility.
+/// Returns continuation canary and runaway-loop signals by job type.
+/// Legacy scope (`None` aggregates all); prefer [`get_job_continuation_metrics_with_scope`].
 pub async fn get_job_continuation_metrics(
     pool: &DbPool,
     organization_id: Option<Uuid>,

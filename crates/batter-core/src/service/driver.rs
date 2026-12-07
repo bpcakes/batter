@@ -97,9 +97,8 @@ impl<E, R> ServiceObserver<E, R> {
         self.status.clone()
     }
 
-    /// Wait for first readiness or its terminal failure, independently of other waiters.
-    /// Success records a past transition; use `status()` for current readiness.
-    /// Dependency-health and application HTTP probe predicates are separate.
+    /// Wait for first startup readiness or terminal failure.
+    /// Reflects initial transition only; use `status()` for current readiness.
     pub async fn wait_ready(&self) -> Result<(), ServiceReadinessError> {
         readiness_result(self.status.wait_startup().await)
     }
@@ -113,19 +112,10 @@ impl<E, R> ServiceObserver<E, R> {
     }
 }
 
-/// Consume protected startup and explicitly selected diagnostics.
-///
-/// Installation happens synchronously before startup. Selected Unix listeners
-/// are installed before return, as with [`ScopedStartup::start`]. Diagnostic
-/// panics do not prevent service execution. Finalization is released only after
-/// startup failure cleanup or checked running-driver completion is retained.
-/// See the module example for owner/observer composition. The executable root
-/// that calls this installs [`crate::redacting_panic_hook`] as the first
-/// statement of `main`; the service installs no panic hook.
-///
-/// This completion-only entrypoint accepts unit initializer output. Use
-/// [`super::start_with_readiness`] for a readiness deadline and typed output;
-/// returning a value here is rejected rather than silently dropping it:
+/// Start a protected unit-output service with synchronous diagnostic installation (use
+/// [`super::start_with_readiness`] for typed output or a readiness deadline). Binaries must
+/// install [`crate::redacting_panic_hook`] first in `main`.
+/// Panics if called outside a Tokio runtime.
 ///
 /// ```compile_fail,E0271
 /// use batter_core::{cleanup::CleanupBudget, lifecycle::Supervisor, operation::OperationContext,
@@ -137,10 +127,6 @@ impl<E, R> ServiceObserver<E, R> {
 ///     let _owner = service::start(startup, NoDiagnostics);
 /// }
 /// ```
-///
-/// # Panics
-/// Panics outside a Tokio runtime, before diagnostics are installed or startup
-/// begins. Blocking installation cannot be preempted.
 ///
 /// ```compile_fail
 /// use batter_core::service::{self, NoDiagnostics};

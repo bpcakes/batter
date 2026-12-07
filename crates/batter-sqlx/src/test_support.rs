@@ -1,16 +1,6 @@
-//! Opt-in native SQLx fixture ownership for an externally configured harness.
-//!
-//! Prefer [`FixtureSuite::start`]: it retains registered resources outside the
-//! assertion-bearing body, joins every native acquisition producer, then cleans up. Cancelling a borrowed
-//! [`FixtureRun::wait`] leaves the same driver/result available for another wait.
-//! The caller owns server shutdown; harness clones share native admission.
-//! Low-level suite methods and [`DatabaseFixture::finish`] remain manual:
-//! cancelling those futures or dropping their owners may invoke destructive lease
-//! Drop. Abandoned low-level template preparation can leave initializing templates
-//! outside deferred drain. Use [`SessionObserver`] for explicit independent session-absence observation.
-//! Declare pools for a separately provisioned login with [`ConnectionPlan::declare`]
-//! and [`PlannedPool::password_login`]; role lifecycle stays caller-owned.
-//! No runtime-death or remote-termination guarantee is implied.
+//! Opt-in SQLx test fixture ownership for an externally managed PostgreSQL harness.
+//! Prefer [`FixtureSuite::start`] for automatic lease and producer cleanup; callers own
+//! server shutdown and external role lifecycles (see [`SessionObserver`] for quiescence).
 //!
 //! ```no_run
 //! use batter_sqlx::test_support::{ConnectionPlan, FixtureSuite, FixtureError};
@@ -78,10 +68,8 @@ pub struct MigrationBundle<'a> {
     pub migrations: &'a [MigrationInput<'a>],
 }
 
-/// Frame all ordered inputs using the upstream fingerprint implementation.
-///
-/// `setup_revision` must change when initialization behavior outside the declared
-/// SQL changes. The initializer is trusted to implement these inputs faithfully.
+/// Compute a `TemplateSpec` fingerprint over ordered migration bundles and
+/// `setup_revision`; bump `setup_revision` whenever non-SQL initialization changes.
 pub fn template_spec(bundles: &[MigrationBundle<'_>], setup_revision: &str) -> TemplateSpec {
     let mut fingerprint =
         FingerprintBuilder::new("batter-sqlx-fixture-v1").add("setup-revision", setup_revision);
@@ -112,16 +100,8 @@ pub enum FixtureError {
     Acquisition(Arc<postgres_test_harness::Error>),
     /// Producer stopped before delivery. Its native join failure is in the report.
     AcquisitionStopped,
-    /// Pool configuration or its connectivity check failed with resources still
-    /// registered for driver cleanup. The same SQLx-typed cause is retained in
-    /// the run report (`AcquisitionFailure::Configuration` for pre-allocation
-    /// refusals, or `DatabaseCleanup::pool_failures` for acquired databases),
-    /// even if handled. Besides native connection and URL errors it can carry
-    /// the adapter's pre-construction [`AmbientHostAddress`] or
-    /// [`LeaseDatabaseMismatch`] inside `sqlx::Error::Configuration`. SQLx
-    /// discards a connection whose `after_connect` fails and retries until
-    /// `sqlx::Error::PoolTimedOut`; the hook's own error is never carried here.
-    /// The final report, not this error, establishes their cleanup outcome.
+    /// Pool configuration or connectivity check failed while resources remain registered for
+    /// cleanup; inspect the final `FixtureReport` for retained causes and cleanup outcomes.
     PoolAcquire(Arc<sqlx::Error>),
     /// Low-level pool configuration or connectivity failure after all opened pools
     /// closed and lease cleanup was awaited. `None` means that cleanup succeeded.
@@ -133,9 +113,8 @@ pub enum FixtureError {
     },
     /// PostgreSQL observation failed.
     Observe(sqlx::Error),
-    /// A blocker/waiter relation or database-session absence was not observed
-    /// within the bound. A session timeout means absence was not established,
-    /// not proof that sessions remain; its lease stays pending until recovery.
+    /// Waiter/blocker relation or session absence was not observed within the timeout;
+    /// for session absence, the database lease stays pending until recovery.
     ObservationTimeout,
     /// Observer targets the disposable database or cannot see that database.
     ObservationTarget,
@@ -178,9 +157,8 @@ impl std::error::Error for FixtureError {
     }
 }
 
-/// Runtime-local fixture composition and retained upstream template handles.
-/// The caller owns the server lifetime, including shutdown. Harness clones share
-/// native admission; other owners must release leases for waiting runs to progress.
+/// Runtime-local fixture suite retaining upstream template handles; the caller owns
+/// server shutdown, and cloned harnesses share native admission capacity.
 pub struct FixtureSuite {
     harness: PostgresHarness,
     templates: Vec<DatabaseTemplate>,
@@ -197,24 +175,15 @@ impl FixtureSuite {
         }
     }
 
-    /// Require independently observed session absence before owned-run lease cleanup.
-    /// This applies to `start`, including partial acquisition; manual `empty` and
-    /// `DatabaseFixture::finish` retain their existing caller-driven contract.
-    /// See [`SessionObserver`] for configuration, retry and a complete example.
+    /// Require [`SessionObserver`] session-absence verification before owned-run lease cleanup
+    /// (does not apply to manual `empty` or `DatabaseFixture::finish`).
     pub fn with_session_observer(mut self, observer: SessionObserver) -> Self {
         self.observer = Some(observer);
         self
     }
 
-    /// Retain a template so unchanged inputs reuse upstream initialization.
-    ///
-    /// The initializer owns and must close its native pools on returned success
-    /// and failure. Its capacity is a separately bounded suite resource.
-    /// This manual path does not catch initializer panic or retain preparation
-    /// after cancellation; upstream can retain an initializing template outside
-    /// deferred drain. Use [`FixtureScope::template`] inside [`Self::start`] for
-    /// owned preparation and panic-to-abort handling. Neither path joins detached
-    /// initializer operations or promises cleanup of initializer-owned live pools.
+    /// Manually retain a reusable template (initializer must close its pools; prefer
+    /// [`FixtureScope::template`] inside [`Self::start`] for panic and cancellation safety).
     pub async fn template<F, Fut>(
         &mut self,
         spec: TemplateSpec,
@@ -243,10 +212,8 @@ impl FixtureSuite {
         Ok(template)
     }
 
-    /// Low-level acquisition: the caller owns finish and suite drain on every path.
-    /// Prefer `start` for assertion-bearing bodies and partial acquisitions.
-    /// Constructs every declared pool before checking one connection per pool;
-    /// SQLx maintains minimum connections in the background.
+    /// Manually acquire an empty database and its declared pools; the caller owns
+    /// `DatabaseFixture::finish` and suite drain on every path (prefer `start`).
     pub async fn empty(&self, plan: &ConnectionPlan) -> Result<DatabaseFixture, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
         plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
@@ -292,12 +259,9 @@ impl FixtureSuite {
     }
 }
 
-/// Own all declared native pools and the disposable database lease together.
-/// Release active checkouts before finish. Closed pool clones may remain for inspection.
-/// Prefer `FixtureSuite::start` to retain ownership outside the body.
+/// Owned disposable database lease and declared SQLx pools; release active checkouts
+/// before calling `finish` (prefer `FixtureSuite::start` to scope cleanup automatically).
 ///
-/// Ignoring an acquired owner warns because ordinary Drop can queue destructive
-/// lease cleanup before asynchronous pool shutdown completes:
 /// ```compile_fail
 /// #![deny(unused_must_use)]
 /// use batter_sqlx::test_support::{ConnectionPlan, FixtureError, FixtureSuite};
@@ -334,10 +298,8 @@ impl DatabaseFixture {
         plan::check(&pools).await
     }
 
-    /// Native pools in connection-plan order. All are closed during finish.
-    /// For a `ConnectionPlan::declare` plan, positional access does not
-    /// distinguish logins: select a pool with [`Self::pool`] and use this slice
-    /// to inspect every pool.
+    /// Native pools in `ConnectionPlan` order (closed during `finish`); for
+    /// `ConnectionPlan::declare`, select by key with [`Self::pool`].
     pub fn pools(&self) -> &[PgPool] {
         &self.pools
     }
@@ -353,9 +315,8 @@ impl DatabaseFixture {
         self.lease.database_name()
     }
 
-    /// Close all pools before awaited lease cleanup, retaining both returned errors.
-    /// Call only after joining operations and releasing checked-out connections.
-    /// This future must be driven to completion; cancellation is not shielded.
+    /// Close all pools before awaiting lease cleanup, retaining both body and cleanup errors.
+    /// Join operations and release checkouts first; this future is not cancellation-shielded.
     pub async fn finish<T, E>(self, body: Result<T, E>) -> Result<T, TestFailure<E, FixtureError>> {
         finish(body, self.cleanup().await)
     }
@@ -370,11 +331,8 @@ impl DatabaseFixture {
     }
 }
 
-/// Observe the exact backend lock relation through an independent connection.
-///
-/// The observer must have declared capacity independent of a one-slot waiter
-/// pool. A returned success acknowledges PostgreSQL's observation, not elapsed
-/// time. The caller owns blocker acquisition/release and joins the real operation.
+/// Observe the exact backend lock relation on `observer`, which must have capacity
+/// independent of the waiter pool. Caller owns blocker lifetime and operation joining.
 pub async fn observe_blocked(
     observer: &mut PgConnection,
     waiter: i32,

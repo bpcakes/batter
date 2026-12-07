@@ -34,10 +34,8 @@ pub enum ProcessAdmissionError {
     InvalidName(#[from] RegistrationError),
 }
 
-/// A validated, nonzero capacity for finite process-owned tasks.
-///
-/// Capacity covers queued plus executing work. Retaining validation in this
-/// value makes [`super::Supervisor::with_process_capacity`] infallible.
+/// Validated nonzero capacity (queued plus executing) for finite process-owned tasks.
+/// Used by [`super::Supervisor::with_process_capacity`].
 ///
 /// ```
 /// use batter_core::lifecycle::{ProcessCapacity, ShutdownBudget, Supervisor};
@@ -74,14 +72,8 @@ impl ProcessCapacity {
     }
 }
 
-/// A finite task failure that initiates process shutdown.
-///
-/// Finite task futures return `Result<T, Fatal<E>>`. There is deliberately no
-/// `From<E>` conversion, so `?` on an ordinary application error inside a task
-/// does not compile: propagating a business failure cannot silently become a
-/// process drain. Wrap explicitly with `Fatal(error)` for failures that must
-/// stop the process, and keep expected rejections in `T` (for example
-/// `T = Result<Value, Denial>`). Debug and Display never format the cause.
+/// Fatal finite-task failure initiating process shutdown (intentionally lacks `From<E>`).
+/// Keep expected denials in `T`; `Debug` and `Display` redact the inner cause.
 ///
 /// ```compile_fail,E0277
 /// use batter_core::lifecycle::ProcessHandle;
@@ -126,9 +118,8 @@ impl<E: Error + 'static> Error for Fatal<E> {
     }
 }
 
-/// A finite task's typed result. A [`Fatal`] task-level failure initiates
-/// process shutdown; put ordinary business rejection inside T (for example
-/// T = Result<Value, Denial>).
+/// Failure of a finite process task. A [`Fatal`] variant initiates process shutdown;
+/// represent expected domain rejections inside the task's `Ok` type instead.
 #[derive(Debug)]
 pub enum ProcessTaskError<E: Error + 'static> {
     /// The original error is shared with the process shutdown report.
@@ -185,10 +176,8 @@ pub struct ProcessHandle {
     published: Arc<Semaphore>,
 }
 
-/// A capability belonging to one actively executing admitted task. Descendants
-/// may be admitted during drain while this task is active, but never after
-/// forced cancellation or a task-level failure. Every child consumes capacity.
-/// Escaping/cloning the capability does not prolong the parent's active lifetime.
+/// Active-task capability for spawning child tasks that count toward process capacity.
+/// Permitted during drain until forced cancellation or task failure; clones do not extend life.
 #[derive(Clone)]
 pub struct ProcessScope {
     process: ProcessHandle,
@@ -274,13 +263,8 @@ impl ProcessHandle {
         )
     }
 
-    /// Submit a finite task after process readiness. Capacity and drain share one
-    /// linearization lock. The factory starts only inside a supervisor-owned task.
-    ///
-    /// The task future returns `Result<T, Fatal<E>>`. `Err(Fatal(error))` is a
-    /// process task failure and initiates shutdown; `?` on a plain application
-    /// error does not compile inside the task. Expected domain denials belong
-    /// in the success value, for example `Ok(Err(denial))`.
+    /// Submit a finite task once ready, returning `Err(Fatal(E))` only for process-stopping
+    /// failures; keep expected domain rejections in `T` (e.g., `Ok(Err(denial))`).
     ///
     /// ```
     /// use batter_core::lifecycle::{Fatal, ShutdownCause, ShutdownFailure, Supervisor};

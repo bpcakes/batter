@@ -1,42 +1,6 @@
-//! Exact-role grant requirements for native Runlimit PostgreSQL storage.
-//!
-//! Native `runlimit-postgres` owns its SQL and migrations and depends on no
-//! Batter package. This module reads that source version's statements and
-//! publishes the matching object, column and privilege requirements as a
-//! [`GrantFragment`], so an application composes one
-//! [`batter_sqlx::verification::ExactRoleManifest`] instead of hand-copying
-//! native privilege lists.
-//!
-//! A fragment describes the operations this source version performs. It is not
-//! proof that the schema is installed, that remote effects occurred, or that an
-//! application's authorization policy is correct. Rendering grants cannot remove
-//! privileges a role already holds.
-//!
-//! # Authority these requirements really carry
-//!
-//! * Row-locking statements need `UPDATE` on at least one column in addition to
-//!   `SELECT`. `UPDATE(capacity_shard)` on the fixed-window capacity ledger and
-//!   `UPDATE(window_expires_at)` on the cleanup path exist only to take those
-//!   locks, and PostgreSQL does not restrict them to locking: they are ordinary
-//!   mutation authority usable by arbitrary SQL.
-//! * Fixed-window `policy_id` and `scope_id` updates are intentional metadata
-//!   refreshes performed by the admission upsert.
-//! * Capacity `row_count` is readable by an admitting login, which compares it
-//!   against the configured per-shard ceiling, but it receives no `UPDATE`
-//!   authority on it: the native `SECURITY DEFINER` capacity triggers are the
-//!   only writers. The counter-key columns `config_fingerprint` and
-//!   `subject_key` are never updatable.
-//! * `DELETE` on an expiry-cleanup store is relation-wide authority over those
-//!   rows. No history-protection, tenant-isolation or secrecy claim follows.
-//! * No selection needs relation-level `SELECT`. Fixed-window expiry cleanup
-//!   identifies victims by primary key and reads only `capacity_shard`,
-//!   `config_fingerprint`, `subject_key` and `window_expires_at`, so a
-//!   cleanup-only login cannot read a counter's `used` count or its retained
-//!   `policy_id` and `scope_id` metadata.
-//!
-//! [`crate::maintenance::register_in`] runs a limiter's expiry cleanup on the
-//! limiter's own pool, so that login needs the admission and the cleanup
-//! selection of its store; see [`crate::maintenance`].
+//! Exact-role grant requirements derived from `runlimit-postgres` statements as a
+//! [`GrantFragment`] for [`batter_sqlx::verification::ExactRoleManifest`].
+//! Grants are additive; see [`crate::maintenance`] for cleanup login requirements.
 
 mod inventory;
 
@@ -59,14 +23,9 @@ pub enum RunlimitGrantError {
     Declaration(#[from] ManifestError),
 }
 
-/// Build the additive grant requirements for an explicit operation selection.
-///
-/// The returned fragment declares only objects: the application's database,
-/// discovery, role and ownership policy stays on its own manifest, and the
-/// supplied [`FragmentObjectPolicy`] carries its schema, PUBLIC-delivery,
-/// row-type and ownership choices. Overlapping selections are normalized by the
-/// manifest compiler, so composing an admission and a cleanup selection renders
-/// one deterministic grant plan.
+/// Build additive object grant requirements for `selection` under `policy`.
+/// Returns [`RunlimitGrantError::EmptySelection`] or [`RunlimitGrantError::Declaration`] on
+/// invalid inputs.
 ///
 /// ```
 /// use batter_runlimit::grants::{RunlimitOperation, grant_fragment};
@@ -86,11 +45,6 @@ pub enum RunlimitGrantError {
 /// ));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-///
-/// # Errors
-/// Returns [`RunlimitGrantError::EmptySelection`] for an empty selection, or
-/// [`RunlimitGrantError::Declaration`] when the declarations cannot be expressed
-/// within the manifest's declaration bound.
 pub fn grant_fragment(
     policy: &FragmentObjectPolicy,
     operations: impl IntoIterator<Item = RunlimitOperation>,

@@ -1,7 +1,4 @@
-//! Bounded process-local outcome-aware attempts. Dropped receipts expire as failures.
-//!
-//! Every lease rule is `runlimit_core::attempts::AttemptState`'s. This module
-//! owns only storage: the bounded map, receipt generations and the clock clamp.
+//! Bounded process-local outcome-aware attempts; dropped receipts expire as failures.
 use crate::{Clock, SystemClock};
 use runlimit_core::attempts::{
     AdmitEvaluation, AttemptAdmission, AttemptCompletionResult, AttemptDenial, AttemptObservation,
@@ -64,9 +61,7 @@ pub enum MemoryAttemptError {
     /// The process exhausted its unique receipt sequence.
     #[error("attempt receipt sequence exhausted")]
     SequenceExhausted,
-    /// The clock is within one lease of the end of representable time, so the
-    /// lease deadline of an otherwise admitted attempt cannot be held. Only an
-    /// injected clock reaches it; denials are still reported there.
+    /// Clock is within one lease of the end of representable time, preventing lease storage.
     #[error("attempt clock exhausted its representable range")]
     ClockExhausted,
 }
@@ -77,11 +72,7 @@ pub enum MemoryAttemptError {
 #[error("attempt state mutex poisoned")]
 pub struct MemoryAttemptCompletionError;
 
-/// Builds a [`MemoryAttemptLimiter`], with an injected clock when
-/// deterministic time is required.
-///
-/// Migration: `MemoryAttemptLimiter::with_clock(capacity, clock)` is now
-/// `MemoryAttemptLimiter::builder(capacity).with_clock(clock).build()`.
+/// Builds a [`MemoryAttemptLimiter`], optionally configuring an injected clock.
 ///
 /// ```
 /// use std::{num::NonZeroUsize, time::Duration};
@@ -110,9 +101,7 @@ impl MemoryAttemptLimiter {
         Self::builder(capacity).build()
     }
 
-    /// Begins constructing a hard-bounded limiter for at most `capacity`
-    /// retained subjects. Use [`MemoryAttemptLimiterBuilder::with_clock`]
-    /// before [`MemoryAttemptLimiterBuilder::build`] for deterministic time.
+    /// Starts constructing a hard-bounded limiter for at most `capacity` retained subjects.
     pub fn builder(capacity: NonZeroUsize) -> MemoryAttemptLimiterBuilder {
         MemoryAttemptLimiterBuilder {
             capacity,
@@ -154,11 +143,11 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
             observe_attempt_safely(observer.as_ref(), observation);
         }
     }
-    /// Reserves exactly one attempt. Expired reservations count as failures.
+    /// Reserves one attempt; expired reservations count as failures.
     ///
     /// # Errors
-    /// Returns an error on poisoned state, an exhausted receipt sequence, or a
-    /// clock too close to the end of representable time to hold a lease.
+    ///
+    /// Returns an error on poisoned state, exhausted receipt sequence, or clock exhaustion.
     pub fn admit(
         &self,
         subject: AttemptSubject<'_>,
@@ -228,11 +217,10 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
             generation,
         }))
     }
-    /// Completes a reservation once. A stale receipt never applies its outcome.
-    /// A receipt presented after its lease expired is stale: the expiry has
-    /// already counted as a failure at the lease deadline.
+    /// Completes a reservation once; stale or expired receipts are ignored.
     ///
     /// # Errors
+    ///
     /// Returns [`MemoryAttemptCompletionError`] when the state mutex is poisoned.
     #[allow(clippy::needless_pass_by_value)] // A receipt is deliberately single-use.
     pub fn complete(
