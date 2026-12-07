@@ -27,6 +27,14 @@
 //! | [`CLEANUP_HOOKS`] | counter | count | `outcome` |
 //! | [`SHUTDOWNS`] | counter | count | `cause`, `result` |
 //! | [`SHUTDOWN_DURATION`] | histogram | seconds | `result` |
+//! | [`BULKHEAD_CAPACITY`] | gauge | count | `bulkhead` |
+//! | [`BULKHEAD_OCCUPIED`] | gauge | count | `bulkhead` |
+//! | [`BULKHEAD_WAITERS`] | gauge | count | `bulkhead` |
+//! | [`BULKHEAD_WAIT_DURATION`] | histogram | seconds | `bulkhead` |
+//! | [`BULKHEAD_NAMED_DECISIONS`] | counter | count | `bulkhead`, `decision` |
+//! | [`catalog::http::HTTP_RESPONSE_CONSTRUCTIONS`] | counter | count | `route`, `result` |
+//! | [`catalog::http::HTTP_RESPONSE_CONSTRUCTION_DURATION`] | histogram | seconds | `method`, `route` |
+//! | [`catalog::http::HTTP_RESPONSE_CONSTRUCTIONS_ACTIVE`] | gauge | count | `route` |
 //! | [`LABELS_COALESCED`] | counter | count | `domain`, `reason` |
 //!
 //! Each boundary that has been polled increments its counter by exactly one
@@ -78,7 +86,9 @@
 //!
 //! # Label domains
 //!
-//! Every label value is either a closed foundation vocabulary ([`OUTCOMES`],
+//! Foundation name labels use the domains below. HTTP labels have their own
+//! bounded schema in [`catalog::http`], recorded only by the selected adapter.
+//! Every other label value is either a closed foundation vocabulary ([`OUTCOMES`],
 //! [`RETRY_RESULTS`], [`ADMISSIONS`] with [`BULKHEAD_DECISIONS`],
 //! [`PROCESS_DECISIONS`] and [`ROOT_DECISIONS`], [`TASK_KINDS`],
 //! [`TASK_OUTCOMES`], [`CLEANUP_OUTCOMES`], [`SHUTDOWN_CAUSES`],
@@ -99,10 +109,22 @@
 //! emitted, and shutdown causes omit their component names.
 //!
 //! Therefore the number of distinct series Batter can create is at most
-//! [`MAX_SERIES`], independent of traffic. Batter retains `2 * NAME_CAPACITY`
-//! write-once name slots and at most [`MAX_SERIES`] pre-built series keys,
-//! and no other observation storage. A series' key is allocated once, on its
+//! [`MAX_SERIES`], independent of traffic. Core retains three bounded name
+//! tables and per-bulkhead aggregate totals; Axum owns a bounded template table.
+//! Together their key caches retain at most [`MAX_SERIES`] series keys. A series' key is allocated once, on its
 //! first observation; later observations of it do not allocate.
+//!
+//! # Saturation
+//!
+//! [`crate::admission::Bulkhead::named`] adds a bounded identity; `new` uses
+//! `unnamed`. Same-name and overflow bulkheads aggregate. Capacity starts at
+//! first polled use and lasts through the final clone or owned permit. Occupancy
+//! follows execution, including blocking work after caller interruption. Waiters
+//! and wait duration begin only when native acquisition returns `Pending`.
+//! Integer totals publish serialized gauges outside admission locks. A call's
+//! guards retain their recorder through destruction; new calls reselect the
+//! current recorder. Scoped recorders see last-observed process-wide snapshots,
+//! not isolated accounting. Construction and never-polled calls record nothing.
 //!
 //! # Failure boundary
 //!
@@ -149,10 +171,15 @@ pub mod catalog;
 mod installation;
 mod keys;
 mod names;
+mod saturation;
 mod terminal;
 mod vocabulary;
 
 pub use ::metrics as facade;
+pub use saturation::{
+    BULKHEAD_CAPACITY, BULKHEAD_NAMED_DECISIONS, BULKHEAD_OCCUPIED, BULKHEAD_WAIT_DURATION,
+    BULKHEAD_WAITERS,
+};
 pub use vocabulary::{
     ADMISSIONS, BULKHEAD_DECISIONS, CLEANUP_OUTCOMES, COALESCE_DOMAINS, COALESCE_REASONS, OUTCOMES,
     PROCESS_DECISIONS, RETRY_RESULTS, ROOT_DECISIONS, SHUTDOWN_CAUSES, SHUTDOWN_RESULTS,
@@ -165,6 +192,7 @@ use keys::{KeyCache, increment, index_of, sample};
 use names::{NameLabel, OPERATION_NAMES, TASK_NAMES};
 use std::time::Duration;
 
+pub(crate) use saturation::{BulkheadMetrics, BulkheadObservation, BulkheadOccupied, BulkheadWait};
 pub(crate) use terminal::{AttemptTerminal, BulkheadTerminal, RetryTerminal, ShutdownTerminal};
 
 /// Completed operation boundaries, including dropped ones.
@@ -189,7 +217,7 @@ pub const SHUTDOWN_DURATION: &str = "batter_shutdown_duration_seconds";
 /// Names replaced by [`INVALID_NAME`] or [`OVERFLOW_NAME`].
 pub const LABELS_COALESCED: &str = "batter_metric_labels_coalesced_total";
 
-/// Distinct admitted names per domain (operations and tasks).
+/// Distinct admitted names per domain (operations, tasks and bulkheads).
 pub const NAME_CAPACITY: usize = 64;
 /// Longest admitted operation or task name in bytes, shared with registration.
 pub const MAX_NAME_LEN: usize = crate::validation::NAME_MAX_LEN;
@@ -223,8 +251,8 @@ static SHUTDOWN_DURATION_KEYS: KeyCache<{ SHUTDOWN_RESULTS.len() }> =
 static COALESCE_KEYS: KeyCache<COALESCE_SERIES> = KeyCache::new(LABELS_COALESCED);
 
 /// Upper bound on distinct series across the whole catalog. It is also the
-/// total size of Batter's pre-built key caches, its only other retained
-/// observation storage besides the name tables.
+/// total size of core and adapter pre-built key caches. Live guards and
+/// bounded aggregate totals are retained separately.
 pub const MAX_SERIES: usize = OPERATION_SERIES * 3
     + RETRY_SERIES
     + BULKHEAD_DECISIONS.len()
@@ -234,7 +262,9 @@ pub const MAX_SERIES: usize = OPERATION_SERIES * 3
     + CLEANUP_OUTCOMES.len()
     + SHUTDOWN_SERIES
     + SHUTDOWN_RESULTS.len()
-    + COALESCE_SERIES;
+    + COALESCE_SERIES
+    + NAME_VALUES * (4 + BULKHEAD_DECISIONS.len())
+    + catalog::http::HTTP_MAX_SERIES;
 
 /// How a guarded boundary ended.
 pub(crate) enum End<T> {
@@ -256,6 +286,12 @@ pub(crate) enum AdmissionKind {
 pub(crate) enum NameDomain {
     Operation,
     Task,
+    Bulkhead,
+    #[expect(
+        dead_code,
+        reason = "constructed by the Axum recorder through the shared vocabulary"
+    )]
+    HttpRoute,
 }
 
 /// Why a name was replaced by a placeholder.
@@ -306,6 +342,7 @@ fn describe(recorder: &dyn facade::Recorder) {
         let unit = Some(metric.unit());
         let description = metric.description().into();
         match metric.kind() {
+            catalog::MetricKind::Gauge => recorder.describe_gauge(name, unit, description),
             catalog::MetricKind::Counter => recorder.describe_counter(name, unit, description),
             catalog::MetricKind::Histogram => recorder.describe_histogram(name, unit, description),
         }

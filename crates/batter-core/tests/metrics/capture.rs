@@ -6,11 +6,11 @@
 
 use super::catalog::{self, MetricKind};
 use metrics::{
-    Counter, CounterFn, Gauge, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder,
+    Counter, CounterFn, Gauge, GaugeFn, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder,
     SharedString, Unit,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -24,6 +24,7 @@ pub struct Sample {
 #[derive(Default)]
 struct Store {
     samples: Vec<Sample>,
+    gauges: BTreeMap<(String, Vec<(String, String)>), f64>,
     discarded: usize,
     registrations: usize,
     described: Vec<String>,
@@ -55,6 +56,22 @@ impl Capture {
             .filter(|s| s.name == name)
             .cloned()
             .collect()
+    }
+
+    pub fn gauge(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
+        self.store
+            .lock()
+            .unwrap()
+            .gauges
+            .iter()
+            .filter(|((metric, attrs), _)| {
+                metric == name
+                    && labels
+                        .iter()
+                        .all(|(key, value)| attrs.iter().any(|(k, v)| k == key && v == value))
+            })
+            .map(|(_, value)| *value)
+            .sum()
     }
 
     /// Sum of counter increments whose labels include every `(key, value)`.
@@ -90,6 +107,10 @@ impl Capture {
             .iter()
             .map(|s| (s.name.clone(), s.labels.clone()))
             .collect()
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.store.lock().unwrap().samples.len()
     }
 
     pub fn discarded(&self) -> usize {
@@ -165,6 +186,36 @@ impl CounterFn for Handle {
     }
 }
 
+impl GaugeFn for Handle {
+    fn increment(&self, value: f64) {
+        self.gauge_update(|old| old + value);
+    }
+    fn decrement(&self, value: f64) {
+        self.gauge_update(|old| old - value);
+    }
+    fn set(&self, value: f64) {
+        self.gauge_update(|_| value);
+    }
+}
+
+impl Handle {
+    fn gauge_update(&self, update: impl FnOnce(f64) -> f64) {
+        let mut store = self.capture.store.lock().unwrap();
+        let key = (self.name.clone(), self.labels.clone());
+        let value = update(*store.gauges.get(&key).unwrap_or(&0.0));
+        store.gauges.insert(key, value);
+        if store.samples.len() < self.capture.limit {
+            store.samples.push(Sample {
+                name: self.name.clone(),
+                labels: self.labels.clone(),
+                value,
+            });
+        } else {
+            store.discarded += 1;
+        }
+    }
+}
+
 impl HistogramFn for Handle {
     fn record(&self, value: f64) {
         self.push(value);
@@ -186,8 +237,8 @@ impl Recorder for Capture {
         Counter::from_arc(self.handle(key, MetricKind::Counter))
     }
 
-    fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
-        Gauge::noop()
+    fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
+        Gauge::from_arc(self.handle(key, MetricKind::Gauge))
     }
 
     fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {

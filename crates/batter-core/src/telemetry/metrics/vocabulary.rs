@@ -169,6 +169,8 @@ closed_domain! {
     pub COALESCE_DOMAINS, fn name_domain(value: NameDomain) {
         NameDomain::Operation => "operation",
         NameDomain::Task => "task",
+        NameDomain::Bulkhead => "bulkhead",
+        NameDomain::HttpRoute => "http_route",
     }
 }
 

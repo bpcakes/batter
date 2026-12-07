@@ -15,6 +15,9 @@ autoexamples = false
 [lints]
 workspace = true
 
+[features]
+metrics = ["batter-core/metrics"]
+
 [dependencies]
 batter-core.workspace = true
 axum.workspace = true

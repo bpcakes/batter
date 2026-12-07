@@ -86,8 +86,8 @@ Windows support and non-Unix fallbacks are out of scope.
   label vocabularies are defined once in `metrics/vocabulary.rs`, name
   tables in `metrics/names.rs`, bounded key caches in `metrics/keys.rs` and
   the shared record-once guard in `metrics/terminal.rs`. Call sites use the
-  always-compiled `telemetry/record.rs` shim, never feature attributes. Emit only after results are known
-  and outside admission locks; never add a buffer, retry or log for metrics.
+  always-compiled `telemetry/record.rs` shim, never feature attributes. Emit terminal outcomes only after results are known; saturation snapshots follow owned
+  transitions. Always publish outside admission locks; never add a buffer, retry or log for metrics.
 - `src/panic_hook.rs` owns `redacting_panic_hook`, the boxed hook value an
   application root installs as the first statement of `main`. Its private
   renderer receives only a location. `tests/panic_hook.rs` runs it in fresh

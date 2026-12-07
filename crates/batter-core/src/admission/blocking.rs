@@ -6,7 +6,7 @@ use crate::{
     operation::{Interruption, OperationContext, OperationError},
 };
 use std::{convert::Infallible, fmt, panic::AssertUnwindSafe};
-use tokio::{sync::OwnedSemaphorePermit, task::JoinError};
+use tokio::task::JoinError;
 use tracing::{Dispatch, Span};
 
 /// Why [`Bulkhead::run_blocking`] did not return the closure's value.
@@ -250,9 +250,10 @@ impl Bulkhead {
         // after the closure already owned its permit.
         let runtime = tokio::runtime::Handle::current();
         drop(tokio::time::sleep_until(context.deadline()));
-        let mut decision = crate::telemetry::record::BulkheadTerminal::new();
+        let observation = self.metrics.observe();
+        let mut decision = crate::telemetry::record::BulkheadTerminal::new(self.name);
         let admitted = self
-            .admit(context, admission)
+            .admit(context, admission, &observation)
             .await
             .and_then(|permit| recheck(context, permit));
         decision.finish(&admitted);
@@ -296,8 +297,8 @@ impl Bulkhead {
 /// handoff. A refused permit is released here.
 fn recheck(
     context: &OperationContext,
-    permit: OwnedSemaphorePermit,
-) -> Result<OwnedSemaphorePermit, AdmissionError> {
+    permit: super::Permit,
+) -> Result<super::Permit, AdmissionError> {
     context.check()?;
     Ok(permit)
 }
@@ -334,13 +335,13 @@ fn join_failure(error: JoinError) -> BlockingError {
 /// only after `work` and its captures are destroyed.
 struct BlockingCall<F> {
     work: Option<F>,
-    _permit: OwnedSemaphorePermit,
+    _permit: super::Permit,
     dispatch: Dispatch,
     span: Span,
 }
 
 impl<F> BlockingCall<F> {
-    fn new(work: F, permit: OwnedSemaphorePermit) -> Self {
+    fn new(work: F, permit: super::Permit) -> Self {
         Self {
             work: Some(work),
             _permit: permit,

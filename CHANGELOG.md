@@ -8,6 +8,49 @@ contracts, capability facts and validation history.
 
 ## Unreleased
 
+- Add automatic bounded HTTP response-construction counters, histograms and
+  active gauges, plus named bulkhead capacity, occupancy, pending acquisition,
+  wait-duration and decision measurements. `Bulkhead::named(capacity, name)` is
+  additive; existing `new` uses the `unnamed` aggregate. The new facade feature
+  `axum-metrics` (`axum` plus `metrics`, combine with `otlp` for export) selects
+  HTTP instrumentation; selecting `axum` and `metrics` or `otlp` separately
+  records none, so `metrics` alone never resolves the Axum adapter. Ownership follows cancellation
+  and blocking continuation; body streaming stays outside the boundary
+  (`batter-ldq1`; [contract](docs/metrics.md)).
+
+  **Breaking:** the shared metric schema adds `MetricKind::Gauge`, and the
+  public `CATALOG` and `HISTOGRAMS` arrays grow. Update exhaustive matches:
+
+  ```rust
+  // Before
+  match kind {
+      MetricKind::Counter => describe_counter(),
+      MetricKind::Histogram => describe_histogram(),
+  }
+  // After
+  match kind {
+      MetricKind::Counter => describe_counter(),
+      MetricKind::Histogram => describe_histogram(),
+      MetricKind::Gauge => describe_gauge(),
+  }
+  ```
+
+  Borrow catalog arrays as slices instead of encoding their old lengths:
+
+  ```rust
+  // Before
+  let catalog: &[MetricShape; 10] = &CATALOG;
+  let histograms: &[&str; 2] = &HISTOGRAMS;
+  // After
+  let catalog: &[MetricShape] = &CATALOG;
+  let histograms: &[&str] = &HISTOGRAMS;
+  ```
+
+  No deprecated shim is supplied: the old exhaustive schema would silently omit
+  supported gauges and added instruments. Existing metric names and label shapes
+  remain unchanged. The [API assessment](docs/evidence/api-assessments/metrics.md)
+  records the public-surface check and ownership boundaries.
+
 - Make OTLP attempt execution library-owned inside the private exporter. Replace
   the phase/outcome product and paired begin/finish helpers with an exclusive
   owner, single-use dispatch and phase capabilities, and isolated observations

@@ -10,6 +10,11 @@ mutation-signal and private-response header mechanics.
 This crate follows the workspace's [Unix-only platform policy](../../README.md#platform-support).
 Windows is unsupported and not planned.
 
+With feature `metrics`, the protected boundary automatically records bounded
+HTTP response-construction counts, duration and active work. Facade consumers
+select `axum-metrics`, adding `otlp` for export. No recorder is installed implicitly;
+see the [measurement contract](../../docs/metrics.md).
+
 ## Browser credential transport
 
 `batter_axum::browser` keeps opaque browser credential transport mechanical and

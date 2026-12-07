@@ -5,14 +5,20 @@
 //! let metric = catalog::shape(OPERATION_COMPLETIONS).unwrap();
 //! assert_eq!(metric.name(), OPERATION_COMPLETIONS);
 //! ```
+pub mod http;
+
 use super::facade::{Key, Unit};
 use crate::telemetry::metrics as catalog;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 /// Instrument kinds emitted by Batter.
+///
+/// Migration: `MetricKind` exhaustive matches must now handle `MetricKind::Gauge`.
 pub enum MetricKind {
     /// Monotonic counter.
     Counter,
+    /// Current nonnegative occupancy or configured capacity.
+    Gauge,
     /// Distribution of nonnegative seconds.
     Histogram,
 }
@@ -25,6 +31,8 @@ enum Label {
     Closed(&'static str, &'static [&'static str]),
     /// The decision vocabulary selected by the preceding admission label.
     Decision,
+    /// Bounded matched template or one of the HTTP placeholders.
+    Route,
 }
 
 /// Library-owned metric schema; construction is private.
@@ -41,8 +49,11 @@ const OPERATION: &[Label] = &[
     Label::Closed("outcome", &catalog::OUTCOMES),
 ];
 
-/// Every foundation metric, in description publication order.
-pub const CATALOG: [MetricShape; 10] = [
+/// Every foundation and adapter metric, in description publication order.
+///
+/// Migration: `CATALOG` now has 18 entries; borrow it as `&[MetricShape]` instead
+/// of depending on the former ten-element array type.
+pub const CATALOG: [MetricShape; 18] = [
     MetricShape {
         name: catalog::OPERATION_COMPLETIONS,
         description: "Completed Batter operation boundaries by outcome",
@@ -120,6 +131,65 @@ pub const CATALOG: [MetricShape; 10] = [
         labels: &[Label::Closed("result", catalog::SHUTDOWN_RESULTS)],
     },
     MetricShape {
+        name: catalog::BULKHEAD_CAPACITY,
+        description: "Configured capacity of observed live bulkheads",
+        kind: MetricKind::Gauge,
+        unit: Unit::Count,
+        labels: &[Label::Name("bulkhead")],
+    },
+    MetricShape {
+        name: catalog::BULKHEAD_OCCUPIED,
+        description: "Permits retained by bulkhead execution",
+        kind: MetricKind::Gauge,
+        unit: Unit::Count,
+        labels: &[Label::Name("bulkhead")],
+    },
+    MetricShape {
+        name: catalog::BULKHEAD_WAITERS,
+        description: "Bulkhead acquisitions that have polled pending",
+        kind: MetricKind::Gauge,
+        unit: Unit::Count,
+        labels: &[Label::Name("bulkhead")],
+    },
+    MetricShape {
+        name: catalog::BULKHEAD_WAIT_DURATION,
+        description: "Time from first pending acquisition to its end",
+        kind: MetricKind::Histogram,
+        unit: Unit::Seconds,
+        labels: &[Label::Name("bulkhead")],
+    },
+    MetricShape {
+        name: catalog::BULKHEAD_NAMED_DECISIONS,
+        description: "Bulkhead decisions by bounded name",
+        kind: MetricKind::Counter,
+        unit: Unit::Count,
+        labels: &[
+            Label::Name("bulkhead"),
+            Label::Closed("decision", catalog::BULKHEAD_DECISIONS),
+        ],
+    },
+    MetricShape {
+        name: http::HTTP_RESPONSE_CONSTRUCTIONS,
+        description: "HTTP response constructions by route and terminal result",
+        kind: MetricKind::Counter,
+        unit: Unit::Count,
+        labels: &[Label::Route, Label::Closed("result", &http::HTTP_RESULTS)],
+    },
+    MetricShape {
+        name: http::HTTP_RESPONSE_CONSTRUCTION_DURATION,
+        description: "HTTP boundary time excluding response body transmission",
+        kind: MetricKind::Histogram,
+        unit: Unit::Seconds,
+        labels: &[Label::Closed("method", &http::HTTP_METHODS), Label::Route],
+    },
+    MetricShape {
+        name: http::HTTP_RESPONSE_CONSTRUCTIONS_ACTIVE,
+        description: "HTTP boundaries still constructing a response",
+        kind: MetricKind::Gauge,
+        unit: Unit::Count,
+        labels: &[Label::Route],
+    },
+    MetricShape {
         name: catalog::LABELS_COALESCED,
         description: "Metric names replaced by a bounded placeholder",
         kind: MetricKind::Counter,
@@ -132,7 +202,15 @@ pub const CATALOG: [MetricShape; 10] = [
 ];
 
 /// Histogram names that receive the fixed bucket boundaries.
-pub const HISTOGRAMS: [&str; 2] = [catalog::OPERATION_DURATION, catalog::SHUTDOWN_DURATION];
+///
+/// Migration: `HISTOGRAMS` now has four entries; borrow it as `&[&str]` instead
+/// of depending on the former two-element array type.
+pub const HISTOGRAMS: [&str; 4] = [
+    catalog::OPERATION_DURATION,
+    catalog::SHUTDOWN_DURATION,
+    catalog::BULKHEAD_WAIT_DURATION,
+    http::HTTP_RESPONSE_CONSTRUCTION_DURATION,
+];
 
 /// Find a foundation metric schema by its exact name.
 pub fn shape(name: &str) -> Option<&'static MetricShape> {
@@ -170,6 +248,16 @@ fn valid_labels(shape: &MetricShape, key: &Key) -> bool {
         let valid = match *expected {
             Label::Name(name) => label.key() == name && valid_name(value),
             Label::Closed(name, values) => label.key() == name && values.contains(&value),
+            Label::Route => {
+                label.key() == "route"
+                    && (http::valid_route_template(value)
+                        || [
+                            http::HTTP_UNMATCHED_ROUTE,
+                            catalog::INVALID_NAME,
+                            catalog::OVERFLOW_NAME,
+                        ]
+                        .contains(&value))
+            }
             Label::Decision => {
                 label.key() == "decision"
                     && previous

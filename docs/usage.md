@@ -1101,11 +1101,12 @@ current state. Cancelling either borrowed wait does not change execution.
 To time out a borrowed startup-output wait and resume it, pin one `into_ready()`
 future and retain it. Dropping that owning future requests drain.
 
-The HTTP example exercises this path. To select its optional exporter explicitly:
+The HTTP example exercises this path. To select its optional exporter explicitly,
+including automatic HTTP response-construction metrics:
 
 ```sh
 BATTER_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/metrics \
-  cargo run -p batter --features axum,otlp --example http_service
+  cargo run -p batter --features axum-metrics,otlp --example http_service
 ```
 
 The application logs the typed bound address only after readiness. The endpoint

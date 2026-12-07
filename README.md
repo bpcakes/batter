@@ -210,7 +210,9 @@ Adapter APIs are also available from their direct packages. The facade exposes
 `batter::at_rest`, `batter::outbound_http`, `batter::axum`, `batter::sqlx`, `batter::runledger`,
 `batter::runlimit`, and `batter::test_support` through additive opt-in features;
 `outbound-http` also selects that package's `operation` bridge. The `metrics`
-feature records bounded outcome metrics through `batter::telemetry::metrics`; the
+feature records bounded outcome and bulkhead saturation metrics through
+`batter::telemetry::metrics`, and `axum-metrics` adds automatic HTTP
+response-construction metrics ([catalog](docs/metrics.md)); the
 `otlp` feature selects explicit bounded export through `batter::otlp` and
 `batter::service::start`; `runlimit-memory`,
 `runlimit-postgres`, `runlimit-axum`, `runlimit-native-http`,

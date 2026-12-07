@@ -255,7 +255,8 @@ def _exercise(binary, name, stop):
             raise RuntimeError(f"producer {instance} failed")
     eventually(lambda: poll(base, "metrics"), stop)
     print("VictoriaMetrics read-back passed: two distinct instances, cumulative counters, "
-          "histogram counts/buckets/sums, cleanup and final shutdown metrics.", flush=True)
+          "histogram counts/buckets/sums, held/settled HTTP and bulkhead gauges, "
+          "cleanup and final shutdown metrics.", flush=True)
 
 
 if __name__ == "__main__":

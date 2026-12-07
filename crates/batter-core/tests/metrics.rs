@@ -17,6 +17,8 @@ mod cold_callsites;
 mod ordering;
 #[path = "metrics/retry_destruction.rs"]
 mod retry_destruction;
+#[path = "metrics/saturation.rs"]
+mod saturation;
 #[path = "metrics/shutdown_destruction.rs"]
 mod shutdown_destruction;
 #[path = "metrics/terminal.rs"]
@@ -65,6 +67,14 @@ fn documented(name: &str, values: &[&str]) -> Option<(&'static [&'static str], b
         (RETRY_EXECUTIONS, [operation, result]) => (
             &["operation", "result"],
             name_ok(operation) && RETRY_RESULTS.contains(result),
+        ),
+        (
+            BULKHEAD_CAPACITY | BULKHEAD_OCCUPIED | BULKHEAD_WAITERS | BULKHEAD_WAIT_DURATION,
+            [bulkhead],
+        ) => (&["bulkhead"], name_ok(bulkhead)),
+        (BULKHEAD_NAMED_DECISIONS, [bulkhead, decision]) => (
+            &["bulkhead", "decision"],
+            name_ok(bulkhead) && BULKHEAD_DECISIONS.contains(decision),
         ),
         (ADMISSION_DECISIONS, [admission, decision]) => (
             &["admission", "decision"],
@@ -313,9 +323,10 @@ async fn rejection_storm_under_a_saturated_recorder_keeps_decisions_and_bounds()
         1.0
     );
     // Rejection by the recorder is neither retried nor reported to Batter:
-    // both recorders received exactly one registration per decision.
+    // both recorders received the same registrations and observations, including
+    // gauge snapshots through already-registered handles.
     assert_eq!(complete.registrations(), saturated.registrations());
-    assert_eq!(saturated.discarded(), saturated.registrations() - 5);
+    assert_eq!(saturated.discarded(), complete.sample_count() - 5);
     // A storm adds samples to existing series, never new series.
     assert_eq!(
         complete

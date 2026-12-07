@@ -57,7 +57,7 @@ ordinary `prepare` profile keeps its strict endpoint and response requirements.
 
 `python3 scripts/check_victoriametrics.py` provisions a pinned Docker image on a
 random loopback port, exports from two isolated processes, queries stored
-counters/histograms and final cleanup/shutdown observations, and removes its
+counters/histograms, held/settled HTTP and bulkhead gauges, and final cleanup/shutdown observations, and removes its
 container. It runs in the workspace verification matrix. Executed evidence covers
 Linux and single-node v1.156.0; cluster deployment, authentication and macOS Docker
 execution are not claimed. See the workspace

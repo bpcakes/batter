@@ -1,0 +1,37 @@
+Owning Bead: batter-ldq1
+Base: 043db724bf64baf94a16f2bef83527016b5f3f49
+Compared to the working implementation of HTTP and saturation metrics.
+Method: same pinned Rust 1.98.1 rustdoc JSON on both source trees, enabled by
+RUSTC_BOOTSTRAP=1 only for this API inspection; cargo rustdoc --lib --all-features
+--locked -- -Zunstable-options --output-format json, then surface.py.
+No toolchain or build policy changed.
+Manual signature checks: MetricKind adds exhaustive Gauge; CATALOG changes
+[MetricShape; 10] to [MetricShape; 18]; HISTOGRAMS changes [&str; 2] to [&str; 4].
+These cuts have changelog before/after forms, Migration rustdoc and shim decisions.
+No other existing public signature was changed.
+
+## batter-core: 1328 -> 1352 entries; 0 removed, 24 added
++ ADDED   constant batter_core::telemetry::metrics::BULKHEAD_CAPACITY
++ ADDED   constant batter_core::telemetry::metrics::BULKHEAD_NAMED_DECISIONS
++ ADDED   constant batter_core::telemetry::metrics::BULKHEAD_OCCUPIED
++ ADDED   constant batter_core::telemetry::metrics::BULKHEAD_WAITERS
++ ADDED   constant batter_core::telemetry::metrics::BULKHEAD_WAIT_DURATION
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_MAX_SERIES
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_METHODS
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_RESPONSE_CONSTRUCTIONS
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_RESPONSE_CONSTRUCTIONS_ACTIVE
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_RESPONSE_CONSTRUCTION_DURATION
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_RESULTS
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_ROUTE_CAPACITY
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_ROUTE_MAX_LEN
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_ROUTE_VALUES
++ ADDED   constant batter_core::telemetry::metrics::catalog::http::HTTP_UNMATCHED_ROUTE
++ ADDED   function batter_core::telemetry::metrics::catalog::http::valid_route_template
++ ADDED   method batter_core::admission::Bulkhead::named
++ ADDED   mod batter_core::telemetry::metrics::catalog::http
++ ADDED   use batter_core::telemetry::metrics::BULKHEAD_CAPACITY <- saturation::BULKHEAD_CAPACITY
++ ADDED   use batter_core::telemetry::metrics::BULKHEAD_NAMED_DECISIONS <- saturation::BULKHEAD_NAMED_DECISIONS
++ ADDED   use batter_core::telemetry::metrics::BULKHEAD_OCCUPIED <- saturation::BULKHEAD_OCCUPIED
++ ADDED   use batter_core::telemetry::metrics::BULKHEAD_WAITERS <- saturation::BULKHEAD_WAITERS
++ ADDED   use batter_core::telemetry::metrics::BULKHEAD_WAIT_DURATION <- saturation::BULKHEAD_WAIT_DURATION
++ ADDED   variant batter_core::telemetry::metrics::catalog::MetricKind::Gauge

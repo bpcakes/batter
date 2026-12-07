@@ -19,6 +19,10 @@ workspace = true
 default = []
 at-rest = ["dep:batter-at-rest"]
 axum = ["dep:batter-axum"]
+# Automatic HTTP response-construction metrics. A composite rather than a weak
+# `batter-axum?/metrics` entry: Cargo's dependency resolver still resolves and
+# locks a weakly named optional package, so `metrics` alone would reach Axum.
+axum-metrics = ["axum", "metrics", "batter-axum/metrics"]
 metrics = ["batter-core/metrics"]
 otlp = ["dep:batter-otlp", "metrics"]
 # The standalone outbound exchange with its OperationContext bridge selected.

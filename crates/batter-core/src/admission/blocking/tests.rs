@@ -16,6 +16,15 @@ use tokio::{sync::Semaphore, time::Instant};
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::fmt::format::FmtSpan;
 
+fn observed_permit(semaphore: &Arc<Semaphore>) -> crate::admission::Permit {
+    let native = semaphore.clone().try_acquire_owned().unwrap();
+    let metrics = crate::telemetry::record::BulkheadMetrics::new("test.blocking", 1);
+    crate::admission::Permit {
+        _observation: metrics.observe().occupied(),
+        _native: native,
+    }
+}
+
 #[derive(Clone)]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
 
@@ -133,7 +142,7 @@ fn probed_call(
         semaphore: semaphore.clone(),
         seen: seen.clone(),
     };
-    let permit = semaphore.clone().try_acquire_owned().unwrap();
+    let permit = observed_permit(&semaphore);
     let call = BlockingCall::new(
         move || {
             let _probe = probe;
@@ -185,13 +194,10 @@ fn work_and_unrun_work_use_the_captured_dispatcher_and_span() {
         let _entered = caller.enter();
         let ran = BlockingCall::new(
             || tracing::info!("blocking work ran"),
-            semaphore.clone().try_acquire_owned().unwrap(),
+            observed_permit(&semaphore),
         );
         let announce = Announce;
-        let unrun = BlockingCall::new(
-            move || drop(announce),
-            semaphore.clone().try_acquire_owned().unwrap(),
-        );
+        let unrun = BlockingCall::new(move || drop(announce), observed_permit(&semaphore));
         (ran, unrun)
     });
     // Neither thread has a default subscriber of its own.
@@ -213,7 +219,7 @@ async fn recheck_refuses_a_cancelled_or_expired_context_and_releases_the_permit(
 
     let owner = OperationOwner::new(Duration::from_secs(10)).unwrap();
     owner.cancel();
-    let permit = semaphore.clone().try_acquire_owned().unwrap();
+    let permit = observed_permit(&semaphore);
     assert!(matches!(
         recheck(owner.context(), permit),
         Err(AdmissionError::Interrupted(Interruption::Cancelled))
@@ -221,7 +227,7 @@ async fn recheck_refuses_a_cancelled_or_expired_context_and_releases_the_permit(
     assert_eq!(semaphore.available_permits(), 1);
 
     let expired = OperationContext::at(Instant::now());
-    let permit = semaphore.clone().try_acquire_owned().unwrap();
+    let permit = observed_permit(&semaphore);
     assert!(matches!(
         recheck(&expired, permit),
         Err(AdmissionError::Interrupted(Interruption::DeadlineExceeded))
@@ -231,7 +237,7 @@ async fn recheck_refuses_a_cancelled_or_expired_context_and_releases_the_permit(
     let live = OperationOwner::new(Duration::from_secs(10))
         .unwrap()
         .into_context();
-    let permit = semaphore.clone().try_acquire_owned().unwrap();
+    let permit = observed_permit(&semaphore);
     let kept = recheck(&live, permit).unwrap();
     assert_eq!(semaphore.available_permits(), 0);
     drop(kept);
@@ -252,12 +258,10 @@ fn span_destruction_releases_the_callers_span_under_the_captured_dispatcher() {
     let semaphore = Arc::new(Semaphore::new(2));
     let (ran, unrun) = tracing::dispatcher::with_default(&dispatch, || {
         // Each caller span is dropped here, so only its child keeps it open.
-        let ran = tracing::info_span!("caller.ran").in_scope(|| {
-            BlockingCall::new(|| 7_u8, semaphore.clone().try_acquire_owned().unwrap())
-        });
-        let unrun = tracing::info_span!("caller.unrun").in_scope(|| {
-            BlockingCall::new(|| 0_u8, semaphore.clone().try_acquire_owned().unwrap())
-        });
+        let ran = tracing::info_span!("caller.ran")
+            .in_scope(|| BlockingCall::new(|| 7_u8, observed_permit(&semaphore)));
+        let unrun = tracing::info_span!("caller.unrun")
+            .in_scope(|| BlockingCall::new(|| 0_u8, observed_permit(&semaphore)));
         (ran, unrun)
     });
     // A different default registry on the destroying thread would panic, or
@@ -297,7 +301,7 @@ impl Drop for Leftover {
 fn abandoned_outcomes_are_destroyed_under_the_captured_dispatcher() {
     let (output, dispatch) = capture(FmtSpan::CLOSE);
     let semaphore = Arc::new(Semaphore::new(2));
-    let permit = || semaphore.clone().try_acquire_owned().unwrap();
+    let permit = || observed_permit(&semaphore);
     let (value, panic) = tracing::dispatcher::with_default(&dispatch, || {
         // Each caller span is dropped here, so only its child keeps it open.
         let value = tracing::info_span!("caller.value")
@@ -348,7 +352,7 @@ impl Drop for Explodes {
 fn a_capture_panic_while_destroyed_unstarted_is_retained_under_the_captured_dispatcher() {
     let (output, dispatch) = capture(FmtSpan::CLOSE);
     let semaphore = Arc::new(Semaphore::new(2));
-    let permit = || semaphore.clone().try_acquire_owned().unwrap();
+    let permit = || observed_permit(&semaphore);
     let (observed, abandoned) = tracing::dispatcher::with_default(&dispatch, || {
         let (first, second) = (Explodes, Explodes);
         let observed = tracing::info_span!("caller.observed")

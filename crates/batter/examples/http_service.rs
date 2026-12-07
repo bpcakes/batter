@@ -110,7 +110,8 @@ async fn router(
         .route("/work", get(work))
         .route("/fail", get(fail))
         .with_state(AppState {
-            outbound: Bulkhead::new(bulkhead_capacity),
+            outbound: Bulkhead::named(bulkhead_capacity, "http.outbound")
+                .expect("static bulkhead name is valid"),
         });
     // The boundary owns the layer order: probes outside admission, one
     // observer with correlation outermost, admission around every guarded route.

@@ -84,7 +84,7 @@ impl RetryTerminal {
     }
 }
 
-struct Bulkhead;
+struct Bulkhead(&'static str);
 
 impl Series for Bulkhead {
     fn abandoned(&self) -> &'static str {
@@ -93,6 +93,7 @@ impl Series for Bulkhead {
 
     fn record(&mut self, label: &'static str, _: BoundaryCompletion) {
         super::admission(AdmissionKind::Bulkhead, label);
+        super::saturation::decision(self.0, label);
     }
 }
 
@@ -100,8 +101,8 @@ impl Series for Bulkhead {
 pub(crate) struct BulkheadTerminal(Terminal<Bulkhead>);
 
 impl BulkheadTerminal {
-    pub(crate) fn new() -> Self {
-        Self(Terminal::new(Bulkhead))
+    pub(crate) fn new(name: &'static str) -> Self {
+        Self(Terminal::new(Bulkhead(name)))
     }
 
     pub(crate) fn finish<T>(&mut self, result: &Result<T, AdmissionError>) {

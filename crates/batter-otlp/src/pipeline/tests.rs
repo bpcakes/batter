@@ -114,6 +114,7 @@ fn key(name: &'static str, labels: &[(&'static str, &str)]) -> Key {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Counter,
+    Gauge,
     Histogram,
 }
 
@@ -128,6 +129,25 @@ fn every_series() -> Vec<(Kind, Key)> {
     let mut push =
         |kind, name, labels: &[(&'static str, &str)]| keys.push((kind, key(name, labels)));
     for name in &names {
+        for metric in [
+            catalog::BULKHEAD_CAPACITY,
+            catalog::BULKHEAD_OCCUPIED,
+            catalog::BULKHEAD_WAITERS,
+        ] {
+            push(Kind::Gauge, metric, &[("bulkhead", name.as_str())]);
+        }
+        push(
+            Kind::Histogram,
+            catalog::BULKHEAD_WAIT_DURATION,
+            &[("bulkhead", name.as_str())],
+        );
+        for decision in catalog::BULKHEAD_DECISIONS {
+            push(
+                Kind::Counter,
+                catalog::BULKHEAD_NAMED_DECISIONS,
+                &[("bulkhead", name.as_str()), ("decision", decision)],
+            );
+        }
         for outcome in catalog::OUTCOMES {
             let labels = [("operation", name.as_str()), ("outcome", outcome)];
             push(Kind::Counter, catalog::OPERATION_COMPLETIONS, &labels);
@@ -186,11 +206,54 @@ fn every_series() -> Vec<(Kind, Key)> {
             push(Kind::Counter, catalog::LABELS_COALESCED, &labels);
         }
     }
+    keys.extend(http_series());
+    keys
+}
+
+fn http_series() -> Vec<(Kind, Key)> {
+    let mut keys = Vec::new();
+    let mut push =
+        |kind, name, labels: &[(&'static str, &str)]| keys.push((kind, key(name, labels)));
+    use catalog::catalog::http::*;
+    let mut routes: Vec<String> = (0..HTTP_ROUTE_CAPACITY)
+        .map(|index| format!("/{index:.>width$}", width = HTTP_ROUTE_MAX_LEN - 1))
+        .collect();
+    routes.extend(
+        [
+            HTTP_UNMATCHED_ROUTE,
+            catalog::INVALID_NAME,
+            catalog::OVERFLOW_NAME,
+        ]
+        .map(str::to_owned),
+    );
+    for route in &routes {
+        push(
+            Kind::Gauge,
+            HTTP_RESPONSE_CONSTRUCTIONS_ACTIVE,
+            &[("route", route.as_str())],
+        );
+        for result in HTTP_RESULTS {
+            push(
+                Kind::Counter,
+                HTTP_RESPONSE_CONSTRUCTIONS,
+                &[("route", route), ("result", result)],
+            );
+        }
+        for method in HTTP_METHODS {
+            let labels = [("method", method), ("route", route.as_str())];
+            push(
+                Kind::Histogram,
+                HTTP_RESPONSE_CONSTRUCTION_DURATION,
+                &labels,
+            );
+        }
+    }
     keys
 }
 
 fn register(recorder: &dyn Recorder, kind: Kind, key: &Key) {
     match kind {
+        Kind::Gauge => recorder.register_gauge(key, &METADATA).set(3),
         Kind::Counter => recorder.register_counter(key, &METADATA).increment(1),
         Kind::Histogram => recorder.register_histogram(key, &METADATA).record(0.02),
     }
@@ -206,6 +269,7 @@ fn describe(recorder: &dyn Recorder) {
     ] {
         let description = SharedString::from(catalog::catalog::shape(name).unwrap().description());
         match kind {
+            Kind::Gauge => recorder.describe_gauge(name.into(), Some(unit), description),
             Kind::Counter => recorder.describe_counter(name.into(), Some(unit), description),
             Kind::Histogram => recorder.describe_histogram(name.into(), Some(unit), description),
         }
@@ -378,18 +442,7 @@ fn full_catalog_aggregates_into_one_bounded_cumulative_payload() {
 
         let requests = collector.requests();
         assert_eq!(requests.len(), 2);
-        let encoded = requests[1].encoded_len();
-        eprintln!("full catalog payload bytes: {encoded}");
-        assert!(
-            encoded <= PAYLOAD_MAX_BYTES / 2,
-            "worst-case catalog payload {encoded} must leave headroom"
-        );
-        let exported = series(&requests[1]);
-        assert_eq!(exported.len(), catalog::MAX_SERIES);
-        assert_eq!(
-            resource(&requests[1]),
-            [("service.name".to_owned(), super::SERVICE_NAME.to_owned())]
-        );
+        let exported = assert_full_snapshot(&requests[1]);
         let name = format!("{:.>width$}", 0, width = catalog::MAX_NAME_LEN);
         let labels = [("operation", name.as_str()), ("outcome", "succeeded")];
         // Cumulative temporality: the second snapshot contains both observations.
@@ -446,4 +499,36 @@ fn full_catalog_aggregates_into_one_bounded_cumulative_payload() {
 
 fn deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + QUIET.attempt
+}
+
+fn assert_full_snapshot(
+    request: &opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest,
+) -> Vec<collector::Series> {
+    let encoded = request.encoded_len();
+    eprintln!("full catalog payload bytes: {encoded}");
+    assert!(
+        encoded <= PAYLOAD_MAX_BYTES / 2,
+        "worst-case catalog payload {encoded} must leave headroom"
+    );
+    let exported = series(request);
+    assert_eq!(exported.len(), catalog::MAX_SERIES);
+    assert!(
+        exported.iter().all(|series| series
+            .labels
+            .iter()
+            .all(|(key, _)| key != "otel.metric.overflow")),
+        "native SDK must preserve all admitted series"
+    );
+    assert!(
+        exported
+            .iter()
+            .filter(|series| matches!(series.value, Value::Gauge(_)))
+            .all(|series| series.value == Value::Gauge(3.0)),
+        "gauges must retain their native values"
+    );
+    assert_eq!(
+        resource(request),
+        [("service.name".to_owned(), super::SERVICE_NAME.to_owned())]
+    );
+    exported
 }

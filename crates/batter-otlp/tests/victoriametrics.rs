@@ -4,6 +4,9 @@
     reason = "a panic fails the bounded integration process"
 )]
 
+#[path = "victoriametrics/saturation.rs"]
+mod saturation;
+
 use batter_core::{
     cleanup::CleanupBudget,
     lifecycle::{ShutdownBudget, Supervisor},
@@ -62,6 +65,7 @@ async fn export() {
     .unwrap();
     let owner = service::start(startup, diagnostics);
     owner.wait_ready().await.unwrap();
+    saturation::exercise(&endpoint, &instance).await;
     observe().await;
     // Allow periodic snapshots of count=1 before adding the final observations.
     // The report must confirm a periodic acknowledgement; elapsed time alone

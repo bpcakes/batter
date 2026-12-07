@@ -731,3 +731,33 @@ The executed Python 3.14.7 parser can therefore keep reading progressively
 arriving headers/body without an idle timeout. The polling helper runs in a
 parent-owned child with a complete-attempt timeout and bounded stop/reap; real
 loopback progressing-response regressions verify this boundary (`batter-pdfk`).
+
+
+## HTTP and saturation metrics: reviewed 2026-11-09
+
+For `batter-ldq1`, checked the locked `metrics` 0.24.6 and
+`metrics-exporter-otel` 0.3.1 sources and their primary documentation:
+
+- [Gauge handles](https://docs.rs/metrics/0.24.6/metrics/struct.Gauge.html) expose
+  increment/decrement/set; handles may be retained across threads. The bridge's
+  [instruments.rs](https://docs.rs/crate/metrics-exporter-otel/0.3.1/source/src/instruments.rs)
+  implements gauges using floating-point atomic values and observable callbacks.
+  Batter keeps integer bulkhead totals and converts only at snapshot publication.
+- [SDK 0.31 stream cardinality](https://docs.rs/opentelemetry_sdk/0.31.0/opentelemetry_sdk/metrics/struct.StreamBuilder.html#method.with_cardinality_limit)
+  defaults to 2000 attribute sets per instrument. The selected label products
+  stay below that bound; the complete native snapshot test rejects SDK overflow
+  and preserves the existing payload-headroom assertion.
+- [OpenTelemetry HTTP semantic conventions](https://opentelemetry.io/docs/specs/semconv/http/http-metrics/)
+  require low-cardinality route templates rather than raw URI paths. Batter uses
+  that provenance rule but publishes its own explicitly named construction-time
+  metrics, with status classes and separate label axes; it does not claim the
+  complete standard HTTP metric schema or full response-body lifetime.
+
+The pinned VictoriaMetrics [vmstorage handler](https://github.com/VictoriaMetrics/VictoriaMetrics/blob/v1.156.0/app/vmstorage/main.go)
+exposes `/internal/force_flush` through `Storage.DebugFlush`; its
+[storage implementation](https://github.com/VictoriaMetrics/VictoriaMetrics/blob/v1.156.0/lib/storage/storage.go)
+explicitly makes recently added data searchable for debugging/testing. The live
+held-work fixture uses this before read-back because an early repeatedly polled
+selector can retain an empty index result while a fresh selector sees the data.
+This is fixture-owned backend visibility control, not exporter retry or a
+production flush API. Read-back must still match the expected instance and labels.

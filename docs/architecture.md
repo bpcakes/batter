@@ -75,7 +75,7 @@ application composition root
 The facade's default feature set is empty, so an ordinary `batter` dependency
 selects only `batter-core`. Applications opt into `batter::at_rest`,
 `batter::outbound_http`, `batter::axum`, `batter::sqlx`, `batter::runledger`,
-`batter::runlimit`, and `batter::test_support` explicitly. `runlimit-memory`,
+`batter::runlimit`, and `batter::test_support` explicitly. `axum-metrics`, `runlimit-memory`,
 `runlimit-postgres`, `runlimit-axum`, `runlimit-native-http`, `runlimit-native-axum`,
 `runledger-test-support`, and `sqlx-test-support` forward the existing adapter
 features; `runledger-test-support` also selects the Runledger adapter's

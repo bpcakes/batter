@@ -310,6 +310,7 @@ pub struct Series {
 #[allow(dead_code, reason = "shared; not every test crate uses this item")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
+    Gauge(f64),
     Sum {
         value: i64,
         monotonic: bool,
@@ -364,6 +365,16 @@ pub fn series(request: &ExportMetricsServiceRequest) -> Vec<Series> {
                                     monotonic: sum.is_monotonic,
                                 },
                             ));
+                        }
+                    }
+                    Some(metric::Data::Gauge(gauge)) => {
+                        for point in &gauge.data_points {
+                            let value = match point.value {
+                                Some(number_data_point::Value::AsDouble(value)) => value,
+                                Some(number_data_point::Value::AsInt(value)) => value as f64,
+                                None => panic!("gauge point must have a value"),
+                            };
+                            flattened.push(base(labels(&point.attributes), Value::Gauge(value)));
                         }
                     }
                     Some(metric::Data::Histogram(histogram)) => {

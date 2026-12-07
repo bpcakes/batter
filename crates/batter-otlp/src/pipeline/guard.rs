@@ -198,14 +198,12 @@ impl<R: Recorder> Recorder for CatalogRecorder<R> {
         }
     }
 
-    fn describe_gauge(&self, key: KeyName, _: Option<Unit>, _: SharedString) {
+    fn describe_gauge(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
         let Some(_open) = self.state.open() else {
             return;
         };
-        if shape(key.as_str()).is_some() {
-            GuardState::reject(&self.state.invalid_descriptions);
-        } else {
-            GuardState::reject(&self.state.unknown_names);
+        if self.state.describe(&key, Kind::Gauge, unit, &description) {
+            self.inner.describe_gauge(key, unit, description);
         }
     }
 
@@ -232,16 +230,15 @@ impl<R: Recorder> Recorder for CatalogRecorder<R> {
         }
     }
 
-    fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
+    fn register_gauge(&self, key: &Key, metadata: &Metadata<'_>) -> Gauge {
         let Some(_open) = self.state.open() else {
             return Gauge::noop();
         };
-        if shape(key.name()).is_some() {
-            GuardState::reject(&self.state.unsupported_kinds);
+        if self.state.admit(key, Kind::Gauge) {
+            self.inner.register_gauge(key, metadata)
         } else {
-            GuardState::reject(&self.state.unknown_names);
+            Gauge::noop()
         }
-        Gauge::noop()
     }
 
     fn register_histogram(&self, key: &Key, metadata: &Metadata<'_>) -> Histogram {

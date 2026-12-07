@@ -10,7 +10,7 @@
 use metrics::{Key, Label, Level, Metadata};
 use std::sync::OnceLock;
 
-static METADATA: Metadata<'static> =
+pub(super) static METADATA: Metadata<'static> =
     Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
 
 pub(super) struct KeyCache<const N: usize> {

@@ -26,8 +26,9 @@ pub(crate) enum CleanupHook {
 
 #[cfg(feature = "metrics")]
 pub(crate) use super::metrics::{
-    AttemptTerminal, BulkheadTerminal, RetryTerminal, ShutdownTerminal, cleanup, process_admitted,
-    process_rejected, root, task,
+    AttemptTerminal, BulkheadMetrics, BulkheadObservation, BulkheadOccupied, BulkheadTerminal,
+    BulkheadWait, RetryTerminal, ShutdownTerminal, cleanup, process_admitted, process_rejected,
+    root, task,
 };
 
 #[cfg(not(feature = "metrics"))]
@@ -75,13 +76,35 @@ mod disabled {
 
     impl BulkheadTerminal {
         #[inline]
-        pub(crate) fn new() -> Self {
+        pub(crate) fn new(_: &'static str) -> Self {
             Self
         }
 
         #[inline]
         pub(crate) fn finish<T>(&mut self, _: &Result<T, AdmissionError>) {}
     }
+
+    #[derive(Debug)]
+    pub(crate) struct BulkheadMetrics;
+    impl BulkheadMetrics {
+        pub(crate) fn new(_: &'static str, _: usize) -> Self {
+            Self
+        }
+        pub(crate) fn observe(&self) -> BulkheadObservation {
+            BulkheadObservation
+        }
+    }
+    pub(crate) struct BulkheadObservation;
+    impl BulkheadObservation {
+        pub(crate) fn waiting(&self) -> BulkheadWait {
+            BulkheadWait
+        }
+        pub(crate) fn occupied(&self) -> BulkheadOccupied {
+            BulkheadOccupied
+        }
+    }
+    pub(crate) struct BulkheadWait;
+    pub(crate) struct BulkheadOccupied;
 
     pub(crate) struct RetryTerminal;
 

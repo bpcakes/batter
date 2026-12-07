@@ -6,6 +6,7 @@ their owning Beads, executed evidence and unexecuted evaluation limits.
 
 | Topic | Assessments |
 | --- | --- |
+| [HTTP and bulkhead metrics](metrics.md) | 1 |
 | [Operation authority, acquisition and blocking work](operations.md) | 5 |
 | [Startup, service completion, maintenance and panic reporting](lifecycle.md) | 10 |
 | [HTTP assembly, browser policy and outbound exchange](http.md) | 17 |

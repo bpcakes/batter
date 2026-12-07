@@ -18,7 +18,8 @@ The default feature set is empty. The available feature/module pairs are:
 | --- | --- |
 | `at-rest` | `batter::at_rest`, preserving direct `batter_at_rest` type identity; [MIT-licensed dependency](../batter-at-rest/LICENSE) |
 | `axum` | `batter::axum` |
-| `metrics` | `batter::telemetry::metrics`: bounded foundation outcome metrics through the `metrics` facade; no recorder or exporter is installed |
+| `axum-metrics` | `batter::axum` and `batter::telemetry::metrics`, with automatic HTTP response-construction metrics; `axum` plus `metrics` alone records none ([catalog](../../docs/metrics.md)) |
+| `metrics` | `batter::telemetry::metrics`: bounded foundation outcome and bulkhead saturation metrics through the `metrics` facade; no recorder or exporter is installed |
 | `outbound-http` | `batter::outbound_http`, preserving direct `batter_outbound_http` type identity, with its `operation` bridge selected so `PreparedRequest::send_in` takes `batter::operation::OperationContext` |
 | `sqlx` | `batter::sqlx` |
 | `runledger` | `batter::runledger` and `batter::runledger::native::{core, postgres, runtime}`, plus the required `batter::sqlx` capability |

@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_FEATURES = {
     "at-rest",
     "axum",
+    "axum-metrics",
     "metrics",
     "otlp",
     "outbound-http",
@@ -122,6 +123,9 @@ def feature_cases() -> list[tuple[str, ...]]:
         (),
         ("at-rest",),
         ("axum",),
+        ("axum-metrics",),
+        # Both namespaces without the composite: no HTTP metrics are selected.
+        ("axum", "metrics"),
         ("metrics",),
         ("otlp",),
         ("outbound-http",),
@@ -147,7 +151,7 @@ def expected_graph(selected: tuple[str, ...]) -> dict[str, bool]:
     chosen = set(selected)
     at_rest = "at-rest" in chosen
     # The Batter Axum adapter. Native runlimit-axum deliberately does not select it.
-    axum = "axum" in chosen or "runlimit-axum" in chosen
+    axum = bool(chosen & {"axum", "axum-metrics", "runlimit-axum"})
     # The Axum crate itself. Only the native transport layer also needs it.
     axum_crate = axum or "runlimit-native-axum" in chosen
     runledger = bool(chosen & {"runledger", "runledger-test-support"})
@@ -163,7 +167,7 @@ def expected_graph(selected: tuple[str, ...]) -> dict[str, bool]:
         "polyval": at_rest,
         "ctr": at_rest,
         "batter-axum": axum,
-        "metrics": bool(chosen & {"metrics", "otlp"}),
+        "metrics": bool(chosen & {"metrics", "otlp", "axum-metrics"}),
         "batter-otlp": "otlp" in chosen,
         "opentelemetry_sdk": "otlp" in chosen,
         "opentelemetry-otlp": "otlp" in chosen,
@@ -197,7 +201,7 @@ def facade_source(selected: tuple[str, ...]) -> str:
         "use batter::operation::OperationContext;",
         "fn main() {}",
     ]
-    if chosen & {"metrics", "otlp"}:
+    if chosen & {"metrics", "otlp", "axum-metrics"}:
         lines.insert(1, "use batter::telemetry::metrics::{MAX_SERIES, install};")
     if "otlp" in chosen:
         lines.insert(1, "use batter::otlp::{prepare, Schedule};")
@@ -207,7 +211,7 @@ def facade_source(selected: tuple[str, ...]) -> str:
         lines.insert(1, "use batter::outbound_http::{Client, Exchange, Origin, PreparedRequest};")
         # The feature alone must select the operation bridge on the facade's context.
         lines.append("#[allow(dead_code)]\nasync fn send_once(request: PreparedRequest, context: &OperationContext, limit: batter::outbound_http::ResponseLimit) -> Exchange { request.send_in(context, limit).await }")
-    if "axum" in chosen or "runlimit-axum" in chosen:
+    if chosen & {"axum", "axum-metrics", "runlimit-axum"}:
         # Supported paths only: assembly is sealed into protected serving or
         # an opaque request client, and the raw helpers live in low_level.
         lines.insert(1, "use batter::axum::{AssembledHttp, HttpBoundary, InProcessClient, InProcessRefusal, RequestPolicy};")
@@ -285,6 +289,14 @@ def check_graph(metadata: dict, selected: tuple[str, ...], known: set[tuple[str,
     names = normal_names(metadata)
     if "batter-at-rest" in names and "test-support" in resolved_features(metadata, "batter-at-rest"):
         raise RuntimeError(f"{selected}: production graph enabled batter-at-rest/test-support")
+    # HTTP metrics are selected only by the composite, never by the pair it joins.
+    if "batter-axum" in names:
+        expected = "axum-metrics" in selected
+        observed = "metrics" in resolved_features(metadata, "batter-axum")
+        if observed != expected:
+            raise RuntimeError(
+                f"{selected}: batter-axum/metrics expected {expected}, observed {observed}"
+            )
     for package, expected in expected_graph(selected).items():
         if (package in names) != expected:
             raise RuntimeError(
@@ -346,7 +358,7 @@ def check_shipped_outbound_selection(cargo: list[str]) -> str:
 def run_positive_case(cargo: list[str], host: str, root_lock: bytes,
                       known: set[tuple[str, str, str | None]], parent: Path, target: Path,
                       selected: tuple[str, ...]) -> None:
-    label = "-".join(selected) or "default"
+    label = "+".join(selected) or "default"
     case = parent / f"consumer-{label}"
     (case / "src").mkdir(parents=True)
     (case / "Cargo.toml").write_text(manifest("facade-feature-consumer", [facade_dependency(selected)], selected))
@@ -524,7 +536,7 @@ def identity_source(selected: tuple[str, ...]) -> str:
 
 def run_identity_case(cargo: list[str], host: str, root_lock: bytes, parent: Path, target: Path,
                       selected: tuple[str, ...]) -> None:
-    label = "-".join(selected) or "default"
+    label = "+".join(selected) or "default"
     case = parent / f"identity-{label}"
     (case / "src").mkdir(parents=True)
     (case / "Cargo.toml").write_text(manifest("facade-identity-consumer", identity_dependencies(selected), selected))
@@ -651,7 +663,12 @@ def run_composed_handler_case(cargo: list[str], host: str, root_lock: bytes,
           "recursion limit and test-thread stack, unoptimized and optimized", flush=True)
 
 
-def negative_cases() -> list[tuple[tuple[str, ...], str, str]]:
+def negative_cases() -> list[tuple[tuple[str, ...], str, str | None]]:
+    """Return (selected, disabled, symbol) cases.
+
+    A behavior-only feature has no API to remove, so its symbol is None and its
+    unresolved adapter feature is the gate.
+    """
     return [
         ((), "at-rest", "batter::at_rest"),
         ((), "axum", "batter::axum"),
@@ -675,17 +692,20 @@ def negative_cases() -> list[tuple[tuple[str, ...], str, str]]:
          "batter::runlimit::native_transport::axum"),
         (("runlimit-native-axum",), "runlimit-native-http",
          "batter::runlimit::native_transport::http"),
+        # Selecting both namespaces must not silently select HTTP metrics.
+        (("axum", "metrics"), "axum-metrics", None),
+        (("axum", "otlp"), "axum-metrics", None),
     ]
 
 
 def run_negative_case(cargo: list[str], host: str, root_lock: bytes, parent: Path, target: Path,
-                      selected: tuple[str, ...], disabled: str, symbol: str) -> None:
-    label = "-".join(selected) or "default"
+                      selected: tuple[str, ...], disabled: str, symbol: str | None) -> None:
+    label = "+".join(selected) or "default"
     case = parent / f"negative-{label}-{disabled}"
     (case / "src").mkdir(parents=True)
     (case / "Cargo.toml").write_text(manifest("facade-negative-consumer", [facade_dependency(selected)], selected))
     (case / "Cargo.lock").write_bytes(root_lock)
-    (case / "src/main.rs").write_text(f"use {symbol};\nfn main() {{}}\n")
+    (case / "src/main.rs").write_text(f"use {symbol};\nfn main() {{}}\n" if symbol else "fn main() {}\n")
     metadata = run_metadata(cargo, host, case)
     # A disabled facade bridge must not reach its adapter feature through another.
     adapter_features = {
@@ -695,6 +715,7 @@ def run_negative_case(cargo: list[str], host: str, root_lock: bytes, parent: Pat
         "runlimit-native-http": ("batter-runlimit", "native-http"),
         "runlimit-native-axum": ("batter-runlimit", "native-axum"),
         "runledger-test-support": ("batter-runledger", "test-support"),
+        "axum-metrics": ("batter-axum", "metrics"),
     }
     if disabled in adapter_features:
         package, feature = adapter_features[disabled]
@@ -702,6 +723,10 @@ def run_negative_case(cargo: list[str], host: str, root_lock: bytes, parent: Pat
             raise RuntimeError(
                 f"{selected}: disabled {disabled} activated {package}/{feature}"
             )
+    if symbol is None:
+        if disabled not in adapter_features or adapter_features[disabled][0] not in normal_names(metadata):
+            raise RuntimeError(f"{selected}: behavior-only {disabled} has no resolved adapter feature gate")
+        return
     outcome = execute_outcome(
         cargo + ["check", "--locked", "--offline", "--target-dir", str(target)],
         case, timeout=600, output_limit=2 * 1024 * 1024,
@@ -817,7 +842,8 @@ def main() -> int:
             print(f"facade features {','.join(selected) or 'none'}: graph and compilation passed", flush=True)
         for selected, disabled, symbol in negative_cases():
             run_negative_case(cargo, host, root_lock, parent, target, selected, disabled, symbol)
-            print(f"facade negative {','.join(selected) or 'none'}: {symbol} gated as expected", flush=True)
+            gate = symbol or f"{disabled} adapter feature"
+            print(f"facade negative {','.join(selected) or 'none'}: {gate} gated as expected", flush=True)
         selected = tuple(sorted(EXPECTED_FEATURES))
         run_identity_case(cargo, host, root_lock, parent, target, selected)
         print("facade identity all-features: compatibility passed", flush=True)

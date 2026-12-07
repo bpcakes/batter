@@ -74,6 +74,8 @@ have been removed; Git retains their history.
 
 ## Runtime, ownership, telemetry and settings
 
+- [HTTP and saturation metrics: reviewed 2026-11-09](references/runtime.md#http-and-saturation-metrics-reviewed-2026-11-09)
+
 - [VictoriaMetrics v1.156.0: reviewed 2026-11-09](references/runtime.md#victoriametrics-v11560-reviewed-2026-11-09)
 
 - <a id="native-cleanup-acquisition-2026-11-05"></a>[Native cleanup acquisition, 2026-11-05](references/runtime.md#native-cleanup-acquisition-2026-11-05)

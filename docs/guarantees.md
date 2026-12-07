@@ -244,7 +244,7 @@ metrics feature, shutdown does not read the shared clock for metric recording.
 Batter retains at most `MAX_SERIES` pre-built keys, so recording allocates only
 on a series' first observation. Labels come
 only from closed foundation vocabularies or a fixed-capacity, write-once table
-of operation/task names using the component-registration vocabulary; other
+of operation/task/bulkhead names using the component-registration vocabulary; other
 names or names beyond capacity record `<invalid>` or `<overflow>` and increment
 a separate coalescing counter for each affected observation, without logging.
 Retry attempts and their enclosing execution are separate observations.
@@ -260,6 +260,12 @@ blocking, panicking or unboundedly buffering recorder, runtime death and
 non-yielding destructors are outside this guarantee, as for tracing subscribers.
 Nested recorder panics during unwinding can abort the process.
 These metrics are best-effort diagnostics, not authoritative audit records.
+
+HTTP and bulkhead metrics additionally observe active local lifetimes. The
+[measurement contract](metrics.md) defines route/status/method dimensions,
+wait timing, capacity aggregation, recorder capture and exact ownership through
+cancellation and blocking continuation. HTTP metrics end at response construction,
+not body completion. All gauge publication remains outside admission locks.
 
 The optional OTLP adapter's explicit VictoriaMetrics profile requires bounded
 service and instance identities before preparation and owns export through the

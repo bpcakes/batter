@@ -78,6 +78,9 @@ Windows support and non-Unix fallbacks are out of scope.
   per group lives with `BrowserPolicy` in `src/boundary/group.rs`. They do
   not own account/session state, CSRF token protocols, route selection, CORS,
   or application error rendering.
+- `src/observation/metrics.rs` and its `enabled.rs` own feature-selected, bounded
+  response-construction metrics. Keep gauge lifetime inside the single outer
+  observer; route labels come from MatchedPath, never raw request paths.
 - `src/observation.rs` privately owns response observation and tracing lifetime;
   its single internal composition entry has no admission policy. Its shared
   private state lets nested adapter middleware contribute retained facts to

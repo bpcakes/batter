@@ -1,5 +1,6 @@
 //! Response facts and tracing lifetime, independent of admission policy.
 
+mod metrics;
 #[cfg(test)]
 mod tests;
 
@@ -80,8 +81,10 @@ pub(super) async fn observe_response<F: Future<Output = Response>>(
     );
     request.extensions_mut().insert(state.clone());
     let mut observation = HttpObservation::new(&request, state);
+    let metrics = metrics::Observation::new(observation.method, observation.route.as_ref());
     let span = observation.context.clone();
     let response = run(request).instrument(span).await;
+    metrics.responded(response.status());
     observation.status = Some(response.status());
     observation.level = response.extensions().get::<HttpObservationLevel>().copied();
     response

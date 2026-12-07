@@ -34,6 +34,8 @@ mime = "0.3.17"
 async-trait = { version = "0.1.89" }
 
 [dev-dependencies]
+batter-axum = { workspace = true, features = ["metrics"] }
+serde_json = "1"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 h2 = "0.4.19"

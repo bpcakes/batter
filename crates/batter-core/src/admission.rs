@@ -44,6 +44,8 @@ pub enum AdmissionError {
 #[derive(Clone, Debug)]
 pub struct Bulkhead {
     semaphore: Arc<Semaphore>,
+    name: &'static str,
+    metrics: Arc<crate::telemetry::record::BulkheadMetrics>,
 }
 
 /// A validated, nonzero process-local concurrency capacity.
@@ -90,8 +92,39 @@ impl Bulkhead {
     /// }
     /// ```
     pub fn new(capacity: BulkheadCapacity) -> Self {
+        Self::build(capacity, "unnamed")
+    }
+
+    /// Create a named bulkhead for saturation and admission measurements.
+    ///
+    /// Names are developer-controlled constants: 1 to 96 ASCII alphanumeric,
+    /// `.`, `_` or `-` bytes. Invalid names fail before the bulkhead exists.
+    /// The metric name table retains at most 64 names; excess names share an
+    /// overflow aggregate. Independent bulkheads with the same name aggregate
+    /// their capacity and occupancy. Clones count capacity only once.
+    ///
+    /// Construction is inert. Measurements start on the first polled call;
+    /// capacity remains observed while the bulkhead or its work owns it.
+    /// ```
+    /// use batter_core::admission::{Bulkhead, BulkheadCapacity};
+    /// let provider = Bulkhead::named(BulkheadCapacity::new(8)?, "provider")?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn named(
+        capacity: BulkheadCapacity,
+        name: &'static str,
+    ) -> Result<Self, crate::RegistrationError> {
+        crate::validation::name(name)?;
+        Ok(Self::build(capacity, name))
+    }
+
+    fn build(capacity: BulkheadCapacity, name: &'static str) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(capacity.0)),
+            name,
+            metrics: Arc::new(crate::telemetry::record::BulkheadMetrics::new(
+                name, capacity.0,
+            )),
         }
     }
 
@@ -106,17 +139,27 @@ impl Bulkhead {
         &self,
         context: &OperationContext,
         admission: Admission,
-    ) -> Result<OwnedSemaphorePermit, AdmissionError> {
+        observation: &crate::telemetry::record::BulkheadObservation,
+    ) -> Result<Permit, AdmissionError> {
         context.check()?;
         let semaphore = self.semaphore.clone();
-        match admission {
+        let permit = match admission {
             Admission::Reject => semaphore.try_acquire_owned().map_err(|error| match error {
                 TryAcquireError::NoPermits => AdmissionError::Overloaded,
                 TryAcquireError::Closed => AdmissionError::Closed,
             }),
             Admission::Wait => match context
                 .run_internal("batter.admission", |_| async move {
-                    semaphore.acquire_owned().await
+                    let mut waiting: Option<crate::telemetry::record::BulkheadWait> = None;
+                    let mut acquire = std::pin::pin!(semaphore.acquire_owned());
+                    std::future::poll_fn(|cx| {
+                        let polled = std::future::Future::poll(acquire.as_mut(), cx);
+                        if polled.is_pending() {
+                            waiting.get_or_insert_with(|| observation.waiting());
+                        }
+                        polled
+                    })
+                    .await
                 })
                 .await
             {
@@ -126,6 +169,18 @@ impl Bulkhead {
                     Err(AdmissionError::Interrupted(reason))
                 }
             },
-        }
+        }?;
+        Ok(Permit {
+            _observation: observation.occupied(),
+            _native: permit,
+        })
     }
+}
+
+/// The metric guard retires immediately before the native permit is released,
+/// so a woken successor cannot publish an artificial over-capacity snapshot.
+/// Both fields remain private and travel together into blocking work.
+struct Permit {
+    _observation: crate::telemetry::record::BulkheadOccupied,
+    _native: OwnedSemaphorePermit,
 }

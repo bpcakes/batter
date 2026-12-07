@@ -125,13 +125,17 @@ impl Bulkhead {
         Resolve: FnOnce(Result<T, OperationError<E>>) -> Result<U, OperationError<R>>,
     {
         crate::scoped_dispatch::scope(async move {
-            let mut decision = crate::telemetry::record::BulkheadTerminal::new();
-            let admitted = self.admit(context, admission).await.and_then(|permit| {
-                context
-                    .check()
-                    .map(|()| permit)
-                    .map_err(AdmissionError::Interrupted)
-            });
+            let observation = self.metrics.observe();
+            let mut decision = crate::telemetry::record::BulkheadTerminal::new(self.name);
+            let admitted = self
+                .admit(context, admission, &observation)
+                .await
+                .and_then(|permit| {
+                    context
+                        .check()
+                        .map(|()| permit)
+                        .map_err(AdmissionError::Interrupted)
+                });
             decision.finish(&admitted);
             // This local outlives the entire operation future, including its
             // destruction. Never move it into the callback or its result.

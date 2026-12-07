@@ -18,7 +18,7 @@ async fn install_publishes_the_catalog_to_the_recorder_it_installs() {
     install(capture.clone()).expect("first installation");
     assert!(local.described().is_empty());
     let described = capture.described();
-    assert_eq!(described.len(), 10);
+    assert_eq!(described.len(), 18);
     for name in [
         OPERATION_COMPLETIONS,
         OPERATION_DURATION,
@@ -30,6 +30,14 @@ async fn install_publishes_the_catalog_to_the_recorder_it_installs() {
         SHUTDOWNS,
         SHUTDOWN_DURATION,
         LABELS_COALESCED,
+        BULKHEAD_CAPACITY,
+        BULKHEAD_OCCUPIED,
+        BULKHEAD_WAITERS,
+        BULKHEAD_WAIT_DURATION,
+        BULKHEAD_NAMED_DECISIONS,
+        catalog::http::HTTP_RESPONSE_CONSTRUCTIONS,
+        catalog::http::HTTP_RESPONSE_CONSTRUCTION_DURATION,
+        catalog::http::HTTP_RESPONSE_CONSTRUCTIONS_ACTIVE,
     ] {
         assert!(
             described.iter().any(|described| described == name),
@@ -72,5 +80,5 @@ async fn install_publishes_the_catalog_to_the_recorder_it_installs() {
         rejected.count(CLEANUP_HOOKS, &[("outcome", "succeeded")]),
         1.0
     );
-    assert_eq!(capture.described().len(), 10);
+    assert_eq!(capture.described().len(), 18);
 }

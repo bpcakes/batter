@@ -147,7 +147,7 @@ pub struct GuardRejections {
     pub invalid_labels: u64,
     /// Descriptions for another kind, without a unit, or above the size bound.
     pub invalid_descriptions: u64,
-    /// Gauges and catalog names registered as the wrong kind.
+    /// Catalog names registered as the wrong instrument kind.
     pub unsupported_kinds: u64,
     /// Valid keys beyond the fixed complete-key capacity.
     pub capacity: u64,

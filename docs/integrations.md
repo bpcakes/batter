@@ -22,6 +22,7 @@ integration namespaces explicitly:
 | --- | --- | --- |
 | `at-rest` | `batter::at_rest` | `batter-at-rest` |
 | `axum` | `batter::axum` | `batter-axum` |
+| `axum-metrics` | `batter::axum`, `batter::telemetry::metrics` | `axum`, `metrics`, plus automatic HTTP response-construction metrics (`batter-axum/metrics`) |
 | `metrics` | `batter::telemetry::metrics` | Core bounded metric recording |
 | `otlp` | `batter::otlp` | `batter-otlp`, `metrics`; export through protected service completion |
 | `outbound-http` | `batter::outbound_http` | Experimental `batter-outbound-http` with its `operation` bridge (`send_in`) |
@@ -1228,7 +1229,11 @@ Allowances bound yielding I/O, not synchronous SDK collection/closure; panic can
 prove resource closure. Coverage describes reports, including missing reports,
 unjoined work and skipped cleanup, not global quiescence. Installation remains
 process-global and cannot be reset; rejection closes only the rejected pipeline.
-The Batter-only guard intentionally excludes application metrics.
+The Batter-only guard intentionally excludes application metrics, while admitting
+catalog-approved HTTP and bulkhead gauges. Select facade `axum-metrics` (with
+`otlp` for export) for automatic HTTP response-construction measurements; `axum`
+plus `otlp` alone records none. Direct consumers select `batter-axum/metrics`. See the [metric catalog and ownership contract](metrics.md)
+for bounded route labels, named bulkheads and snapshot semantics.
 
 For direct VictoriaMetrics ingestion select
 `batter::otlp::prepare_victoriametrics(endpoint, service_name, instance_id, schedule)`.

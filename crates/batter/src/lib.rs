@@ -6,7 +6,8 @@
 //!
 //! The default feature set is empty. Enable only the namespaces an application
 //! uses: `at-rest`, `axum`, `metrics`, `otlp`, `outbound-http`, `sqlx`, `runledger`, `runlimit`,
-//! `test-support`, or the narrower bridge features `runlimit-memory`, `runlimit-postgres`,
+//! `test-support`, or the narrower bridge features `axum-metrics` (automatic
+//! HTTP response-construction metrics), `runlimit-memory`, `runlimit-postgres`,
 //! `runlimit-axum`, `runlimit-native-http`, `runlimit-native-axum`,
 //! `runledger-test-support`, and `sqlx-test-support`.
 //!
