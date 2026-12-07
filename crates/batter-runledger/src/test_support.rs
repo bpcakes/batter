@@ -18,9 +18,9 @@
 
 use batter_core::{ConfigurationError, operation::RootDeadline};
 use runledger_core::jobs::{
-    JobCompletion, JobContext, JobExecution, JobExecutionError, JobExecutionServices,
-    JobExecutionUpdate, JobFailure, JobHandler, JobInvocation, JobInvocationHookPanics,
-    JobInvocationOwner, JobProgressValidationError, validate_job_progress,
+    JobCallbackInterruption, JobCompletion, JobContext, JobExecution, JobExecutionError,
+    JobExecutionServices, JobExecutionUpdate, JobFailure, JobHandler, JobInvocation,
+    JobInvocationHookPanics, JobInvocationOwner, JobProgressValidationError, validate_job_progress,
 };
 use runledger_core::prelude::async_trait;
 use serde_json::Value;
@@ -48,7 +48,9 @@ const WORKER_ID: &str = "test-support";
 /// polled and enforces it as the worker does; it destroys the handler future
 /// before it ends the invocation, on every exit and when the future itself is
 /// destroyed; and it returns the contained exit-hook panics instead of
-/// dropping them. No end, drop or join obligation is left with the test.
+/// dropping them, with every callback interruption the handler reported
+/// through [`JobExecution::record_contained_interruption`]. No end, drop or
+/// join obligation is left with the test.
 ///
 /// Pass the value a catalog registers: `handler.into_job_handler()` for a
 /// [`runledger_core::jobs::JobExecutionHandler`] or
@@ -97,6 +99,8 @@ const WORKER_ID: &str = "test-support";
 /// assert!(matches!(run.exit, HandlerExit::Returned(Ok(_))));
 /// assert_eq!(run.persisted.checkpoint, Some(serde_json::json!(2)));
 /// assert!(run.exit_hook_panics.is_empty());
+/// // Both phase futures returned and were destroyed without panic.
+/// assert!(run.contained_interruptions.is_empty());
 /// # Ok::<(), Box<dyn std::error::Error>>(()) })?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -440,6 +444,7 @@ impl HandlerInvocation {
                 progress_total,
                 checkpoint: context.checkpoint.clone(),
             }),
+            contained_interruptions: Mutex::default(),
         };
         let exit = {
             let execution = JobExecution::new(&context, &services);
@@ -462,10 +467,12 @@ impl HandlerInvocation {
             }
         };
         let exit_hook_panics = owner.end();
+        let (persisted, contained_interruptions) = services.into_evidence();
         HandlerRun {
             exit,
-            persisted: services.into_persisted(),
+            persisted,
             exit_hook_panics,
+            contained_interruptions,
         }
     }
 }
@@ -484,6 +491,14 @@ pub struct HandlerRun {
     /// The worker retains these as callback evidence; a test should assert
     /// that they are empty rather than drop them.
     pub exit_hook_panics: JobInvocationHookPanics,
+    /// Callback interruptions the handler contained and reported, in report
+    /// order. A supervised worker records each one as an interruption of the
+    /// job handler, which disqualifies conservative dependency cleanup when
+    /// that supervisor's stop is classified; the standalone worker loop
+    /// discards them. [`crate::PhasedJob`] reports a phase that panics during
+    /// destruction even after returning. Phases that return and are destroyed
+    /// without panic contribute no report of their own.
+    pub contained_interruptions: Vec<JobCallbackInterruption>,
 }
 
 /// How a driven handler invocation ended, as the worker would observe it.
@@ -526,13 +541,19 @@ struct Services {
     deadline: Instant,
     invocation: JobInvocation,
     persisted: Mutex<PersistedProgress>,
+    contained_interruptions: Mutex<Vec<JobCallbackInterruption>>,
 }
 
 impl Services {
-    fn into_persisted(self) -> PersistedProgress {
-        self.persisted
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn into_evidence(self) -> (PersistedProgress, Vec<JobCallbackInterruption>) {
+        (
+            self.persisted
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+            self.contained_interruptions
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 }
 
@@ -548,6 +569,14 @@ impl JobExecutionServices for Services {
 
     fn invocation(&self) -> Option<JobInvocation> {
         Some(self.invocation.clone())
+    }
+
+    // Retained as the worker retains it: one record per report.
+    fn record_contained_interruption(&self, interruption: JobCallbackInterruption) {
+        self.contained_interruptions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(interruption);
     }
 
     async fn persist_progress(

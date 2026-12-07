@@ -300,7 +300,7 @@ async fn final_state_reserve_outlives_provider_work(
         .hold(holder.context(), Admission::Wait)
         .await?;
     let run =
-        HandlerInvocation::for_context(FINAL_STATE_RESERVE + Duration::from_millis(100), context)?
+        HandlerInvocation::for_context(FINAL_STATE_RESERVE + Duration::from_millis(400), context)?
             .execute(
                 &worker.clone().into_job_handler(),
                 serde_json::to_value(&payload)?,

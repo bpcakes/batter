@@ -8,7 +8,7 @@ use std::sync::Mutex;
 pub(super) struct Exchange {
     recovery: Mutex<Recovery>,
     #[cfg(test)]
-    hold_fence_ack: bool,
+    held_fence_ack: Option<std::sync::OnceLock<()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -29,7 +29,7 @@ impl Exchange {
         Self {
             recovery: Mutex::new(Recovery::Idle),
             #[cfg(test)]
-            hold_fence_ack: false,
+            held_fence_ack: None,
         }
     }
 
@@ -109,7 +109,8 @@ impl Exchange {
                         return Ok(Sent::GenerationChanged);
                     }
                     #[cfg(test)]
-                    if self.hold_fence_ack {
+                    if let Some(held) = &self.held_fence_ack {
+                        held.set(()).expect("one committed dispatch fence");
                         std::future::pending::<()>().await;
                     }
                     *self.recovery.lock().expect("exchange recovery") = Recovery::Provider;
@@ -159,8 +160,15 @@ impl Exchange {
     #[cfg(test)]
     pub(super) fn with_held_fence_ack() -> Self {
         Self {
-            hold_fence_ack: true,
+            held_fence_ack: Some(std::sync::OnceLock::new()),
             ..Self::new()
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fence_ack_is_held(&self) -> bool {
+        self.held_fence_ack
+            .as_ref()
+            .is_some_and(|held| held.get().is_some())
     }
 }

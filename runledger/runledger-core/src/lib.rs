@@ -86,7 +86,7 @@ pub mod prelude {
     pub use async_trait::async_trait;
 
     pub use crate::jobs::{
-        ExecutionHandlerAdapter, IdentifierValidationError, JobCompletion,
+        ExecutionHandlerAdapter, IdentifierValidationError, JobCallbackInterruption, JobCompletion,
         JobCompletionDisposition, JobContext, JobDeadLetterInfo, JobDeadLetterOrigin,
         JobDeadLetterReason, JobEventType, JobExecution, JobExecutionError, JobExecutionHandler,
         JobExecutionServices, JobExecutionUpdate, JobFailure, JobFailureKind, JobHandler,
