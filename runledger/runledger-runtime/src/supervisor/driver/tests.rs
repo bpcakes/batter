@@ -941,7 +941,7 @@ async fn dropping_while_waiting_for_signal_keeps_first_stop_clock() {
     );
     entry.await.expect("owner is waiting for external signal");
     let first = tokio::time::Instant::now() - Duration::from_millis(50);
-    shutdown.request_since(first, crate::RuntimeShutdownCause::Requested);
+    shutdown.request_with_sample(crate::RuntimeShutdownCause::Requested, || Some(first));
     drop(driver);
     destruction
         .await

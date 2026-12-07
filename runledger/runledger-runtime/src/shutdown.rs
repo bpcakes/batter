@@ -22,8 +22,8 @@ enum EnclosingClock {
 }
 
 struct ShutdownRequest {
-    // The epoch acknowledged to the enclosing supervisor.
-    started_at: tokio::time::Instant,
+    // The earliest observed stop available to acknowledge to the enclosing supervisor.
+    observed_at: Option<tokio::time::Instant>,
     // A failed owner-clock sample can require an earlier local deadline.
     allowance_started_at: tokio::time::Instant,
     enclosing: EnclosingClock,
@@ -31,10 +31,14 @@ struct ShutdownRequest {
 }
 
 impl ShutdownRequest {
-    fn native(started_at: tokio::time::Instant, cause: crate::RuntimeShutdownCause) -> Self {
+    fn native(
+        sampled_at: Option<tokio::time::Instant>,
+        captured_at: tokio::time::Instant,
+        cause: crate::RuntimeShutdownCause,
+    ) -> Self {
         Self {
-            started_at,
-            allowance_started_at: started_at,
+            observed_at: sampled_at,
+            allowance_started_at: sampled_at.unwrap_or(captured_at),
             enclosing: EnclosingClock::Absent,
             cause,
         }
@@ -48,7 +52,7 @@ impl ShutdownRequest {
         // A live sample can clamp a future input. Capture only bounds deadlines.
         let started_at = sampled_at.map_or(forwarded, |now| forwarded.min(now));
         Self {
-            started_at,
+            observed_at: Some(started_at),
             allowance_started_at: forwarded.min(sampled_at.unwrap_or(captured_at)),
             enclosing: EnclosingClock::Since(started_at),
             cause: crate::RuntimeShutdownCause::Requested,
@@ -84,10 +88,11 @@ impl ShutdownState {
         }
     }
 
-    fn record_request(&mut self, candidate: ShutdownRequest) -> tokio::time::Instant {
+    fn record_request(&mut self, candidate: ShutdownRequest) -> Option<tokio::time::Instant> {
         match &mut self.request {
             Some(request) => {
-                request.started_at = request.started_at.min(candidate.started_at);
+                let observed = request.observed_at.into_iter().chain(candidate.observed_at);
+                request.observed_at = observed.min();
                 request.allowance_started_at = request
                     .allowance_started_at
                     .min(candidate.allowance_started_at);
@@ -99,9 +104,9 @@ impl ShutdownState {
                         }
                     };
                 }
-                request.started_at
+                request.observed_at
             }
-            None => self.request.insert(candidate).started_at,
+            None => self.request.insert(candidate).observed_at,
         }
     }
 }
@@ -202,7 +207,11 @@ impl ShutdownSignal {
         };
         if state.request.is_none() {
             task_state.mark_initiating();
-            state.record_request(ShutdownRequest::native(self.now_or_lower_bound(), cause));
+            state.record_request(ShutdownRequest::native(
+                self.clock.sample(),
+                self.clock.captured_at,
+                cause,
+            ));
         }
         drop(state);
         self.publish_request();
@@ -240,25 +249,23 @@ impl ShutdownSignal {
     }
 
     pub(crate) fn request_with(&self, cause: crate::RuntimeShutdownCause) {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            if state.request.is_none() {
-                state.record_request(ShutdownRequest::native(self.now_or_lower_bound(), cause));
-            }
-        }
-        self.publish_request();
+        self.request_with_sample(cause, || self.clock.sample());
     }
 
-    #[cfg(test)]
-    pub(crate) fn request_since(
+    pub(crate) fn request_with_sample(
         &self,
-        started: tokio::time::Instant,
         cause: crate::RuntimeShutdownCause,
+        sample: impl FnOnce() -> Option<tokio::time::Instant>,
     ) {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let clamped = started.min(self.now_or_lower_bound());
-            state.record_request(ShutdownRequest::native(clamped, cause));
+            if state.request.is_none() {
+                state.record_request(ShutdownRequest::native(
+                    sample(),
+                    self.clock.captured_at,
+                    cause,
+                ));
+            }
         }
         self.publish_request();
     }
@@ -271,7 +278,11 @@ impl ShutdownSignal {
     }
 
     pub(crate) fn is_requested(&self) -> bool {
-        self.requested_at().is_some()
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .request
+            .is_some()
     }
 
     /// Sample under the request lock so even a failed sample retains its
@@ -281,13 +292,14 @@ impl ShutdownSignal {
         state.interruption_time(|| self.clock.sample())
     }
 
+    #[cfg(test)]
     pub(crate) fn requested_at(&self) -> Option<tokio::time::Instant> {
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .request
             .as_ref()
-            .map(|request| request.started_at)
+            .and_then(|request| request.observed_at)
     }
 
     pub(crate) fn allowance_started_at(&self) -> Option<tokio::time::Instant> {
@@ -317,11 +329,13 @@ impl ShutdownSignal {
     ) -> tokio::time::Instant {
         let earliest = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.record_request(ShutdownRequest::enclosing(
-                started,
-                sample(),
-                self.clock.captured_at,
-            ))
+            state
+                .record_request(ShutdownRequest::enclosing(
+                    started,
+                    sample(),
+                    self.clock.captured_at,
+                ))
+                .expect("an enclosing request supplies an observed stop")
         };
         self.publish_request();
         earliest
@@ -421,6 +435,7 @@ mod tests {
             InterruptionTime::BeforeStop { sampled_at: None }
         ));
         state.record_request(ShutdownRequest::native(
+            None,
             tokio::time::Instant::now(),
             crate::RuntimeShutdownCause::Requested,
         ));

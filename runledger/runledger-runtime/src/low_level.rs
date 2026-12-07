@@ -18,10 +18,11 @@ use tokio::time::Instant;
 /// interrupted during shutdown as historical. Forward the earliest enclosing
 /// stop before using [`classify_assuming_owned_callbacks`] to authorize cleanup.
 ///
-/// Returns the earliest known native or enclosing stop. If sampling the native
-/// clock fails during forwarding, the supplied stop instant still governs
-/// callback classification and acknowledgement. Local shutdown deadlines may
-/// start earlier using the supervisor's clock capture as a conservative bound.
+/// Returns the earliest known native or enclosing stop. If the first native
+/// stop could not be timed, the earliest known enclosing stop is acknowledged.
+/// If clock sampling fails during forwarding, the supplied stop instant still
+/// governs callback classification and acknowledgement. Local shutdown deadlines
+/// may start earlier using the supervisor's clock capture as a conservative bound.
 /// An earlier enclosing stop tightens active shutdown deadlines. Later requests preserve the earliest
 /// deadline and the first native cause.
 ///

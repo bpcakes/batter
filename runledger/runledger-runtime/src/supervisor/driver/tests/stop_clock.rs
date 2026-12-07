@@ -22,6 +22,33 @@ fn disabled_enclosing_supervisor() -> (Supervisor, EnclosingSupervisorShutdown) 
 }
 
 #[tokio::test(start_paused = true)]
+async fn untimed_native_stop_acknowledges_the_first_known_stop() {
+    let (supervisor, enclosing) = disabled_enclosing_supervisor();
+    let stop = &supervisor.shutdown;
+    let captured = Instant::now();
+    advance(Duration::from_secs(2)).await;
+    let forwarded = Instant::now();
+    advance(Duration::from_secs(1)).await;
+
+    let cause = crate::RuntimeShutdownCause::LoopFailure("worker");
+    stop.request_with_sample(cause.clone(), || None);
+    assert!(enclosing.is_shutdown_requested());
+    stop.request();
+    assert_eq!(stop.requested_at(), None);
+    assert_eq!(
+        low_level::request_shutdown_since(&enclosing, forwarded),
+        forwarded
+    );
+    assert_eq!(
+        low_level::request_shutdown_since(&enclosing, Instant::now()),
+        forwarded
+    );
+    assert_eq!(stop.enclosing_clock().started_at(), Some(forwarded));
+    assert_eq!(stop.allowance_started_at(), Some(captured));
+    assert_eq!(stop.cause(), cause);
+}
+
+#[tokio::test(start_paused = true)]
 async fn classification_uses_the_enclosing_clock_even_after_report_delivery() {
     for assuming_owned in [true, false] {
         let (supervisor, parent) = disabled_enclosing_supervisor();
