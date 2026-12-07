@@ -16,7 +16,6 @@ fn utc(value: &str) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-/// Builds the notice exactly as materialization would, or `None` on schedule.
 fn coalesced(
     cron_expr: &str,
     scheduled_for: DateTime<Utc>,
@@ -89,8 +88,6 @@ fn on_time_pass_does_not_coalesce() {
 
 #[test]
 fn jittered_occurrence_chosen_as_the_next_fire_is_not_counted() {
-    // Uuid::nil() with base 12:05:00 and 60s max jitter yields +54s, so the
-    // cursor moves to a fire whose cron occurrence is not later than now.
     let notice = coalesced(
         "0 * * * * * *",
         utc("2026-02-01T12:00:00Z"),

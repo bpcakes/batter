@@ -74,10 +74,6 @@ impl<'a> WorkflowDagBuilder<'a> {
         }
     }
 
-    /// Creates a new workflow DAG builder with checked workflow-type validation.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError::BlankWorkflowType`] when `workflow_type` is blank.
     pub fn try_new(
         workflow_type: &'a str,
         metadata: &'a serde_json::Value,
@@ -87,28 +83,24 @@ impl<'a> WorkflowDagBuilder<'a> {
         })
     }
 
-    /// Sets the workflow organization scope.
     #[must_use]
     pub fn organization_id(mut self, organization_id: Uuid) -> Self {
         self.inner = self.inner.organization_id(organization_id);
         self
     }
 
-    /// Clears any previously configured workflow organization scope.
     #[must_use]
     pub fn clear_organization_id(mut self) -> Self {
         self.inner = self.inner.clear_organization_id();
         self
     }
 
-    /// Sets a deduplication key for idempotent enqueue behavior.
     #[must_use]
     pub fn idempotency_key(mut self, idempotency_key: &'a str) -> Self {
         self.inner = self.inner.idempotency_key(idempotency_key);
         self
     }
 
-    /// Clears any previously configured idempotency key.
     #[must_use]
     pub fn clear_idempotency_key(mut self) -> Self {
         self.inner = self.inner.clear_idempotency_key();
@@ -127,23 +119,17 @@ impl<'a> WorkflowDagBuilder<'a> {
         self
     }
 
-    /// Clears the reusable active workflow key.
     #[must_use]
     pub fn clear_active_key(mut self) -> Self {
         self.inner = self.inner.clear_active_key();
         self
     }
 
-    /// Declares the step whose successful output becomes the workflow result.
-    ///
-    /// # Errors
-    /// Returns [`WorkflowBuildError::BlankResultStepKey`] when the step key is blank.
     pub fn result_step(mut self, step_key: &'a str) -> Result<Self, WorkflowBuildError> {
         self.inner = self.inner.try_result_step_key(step_key)?;
         Ok(self)
     }
 
-    /// Clears any previously configured result step.
     #[must_use]
     pub fn clear_result_step(mut self) -> Self {
         self.inner = self.inner.clear_result_step_key();
@@ -355,7 +341,6 @@ impl<'a> WorkflowDagBuilder<'a> {
     /// keys are invalid, dependencies reference missing steps, or the dependency
     /// graph contains a cycle.
     pub fn try_build(self) -> Result<WorkflowRunEnqueue<'a>, WorkflowBuildError> {
-        // Preserve per-step error precedence before validating run fields.
         for step in &self.inner.steps {
             validate_step_enqueue(step)?;
         }

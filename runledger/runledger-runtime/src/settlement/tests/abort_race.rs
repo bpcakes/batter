@@ -4,8 +4,6 @@ use crate::{
     RuntimeShutdownSettlement,
 };
 
-// Hold a real task inside its last poll so every abort entry point observes it
-// unfinished. It then returns Ready despite the request, as Tokio permits.
 async fn completed_abort_race(mode: u8, stopping: bool) {
     let (shutdown, _) = crate::shutdown::ShutdownSignal::channel();
     let registry = TaskRegistry::supervised(shutdown.clone());

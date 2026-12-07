@@ -96,8 +96,6 @@ async fn retire(
 }
 
 async fn quiescence(pool: &PgPool, cancelled: u64) -> Result<(), RetirementError> {
-    // Clear the statistics snapshot on every observation. A pool has exactly one
-    // maintenance session, so every other target-database client is outside it.
     sqlx::query("SELECT pg_stat_clear_snapshot()")
         .execute(pool)
         .await?;

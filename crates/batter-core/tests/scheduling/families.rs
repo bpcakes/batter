@@ -36,7 +36,6 @@ pub async fn admission(case: Case, choices: &mut Choices) {
             std::future::ready(()),
         )
         .await;
-        // The helper reconciles every receipt, task outcome and cleanup record.
         drop(verified_report);
     }
 }
@@ -109,7 +108,6 @@ pub async fn escalation(case: Case, choices: &mut Choices) {
             yields(choices.next()),
         )
         .await;
-        // The helper has asserted the report against the observed exit path.
         drop(verified_report);
     }
 }

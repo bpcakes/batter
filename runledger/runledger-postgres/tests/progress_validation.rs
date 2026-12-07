@@ -37,8 +37,6 @@ async fn competing_partial_progress_updates_validate_against_the_locked_row() {
         progress_total: Some(2),
         checkpoint: Some(&total_checkpoint),
     };
-    // Both are valid against the starting row; only one remains valid once the
-    // other commits. The loser must return a typed validation error, not a CHECK.
     let (done_result, total_result) = tokio::join!(
         update_job_ordinary_progress_for_lease(&pool, identity, &done),
         update_job_ordinary_progress_for_lease(&pool, identity, &total),
@@ -87,7 +85,6 @@ async fn competing_partial_progress_updates_validate_against_the_locked_row() {
             .count(),
         2
     );
-    // A rejected write must release its transaction and leave the lease usable.
     update_job_ordinary_progress_for_lease(
         &pool,
         identity,

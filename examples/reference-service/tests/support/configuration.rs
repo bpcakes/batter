@@ -53,7 +53,6 @@ pub async fn failed_startup_closes_pool_before_lease() -> ProbeResult {
     let lease = harness.empty_database().await?;
     let name = lease.database_name().to_owned();
     let body = observe_failed_startup(lease.database_url()).await;
-    // Native lease remains owned until awaited startup/pool closure is inspected.
     let cleanup = lease.cleanup().await;
     let drain = harness.drain_deferred_cleanup().await;
     let observer = super::pool(harness.admin_database_url()).await;
@@ -77,8 +76,6 @@ pub async fn failed_startup_closes_pool_before_lease() -> ProbeResult {
 }
 
 fn startup_settings(database_url: &str) -> Result<MaintenanceSettings, batter::BoxError> {
-    // The fixture supplies an explicit endpoint; add its known local TLS
-    // policy only when absent, without altering another requested mode.
     let mut url = url::Url::parse(database_url)?;
     if !url.query_pairs().any(|(key, _)| key == "sslmode") {
         url.query_pairs_mut().append_pair("sslmode", "disable");
@@ -153,8 +150,6 @@ async fn observe_failed_startup(database_url: &str) -> ProbeResult {
     let result = starting.finish().await;
     let acquired = pool_rx.await;
     let closed_before_lease = acquired.as_ref().is_ok_and(|pool| pool.is_closed());
-    // Preserve the observation before emergency cleanup. A failed test must
-    // still close a delivered pool before allowing fixture lease disposal.
     if let Ok(pool) = &acquired {
         pool.close().await;
     }

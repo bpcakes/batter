@@ -1,5 +1,3 @@
-//! Observation of local runtime-loop initialization, separate from database health.
-
 use tokio::sync::watch;
 
 /// Current initialization state of one supervisor instance.
@@ -9,28 +7,21 @@ use tokio::sync::watch;
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RuntimeStartup {
-    /// These enabled loops have not yet acknowledged their local initialization.
     Starting { pending: Vec<&'static str> },
-    /// Every enabled loop acknowledged; no stop or loop exit has been observed.
     Initialized,
-    /// Shutdown was requested or an enabled loop exited, including by cancellation.
     Stopped,
 }
 
-/// Startup cannot complete because shutdown was requested or a runtime loop exited.
-/// The supervisor's termination result owns the underlying cause.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("runtime startup stopped")]
 pub struct RuntimeStartupStopped;
 
-/// Cloneable startup observation. Dropping or cancelling a waiter changes no ownership.
 #[derive(Clone, Debug)]
 pub struct RuntimeStartupObserver {
     state: watch::Receiver<RuntimeStartup>,
 }
 
 impl RuntimeStartupObserver {
-    /// Read the current state. A later stop can immediately obsolete this snapshot.
     pub fn snapshot(&self) -> RuntimeStartup {
         self.state.borrow().clone()
     }
@@ -90,7 +81,6 @@ impl Initialization {
     }
 }
 
-/// Constructed before spawn so even a never-polled loop records its destruction.
 pub(crate) struct LoopStartup {
     initialization: Initialization,
     name: Option<&'static str>,
@@ -107,8 +97,6 @@ impl LoopStartup {
         let Some(name) = self.name.take() else {
             return;
         };
-        // Acknowledgement and stopping serialize on the same watch state. No
-        // read/check/write gap can publish Initialized after a preceding stop.
         self.initialization.state.send_if_modified(|state| {
             let RuntimeStartup::Starting { pending } = state else {
                 return false;

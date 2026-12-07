@@ -107,10 +107,6 @@ pub enum CookieHeaderPolicy {
     TargetOnly,
 }
 
-/// Read one exact named cookie across the given Cookie fields.
-///
-/// [`BrowserCredentials::cookie`](super::BrowserCredentials::cookie) reads
-/// through this parser.
 pub(super) fn read_fields<'a>(
     fields: impl Iterator<Item = &'a HeaderValue>,
     name: &CookieName,

@@ -89,7 +89,7 @@ where
                     )?
                     .pool_options(),
                 ],
-                3, // Explicit external process/diagnostic capacity, separate from application pools.
+                3,
             )?;
             let fixture = scope.empty(&plan).await?;
             body(fixture.pools()[0].clone()).await

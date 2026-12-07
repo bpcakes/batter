@@ -1,5 +1,3 @@
-//! Exercise the native protocol retry classifier, including its default control.
-
 use super::{AttemptSlot, BoundedClient, client_builder};
 use crate::diagnostics::ExportFailure;
 use bytes::Bytes;
@@ -30,8 +28,6 @@ async fn refused_streams(builder: reqwest::ClientBuilder) -> usize {
     });
     let slot = Arc::new(AttemptSlot::default());
     let client = BoundedClient {
-        // Use h2c to isolate protocol handling from certificates/ALPN. All
-        // transport policy comes from the same builder used by production.
         client: builder.http2_prior_knowledge().build().unwrap(),
         slot: slot.clone(),
     };
@@ -48,7 +44,6 @@ async fn refused_streams(builder: reqwest::ClientBuilder) -> usize {
 #[tokio::test]
 async fn consumer_http2_feature_cannot_enable_protocol_retries() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        // Positive control: the pinned native default really retries this NACK.
         assert_eq!(
             refused_streams(
                 reqwest::Client::builder()

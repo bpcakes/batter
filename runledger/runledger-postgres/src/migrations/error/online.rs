@@ -2,20 +2,15 @@ use std::{fmt, time::Duration};
 
 use super::SchemaCompatibilityError;
 
-/// The profile setting that bounded a migration-lock wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MigrationTimeoutSetting {
-    /// `statement_timeout`.
     Statement,
-    /// `lock_timeout`.
     Lock,
-    /// `transaction_timeout`.
     Transaction,
 }
 
 impl MigrationTimeoutSetting {
-    /// PostgreSQL's setting name, for diagnostics rather than error parsing.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -56,7 +51,6 @@ impl MigrationLockTimeout {
         self.setting
     }
 
-    /// The positive duration allowed for lock acquisition.
     #[must_use]
     pub fn bound(&self) -> Duration {
         self.bound
@@ -76,17 +70,12 @@ impl fmt::Display for MigrationLockTimeout {
 
 impl std::error::Error for MigrationLockTimeout {}
 
-/// The failed phase of library-owned online index execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum OnlineIndexPhase {
-    /// Reading the catalog before deciding whether a build is needed.
     Inspect,
-    /// Establishing the build session's settings, before index SQL runs.
     Configure,
-    /// Dropping an interrupted index, building it or checking its result.
     Build,
-    /// Restoring settings after a successful build and catalog check.
     Restore,
 }
 
@@ -142,19 +131,16 @@ impl OnlineIndexExecutionError {
         }
     }
 
-    /// The bundled index whose execution failed.
     #[must_use]
     pub fn index(&self) -> &'static str {
         self.index
     }
 
-    /// Previously observed or acknowledged migration version, if recorded.
     #[must_use]
     pub fn recorded_version(&self) -> Option<i64> {
         self.recorded_version
     }
 
-    /// Distinguish failed build execution from failed session restoration.
     #[must_use]
     pub fn phase(&self) -> OnlineIndexPhase {
         self.phase
@@ -166,7 +152,6 @@ impl OnlineIndexExecutionError {
         &self.cause
     }
 
-    /// A restoration failure returned in addition to the primary build failure.
     #[must_use]
     pub fn restoration_error(&self) -> Option<&sqlx::Error> {
         self.restoration_error.as_ref()

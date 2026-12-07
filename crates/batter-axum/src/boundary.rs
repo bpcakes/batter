@@ -1,5 +1,3 @@
-//! Library-owned HTTP composition with a fixed layer order.
-
 use crate::{ReadinessDecision, ReadinessPolicy, browser::PrivateResponsePolicy};
 use assembly::Assembling;
 use axum::{http::request::Parts, response::Response};
@@ -277,7 +275,7 @@ impl HttpBoundary {
     /// Migration: `batter_axum::low_level::liveness` is removed; mount
     /// liveness here, outside admission.
     pub fn with_liveness(mut self, path: ProbePath) -> Result<Self, ProbeRegistrationError> {
-        self.probes.add_liveness(path)?;
+        self.probes = self.probes.add_liveness(path)?;
         Ok(self)
     }
 
@@ -308,7 +306,7 @@ impl HttpBoundary {
     where
         F: Fn(&Parts) -> Response + Send + Sync + 'static,
     {
-        self.probes.add_rendered_liveness(path, render)?;
+        self.probes = self.probes.add_rendered_liveness(path, render)?;
         Ok(self)
     }
 
@@ -321,7 +319,7 @@ impl HttpBoundary {
         path: ProbePath,
         policy: ReadinessPolicy<E>,
     ) -> Result<Self, ProbeRegistrationError> {
-        self.probes.add_readiness(path, policy)?;
+        self.probes = self.probes.add_readiness(path, policy)?;
         Ok(self)
     }
 
@@ -423,7 +421,7 @@ impl HttpBoundary {
         E: Send + Sync + 'static,
         F: Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static,
     {
-        self.probes.add_rendered_readiness(path, policy, render)?;
+        self.probes = self.probes.add_rendered_readiness(path, policy, render)?;
         Ok(self)
     }
 

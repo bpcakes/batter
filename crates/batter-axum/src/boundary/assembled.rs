@@ -1,5 +1,3 @@
-//! The sealed outcome of assembling the canonical HTTP boundary.
-
 use super::InProcessClient;
 use crate::serving;
 use axum::{Router, serve::Listener};

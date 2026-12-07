@@ -1,5 +1,3 @@
-//! The cookies a route group's browser policy lets one request present.
-
 use super::{
     CookieHeaderError, CookieHeaderPolicy, CookieName, CookieValue, cookie_transport::read_fields,
 };
@@ -11,22 +9,12 @@ use axum::{
 };
 use std::{error::Error, fmt};
 
-/// What a browser group's policy decided for one request.
-///
-/// Only this crate can name the type, so no application layer can insert,
-/// replace or remove the record by type. The group's gate decides from the
-/// method the request arrived with, before any application layer runs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CredentialAccess {
-    /// A safe method, a request that passed the group's mutation checks, or a
-    /// mutation the application declared it verifies itself.
     Accepted,
-    /// A mutation on a group that waived its checks because its mutating
-    /// routes accept no ambient credentials.
     Refused,
 }
 
-/// Record the group's decision, replacing any record the request carries.
 pub(crate) fn record(extensions: &mut Extensions, access: CredentialAccess) {
     extensions.insert(access);
 }

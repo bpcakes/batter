@@ -1,19 +1,9 @@
-//! Offline controls for this schema version's exact-role grant requirements.
-//!
-//! `tests/grants/*.sql` is the frozen expected privilege inventory for each
-//! operation group. It is a literal review artifact, not a value recomputed from
-//! `runledger_postgres::grants`: a change to the exported requirements shows up
-//! here as a reviewable diff of exact relations, columns and privileges. The
-//! native migration bundle is pinned alongside it, so a migration change cannot
-//! land without touching this file and reviewing grant coverage.
-
 use batter_sqlx::verification::{
     DeclarationPurpose, DiscoveryScope, ExactRoleManifest, FragmentObjectPolicy, Identifier,
     ObjectPrivilege, PublicDelivery, QualifiedName, RelationGrantGroup,
 };
 use runledger_postgres::grants::{RunledgerGrantError, RunledgerOperation, grant_fragment};
 
-/// The exact migration bundle these requirements were reviewed against.
 const PINNED_BUNDLE: &str = "a4fc356878542c81b29151d3636a7d267141a0b2573c0204257f0813733aac6f";
 
 const EVERY_OPERATION: [(RunledgerOperation, &str); 7] = [
@@ -112,8 +102,6 @@ fn intent_submission_carries_no_queue_promotion_or_payload_authority() {
         "job_schedules",
         "workflow",
         "_sqlx_migrations",
-        // The submitted request is readable for duplicate resolution; the
-        // separate decoded payload column is not.
         "SELECT (\"payload\")",
         "UPDATE (\"status\")",
         "UPDATE (\"promoted_job_id\")",
@@ -156,10 +144,6 @@ fn the_direct_worker_composition_excludes_history_and_workflow_authorship() {
             "unexpected authority: {forbidden}"
         );
     }
-    // The only relation-wide DELETE authority is what the selected operations
-    // really perform: releasing an unstarted claim deletes its attempt row,
-    // finishing a resource-keyed lease deletes its claim, and lease reaping
-    // always runs its bounded quiesced workflow-claim cleanup.
     let deletes: Vec<&str> = worker
         .lines()
         .filter(|statement| statement.starts_with("GRANT DELETE ON TABLE"))
@@ -177,8 +161,6 @@ fn the_direct_worker_composition_excludes_history_and_workflow_authorship() {
 #[test]
 fn the_full_snapshot_is_a_separate_relation_wide_selection() {
     let snapshot = rendered(&policy("jobs"), [RunledgerOperation::SchemaSnapshot]);
-    // LOCK TABLE ... IN ACCESS SHARE MODE checks relation privileges, so this
-    // group cannot be expressed per column.
     assert_eq!(snapshot.matches("GRANT SELECT ON TABLE").count(), 5);
     assert!(!snapshot.contains('('));
     for group in [

@@ -1,4 +1,3 @@
-//! Consumer error policy over the single owned atomic runner.
 mod context;
 mod fast;
 use crate::{
@@ -206,7 +205,6 @@ pub async fn run_atomic_profiled_with<T, P: PgFailurePolicy<T>>(
     Box::pin(with(pool, Some(profile), policy, work)).await
 }
 
-// Unboxed policy workflow; each public entry point erases it exactly once.
 async fn with<T, P: PgFailurePolicy<T>>(
     pool: &PgPool,
     profile: Option<&PgSessionProfile>,

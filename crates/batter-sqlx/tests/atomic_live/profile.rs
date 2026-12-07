@@ -161,7 +161,6 @@ async fn hook_logging(before_acquire: HookTiming) -> Result {
             })
             .connect_lazy_with((*options).clone());
         if before_acquire {
-            // SQLx only calls before_acquire for an idle connection, not a new one.
             drop(bounded(pool.acquire()).await??);
             bounded(async {
                 while pool.num_idle() != 1 {

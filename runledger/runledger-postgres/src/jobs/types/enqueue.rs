@@ -24,7 +24,6 @@ pub struct JobEnqueue<'a> {
     pub stage: Option<JobStage>,
 }
 
-/// Borrows an owned core submission without changing its JSON or request overrides.
 impl<'a> From<&'a runledger_core::jobs::JobSubmission> for JobEnqueue<'a> {
     fn from(request: &'a runledger_core::jobs::JobSubmission) -> Self {
         Self {
@@ -159,7 +158,6 @@ impl<'a> JobEnqueueIntent<'a> {
     }
 }
 
-/// Durable lifecycle state of a job enqueue intent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum JobEnqueueIntentStatus {
@@ -192,7 +190,6 @@ impl std::str::FromStr for JobEnqueueIntentStatus {
     }
 }
 
-/// Whether an intent record call inserted a row or resolved an existing retry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum JobEnqueueIntentDisposition {
@@ -200,7 +197,6 @@ pub enum JobEnqueueIntentDisposition {
     Existing,
 }
 
-/// Lifecycle state observed by an enqueue-intent record call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -229,13 +225,6 @@ impl JobEnqueueIntentOutcomeState {
     }
 }
 
-/// Point-in-time state observed by an intent record call.
-///
-/// An existing intent is protected from deletion while a caller-owned record
-/// transaction remains open, but promotion may still update its non-key
-/// lifecycle fields. `state` can therefore change after it is read, including
-/// before the caller transaction ends. Monitor intent metrics and use the read
-/// APIs when current lifecycle state is required.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[must_use = "callers must inspect the observed pending, promoted, or conflicted state"]
 #[non_exhaustive]
@@ -257,7 +246,6 @@ impl JobEnqueueIntentOutcome {
     }
 }
 
-/// Stable error metadata from an enqueue-intent promotion attempt.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JobEnqueueIntentPromotionError {
     code: String,
@@ -280,7 +268,6 @@ impl JobEnqueueIntentPromotionError {
     }
 }
 
-/// Correlated lifecycle fields decoded from one persisted enqueue-intent row.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -380,7 +367,6 @@ impl JobEnqueueIntentState {
     }
 }
 
-/// Persisted enqueue intent returned by lookup and list APIs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct JobEnqueueIntentRecord {
@@ -487,7 +473,6 @@ impl<'a> JobEnqueueIntentListFilter<'a> {
     }
 }
 
-/// Explicit-scope filters for listing durable enqueue intents.
 #[derive(Clone, Debug)]
 pub struct JobEnqueueIntentReadListFilter<'a> {
     pub(crate) scope: JobReadScope,
@@ -561,8 +546,6 @@ impl<'a> JobEnqueueIntentMetricsFilter<'a> {
     }
 }
 
-/// Explicit visibility and bounded pagination for enqueue-intent metrics.
-/// Applications must authorize the selected [`JobReadScope`].
 #[derive(Clone, Debug)]
 pub struct JobEnqueueIntentReadMetricsFilter<'a> {
     pub(crate) scope: JobReadScope,
@@ -589,38 +572,23 @@ impl<'a> JobEnqueueIntentReadMetricsFilter<'a> {
     }
 }
 
-/// Operational backlog signals for one intent job type.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct JobEnqueueIntentMetricsRecord {
-    /// Canonical job type shared by every population in this record.
     pub job_type: JobTypeName,
-    /// Number of intents currently awaiting promotion.
     pub pending_count: i64,
-    /// Number of pending intents whose promotion has already been attempted.
     pub retrying_count: i64,
-    /// Highest promotion-attempt count among pending intents.
-    ///
-    /// This is zero when the returned job type has no pending intents.
     pub max_promotion_attempts: i32,
-    /// Number of intents that entered the terminal conflicted state during the
-    /// preceding 24 hours.
     pub conflicted_24h: i64,
-    /// Number of retained intents promoted during the preceding 24 hours.
     pub promoted_24h: i64,
-    /// Creation time of the oldest pending intent, if one exists.
     pub oldest_pending_at: Option<DateTime<Utc>>,
 }
 
-/// Results from one bounded intent promotion pass.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct JobEnqueueIntentPromotionReport {
-    /// Intents that created a new queue row.
     pub inserted_jobs: u64,
-    /// Intents that converged on an existing idempotent queue row.
     pub existing_jobs: u64,
-    /// Intents that reached a terminal idempotency conflict.
     pub conflicted: u64,
     /// Intents whose enabled definition became unavailable after selection.
     ///
@@ -628,16 +596,12 @@ pub struct JobEnqueueIntentPromotionReport {
     /// not eligible for a promotion pass and therefore are not counted here.
     /// Monitor pending count and age for those populations.
     pub definition_became_unavailable: u64,
-    /// Intents deferred after a retryable persistence failure.
     pub retry_deferred: u64,
-    /// Sum of newly inserted and existing jobs linked to promoted intents.
     pub total_promoted: u64,
     batch_was_full: bool,
 }
 
 impl JobEnqueueIntentPromotionReport {
-    /// Returns whether the storage layer claimed its effective per-transaction
-    /// limit, indicating that immediately eligible work may remain.
     #[must_use]
     pub const fn batch_was_full(&self) -> bool {
         self.batch_was_full
@@ -654,9 +618,7 @@ impl JobEnqueueIntentPromotionReport {
 /// scope. There is no admin wildcard: payload keys are unique only within a scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobScope {
-    /// Match only a job whose `organization_id` is `NULL`.
     Global,
-    /// Match only a job owned by this exact organization.
     Organization(Uuid),
 }
 
@@ -670,10 +632,6 @@ impl JobScope {
     }
 }
 
-/// Terminal job statuses that may be recovered through compare-and-requeue.
-///
-/// `SUCCEEDED` is deliberately absent: replaying successful work requires a
-/// separate policy decision and cannot be requested through this type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequeueableJobStatus {
     DeadLettered,
@@ -695,14 +653,12 @@ impl RequeueableJobStatus {
     }
 }
 
-/// Error returned when a job observation cannot seed compare-and-requeue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NonRequeueableJobStatusError {
     status: JobStatus,
 }
 
 impl NonRequeueableJobStatusError {
-    /// The observed status that compare-and-requeue does not accept.
     #[must_use]
     pub const fn status(&self) -> JobStatus {
         self.status
@@ -733,13 +689,9 @@ impl TryFrom<JobStatus> for RequeueableJobStatus {
     }
 }
 
-/// Whether compare-and-requeue carries durable resume state into the new run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobRequeueStatePolicy {
-    /// Keep `progress_done`, `progress_total`, and `checkpoint` so recovery can
-    /// resume from the last committed position.
     PreserveProgressAndCheckpoint,
-    /// Clear progress and checkpoint state so the new run starts from scratch.
     ResetProgressAndCheckpoint,
 }
 

@@ -1,11 +1,3 @@
-//! The canonical assembled boundary served over an application-owned listener.
-//!
-//! These cases repeat the TCP serving contract across a real rustls listener:
-//! transferred listener ownership, startup acknowledgement before readiness,
-//! the listener's own peer metadata, complete graceful draining of a connection
-//! that is still open when drain begins, and destruction of an accept that
-//! never produced a connection.
-
 use super::support::{self, Accepting, TlsListener, WAIT};
 use axum::{
     body::{Body, Bytes},
@@ -51,7 +43,6 @@ fn request_context() -> batter_core::operation::OperationContext {
         .into_context()
 }
 
-/// A response body the test releases, so a connection stays busy across drain.
 struct HeldBody {
     sent_first: bool,
     sent_last: bool,
@@ -87,8 +78,6 @@ impl http_body::Body for HeldBody {
     }
 }
 
-/// The canonical library-owned composition: one probe outside admission and
-/// guarded routes inside it.
 async fn boundary(handle: &ShutdownHandle, held: Option<HeldBody>) -> AssembledHttp {
     let held = Arc::new(Mutex::new(held));
     let guarded = GuardedRouter::new()
@@ -122,7 +111,6 @@ fn request(path: &str, close: ConnectionLifetime) -> Vec<u8> {
     .into_bytes()
 }
 
-/// A probe outside admission answers over the same TLS listener.
 async fn assert_probe(client_config: &rustls::ClientConfig, address: SocketAddr) {
     let mut probe = support::connect(client_config, address).await;
     probe
@@ -137,8 +125,6 @@ async fn assert_probe(client_config: &rustls::ClientConfig, address: SocketAddr)
     assert!(live.starts_with("HTTP/1.1 200 "), "{live}");
 }
 
-/// A completed guarded request carries the listener's own transport peer.
-/// The expected address and port come from the client, never from the server.
 async fn assert_peer(client_config: &rustls::ClientConfig, address: SocketAddr) {
     let mut client = support::connect(client_config, address).await;
     let expected = support::client_address(&client);
@@ -178,7 +164,6 @@ async fn assembled_boundary_over_tls_acknowledges_serves_the_peer_and_drains_an_
                     .reserve_cleanup("dependency")
                     .unwrap()
                     .register(move || async move {
-                        // Cleanup follows release of the serving listener.
                         let rebound = TcpListener::bind(address).await?;
                         cleanup_tx.send(()).unwrap();
                         drop(rebound);
@@ -209,7 +194,6 @@ async fn assembled_boundary_over_tls_acknowledges_serves_the_peer_and_drains_an_
     assert_probe(&client_config, address).await;
     assert_peer(&client_config, address).await;
 
-    // A further connection is still serving a response when drain begins.
     let mut open = support::connect(&client_config, address).await;
     open.write_all(&request("/stream", ConnectionLifetime::KeepAlive))
         .await
@@ -224,7 +208,6 @@ async fn assembled_boundary_over_tls_acknowledges_serves_the_peer_and_drains_an_
     .unwrap();
 
     handle.request();
-    // The listener is released before connection completion is awaited.
     timeout(WAIT, async {
         while TcpStream::connect(address).await.is_ok() {
             tokio::task::yield_now().await;
@@ -283,8 +266,6 @@ async fn drain_releases_an_accept_parked_in_its_handshake_and_still_stops_cleanl
         .unwrap()
         .unwrap();
 
-    // A transport connection that never sends a client hello parks the
-    // application's own handshake inside `accept`.
     let parked = TcpStream::connect(address).await.unwrap();
     assert_eq!(
         timeout(WAIT, observations.recv()).await.unwrap(),
@@ -338,9 +319,6 @@ pub(crate) enum ConnectionLifetime {
     KeepAlive,
 }
 
-/// A body that never completes holds its TLS connection past drain. The
-/// registered server closes that connection's I/O above the TLS stream within
-/// the cancel allowance, so the wrapper is joined and dependent cleanup runs.
 #[tokio::test]
 async fn pending_body_over_tls_is_closed_within_the_cancel_allowance_and_cleanup_runs() {
     const DRAIN: std::time::Duration = std::time::Duration::from_millis(50);
@@ -411,8 +389,6 @@ async fn pending_body_over_tls_is_closed_within_the_cancel_allowance_and_cleanup
     assert!(report.all_direct_tasks_joined());
     assert!(report.cleanup.skipped.is_empty());
     timeout(WAIT, cleanup_rx).await.unwrap().unwrap();
-    // The stream ends without its last frame; how the truncation surfaces to
-    // the client is the TLS stack's choice.
     let _ = timeout(WAIT, open.read_to_end(&mut streamed))
         .await
         .unwrap();

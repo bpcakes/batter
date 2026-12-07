@@ -1,12 +1,8 @@
-//! Every decided outcome's label, unsent classification and redacted `Debug`,
-//! built through the package's own constructors.
-
 use super::*;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use std::collections::HashSet;
 
-/// Markers in every application value and received value an outcome can hold.
 const GRANT: &str = "grant-marker-c7";
 const REFUSAL: &str = "refusal-marker-d8";
 const RECEIVED: &str = "received-marker-e9";
@@ -23,7 +19,6 @@ fn responded(body: Body) -> Handed {
     })
 }
 
-/// One outcome of every kind, in the order of the label table.
 fn every_outcome() -> Vec<DecidedExchange<String, String>> {
     let grant = || GRANT.to_owned();
     vec![

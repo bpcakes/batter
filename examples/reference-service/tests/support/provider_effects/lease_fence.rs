@@ -1,8 +1,5 @@
 use super::*;
 
-/// Hold the authoritative job row while an accepted response reaches the
-/// handler, then revoke the native lease before releasing the row lock. The
-/// application transition must not confirm through the stale claim.
 pub(super) async fn probe(
     pool: &PgPool,
     fixture: &ProviderFixture,

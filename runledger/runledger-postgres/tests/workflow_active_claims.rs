@@ -477,9 +477,6 @@ async fn reaper_reconciles_terminal_active_claims_marked_by_the_database_trigger
     let first = enqueue_active(&pool, None, "reconcile-cycle", None, 1).await;
     let first_run_id = first.workflow_run().id;
 
-    // Simulate a custom writer that terminalizes the run without calling the
-    // Rust active-claim release hook. The migration trigger must still queue
-    // the claim for bounded reaper cleanup.
     sqlx::query(
         "UPDATE workflow_runs
          SET status = 'CANCELED',

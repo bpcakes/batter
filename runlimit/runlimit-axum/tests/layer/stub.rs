@@ -1,5 +1,3 @@
-//! The scripted `Limiter` the layer tests drive.
-
 use std::{
     error::Error,
     fmt,
@@ -66,8 +64,6 @@ impl fmt::Display for StubError {
 
 impl Error for StubError {}
 
-// Like every `Limiter`, the stub does no work before its future is first
-// polled: `stub_limiter_defers_its_work_to_first_poll` holds it to that.
 impl Limiter for StubLimiter {
     type Policy = FixedWindowPolicy;
     type CheckError = StubError;

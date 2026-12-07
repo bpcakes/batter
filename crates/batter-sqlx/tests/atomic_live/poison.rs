@@ -100,8 +100,6 @@ async fn poisoned_scope_repeats_original_cause_without_invoking_work() -> Result
         let error = run_atomic(&fixture.pool, async |scope| {
             let failure = scope
                 .application(async |sql| {
-                    // An aborted statement swallowed by the body fails validation.
-                    // Its original native cause must not become BoundaryLost later.
                     let _ = sqlx::query("SELECT 1 / 0").execute(sql.executor()).await;
                     Ok::<_, ()>(())
                 })

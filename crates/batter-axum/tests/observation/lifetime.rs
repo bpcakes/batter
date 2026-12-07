@@ -57,8 +57,6 @@ fn abort_preserves_observer_and_handler_destruction_under_the_first_poll_subscri
                             let span = tracing::info_span!("handler.nested");
                             async move {
                                 let _resource = DropTrace;
-                                // A constructed but unreturned response cannot override
-                                // the event produced when the pending future is dropped.
                                 let _unreturned_response = (
                                     Extension(HttpObservationLevel(tracing::Level::INFO)),
                                     StatusCode::SERVICE_UNAVAILABLE,
@@ -79,7 +77,6 @@ fn abort_preserves_observer_and_handler_destruction_under_the_first_poll_subscri
                     ResponseConstructionBudget::new(Duration::from_secs(60)).unwrap(),
                 ),
             );
-            // Construct under a different subscriber: capture must occur at first poll.
             let task = tokio::spawn(
                 router
                     .oneshot(request("GET", "/pending"))

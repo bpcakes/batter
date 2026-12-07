@@ -226,9 +226,6 @@ async fn record_claim_side_effects_tx(
     let job_ids = claimed.iter().map(|job| job.id).collect::<Vec<_>>();
     on_claimed(tx, &job_ids).await?;
 
-    // Candidate selection and leasing hold these job-row locks until commit.
-    // Read each row's run, attempt and stage directly, without parallel arrays
-    // or a round trip per job. Any side-effect failure rolls back the whole claim.
     sqlx::query!(
         "INSERT INTO job_attempts (
             job_id,

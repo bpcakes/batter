@@ -3,14 +3,11 @@ use http_body::Body as _;
 use std::{io, pin::pin, time::Duration};
 use tokio::time::timeout;
 
-/// Whether `future` is still pending after one poll.
 async fn pending<F: Future>(future: Pin<&mut F>) -> bool {
     let mut future = future;
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
 }
 
-/// The server waits for the connection's service and for a response body
-/// that outlives it, which Hyper destroys last, and forwards the body's size.
 #[tokio::test]
 async fn destroyed_waits_for_the_service_and_every_response_body() {
     let connections = Connections::new();
@@ -38,8 +35,6 @@ async fn destroyed_waits_for_the_service_and_every_response_body() {
         .expect("the last body released its token");
 }
 
-/// A response future that has produced its response no longer holds a token
-/// of its own: the response body carries the only one.
 #[tokio::test]
 async fn a_ready_response_future_hands_its_token_to_the_body() {
     let connections = Connections::new();
@@ -60,7 +55,6 @@ async fn a_ready_response_future_hands_its_token_to_the_body() {
     assert_eq!(connections.0.len(), 0);
 }
 
-/// An error return from the server still waits for what its connections hold.
 #[tokio::test]
 async fn an_error_return_still_waits_for_every_connection() {
     let connections = Connections::new();

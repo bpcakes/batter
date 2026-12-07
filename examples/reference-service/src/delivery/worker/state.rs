@@ -3,7 +3,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 impl DeliveryWorker {
-    /// Lock first, then validate time-dependent authority in a fresh statement.
+    // Lock first, then validate time-dependent authority in a fresh statement.
     async fn begin_live_effect(
         &self,
         execution: JobExecution<'_>,
@@ -189,8 +189,6 @@ impl DeliveryWorker {
         .await
     }
 
-    /// Persist the outcome and its eligibility together, then construct the
-    /// native scheduling result. Callers cannot detach timing from persistence.
     pub(super) async fn record_provider_undispatched(
         &self,
         execution: JobExecution<'_>,
@@ -579,8 +577,8 @@ struct TerminalUpdate<'a> {
     expected: UnresolvedEffectState,
 }
 
-/// A terminal write can consume unresolved truth, never overwrite terminal truth.
-/// Keep this private to the persistence boundary so callers cannot skip validation.
+// A terminal write can consume unresolved truth, never overwrite terminal truth.
+// Keep this private to the persistence boundary so callers cannot skip validation.
 #[derive(Clone, Copy)]
 pub(super) enum UnresolvedEffectState {
     AwaitingAttempt,

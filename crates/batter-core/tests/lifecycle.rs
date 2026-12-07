@@ -157,7 +157,6 @@ async fn early_exit_remains_a_failure_when_drain_precedes_join_observation() {
             .outcome,
         TaskOutcome::UnexpectedExit
     );
-    // A failed ordering assertion inside the requestor would surface as a panic.
     assert_eq!(
         report
             .tasks
@@ -175,7 +174,6 @@ async fn component_panic_conservatively_skips_resource_finalizers() {
     let mut supervisor = Supervisor::new(budget());
     supervisor
         .register("panic", |startup| async move {
-            // Typed exit on a branch that is never taken; the poll then panics.
             if startup.shutdown().is_draining() {
                 return Ok(startup.abandon());
             }
@@ -437,7 +435,6 @@ async fn aborting_driver_before_first_poll_notifies_readiness_waiters() {
     );
     let handle = supervisor.handle();
     let cancellation = handle.signal();
-    // On this current-thread runtime, abort runs before the coordinator polls.
     let task = tokio::spawn(supervisor.run_until(pending()));
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
@@ -512,10 +509,6 @@ pub(crate) enum ReadinessDecision {
     Approved,
 }
 
-/// Forced cancellation begins when the drain phase ends: when the drain
-/// allowance runs out if a component outlasts it, and as soon as every direct
-/// task has finished otherwise, so `forced_cancellation_at` can precede the
-/// allowance.
 #[tokio::test(start_paused = true)]
 async fn forced_cancellation_begins_when_the_drain_phase_ends() {
     let drain = Duration::from_millis(10);

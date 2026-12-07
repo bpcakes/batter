@@ -1,5 +1,3 @@
-// Reuse repository-owned Unix kill/reap/capture machinery; these controls own
-// only the configuration child environment and its explicit launch protocol.
 #[allow(dead_code, reason = "shared support; this crate uses part of it")]
 #[path = "../../../../test-support/process/capture.rs"]
 mod capture;

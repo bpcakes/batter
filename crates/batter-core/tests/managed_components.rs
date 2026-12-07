@@ -107,11 +107,9 @@ async fn native_ack_requires_approval_and_cleanup_follows_actual_descendant_join
     entering.await.unwrap();
     assert_eq!(pending.status().readiness(), Readiness::Starting);
     initialize.send(()).unwrap();
-    // Let the component observe initialization before reading readiness again.
     for _ in 0..32 {
         tokio::task::yield_now().await;
     }
-    // Approval is independent of the initialization acknowledgement.
     assert_eq!(pending.status().readiness(), Readiness::Starting);
     let running = pending.approve_readiness();
     running.status().wait_ready().await.unwrap();
@@ -184,7 +182,6 @@ async fn wrapper_abortion_keeps_settlement_owned_and_never_runs_cleanup_later() 
     let dropped = finished.clone();
     supervisor
         .register_managed("native", context(), move |_| {
-            // This fixture violates the native settlement budget deliberately.
             let child = tokio::spawn(async move {
                 let _life = Dropped(dropped);
                 settle.await.unwrap();
@@ -215,7 +212,7 @@ async fn wrapper_abortion_keeps_settlement_owned_and_never_runs_cleanup_later() 
     assert!(late.is_success());
     assert!(finished.load(Ordering::SeqCst));
     assert!(!closed.load(Ordering::SeqCst));
-    assert!(!report.is_success()); // The bounded process result is frozen.
+    assert!(!report.is_success());
 }
 
 #[tokio::test(start_paused = true)]
@@ -299,7 +296,7 @@ async fn delayed_driver_observation_does_not_reset_stop_allowance() {
     handle.request();
     let begin = Instant::now();
     tokio::time::advance(Duration::from_secs(5)).await;
-    handle.request(); // Neither another request nor first driver poll resets time.
+    handle.request();
     let report = supervisor.run_until(pending()).await;
     assert_eq!(Instant::now() - begin, Duration::from_secs(5));
     assert!(!report.is_success());

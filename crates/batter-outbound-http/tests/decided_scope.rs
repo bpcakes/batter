@@ -2,8 +2,6 @@
 //! cancels it right after the handoff, or as it returns without one or is
 //! dropped, always before it destroys the decision future, and never cancels
 //! the caller's context.
-//!
-//! Each test prepares its request before its context's budget starts.
 #![cfg(feature = "operation")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
@@ -40,15 +38,11 @@ fn owner(budget: Duration) -> OperationOwner {
     OperationOwner::new(budget).expect("a valid budget")
 }
 
-/// Hand the decision's context to the test. Receiving it shows that the
-/// decision was invoked.
 fn hand_over(keep: oneshot::Sender<OperationContext>, decision: OperationContext) {
     keep.send(decision)
         .expect("the test awaits the decision's context");
 }
 
-/// The exchange ended, the peer closed its side, and not one request byte
-/// reached it: no byte read, so no complete request and no partial one.
 async fn assert_no_request(peer: &Peer) {
     peer.wait_closed(1).await;
     assert!(peer.requests().is_empty(), "{:?}", peer.requests());
@@ -56,15 +50,12 @@ async fn assert_no_request(peer: &Peer) {
     assert_eq!(peer.received(), 0, "request bytes reached the peer");
 }
 
-/// How a reporting decision answers its first poll.
 #[derive(Clone, Copy, Debug)]
 enum Reply {
     Allow,
     Never,
 }
 
-/// A decision future that reports, as it is destroyed, what its context's
-/// check returned then.
 struct Reporting {
     context: OperationContext,
     reply: Reply,
@@ -88,8 +79,6 @@ impl Drop for Reporting {
     }
 }
 
-/// A decision that hands its context to the test and answers with `reply`,
-/// reporting its context's state when it is destroyed.
 fn reporting(
     keep: oneshot::Sender<OperationContext>,
     reply: Reply,
@@ -105,8 +94,6 @@ fn reporting(
     }
 }
 
-/// The exchange deadline drops a pending decision without cancelling the
-/// caller. The decision's scope is still cancelled, not merely expired.
 #[tokio::test]
 async fn the_decision_scope_is_cancelled_when_the_deadline_drops_the_decision() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
@@ -120,8 +107,6 @@ async fn the_decision_scope_is_cancelled_when_the_deadline_drops_the_decision() 
         })
         .await;
     assert_eq!(outcome.label(), "undecided.deadline", "{outcome:?}");
-    // Past its deadline an uncancelled scope reports DeadlineExceeded;
-    // Cancelled shows the library ended it.
     let decision = kept.await.unwrap();
     assert_eq!(decision.check(), Err(Interruption::Cancelled));
     assert_ne!(operation.context().check(), Err(Interruption::Cancelled));
@@ -145,15 +130,10 @@ async fn the_decision_scope_is_cancelled_when_a_refusal_ends_the_exchange() {
         "{outcome:?}"
     );
     assert_eq!(kept.await.unwrap().check(), Err(Interruption::Cancelled));
-    // The scope belonged to the decision; the caller's context is untouched.
     assert_eq!(operation.context().check(), Ok(()));
     assert_no_request(&peer).await;
 }
 
-/// After an allow verdict the scope ends with the handoff, not with the
-/// exchange: while the peer still holds its reply, a context the decision
-/// kept is cancelled and the caller's context is live. The scope had ended
-/// already when the decision future was destroyed.
 #[tokio::test]
 async fn the_decision_scope_ends_right_after_an_allowed_request_is_handed_off() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
@@ -166,7 +146,6 @@ async fn the_decision_scope_ends_right_after_an_allowed_request_is_handed_off() 
         request.send_decided_in(operation.context(), limit(1024), decide),
         async {
             let decision = kept.await.unwrap();
-            // The request reached the peer; the exchange awaits the reply.
             peer.wait_requests(1).await;
             let scope = decision.check();
             assert_eq!(
@@ -203,7 +182,6 @@ async fn dropping_the_exchange_while_deciding_cancels_the_decision_scope() {
     let decide = reporting(keep, Reply::Never, report);
     let decision = {
         let mut exchange = pin!(request.send_decided_in(operation.context(), limit(1024), decide));
-        // Drive the exchange until the decision hands over its context.
         let decision = poll_fn(|cx| {
             assert!(exchange.as_mut().poll(cx).is_pending(), "finished early");
             Pin::new(&mut kept).poll(cx)
@@ -212,7 +190,6 @@ async fn dropping_the_exchange_while_deciding_cancels_the_decision_scope() {
         .unwrap();
         assert_eq!(decision.check(), Ok(()), "the scope ended while deciding");
         decision
-        // Leaving this block drops the exchange while it decides.
     };
     assert_eq!(decision.check(), Err(Interruption::Cancelled));
     assert_eq!(
@@ -224,8 +201,6 @@ async fn dropping_the_exchange_while_deciding_cancels_the_decision_scope() {
     assert_no_request(&peer).await;
 }
 
-/// A waker that, when woken, reports what the decision's own context's check
-/// returns at that moment.
 struct Observes {
     decision: OperationContext,
     seen: mpsc::Sender<Result<(), Interruption>>,
@@ -237,13 +212,6 @@ impl Wake for Observes {
     }
 }
 
-/// A decision derives a descendant context and leaves a cancellation waiter
-/// on it whose waker checks the decision's own context. Ending the scope right
-/// after the handoff wakes that waiter while the scope's cancellation runs, so
-/// the check must not need a lock the cancellation still holds (tokio-util
-/// before 0.7.20 kept it). The exchange runs on its own thread and runtime,
-/// bounded from outside, so a block fails this test instead of hanging the
-/// suite.
 #[test]
 fn ending_the_scope_lets_a_descendant_waker_observe_the_decision_context() {
     let (finished, outcome) = mpsc::channel();
@@ -257,7 +225,6 @@ fn ending_the_scope_lets_a_descendant_waker_observe_the_decision_context() {
             let request = effect(&peer);
             let operation = owner(Duration::from_secs(5));
             let (seen, observations) = mpsc::channel();
-            // Keeps the descendant's waiter registered until the exchange ends.
             let parked: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> = Mutex::new(None);
             let parked_by_decision = &parked;
             let outcome = request

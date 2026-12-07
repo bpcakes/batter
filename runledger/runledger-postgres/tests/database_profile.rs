@@ -178,7 +178,6 @@ async fn authority_schema_and_timeouts_agree_across_all_paths() {
     assert!(!public_history);
     serving.pool().close().await;
     migration_db.pool().close().await;
-    // Role is cluster-wide; explicitly remove its grants/ownership before drop.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP OWNED BY {role}; DROP ROLE {role}"
     )))
@@ -189,8 +188,6 @@ async fn authority_schema_and_timeouts_agree_across_all_paths() {
 }
 
 async fn check_reset_and_tampering(database: &RunledgerDatabase, expected: &Observation) {
-    // Return a contaminated session through the ordinary SQLx surface. The
-    // mandatory next-acquisition hook must restore the full declared policy.
     sqlx::raw_sql("RESET ROLE; SET search_path = pg_temp; SET statement_timeout = 0; SET lock_timeout = 0; SET app.tenant = 'wrong'")
         .execute(database.pool()).await.expect("contaminate idle pool session");
     let next: Observation = sqlx::query_as(OBSERVE)
@@ -227,8 +224,6 @@ async fn legacy_hook_control(
     quoted_schema: &str,
 ) {
     let login = options.get_username();
-    // Reproduce the old hook/reset mismatch as a control: ordinary pool work is
-    // downgraded, but the unprofiled foundation runner resets to the login role.
     let set_role = format!(
         "SET ROLE {role}; SET search_path = {quoted_schema}, public; SET statement_timeout = '2s'; SET lock_timeout = '250ms'; SET app.tenant = 'tenant-one'"
     );

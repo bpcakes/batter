@@ -123,7 +123,6 @@ impl<E> PeriodicFailure<E> {
 }
 
 impl<E> From<E> for PeriodicFailure<E> {
-    /// Propagating an ordinary application error keeps recurrence, never escalates.
     fn from(error: E) -> Self {
         Self::Recoverable(error)
     }

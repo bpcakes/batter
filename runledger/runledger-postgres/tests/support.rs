@@ -28,8 +28,6 @@ pub async fn profiled_database(pool: &DbPool) -> runledger_postgres::RunledgerDa
         .expect("profiled test database")
 }
 
-/// Explicit public/direct-login policy for legacy migration fixtures. This is
-/// test setup, not an API that infers production policy from a pool.
 pub async fn migrate_profiled(
     pool: &DbPool,
 ) -> Result<(), runledger_postgres::SchemaCompatibilityError> {

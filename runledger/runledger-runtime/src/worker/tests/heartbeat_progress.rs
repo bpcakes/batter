@@ -112,11 +112,6 @@ async fn pending_heartbeat_keeps_polling_handler_that_owns_the_job_row_lock() {
         settle_after_progress: Duration::ZERO,
     });
 
-    // A ten-second lease TTL makes the first heartbeat due after three seconds,
-    // while the trigger keeps the progress UPDATE holding the job-row lock for
-    // four seconds. Claim and processing use the same TTL, and the
-    // pg_stat_activity observation proves the heartbeat and progress operations
-    // overlap on that exact lock.
     let process_pool = pool.clone();
     let mut process_task = tokio::spawn(async move {
         process_claimed_job(

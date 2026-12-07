@@ -490,7 +490,6 @@ impl App {
         }
     }
 
-    /// Applies a current fetch outcome and reports whether it refreshed data.
     pub(crate) fn apply_fetch(&mut self, outcome: FetchOutcome) -> bool {
         let refreshed = match outcome {
             FetchOutcome::Dashboard(Ok(data)) => {

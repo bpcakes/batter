@@ -90,7 +90,6 @@ async fn verification_rejects_oversized_parameter_acl_catalog() -> Result {
             .fetch_one(&mut fixture.admin).await?;
         let room = 10_000 - baseline;
         require!(room >= 3, "catalog capacity fixture has insufficient isolated headroom")?;
-        // Each new ACL has two bootstrap-owner privileges and one login SET.
         let parameters = (0..room / 3).map(|index| format!("{}_capacity_{index}", names.hidden_parameter))
             .collect::<Vec<_>>().join(", ");
         exec(&mut fixture.admin, format!("GRANT SET ON PARAMETER {parameters} TO {}", quote(&names.login_a))).await?;
@@ -101,7 +100,6 @@ async fn verification_rejects_oversized_parameter_acl_catalog() -> Result {
         let exact: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_parameter_acl CROSS JOIN LATERAL aclexplode(paracl)")
             .fetch_one(&mut fixture.admin).await?;
         require!(exact == 10_000, "capacity fixture did not reach the exact expanded-ACL boundary")?;
-        // This case checks session behaviour, not the verdict.
         let _report = super::verify_policy(&pool, &policy(&names)?).await?;
         exec(&mut fixture.admin, format!("GRANT SET ON PARAMETER {first} TO {}", quote(&names.unrelated_creator))).await?;
         let context = batter_core::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();

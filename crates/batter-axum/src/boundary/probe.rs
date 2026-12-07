@@ -12,8 +12,6 @@ use axum::{
 };
 use std::{error::Error, fmt, sync::Arc};
 
-/// Shared probe router, reserved literal paths, and optional private-response
-/// policy used by both [`super::HttpBoundary`] and [`super::ProbeBoundary`].
 pub(super) struct Probes {
     router: Router,
     paths: Vec<ProbePath>,
@@ -71,15 +69,15 @@ impl Probes {
         self.policy = Some(policy);
     }
 
-    pub(super) fn add_liveness(&mut self, path: ProbePath) -> Result<(), ProbeRegistrationError> {
+    pub(super) fn add_liveness(self, path: ProbePath) -> Result<Self, ProbeRegistrationError> {
         self.add_route(path, liveness())
     }
 
     pub(super) fn add_rendered_liveness<F>(
-        &mut self,
+        self,
         path: ProbePath,
         render: F,
-    ) -> Result<(), ProbeRegistrationError>
+    ) -> Result<Self, ProbeRegistrationError>
     where
         F: Fn(&Parts) -> Response + Send + Sync + 'static,
     {
@@ -87,19 +85,19 @@ impl Probes {
     }
 
     pub(super) fn add_readiness<E: Send + Sync + 'static>(
-        &mut self,
+        self,
         path: ProbePath,
         policy: ReadinessPolicy<E>,
-    ) -> Result<(), ProbeRegistrationError> {
+    ) -> Result<Self, ProbeRegistrationError> {
         self.add_route(path, get(dependency_readiness::<E>).with_state(policy))
     }
 
     pub(super) fn add_rendered_readiness<E, F>(
-        &mut self,
+        self,
         path: ProbePath,
         policy: ReadinessPolicy<E>,
         render: F,
-    ) -> Result<(), ProbeRegistrationError>
+    ) -> Result<Self, ProbeRegistrationError>
     where
         E: Send + Sync + 'static,
         F: Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static,
@@ -119,17 +117,16 @@ impl Probes {
     }
 
     fn add_route(
-        &mut self,
+        mut self,
         path: ProbePath,
         method_router: MethodRouter,
-    ) -> Result<(), ProbeRegistrationError> {
+    ) -> Result<Self, ProbeRegistrationError> {
         if self.paths.contains(&path) {
             return Err(ProbeRegistrationError::DuplicatePath);
         }
         self.paths.push(path);
-        let router = std::mem::take(&mut self.router);
-        self.router = router.route(path.as_str(), method_router);
-        Ok(())
+        self.router = self.router.route(path.as_str(), method_router);
+        Ok(self)
     }
 }
 
@@ -151,23 +148,17 @@ where
     )
 }
 
-/// Serve the empty-body liveness probe: answering at all is the signal.
 fn liveness() -> MethodRouter {
     get(|| async { StatusCode::OK })
 }
 
-/// An application renderer for liveness probe responses.
 type LivenessRenderer = dyn Fn(&Parts) -> PolicyResponse + Send + Sync;
 
-/// Serve liveness with the application's response and the empty-body probe's
-/// fixed 200 status and default completion severity.
 fn rendered_liveness(render: Arc<LivenessRenderer>) -> MethodRouter {
     get(move |request: Request| {
         let render = render.clone();
         async move {
             let mut response = render(&renderer_parts(request)).into_response();
-            // Answering at all is the liveness signal; no renderer can change
-            // its status or, through an override, its completion severity.
             *response.status_mut() = StatusCode::OK;
             response.extensions_mut().remove::<HttpObservationLevel>();
             response
@@ -175,8 +166,6 @@ fn rendered_liveness(render: Arc<LivenessRenderer>) -> MethodRouter {
     })
 }
 
-/// Serve one fresh readiness decision per request with the application's
-/// response; the policy then applies the decision's status and extensions.
 fn rendered_readiness<E>(policy: ReadinessPolicy<E>, render: Arc<ReadinessRenderer>) -> MethodRouter
 where
     E: Send + Sync + 'static,
@@ -187,7 +176,6 @@ where
     })
 }
 
-/// The probe request's metadata without its body or private operational state.
 fn renderer_parts(request: Request) -> Parts {
     let (parts, body) = request.into_parts();
     drop(body);

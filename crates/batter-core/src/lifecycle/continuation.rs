@@ -1,5 +1,3 @@
-//! Work that continues an operation lifecycle admission already let in.
-
 use super::{OperationAdmission, Readiness, ShutdownSignal, state::Shared};
 use crate::operation::{OperationContext, OperationOwner, RootDeadline};
 use std::sync::Arc;
@@ -115,8 +113,6 @@ pub fn admit_root_with_continuation(
 /// ```
 pub struct OperationContinuation {
     shared: Arc<Shared>,
-    /// The admitted operation's context, observed once, when the proof is
-    /// spent.
     admitted: OperationContext,
 }
 
@@ -199,8 +195,6 @@ mod tests {
         continuation.start(deadline).context().check()
     }
 
-    /// Start honours the admitted operation as it is when the proof is spent:
-    /// live, cancelled or expired.
     #[tokio::test(start_paused = true)]
     async fn start_refuses_once_the_admitted_operation_ended() {
         let (_control, admission) = ready();
@@ -215,7 +209,6 @@ mod tests {
             "cancelled"
         );
         assert_eq!(started(live_proof), Ok(()), "a live operation continues");
-        // Once started, the continued root outlives its admitted operation.
         live.cancel();
 
         tokio::time::advance(SECOND * 2).await;
@@ -242,8 +235,6 @@ mod tests {
         );
     }
 
-    /// Process forced cancellation reaches a root started from a proof of a
-    /// still live operation.
     #[tokio::test(start_paused = true)]
     async fn start_after_forced_cancellation_is_already_cancelled() {
         let (_control, admission) = ready();
@@ -252,9 +243,6 @@ mod tests {
         assert_eq!(started(proof), Err(Interruption::Cancelled), "forced");
     }
 
-    /// Drain notification runs after force_cancel publishes the clock and
-    /// before it cancels the operation token. Spend the proof from that wake
-    /// to exercise the interval without a scheduler race.
     #[tokio::test(start_paused = true)]
     async fn continuation_refuses_during_forced_cancellation_notification() {
         use std::{

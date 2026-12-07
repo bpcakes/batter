@@ -47,7 +47,6 @@ async fn initialize(supervisor: Supervisor, capacity: Arc<Semaphore>) -> Running
 async fn successful_startup_without_components_or_capacity_reports_empty_after_cleanup() {
     let capacity = Arc::new(Semaphore::new(1));
     let running = initialize(Supervisor::new(budget()), capacity.clone()).await;
-    // Successful initialization is not a successful running-service report.
     let report = running.shutdown().await.unwrap();
     assert_eq!(report.cause, ShutdownCause::EmptySupervisor);
     assert!(!report.is_success());

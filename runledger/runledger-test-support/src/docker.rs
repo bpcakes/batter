@@ -16,8 +16,6 @@ use crate::postgres_container::{POSTGRES_DB, POSTGRES_PASSWORD, POSTGRES_USER};
 pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn docker_client_instance() -> Result<Docker, Error> {
-    // Preserve the Unix socket discovery used by the former Testcontainers
-    // fixture, including Docker Desktop. An explicit DOCKER_HOST wins.
     let host = std::env::var("DOCKER_HOST").unwrap_or_else(|_| {
         let mut candidates = vec![PathBuf::from("/var/run/docker.sock")];
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -168,9 +166,6 @@ async fn image_credentials(reference: &str) -> Option<DockerCredentials> {
     .flatten()
 }
 
-// A dropped handle releases the cleanup owner, including when delivery to a
-// cancelled startup waiter fails. Cleanup requires the runtime to remain alive;
-// the separate process reaper covers process exit when its CLI is available.
 #[derive(Debug)]
 pub(crate) struct DockerContainer {
     docker: Docker,

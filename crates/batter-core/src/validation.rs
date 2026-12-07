@@ -32,7 +32,6 @@ pub enum RegistrationError {
     Duplicate(&'static str),
 }
 
-/// Longest registered component, task or metric name in bytes.
 pub(crate) const NAME_MAX_LEN: usize = 96;
 
 pub(crate) fn name(value: &'static str) -> Result<(), RegistrationError> {
@@ -62,7 +61,6 @@ pub(crate) fn representable(
     value: Duration,
     field: &'static str,
 ) -> Result<(), ConfigurationError> {
-    // Operational budgets longer than one year are almost certainly mistakes.
     if value > Duration::from_secs(365 * 24 * 60 * 60) {
         return Err(ConfigurationError::TooLarge(field));
     }

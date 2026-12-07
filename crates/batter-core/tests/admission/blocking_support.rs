@@ -1,7 +1,3 @@
-//! Shared fixtures for bounded blocking work. No fixture sleeps: closures park
-//! on explicit gates that also release on unwind, so a failed assertion cannot
-//! leave a closure blocking runtime drop.
-
 use batter_core::{
     admission::{Bulkhead, BulkheadCapacity},
     operation::{OperationContext, OperationOwner},
@@ -25,15 +21,10 @@ pub(crate) fn owner(seconds: u64) -> OperationOwner {
     OperationOwner::new(Duration::from_secs(seconds)).unwrap()
 }
 
-/// A live context whose budget outlasts every probe in these tests.
 pub(crate) fn fresh() -> OperationContext {
     owner(10).into_context()
 }
 
-/// Observes and releases one gated closure.
-///
-/// Dropping the gate, including while a failed assertion unwinds, drops
-/// `release` and unblocks the closure.
 pub(crate) struct Gate {
     started: oneshot::Receiver<()>,
     release: mpsc::Sender<()>,
@@ -41,28 +32,23 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    /// Wait until the closure is running on a blocking thread.
     pub(crate) async fn started(&mut self) {
         (&mut self.started)
             .await
             .expect("a gated closure signals its start");
     }
 
-    /// Let the parked closure continue.
     pub(crate) fn release(&self) {
         self.release
             .send(())
             .expect("a gated closure awaits its release");
     }
 
-    /// Whether the closure has returned its value.
     pub(crate) fn returned(&self) -> bool {
         self.returned.load(Ordering::SeqCst)
     }
 }
 
-/// A closure that signals its start, blocks until released and then runs
-/// `finish`; the gate observes a return only after `finish` returns.
 pub(crate) fn gated<T>(
     finish: impl FnOnce() -> T + Send + 'static,
 ) -> (Gate, impl FnOnce() -> T + Send + 'static) {
@@ -72,7 +58,6 @@ pub(crate) fn gated<T>(
     let finished = returned.clone();
     let work = move || {
         let _ = started_tx.send(());
-        // A dropped gate also ends this wait.
         let _ = release_rx.recv();
         let value = finish();
         finished.store(true, Ordering::SeqCst);
@@ -86,12 +71,10 @@ pub(crate) fn gated<T>(
     (gate, work)
 }
 
-/// A gated closure that returns `value` once released.
 pub(crate) fn parked<T: Send + 'static>(value: T) -> (Gate, impl FnOnce() -> T + Send + 'static) {
     gated(move || value)
 }
 
-/// Proves that closures built from it were destroyed without being called.
 #[derive(Default)]
 pub(crate) struct Unrun {
     called: Arc<AtomicBool>,
@@ -129,7 +112,6 @@ impl Write for Buffer {
     }
 }
 
-/// An INFO fmt subscriber that also logs span closes, captured in memory.
 pub(crate) struct Logs {
     pub(crate) dispatch: tracing::Dispatch,
     output: Arc<Mutex<Vec<u8>>>,
@@ -155,7 +137,6 @@ impl Logs {
         String::from_utf8(self.output.lock().unwrap().clone()).unwrap()
     }
 
-    /// Close lines of the span `name` itself, not of its children.
     pub(crate) fn closes_of(&self, name: &str) -> usize {
         let own = format!("{name}: ");
         self.text()

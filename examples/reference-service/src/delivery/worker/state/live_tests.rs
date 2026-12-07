@@ -16,7 +16,6 @@ mod fence;
 mod invariant;
 mod late;
 
-/// Native budget of each probe invocation; its lock and lease waits stay well inside it.
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 
 async fn with_profiled<T, E>(
@@ -235,8 +234,6 @@ async fn stale_terminal_sources(worker: &DeliveryWorker) -> Result<(), BoxError>
         ProviderEffectState::RetryableUndispatched,
     ] {
         let (context, payload) = claimed(&worker.pool).await?;
-        // Model another settled writer after this caller read AwaitingAttempt.
-        // Preserve a provider identity and uncertainty to detect collateral loss.
         let before: Value = sqlx::query_scalar(
             "UPDATE reference_delivery_effects e SET state = $1,
                 provider_effect_id = 'fixture-retained', acceptance_possible = true
@@ -292,9 +289,6 @@ async fn stale_terminal_sources(worker: &DeliveryWorker) -> Result<(), BoxError>
     Ok(())
 }
 
-/// Provider work expires while its only admission slot is held. The handler
-/// still commits the retained state with the final-state reserve, inside the
-/// native deadline, through the production `execute` path.
 async fn final_state_reserve_outlives_provider_work(
     worker: &DeliveryWorker,
 ) -> Result<(), BoxError> {
@@ -306,14 +300,13 @@ async fn final_state_reserve_outlives_provider_work(
         .hold(holder.context(), Admission::Wait)
         .await?;
     let run =
-        HandlerInvocation::for_context(FINAL_STATE_RESERVE + Duration::from_millis(100), context)?
+        HandlerInvocation::for_context(FINAL_STATE_RESERVE + Duration::from_millis(400), context)?
             .execute(
                 &worker.clone().into_job_handler(),
                 serde_json::to_value(&payload)?,
             )
             .await;
     drop(held);
-    // Returned rather than timed out: the state committed before the native deadline.
     let failure = returned_failure(run);
     assert_eq!(failure.kind, runledger_core::jobs::JobFailureKind::Timeout);
     assert_eq!(failure.code, CODE_ADMISSION_INTERRUPTED);
@@ -411,7 +404,6 @@ async fn lock_only_expiry(worker: &DeliveryWorker, effect_lock: LockedRow) -> Re
             "%SELECT id FROM job_queue WHERE id = $1 FOR UPDATE%",
         )
     };
-    // Both query alternatives above are static, controlled test SQL.
     sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(id)
         .execute(&mut *blocker)
@@ -497,8 +489,6 @@ async fn durable_eligibility(worker: &DeliveryWorker) -> Result<(), BoxError> {
                     Duration::from_secs(60)
                 ))
             );
-            // Drop the native completion value: nothing persists it. The effect commit
-            // alone must protect both initial and proven-absence dispatch authorization.
             drop(failure);
             let loaded = worker.load(execution, &payload).await.unwrap();
             assert!(

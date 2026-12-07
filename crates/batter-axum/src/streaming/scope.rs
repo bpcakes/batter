@@ -1,6 +1,3 @@
-//! What an owned response body's stream receives in place of the request's
-//! context.
-
 use crate::CorrelationId;
 use batter_core::{lifecycle::ShutdownSignal, operation::OperationContext};
 use std::fmt;

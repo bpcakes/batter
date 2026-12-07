@@ -12,7 +12,6 @@ fn listener_announcement_requires_an_explicit_absolute_unix_path() {
         assert_eq!(error.field(), "BATTER_LISTENER_ANNOUNCEMENT_PATH");
         assert!(!format!("{error:?}").contains(invalid) || invalid.is_empty());
     }
-    // Validation does not open a socket or require its destination to exist.
     assert!(
         load(&[(
             "BATTER_LISTENER_ANNOUNCEMENT_PATH",
@@ -88,11 +87,11 @@ fn explicit_values_reach_all_native_worker_and_pool_fields() {
     assert_eq!(jobs.worker_id, "explicit-worker");
     assert_eq!(jobs.poll_interval, Duration::from_millis(7));
     assert_eq!(jobs.claim_batch_size, 9);
-    assert_eq!(jobs.lease_ttl_seconds, 1); // No from_env 10-second clamp.
+    assert_eq!(jobs.lease_ttl_seconds, 1);
     assert_eq!(jobs.max_global_concurrency, 5);
     assert_eq!(jobs.reaper_interval, Duration::from_secs(11));
     assert_eq!(jobs.schedule_poll_interval, Duration::from_secs(13));
-    assert_eq!(jobs.reaper_retry_delay_ms, 1); // No from_env 1000-ms clamp.
+    assert_eq!(jobs.reaper_retry_delay_ms, 1);
     jobs.validate().unwrap();
 }
 

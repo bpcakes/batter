@@ -285,14 +285,6 @@ where
     })
 }
 
-/// Register a server that `serve` builds over the forced-close gate and the
-/// completion tracker, ending its graceful wait at drain. The registered
-/// task returns after Axum's graceful return and the destruction of every
-/// accepted connection's service, response futures and response bodies,
-/// which Axum counts finished before Hyper destroys them. One still being
-/// destroyed at the abort deadline leaves the server unfinished, so it is
-/// aborted and dependent cleanup is skipped rather than run beside that
-/// destructor.
 fn register_gated<S, F>(
     mut registration: Registration<'_>,
     name: &'static str,
@@ -318,5 +310,4 @@ where
     })
 }
 
-/// The graceful-shutdown trigger handed to Axum: the process starting drain.
 type Draining = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;

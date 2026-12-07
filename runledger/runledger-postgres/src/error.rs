@@ -37,7 +37,6 @@ pub enum QueryErrorKind {
     JobWorkflowHandlerContinuationNotEnabled,
     JobWorkflowRequeueNotSupported,
     PostgresLockNotAvailable,
-    /// An owned transaction could not begin; no statement-level classification is implied.
     TransactionBeginFailed,
     WorkflowReleaseConflict,
 }
@@ -94,12 +93,6 @@ impl QueryErrorKind {
     }
 }
 
-/// Query-error fields that are safe to emit at application logging boundaries.
-///
-/// This deliberately excludes the internal message and SQLx source because
-/// either may contain payload values, idempotency keys, or database policy
-/// details. Keeping the safe projection as a distinct type makes it harder for
-/// callers to accidentally widen structured logs with raw diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SanitizedQueryErrorDiagnostics<'a> {
     code: &'a str,
@@ -216,9 +209,6 @@ impl QueryError {
         }
     }
 
-    /// Returns the typed violation of the effective durable progress values.
-    /// Runtime adapters can preserve this validation failure without parsing
-    /// diagnostic strings or mistaking it for a transient database failure.
     #[must_use]
     pub const fn progress_validation_error(&self) -> Option<JobProgressValidationError> {
         match self.classification {
@@ -344,8 +334,6 @@ impl QueryError {
         self.classification.spec().category
     }
 
-    /// Returns a stable semantic kind when this error participates in
-    /// cross-crate runtime policy.
     #[must_use]
     pub const fn kind(&self) -> Option<QueryErrorKind> {
         self.classification.kind()

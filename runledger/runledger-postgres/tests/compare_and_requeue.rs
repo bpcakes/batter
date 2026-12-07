@@ -599,10 +599,6 @@ async fn keyed_enqueue_composes_with_compare_and_requeue_without_lock_upgrade_de
         .expect("transaction B must publish its backend pid")
         .expect("transaction B backend pid sender must remain alive");
 
-    // With FOR NO KEY UPDATE, B waits during its keyed lookup. The previous
-    // FOR SHARE behavior let B reach compare-and-requeue while A retained its
-    // shared lock; A's matching mutation then formed a lock-upgrade cycle and
-    // PostgreSQL aborted one transaction with SQLSTATE 40P01.
     timeout(
         Duration::from_secs(2),
         wait_until_backend_is_blocked_by(&pool, pid_b, pid_a),

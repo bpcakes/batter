@@ -162,7 +162,6 @@ fn different_key_rewrap_changes_only_metadata_and_supports_split_storage() {
         b"payload held in object storage"
     );
 
-    // The old wrapper-only signature remains available for explicit split storage.
     let low_level_wrapper = rotating.rewrap(&context, sealed.envelope()).unwrap();
     let low_level_envelope = sealed.envelope().with_wrapped_key(low_level_wrapper);
     assert_eq!(
@@ -219,7 +218,6 @@ fn later_randomness_failures_and_changed_key_rewrap_return_only_errors() {
     let old = keyring("old", &[("old", 1)]);
     let rotating = keyring("new", &[("old", 1), ("new", 2)]);
     let context = row_context();
-    // Exhaust the deterministic source at each of seal's three requests.
     for available in [0, SECRET_KEY_BYTES, SECRET_KEY_BYTES + NONCE_BYTES] {
         let mut random = FixedRandom::new(vec![0x42; available]);
         assert_eq!(

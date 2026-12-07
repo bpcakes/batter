@@ -1,5 +1,3 @@
-//! Narrow OID-bound query and checked row decoders for [`super::PgDecisionRead`].
-
 use super::{PgDecisionBind, bind::ArgumentsState, try_get_unique};
 use sqlx::{
     Column, Decode, Postgres, Row, SqlSafeStr, SqlStr, Type,

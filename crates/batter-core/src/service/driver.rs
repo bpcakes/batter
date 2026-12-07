@@ -153,7 +153,6 @@ where
     D: Diagnostics,
 {
     let StartingService { owner, output } = launch(startup, diagnostics, None);
-    // Unit-output compatibility path has nothing to deliver to the caller.
     drop(output);
     owner
 }
@@ -197,7 +196,6 @@ where
                             } else {
                                 Some(value)
                             };
-                        // Destruction of rejected output cannot bypass process settlement.
                         let output_failure = catch_unwind(AssertUnwindSafe(|| drop(discarded)))
                             .err()
                             .map(PanicPayload::new);

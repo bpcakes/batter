@@ -31,7 +31,6 @@ pub struct PgSession<'connection> {
     connection: &'connection mut PgConnection,
 }
 
-/// Private evidence that the exact acquired connection is idle for pool return.
 pub(crate) struct PoolReturnReady(());
 
 impl<'connection> PgSession<'connection> {
@@ -48,7 +47,6 @@ impl<'connection> PgSession<'connection> {
         self.connection
     }
 
-    /// Synchronize raw SQL to an idle transaction boundary, not a full session reset.
     pub(crate) async fn prepare_pool_return(&mut self) -> Option<PoolReturnReady> {
         // BEGIN can fail for an aborted transaction. Only the final acknowledged
         // ROLLBACK authorizes pool return; failed/cancelled cleanup retires instead.

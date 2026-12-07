@@ -1,10 +1,3 @@
-//! The raw application future never belongs to an async polling frame.
-//!
-//! Like CallbackGuard, this owner catches a borrowed poll and separately takes
-//! the future before destruction. Its policy differs: supervised signals resume
-//! a normalized primary panic into their tracked task instead of reporting a
-//! best-effort callback outcome.
-
 use std::{
     any::Any,
     future::Future,
@@ -17,13 +10,10 @@ use std::{
 use super::{RuntimeShutdownSignalError, ShutdownSignalTaskState, SignalTrigger};
 use crate::shutdown::ShutdownSignal;
 
-/// Unsubmitted futures can only be transferred or destroyed, never polled.
 pub(super) struct SignalFuture<F> {
     future: Option<Pin<Box<F>>>,
 }
 
-/// Polling requires the complete stop-publication capability. Both completion
-/// and panic commit a trigger here before application destruction can run.
 pub(super) struct SupervisedSignalFuture<F, M> {
     raw: SignalFuture<F>,
     shutdown: ShutdownSignal,
@@ -136,7 +126,6 @@ impl<F, M> Drop for SupervisedSignalFuture<F, M> {
 impl<F> Drop for SignalFuture<F> {
     fn drop(&mut self) {
         if self.destroy().is_some() {
-            // An unsubmitted value has no supervisor/report recipient.
             tracing::warn!("shutdown signal destruction panicked");
         }
     }

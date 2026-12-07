@@ -502,7 +502,6 @@ pub enum Error {
     /// An owned transaction's `COMMIT` did not confirm success. The outcome is
     /// unknown rather than failed; see [`CommitUnconfirmed`] before retrying.
     CommitUnconfirmed(CommitUnconfirmed),
-    /// Failed cancellation and its separately observed rollback failure.
     RollbackFailure(Box<RollbackFailure>),
 }
 

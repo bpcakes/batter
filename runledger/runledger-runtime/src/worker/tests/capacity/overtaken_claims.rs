@@ -40,8 +40,6 @@ async fn wait_for_claim_to_block_on_queue_lock(pool: &PgPool) {
     panic!("worker claim did not block on the queue table lock");
 }
 
-// The loop checks for a stop before claiming; holding the queue table makes
-// the stop arrive while the claim itself is in flight.
 async fn stop_worker_during_claim(pool: &PgPool, runs: Arc<AtomicUsize>) -> RuntimeLoopExit {
     let mut queue_lock = pool.begin().await.expect("begin queue lock");
     sqlx::query("LOCK TABLE job_queue IN EXCLUSIVE MODE")
@@ -125,8 +123,6 @@ async fn failed_overtaken_claim_release_does_not_stop_later_releases_or_drain() 
     const JOBS: usize = 3;
     let (pool, database) = setup_ephemeral_pool("jobs_worker_stop_partial_release", 8).await;
     let job_ids = enqueue_refill_jobs(&pool, JOBS).await;
-    // Only the first release fails, whichever job it is: the failed release
-    // transaction does not roll back nextval.
     sqlx::raw_sql(
         "CREATE SEQUENCE overtaken_release_attempts;
          CREATE FUNCTION fail_first_overtaken_release() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -182,8 +178,6 @@ async fn failed_overtaken_claim_release_does_not_stop_later_releases_or_drain() 
     teardown_ephemeral_pool(pool, database).await;
 }
 
-// Real release errors against the state above: a moved lease is not left for
-// the reaper, while the injected failure still is.
 async fn assert_release_misses_are_classified_apart_from_failures(
     pool: &PgPool,
     failed: &JobQueueRecord,

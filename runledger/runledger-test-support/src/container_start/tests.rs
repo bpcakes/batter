@@ -127,8 +127,6 @@ async fn failed_start_child() {
         token: std::env::var(CHILD_TOKEN_ENV).expect("child attempt token"),
         cleanup_gate: None,
     };
-    // Docker creates the container and its image-declared anonymous volume,
-    // then rejects exec at start. No port collision or host timing is needed.
     let result = attempt
         .start(rejected_image(), should_remove_container())
         .await;

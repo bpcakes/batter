@@ -1,10 +1,3 @@
-//! Wire-protocol bounds on SQLx 0.9.1 stale-plan handling for `PgDecisionRead`.
-//!
-//! Outside an explicit transaction, SQLx 0.9.1 automatically invalidates and
-//! reprepares/resends once when the first backend message after `Bind`/`Execute`
-//! is a `Bind`-phase `0A000` (`RevalidateCachedQuery`) or `26000` error. A
-//! second consecutive `Bind` failure, or any `0A000`/`26000` raised during
-//! `Execute` after `BindComplete`, returns immediately without resending.
 use super::{
     End, Frontend, OBSERVE, OperationOwner, Peer, PgDecisionError, SQL, Script, VALIDATION,
     peer::{StaleBindFailures, StalePlan, Transcript},

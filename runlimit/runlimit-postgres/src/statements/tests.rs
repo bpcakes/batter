@@ -1,12 +1,7 @@
-//! Database-free checks of the closed statement set.
-
 use std::{collections::BTreeSet, fs, path::Path};
 
 use super::all;
 
-// A statement may include only a `.sql` file directly in `src`, so a published
-// migration, which lives in its migrator's directory, cannot become one; and
-// every such file is a statement, so none is left unchecked.
 #[test]
 fn included_statements_are_exactly_the_sql_files_in_src() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -22,7 +17,6 @@ fn included_statements_are_exactly_the_sql_files_in_src() {
         let Some(file) = statement.file() else {
             continue;
         };
-        // Relative to src/statements/<family>.rs.
         match file.strip_prefix("../") {
             Some(sql)
                 if !sql.contains('/')
@@ -46,8 +40,6 @@ fn included_statements_are_exactly_the_sql_files_in_src() {
     );
 }
 
-/// The SQL text with `--` comments removed, lowercased, since unquoted
-/// names are case-insensitive.
 fn code(sql: &str) -> String {
     sql.lines()
         .map(|line| line.split_once("--").map_or(line, |(code, _)| code))
@@ -60,9 +52,6 @@ const fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Every catalog function and non-keyword type the statements name, each
-/// as `pg_catalog.<name>`. A statement that names another one adds it here
-/// and to the hostile fixture in `tests/search_path.rs`.
 const CATALOG_NAMES: [&str; 16] = [
     "bytea",
     "cardinality",
@@ -84,7 +73,6 @@ const CATALOG_NAMES: [&str; 16] = [
 
 const QUALIFIER: &str = "pg_catalog.";
 
-/// The names the statements write as `pg_catalog.<name>`.
 fn qualified_names(statements: &[(String, String)]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for (_, sql) in statements {
@@ -97,8 +85,6 @@ fn qualified_names(statements: &[(String, String)]) -> BTreeSet<String> {
     names
 }
 
-/// Each `(statement, name)` where one of `names` is called or cast to
-/// without its qualifier, so a caller's `search_path` would resolve it.
 fn unqualified_uses(statements: &[(String, String)], names: &[&str]) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for (statement, sql) in statements {
@@ -123,13 +109,6 @@ fn unqualified_uses(statements: &[(String, String)], names: &[&str]) -> Vec<(Str
     found
 }
 
-// Every inventoried catalog name is qualified wherever a statement calls or
-// casts to it, so dropping one prefix cannot let a caller's `search_path`
-// resolve it. The inventory is independent of the statements: a name whose
-// only qualified use loses its prefix leaves the qualified set, and the
-// comparison fails. The pin is the first defence for the limiter's own
-// transactions; this keeps the second from eroding unnoticed.
-/// Every statement's name and code.
 fn statement_code() -> Vec<(String, String)> {
     all()
         .into_iter()
@@ -176,8 +155,6 @@ fn a_dropped_prefix_is_caught_even_on_a_name_used_once() {
     );
 }
 
-/// How many `extract(...)` results the statements multiply, and each one
-/// multiplied by anything but `1000::numeric`.
 fn uncast_epoch_multipliers(statements: &[(String, String)]) -> (usize, Vec<String>) {
     let mut multiplied = 0;
     let mut uncast = Vec::new();
@@ -220,11 +197,6 @@ fn uncast_epoch_multipliers(statements: &[(String, String)]) -> (usize, Vec<Stri
     (multiplied, uncast)
 }
 
-// `extract` returns numeric, and multiplying it by a bare integer literal
-// resolves `*(numeric, integer)` through `search_path`, which another schema
-// can overload with a better match than the catalog's. Each epoch multiplier
-// therefore casts its literal, `1000::numeric`, so only the catalog's
-// `*(numeric, numeric)` matches exactly.
 #[test]
 fn epoch_multipliers_keep_their_numeric_cast() {
     let (multiplied, uncast) = uncast_epoch_multipliers(&statement_code());

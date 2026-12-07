@@ -29,8 +29,6 @@ async fn terminated_earliest_fire_read_retains_read_and_rollback_errors() {
     let read = tokio::spawn(async move { earliest_active_schedule_fire_at(&read_pool).await });
     timeout(Duration::from_secs(3), async {
         loop {
-            // Identify the lock wait and terminate that same backend in one
-            // statement, before the helper's one-second statement cap expires.
             let terminated: Option<bool> = sqlx::query_scalar(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
                  WHERE pid = $1 AND wait_event_type = 'Lock'
@@ -73,7 +71,6 @@ async fn terminated_earliest_fire_read_retains_read_and_rollback_errors() {
         pair.rollback,
         sqlx::Error::Database(_) | sqlx::Error::Io(_) | sqlx::Error::Protocol(_)
     ));
-    // Recovery uses another backend, not a claim that rollback was acknowledged.
     assert_eq!(
         earliest_active_schedule_fire_at(&reader)
             .await

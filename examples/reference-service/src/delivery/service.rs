@@ -168,8 +168,6 @@ impl DeliveryService {
         let pool = self.pool.clone();
         let result = context
             .run("delivery.query", move |scope| {
-                // Erase this private phase's layout while retaining acquisition
-                // and lease destruction inside the operation boundary.
                 let work: std::pin::Pin<
                     Box<
                         dyn std::future::Future<

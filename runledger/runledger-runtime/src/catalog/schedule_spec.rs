@@ -46,12 +46,8 @@ pub struct CatalogJobScheduleSpec<'a> {
     /// when this expression is unchanged. When this expression changes, the
     /// synced `next_fire_at` value becomes the stored cursor.
     pub cron_expr: &'a str,
-    /// JSON payload template copied into scheduled jobs.
     pub payload_template: &'a Value,
-    /// Desired active state after sync. Applications can map feature flags to
-    /// this value before calling catalog schedule sync.
     pub is_active: bool,
-    /// Optional organization scope copied into jobs for a new schedule.
     pub organization_id: Option<Uuid>,
     /// Maximum deterministic jitter, in seconds, applied to future fire times.
     /// Must be between `0` and [`JOB_SCHEDULE_MAX_JITTER_SECONDS`], inclusive.
@@ -95,7 +91,6 @@ impl<'a> CatalogJobScheduleSpec<'a> {
     }
 }
 
-/// Owned schedule spec stored on [`super::JobCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StoredCatalogJobScheduleSpec {
     pub name: String,

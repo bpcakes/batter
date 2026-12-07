@@ -1,7 +1,3 @@
-//! What one evaluation of [`AttemptState`] returns. Only a transition builds
-//! these values, so the state a result stores and the metadata it reports
-//! cannot disagree and a backend checks neither against the other.
-
 use std::time::Duration;
 
 use super::{AttemptCompletion, AttemptDenial, AttemptLease, AttemptState, FailedAttempts};

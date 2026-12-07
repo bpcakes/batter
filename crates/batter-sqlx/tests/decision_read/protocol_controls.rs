@@ -1,6 +1,5 @@
 use super::*;
 
-/// Drive decoded frontend bodies through the same reply machine as the socket.
 fn send(peer: &mut Conversation, tag: u8, body: &[u8]) -> Vec<u8> {
     let wire = Wire::decode(tag, body).unwrap();
     let mut out = Vec::new();
@@ -345,7 +344,6 @@ async fn jsonb_stale_plan_execute_errors_dispatch_once_and_retire() {
         (StalePlan::ChangedResultType, "0A000"),
         (StalePlan::MissingStatement, "26000"),
     ] {
-        // Execute-phase error after BindComplete must never resend.
         let peer = Peer::start(Script::StalePlanExecute(reason)).await;
         let database = peer.database();
         let owner = OperationOwner::new(OBSERVE).unwrap();
@@ -476,8 +474,6 @@ async fn jsonb_empty_sql_and_truncated_describe_dispatch_once_and_retire() {
         value: Some(jsonb_wire(&gate)),
     }];
 
-    // PostgreSQL 18 retains declared Parse parameter OIDs on empty SQL, so Bind
-    // succeeds and Execute returns EmptyQueryResponse -> NoCommand.
     let peer = Peer::start(Script::Empty).await;
     let database = peer.database();
     let owner = OperationOwner::new(OBSERVE).unwrap();
@@ -495,8 +491,6 @@ async fn jsonb_empty_sql_and_truncated_describe_dispatch_once_and_retire() {
     assert_exact_decision_transcript(&transcript.messages, &acquisition, "", one_arg.clone());
     database.pool().close().await;
 
-    // Fault script: Describe omits parameter OIDs, exercising apply_patches(&[])
-    // without panicking before Bind refuses with 08P01.
     let peer = Peer::start(Script::TruncatedDescribe).await;
     let database = peer.database();
     let owner = OperationOwner::new(OBSERVE).unwrap();

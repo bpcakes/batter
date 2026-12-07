@@ -1,5 +1,3 @@
-//! Per-group browser policy: mutation checks and private-response headers.
-
 use super::support::{
     ORIGIN, SECOND, assert_not_private, assert_private, body_text, browser_group, count, counted,
     exact_origin, from_origin, ready_handle, request, request_policy,
@@ -23,7 +21,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-/// A private group whose layer records that it ran inside admission.
 async fn private_app(
     handle: &ShutdownHandle,
     handled: &Arc<AtomicUsize>,
@@ -35,7 +32,6 @@ async fn private_app(
         .route("/account/view", get(|| async { "view" }))
         .route("/account/slow", get(std::future::pending::<&'static str>))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
-            // Application layers run inside admission and the mutation checks.
             assert!(request.extensions().get::<OperationContext>().is_some());
             layer_calls.fetch_add(1, Ordering::SeqCst);
             async move { next.run(request).await }
@@ -82,7 +78,6 @@ async fn cross_site_and_ambiguous_mutations_are_rejected_before_application_code
     assert_rejected(&app, request(Method::POST, "/account"), "origin_missing").await;
     let forged = from_origin(Method::POST, "/account", "https://attacker.example");
     assert_rejected(&app, forged, "origin_mismatch").await;
-    // Two Origin fields are ambiguous even when both carry the trusted origin.
     let mut duplicated = from_origin(Method::PUT, "/account", ORIGIN);
     duplicated
         .headers_mut()
@@ -150,7 +145,6 @@ async fn private_headers_cover_admission_deadline_and_method_rejections() {
     assert_eq!(timeout.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_private(timeout.headers(), "same-origin");
     assert!(body_text(timeout).await.contains("deadline_exceeded"));
-    // An unsupported method on a group route stays inside the group's layers.
     let method = app
         .clone()
         .request(from_origin(Method::POST, "/account/view", ORIGIN))
@@ -164,7 +158,6 @@ async fn private_headers_cover_admission_deadline_and_method_rejections() {
         .await;
     assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_private(draining.headers(), "same-origin");
-    // Probes and the default group sit outside the account group's headers.
     let live = app.clone().request(request(Method::GET, "/live")).await;
     assert_not_private(live.headers());
     assert_eq!(count(&handled), 0);

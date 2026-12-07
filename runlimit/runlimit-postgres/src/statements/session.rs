@@ -1,14 +1,3 @@
-//! The statements that open every limiter transaction and migration.
-//!
-//! Each runs under the caller's `search_path`, before the limiter pins its
-//! own. Each therefore names every function by its `pg_catalog` name and
-//! uses no operator: `IS NULL`, `COALESCE`, `CASE`, `AND` and `NOT` are SQL
-//! syntax, not operators that `search_path` resolves. `$4` (`$2` for the
-//! session pin) is the schema as one quoted identifier and `$3` (`$1`) the
-//! `search_path` to pin. The path is set only when every check passes: the
-//! checks are evaluated once, in a materialized CTE, so the reported result
-//! and the pin cannot disagree under a concurrent change of privileges.
-
 statements! {
     /// Sets the transaction's statement and lock timeouts, checks the
     /// limiter's schema and, when it passes, pins the transaction's

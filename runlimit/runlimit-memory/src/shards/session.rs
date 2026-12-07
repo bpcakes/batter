@@ -16,13 +16,11 @@ mod tests;
 pub(crate) use batch::BatchAlgorithm;
 use batch::{BatchEffects, LockedBatch};
 
-/// Outcome of read-only quota evaluation for one check.
 pub(crate) enum QuotaEvaluation<T> {
     Allowed(T),
     Denied(QuotaDenial),
 }
 
-/// Single-use, non-`Copy` consumption token produced only by evaluation.
 pub(crate) trait PendingToken: Sized {
     type Entry;
     fn counter_key(&self) -> CounterKey;
@@ -30,20 +28,17 @@ pub(crate) trait PendingToken: Sized {
     fn into_write(self) -> EntryWrite<Self::Entry>;
 }
 
-/// A proposed entry change. Only the terminal commit module can apply it.
 pub(crate) enum EntryWrite<E> {
     UpdateActive(E),
     Replace { entry: E, expires_at_millis: u128 },
 }
 
-/// Algorithm-specific read-only evaluation and single-use consumption.
 pub(crate) trait QuotaAlgorithm {
     type Policy: RateLimitPolicy;
     type Entry;
     type Token: PendingToken<Entry = Self::Entry>;
     type EvalError;
 
-    /// Evaluates one check without mutating shard state.
     fn evaluate(
         shard: &Shard<Self::Entry>,
         check: &Check<'_, Self::Policy>,
@@ -69,8 +64,6 @@ impl<E> From<MemoryBatchError> for BatchSessionError<E> {
     }
 }
 
-/// Runs one check through the consuming shard session and emits observations
-/// after the shard lock releases.
 pub(crate) fn execute_check<A: QuotaAlgorithm, C: Clock>(
     shards: &BoundedShards<A::Entry>,
     clock: &C,
@@ -98,8 +91,6 @@ pub(crate) fn execute_check<A: QuotaAlgorithm, C: Clock>(
     result.map(|(decision, _)| decision)
 }
 
-/// Runs one atomic batch through the consuming batch session and emits
-/// observations after every shard lock releases.
 pub(crate) fn execute_batch<A: BatchAlgorithm, C: Clock>(
     shards: &BoundedShards<A::Entry>,
     clock: &C,
@@ -152,11 +143,6 @@ fn run_single_session<A: QuotaAlgorithm, C: Clock>(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Single-shard consuming session:
-// LockedShard -> EvaluatedShard -> ShardSession -> PreflightedSingle -> commit
-// ---------------------------------------------------------------------------
-
 struct LockedShard<'a, A: QuotaAlgorithm> {
     shard_index: usize,
     guard: MutexGuard<'a, Shard<A::Entry>>,
@@ -184,8 +170,6 @@ impl<'a, A: QuotaAlgorithm> LockedShard<'a, A> {
         })
     }
 
-    /// Evaluates quota before recording observed time or pruning expired
-    /// entries, so a fallible arithmetic preflight leaves the shard untouched.
     fn evaluate(self) -> Result<EvaluatedShard<'a, A>, A::EvalError> {
         let outcome = A::evaluate(&self.guard, self.check, self.now_millis)?;
         Ok(EvaluatedShard {

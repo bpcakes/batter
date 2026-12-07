@@ -33,9 +33,6 @@ async fn combined_validation_rejects_each_setting_and_recovers_local_changes() -
             ("application_name", "changed"),
             ("timezone", "Europe/Prague"),
         ] {
-            // No profile check runs after body SQL: the drifting scope returns,
-            // and the check before COMMIT finds the drift, so COMMIT is never
-            // submitted.
             let tx = PgAtomicTransaction::begin_profiled(&fixture.pool, &profile).await?;
             let (tx, _) = tx.application(async |sql| {
                 sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
@@ -51,7 +48,6 @@ async fn combined_validation_rejects_each_setting_and_recovers_local_changes() -
                 Err::<(), _>(sqlx::Error::Protocol("retained rejection".into()))
             }).await?;
             assert!(matches!(rejection, Err(sqlx::Error::Protocol(message)) if message == "retained rejection"));
-            // Recovery restored the setting, so the check before COMMIT passes.
             let _ = tx.commit().await?;
         }
         Ok(())
@@ -82,8 +78,6 @@ async fn combined_validation_rejects_role_and_schema_privilege_drift() -> Result
             "RESET ROLE".to_owned(),
             format!("SET SESSION AUTHORIZATION {role}"),
         ] {
-            // The drifting scope returns; the next scope's check finds the
-            // drift before its work runs.
             let tx = PgAtomicTransaction::begin_profiled(&fixture.pool, &profile).await?;
             let (tx, _) = tx
                 .application(async |sql| {

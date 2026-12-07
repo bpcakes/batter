@@ -82,7 +82,6 @@ fn first_poll_context_survives_interleaving_completion_and_drop() {
                                 Poll::Ready(())
                             })
                             .await;
-                            // Only the observer's context may keep this parent alive now.
                             drop(origin);
                         }
                         let later = application_span(
@@ -162,8 +161,6 @@ fn missing_or_filtered_original_parent_cannot_be_replaced_at_drop() {
             let text = capture.text();
             let events = completions(&text);
             assert_eq!(events.len(), 1, "{text}");
-            // The event keeps its own generated correlation and gains no
-            // parent from the span current at drop or a filtered one.
             assert!(events[0].contains("request_id="), "{text}");
             for foreign in ["unrelated", "hidden"] {
                 assert!(!events[0].contains(foreign), "{text}");

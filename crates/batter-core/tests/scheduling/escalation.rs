@@ -41,7 +41,6 @@ impl Drop for Dropped {
     }
 }
 
-/// mode: 0 drain, 1 forced cooperative stop, 2 panic, 3 actual unfinished abort.
 pub async fn outcomes(
     case: Case,
     mode: usize,
@@ -105,9 +104,6 @@ pub async fn outcomes(
         );
         case.event("cooperative-task-completed");
     } else {
-        // A live worker may miss either short phase even though its task
-        // cooperates. Exact success/phase assertions use a paused clock; live
-        // termination must still retain the actual abort and skip cleanup.
         assert!(matches!(result, Err(ProcessTaskError::Terminated)));
         uncertain_exit(
             &report,
@@ -139,8 +135,6 @@ fn successful_exit(report: &ShutdownReport, forced: StopPhase) {
     if report.abort_requested.is_empty() {
         assert!(report.is_success());
     } else {
-        // An abort request can race with a task's final poll. Preserve the
-        // successful result, but never turn that request into clean shutdown.
         assert_eq!(report.abort_requested, ["affected-task"]);
         assert!(!report.is_success());
         skipped_cleanup(report);
@@ -169,7 +163,6 @@ fn uncertain_exit(report: &ShutdownReport, panicked: TaskFailure) {
         .unwrap();
     assert_eq!(error.is_panic(), panicked);
     assert_eq!(error.is_cancelled(), !panicked);
-    // A panic in the final poll can also race with an abort request.
     if !panicked || !report.abort_requested.is_empty() {
         assert_eq!(report.abort_requested, ["affected-task"]);
         assert!(report.forced_cancellation);
@@ -214,8 +207,6 @@ pub async fn coordinator_failure(case: Case) {
 
 pub async fn unjoined_finite(case: Case) {
     let mut supervisor = supervisor();
-    // The abort observation allowance is bounded, but the finite task never
-    // returns from poll. The parent process owns termination of this fixture.
     let finalized = Arc::new(AtomicBool::new(false));
     let flag = finalized.clone();
     supervisor

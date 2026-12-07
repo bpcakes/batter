@@ -10,8 +10,6 @@ use super::{
     workflow_step_effective_organization_id, workflow_step_effective_stage,
 };
 
-// Bounds serialization scratch space and work per statement independently of
-// graph size. Payload bytes remain caller-controlled, just as for single inserts.
 pub(in crate::jobs::workflows) const INSERT_CHUNK_ROWS: usize = 256;
 
 #[derive(Serialize)]

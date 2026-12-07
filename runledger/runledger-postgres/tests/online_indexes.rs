@@ -1,8 +1,3 @@
-//! Live evidence that the protected migration path builds the declared
-//! queue indexes online while recording the canonical migrations, repairs a
-//! lost or `INVALID` index, refuses a foreign one, and that the external
-//! preparation path prebuilds only what canonical SQL adopts.
-
 use std::time::Duration;
 
 use runledger_postgres::{
@@ -69,8 +64,6 @@ async fn external_preparation_prebuilds_only_adoptable_indexes_and_runner_adopts
     assert_eq!(report.deferred(), DECLARED_INDEXES, "no table exists yet");
     assert!(report.external_build_blocks().is_empty());
 
-    // The tables exist but the snapshot columns the cutover indexes reference
-    // do not: preparation defers instead of failing on the missing column.
     raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SNAPSHOT_COLUMNS).await;
     let database = profiled_database(&harness.pool).await;
     let report = prepare_online_indexes_for_external_migrator(&database)
@@ -109,8 +102,6 @@ async fn external_preparation_prebuilds_only_adoptable_indexes_and_runner_adopts
     assert_eq!(report.already_valid(), &DECLARED_INDEXES[..2]);
     database.pool().close().await;
 
-    // The canonical cutover SQL adopts the prebuilt pair; a raw migrator keeps
-    // its IF NOT EXISTS statements as no-ops.
     let before = index_catalog(&harness.pool).await;
     raw_apply_through(&harness.pool, 202605220001).await;
     let after = index_catalog(&harness.pool).await;
@@ -148,8 +139,6 @@ async fn protected_runner_repairs_missing_and_invalid_indexes_that_verification_
         .execute(&harness.pool)
         .await
         .expect("simulate an interrupted build window");
-    // Leave an INVALID index: a concurrent build cancelled while it waits for
-    // an open writer transaction keeps its catalog entry.
     let holder = hold_writer_lock(&harness.pool).await;
     let mut builder = harness.pool.acquire().await.expect("builder connection");
     sqlx::raw_sql("SET statement_timeout = '300ms'")
@@ -277,8 +266,6 @@ async fn protected_runner_refuses_a_foreign_index_under_a_declared_name() {
 
 #[tokio::test]
 async fn online_build_waits_without_stalling_writers_unlike_the_canonical_build() {
-    // Protected path: the concurrent build waits for the open writer, and a
-    // second writer still acquires its lock.
     let harness = Harness::fresh("online_idx_writers").await;
     raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
     let holder = hold_writer_lock(&harness.pool).await;
@@ -299,8 +286,6 @@ async fn online_build_waits_without_stalling_writers_unlike_the_canonical_build(
     assert_declared_indexes_valid(&harness.pool, "after online build under load").await;
     harness.teardown().await;
 
-    // Canonical path: the ordinary build queues a SHARE lock behind the open
-    // writer, and a second writer times out behind that queued request.
     let harness = Harness::fresh("online_idx_canonical_writers").await;
     raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
     let holder = hold_writer_lock(&harness.pool).await;
@@ -344,8 +329,6 @@ async fn concurrent_protected_startups_both_succeed_with_pending_online_indexes(
     let harness = Harness::fresh("online_idx_concurrent").await;
     raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
 
-    // Hold a writer lock so the first starter's build waits; the second
-    // starter then provably waits for the lock while that build is running.
     let holder = hold_writer_lock(&harness.pool).await;
     let first_pool = harness.pool.clone();
     let first = tokio::spawn(async move { migrate_profiled(&first_pool).await });
@@ -370,8 +353,6 @@ async fn concurrent_protected_startups_both_succeed_with_pending_online_indexes(
     .await;
     let second_pool = harness.pool.clone();
     let second = tokio::spawn(async move { migrate_profiled(&second_pool).await });
-    // Match the starter's exact poll statement: this probe's own text never
-    // equals it, so an idle pooled connection cannot satisfy the wait.
     wait_for("the second starter to poll for the lock", || async {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (
@@ -428,7 +409,6 @@ async fn runledger_lock_wait_excludes_sqlx_holders_without_queueing_a_blocking_l
     let harness = Harness::fresh("online_idx_lock_key").await;
     raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_CUTOVER).await;
 
-    // Hold the migration lock exactly as SQLx's own migrator does.
     let mut holder = sqlx::PgConnection::connect(harness.database.url())
         .await
         .expect("holder connection");
@@ -437,8 +417,6 @@ async fn runledger_lock_wait_excludes_sqlx_holders_without_queueing_a_blocking_l
     let database = profiled_database(&harness.pool).await;
     let mut preparation =
         tokio::spawn(async move { prepare_online_indexes_for_external_migrator(&database).await });
-    // Every catalog probe below is scoped to this test's database: sibling
-    // tests run concurrently in their own ephemeral databases on this server.
     let elapsed = tokio::time::timeout(Duration::from_millis(1500), &mut preparation).await;
     assert!(
         elapsed.is_err(),
@@ -491,7 +469,6 @@ async fn online_build_outlasts_the_profile_timeouts_while_it_waits_for_writers()
         build_waits_for_writers(&harness.pool)
     })
     .await;
-    // Outlast both the 250 ms lock timeout and the 2 s statement timeout.
     tokio::time::sleep(Duration::from_millis(3000)).await;
     assert!(
         !runner.is_finished(),
@@ -635,8 +612,6 @@ async fn verification_reports_a_missing_index_as_in_progress_under_a_held_migrat
 async fn protected_runner_refuses_a_table_under_a_declared_index_name() {
     let harness = Harness::fresh("online_idx_foreign_table").await;
     raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
-    // A relation that is not an index at all: an inner join on pg_index would
-    // read the name as free and record the migration before the build failed.
     sqlx::raw_sql("CREATE TABLE idx_job_queue_created_id (id bigint)")
         .execute(&harness.pool)
         .await
@@ -691,8 +666,6 @@ async fn protected_runner_refuses_an_invalid_same_named_index_with_a_different_d
         .execute(&harness.pool)
         .await
         .expect("drop the declared index");
-    // Leave an INVALID index of a different definition under the declared
-    // name: a concurrent build cancelled while it waits for an open writer.
     let holder = hold_writer_lock(&harness.pool).await;
     let mut builder = harness.pool.acquire().await.expect("builder connection");
     sqlx::raw_sql("SET statement_timeout = '300ms'")

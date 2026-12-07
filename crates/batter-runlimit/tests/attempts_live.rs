@@ -280,7 +280,6 @@ async fn final_replay_rejection_after_password_verification_counts_as_failure() 
             |_| async { Ok::<_, Infallible>(true) },
             async |sql, verified_password| {
                 assert!(verified_password);
-                // The application's replay/account-state decision belongs inside this transaction.
                 sqlx::query("INSERT INTO batter_attempt_events VALUES ($1,'replay-rejected')")
                     .bind(&f.subject)
                     .execute(sql.executor())

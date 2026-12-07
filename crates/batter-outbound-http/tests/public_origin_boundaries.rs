@@ -17,8 +17,6 @@ fn assert_policy(address: IpAddr, expected: Result<(), OriginError>) {
 
 #[test]
 fn ipv4_excluded_ranges_have_exact_edges() {
-    // Independent endpoints from the IANA ranges, including the combined
-    // multicast/reserved tail. Each existing neighbor is ordinary public IPv4.
     for (first, last) in [
         ("0.0.0.0", "0.255.255.255"),
         ("10.0.0.0", "10.255.255.255"),

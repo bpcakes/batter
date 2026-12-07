@@ -18,7 +18,6 @@ fn assert_classified(log: &LogBuffer, message: &str) {
     assert!(text.contains("is_cancelled=false"), "{text}");
 }
 
-/// A task set holding one task that has already panicked with the sentinel.
 async fn panicked_task_set(payload: SentinelPayload) -> TaskSet<()> {
     let mut tasks = TaskSet::new();
     let task = tasks.spawn(async move { payload.raise() });
@@ -51,7 +50,6 @@ async fn running_notification_join_logs_omit_the_payload() {
         log_running_notification_join_error(&job(), Arc::new(panicked_join_error(payload).await));
         assert_classified(&log, helpers[0].1);
 
-        // Each helper is safe even when handed a join error it does not expect.
         for (helper, message) in helpers {
             let error = panicked_join_error(payload).await;
             let log = LogBuffer::default();
