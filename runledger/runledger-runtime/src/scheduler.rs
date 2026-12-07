@@ -97,7 +97,6 @@ pub(crate) async fn run_scheduler_loop_initialized(
     }
 }
 
-/// Runs one pass to completion and chooses when the next one starts.
 async fn materialize_pass(
     pool: &runledger_postgres::DbPool,
     config: &JobsConfig,
@@ -121,8 +120,6 @@ fn scheduler_shutdown_complete() -> RuntimeLoopExit {
     RuntimeLoopExit::Shutdown
 }
 
-/// Commits one pass and returns how many schedules it claimed, including
-/// claimed schedules whose failed materialization was deferred.
 #[allow(
     clippy::result_large_err,
     reason = "preserve concrete native scheduler errors without changing the imported runtime contract"
@@ -149,14 +146,12 @@ async fn materialize_due_schedules(
                 error,
             ),
         })?;
-    // Coalescing drops occurrences only once its cursor advance is durable.
     for coalesced in &pass.coalesced {
         coalesced.warn();
     }
     Ok(pass.claimed)
 }
 
-/// Schedules claimed by one pass, and those whose cursor was coalesced.
 #[derive(Debug)]
 struct MaterializationPass {
     claimed: usize,
@@ -281,10 +276,6 @@ async fn materialize_claimed_schedules_tx(
                     return Err(error);
                 }
 
-                // Push failed schedules out of the immediate due window to avoid
-                // repeatedly selecting the same failing rows and starving valid
-                // schedules. This also keeps a full batch of failures from making
-                // the loop re-poll the same rows.
                 let retry_at = failed_schedule_retry_at(now);
                 defer_failed_schedule_tx(tx, schedule.id, retry_at).await?;
                 continue;
@@ -387,9 +378,6 @@ async fn materialize_schedule_tx(
             source,
         })?;
     if !marked {
-        // The enqueue above is still inside the caller's schedule savepoint.
-        // Returning an error lets the caller roll it back instead of producing
-        // work for a schedule row that is no longer present.
         return Err(SchedulerError::ClaimedScheduleMissing {
             schedule_id: schedule.id,
             operation: "marking schedule as fired",
@@ -407,12 +395,9 @@ async fn materialize_schedule_tx(
     })
 }
 
-/// Cursor after one materialized fire.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NextFire {
-    /// The first fire after `scheduled_for` is still in the future.
     OnSchedule(DateTime<Utc>),
-    /// That fire was already due, so the cursor skipped to the first future fire.
     Coalesced(DateTime<Utc>),
 }
 
@@ -424,8 +409,6 @@ impl NextFire {
     }
 }
 
-/// Materializes at most one missed fire for a stale schedule, then coalesces the
-/// cursor to the first future fire so an outage cannot create unbounded replay.
 fn next_fire_after_materialization(
     schedule: &Schedule,
     scheduled_for: DateTime<Utc>,
@@ -496,7 +479,6 @@ fn merge_schedule_metadata(
     }
 }
 
-/// Scheduling semantics are UTC-only across the jobs framework.
 #[cfg(test)]
 fn compute_next_fire_at_utc(
     cron_expr: &str,

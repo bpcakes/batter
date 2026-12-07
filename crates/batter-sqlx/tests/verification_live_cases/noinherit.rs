@@ -12,9 +12,6 @@ use batter_sqlx::verification::{
 };
 
 pub(super) async fn check(fixture: &mut AuthorityFixture, names: &Names) -> Result {
-    // A NOINHERIT login still receives an explicitly INHERIT edge
-    // on PostgreSQL 18. The nested predefined role is therefore
-    // effective even though SET ROLE is deliberately unavailable.
     let login_noinherit = fixture
         .login_with_options(&names.login_noinherit, [("ignore_system_indexes", "off")])
         .await?;

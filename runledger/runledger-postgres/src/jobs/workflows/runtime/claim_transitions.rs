@@ -136,9 +136,6 @@ pub(crate) async fn mark_workflow_step_enqueued_for_handler_continuation_tx(
         Error::from_query_sqlx_with_context("lock workflow step for handler continuation", error)
     })?
     else {
-        // Direct jobs have no workflow step and retain ordinary continuation
-        // behavior. workflow_steps.job_id is the authoritative ownership
-        // lookup for both the expand window and the contracted schema.
         return Ok(());
     };
 

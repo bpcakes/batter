@@ -1851,10 +1851,6 @@ async fn promotion_transaction_timeout_terminates_and_rolls_back_the_session() {
     .await
     .expect("record intent before transaction-timeout regression");
 
-    // A transaction_timeout configured before BEGIN is already armed when the
-    // promotion helper applies its stricter local cap. This reproduces the
-    // PostgreSQL assignment-hook behavior that a current_setting-only assertion
-    // cannot detect.
     sqlx::query("SET SESSION transaction_timeout = '1min'")
         .execute(&pool)
         .await
@@ -1997,9 +1993,6 @@ async fn promotion_row_lock_wait_is_bounded_while_holding_retention_fence() {
     .await
     .expect("promotion should wait on the existing job row");
 
-    // Give retention a later five-second deadline than the already-waiting
-    // promoter. The promoter must time out its row lock and release the shared
-    // advisory fence before retention's exclusive fence wait expires.
     sleep(Duration::from_millis(250)).await;
     let mut retention_tx = pool.begin().await.expect("begin waiting retention");
     let started = Instant::now();
@@ -3070,7 +3063,6 @@ async fn seed_metric_populations(
         )
         .await;
         for status in ["CONFLICTED", "PROMOTED"] {
-            // Ancient terminal creation/attempt counts must not pollute pending age or retries.
             seed_metric_intent(
                 pool,
                 organization_id,

@@ -1,5 +1,3 @@
-//! The read-only usage report both bounded stores return.
-
 /// Current bounded-store usage.
 ///
 /// With the `serde` feature, this serializes as an object containing `entries`,

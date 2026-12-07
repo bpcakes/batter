@@ -25,8 +25,6 @@ fn panic_before_the_next_poll_cannot_reset_an_on_time_observation_window() {
 #[test]
 fn delayed_startup_keeps_its_full_observation_even_when_polled_late() {
     let started = Instant::now();
-    // Exercise the real policy with exact instants, including its boundary.
-    // No OS sleep or runtime startup must fit inside a one-second test window.
     for elapsed in [
         Duration::from_secs(4),
         STARTUP_LIMIT - Duration::from_nanos(1),

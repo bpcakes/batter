@@ -89,7 +89,6 @@ async fn all_startup_orders_require_the_driver_approval_and_acknowledgement() {
 #[tokio::test]
 async fn transition_table_keeps_drain_and_stop_irreversible() {
     use Readiness::{Draining, Ready, Starting, Stopped};
-    // Columns: driver start, application approval, drain, force, completion.
     let table = [
         (Starting, [Starting, Starting, Draining, Draining, Stopped]),
         (Ready, [Ready, Ready, Draining, Draining, Stopped]),
@@ -174,7 +173,6 @@ async fn readiness_reads_remain_available_while_admission_is_held() {
     let (send, receive) = std::sync::mpsc::channel();
     let reader = thread::spawn(move || send.send(reading.readiness()).unwrap());
     let observed = receive.recv_timeout(std::time::Duration::from_secs(2));
-    // Release the guard and join even when a regression blocks the reader.
     drop(admission);
     reader.join().unwrap();
     assert_eq!(observed.unwrap(), Readiness::Ready);
@@ -183,7 +181,6 @@ async fn readiness_reads_remain_available_while_admission_is_held() {
 #[tokio::test]
 async fn admission_table_preserves_closure_and_the_active_descendant_exception() {
     use ProcessAdmissionError::{Closed, NotReady, NotRunning};
-    // State transitions, then expected root and active-descendant rejections.
     let cases: [(fn(&Shared), _, _); 7] = [
         (|_| {}, Some(NotRunning), Some(NotRunning)),
         (|state| drop(state.start_driver()), Some(NotReady), None),
@@ -305,7 +302,6 @@ async fn cancellation_and_readiness_wakers_run_outside_the_transition_lock() {
     assert!(drain.as_mut().poll(&mut contexts[1]).is_pending());
     assert!(cancel.as_mut().poll(&mut contexts[2]).is_pending());
     state.force_cancel();
-    // Every waiter must be notified; redundant wakes are permitted.
     for (index, probe) in probes.iter().enumerate() {
         assert!(probe.wakes.load(Ordering::SeqCst) > 0, "waiter {index}");
     }
@@ -318,7 +314,6 @@ async fn cancellation_and_readiness_wakers_run_outside_the_transition_lock() {
 async fn periodic_admission_separates_support_from_pending_initialization() {
     let graceful = std::time::Duration::from_secs(5);
     let state = ready();
-    // Before drain, both classes are admitted and carry no forced clock.
     for support in [false, true] {
         assert_eq!(
             state.admit_periodic(
@@ -334,8 +329,6 @@ async fn periodic_admission_separates_support_from_pending_initialization() {
     }
     state.request();
     let started = state.stop_started().expect("drain records its clock");
-    // Ordinary admission closes on drain; initialized support continues and is
-    // capped by the already recorded forced-cancellation instant.
     assert_eq!(
         state.admit_periodic(PeriodicRole::Ordinary, graceful),
         PeriodicAdmission::Stopped,
@@ -346,7 +339,6 @@ async fn periodic_admission_separates_support_from_pending_initialization() {
             forced_at: Some(started + graceful)
         },
     );
-    // Forced cancellation closes both.
     state.force_cancel();
     for support in [false, true] {
         assert_eq!(
@@ -757,8 +749,6 @@ async fn abort_deadline_changed_resolves_only_when_the_deadline_moves_earlier_on
     );
 }
 
-/// Forced cancellation records when it began before its token fires, and a
-/// later request keeps the first instant.
 #[tokio::test(start_paused = true)]
 async fn forced_cancellation_records_its_first_instant() {
     let state = ready();

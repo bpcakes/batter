@@ -1,20 +1,8 @@
-//! An answered decision under Tokio's cooperative budget: the deferral only
-//! reads whether budget is left, so a decision that needs the last unit
-//! still gets it.
-
 use super::*;
 use tokio::task::coop::{consume_budget, has_budget_remaining};
 
-/// Tokio 1.54.1 gives every task poll 128 units of budget (task/coop/mod.rs,
-/// `Budget::initial`).
 const TASK_BUDGET: usize = 128;
 
-/// Other work leaves the exchange one unit of budget on every poll, and the
-/// decision is a Tokio oneshot that already holds Allow. The deferral only
-/// reads whether budget is left and spends none, so the oneshot, which checks
-/// the budget before its value, gets that unit and the request is handed off
-/// before the clock moves. A check that spent the unit itself would starve
-/// the decision until the deadline.
 #[tokio::test(start_paused = true)]
 async fn a_decision_already_answered_is_handed_off_with_one_unit_of_budget() {
     let cancel = AtomicBool::new(false);
@@ -38,7 +26,6 @@ async fn a_decision_already_answered_is_handed_off_with_one_unit_of_budget() {
         );
         tokio::pin!(exchange);
         for _ in 0..4 {
-            // A fresh task budget, of which other work spends all but a unit.
             tokio::task::yield_now().await;
             for _ in 1..TASK_BUDGET {
                 consume_budget().await;
@@ -55,11 +42,6 @@ async fn a_decision_already_answered_is_handed_off_with_one_unit_of_budget() {
     );
 }
 
-/// A poll that comes with no budget left defers the decision without
-/// stranding the exchange: the task is woken for another poll, although the
-/// idle connection is quiet, the decision is not polled and the timer is far
-/// away. The idle read and the deferral's `poll_proceed` both register that
-/// wake when the budget is spent.
 #[tokio::test(start_paused = true)]
 async fn a_poll_without_budget_defers_and_arranges_the_next_poll() {
     let cancel = AtomicBool::new(false);
@@ -89,7 +71,6 @@ async fn a_poll_without_budget_defers_and_arranges_the_next_poll() {
         before,
         "handed off without budget"
     );
-    // The scheduler wakes deferred wakers when this task yields.
     tokio::task::yield_now().await;
     assert!(
         wakes.0.load(Ordering::SeqCst) > 0,

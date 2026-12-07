@@ -1,14 +1,3 @@
-//! Connection I/O that fails once cooperative cancellation has had its share
-//! of the supervisor's cancel allowance.
-//!
-//! Axum's graceful serving future waits for every connection task, and nothing
-//! in Hyper ends a connection whose peer stopped reading or whose body stays
-//! pending. Without this gate such a connection outlives the cancel allowance,
-//! the supervisor aborts the server wrapper, and an abort skips dependent
-//! cleanup. Failing the connection's own reads and writes instead lets Hyper
-//! end it, so the wrapper returns after Axum observed every connection task
-//! finish.
-
 use crate::lock;
 use atomic_waker::AtomicWaker;
 use axum::serve::Listener;
@@ -30,7 +19,6 @@ use tokio::{
     time::Instant,
 };
 
-/// The one closing decision shared by a server's accepted connections.
 #[derive(Default)]
 pub(super) struct Gate {
     closed: AtomicBool,
@@ -43,12 +31,6 @@ struct Connections {
     pollers: HashMap<u64, Arc<Pollers>>,
 }
 
-/// The tasks that last polled one connection, by direction. An upgraded
-/// connection may be split, so its halves can be polled by different tasks.
-/// Recording one takes no lock: registering and waking an [`AtomicWaker`] are
-/// read-modify-writes of one atomic, so either the close's wake sees the
-/// registration or the registering poll's later read of the flag sees the
-/// close.
 #[derive(Default)]
 struct Pollers {
     read: AtomicWaker,
@@ -60,7 +42,6 @@ impl Gate {
         Arc::new(Self::default())
     }
 
-    /// Wrap a listener so every connection it accepts observes this gate.
     pub(super) fn listener<L: Listener>(self: &Arc<Self>, inner: L) -> ForcedCloseListener<L> {
         ForcedCloseListener {
             inner,
@@ -72,11 +53,8 @@ impl Gate {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Fail all later I/O and wake every task that polled earlier I/O.
-    ///
-    /// The flag is published before the wakers are taken, and every poll
-    /// rereads it after storing its waker, so each poll either fails or is
-    /// woken by this close.
+    // Publish closed before taking wakers; every poll rereads after storing its
+    // waker so no poll can miss a close.
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let pollers: Vec<_> = lock(&self.connections).pollers.values().cloned().collect();
@@ -87,15 +65,8 @@ impl Gate {
         }
     }
 
-    /// Record the task polling one direction, then report whether the gate
-    /// has closed.
-    ///
-    /// Every poll records its task, not only one the transport leaves
-    /// pending. Hyper can wait on a response body alone without polling the
-    /// transport again: after a ready read left bytes of a following request
-    /// in its buffer, or after it closed the read side. That task's last I/O
-    /// poll was ready, and the close must still wake it so its next pass,
-    /// which flushes, fails.
+    // Record the waker on every poll, even ready ones: Hyper may later block on
+    // a response body without re-polling I/O, and forced close must still wake it.
     fn enter(&self, slot: &AtomicWaker, cx: &Context<'_>) -> bool {
         if self.is_closed() {
             drop(slot.take());
@@ -117,10 +88,6 @@ fn closed() -> io::Error {
     )
 }
 
-/// The process stop clock the gate follows: forced cancellation and the
-/// supervisor's abort deadline, which only ever moves earlier. Production
-/// passes the component's [`ShutdownSignal`]; a unit test drives the same
-/// computation on a paused clock.
 pub(super) trait StopClock {
     type Deadline: Send;
 
@@ -163,25 +130,6 @@ impl StopClock for ShutdownSignal {
     }
 }
 
-/// Serve until the native future returns, closing connection I/O part-way
-/// through the cancel allowance.
-///
-/// Forced cancellation also cancels every admitted request context, so
-/// handlers render their own interruption responses first. The gate closes
-/// halfway between that instant, as the stop clock recorded it rather than
-/// when this task observed it, and the supervisor's abort deadline, which
-/// leaves the first half for those responses to be written and the second for
-/// Axum to observe the closed connections finish. A component that reveals an
-/// earlier stop time moves the abort deadline earlier, and the midpoint is
-/// then recomputed from the same cancellation instant, closing at once if it
-/// has passed while the abort deadline has not. Whenever the abort deadline
-/// itself has passed, when cancellation is observed, as with a zero cancel
-/// allowance, or after it moved earlier, the gate never closes and the wrapper
-/// is aborted as before: closing then would only race that abort, on any
-/// runtime flavour, and fail the interruption responses that detached
-/// connections still write. A clock that reports no abort deadline, which the
-/// supervisor's registration never does, leaves no known interval either, so
-/// the gate stays open too.
 pub(super) async fn serve<F, C>(serving: F, signal: C, gate: Arc<Gate>) -> io::Result<()>
 where
     F: Future<Output = io::Result<()>>,
@@ -190,8 +138,6 @@ where
     let mut serving = pin!(serving);
     let closing = async {
         signal.cancelled().await;
-        // A busy runtime can poll this task late; the halves are measured
-        // from when cancellation began.
         let cancelled = signal.cancelled_at().unwrap_or_else(Instant::now);
         while let Some(abort) = signal.abort_deadline() {
             let Some(abort_at) = C::deadline_instant(&abort) else {
@@ -324,8 +270,6 @@ pub struct ForcedCloseIo<I> {
     entry: Entry,
 }
 
-/// One connection's place in its gate's registry, removed when the connection
-/// is destroyed or its I/O is recovered.
 struct Entry {
     gate: Arc<Gate>,
     id: u64,
@@ -333,12 +277,10 @@ struct Entry {
 }
 
 impl Entry {
-    /// Record the task polling for reads, then report whether the gate closed.
     fn reading(&self, cx: &Context<'_>) -> bool {
         self.gate.enter(&self.pollers.read, cx)
     }
 
-    /// Record the task polling for writes, then report whether the gate closed.
     fn writing(&self, cx: &Context<'_>) -> bool {
         self.gate.enter(&self.pollers.write, cx)
     }

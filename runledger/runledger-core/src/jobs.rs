@@ -19,13 +19,11 @@ mod submission;
 mod typed_handler;
 mod workflow_enqueue;
 
-/// Adapter hooks for callbacks supervised inside a native job invocation.
-pub mod low_level {
-    pub use super::execution::{JobCallbackInterruption, record_callback_interruption};
-}
-
 pub use dead_letter::{JobDeadLetterInfo, JobDeadLetterOrigin, JobDeadLetterReason};
-pub use execution::{JobExecution, JobExecutionError, JobExecutionServices, JobExecutionUpdate};
+pub use execution::{
+    JobCallbackInterruption, JobExecution, JobExecutionError, JobExecutionServices,
+    JobExecutionUpdate,
+};
 pub use handler::{ExecutionHandlerAdapter, JobExecutionHandler, JobHandler, JobHandlerRegistry};
 pub use identifiers::{
     IdentifierValidationError, JobType, JobTypeName, StepKey, StepKeyName, WorkflowType,

@@ -9,7 +9,6 @@ use crate::dead_letter_hook::{
 };
 use crate::registry::JobRegistry;
 
-/// Dead-letter metadata for a terminal failure the executing worker observed.
 pub(super) fn worker_dead_letter_info(
     failure: &JobFailure,
     reason: JobDeadLetterReason,

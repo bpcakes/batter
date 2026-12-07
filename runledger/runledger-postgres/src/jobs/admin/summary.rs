@@ -23,9 +23,6 @@ struct SummaryRow {
     updated_at: DateTime<Utc>,
 }
 
-/// Reads a compact page in descending `(created_at, id)` order within an
-/// application-authorized scope. Empty pages end the scan; use the last row's
-/// [`JobSummary::cursor`] to continue. No count query or JSON fields are read.
 #[expect(
     clippy::cognitive_complexity,
     reason = "SQLx expands six statically checked scope/cursor query branches"

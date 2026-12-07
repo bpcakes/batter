@@ -109,7 +109,6 @@ impl Drop for DropMarker {
     fn drop(&mut self) {
         tracing::info!(marker = self.name, "owned capture dropped");
         if let Some(dropped) = self.dropped.take() {
-            // A cancelled observer does not change the captured resource's Drop.
             let _ = dropped.send(());
         }
     }
@@ -135,8 +134,6 @@ fn assert_cancelled(error: &BoxError) {
 #[tokio::test(flavor = "current_thread")]
 async fn critical_abort_drops_captures_under_driver_subscriber_and_retains_cancelled_join() {
     let ambient = Logs::new();
-    // Current-thread execution deliberately drops aborted futures outside their
-    // scoped poll dispatch, while a different registry is active on this thread.
     let _ambient = tracing::dispatcher::set_default(&ambient.dispatch);
     let driver = Logs::new();
     let mut supervisor = Supervisor::new(shutdown_budget());

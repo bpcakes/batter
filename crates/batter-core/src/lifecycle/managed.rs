@@ -1,5 +1,3 @@
-//! Adapter-owned native runtimes with settlement retained outside their waiter.
-
 mod drive;
 #[cfg(test)]
 mod freeze_tests;
@@ -267,7 +265,6 @@ impl Registration {
             factory,
         } = self;
         let registration = PreparedRegistration { context, factory };
-        // Completion observation exists only once the supervisor driver starts.
         let (publication, completion) = tokio::sync::watch::channel(ManagedOutcome::default());
         let observer = ManagedObserver {
             completion,

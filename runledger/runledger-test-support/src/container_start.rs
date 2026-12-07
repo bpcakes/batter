@@ -50,12 +50,9 @@ impl StartAttempt {
     }
 
     async fn start(self, image: PostgresImage, remove: bool) -> Result<DockerContainer, String> {
-        // Get the configured API client before any request can create a container.
         let docker = docker_client_instance()
             .await
             .map_err(|error| error.to_string())?;
-        // Docker allocates the published port; no host socket is released ahead
-        // of its create/pull/start sequence. Allocation can still fail at Docker.
         let result = self.create_and_start(&docker, image).await;
         match result {
             Ok(id) => {

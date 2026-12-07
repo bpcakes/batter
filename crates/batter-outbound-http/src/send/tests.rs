@@ -1,6 +1,3 @@
-//! One setup poll may consume time before returning Ready; a select timer
-//! cannot see that passage of time until the poll returns to its owner.
-
 use super::*;
 use tokio::io::AsyncReadExt;
 
@@ -22,9 +19,6 @@ async fn a_setup_poll_returning_after_its_connect_timeout_never_hands_off_http()
         let advance = tokio::time::advance(elapsed);
         tokio::pin!(advance);
         let setup = poll_fn(|cx| {
-            // advance changes the paused clock before yielding. Polling it
-            // here models synchronous setup work inside this one setup poll;
-            // the enclosing biased select has already polled its timers.
             let _ = advance.as_mut().poll(cx);
             Poll::Ready(Ok(connected.take().expect("setup polled only until Ready")))
         });

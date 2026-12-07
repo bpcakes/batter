@@ -1,4 +1,3 @@
-//! Protected work/finalization sequencing inside a native handler invocation.
 mod late;
 use crate::{JobPhasesRejection, job_phases};
 use batter_core::{
@@ -6,16 +5,15 @@ use batter_core::{
     command::CommandCause,
     operation::{
         Interruption, OperationContext, OperationPhases, PhaseOutcome, PhasedFailure,
-        low_level::{ScopedPhases, drive_phases},
+        low_level::{ScopedPhaseResult, ScopedPhases, drive_phases},
     },
 };
 pub use late::{LateJobFinalization, LateJobSettlement};
 use late::{RecoveredCompletion, late_value};
 use runledger_core::{
     jobs::{
-        JobCompletion, JobContext, JobDeadLetterInfo, JobExecution, JobFailure, JobHandler,
-        JobType,
-        low_level::{JobCallbackInterruption, record_callback_interruption},
+        JobCallbackInterruption, JobCompletion, JobContext, JobDeadLetterInfo, JobExecution,
+        JobFailure, JobHandler, JobType,
     },
     prelude::async_trait,
 };
@@ -66,7 +64,7 @@ impl<T, E> JobFinalization<'_, T, E> {
 pub enum PhasedJobFailure<T, E> {
     /// No phase ran because the invocation could not supply valid phases.
     Rejected(JobPhasesRejection),
-    /// A phase or its observer failed. Both phase outcomes and observer panics remain available.
+    /// At least one phase failed; both outcomes remain available.
     Phases(PhasedFailure<T, E, JobCompletion, E>),
 }
 impl<T, E> fmt::Debug for PhasedJobFailure<T, E> {
@@ -143,8 +141,6 @@ pub trait PhasedJobHandler: Send + Sync {
 
 /// A native handler whose work/finalization sequence is owned by the adapter.
 /// Register this value directly with the native registry or catalog.
-/// The adapter reports a started phase's panic or deadline drop to the native
-/// worker when the phase ends, independently of application failure policy.
 ///
 /// Migration: `job_phases` was removed. Move work and finalization into
 /// `PhasedJobHandler` and register this adapter. No deprecated shim is kept
@@ -160,6 +156,26 @@ pub trait PhasedJobHandler: Send + Sync {
 /// does not promise asynchronous Drop, detached-task joins or remote rollback.
 /// It cannot run finalization after native invocation death. Custom runtimes
 /// must obey `JobHandler::execute_with_services`'s ownership contract.
+///
+/// A phase the adapter interrupts is reported to the native runtime through
+/// [`JobExecution::record_contained_interruption`] as soon as its future is
+/// destroyed, before `failed` runs: a panic while creating, polling or
+/// destroying a phase future, or a phase future destroyed while pending at its
+/// deadline or after cancellation. Each interrupted phase produces one report.
+/// If destruction also panics, the first interruption determines the report
+/// and the phase outcome retains the destruction panic. The worker records
+/// the report as a handler panic or timeout, which disqualifies dependency
+/// cleanup under conservative registration. A phase that returned, even late or with an error,
+/// reports nothing if its future was destroyed without panic. A phase that
+/// never started also reports nothing. Reporting does not alter the
+/// handler's return value, so `failed` still classifies the durable outcome
+/// when the handler returns before the native deadline and while its lease
+/// remains valid; otherwise the worker may interrupt finalization before
+/// `failed` runs or supersede its returned failure with `job.timeout_exceeded`
+/// or a lease-loss abort. The phase deadline is therefore a backstop: work that turns
+/// an expired wait into its own result needs an earlier budget, such as
+/// `scope.context().child_until(earlier)`. A wait that shares the phase deadline
+/// can lose to the adapter, which checks the deadline before polling work.
 ///
 /// ```
 /// use batter_runledger::{PhasedJob, PhasedJobHandler, PhasedJobFailure, JobWork, JobFinalization};
@@ -241,7 +257,9 @@ impl<H: PhasedJobHandler> JobHandler for PhasedJob<H> {
                 execution,
                 state: DriverState::Ready(payload),
             };
-            match drive_phases(phases, &mut driver).await {
+            let result = drive_phases(phases, &mut driver).await;
+            driver.report_last_phase(&result);
+            match result {
                 Ok((_work, completion)) => Ok(completion),
                 Err(error) => {
                     if matches!(driver.state, DriverState::SettlingLate)
@@ -265,34 +283,71 @@ struct Driver<'a, H> {
     execution: JobExecution<'a>,
     state: DriverState,
 }
-// The kernel owns entry into work and one finalizer (work preflight may refuse).
-// Keeping these states together excludes payload/settlement flag combinations.
+
 enum DriverState {
+    // Work's callback was never created.
     Ready(Value),
+    // Work's callback was created; its outcome is unreported.
     Working,
+    // Work is accounted for; the ordinary finalizer was entered.
     Finalizing,
+    // Work is accounted for; late settlement was proposed.
     SettlingLate,
 }
 
-// Only called for an entered callback. A returned value or domain error can
-// miss its deadline without having been interrupted. Invocation cancellation
-// itself belongs to the native owner that ends or drops the handler.
-fn record_phase_exit<T, E>(execution: JobExecution<'_>, outcome: &PhaseOutcome<T, E>) {
-    let Err(failure) = outcome.classify() else {
-        return;
-    };
-    let cause = match failure.returned_result() {
-        _ if failure.destruction_panic().is_some() => JobCallbackInterruption::Panicked,
-        Err(CommandCause::Panicked(_)) => JobCallbackInterruption::Panicked,
-        Err(CommandCause::Interrupted(Interruption::DeadlineExceeded)) => {
-            JobCallbackInterruption::TimedOut
-        }
-        Ok(_)
-        | Err(CommandCause::Failed(_) | CommandCause::Interrupted(Interruption::Cancelled)) => {
+impl<H: PhasedJobHandler> Driver<'_, H> {
+    // The kernel has destroyed every callback it created. Only the phase this
+    // driver last entered can still be unreported.
+    fn report_last_phase(&self, result: &ScopedPhaseResult<Self>) {
+        // Both phases succeeded, so neither callback was interrupted.
+        let Err(failure) = result else {
             return;
+        };
+        let report = match failure {
+            PhasedFailure::Report(report) => report,
+            // Unreachable with the borrowing kernel; an unknown fate counts.
+            PhasedFailure::Coordinator(_) => {
+                if !matches!(self.state, DriverState::Ready(_)) {
+                    self.execution
+                        .record_contained_interruption(JobCallbackInterruption::Panicked);
+                }
+                return;
+            }
+        };
+        match self.state {
+            DriverState::Ready(_) => {}
+            DriverState::Working => report_phase(self.execution, report.work()),
+            DriverState::Finalizing | DriverState::SettlingLate => {
+                report_phase(self.execution, report.finalization());
+            }
         }
-    };
-    record_callback_interruption(execution, cause);
+    }
+}
+
+// Report a created callback the kernel interrupted rather than saw return. The
+// primary cause wins over a following destruction panic: at most one report.
+fn report_phase<T, E>(execution: JobExecution<'_>, phase: &PhaseOutcome<T, E>) {
+    if let Some(interruption) = contained_interruption(phase) {
+        execution.record_contained_interruption(interruption);
+    }
+}
+
+fn contained_interruption<T, E>(phase: &PhaseOutcome<T, E>) -> Option<JobCallbackInterruption> {
+    let failure = phase.classify().err()?;
+    match failure.returned_result() {
+        Err(CommandCause::Panicked(_)) => Some(JobCallbackInterruption::Panicked),
+        // A created callback is interrupted only by destroying it while pending.
+        Err(CommandCause::Interrupted(Interruption::DeadlineExceeded)) => {
+            Some(JobCallbackInterruption::TimedOut)
+        }
+        Err(CommandCause::Interrupted(Interruption::Cancelled)) => {
+            Some(JobCallbackInterruption::Cancelled)
+        }
+        // A returned callback, even late, is interrupted only by a Drop panic.
+        Ok(_) | Err(CommandCause::Failed(_)) => failure
+            .destruction_panic()
+            .map(|_| JobCallbackInterruption::Panicked),
+    }
 }
 
 impl<'a, H: PhasedJobHandler> ScopedPhases for Driver<'a, H> {
@@ -317,18 +372,16 @@ impl<'a, H: PhasedJobHandler> ScopedPhases for Driver<'a, H> {
             payload,
         )
     }
-    fn work_finished(&mut self, work: &PhaseOutcome<H::Output, H::Error>) {
-        if matches!(self.state, DriverState::Working) {
-            record_phase_exit(self.execution, work);
-        }
-    }
-
     fn finalize<'s>(
         &'s mut self,
         context: &'s OperationContext,
         work: &'s PhaseOutcome<H::Output, H::Error>,
     ) -> impl std::future::Future<Output = Result<JobCompletion, H::Error>> + Send + 's {
-        self.state = DriverState::Finalizing;
+        // Work's future is destroyed: report it before finalization code can
+        // run or panic, leaving Working first so such a panic is finalization's.
+        if let DriverState::Working = std::mem::replace(&mut self.state, DriverState::Finalizing) {
+            report_phase(self.execution, work);
+        }
         if let Some(value) = late_value(work)
             && let Some(future) = self
                 .handler
@@ -347,14 +400,5 @@ impl<'a, H: PhasedJobHandler> ScopedPhases for Driver<'a, H> {
             context,
             work,
         })
-    }
-
-    fn finalization_finished(&mut self, finalization: &PhaseOutcome<JobCompletion, H::Error>) {
-        if matches!(
-            self.state,
-            DriverState::Finalizing | DriverState::SettlingLate
-        ) {
-            record_phase_exit(self.execution, finalization);
-        }
     }
 }

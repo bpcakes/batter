@@ -56,8 +56,6 @@ impl Capture {
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {
-        // Keep a different, ordinary INFO registry active during task destruction.
-        // Unlike a global installation, this is isolated from other test threads.
         tracing::dispatcher::with_default(&self.dispatch, || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -93,8 +91,6 @@ fn public_dispatch_wrapper_captures_before_poll_and_preserves_aborted_span_destr
             .instrument(tracing::info_span!(parent: &parent, "adapter.child")),
         )
     });
-    // The first poll and task destruction both happen under another subscriber.
-    // Spawning also proves the public opaque future retains Send when possible.
     ambient.block_on(async {
         let task = tokio::spawn(future);
         started_rx.await.unwrap();

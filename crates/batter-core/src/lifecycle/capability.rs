@@ -264,8 +264,6 @@ impl OperationAdmission {
         self.admit(deadline)
     }
 
-    /// Admit as [`Self::admit_root`] does, with the lifecycle state that
-    /// [`super::low_level::admit_root_with_continuation`] continues under.
     pub(super) fn admit_with_state(
         &self,
         deadline: crate::operation::RootDeadline,
@@ -284,7 +282,6 @@ impl OperationAdmission {
         } else {
             Err(readiness)
         };
-        // Recorder code runs only after the admission decision is complete.
         crate::telemetry::record::root(readiness);
         admitted
     }
@@ -329,7 +326,6 @@ pub struct ShutdownSignal {
 }
 
 impl ShutdownSignal {
-    /// The one constructor: read-only observation of `shared`.
     pub(super) fn observing(shared: Arc<Shared>) -> Self {
         Self { shared }
     }
@@ -358,7 +354,6 @@ impl ShutdownSignal {
     }
 }
 
-/// Private ownership of coordinator-only transitions and clocks.
 #[derive(Clone)]
 pub(super) struct LifecycleCoordinator {
     pub(super) shared: Arc<Shared>,
@@ -392,7 +387,6 @@ impl LifecycleCoordinator {
         )
     }
 
-    /// Project the narrow capability one periodic runner needs.
     pub(super) fn periodic_admission(
         &self,
         support: PeriodicRole,
@@ -406,19 +400,10 @@ impl LifecycleCoordinator {
     }
 }
 
-/// One admitted periodic invocation, with the clock that also bounds it.
 pub(crate) struct PeriodicGrant {
-    /// The already recorded global forced-cancellation instant when this run
-    /// was admitted during drain. A later tightened stop clock still governs
-    /// the run through its cancellation lineage.
     pub(crate) forced_at: Option<Instant>,
 }
 
-/// Library-owned periodic admission and stopping observation.
-///
-/// This capability cannot approve readiness, request shutdown, close support,
-/// admit public operations or submit process work. It is created only by the
-/// coordinator, for a registered periodic component, inside the started driver.
 pub(crate) struct PeriodicAdmission {
     shared: Arc<Shared>,
     support: PeriodicRole,
@@ -426,17 +411,6 @@ pub(crate) struct PeriodicAdmission {
 }
 
 impl PeriodicAdmission {
-    /// Grant one invocation, or reject it because a stopping point has passed.
-    ///
-    /// The decision is taken under the single transition mutex and returned as
-    /// a plain value; no application factory, destructor, span, subscriber or
-    /// recorder code runs under that guard.
-    ///
-    /// A component with pending initialization is admitted as ordinary work,
-    /// whatever its stopping class: it has taken on no support obligation yet,
-    /// and pending initialization abandons on global drain. Treating it as
-    /// support would grant a run after that applicable stopping point and
-    /// leave only the cancellation preflight to stop it.
     pub(crate) fn admit(&self, phase: StartupPhase) -> Option<PeriodicGrant> {
         let role = match phase {
             StartupPhase::Initializing => PeriodicRole::Ordinary,
@@ -448,7 +422,6 @@ impl PeriodicAdmission {
         }
     }
 
-    /// Wait until this component's own stopping point.
     pub(crate) async fn stopping(&self) {
         if self.support == PeriodicRole::Support {
             self.shared.support_stopping().await;
@@ -457,12 +430,10 @@ impl PeriodicAdmission {
         }
     }
 
-    /// Wait for global drain, which also abandons pending initialization.
     pub(crate) async fn draining(&self) {
         self.shared.draining().await;
     }
 
-    /// Whether drain or stop has already been observed.
     pub(crate) fn is_draining(&self) -> bool {
         matches!(
             self.shared.readiness(),
@@ -470,7 +441,6 @@ impl PeriodicAdmission {
         )
     }
 
-    /// Derive one run's cancellation parent from process forced cancellation.
     pub(crate) fn operation_token(&self) -> CancellationToken {
         self.shared.operation_token()
     }
@@ -528,7 +498,6 @@ impl ReadinessApproval {
 pub struct ComponentExit(());
 
 impl ComponentExit {
-    /// Exit proof for library-owned managed components.
     pub(super) fn managed() -> Self {
         Self(())
     }

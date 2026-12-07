@@ -1,5 +1,3 @@
-//! What reaches the wire as the decision statement, what must answer it before
-//! a result counts, single-row cardinality checks, and first-poll budget rules.
 use super::{
     End, Frontend, Interruption, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionQuery,
     PgDecisionRead, PgDecisionStage, PgProfiledPool, PgRow, Row, SQL, Script, VALIDATION,
@@ -14,11 +12,8 @@ use std::{
     time::Duration,
 };
 
-/// Two commands in one text: only SQLx's simple query protocol would run both.
 const TWO: &str = "SELECT 1::bigint; SELECT 2::bigint";
 
-/// Single-row fetches (`fetch_one` and `fetch_optional`) drain the full
-/// response and fail closed with `MultipleRows` without invoking row decoders.
 #[tokio::test]
 async fn single_row_fetches_fail_closed_on_multiple_rows_without_running_decoders() {
     let peer = Peer::start(Script::Rows(1, 2)).await;
@@ -85,8 +80,6 @@ async fn a_two_command_text_reaches_the_server_only_as_one_prepared_statement() 
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let decide = || read(&database, owner.context());
-    // The peer answers whatever it is sent; PostgreSQL refuses such a Parse
-    // with SQLSTATE 42601 before running either command (live-tested).
     decide().execute(PgDecisionQuery::new(TWO)).await.unwrap();
     one_prepared_statement(&peer, &database, 0).await;
     let mapped = PgDecisionQuery::new(TWO).map(|row: PgRow| row.get::<i64, _>(0));
@@ -134,8 +127,6 @@ async fn one_prepared_statement(peer: &Peer, database: &PgProfiledPool, index: u
     assert_eq!(transcript.end, End::BoundaryEof);
 }
 
-/// Pool options can change after a checkout opens. The acquired connection
-/// decides whether the read can run a named statement.
 #[tokio::test]
 async fn cache_requirement_follows_the_physical_connection() {
     let peer = Peer::start(Script::Row(42)).await;
@@ -173,10 +164,6 @@ async fn cache_requirement_follows_the_physical_connection() {
     retired_after_statement(&peer, &database, 1).await;
 }
 
-/// The deadline passes by less than a timer tick while the whole result waits
-/// in the socket. Tokio rounds a timer up to its next millisecond tick, so the
-/// boundary's own timer has not fired and only the exact check before the poll
-/// sees the deadline; the read must decide on that one poll.
 #[tokio::test]
 async fn a_deadline_passed_within_a_timer_tick_wins_over_a_written_result() {
     for _ in 0..3 {
@@ -270,9 +257,6 @@ async fn a_text_without_a_command_is_no_decision() {
     assert_eq!(database.pool().size(), 0);
 }
 
-/// The child allowance starts on first poll (so waiting unpolled while the
-/// parent remains live does not burn it), fixes its deadline at that first
-/// poll, and still clamps to an already expired parent.
 #[tokio::test]
 async fn the_budget_starts_on_first_poll_and_clamps_to_the_parent() {
     let peer = Peer::start(Script::Row(42)).await;
@@ -283,14 +267,12 @@ async fn the_budget_starts_on_first_poll_and_clamps_to_the_parent() {
         PgDecisionRead::within(&database, owner.context(), Duration::from_secs(2), "start")
             .unwrap()
             .fetch_one(query());
-    // Five seconds elapse before first poll; the 2s decision allowance has not started yet.
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::time::resume();
     assert_eq!(delayed.await.unwrap(), 42);
     retired_after_statement(&peer, &database, 0).await;
     database.pool().close().await;
 
-    // If the parent itself expires while the read sits unpolled, first poll refuses immediately.
     let peer = Peer::start(Script::Row(42)).await;
     let database = peer.database();
     tokio::time::pause();
@@ -330,18 +312,15 @@ async fn waiting_for_the_pool_slot_consumes_the_statement_budget() {
     tokio::time::pause();
     let read = PgDecisionRead::within(&database, owner.context(), budget, "decision.short");
     let mut pending = pin!(read.unwrap().fetch_all(query()));
-    // Advance before first poll: deadline must anchor at first poll, not construction.
     tokio::time::advance(Duration::from_secs(5)).await;
     let deadline = tokio::time::Instant::now() + budget;
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
-    // Spend two seconds waiting for the only slot, then allow real socket I/O.
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::time::resume();
     drop(held);
     drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
     tokio::time::pause();
     tokio::time::advance(deadline - tokio::time::Instant::now()).await;
-    // A fresh statement budget would still have at least two seconds left.
     let result = futures_util::poll!(pending.as_mut());
     tokio::time::resume();
     let Poll::Ready(Err(error)) = result else {
@@ -361,7 +340,6 @@ async fn scalar_and_column_decoders_check_types_and_mapper_errors_report_stateme
     let database = peer.database();
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
 
-    // Peer describes one INT8 column named "value"; decoding as String must fail closed.
     let wrong_scalar = read(&database, owner.context())
         .fetch_one(PgDecisionQuery::scalar::<String>(SQL))
         .await

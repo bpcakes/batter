@@ -1,5 +1,3 @@
-//! Private ownership of an optional HTTP observation through one native check.
-
 use runlimit_core::{BatchDecision, ConsumptionStatus};
 
 #[cfg(feature = "axum")]
@@ -9,8 +7,6 @@ use batter_axum::quota_observation::{
 #[cfg(feature = "axum")]
 use runlimit_core::{BatchDecisionView, Denial};
 
-// Variants select whether to record, not phases. Only start can transfer the
-// writer into StartedObservation; finish consumes that writer exactly once.
 pub(crate) enum CheckObservation {
     Unrecorded,
     #[cfg(feature = "axum")]
@@ -34,8 +30,6 @@ impl CheckObservation {
 }
 
 impl StartedObservation {
-    // Publish only a native terminal result. Dropping the started owner before
-    // this point leaves the shared HTTP facts unresolved, never not-consumed.
     pub(crate) fn finish(self, result: Result<&BatchDecision, ConsumptionStatus>) {
         match (self, result) {
             (Self::Unrecorded, _) => {}

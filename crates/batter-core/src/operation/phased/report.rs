@@ -1,5 +1,4 @@
 use super::outcome::PhaseOutcome;
-use crate::PanicPayload;
 use std::{fmt, ops::Deref, sync::Arc};
 
 /// Independently retained work and finalization evidence.
@@ -7,8 +6,6 @@ use std::{fmt, ops::Deref, sync::Arc};
 pub struct PhasedReport<T, E, U, F> {
     pub(super) work: PhaseOutcome<T, E>,
     pub(super) finalization: PhaseOutcome<U, F>,
-    pub(super) work_observer_panic: Option<PanicPayload>,
-    pub(super) finalization_observer_panic: Option<PanicPayload>,
 }
 
 impl<T, E, U, F> PhasedReport<T, E, U, F> {
@@ -21,19 +18,14 @@ impl<T, E, U, F> PhasedReport<T, E, U, F> {
         &self.finalization
     }
 
-    /// Panic from the scoped adapter observing the work outcome, if any.
-    pub fn work_observer_panic(&self) -> Option<&PanicPayload> {
-        self.work_observer_panic.as_ref()
-    }
-
-    /// Panic from the scoped adapter observing the finalization outcome, if any.
-    pub fn finalization_observer_panic(&self) -> Option<&PanicPayload> {
-        self.finalization_observer_panic.as_ref()
-    }
-
     pub(super) fn into_checked(self) -> Checked<T, E, U, F> {
-        self.into_owned_checked()
-            .map(|outputs| PhasedSuccess(Arc::new(outputs)))
+        match self {
+            Self {
+                work: PhaseOutcome(Ok(work)),
+                finalization: PhaseOutcome(Ok(finalization)),
+            } => Ok(PhasedSuccess(Arc::new((work, finalization)))),
+            failed => Err(PhasedFailure::Report(FailedPhasedReport(Arc::new(failed)))),
+        }
     }
 
     pub(super) fn into_owned_checked(self) -> Result<(T, U), PhasedFailure<T, E, U, F>> {
@@ -41,8 +33,6 @@ impl<T, E, U, F> PhasedReport<T, E, U, F> {
             Self {
                 work: PhaseOutcome(Ok(work)),
                 finalization: PhaseOutcome(Ok(finalization)),
-                work_observer_panic: None,
-                finalization_observer_panic: None,
             } => Ok((work, finalization)),
             failed => Err(PhasedFailure::Report(FailedPhasedReport(Arc::new(failed)))),
         }
@@ -54,14 +44,6 @@ impl<T, E, U, F> fmt::Debug for PhasedReport<T, E, U, F> {
         f.debug_struct("PhasedReport")
             .field("work", &self.work)
             .field("finalization", &self.finalization)
-            .field(
-                "work_observer_panicked",
-                &self.work_observer_panic.is_some(),
-            )
-            .field(
-                "finalization_observer_panicked",
-                &self.finalization_observer_panic.is_some(),
-            )
             .finish()
     }
 }
@@ -107,7 +89,7 @@ impl<T, U> fmt::Debug for PhasedSuccess<T, U> {
     }
 }
 
-/// Shared proof that a phase failed or its observer panicked. Both outcomes remain inspectable.
+/// Shared proof that at least one phase failed. Both outcomes remain inspectable.
 /// Migration: `SharedPhasedReport` on the error path is now `FailedPhasedReport`;
 /// callers cannot construct it from a successful report or successful values.
 ///
@@ -140,7 +122,7 @@ impl<T, E, U, F> fmt::Debug for FailedPhasedReport<T, E, U, F> {
 /// Migration: `PhasedFailure::Report` accepts only `FailedPhasedReport`, not a
 /// general `SharedPhasedReport`. Success cannot be relabeled as failed evidence.
 pub enum PhasedFailure<T, E, U, F> {
-    /// A phase failed, was interrupted, or panicked during destruction, or a scoped observer panicked.
+    /// At least one phase failed, was interrupted, or panicked during destruction.
     Report(FailedPhasedReport<T, E, U, F>),
     /// The coordinator terminated without a complete report.
     Coordinator(Arc<tokio::task::JoinError>),

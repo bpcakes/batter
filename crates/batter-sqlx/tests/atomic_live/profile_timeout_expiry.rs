@@ -43,7 +43,6 @@ async fn expiration(idle: TimeoutKind) -> Result {
             "transaction must hold the independently observed lock",
         )?;
         let error = if idle {
-            // Keep the Rust lease alive while the observer watches server expiry.
             disappeared(&mut fixture.observer, pid).await?;
             sqlx::query("SELECT 1")
                 .execute(&mut *connection)

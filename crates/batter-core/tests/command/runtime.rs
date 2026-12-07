@@ -79,8 +79,6 @@ fn current_thread() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// Yield until every task spawned on this runtime has completed and released
-/// its slot. The iteration cap is a failure guard, not the ordering mechanism.
 async fn settle_spawned_tasks() {
     let metrics = tokio::runtime::Handle::current().metrics();
     for _ in 0..10_000 {
@@ -138,8 +136,6 @@ fn owner_of_a_command_completed_before_runtime_death_still_receives_its_value() 
         })
         .start_without_signals();
         finalizing.await.unwrap();
-        // The coordinator still assembles its report after the last hook;
-        // observe its task's completion without consuming the owner.
         settle_spawned_tasks().await;
         owner
     });
@@ -157,8 +153,6 @@ fn owner_of_a_command_completed_before_runtime_death_still_receives_its_value() 
 
 #[test]
 fn owner_on_a_runtime_without_its_time_driver_reports_a_coordinator_panic() {
-    // The coordinator bounds work with the runtime's timer; without it the
-    // coordinator itself panics, and `finish` returns that, never a panic.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();

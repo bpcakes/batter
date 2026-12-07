@@ -278,8 +278,6 @@ async fn verification_reserved_custom_parameter_requirement() -> Result {
                             .any(|finding| finding.kind == FindingKind::MissingPrivilege),
                     "unknown reserved-prefix requirement did not retain honest incomplete coverage",
                 )?;
-                // A currently assignable placeholder still has no observable definition.
-                // Do not mistake its successful native SET for catalog context proof.
                 exec(&pool, "SET verification_fixture.user_setting = 'x'".into()).await?;
                 policy.parameters[1].parameter =
                     ParameterName::new("verification_fixture.user_setting")?;
@@ -300,7 +298,6 @@ async fn verification_reserved_custom_parameter_requirement() -> Result {
                     report.status() == VerificationStatus::Incomplete,
                     "placeholder syntax became positive required-authority evidence",
                 )?;
-                // PL/pgSQL's actual user-context setting is visible after initialization.
                 exec(&pool, "SET plpgsql.print_strict_params = on".into()).await?;
                 policy.parameters[1].parameter = ParameterName::new("plpgsql.print_strict_params")?;
                 policy.required_privileges[0].object =

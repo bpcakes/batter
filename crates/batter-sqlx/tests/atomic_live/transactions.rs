@@ -95,8 +95,6 @@ async fn application_and_library_operations_commit_together() -> Result {
     fixture.finish(body).await
 }
 
-// This integration-test crate is a real downstream consumer: no crate-private
-// resource access or dependency on Runledger is available to the implementation.
 async fn library_insert(
     tx: PgAtomicTransaction,
     table: &str,

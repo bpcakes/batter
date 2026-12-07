@@ -69,8 +69,6 @@ async fn verification_discovery_dependent_types_follow_native_acl() -> Result {
         let names = fixture.names.clone();
         let schema = quote(&names.schema_b);
         let role = quote(&names.login_b);
-        // Rebuild one fixture-owned schema with a deliberately clean manifest.
-        // The fixture's finalizer still owns the schema and login cleanup.
         exec(&mut fixture.admin, format!("DROP SCHEMA {schema} CASCADE")).await?;
         exec(&mut fixture.admin, format!("CREATE SCHEMA {schema}")).await?;
         exec(&mut fixture.admin, format!("GRANT USAGE ON SCHEMA {schema} TO {role}")).await?;
@@ -119,8 +117,6 @@ async fn verification_discovery_dependent_types_follow_native_acl() -> Result {
         }
         require!(inspect(&pool, &declared).await?.is_within_declared_policy(),
             "dependent types did not follow the source type's granted ACL")?;
-        // Catalog vector identities remain explicitly selectable even though
-        // PostgreSQL resolves their effective ACL through their element type.
         for vector in ["oidvector", "int2vector"] {
             let object = QualifiedName::new("pg_catalog", vector)?;
             declared.types.push(TypePolicy { type_name: object.clone(), privileges: vec![AllowedPrivilege::privilege(ObjectPrivilege::Usage)], allow_owner: false });

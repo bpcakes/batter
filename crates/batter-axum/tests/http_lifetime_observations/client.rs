@@ -81,7 +81,6 @@ impl Client {
         );
     }
     pub async fn transport_close(&mut self) {
-        // A native close racing an unread second request can reset the stream.
         let mut pending = PendingRead::new(self, "transport close".into());
         let client = &mut pending.client;
         let result = client.socket.read_to_end(&mut client.bytes).await;
@@ -149,7 +148,6 @@ impl Client {
     }
 }
 
-// Borrow the actual buffer so cancellation retains bytes read before the deadline.
 struct PendingRead<'a> {
     client: &'a mut Client,
     label: String,

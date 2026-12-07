@@ -1,5 +1,3 @@
-//! Shared fixtures for the periodic-component contracts.
-
 use batter_core::{
     cleanup::CleanupBudget,
     lifecycle::{ManagedSettlement, ShutdownBudget, Supervisor},
@@ -16,13 +14,10 @@ use tokio::time::Instant;
 
 pub const SECOND: Duration = Duration::from_secs(1);
 
-/// A generic retained application failure with an inspectable identity.
 #[derive(Debug, thiserror::Error)]
 #[error("maintenance attempt failed")]
 pub struct Attempt(pub u32);
 
-/// Every fixture run uses one concrete application error type, exactly as a
-/// consumer would, so `?` propagation stays unambiguous.
 pub type Run = PeriodicRun<Attempt>;
 
 pub fn succeeded() -> Run {
@@ -43,8 +38,6 @@ pub fn supervisor() -> Supervisor {
     supervisor_with(SECOND)
 }
 
-/// A supervisor whose drain allowance is explicitly selected, so support work
-/// admitted during drain can be bounded by a known graceful interval.
 pub fn supervisor_with(drain: Duration) -> Supervisor {
     Supervisor::new(
         ShutdownBudget::new(
@@ -80,7 +73,6 @@ pub fn first_success(
     .unwrap()
 }
 
-/// Records every invocation's start offset and proves runs never overlap.
 #[derive(Clone, Default)]
 pub struct Schedule {
     inner: Arc<ScheduleState>,
@@ -93,7 +85,6 @@ struct ScheduleState {
     overlapped: AtomicUsize,
 }
 
-/// Releases its active slot even when its run is destroyed mid-flight.
 pub struct Active {
     inner: Arc<ScheduleState>,
 }
@@ -132,7 +123,6 @@ impl Schedule {
     }
 }
 
-/// A native settlement report whose cooperation is selected by the test.
 pub struct NativeReport {
     pub joined: bool,
 }
@@ -147,7 +137,6 @@ impl ManagedSettlement for NativeReport {
     }
 }
 
-/// Pushes one label when the value it is captured by is destroyed.
 pub struct Destroyed(pub Order, pub &'static str);
 
 impl Drop for Destroyed {
@@ -156,7 +145,6 @@ impl Drop for Destroyed {
     }
 }
 
-/// Records the order in which lifecycle phases were observed.
 #[derive(Clone, Default)]
 pub struct Order(Arc<Mutex<Vec<&'static str>>>);
 

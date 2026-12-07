@@ -188,8 +188,6 @@ impl Supervisor {
         self.initialization.observer()
     }
 
-    /// Returns a cloneable shutdown handle that can request shutdown without
-    /// owning the supervisor task joins.
     #[must_use]
     pub fn shutdown_handle(&self) -> SupervisorShutdown {
         SupervisorShutdown {
@@ -197,13 +195,10 @@ impl Supervisor {
         }
     }
 
-    /// Requests graceful shutdown of all supervised loops.
     pub fn request_shutdown(&self) {
         self.shutdown.request();
     }
 
-    /// Returns whether shutdown has been requested through this supervisor or a
-    /// clone of its shutdown handle.
     #[must_use]
     pub fn is_shutdown_requested(&self) -> bool {
         self.shutdown.is_requested()
@@ -360,7 +355,6 @@ impl Drop for Supervisor {
                 "dropping jobs runtime supervisor before joining tasks; tasks may continue detached after shutdown is requested and later panics will not be observed"
             );
         }
-        // Drop cannot await task handles, so this only nudges loops to exit.
         self.request_shutdown();
     }
 }
@@ -430,14 +424,12 @@ impl<'a> SupervisorBuilder<'a> {
         self
     }
 
-    /// Disables cron schedule materialization for this supervisor.
     #[must_use = "builder methods return an updated builder value"]
     pub fn disable_scheduler(mut self) -> Self {
         self.scheduler_enabled = false;
         self
     }
 
-    /// Disables expired-lease reaping for this supervisor.
     #[must_use = "builder methods return an updated builder value"]
     pub fn disable_reaper(mut self) -> Self {
         self.reaper_enabled = false;
@@ -512,7 +504,6 @@ impl<'a> SupervisorBuilder<'a> {
 }
 
 impl SupervisorShutdown {
-    /// Requests graceful shutdown of all loops watched by the supervisor.
     pub fn request_shutdown(&self) {
         self.handle.request();
     }
@@ -524,7 +515,6 @@ impl SupervisorShutdown {
         self.handle.requested().await;
     }
 
-    /// Returns whether shutdown has been requested.
     #[must_use]
     pub fn is_shutdown_requested(&self) -> bool {
         self.handle.is_requested()
@@ -564,8 +554,6 @@ mod tests {
 
     fn lazy_pool() -> runledger_postgres::DbPool {
         PgPoolOptions::new()
-            // The disable-only tests never acquire this pool; this URL is only
-            // a valid PgPool value for supervisor wiring assertions.
             .connect_lazy(UNUSED_LAZY_POOL_URL)
             .expect("construct lazy pool")
     }
@@ -1274,7 +1262,6 @@ mod tests {
             }
         ));
         assert!(report.graceful_timed_out());
-        // The triggering descendant failure outranks the abort it caused.
         let Some(crate::RuntimeShutdownFailure::DescendantJoin { source, .. }) = report.failure()
         else {
             panic!("the triggering descendant failure is retained");
@@ -1305,7 +1292,6 @@ mod tests {
         assert!(driver.as_mut().now_or_never().is_none());
         release.send(()).expect("descendant starts after driver");
         let observed = timeout(Duration::from_millis(100), driver.as_mut()).await;
-        // Only after the observation boundary may the fixture harvest this join.
         let original = escaped.await.expect_err("actual descendant panic");
         let (autonomous, report) = match observed {
             Ok(report) => (true, report),

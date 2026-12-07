@@ -1,4 +1,3 @@
-//! Request metadata retained past handler completion and released by a late body start.
 use super::support::{DESTROYED, Marker, assert_finished, budget, paused, ready};
 use crate::capture::Capture;
 use axum::{

@@ -1,5 +1,3 @@
-//! Direct-task ownership, join accounting and escalation bookkeeping.
-
 use crate::telemetry::record::TaskCategory;
 
 #[cfg(test)]
@@ -19,14 +17,10 @@ pub(super) struct TaskExit {
     pub(super) expected: bool,
 }
 
-/// How one owned task is classified for stopping and escalation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TaskKind {
-    /// A directly registered ordinary component.
     Component,
-    /// A directly registered component that supports others through drain.
     Support,
-    /// An admitted finite process task.
     Finite,
 }
 
@@ -44,9 +38,6 @@ pub(super) struct TaskSet {
     names: HashMap<Id, TaskMetadata>,
     records: Vec<TaskRecord>,
     completed: u64,
-    // A joined panic or abort is observed termination, not evidence that the
-    // task's descendants released their dependencies. Retained here so the
-    // support boundary cannot treat it as settled work.
     unsafe_ordinary_exit: bool,
 }
 
@@ -71,11 +62,6 @@ impl TaskSet {
         let abort = self.set.spawn(scoped_dispatch::scope(
             async move {
                 let result = factory(startup, coordinator).await.map(|_exit| ());
-                // Capture the state at completion, never at delayed observation.
-                // Initialized support work is expected to stop only at its own
-                // later point, so a success during ordinary drain remains an
-                // early exit. Support that never initialized abandons on drain
-                // exactly like any other component.
                 let expected = match &class {
                     ComponentClass::PeriodicSupport(obligation) => {
                         classification.shared.is_support_stopping()
@@ -126,8 +112,6 @@ impl TaskSet {
             || coordinator.shared.has_finite_tasks()
     }
 
-    // Membership means a result remains unobserved, not necessarily that the
-    // task is still running. Preserve uncertainty only for actual abort requests.
     pub(super) fn abort_unfinished(&self) -> Vec<&'static str> {
         let mut requested = Vec::new();
         for task in self.names.values() {
@@ -140,8 +124,6 @@ impl TaskSet {
         requested
     }
 
-    // A `None` cause means a successful finite completion or expected critical stop.
-    // Actual failures are retained and initiate shutdown before drain.
     fn record(&mut self, result: TaskResult) -> RecordedExit {
         let (id, mut outcome, error) = classify_task_result(result);
         let TaskMetadata { name, kind, .. } = self
@@ -193,8 +175,6 @@ impl TaskSet {
         if exit.cause.is_some() {
             coordinator.shared.fail_task();
         }
-        // Recorder code runs only after a failure has closed process admission;
-        // root admission closes when the driver requests drain.
         crate::telemetry::record::task(
             if exit.finite {
                 TaskCategory::Process
@@ -226,15 +206,6 @@ impl TaskSet {
             .await;
     }
 
-    /// Drive the drain phase, closing support admission once the work that
-    /// support exists for has actually finished.
-    ///
-    /// Support components are excluded from the predicate they await. Native
-    /// settlement is observed here, during drain, rather than after support has
-    /// stopped: a joined wrapper or a published-but-unsafe report is not a
-    /// stopped proof, so the retained evidence must also allow dependency
-    /// cleanup. When the boundary is never reached, support closes at the
-    /// existing global forced-cancellation boundary instead.
     pub(super) async fn drain_phase(
         &mut self,
         queued: &mut Option<process::ProcessQueue>,
@@ -255,9 +226,6 @@ impl TaskSet {
         .await;
     }
 
-    /// Collect exits within one phase allowance, reassessing `each` before
-    /// every wait. The hook only observes the task set and the coordinator; it
-    /// neither owns nor joins work.
     async fn collect_while(
         &mut self,
         queued: &mut Option<process::ProcessQueue>,
@@ -278,18 +246,9 @@ impl TaskSet {
                 Some(task) = receive_process(queued) => self.spawn_process(task),
             }
         }
-        // Expired allowances stop waiting, not observation of results that are
-        // already available. Reconcile before escalation or final reporting.
         self.collect_ready(coordinator);
     }
 
-    /// Whether every ordinary direct task has been joined with termination
-    /// evidence adequate for dependency cleanup, and no queued or active finite
-    /// work or admitted descendant remains.
-    ///
-    /// A joined panic or abort is deliberately not adequate: the same exit
-    /// makes the coordinator skip finalizers, and its descendants may still
-    /// need support. Support then closes at forced cancellation instead.
     fn ordinary_work_settled(&self, coordinator: &LifecycleCoordinator) -> bool {
         !self.unsafe_ordinary_exit
             && !self
@@ -303,8 +262,8 @@ impl TaskSet {
         self.set.is_empty()
     }
 
-    /// Join and record in the same poll, before the coordinator sees a cause.
-    /// Cancelling a pending wait cannot discard a consumed task result.
+    // Join and record in the same poll, before the coordinator sees a cause.
+    // Cancelling a pending wait cannot discard a consumed task result.
     pub(super) async fn next_exit(
         &mut self,
         coordinator: &LifecycleCoordinator,
@@ -313,7 +272,6 @@ impl TaskSet {
         self.record_exit(result, coordinator)
     }
 
-    /// Release task ownership before the caller can start dependency cleanup.
     pub(super) fn finish(self) -> TaskSummary {
         let unjoined = self.sorted_names(|_| true);
         // Finite labels are a separate vocabulary that may repeat and may
@@ -337,9 +295,7 @@ impl TaskSet {
 pub(super) struct TaskSummary {
     pub(super) records: Vec<TaskRecord>,
     pub(super) completed: u64,
-    /// Every direct task whose completion was not observed, by diagnostic name.
     pub(super) unjoined: Vec<&'static str>,
-    /// Only the registered components among them, whose names are unique.
     pub(super) unjoined_components: Vec<&'static str>,
     pub(super) unsafe_exit: bool,
 }
@@ -378,7 +334,6 @@ fn classify_task_result(result: TaskResult) -> (Id, TaskOutcome, Option<BoxError
     }
 }
 
-/// One observed direct-task exit and the shutdown cause it selects, if any.
 struct RecordedExit {
     cause: Option<ShutdownCause>,
     name: &'static str,

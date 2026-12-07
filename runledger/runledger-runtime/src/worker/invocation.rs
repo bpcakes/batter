@@ -1,5 +1,3 @@
-//! Worker ownership of each handler invocation's exit signal.
-
 use runledger_core::jobs::{JobInvocation, JobInvocationOwner};
 
 use crate::RuntimeCallbackFailure;
@@ -10,15 +8,8 @@ use crate::settlement::TaskRegistry;
 // including a waiter wake that fails before the exit hooks run.
 const EXIT_HOOK_CALLBACK: &str = "job_invocation_exit_hook";
 
-/// Ends one handler invocation's exit signal when dropped.
-///
-/// The worker drops it after destroying the handler future and before it
-/// persists the outcome, on every returned path: result, panic, deadline, and
-/// lease loss or lease-maintenance failure. Aborting or destroying the task
-/// that drives the invocation drops it too. A graceful stop request does not,
-/// so draining keeps an active invocation running until it finishes or native
-/// escalation abandons it. Contained waiter-wake and exit-hook panics are retained
-/// as callback evidence, because the observers they should have notified may still run.
+// Drop after destroying the handler future and before persisting outcome on
+// all exit paths; retain contained callback panics as observer evidence.
 pub(super) struct InvocationExit {
     owner: Option<JobInvocationOwner>,
     invocation: JobInvocation,

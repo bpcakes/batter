@@ -1,5 +1,3 @@
-//! The two library-owned stopping classes and their drain ordering.
-
 use super::support::*;
 use batter_core::{
     lifecycle::{Fatal, ProcessAdmissionError, ProcessCapacity, ShutdownCause, ShutdownFailure},
@@ -41,7 +39,6 @@ async fn stop_at_drain_admits_no_run_after_the_stop_transition() {
     sleep(Duration::from_millis(2_500)).await;
     let before = schedule.count();
     assert_eq!(before, 3);
-    // The stop transition is synchronous, so nothing later is admitted.
     running.handle().request();
     let success = running.wait_checked().await.unwrap();
     assert_eq!(schedule.count(), before);
@@ -99,7 +96,6 @@ async fn support_continues_while_an_ordinary_component_drains() {
         .register("worker", |startup| async move {
             let running = startup.acknowledge_started();
             running.draining().await;
-            // Ordinary work keeps using its dependencies while it finishes.
             sleep(Duration::from_millis(2_500)).await;
             Ok(running.stopped())
         })
@@ -123,8 +119,6 @@ async fn support_continues_while_an_ordinary_component_drains() {
     running.status().wait_ready().await.unwrap();
     running.handle().request();
     let success = running.wait_checked().await.unwrap();
-    // Support ran through the ordinary component's whole drain, then stopped
-    // as soon as that component had been joined.
     assert_eq!(schedule.starts(), vec![Duration::ZERO, SECOND, SECOND * 2]);
     let summary = &success.report().periodic[0].summary;
     assert_eq!(summary.invocations, 3);
@@ -169,8 +163,6 @@ async fn all_support_components_stop_together_after_ordinary_work_settles() {
     let requested = Instant::now();
     let success = running.shutdown_checked().await.unwrap();
     let elapsed = Instant::now().duration_since(requested);
-    // Both supports remain active through ordinary drain, then stop before
-    // another tick. Neither waits for the other or for the ten-second budget.
     assert!(elapsed >= ordinary_drain);
     assert!(elapsed < SECOND * 3);
     for schedule in &schedules {
@@ -209,7 +201,6 @@ async fn support_continues_while_admitted_finite_descendants_drain() {
     let receipt = process
         .try_spawn("refresh", |scope| async move {
             scope.signal().draining().await;
-            // Only an active process scope can admit a descendant during drain.
             let child = scope
                 .try_spawn("refresh.child", |_| async {
                     sleep(Duration::from_millis(2_500)).await;
@@ -221,7 +212,6 @@ async fn support_continues_while_admitted_finite_descendants_drain() {
         })
         .unwrap();
     running.handle().request();
-    // Root admission is closed even though support work continues.
     assert!(matches!(
         process.try_spawn("rejected", |_| async { Ok::<_, Fatal<std::io::Error>>(()) }),
         Err(ProcessAdmissionError::Closed),
@@ -300,7 +290,6 @@ async fn an_ordinary_failure_closes_ordinary_admission_but_not_support() {
 #[tokio::test(start_paused = true)]
 async fn an_unsafe_ordinary_exit_keeps_support_until_forced_cancellation() {
     let schedule = Schedule::default();
-    // A short drain allowance makes the forced-cancellation boundary observable.
     let mut supervisor = supervisor_with(Duration::from_millis(2_500));
     let fail = Arc::new(Notify::new());
     let failing = fail.clone();
@@ -336,10 +325,6 @@ async fn an_unsafe_ordinary_exit_keeps_support_until_forced_cancellation() {
     running.status().wait_ready().await.unwrap();
     fail.notify_one();
     let report = running.wait_report().await.unwrap();
-    // Joining a panic is observed termination, not evidence that its
-    // descendants released the dependencies support keeps alive, so support
-    // runs to the existing forced-cancellation boundary instead of stopping
-    // the moment the panicked component was joined.
     assert_eq!(schedule.starts(), vec![Duration::ZERO, SECOND, SECOND * 2]);
     assert!(!report.is_success());
     assert_eq!(
@@ -392,8 +377,6 @@ async fn a_failed_ordinary_exit_still_closes_support_promptly() {
     let ShutdownFailure::Report(report) = running.wait_checked().await.unwrap_err() else {
         panic!("expected the failed component report")
     };
-    // A returned application error is cooperative termination, so it does
-    // permit dependency cleanup and support closes at once.
     assert_eq!(schedule.starts(), vec![Duration::ZERO]);
     assert!(report.cleanup.skipped.is_empty());
 }
@@ -420,7 +403,6 @@ async fn a_support_only_supervisor_stops_without_consuming_the_grace_budget() {
     running.status().wait_ready().await.unwrap();
     let requested = Instant::now();
     drop(running.shutdown_checked().await.unwrap());
-    // There is no ordinary work, so support closes promptly on drain.
     assert_eq!(Instant::now(), requested);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }

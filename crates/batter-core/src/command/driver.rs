@@ -116,8 +116,6 @@ where
     }
 }
 
-/// Launch with one sole owner. The coordinator's output carries its own
-/// dispatcher, so a report nobody claims is destroyed under it.
 pub(super) fn start_owned<F, T, E, S>(command: Command<F>, signals: S) -> CommandOwner<T, E>
 where
     F: for<'a> FnOnce(&'a mut CommandScope) -> CommandFuture<'a, T, E> + Send + 'static,
@@ -183,7 +181,6 @@ where
     F: for<'a> FnOnce(&'a mut Scope) -> CommandFuture<'a, T, E>,
     S: WorkSignals,
 {
-    // A signal already visible is a cancellation request: no factory runs.
     if poll_fn(|cx| Poll::Ready(signal_visible(signals, cx))).await {
         context.cancel();
     }
@@ -207,7 +204,6 @@ where
     let cancelled = context.cancelled();
     let deadline = tokio::time::sleep_until(context.deadline());
     tokio::pin!(cancelled, deadline);
-    // Biased order: cancellation, signal, deadline, then work.
     let result = poll_fn(|cx| {
         if cancelled.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(CommandCause::Interrupted(Interruption::Cancelled)));
@@ -244,9 +240,8 @@ where
     (result, interruption_after_work, destruction)
 }
 
-/// Observe the listeners once, outside Tokio's cooperative budget. Work may have
-/// spent the task's budget in this very poll, and a budget-gated `Pending` would
-/// silently miss a signal that is already visible when work returns.
+// Poll outside Tokio cooperative budget: work may have spent this poll's
+// budget, and a budget-gated Pending would miss an already-visible signal.
 fn signal_visible<S: WorkSignals>(signals: &mut S, cx: &mut Context<'_>) -> bool {
     let observing = pin!(tokio::task::unconstrained(poll_fn(|cx| {
         signals.poll_received(cx)

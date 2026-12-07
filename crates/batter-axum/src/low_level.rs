@@ -1,7 +1,8 @@
 //! Deliberately caller-ordered HTTP composition.
 //!
-//! [`HttpBoundary`](crate::HttpBoundary) is the canonical path: it owns the
-//! layer order, keeps probes outside admission and consumes into protected
+//! [`HttpBoundary`](crate::HttpBoundary) and
+//! [`ProbeBoundary`](crate::ProbeBoundary) are the canonical paths: they own
+//! the layer order, keep probes outside admission and consume into protected
 //! serving or an opaque [`InProcessClient`](crate::InProcessClient). The
 //! helpers in this module are the low-level escape hatch for compositions that
 //! boundary cannot express. They are not equivalent to the protected path: each
@@ -206,8 +207,6 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         return policy.render_failure(HttpFailure::Internal, &parts);
     };
     let root = batter_core::operation::RootDeadline::at(deadline);
-    // Only a recorded request can start an owned body, so only it takes the
-    // continuation that body starts from.
     let admitted = match admitted::recorded_under(&parts.extensions) {
         Some(correlation_id) => {
             batter_core::lifecycle::low_level::admit_root_with_continuation(&policy.admission, root)
@@ -219,7 +218,6 @@ async fn request_admission_inner(policy: RequestPolicy, request: Request, next: 
         return policy.render_failure(HttpFailure::Unavailable, &parts);
     };
     let context = owner.into_context();
-    // One request-scoped capability owns both the policy and the original parts.
     let responder = RequestInterruptionResponder::from_policy(&policy, &parts);
     let mut request = Request::from_parts(parts, body);
     request.extensions_mut().insert(responder.clone());

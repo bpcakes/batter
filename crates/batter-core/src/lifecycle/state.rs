@@ -1,9 +1,3 @@
-//! The only owner of lifecycle state transitions and admission decisions.
-//!
-//! All transitions share one mutex. An atomic snapshot keeps readiness reads
-//! available while admission is held; publishing it requires that same guard.
-//! Callers cannot write readiness or startup/shutdown flags.
-
 #[cfg(test)]
 mod tests;
 
@@ -35,11 +29,6 @@ pub(super) struct Shared {
     changed: Notify,
 }
 
-/// One pending component-start acknowledgement paired with its lifecycle.
-///
-/// The token is created only while registering a component, cannot be cloned,
-/// and consumes itself when acknowledging. Dropping it deliberately leaves the
-/// component pending; only actual initialization may remove that readiness gate.
 pub(super) struct PendingComponentStart {
     shared: Arc<Shared>,
 }
@@ -59,8 +48,6 @@ struct AdmissionState {
     pending_startups: usize,
     finite_active: usize,
     failed: bool,
-    /// Support-through-drain admission closes at its own stopping point, which
-    /// is later than ordinary drain and no later than forced cancellation.
     support_closed: bool,
     stop_clock: StopClock,
 }
@@ -200,7 +187,6 @@ impl Shared {
         }
     }
 
-    // The only snapshot writer. Its argument retains the transition lock.
     fn publish_readiness(&self, state: &MutexGuard<'_, AdmissionState>) {
         self.published_readiness
             .store(state.readiness as u8, Ordering::Release);
@@ -412,11 +398,8 @@ impl Shared {
         self.changed.notify_waiters();
     }
 
-    /// Close support-through-drain admission at its own owned stopping point.
-    ///
-    /// The flag is set under the transition mutex before the observable token is
-    /// cancelled, so no later grant can follow an observed stop. Waking
-    /// arbitrary support futures happens outside that mutex.
+    // Set the flag under the transition mutex before cancelling the token so no
+    // grant follows an observed stop; wake support futures outside the mutex.
     pub(super) fn close_support(&self) {
         {
             let mut state = self.lock();
@@ -434,14 +417,6 @@ impl Shared {
         self.support_stop.is_cancelled()
     }
 
-    /// Grant or reject one periodic invocation under the transition mutex.
-    ///
-    /// Initial runs are admitted while the process is still `Starting`: this
-    /// path is reachable only from a library-owned registered component and
-    /// never weakens [`Admission::check`], which still gates public operation
-    /// and root process work on `Ready`. No application factory, destructor,
-    /// span, subscriber or recorder code runs under the guard: the decision is
-    /// a plain value and its caller invokes the run afterwards.
     pub(super) fn admit_periodic(
         &self,
         support: PeriodicRole,
@@ -458,9 +433,6 @@ impl Shared {
                 return PeriodicAdmission::Stopped;
             }
         } else if draining || state.failed {
-            // An ordinary task failure closes ordinary admission exactly as it
-            // closes finite process admission; it does not close initialized
-            // support admission while consumers are still draining.
             return PeriodicAdmission::Stopped;
         }
         PeriodicAdmission::Admitted {
@@ -551,9 +523,6 @@ impl PhaseTimer {
     }
 }
 
-/// Retains the transition lock through the actual bounded enqueue. There is no
-/// mutable access to state outside this module. The driver receives its
-/// notification after the guard is released.
 pub(super) struct Admission<'a>(MutexGuard<'a, AdmissionState>);
 
 impl Admission<'_> {
@@ -587,19 +556,14 @@ impl Admission<'_> {
     }
 }
 
-/// One periodic invocation decision, taken under the transition mutex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PeriodicAdmission {
-    /// The run may start. During drain, `forced_at` is the already recorded
-    /// global forced-cancellation instant, which also caps this run.
     Admitted { forced_at: Option<Instant> },
-    /// The applicable stopping point has already passed.
     Stopped,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Supervision {
-    /// Driven by a supervisor with an immutable drain-plus-cancel allowance.
     Driven(std::time::Duration),
     Standalone,
 }

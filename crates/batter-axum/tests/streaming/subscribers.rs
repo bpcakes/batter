@@ -1,9 +1,3 @@
-//! Which subscriber an owned body's completion event reaches: the owner of
-//! the request's span before the one it was admitted under, and its own when
-//! a layer copied in another request's observation record whose observer has
-//! finished by the time the body starts. The library's records of a finished
-//! request, and an ended body, keep no subscriber alive.
-
 use super::support::{SECOND, assert_finished, budget, drain, finished, paused_with, ready};
 use crate::capture::Capture;
 use axum::{
@@ -27,11 +21,6 @@ use tracing::instrument::WithSubscriber;
 
 type Copied = Arc<Mutex<Option<Extensions>>>;
 
-/// Whether every strong handle to `subscriber` is gone, waiting a bounded
-/// time for it. `tracing-core` briefly upgrades every registered subscriber
-/// whenever a thread registers a dispatcher or a callsite and rebuilds
-/// interest, so a test running in parallel can hold one for a moment. A
-/// subscriber the object under test really keeps stays alive throughout.
 fn released(subscriber: &tracing::dispatcher::WeakDispatch) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -49,9 +38,6 @@ fn request() -> Request {
     Request::builder().uri("/").body(Body::empty()).unwrap()
 }
 
-/// A router wrapped in `operational_http` without admission whose handler is `handler`, with
-/// a layer inside the observer that copies the request's extensions, and
-/// with them the observation record, into `copied`.
 fn observed_and_copied<H, T>(copied: &Copied, handler: H) -> Router
 where
     H: axum::handler::Handler<T, ()>,
@@ -67,11 +53,8 @@ where
         .layer(middleware::from_fn(operational_http))
 }
 
-/// What a layer between the operational boundary and admission does.
 type Between = Arc<dyn Fn(Request, Next) -> BoxFuture<'static, Response> + Send + Sync>;
 
-/// A router behind the operational boundary and admission whose handler is
-/// `handler`, with `between` as a layer between the two.
 fn admitted<H, T>(handler: H, between: Between) -> Router
 where
     H: axum::handler::Handler<T, ()>,
@@ -90,8 +73,6 @@ where
         .layer(middleware::from_fn(operational_http))
 }
 
-/// [`admitted`] with a layer that, before admission, replaces what the
-/// request's extensions hold with what `copied` holds, type by type.
 fn admitted_under_copied<H, T>(copied: &Copied, handler: H) -> Router
 where
     H: axum::handler::Handler<T, ()>,
@@ -106,13 +87,10 @@ where
     admitted(handler, overwrite)
 }
 
-/// A layer that changes nothing.
 fn untouched() -> Between {
     Arc::new(|request, next| Box::pin(next.run(request)))
 }
 
-/// Records the name of the span that is current, in its own subscriber, when
-/// a body's completion event arrives.
 struct CurrentAtTheBodyEvent(Arc<Mutex<Option<Option<&'static str>>>>);
 
 impl<S> tracing_subscriber::Layer<S> for CurrentAtTheBodyEvent
@@ -131,10 +109,6 @@ where
     }
 }
 
-/// A subscriber can select events by the span that is current when they
-/// occur, as a span-scoped filter does. The body's completion event is
-/// emitted with the request span entered, not only parented to it, so that
-/// span is the current one when the event arrives.
 #[test]
 fn a_body_event_is_emitted_inside_the_entered_request_span() {
     use tracing_subscriber::layer::SubscriberExt;
@@ -156,10 +130,6 @@ fn a_body_event_is_emitted_inside_the_entered_request_span() {
     assert_eq!(*seen.lock().unwrap(), Some(Some("batter.http")));
 }
 
-/// The request's span names its subscriber, and that one receives the body's
-/// event, inside the span, even where a layer polls admission and everything
-/// behind it under another subscriber: the event and the span it is parented
-/// to never part.
 #[test]
 fn a_body_reports_to_the_owner_of_its_requests_span_not_to_where_it_was_admitted() {
     let observed = Capture::new();
@@ -185,11 +155,6 @@ fn a_body_reports_to_the_owner_of_its_requests_span_not_to_where_it_was_admitted
     assert!(finished(&inner).is_empty(), "{}", inner.text());
 }
 
-/// A layer can hand a later request the extensions of an earlier one, and
-/// with them the record of an observer that already finished. That observer
-/// never saw the later request, and its record names neither a span nor a
-/// subscriber any more: the later request's body event goes to the
-/// subscriber that request was admitted under.
 #[test]
 fn a_body_admitted_under_a_finished_observation_reports_to_its_own_subscriber() {
     let earlier = Capture::new();
@@ -219,12 +184,6 @@ fn a_body_admitted_under_a_finished_observation_reports_to_its_own_subscriber() 
     assert!(finished(&earlier).is_empty(), "{}", earlier.text());
 }
 
-/// The copied record's observer can also still be alive when the later
-/// request is admitted: the two requests overlap. Once both have finished,
-/// that record names nothing, so a start on the later request's kept
-/// admission, refused because its response was already constructed, reports
-/// with that request's id to the subscriber it was admitted under: not to
-/// the earlier request's, and not to the one current at the call.
 #[test]
 fn a_late_refusal_under_an_overlapping_requests_observation_reports_to_its_own_subscriber() {
     let earlier = Capture::new();
@@ -250,7 +209,6 @@ fn a_late_refusal_under_an_overlapping_requests_observation_reports_to_its_own_s
         );
         entered.notified().await;
 
-        // Admitted while the earlier request's observer is alive.
         let stash = kept.clone();
         let second = admitted_under_copied(&copied, move |admitted: AdmittedRequest| async move {
             *stash.lock().unwrap() = Some(admitted);
@@ -281,10 +239,6 @@ fn a_late_refusal_under_an_overlapping_requests_observation_reports_to_its_own_s
     assert!(finished(&elsewhere).is_empty(), "{}", elsewhere.text());
 }
 
-/// An observation record is shared request metadata a layer may keep, and it
-/// holds no subscriber: once the request finished and every other handle to
-/// its subscriber is gone, extensions kept from it keep nothing alive, such
-/// as that subscriber's output.
 #[test]
 fn an_observation_record_kept_beyond_its_request_keeps_no_subscriber() {
     let capture = Capture::new();
@@ -303,11 +257,6 @@ fn an_observation_record_kept_beyond_its_request_keeps_no_subscriber() {
     assert!(released(&subscriber));
 }
 
-/// Nor does an admitted request or its extensions, which carry the private
-/// admission record: kept beyond the response, they hold the subscriber the
-/// request was admitted under only weakly. Once that subscriber is gone, a
-/// start then refused has nowhere of its own left to report and reports to
-/// the subscriber current at the call.
 #[test]
 fn an_admitted_request_and_its_extensions_kept_beyond_the_response_keep_no_subscriber() {
     let capture = Capture::new();
@@ -344,11 +293,6 @@ fn an_admitted_request_and_its_extensions_kept_beyond_the_response_keep_no_subsc
     );
 }
 
-/// A body that ended holds no dispatcher: neither the request's, released
-/// with its span, nor the one the handler handed it over under. A holder that
-/// drained it and keeps the exhausted response keeps neither subscriber
-/// alive through it, whether the handler stayed with the request's
-/// subscriber, as handlers ordinarily do, or switched to another.
 #[test]
 fn an_exhausted_body_kept_by_its_holder_keeps_no_subscriber() {
     for switches in [false, true] {
@@ -381,11 +325,6 @@ fn an_exhausted_body_kept_by_its_holder_keeps_no_subscriber() {
     }
 }
 
-/// An observer whose subscriber enables no span publishes none, so there is
-/// no span to name the request's subscriber even while that observer is
-/// alive. A failing body's WARN event then goes to the subscriber the request
-/// was admitted under, here another one than the observer's, which a layer
-/// polls admission under.
 #[test]
 fn a_body_without_a_request_span_reports_to_where_its_request_was_admitted() {
     let observed = Capture::with_max_level(tracing::Level::WARN);

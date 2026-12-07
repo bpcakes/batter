@@ -14,7 +14,6 @@ enum FailureMode {
     Construct,
     Poll,
     Drop,
-    Observe,
 }
 struct Callback<T> {
     result: Option<Result<T, JobFailure>>,
@@ -78,18 +77,6 @@ impl ScopedPhases for Phases {
         self.finalized = true;
         Callback::new(JobCompletion::success(), self.finalization)
     }
-    fn work_finished(&mut self, _: &PhaseOutcome<Action, JobFailure>) {
-        assert!(
-            !matches!(self.work, FailureMode::Observe),
-            "secret work observer panic"
-        );
-    }
-    fn finalization_finished(&mut self, _: &PhaseOutcome<JobCompletion, JobFailure>) {
-        assert!(
-            !matches!(self.finalization, FailureMode::Observe),
-            "secret finalization observer panic"
-        );
-    }
 }
 
 #[tokio::test]
@@ -98,12 +85,7 @@ async fn production_classifier_preserves_nonretryable_panics_after_finalization(
     let worker = offline_worker().await?;
     let (_, payload) = owned_payload();
     let invocation = Invocation::new(&worker, &payload);
-    for mode in [
-        FailureMode::Construct,
-        FailureMode::Poll,
-        FailureMode::Drop,
-        FailureMode::Observe,
-    ] {
+    for mode in [FailureMode::Construct, FailureMode::Poll, FailureMode::Drop] {
         for (work, finalization) in [
             (mode, FailureMode::None),
             (mode, FailureMode::Error),
@@ -130,7 +112,6 @@ async fn production_classifier_preserves_nonretryable_panics_after_finalization(
             assert!(!format!("{native:?}").contains("secret"));
         }
     }
-    // Ordinary application failures keep their retry policy.
     let owner = OperationOwner::new(Duration::from_secs(10))?;
     let mut callbacks = Phases {
         work: FailureMode::Error,

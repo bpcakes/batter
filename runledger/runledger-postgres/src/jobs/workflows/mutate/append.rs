@@ -270,10 +270,6 @@ async fn resolve_appended_steps_tx(
     run_lock: &WorkflowRunRowLock,
     appended_step_ids: &[Uuid],
 ) -> Result<()> {
-    // The IDs are collected from successful INSERT ... RETURNING calls in this
-    // transaction, so the former missing-state diagnostic was unreachable. The
-    // ready-candidate query intentionally returns only a subset: omitted rows
-    // are pending and require neither decoding nor release work.
     let ready_candidates =
         load_immediately_ready_appended_step_candidates_tx(tx, run_lock, appended_step_ids).await?;
     for ready_candidate in &ready_candidates {
@@ -779,10 +775,6 @@ mod tests {
 
         assert_ready_candidate_query_plan(&mut tx, workflow_run_id, &appended_step_ids).await;
 
-        // The normal append path obtains these IDs from successful inserts, so
-        // it cannot include `missing`. Passing it here proves the deliberate
-        // replacement for the old unreachable diagnostic: a non-candidate is
-        // simply omitted, just like a pending appended row.
         resolve_appended_steps_tx(&mut tx, &run_lock, &appended_step_ids)
             .await
             .expect("resolve ready appended candidates while omitting missing row");

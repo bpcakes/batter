@@ -1,11 +1,3 @@
-//! The one private shell behind both public quota stores.
-//!
-//! [`MemoryStore`](crate::MemoryStore) and [`GcraStore`](crate::GcraStore)
-//! differ only in their algorithm, which names their policy, stored entry and
-//! public errors. The clock, bounded shards and observer they own, the way
-//! they are built, and the way they check, report, clear, recover and format
-//! themselves exist once, here.
-
 use std::{fmt, sync::Arc};
 
 use runlimit_core::{BatchDecision, Check, Decision, Observer};
@@ -18,8 +10,6 @@ use crate::{
     },
 };
 
-/// An algorithm a public store exposes, and how its session failures surface
-/// as that store's public errors.
 pub(crate) trait StoreAlgorithm: BatchAlgorithm {
     type CheckError;
     type CheckAllError;
@@ -28,8 +18,6 @@ pub(crate) trait StoreAlgorithm: BatchAlgorithm {
     fn check_all_error(error: BatchSessionError<Self::EvalError>) -> Self::CheckAllError;
 }
 
-/// The clock, chosen before any quota state exists, and the configuration a
-/// store is built with.
 pub(crate) struct ShellBuilder<C> {
     config: MemoryStoreConfig,
     clock: C,
@@ -54,7 +42,6 @@ impl<C> ShellBuilder<C> {
 }
 
 impl<C: Clock> ShellBuilder<C> {
-    /// Builds empty shards whose timestamps use the selected clock.
     pub(crate) fn build<A: QuotaAlgorithm>(self) -> StoreShell<A, C> {
         StoreShell {
             clock: self.clock,
@@ -64,8 +51,6 @@ impl<C: Clock> ShellBuilder<C> {
     }
 }
 
-/// The state every quota store owns. Clock readings are coordinates for every
-/// stored timestamp, so the clock is fixed when the shell is built.
 pub(crate) struct StoreShell<A: QuotaAlgorithm, C> {
     clock: C,
     shards: BoundedShards<A::Entry>,
@@ -77,9 +62,6 @@ impl<A: QuotaAlgorithm, C> StoreShell<A, C> {
         self.observer = Some(observer);
     }
 
-    /// Formats the store called `name`. Counter state is never printed and
-    /// the observer is reported only as present or absent, so the output is
-    /// marked non-exhaustive.
     pub(crate) fn fmt_debug(&self, name: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct(name)
@@ -123,7 +105,6 @@ impl<A: StoreAlgorithm, C: Clock> StoreShell<A, C> {
     }
 }
 
-/// Prints `[REDACTED]` without quotes in place of shard state.
 struct Redacted;
 
 impl fmt::Debug for Redacted {

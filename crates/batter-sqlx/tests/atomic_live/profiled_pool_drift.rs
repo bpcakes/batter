@@ -58,7 +58,6 @@ async fn idle_revocation(revocation: Revocation) -> Result {
     } else {
         String::new()
     };
-    // The names are fixture-generated identifiers; this password is test-only.
     let setup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {login} LOGIN PASSWORD 'profile-regression-password'; \
          CREATE ROLE {role}; CREATE SCHEMA {schema}; \
@@ -149,13 +148,10 @@ async fn check_revocation(
         rejected,
         "ordinary acquisition handed out a revoked idle session",
     )?;
-    // Replacement-connection diagnostics are a separate phase from the idle hook.
     events.assert_hook_redacted(
         "error from `before_acquire`",
         &[login, role, "auto_explain.log_analyze"],
     )?;
-    // The hook error discards the old client; replacement also fails setup
-    // until authority is restored. Witness backend exit independently.
     bounded(async {
         loop {
             let exists: bool =
@@ -199,8 +195,6 @@ async fn admitted_idle_backend(
     revocation: Revocation,
 ) -> Result<i32> {
     let mut original = None;
-    // Exercise both fresh setup and ordinary idle reuse under a restricted
-    // role, including a USERSET placeholder without an explicit parameter grant.
     for _ in 0..2 {
         let mut connection = bounded(database.pool().acquire()).await??;
         let (pid, actual_login, actual_role, superuser): (i32, String, String, bool) =
@@ -238,8 +232,6 @@ async fn admitted_idle_backend(
             "idle control must reuse the same backend",
         )?;
         drop(connection);
-        // Revoke only after normalization and idle publication, never while the
-        // after_release hook is still restoring this session's authority.
         bounded(async {
             while database.pool().num_idle() != 1 {
                 tokio::task::yield_now().await;

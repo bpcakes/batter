@@ -1,7 +1,3 @@
-//! Completed blocking work delivers its value, its concrete domain error or
-//! its retained panic after freeing capacity, under the caller's tracing.
-//! Work its shutting-down runtime destroyed unstarted reports `NotStarted`.
-
 use crate::blocking_support::{Logs, Unrun, bulkhead, fresh};
 use crate::bulkhead_testing::BulkheadTestExt;
 use batter_core::admission::{Admission, BlockingError};
@@ -66,7 +62,6 @@ async fn returns_a_value_from_a_blocking_thread_and_frees_capacity_first() {
         .await
         .unwrap();
     assert_ne!(worker, caller);
-    // The permit was released before the value was delivered.
     assert!(bulkhead.hold(&fresh(), Admission::Reject).await.is_ok());
 }
 
@@ -92,7 +87,6 @@ async fn blocking_work_runs_under_the_callers_dispatcher_and_span() {
     let bulkhead = bulkhead(1);
     let context = fresh();
     let result = async {
-        // Created inside the subscriber, so it is the caller's live span.
         let span = tracing::info_span!("caller.request");
         async {
             bulkhead
@@ -116,8 +110,6 @@ async fn blocking_work_runs_under_the_callers_dispatcher_and_span() {
     assert!(lines[0].contains("caller.request"), "{text}");
     assert!(lines[0].contains("batter.blocking_work"), "{text}");
     assert!(text.contains("batter.blocking_wait"), "{text}");
-    // The child span closed under the caller's dispatcher, so the caller's
-    // own span was released and closed too.
     assert_eq!(logs.closes_of("batter.blocking_work"), 1, "{text}");
     assert_eq!(logs.closes_of("caller.request"), 1, "{text}");
 }
@@ -136,8 +128,6 @@ fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
     pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
-/// Holds the runtime's only spare blocking thread until the sender drops, so
-/// later blocking tasks queue and shutting the pool down waits for it.
 fn occupy_blocking_thread(handle: &tokio::runtime::Handle) -> mpsc::Sender<()> {
     let (started, started_rx) = mpsc::channel();
     let (release, release_rx) = mpsc::channel::<()>();
@@ -149,8 +139,6 @@ fn occupy_blocking_thread(handle: &tokio::runtime::Handle) -> mpsc::Sender<()> {
     release
 }
 
-/// Probes queue behind the occupied thread until the blocking pool starts
-/// shutting down, which destroys new work at spawn.
 fn await_blocking_pool_shutdown(handle: &tokio::runtime::Handle) {
     let limit = Instant::now() + Duration::from_secs(30);
     while !handle.spawn_blocking(|| ()).is_finished() {
@@ -159,10 +147,6 @@ fn await_blocking_pool_shutdown(handle: &tokio::runtime::Handle) {
     }
 }
 
-/// A multi-thread runtime shuts its blocking pool down while a worker can
-/// still poll the runtime's own tasks, even on a plain drop. Holding the only
-/// worker inside a task's poll until the pool refuses work makes that
-/// deterministic: the time driver stops only after that worker shuts down.
 #[test]
 fn a_task_on_a_dropping_multi_thread_runtime_is_not_started() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -201,7 +185,6 @@ fn a_task_on_a_dropping_multi_thread_runtime_is_not_started() {
     dropping.join().unwrap();
 }
 
-/// Records whether it was destroyed outside an unwinding panic.
 struct Calm(Arc<AtomicBool>);
 
 impl Drop for Calm {
@@ -210,10 +193,6 @@ impl Drop for Calm {
     }
 }
 
-/// A current-thread runtime never polls its own tasks during
-/// `shutdown_timeout`, which shuts the blocking pool down before the runtime
-/// shuts its time driver down. A call polled from outside it in that window
-/// sees `NotStarted`; after the runtime is gone, the shut-down timer panics.
 #[test]
 fn an_outside_call_during_current_thread_shutdown_is_not_started() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -229,7 +208,6 @@ fn an_outside_call_during_current_thread_shutdown_is_not_started() {
     let context = fresh();
     let unrun = Unrun::default();
     let entered = handle.enter();
-    // The deadline timer has not shut down, so the first poll sees the result.
     let result = poll_once(bulkhead.run_blocking(&context, Admission::Reject, unrun.closure()));
     assert!(matches!(
         result,
@@ -243,7 +221,6 @@ fn an_outside_call_during_current_thread_shutdown_is_not_started() {
     drop(entered);
     drop(release);
     shutdown.join().unwrap();
-    // After handoff, the shut-down deadline timer panics instead.
     let late = Unrun::default();
     let calm = Arc::new(AtomicBool::new(false));
     let work = {

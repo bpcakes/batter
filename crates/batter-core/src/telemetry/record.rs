@@ -1,12 +1,5 @@
-//! Feature-independent recording hooks for foundation boundaries.
-//!
-//! With the `metrics` feature these forward to `telemetry::metrics`. Without
-//! it every hook is an inlined no-op and every guard is zero-sized, so call
-//! sites carry no configuration attributes and cannot drift between builds.
-
 use crate::cleanup::CleanupOutcome;
 
-/// How a registered cleanup hook ended.
 #[cfg_attr(
     not(feature = "metrics"),
     expect(
@@ -17,10 +10,7 @@ use crate::cleanup::CleanupOutcome;
 pub(crate) enum CleanupHook {
     Observed(CleanupOutcome),
     Skipped,
-    /// Taken by a close driver that was destroyed before observing it; the
-    /// hook may have started.
     Abandoned,
-    /// Still registered when its stack was destroyed; the hook never ran.
     Dropped,
 }
 

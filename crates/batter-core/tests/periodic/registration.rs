@@ -1,5 +1,3 @@
-//! Protected, validated and inert registration.
-
 use super::support::*;
 use batter_core::{
     ConfigurationError, RegistrationError,
@@ -42,7 +40,6 @@ fn timing_is_validated_before_registration_is_even_attempted() {
             "periodic initialization allowance"
         )),
     );
-    // A run budget longer than the interval is a valid selection.
     let policy = PeriodicPolicy::new(SECOND, SECOND * 4, startup, shutdown)
         .expect("a budget longer than the interval is valid");
     assert!(policy.run_budget() > policy.interval());
@@ -69,7 +66,6 @@ async fn an_invalid_or_duplicate_name_is_rejected_without_invoking_the_factory()
         succeeded()
     })
     .expect("a validated name registers");
-    // Periodic components share the one component-name vocabulary.
     let called = invoked.clone();
     assert_eq!(
         register_periodic_in(&mut supervisor, "storage.pruning", policy, move |_| {
@@ -110,7 +106,6 @@ async fn an_abandoned_unstarted_supervisor_runs_no_maintenance() {
     drop(supervisor);
     assert_eq!(status.readiness(), Readiness::Draining);
     assert_eq!(runs.load(Ordering::SeqCst), 0);
-    // The supervisor published no report, so the snapshot stays incomplete.
     let summary = reader.snapshot();
     assert_eq!(summary.completion, PeriodicCompletion::Pending);
     assert!(!summary.is_complete());
@@ -165,7 +160,6 @@ async fn an_already_draining_registration_abandons_without_running() {
         reader.snapshot().completion,
         PeriodicCompletion::AbandonedDuringStartup,
     );
-    // Readiness stayed gated on a component that never initialized.
     assert!(report.is_success());
     assert_eq!(report.periodic.len(), 1);
     assert!(!report.periodic[0].summary.acknowledged);

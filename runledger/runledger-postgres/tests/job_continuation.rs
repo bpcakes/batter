@@ -402,7 +402,6 @@ async fn continuation_metrics_filter_exact_tenants_and_aggregate_all_scopes() {
     .await;
     continue_next_due_job(&pool, "worker-continuation-metrics-org-b-run-2", long_delay).await;
 
-    // Make all three populations distinguishable, including active count and max run.
     enqueue_test_job(
         &pool,
         JOB_TYPE,
@@ -1222,8 +1221,6 @@ async fn handler_continuation_rejects_a_delay_beyond_the_schedulable_timestamp_r
         claim.attempt,
         worker_id,
         &JobContinuationUpdate {
-            // This still fits in signed 64-bit microseconds, but adding it to
-            // the current time exceeds the timestamp range SQLx can decode.
             delay: Duration::from_micros(i64::MAX as u64),
             progress_done: None,
             progress_total: None,

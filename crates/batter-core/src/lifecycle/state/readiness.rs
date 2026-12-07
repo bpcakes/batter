@@ -1,7 +1,6 @@
 use super::{ClockSample, Readiness, Shared};
 use tokio::time::Instant;
 
-/// First-readiness evidence, retained independently of later drain/stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadinessProgress {
     Pending(Option<Instant>),
@@ -73,7 +72,6 @@ impl Shared {
             if !matches!(progress, ReadinessProgress::Pending(_)) {
                 return progress;
             }
-            // An abandoned supervisor publishes Draining before notification.
             if matches!(self.readiness(), Readiness::Draining | Readiness::Stopped) {
                 return ReadinessProgress::Stopped;
             }

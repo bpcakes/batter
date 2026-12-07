@@ -21,7 +21,6 @@ pub use crash_restart::crash_and_restart;
 
 const OWNER: u128 = 0x401;
 const RECORD: u128 = 0x402;
-// This bounds external test progress; scenario policy clocks remain independent.
 const EXTERNAL_EFFECT_ALLOWANCE: Duration = Duration::from_secs(20);
 
 #[derive(FromRow)]
@@ -41,8 +40,6 @@ struct Submitted {
     delivery_id: Uuid,
     job_id: Uuid,
 }
-/// Exercise admission ordering and every application-owned provider projection
-/// without treating ordinary job failures as process-critical failures.
 pub async fn outcome_contracts(pool: PgPool) -> ProbeResult {
     initialize_schema(&pool).await?;
     let fixture = ProviderFixture::start(DispatchBehavior::AcceptBehindBarrier).await?;
@@ -282,9 +279,6 @@ async fn observe_initial_outcomes(
     fixture.set_lookup(super::provider::LookupBehavior::Absent);
     let before = fixture.counts();
     let exhausted = submit(pool, 0x413, "opaque-provider-text", 4).await?;
-    // The locked native policy owns its unqualified retry delays (roughly ten
-    // then twenty seconds here); the application does not install a test-only
-    // override for an indeterminate provider result.
     let exhausted = wait_for_snapshot(
         pool,
         exhausted.job_id,
@@ -394,8 +388,6 @@ async fn expiry_phase(
             return Err("retention expiry did not preserve unresolved acceptance".into());
         }
 
-        // A terminal job outcome must not drain the native process. Processing a
-        // later business denial is the externally visible witness.
         fixture.set_lookup(super::provider::LookupBehavior::Stored);
         fixture.set_dispatch(DispatchBehavior::BusinessDenied);
         let later = submit(pool, 0x416, "after-terminal-outcome", 7).await?;

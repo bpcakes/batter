@@ -1,8 +1,3 @@
-//! Connections that outlive drain: the registered server closes their I/O
-//! part-way through the cancel allowance, so the wrapper is joined and
-//! dependent cleanup runs. Only a zero cancel allowance, or a connection task
-//! that never yields, still reaches abort.
-
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -50,7 +45,6 @@ const WAIT: Duration = Duration::from_secs(5);
 const DRAIN: Duration = Duration::from_millis(50);
 const CANCEL: Duration = Duration::from_millis(400);
 
-/// A served router with one dependency finalizer behind it.
 struct Served {
     handle: ShutdownHandle,
     address: std::net::SocketAddr,
@@ -59,8 +53,6 @@ struct Served {
 }
 
 impl Served {
-    /// Serve `routes` through `register`: a protected registration helper, or
-    /// a test's own call of one around the bound listener.
     async fn start(
         register: impl FnOnce(
             &mut Supervisor,
@@ -74,7 +66,6 @@ impl Served {
         Self::start_with(register, cancel, routes, |_| {}).await
     }
 
-    /// Like `start`, with other components registered beside the server.
     async fn start_with(
         register: impl FnOnce(
             &mut Supervisor,
@@ -138,7 +129,6 @@ impl Served {
         timeout(WAIT, self.running.wait()).await.unwrap().unwrap()
     }
 
-    /// The wrapper returned on its own and the dependency finalizer ran.
     fn assert_joined_and_cleaned(&self, report: &ShutdownReport) {
         assert!(report.is_success(), "{report:?}");
         assert!(report.abort_requested.is_empty(), "{report:?}");
@@ -151,7 +141,6 @@ impl Served {
 
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
-/// One frame, then pending until the test releases it or it is destroyed.
 struct HeldBody {
     first: bool,
     release: oneshot::Receiver<()>,
@@ -239,12 +228,9 @@ async fn pending_body(register: RegisterHttp) {
     let mut bytes = read_first_frame(&mut client).await;
 
     let report = served.shut_down().await;
-    // The body was destroyed by its own connection task before the wrapper
-    // returned: the report follows that, not a test release.
     assert!(held.dropped.try_recv().is_ok(), "body outlived the report");
     assert!(report.forced_cancellation);
     served.assert_joined_and_cleaned(&report);
-    // The client sees an incomplete chunked message, never a final chunk.
     let _ = timeout(WAIT, client.read_to_end(&mut bytes)).await.unwrap();
     let text = String::from_utf8_lossy(&bytes);
     assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
@@ -252,10 +238,6 @@ async fn pending_body(register: RegisterHttp) {
     drop(held.release);
 }
 
-/// Hyper stops reading while its buffer holds bytes of a following request
-/// and then waits on the response body alone. When its first read returned
-/// those bytes with the head and every write was ready, the connection never
-/// waited in transport I/O, yet the close must still reach it.
 #[tokio::test]
 async fn pending_body_after_pipelined_bytes_is_closed_and_cleanup_runs() {
     let mut held = None;
@@ -266,8 +248,6 @@ async fn pending_body_after_pipelined_bytes_is_closed_and_cleanup_runs() {
     })
     .await;
     let mut held = held.unwrap();
-    // Written before this current-thread runtime can accept the connection,
-    // so Hyper's first read returns the head and the following bytes at once.
     let mut client = std::net::TcpStream::connect(served.address).unwrap();
     std::io::Write::write_all(
         &mut client,
@@ -289,7 +269,6 @@ async fn pending_body_after_pipelined_bytes_is_closed_and_cleanup_runs() {
     drop(held.release);
 }
 
-/// A settled native component that reports success.
 struct Settled;
 
 impl ManagedSettlement for Settled {
@@ -298,9 +277,6 @@ impl ManagedSettlement for Settled {
     }
 }
 
-/// A native component that, while stopping, holds its worker past forced
-/// cancellation and then reveals a stop time `earlier` than the one it was
-/// given, moving the process abort deadline earlier.
 fn late_earlier_stop(supervisor: &mut Supervisor, held: Duration, earlier: Duration) {
     let context = OperationOwner::new(WAIT).unwrap().into_context();
     supervisor
@@ -327,11 +303,6 @@ fn late_earlier_stop(supervisor: &mut Supervisor, held: Duration, earlier: Durat
         .unwrap();
 }
 
-/// The close instant follows an abort deadline that moved earlier after
-/// forced cancellation was observed. With a one-second cancel allowance the
-/// close was due 550 ms after drain and the abort 1050 ms. The component
-/// reveals, 100 ms after drain, a stop 600 ms earlier: the abort is then due
-/// at 450 ms, before the original close, and the recomputed close at 250 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_follows_an_abort_deadline_tightened_after_forced_cancellation() {
     let mut held = None;
@@ -377,8 +348,6 @@ async fn stalled_reader_of_a_fixed_body_is_closed_and_cleanup_runs() {
         .unwrap()
         .unwrap();
     assert_eq!(&head, b"HTTP/1.1 200 ");
-    // The handler has returned and Hyper is writing the body; the client
-    // never reads again, so the write cannot finish before the gate closes.
 
     let report = served.shut_down().await;
     assert!(report.forced_cancellation);
@@ -406,7 +375,6 @@ async fn forced_cancellation_still_delivers_the_interruption_response_before_clo
     let report = served.shut_down().await;
     assert!(report.forced_cancellation);
     served.assert_joined_and_cleaned(&report);
-    // The cancelled handler's response was written whole before the gate closed.
     let mut answered = String::new();
     timeout(WAIT, client.read_to_string(&mut answered))
         .await
@@ -433,29 +401,19 @@ async fn partial_request_head_does_not_force_an_abort() {
     )
     .await;
     let client = served.request(b"GET / HTTP/1.1\r\nHost: local").await;
-    // No client-visible event marks the server reading a partial head, so the
-    // listener reports the server's first read that returned bytes.
     timeout(WAIT, read.notified()).await.unwrap();
 
     let report = served.shut_down().await;
-    // Graceful shutdown ends a fresh connection at once only while Hyper has
-    // read nothing from it. Outlasting drain shows the head was buffered, so
-    // only the gate could end the connection before the abort.
     assert!(report.forced_cancellation, "{report:?}");
     served.assert_joined_and_cleaned(&report);
     drop(client);
 }
 
-/// A zero cancel allowance leaves no interval between cancellation and abort,
-/// so the earlier contract remains: the wrapper is aborted, the body stays
-/// owned by its detached connection task and dependent cleanup is skipped.
 #[tokio::test]
 async fn zero_cancel_allowance_still_aborts_the_wrapper_and_skips_cleanup() {
     zero_allowance_aborts(register_http_in::<Supervisor>).await;
 }
 
-/// The same holds for the direct-peer server, whose listener and
-/// make-service composition differ.
 #[tokio::test]
 async fn peer_server_zero_cancel_allowance_still_aborts_the_wrapper_and_skips_cleanup() {
     zero_allowance_aborts(register_http_with_connect_info_in).await;
@@ -478,7 +436,6 @@ async fn zero_allowance_aborts(register: RegisterHttp) {
         held.dropped.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     );
-    // Release and await the native connection body even if assertions fail.
     let _ = held.release.send(());
     timeout(WAIT, client.read_to_end(&mut bytes))
         .await
@@ -499,10 +456,6 @@ async fn zero_allowance_aborts(register: RegisterHttp) {
     assert!(!served.cleaned.load(Ordering::SeqCst));
 }
 
-/// With a zero cancel allowance the gate never closes, so while a held body
-/// still aborts the wrapper and skips cleanup, a cancelled handler on another
-/// connection delivers its whole interruption response, on either runtime
-/// flavour.
 #[tokio::test]
 async fn zero_cancel_allowance_keeps_interruption_responses_on_a_current_thread_runtime() {
     zero_allowance_keeps_interruption_responses().await;
@@ -540,7 +493,6 @@ async fn zero_allowance_keeps_interruption_responses() {
     let report = served.shut_down().await;
     let mut answered = String::new();
     let delivered = timeout(WAIT, cancelled.read_to_string(&mut answered)).await;
-    // Release and await the held body even if the assertions below fail.
     let _ = release.send(());
     timeout(WAIT, holding.read_to_end(&mut bytes))
         .await
@@ -557,8 +509,6 @@ async fn zero_allowance_keeps_interruption_responses() {
     assert!(!served.cleaned.load(Ordering::SeqCst));
 }
 
-/// One frame, then, once started, a poll that blocks its connection task
-/// until released or for at most `WAIT`: a task that never yields.
 struct BlockingBody {
     first: bool,
     start: oneshot::Receiver<()>,
@@ -580,7 +530,6 @@ impl http_body::Body for BlockingBody {
                 b"first",
             )))));
         }
-        // Pending first lets Hyper flush the first frame to the peer.
         let _ = std::task::ready!(Pin::new(&mut self.start).poll(cx));
         if let Some(blocked) = self.blocked.take() {
             let _ = blocked.send(());
@@ -624,10 +573,6 @@ fn blocking_route(router: Router) -> (Router, Blocking) {
     (router, blocking)
 }
 
-/// A connection task that never yields cannot observe the closed gate. It
-/// outlives the close and the abort deadline, so the wrapper is aborted and
-/// dependent cleanup skipped: closing the gate is not taken as proof that the
-/// server's connections ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_that_never_yields_outlives_the_close_and_the_wrapper_is_aborted() {
     let mut blocking = None;
@@ -645,7 +590,6 @@ async fn connection_that_never_yields_outlives_the_close_and_the_wrapper_is_abor
 
     let report = served.shut_down().await;
     let still_blocked = !blocking.returned.load(Ordering::SeqCst);
-    // Release the connection task even if assertions fail.
     let _ = blocking.release.send(());
     timeout(WAIT, async {
         while !blocking.returned.load(Ordering::SeqCst) {

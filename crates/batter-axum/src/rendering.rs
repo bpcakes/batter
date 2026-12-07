@@ -1,5 +1,3 @@
-//! Output contract for adapter-owned synchronous renderers.
-
 use crate::{RenderedInterruption, unwind};
 use axum::{
     http::request::Parts,
@@ -8,9 +6,6 @@ use axum::{
 use std::{mem, panic::resume_unwind};
 use tracing::dispatcher;
 
-/// Request metadata retained by a custom renderer. The last shared owner
-/// releases each independently accessible application value before resuming
-/// a destructor panic. Extensions can only be released as a collection.
 pub(crate) struct RendererParts {
     pub(crate) parts: Parts,
     dispatch: dispatcher::WeakDispatch,
@@ -61,10 +56,6 @@ impl Drop for RendererParts {
     }
 }
 
-/// A rendered response without interruption evidence from a previous response.
-///
-/// Stored renderer callbacks return this opaque value, so their callers cannot
-/// forget cleanup. Ordinary handler responses never pass through this type.
 pub(crate) struct PolicyResponse(Response);
 
 impl PolicyResponse {

@@ -1,8 +1,3 @@
-//! One handler invocation driven without a worker, queue or database. The
-//! worker's own exit paths stay covered by Runledger's tests; these prove the
-//! facility builds the execution the worker builds, classifies the exit by the
-//! worker's acceptance rule, and leaves the test no invocation obligation.
-
 use crate::test_support::{HandlerExit, HandlerInvocation, PersistedProgress};
 use crate::{JobPhasesRejection, job_phases};
 use batter_core::operation::{Interruption, OperationContext, OperationError};
@@ -35,21 +30,17 @@ fn rejection(rejection: JobPhasesRejection) -> JobFailure {
     }
 }
 
-/// What a probe reports to its test from inside the handler.
 enum Report {
-    /// The native deadline and the remaining budget, read together at the first poll.
     Deadline {
         deadline: std::time::Instant,
         remaining: Duration,
     },
     Work(OperationContext),
-    /// Whether the invocation had ended when the parked handler future was destroyed.
     Destroyed {
         invocation_ended: bool,
     },
 }
 
-/// Held across a park, so it is dropped with the handler future.
 struct DestructionProbe {
     invocation: JobInvocation,
     report: mpsc::UnboundedSender<Report>,
@@ -58,7 +49,6 @@ struct DestructionProbe {
 impl Drop for DestructionProbe {
     fn drop(&mut self) {
         let invocation_ended = self.invocation.has_ended();
-        // A closed receiver fails the test's own read; a destructor must not panic.
         let _ = self.report.send(Report::Destroyed { invocation_ended });
     }
 }
@@ -74,7 +64,6 @@ fn probe() -> (Probe, mpsc::UnboundedReceiver<Report>) {
     )
 }
 
-/// One handler whose payload selects its behaviour after deriving phases.
 struct Probe {
     invoked: Arc<AtomicUsize>,
     report: mpsc::UnboundedSender<Report>,
@@ -121,7 +110,6 @@ impl JobExecutionHandler for Probe {
                 sleep_until(Instant::from_std(execution.deadline())).await;
                 panic!("probe panicked at the deadline");
             }
-            // Timers round up to a millisecond tick; the paused clock moves exactly.
             "before_deadline" => {
                 advance(
                     Instant::from_std(execution.deadline())
@@ -228,7 +216,6 @@ async fn success_runs_work_and_finalization_under_the_declared_budget() {
 async fn the_budget_starts_when_execution_is_first_polled() {
     let (probe, mut reports) = probe();
     let handler = probe.into_job_handler();
-    // Neither declaring the invocation nor constructing its future starts the clock.
     let invocation = HandlerInvocation::new(BUDGET).expect("budget");
     advance(BUDGET / 4).await;
     let execution = invocation.execute(&handler, json!({ "mode": "park" }));
@@ -299,7 +286,6 @@ async fn destroying_the_execution_before_work_ends_the_invocation() {
     let (probe, mut reports) = probe();
     let invoked = Arc::clone(&probe.invoked);
     let handler = probe.into_job_handler();
-    // Never polled: no handler ran, and dropping it is not an error.
     drop(
         HandlerInvocation::new(BUDGET)
             .expect("budget")
@@ -307,8 +293,6 @@ async fn destroying_the_execution_before_work_ends_the_invocation() {
     );
     assert!(reports.try_recv().is_err());
 
-    // Polled until the handler parks before its work, then destroyed, as a
-    // worker task abort would be.
     let mut execution = Box::pin(
         HandlerInvocation::new(BUDGET)
             .expect("budget")
@@ -441,8 +425,6 @@ impl JobContract for Contract {
     }
 }
 
-/// A typed handler that only accepts services, and a legacy handler that
-/// ignores them: both run through the worker's dispatch.
 struct Typed;
 
 #[async_trait]
@@ -515,8 +497,6 @@ async fn typed_and_legacy_handlers_run_through_the_worker_dispatch() {
     assert!(matches!(run.exit, HandlerExit::Returned(Ok(_))));
 }
 
-/// A hand-written dispatch, which the expanded async-trait signature permits,
-/// that panics before it returns a future.
 struct PanicsWhileDispatching;
 
 #[async_trait]
@@ -543,8 +523,6 @@ impl JobHandler for PanicsWhileDispatching {
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_while_dispatching_is_contained_as_the_worker_contains_it() {
-    // The worker calls the dispatch inside its unwind boundary, so a panic
-    // before the handler's future exists is still a contained handler panic.
     let run = HandlerInvocation::new(BUDGET)
         .expect("budget")
         .execute(&PanicsWhileDispatching, json!({}))
@@ -556,7 +534,6 @@ async fn a_panic_while_dispatching_is_contained_as_the_worker_contains_it() {
     assert!(run.exit_hook_panics.is_empty());
 }
 
-/// A `panic_any` payload whose destructor panics again; the drive must never run it.
 struct PanicsWhenDropped;
 
 impl Drop for PanicsWhenDropped {
@@ -565,7 +542,6 @@ impl Drop for PanicsWhenDropped {
     }
 }
 
-/// Panics with an opaque payload, at once or at the native deadline.
 struct OpaquePanic {
     at_deadline: bool,
 }
@@ -616,7 +592,6 @@ async fn opaque_panic_payloads_are_retained_instead_of_dropped() {
     );
 }
 
-/// Panics in its destructor, run when the parked handler future is destroyed.
 struct PanicsWhenDestroyed;
 
 impl Drop for PanicsWhenDestroyed {
@@ -642,8 +617,6 @@ impl JobExecutionHandler for ParksHoldingAPanickingGuard {
 #[tokio::test(start_paused = true)]
 #[should_panic(expected = "probe handler destructor panicked")]
 async fn a_destructor_panic_while_destroying_the_handler_is_not_contained() {
-    // As in the worker, whose unwind boundary also covers polling only, the
-    // destructors the drive runs when the budget elapses are not contained.
     let _ = HandlerInvocation::new(BUDGET)
         .expect("budget")
         .execute(&ParksHoldingAPanickingGuard.into_job_handler(), json!({}))

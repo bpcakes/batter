@@ -49,7 +49,6 @@ pub async fn list_job_logs(
     .await
 }
 
-/// Lists logs within an application-authorized, explicit job visibility scope.
 pub async fn list_job_logs_with_scope(
     pool: &DbPool,
     scope: JobReadScope,

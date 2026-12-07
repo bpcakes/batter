@@ -628,8 +628,6 @@ async fn terminal_observer_shutdown_delivers_after_multiple_hanging_observer_cal
 
 #[tokio::test]
 async fn run_worker_loop_exits_when_shutdown_sender_is_dropped() {
-    // The lazy pool deliberately points at an invalid port. This test asserts
-    // the loop observes a closed shutdown channel before attempting any claim.
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/runledger")
         .expect("construct lazy pool");

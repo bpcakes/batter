@@ -30,8 +30,6 @@ fn child_fixture() {
     }
 }
 
-/// Negative control: Rust's default hook prints all three string payloads and
-/// every recorded location, so the oracle below would see a disclosure.
 #[test]
 fn default_hook_control_prints_the_payloads() {
     let finished = fixture::run("default-hook", Launch::default());
@@ -75,12 +73,9 @@ fn caught_panics_report_each_location_and_no_payload() {
             ],
         )
         .expect_redacted(4);
-    // Repository panic detectors still classify the redacted line as a panic.
     assert!(finished.stderr().check().is_err());
 }
 
-/// The libtest test-thread boundary: libtest's failure status equals std's
-/// status for a panic escaping `main`. A real `fn main` is not executed here.
 #[test]
 fn an_uncaught_panic_ends_the_process_with_the_same_status() {
     let control = fixture::run("uncaught-default", Launch::default());
@@ -122,9 +117,6 @@ fn a_spawned_thread_panic_reaches_its_join_with_the_payload_intact() {
         .expect_redacted(1);
 }
 
-/// The report does not wait for the `Stderr` lock that another thread holds
-/// from before the panic until after the report; a hook that took the lock
-/// would block until the parent's guard killed the child.
 #[test]
 fn the_report_does_not_wait_for_a_held_stderr_lock() {
     fixture::run("stderr-lock-held", Launch::default())
@@ -140,9 +132,6 @@ fn the_report_does_not_wait_for_a_held_stderr_lock() {
         .expect_redacted(1);
 }
 
-/// With no descriptor left to duplicate standard error, the hook writes
-/// nothing instead of taking the `Stderr` lock; the panic still unwinds with
-/// its payload.
 #[test]
 fn at_the_descriptor_limit_the_hook_writes_nothing() {
     let launch = Launch {
@@ -162,11 +151,6 @@ fn at_the_descriptor_limit_the_hook_writes_nothing() {
         .expect_silent(1);
 }
 
-/// Constructing the hook installs nothing, and Batter entrypoints that own
-/// process-wide signal handlers or catch panics keep the application's hook
-/// installed and unwrapped, passing each panic they catch to it once. The
-/// in-child controls show that the identity check sees a wrapper and the
-/// count sees a hook swapped out around a panic.
 #[test]
 fn batter_entrypoints_keep_the_application_installed_hook() {
     let finished = fixture::run("entrypoints", Launch::default());

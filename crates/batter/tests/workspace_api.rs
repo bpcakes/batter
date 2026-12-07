@@ -13,7 +13,6 @@ use syn::{
     visit::{self, Visit},
 };
 
-// Existing Runledger cuts tracked in batter-cmuo. Removing an item also retires its exemption.
 const LEGACY: &[(&str, &[&str])] = &[
     (
         "runledger/runledger-core/src/jobs/runtime_types.rs",
@@ -221,7 +220,6 @@ fn public_attributes_follow_the_workspace_contract() {
 #[test]
 fn attributes_distinguish_public_items_from_examples_and_private_helpers() {
     let file = syn::parse_quote! {
-        /// `#[deprecated]` in rustdoc
         pub struct Plain;
         #[deprecated] fn internal() {}
         #[cfg_attr(feature="old", deprecated)] pub type Alias = u8;

@@ -53,8 +53,6 @@ fn bootstrap_keeps_macros_off_until_the_real_dispatch_is_registered() {
 struct BootstrapProbe;
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BootstrapProbe {
     fn on_register_dispatch(&self, _: &tracing::Dispatch) {
-        // Called after insertion, before the real dispatch's cache rebuild.
-        // The sentinel must not have enabled macros in the preceding window.
         assert_eq!(
             tracing::level_filters::LevelFilter::current(),
             tracing::level_filters::LevelFilter::OFF
@@ -75,8 +73,6 @@ fn child_fixture() {
             _ => panic!("unknown dispatch case"),
         };
         tracing::dispatcher::with_default(&dispatch, || {
-            // First hit is on a thread with no default subscriber. The helper
-            // must not enable this span or silently install a global default.
             std::thread::spawn(|| {
                 assert!(tracing::dispatcher::get_default(|d| {
                     d.is::<tracing::subscriber::NoSubscriber>()

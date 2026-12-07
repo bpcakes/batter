@@ -128,8 +128,6 @@ impl AttemptPolicy {
         })
     }
 
-    /// The delay after `failures` consecutive failures: the initial delay
-    /// doubled per earlier failure, saturating, and capped at the maximum.
     fn failure_delay(&self, failures: NonZeroU32) -> QuotaPeriod {
         const DOUBLING: NonZeroU64 = NonZeroU64::MIN.saturating_add(1);
         self.initial_delay.scaled(

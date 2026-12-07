@@ -55,9 +55,6 @@ impl Drop for BlockingPanicSignal {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::SeqCst);
         let _ = self.drop_entered.take().expect("one destruction").send(());
-        // Disconnection also releases the task if a test assertion fails.
-        // Keep the executor schedulable while this synchronous destructor is
-        // held open: this tests stop ordering, not Tokio worker starvation.
         tokio::task::block_in_place(|| {
             let _ = self.drop_release.recv();
         });

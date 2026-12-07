@@ -1,8 +1,3 @@
-//! The batch owns lock preparation and processing on the same transaction.
-//! Successful preparation precedes every row savepoint; rolling a row back
-//! cannot invalidate the retained run witness. No row can reattempt preparation
-//! after another row has already mutated a workflow step.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::jobs::workflows::{WorkflowRunRowLock, lock_workflow_run_for_reaper_tx};

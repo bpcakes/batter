@@ -1,4 +1,3 @@
-//! The native invocation owns borrowed work, retained intent and final-state SQL.
 use super::*;
 use super::{exchange::Exchange, state::UnresolvedEffectState};
 use batter::{
@@ -6,6 +5,20 @@ use batter::{
     operation::{PhaseOutcome, PhasedFailure},
     runledger::{LateJobFinalization, LateJobSettlement},
 };
+
+/// Time left after provider waits expire for work to return their action.
+pub(super) const WORK_WAIT_MARGIN: Duration = Duration::from_millis(100);
+
+/// Bound admission and provider waits earlier than the work-phase deadline so
+/// an expired wait returns its action instead of being destroyed by the adapter.
+pub(super) fn work_wait_budget(phase: &OperationContext) -> batter::operation::OperationOwner {
+    phase.child_until(
+        phase
+            .deadline()
+            .checked_sub(WORK_WAIT_MARGIN)
+            .unwrap_or_else(tokio::time::Instant::now),
+    )
+}
 
 pub(super) enum Action {
     Complete,
@@ -186,7 +199,11 @@ impl PhasedJobHandler for Invocation<'_> {
         JobType::new(DELIVERY_JOB_TYPE)
     }
     async fn work(&self, scope: JobWork<'_>, _: Value) -> Result<Action, JobFailure> {
-        self.prepare(scope.execution(), scope.context()).await
+        // Admission and provider waits end before the phase deadline, so an
+        // expired wait returns its action here. Work the adapter destroys at the
+        // phase deadline is an interrupted callback and denies dependency cleanup.
+        let waits = work_wait_budget(scope.context());
+        self.prepare(scope.execution(), waits.context()).await
     }
     fn settle_late<'a>(
         &'a self,
@@ -202,7 +219,6 @@ impl PhasedJobHandler for Invocation<'_> {
             Ok(action) => return self.finish(scope.execution(), action).await,
             Err(failure) => failure,
         };
-        // A result returned at the boundary is evidence even when it arrived late.
         if let Ok(action) = failure.returned_result() {
             return self.finish(scope.execution(), action).await;
         }
@@ -226,11 +242,7 @@ impl PhasedJobHandler for Invocation<'_> {
                 "Provider work phases could not be derived from this invocation.",
             ),
             PhasedJobFailure::Phases(PhasedFailure::Report(report)) => {
-                if report.work_observer_panic().is_some()
-                    || report.finalization_observer_panic().is_some()
-                    || phase_panicked(report.work())
-                    || phase_panicked(report.finalization())
-                {
+                if phase_panicked(report.work()) || phase_panicked(report.finalization()) {
                     return JobFailure::panicked("job.handler_panic", "Job handler panicked.");
                 }
                 if let Err(work) = report.work().classify()

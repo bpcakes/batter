@@ -1,6 +1,3 @@
-//! One request's owned-body start: the continuation admission records and the
-//! request method, with the rule for the length a built response declares.
-
 use crate::lock;
 use axum::{
     extract::Request,
@@ -14,8 +11,6 @@ use batter_core::lifecycle::low_level::OperationContinuation;
 use http_body::SizeHint;
 use std::sync::{Arc, Mutex};
 
-/// One request's owned-body start: a single allocation per admitted request,
-/// shared by every clone of its admission record.
 #[derive(Clone)]
 pub(crate) struct BodyStart(Arc<Shared>);
 
@@ -25,7 +20,6 @@ struct Shared {
 }
 
 impl BodyStart {
-    /// Admission's record for `request`.
     pub(crate) fn new(request: &Request, continuation: OperationContinuation) -> Self {
         Self(Arc::new(Shared {
             method: request.method().clone(),
@@ -37,12 +31,6 @@ impl BodyStart {
         lock(&self.0.continuation).take()
     }
 
-    /// Read the length that classifies completion and the initial transport
-    /// size hint from the built response, querying the source at most once.
-    ///
-    /// Contentless responses declare no length for outcome accounting. Axum
-    /// can still use the hint for a HEAD or conditional GET representation
-    /// length, or to strip a nonempty successful CONNECT body.
     pub(super) fn hand_over_size(
         &self,
         parts: &Parts,
@@ -103,9 +91,6 @@ fn carries_no_content(method: &Method, status: StatusCode) -> bool {
         || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
 }
 
-/// A `Content-Length` that states one length: every value plain decimal
-/// digits (RFC 9110, section 8.6), and all values equal. Any other header
-/// declares nothing here.
 fn content_length(headers: &HeaderMap) -> Option<u64> {
     let mut values = headers
         .get_all(CONTENT_LENGTH)
@@ -115,7 +100,6 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
     values.all(|value| value == Some(first)).then_some(first)
 }
 
-/// No sign, no whitespace, no overflow.
 fn digits(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() {
         return None;

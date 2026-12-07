@@ -71,7 +71,6 @@ struct Events(Arc<Mutex<Vec<Completion>>>);
 impl<S: Subscriber> Layer<S> for Events {
     fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
         let mut fields = Fields::default();
-        // Only read this event's fields: span formatting cannot satisfy the oracle.
         event.record(&mut fields);
         if event.metadata().target() == "batter"
             && fields.0.get("message")
@@ -266,7 +265,6 @@ fn dropped_future_keeps_event_fields_and_first_poll_dispatch_without_info_spans(
                 Poll::Ready(())
             })
             .await;
-            // WithSubscriber protects polling only; Batter must protect destruction.
             drop(future);
         });
         events.assert_completion(Level::WARN, None, "dropped", "/records/{id}", "GET");

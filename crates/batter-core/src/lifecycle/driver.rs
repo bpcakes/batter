@@ -321,8 +321,6 @@ impl SupervisorObserver {
     /// another runtime cannot recover that outcome. An already published outcome
     /// remains available after runtime shutdown.
     pub async fn wait_report(&self) -> DriverOutcome {
-        // Only start constructs this channel. Its monitor owns the sender until
-        // publishing, independently of all owners and control handles.
         wait_published(self.completion.clone())
             .await
             .expect("owned driver retains completion sender")
@@ -679,8 +677,6 @@ where
             tracing::error!(target: "batter", "owned process coordinator terminated without a shutdown report");
         }
     };
-    // This is the explicit daemon monitor: finite, one per started driver,
-    // owns the coordinator JoinHandle, and publishes every joined outcome.
     drop(tokio::spawn(scoped_dispatch::scope(
         monitor.in_current_span(),
     )));

@@ -1,5 +1,3 @@
-//! Shared observation of native-owned descendant joins.
-
 use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -104,7 +102,6 @@ enum RuntimeTaskDisposition {
     OwnerCancelled,
 }
 
-/// A native descendant whose join has not completed at the report boundary.
 #[derive(Clone, Debug)]
 pub struct UnsettledRuntimeTask {
     pub task: &'static str,
@@ -220,7 +217,6 @@ struct State {
     callbacks: CallbackHistory,
 }
 
-/// The supervisor retains this registry independently of individual loop futures.
 #[derive(Clone, Default)]
 pub(crate) struct TaskRegistry(Arc<RegistryInner>);
 
@@ -384,9 +380,6 @@ impl TaskRegistry {
         )
     }
 
-    /// The prepared task couples provenance and live initiating state. The
-    /// registry derives both cancellation classification and phase-specific
-    /// abort behavior from that single private type.
     pub(crate) fn spawn_shutdown_signal_on(
         &self,
         runtime: &tokio::runtime::Handle,

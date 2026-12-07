@@ -18,8 +18,6 @@ pub(super) struct PendingLoop {
 }
 pub(super) type PendingLoops = HashMap<&'static str, PendingLoop>;
 
-/// Keep the decision that controls settlement on its owner so interruption cannot
-/// erase a rejected deadline after the zero-allowance fallback has been used.
 pub(super) enum ShutdownBudgetDecision {
     Representable(RuntimeShutdownBudget),
     Unrepresentable { total: Duration },
@@ -54,9 +52,6 @@ impl ShutdownBudgetDecision {
 }
 
 impl TaskGroup {
-    /// Owner destruction is not a settlement boundary. Preserve observations
-    /// already made, request cancellation of remaining native work, and explicitly
-    /// deny cleanup even when there are no known outstanding tasks.
     pub(crate) fn interrupted_report(
         &mut self,
         shutdown: &ShutdownSignal,
@@ -110,8 +105,6 @@ impl TaskGroup {
         shutdown.request();
     }
 
-    /// Observe existing native outcomes before enabling another stop source.
-    /// Only join handles are polled; application futures stay on their tasks.
     pub(crate) fn collect_finished(
         &mut self,
         shutdown: &ShutdownSignal,
@@ -183,7 +176,6 @@ impl TaskGroup {
         F: Future<Output = ()>,
         H: Future<Output = ()>,
     {
-        // Fixture signals stay outside the production native settlement future.
         let report = self.run_report_inner(budget, shutdown, descendants, before_final_harvest);
         tokio::pin!(report);
         tokio::select! {
@@ -216,7 +208,6 @@ impl TaskGroup {
             })
             .collect();
         let mut joined = join_runtime_tasks(tasks);
-        // These observations belong to the owner, not this cancellable future.
         let pending = &mut self.pending;
         let records = &mut self.records;
         loop {
@@ -323,8 +314,6 @@ fn record_result(
 ) {
     if !matches!(result, Ok(RuntimeLoopExit::Shutdown)) {
         if let Err(source) = &result {
-            // A panicking loop never reaches RuntimeTaskFuture's completion log,
-            // so this is the only place the join cause is recorded.
             debug!(
                 task = name,
                 task_id = %source.id(),

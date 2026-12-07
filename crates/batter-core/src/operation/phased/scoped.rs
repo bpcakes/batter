@@ -1,13 +1,9 @@
-//! Borrowing execution kernel for adapters that own the containing invocation.
 use super::{PhaseOutcome, PhasedFailure, PhasedReport};
 use crate::{
-    PanicPayload, command,
+    command,
     operation::{OperationContext, OperationPhases},
 };
-use std::{
-    future::Future,
-    panic::{AssertUnwindSafe, catch_unwind},
-};
+use std::future::Future;
 
 /// Lower-level adapter protocol for a host-owned, borrowing invocation.
 ///
@@ -49,13 +45,6 @@ pub trait ScopedPhases: Send {
         context: &'a OperationContext,
     ) -> impl Future<Output = Result<Self::Work, Self::WorkError>> + Send + 'a;
 
-    /// Observe the work outcome synchronously after destruction and before
-    /// cancelling the work context or entering finalization. Also called when
-    /// preflight rejected work before the callback was invoked.
-    /// A panic is retained on [`PhasedReport::work_observer_panic`]. Finalization
-    /// still runs if its context admits it and receives the original work outcome.
-    fn work_finished(&mut self, _work: &PhaseOutcome<Self::Work, Self::WorkError>) {}
-
     /// Execute only after work's future has been destroyed and its context
     /// cancelled. A returned work error or panic cannot skip this call.
     fn finalize<'a>(
@@ -63,16 +52,6 @@ pub trait ScopedPhases: Send {
         context: &'a OperationContext,
         work: &'a PhaseOutcome<Self::Work, Self::WorkError>,
     ) -> impl Future<Output = Result<Self::Final, Self::FinalError>> + Send + 'a;
-
-    /// Observe the finalization outcome after destruction and before cancelling
-    /// its context or returning the combined result. Includes preflight refusal.
-    /// A panic is retained on [`PhasedReport::finalization_observer_panic`].
-    /// Either observer panic fails the combined result and preserves both outcomes.
-    fn finalization_finished(
-        &mut self,
-        _finalization: &PhaseOutcome<Self::Final, Self::FinalError>,
-    ) {
-    }
 }
 
 /// Checked adapter result; success requires both phases to succeed.
@@ -109,11 +88,8 @@ pub async fn drive_phases<P: ScopedPhases>(
         )
         .await;
         let work = PhaseOutcome::new(result, interruption, destruction);
-        let work_observer_panic = catch_unwind(AssertUnwindSafe(|| driver.work_finished(&work)))
-            .err()
-            .map(PanicPayload::new);
         phases.work.cancel();
-        let mut final_scope = (&mut *driver, &phases.finalization, &work);
+        let mut final_scope = (driver, &phases.finalization, &work);
         let (result, interruption, destruction) = command::run_work(
             &mut final_scope,
             &phases.finalization,
@@ -121,18 +97,10 @@ pub async fn drive_phases<P: ScopedPhases>(
             &mut command::NoSignals,
         )
         .await;
-        let finalization = PhaseOutcome::new(result, interruption, destruction);
-        let finalization_observer_panic = catch_unwind(AssertUnwindSafe(|| {
-            driver.finalization_finished(&finalization)
-        }))
-        .err()
-        .map(PanicPayload::new);
         phases.finalization.cancel();
         PhasedReport {
             work,
-            finalization,
-            work_observer_panic,
-            finalization_observer_panic,
+            finalization: PhaseOutcome::new(result, interruption, destruction),
         }
         .into_owned_checked()
     })

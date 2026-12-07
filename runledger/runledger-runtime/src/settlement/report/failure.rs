@@ -29,14 +29,15 @@ use crate::config::JobsConfigValidationError;
 /// [`RuntimeShutdownReport::classify`]: crate::RuntimeShutdownReport::classify
 #[derive(Clone)]
 pub enum RuntimeShutdownFailure {
-    /// The external stop input returned an error retained by the report.
-    Signal { source: RuntimeShutdownSignalError },
+    Signal {
+        source: RuntimeShutdownSignalError,
+    },
     /// The external stop input panicked while it was polled or destroyed.
     /// Detailed, redacted-by-default evidence remains on the report.
     SignalPanicked,
-    /// A supervised loop returned `Completed` instead of the expected shutdown exit.
-    LoopExitedUnexpectedly { task: &'static str },
-    /// A supervised loop rejected its configuration after build validation.
+    LoopExitedUnexpectedly {
+        task: &'static str,
+    },
     LoopInvalidConfig {
         task: &'static str,
         source: JobsConfigValidationError,
@@ -56,30 +57,39 @@ pub enum RuntimeShutdownFailure {
     },
     /// A handler, observer or hook was interrupted while stopping, so
     /// descendants it may have created cannot be accounted for.
-    CallbackInterrupted { callback: &'static str },
+    CallbackInterrupted {
+        callback: &'static str,
+    },
     /// The bounded history evicted evidence of at least this many stop-time
     /// callback interruptions or best-effort descendant aborts. The report's
     /// [history](crate::RuntimeShutdownReport::callback_history) retains the bounds.
     ///
     /// Migration: match `EvictedStopInterruptions` for the former
     /// `CallbackInterrupted { callback: "truncated_stop_history" }` fallback.
-    EvictedStopInterruptions { at_least: NonZeroU64 },
+    EvictedStopInterruptions {
+        at_least: NonZeroU64,
+    },
     /// Callbacks were interrupted before stopping began. This count never
     /// expires and disqualifies cooperative cleanup on
     /// [`crate::RuntimeShutdownReport::classify`];
     /// [`crate::low_level::classify_assuming_owned_callbacks`] permits cleanup
     /// only when the caller explicitly accepts callback-ownership obligations.
-    EarlierCallbackInterruptions { count: u64 },
+    EarlierCallbackInterruptions {
+        count: u64,
+    },
     /// Callback or best-effort abort interruptions preceded the native request,
     /// but their clock samples failed. Cleanup cannot be authorized.
     ///
     /// Migration: exhaustive matches on `RuntimeShutdownFailure` must handle
     /// `UnsampledInterruptions` for pre-request history without timestamps.
-    UnsampledInterruptions { count: NonZeroU64 },
+    UnsampledInterruptions {
+        count: NonZeroU64,
+    },
     /// Native work had not settled when the graceful allowance elapsed.
     GracefulTimeout,
-    /// Tasks did not settle within the total allowance after aborting.
-    AbortTimeout { unjoined: NonZeroUsize },
+    AbortTimeout {
+        unjoined: NonZeroUsize,
+    },
     /// The budget could not be represented as a deadline, so no settlement time
     /// was allowed. [`RuntimeShutdownReport::deadline_error`] retains the
     /// rejected allowance. Validation at construction cannot prove that the

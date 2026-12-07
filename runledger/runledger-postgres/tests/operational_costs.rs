@@ -1,4 +1,3 @@
-//! Reproducible diagnostic, deliberately excluded from timing-sensitive CI.
 use std::time::Instant;
 
 use runledger_core::jobs::{
@@ -20,7 +19,6 @@ fn report(label: &str, mut samples: Vec<f64>) {
 }
 
 async fn reads(pool: &DbPool) {
-    // Deterministic, individually varied text; payload/checkpoint/output are deliberately wide.
     sqlx::raw_sql(
         "INSERT INTO job_queue (job_type, max_attempts, payload, checkpoint, output, created_at)
         SELECT 'cost.job', 3, jsonb_build_object('data', data), jsonb_build_object('data', data),
@@ -105,8 +103,6 @@ async fn compact_reads(pool: &DbPool) {
             samples,
         );
     }
-    // Compare equal projections/decoding. Derive the offset counterpart from
-    // the actual prepared public cursor query, changing pagination only.
     let cursor_sql: String = sqlx::query_scalar(
         "SELECT statement FROM pg_prepared_statements
         WHERE statement LIKE 'SELECT id, job_type,%'

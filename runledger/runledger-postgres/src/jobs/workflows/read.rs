@@ -58,7 +58,6 @@ pub async fn get_workflow_run_by_id(
     .await
 }
 
-/// Loads a workflow run within an explicit read-visibility scope.
 pub async fn get_workflow_run_by_id_with_scope(
     pool: &DbPool,
     scope: WorkflowRunReadScope,
@@ -142,7 +141,6 @@ pub async fn list_workflow_steps(
     .await
 }
 
-/// Lists workflow steps within an explicit read-visibility scope.
 pub async fn list_workflow_steps_with_scope(
     pool: &DbPool,
     scope: WorkflowRunReadScope,
@@ -216,7 +214,6 @@ pub async fn list_workflow_steps_page(
     .await
 }
 
-/// Lists a page of workflow steps within an explicit read-visibility scope.
 pub async fn list_workflow_steps_page_with_scope(
     pool: &DbPool,
     scope: WorkflowRunReadScope,
@@ -295,7 +292,6 @@ pub async fn count_workflow_steps(
     .await
 }
 
-/// Counts workflow steps within an explicit read-visibility scope.
 pub async fn count_workflow_steps_with_scope(
     pool: &DbPool,
     scope: WorkflowRunReadScope,
@@ -337,7 +333,6 @@ pub async fn list_workflow_runs(
     list_workflow_runs_with_scope(pool, &scoped_filter).await
 }
 
-/// Lists workflow runs within an explicit read-visibility scope.
 pub async fn list_workflow_runs_with_scope(
     pool: &DbPool,
     filter: &WorkflowRunReadListFilter<'_>,
@@ -398,7 +393,6 @@ pub async fn count_workflow_runs(
     count_workflow_runs_with_scope(pool, &scoped_filter).await
 }
 
-/// Counts workflow runs within an explicit read-visibility scope.
 pub async fn count_workflow_runs_with_scope(
     pool: &DbPool,
     filter: &WorkflowRunReadCountFilter<'_>,
@@ -439,7 +433,6 @@ pub async fn get_latest_workflow_run_by_type(
     .await
 }
 
-/// Loads the latest workflow run within an explicit read-visibility scope.
 pub async fn get_latest_workflow_run_by_type_with_scope(
     pool: &DbPool,
     scope: WorkflowRunReadScope,
@@ -499,7 +492,6 @@ pub async fn list_workflow_step_dependencies(
     .await
 }
 
-/// Lists workflow step dependencies within an explicit read-visibility scope.
 pub async fn list_workflow_step_dependencies_with_scope(
     pool: &DbPool,
     scope: WorkflowRunReadScope,
@@ -558,8 +550,6 @@ pub async fn list_workflow_step_dependencies_page(
     .await
 }
 
-/// Lists a page of workflow step dependencies within an explicit
-/// read-visibility scope.
 pub async fn list_workflow_step_dependencies_page_with_scope(
     pool: &DbPool,
     scope: WorkflowRunReadScope,
@@ -621,7 +611,6 @@ pub async fn count_workflow_step_dependencies(
     .await
 }
 
-/// Counts workflow step dependencies within an explicit read-visibility scope.
 pub async fn count_workflow_step_dependencies_with_scope(
     pool: &DbPool,
     scope: WorkflowRunReadScope,

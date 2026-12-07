@@ -23,8 +23,6 @@ struct DestructionProbe {
     final_destroyed: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Failure>>>,
 }
-// Spell out async_trait's future ABI so the callback itself can panic on Drop
-// after returning. An async-body guard would panic before returning its value.
 impl PhasedJobHandler for DestructionProbe {
     type Output = usize;
     type Error = &'static str;
@@ -101,11 +99,13 @@ async fn native_adapter_retains_callback_returns_and_destruction_panics() {
         assert!(
             matches!(run.exit, HandlerExit::Returned(Err(ref e)) if e.code == "test.phase_destruction")
         );
+        assert!(final_destroyed.load(Ordering::SeqCst));
+        // Each phase returned, then panicked while destroyed: one report each,
+        // whether the returned value was a success or an error.
         assert_eq!(
-            run.callback_interruptions,
+            run.contained_interruptions,
             [JobCallbackInterruption::Panicked; 2]
         );
-        assert!(final_destroyed.load(Ordering::SeqCst));
         let Some(PhasedJobFailure::Phases(PhasedFailure::Report(report))) =
             failure.lock().unwrap().take()
         else {

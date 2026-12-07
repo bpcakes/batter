@@ -267,7 +267,6 @@ async fn extracted_cleanup_completes_after_supervisor_signals_cancellation() {
     supervisor
         .on_cleanup("resource", move || async move {
             assert!(observed_shutdown.is_cancelled());
-            // Teardown has its own context; process cancellation cannot skip it.
             let cleanup =
                 batter_core::operation::OperationOwner::new(Duration::from_secs(1))?.into_context();
             cleanup
@@ -333,7 +332,6 @@ async fn admission_precedence_covers_startup_capacity_drain_and_completion() {
     .await;
     assert_rejections(&process, ProcessAdmissionError::NotReady);
     let driver = pending_driver.approve_readiness();
-    // Keep the admitted task queued so its only permit cannot be released yet.
     let receipt = process
         .try_spawn("queued", |_| async { Ok::<_, Fatal<Infallible>>(7) })
         .unwrap();

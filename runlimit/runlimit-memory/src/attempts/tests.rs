@@ -1,4 +1,3 @@
-//! Tests that read the store's retained state directly.
 use super::{AttemptState, Clock, MemoryAttemptError, MemoryAttemptLimiter};
 use runlimit_core::{
     KeyHasher, PolicyId, QuotaPeriod, ScopeId,
@@ -34,7 +33,6 @@ fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
 }
 
-/// Initial delay 10 ms, cap 40 ms, quiet period 100 ms, lease 20 ms.
 fn policy() -> AttemptPolicy {
     let period = |value| QuotaPeriod::new(ms(value)).unwrap();
     AttemptPolicy::new(
@@ -69,14 +67,10 @@ fn a_refused_lease_deadline_still_stores_the_settled_subject() {
     let AttemptAdmission::Admitted(_abandoned) = limiter.admit(subject).unwrap() else {
         panic!("first admission was denied");
     };
-    // This scan rests the cursor on the only entry, so the next admission's
-    // scan examines nothing and the evaluation alone settles the subject.
     assert!(matches!(
         limiter.admit(subject).unwrap(),
         AttemptAdmission::Denied(AttemptDenial::Busy { .. })
     ));
-    // 140 ms later the lease has expired and its quiet period has passed,
-    // and no 20 ms lease fits in the 10 ms left.
     *clock.0.lock().unwrap() = end.saturating_sub(ms(10));
     assert!(matches!(
         limiter.admit(subject),
@@ -98,13 +92,11 @@ fn an_exhausted_receipt_sequence_still_stores_the_settled_subject() {
     let AttemptAdmission::Admitted(_abandoned) = limiter.admit(subject).unwrap() else {
         panic!("first admission was denied");
     };
-    // As above, this scan rests the cursor on the only entry.
     assert!(matches!(
         limiter.admit(subject).unwrap(),
         AttemptAdmission::Denied(AttemptDenial::Busy { .. })
     ));
     limiter.state.lock().unwrap().generation = u64::MAX;
-    // The lease expired at 20 ms and its failure cleared at 120 ms.
     clock.0.store(120, Ordering::SeqCst);
     assert!(matches!(
         limiter.admit(subject),
@@ -127,8 +119,6 @@ fn cleanup_stores_the_failure_of_an_expired_lease_it_retains() {
     else {
         panic!("first admission was denied");
     };
-    // Another subject's admission scans the first entry after its 20 ms
-    // deadline and inside its quiet period, so it is retained as a failure.
     clock.0.store(25, Ordering::SeqCst);
     let AttemptAdmission::Admitted(_held) = limiter
         .admit(hasher.hash_attempt_for(&policy, b"second"))
@@ -170,9 +160,6 @@ fn completing_an_expired_receipt_counts_the_expiry_without_waiting_for_an_admiss
         limiter.complete(expired, AttemptOutcome::Success).unwrap(),
         AttemptCompletionResult::Stale
     );
-    // The stale completion did not apply its success, but the entry no
-    // longer claims a lease: the expiry is the first failure, dated at the
-    // 20 ms deadline rather than at the 25 ms it was noticed.
     assert_eq!(
         stored(&limiter),
         Some(AttemptState::Failed(FailedAttempts::new(
@@ -189,8 +176,6 @@ fn completing_an_expired_receipt_counts_the_expiry_without_waiting_for_an_admiss
         AttemptAdmission::Denied(denial) if denial == backoff
     ));
 
-    // A stale completion that finds the quiet period over releases the
-    // capacity slot at once instead of leaving it to a later cleanup scan.
     clock.0.store(30, Ordering::SeqCst);
     let AttemptAdmission::Admitted(quiet) = limiter.admit(subject).unwrap() else {
         panic!("admission after the delay was denied");

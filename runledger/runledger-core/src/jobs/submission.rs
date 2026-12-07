@@ -5,8 +5,6 @@ use uuid::Uuid;
 
 use super::{JobSpec, JobSpecError, JobStage, JobType};
 
-/// Associates a durable identity with its payload; no runtime clients are needed.
-/// Serde attributes and application decoding policy define the wire format.
 pub trait JobContract {
     type Payload: Serialize + DeserializeOwned + Send;
 

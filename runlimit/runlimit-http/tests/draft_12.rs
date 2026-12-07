@@ -1,9 +1,4 @@
 //! Golden `draft-ietf-httpapi-ratelimit-headers-12` fields.
-//!
-//! The expected values follow the draft's own examples where it gives one,
-//! with the policy identifier always encoded as a String item. `RateLimit`
-//! states only an allowance's available quota: no decision states the
-//! effective window `w`, and a denial does not state the quota that remains.
 
 #[path = "fixtures/decisions.rs"]
 mod fixtures;
@@ -22,8 +17,6 @@ fn service_value(name: &str, allowance: Allowance) -> String {
 
 #[test]
 fn encodes_the_draft_12_fixed_window_example() {
-    // -12 appendix A.2.1: 99 quota units left of a 100-per-minute policy. The
-    // example's `w=50` is the effective window, which no decision states.
     let policy = fixed_policy(100, Duration::from_mins(1));
     let (field, value) = draft_12::quota_policy("fixedwindow", &policy).unwrap();
 
@@ -37,7 +30,6 @@ fn encodes_the_draft_12_fixed_window_example() {
 
 #[test]
 fn states_the_available_quota_exactly() {
-    // -12 appendix A.1.3, after 40 of 100 units in the first two seconds.
     assert_eq!(
         service_value("basic", allowance(100, 60, Duration::from_secs(58))),
         "\"basic\";a=60"
@@ -60,9 +52,6 @@ fn uses_algorithm_neutral_gcra_policy_metadata() {
 
 #[test]
 fn a_drained_gcra_allowance_states_no_window_it_cannot_keep() {
-    // A GCRA allowance's delay is the time until the whole burst is back, but
-    // one unit returns after a hundredth of it, so `w=100` would make a
-    // client pacing on it wait a hundred times longer than it must.
     let drained = allowance(100, 0, Duration::from_secs(100));
 
     assert_eq!(service_value("upload", drained), "\"upload\";a=0");

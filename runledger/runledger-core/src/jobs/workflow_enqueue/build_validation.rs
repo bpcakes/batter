@@ -12,7 +12,6 @@ use super::types::{
     WorkflowRunEnqueue, WorkflowStepDependencySpec, WorkflowStepEnqueue, WorkflowStepExecutionKind,
 };
 
-/// Permissive builder input validated before it becomes a [`WorkflowStepEnqueue`].
 #[derive(Debug, Clone)]
 pub(super) struct WorkflowStepEnqueueInput<'a> {
     pub(super) step_key: StepKey<'a>,

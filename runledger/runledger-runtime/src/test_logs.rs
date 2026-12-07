@@ -1,15 +1,9 @@
-//! Test-only tracing capture and panic-payload redaction checks.
-//!
-//! [`capture_logs`] installs a thread-local subscriber, so capturing tests run
-//! on a current-thread runtime or call the logging code directly.
-
 use std::{
     io::{self, Write},
     sync::{Arc, Mutex, OnceLock},
 };
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
 
-/// A private payload that must never reach runtime diagnostics.
 pub(crate) const PANIC_SENTINEL: &str = "runledger-private-panic-payload-6d1f";
 
 #[derive(Clone, Default)]
@@ -31,7 +25,6 @@ impl LogBuffer {
         String::from_utf8(self.0.lock().expect("log buffer").clone()).expect("UTF-8 tracing")
     }
 
-    /// Asserts that `message` was logged and that no panic payload was.
     pub(crate) fn assert_redacted_event(&self, message: &str) {
         let text = self.text();
         assert!(text.contains(message), "missing {message:?} in {text}");
@@ -62,7 +55,6 @@ pub(crate) fn capture_logs(log: &LogBuffer) -> tracing::subscriber::DefaultGuard
     tracing::dispatcher::set_default(&dispatch)
 }
 
-/// The two payload types that panic formatting can print.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SentinelPayload {
     Owned,
@@ -80,7 +72,6 @@ impl SentinelPayload {
     }
 }
 
-/// A real panicked join whose `Display` and `Debug` print the sentinel.
 pub(crate) async fn panicked_join_error(payload: SentinelPayload) -> tokio::task::JoinError {
     let error = tokio::spawn(async move { payload.raise() })
         .await

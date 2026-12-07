@@ -1,5 +1,3 @@
-//! Diagnostics for the coordination-claim cleanup that follows a lease batch.
-
 use tracing::{info, warn};
 
 pub(super) fn log_claim_cleanup(

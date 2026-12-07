@@ -206,13 +206,10 @@ pub mod prelude {
     };
 }
 
-/// Reason a low-level runtime loop exited.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RuntimeLoopExit {
-    /// The loop observed a shutdown request or a closed shutdown channel.
     Shutdown,
-    /// The loop rejected invalid runtime-loop configuration before polling.
     InvalidConfig(config::JobsConfigValidationError),
     /// The loop completed without observing shutdown. Supervisors treat this as
     /// an unexpected task exit.

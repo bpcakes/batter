@@ -1,7 +1,3 @@
-//! A listener that reports when the server first reads request bytes, so a
-//! test can start shutdown once a connection is no longer a fresh one instead
-//! of guessing with a fixed sleep. Reads and writes pass through unchanged.
-
 use axum::serve::Listener;
 use std::{
     io,
@@ -16,7 +12,6 @@ use tokio::{
     sync::Notify,
 };
 
-/// Wraps the bound listener; `read` is notified when a server read returns bytes.
 pub(super) struct FirstRead {
     pub(super) inner: TcpListener,
     pub(super) read: Arc<Notify>,
@@ -51,8 +46,6 @@ impl AsyncRead for Reported {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
         if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            // The server keeps these bytes buffered once this poll returns;
-            // a stored permit covers a waiter that arrives later.
             self.read.notify_one();
         }
         polled

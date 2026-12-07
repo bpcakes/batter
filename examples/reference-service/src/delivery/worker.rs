@@ -23,8 +23,8 @@ use serde_json::Value;
 use sqlx::PgPool;
 use std::time::Duration;
 
-/// Kept inside the native handler deadline for the retained final-state SQL
-/// that follows provider work, including after provider work expires.
+// Kept inside the native handler deadline for the retained final-state SQL
+// that follows provider work, including after provider work expires.
 const FINAL_STATE_RESERVE: Duration = Duration::from_millis(500);
 const CODE_OPERATION_BUDGET_EXHAUSTED: &str = "delivery.operation_budget_exhausted";
 const CODE_OPERATION_PHASES_UNAVAILABLE: &str = "delivery.operation_phases_unavailable";
@@ -40,7 +40,6 @@ const CODE_ATTEMPTS_EXHAUSTED: &str = "delivery.attempts_exhausted";
 const CODE_MANUAL_RESOLUTION: &str = "delivery.manual_resolution_required";
 const CODE_INVALID_PAYLOAD: &str = "delivery.invalid_payload";
 
-/// Application handler for the one selected provider-effect protocol.
 #[derive(Clone)]
 pub(crate) struct DeliveryWorker {
     pool: PgPool,
@@ -150,7 +149,6 @@ impl DeliveryWorker {
     }
 }
 
-// Detection belongs to work; the terminal write belongs to finalization.
 enum RetainedLoad {
     Snapshot(EffectSnapshot),
     Invariant,

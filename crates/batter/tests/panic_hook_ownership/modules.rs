@@ -1,65 +1,27 @@
-//! Which library source files are test-only, derived from module declarations
-//! rather than file names or directories. A file is test-only when a
-//! `#[cfg(test)]` declaration, or any declaration inside a test-only module,
-//! resolves to it and no production declaration does: a file that a production
-//! `mod` or `#[path]` declaration loads is scanned even when a test module loads
-//! it too. Neither a name such as `tests.rs` nor a place inside a test module's
-//! directory carries an exemption.
-//!
-//! The reader expects rustfmt layout: one declaration per line, its attributes
-//! on the lines directly above it, each possibly wrapped over several lines
-//! until its brackets close. It places no file for a declaration whose
-//! location it does not follow: a `mod` item it cannot read, such as
-//! `mod $name;` in a macro, a `#[path]` inside an inline module, any
-//! declaration inside an inline module that carries a path attribute, a path
-//! set by another attribute such as `cfg_attr`, and a submodule of a file
-//! loaded through `#[path]` without its own `#[path]`. A file that no
-//! declaration resolves to, such as a crate root or a file loaded through one
-//! of those forms, counts as production, and so do its ungated submodules.
-//! Because such a declaration in production code may load a file that a test
-//! module also loads, it leaves no file of its library test-only. A form the
-//! reader does not follow can therefore only make the scan stricter. The
-//! reader does not see Rust code that `include!` inserts or modules that a
-//! procedural macro generates, and it takes a literal `mod` item in a
-//! `macro_rules!` body for a declaration of the file that defines the macro.
-
 use std::{
     collections::BTreeSet,
     path::{Component, Path, PathBuf},
 };
 
-/// Where a declaration's file is, as far as its attributes tell.
 enum Location {
-    /// The default file for its name.
     Default,
-    /// A plain `#[path = "..."]`.
     Path(String),
-    /// Unknown: another attribute names a path, as `cfg_attr` can, or an
-    /// enclosing inline module carries one.
     Unknown,
 }
 
-/// One `mod` declaration, with the inline modules that enclose it.
 struct Declaration {
     name: String,
     gated: bool,
     location: Location,
     inline: bool,
-    /// Enclosing inline modules, outermost first, with their own gating.
     enclosing: Vec<(String, bool)>,
 }
 
-/// A line that declares a module.
 enum Item<'a> {
-    /// `mod NAME;` or `mod NAME {`, as `(NAME, inline)`.
     Module(&'a str, bool),
-    /// A `mod` item the reader cannot read, such as `mod $name;` in a macro,
-    /// with whether it opens a block.
     Unreadable(bool),
 }
 
-/// The module item on `line`, after an optional visibility. A raw identifier
-/// `r#NAME` names the file `NAME`.
 fn module_item(line: &str) -> Option<Item<'_>> {
     let mut rest = line.trim_start();
     if let Some(after) = rest.strip_prefix("pub") {
@@ -83,7 +45,6 @@ fn module_item(line: &str) -> Option<Item<'_>> {
     })
 }
 
-/// Whether `attribute` closes every `[` it opens, outside string literals.
 fn closed(attribute: &str) -> bool {
     let (mut depth, mut in_string, mut escaped) = (0_i32, false, false);
     for character in attribute.chars() {
@@ -99,13 +60,10 @@ fn closed(attribute: &str) -> bool {
     depth <= 0
 }
 
-/// The `mod` declarations of one rustfmt-formatted source file.
 fn declarations(source: &str) -> Vec<Declaration> {
     let mut found = Vec::new();
     let mut attributes: Vec<String> = Vec::new();
-    // An attribute that rustfmt wrapped over several lines, until it closes.
     let mut wrapped: Option<String> = None;
-    // Inline modules still open, as (indent, name, gated, relocated).
     let mut open: Vec<(usize, String, bool, bool)> = Vec::new();
     for line in source.lines() {
         let trimmed = line.trim();
@@ -171,8 +129,6 @@ fn declarations(source: &str) -> Vec<Declaration> {
     found
 }
 
-/// Where `file`'s submodules live: beside `lib.rs`, `main.rs` and `mod.rs`,
-/// and otherwise in a directory named after the file's module.
 fn module_directory(file: &Path) -> PathBuf {
     match file.file_name().and_then(|name| name.to_str()) {
         Some("lib.rs" | "main.rs" | "mod.rs") => file.parent().unwrap().to_path_buf(),
@@ -194,7 +150,6 @@ fn normalize(path: &Path) -> PathBuf {
     normalized
 }
 
-/// The target of a top-level `#[path]` declaration in `file`.
 fn path_target(file: &Path, declaration: &Declaration) -> Option<PathBuf> {
     let Location::Path(path) = &declaration.location else {
         return None;
@@ -203,9 +158,6 @@ fn path_target(file: &Path, declaration: &Declaration) -> Option<PathBuf> {
         .then(|| normalize(&file.parent().unwrap().join(path)))
 }
 
-/// The files that `declaration` in `file` loads: none for an inline module or
-/// a location the reader does not follow, and for a default location both
-/// candidates, since rustc rejects a module that has both (E0761).
 fn targets(
     file: &Path,
     declaration: &Declaration,
@@ -225,10 +177,6 @@ fn targets(
     }
 }
 
-/// Derive which of `sources` are test-only: the files that a `#[cfg(test)]`
-/// declaration or a declaration inside a test-only file resolves to, except
-/// those that production code loads too. A production declaration whose file
-/// the reader cannot place leaves nothing test-only.
 pub(crate) fn test_only(sources: &[(PathBuf, String)]) -> BTreeSet<PathBuf> {
     let parsed: Vec<_> = sources
         .iter()
@@ -242,8 +190,6 @@ pub(crate) fn test_only(sources: &[(PathBuf, String)]) -> BTreeSet<PathBuf> {
                 .filter_map(|declaration| path_target(file, declaration))
         })
         .collect();
-    // Each declaration as (declaring file, gated where it stands, files,
-    // unplaced): an unplaced declaration loads a file the reader cannot name.
     let edges: Vec<_> = parsed
         .iter()
         .flat_map(|(file, declarations)| {
@@ -257,7 +203,6 @@ pub(crate) fn test_only(sources: &[(PathBuf, String)]) -> BTreeSet<PathBuf> {
         })
         .collect();
     let resolved: BTreeSet<&PathBuf> = edges.iter().flat_map(|(_, _, files, _)| files).collect();
-    // Production code starts at every file that no declaration resolves to.
     let mut production: BTreeSet<PathBuf> = sources
         .iter()
         .map(|(file, _)| file)
@@ -276,8 +221,6 @@ pub(crate) fn test_only(sources: &[(PathBuf, String)]) -> BTreeSet<PathBuf> {
             }
         }
         if size == (production.len(), test.len()) {
-            // Production code that loads a file the reader cannot name may
-            // load any test file, so none can be exempt.
             let unplaced = edges.iter().any(|(file, gated, _, unplaced)| {
                 *unplaced && !*gated && production.contains(*file)
             });
@@ -326,8 +269,6 @@ fn only_files_of_cfg_test_modules_are_test_only() {
         file("/src/x/main.rs", ""),
     ];
     let test_only = test_only(&sources);
-    // A file or directory module, a `#[path]` module with its own `#[path]`
-    // submodule, and an inline module with a file submodule.
     for path in [
         "/src/tests.rs",
         "/src/tests/nested.rs",
@@ -340,12 +281,6 @@ fn only_files_of_cfg_test_modules_are_test_only() {
             "{path} is not test-only"
         );
     }
-    // Negative controls: names and places carry no exemption. A `tests`
-    // module without `#[cfg(test)]`, a production `#[path]` module beside a
-    // test one or inside a test module's directory, a test module's file that a
-    // production `#[path]` module also loads, a module declared after an inline
-    // test module closes, the default places of test modules whose path the
-    // reader does not follow, and a nested `main.rs` remain production code.
     for path in [
         "/src/lib.rs",
         "/src/helpers.rs",
@@ -383,17 +318,10 @@ fn production_modules_the_reader_cannot_place_exempt_nothing() {
             ),
         ]
     };
-    // Control: when only test modules load it, the shared file is test-only,
-    // even though a test module holds a declaration the reader cannot place,
-    // and an attribute that rustfmt wrapped keeps the `#[cfg(test)]` above it.
     let control = test_only(&library(""));
     for path in ["/src/shared.rs", "/src/tests.rs"] {
         assert!(control.contains(Path::new(path)), "{path} is not test-only");
     }
-    // A path set through `cfg_attr`, on one line or wrapped by rustfmt, a
-    // `#[path]` inside an inline module, a submodule of a file loaded through
-    // `#[path]` and a `mod` item the reader cannot read, each in production
-    // code and each able to load the shared file, leave nothing test-only.
     for production in [
         "#[cfg_attr(unix, path = \"shared.rs\")]\nmod platform;\n",
         "#[cfg_attr(\n    target_os = \"linux\",\n    path = \"shared.rs\"\n)]\nmod platform;\n",
@@ -407,8 +335,6 @@ fn production_modules_the_reader_cannot_place_exempt_nothing() {
             "{production:?} left {test_only:?} test-only"
         );
     }
-    // A raw identifier names its file without `r#`, so the reader places a
-    // production `mod r#type;` and keeps only its file scanned.
     let test_only = test_only(&[
         file(
             "/src/lib.rs",

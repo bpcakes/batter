@@ -548,7 +548,6 @@ pub enum BatchDecisionView<'a> {
     },
 }
 
-/// Validates a denied input index against its batch size.
 const fn validate_batch_index(
     index: usize,
     batch_size: usize,
@@ -682,10 +681,6 @@ enum DenialWire {
     },
 }
 
-/// The only denial reason a shadow outcome accepts on the wire.
-///
-/// Deserializing a `storage_capacity` reason into a shadow outcome fails as an
-/// unknown variant instead of being parsed and then rejected.
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]

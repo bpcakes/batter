@@ -1,4 +1,3 @@
-//! Compile controls: require the precise lint, rather than any compiler error.
 #![deny(unfulfilled_lint_expectations)]
 
 use batter_core::lifecycle::Fatal;
@@ -11,8 +10,6 @@ use batter_core::{
     },
 };
 
-// These functions are typechecked, not executed: waiting is irrelevant to the
-// lint contract. A missing must_use attribute leaves an unfulfilled expectation.
 #[expect(dead_code, reason = "typechecked lint control, never called")]
 async fn ignored_raw_reports(stack: CleanupStack, budget: CleanupBudget, supervisor: Supervisor) {
     #[expect(
@@ -69,8 +66,6 @@ async fn ignored_after_question_mark(
     Ok(())
 }
 
-// The checked path returns a Result whose success witness may be discarded.
-// This must continue compiling under the exact lint that rejects raw disposal.
 #[expect(dead_code, reason = "typechecked lint control, never called")]
 #[deny(unused_must_use)]
 async fn checked_question_mark(

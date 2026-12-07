@@ -201,7 +201,6 @@ pub const INVALID_NAME: &str = "<invalid>";
 /// Label value recorded once a name table is full; also collision-free.
 pub const OVERFLOW_NAME: &str = "<overflow>";
 
-/// Admitted slots plus the two placeholders.
 const NAME_VALUES: usize = NAME_CAPACITY + 2;
 
 const OPERATION_SERIES: usize = NAME_VALUES * OUTCOMES.len();
@@ -238,14 +237,12 @@ pub const MAX_SERIES: usize = OPERATION_SERIES * 3
     + SHUTDOWN_RESULTS.len()
     + COALESCE_SERIES;
 
-/// How a guarded boundary ended.
 pub(crate) enum End<T> {
     Finished(T),
     Dropped,
     Panicked,
 }
 
-/// Which admission gate made a decision.
 #[derive(Clone, Copy)]
 pub(crate) enum AdmissionKind {
     Bulkhead,
@@ -253,14 +250,12 @@ pub(crate) enum AdmissionKind {
     Root,
 }
 
-/// Which name table coalesced a label.
 #[derive(Clone, Copy)]
 pub(crate) enum NameDomain {
     Operation,
     Task,
 }
 
-/// Why a name was replaced by a placeholder.
 #[derive(Clone, Copy)]
 pub(crate) enum Coalesce {
     Invalid,
@@ -314,7 +309,6 @@ fn describe(recorder: &dyn facade::Recorder) {
     }
 }
 
-/// Series index of a name label combined with one closed-domain value.
 fn named(name: NameLabel, values: &[&str], value: &str) -> Option<usize> {
     Some(name.index * values.len() + index_of(values, value)?)
 }
@@ -380,14 +374,10 @@ fn admission(kind: AdmissionKind, decision: &'static str) {
     }
 }
 
-/// A rejected process admission, recorded after the admission lock and any
-/// rejected captures are released.
 pub(crate) fn process_rejected(error: &ProcessAdmissionError) {
     admission(AdmissionKind::Process, vocabulary::process(Err(error)));
 }
 
-/// An accepted process admission, recorded after the admission lock is
-/// released and before the task's lease lets it start.
 pub(crate) fn process_admitted() {
     admission(AdmissionKind::Process, vocabulary::process(Ok(())));
 }
@@ -415,7 +405,6 @@ pub(crate) fn task(
     }
 }
 
-/// Count `hooks` cleanup hooks with one outcome in a single increment.
 pub(crate) fn cleanup(hook: CleanupHook, hooks: usize) {
     let outcome = vocabulary::cleanup(hook);
     if hooks == 0 {

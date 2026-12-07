@@ -1,18 +1,3 @@
-//! The decision phase over real TLS on loopback, composed from the production
-//! pieces: the TLS assembly with both write guards (`secure`), hyper's HTTP/1
-//! handshake and the decision phase, with the production client profile whose
-//! verifier and session store alone are replaced. The client's raw reads below
-//! TLS and its plaintext reads above it are observed. The peer is a rustls
-//! server driven by hand: it reads the ClientHello in small chunks, so the
-//! hello always arrives split, completes the handshake, and then, while the
-//! decision waits, sends one record in two fragments, each only after the
-//! client has consumed everything sent before. The decision is released only
-//! once the client shows that it processed the whole record: the session store
-//! holds the ticket, or the plaintext read returned the end. A session ticket
-//! carries no plaintext, so the allowed request is handed off and answered. A
-//! close_notify ends the TLS session although TCP stays open, so the allowed
-//! request is not handed off.
-
 use super::{
     decision_tests::handoffs,
     secure,
@@ -41,21 +26,14 @@ use tokio::{
     time::sleep_until,
 };
 
-/// The server reads at most this much at a time while it handshakes, so the
-/// ClientHello always arrives across several reads.
 const HANDSHAKE_CHUNK: usize = 64;
 
-/// The one record the server sends while the decision waits.
 #[derive(Clone, Copy, Debug)]
 enum Record {
-    /// A TLS 1.3 session ticket: a post-handshake record without plaintext.
     SessionTicket,
-    /// A close_notify alert. The server keeps the TCP connection open.
     CloseNotify,
 }
 
-/// The client's session store, which also counts the TLS 1.3 tickets the
-/// client stores: the client-side sign that a ticket record was processed.
 #[derive(Debug)]
 struct ReportingStore {
     inner: ClientSessionMemoryCache,
@@ -100,8 +78,6 @@ impl ClientSessionStore for ReportingStore {
     }
 }
 
-/// A rustls server driven by hand over one accepted connection, counting the
-/// bytes it has sent.
 struct Server {
     tcp: TcpStream,
     tls: ServerConnection,
@@ -109,10 +85,6 @@ struct Server {
 }
 
 impl Server {
-    /// Accept one client and complete the handshake on both sides, reading at
-    /// most `chunk` bytes at a time. This is the only way to get a `Server`,
-    /// so nothing can answer or drain before the handshake. Records queued
-    /// once it is complete, such as TLS 1.3 session tickets, stay unsent.
     async fn accept(
         listener: &TcpListener,
         config: Arc<rustls::ServerConfig>,
@@ -129,9 +101,6 @@ impl Server {
                 assert!(server.receive(chunk).await > 0, "the client closed");
             }
         }
-        // TLS 1.2 completes the server's side as it queues its own Finished,
-        // which the client needs before it can decide; TLS 1.3 queues only
-        // session tickets there.
         if server.tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) {
             let finished = server.take_records();
             server.send(&finished).await;
@@ -144,8 +113,6 @@ impl Server {
         self.sent += bytes.len();
     }
 
-    /// Read once, at most `limit` bytes, and process them. Zero once the client
-    /// has closed the connection.
     async fn receive(&mut self, limit: usize) -> usize {
         let mut chunk = vec![0; limit];
         let read = self.tcp.read(&mut chunk).await.unwrap_or(0);
@@ -162,7 +129,6 @@ impl Server {
         read
     }
 
-    /// Every TLS record the server has queued.
     fn take_records(&mut self) -> Vec<u8> {
         let mut records = Vec::new();
         while self.tls.wants_write() {
@@ -171,8 +137,6 @@ impl Server {
         records
     }
 
-    /// How many decrypted plaintext bytes wait to be read, without reading
-    /// them.
     fn buffered(&mut self) -> usize {
         self.tls
             .process_new_packets()
@@ -180,17 +144,12 @@ impl Server {
             .plaintext_bytes_to_read()
     }
 
-    /// The plaintext the client has sent so far.
     fn plaintext(&mut self) -> Vec<u8> {
         let mut plaintext = Vec::new();
-        // Ends with WouldBlock once no more plaintext is buffered.
         let _ = self.tls.reader().read_to_end(&mut plaintext);
         plaintext
     }
 
-    /// Send `record` in two fragments, each once the client's raw reads have
-    /// consumed every byte sent before it, and return when they have consumed
-    /// the second.
     async fn send_in_two_fragments(&mut self, record: &[u8], raw: &mut watch::Receiver<Seen>) {
         let (first, second) = record.split_at(record.len() / 2);
         for fragment in [first, second] {
@@ -200,8 +159,6 @@ impl Server {
         }
     }
 
-    /// Read a request head and answer it, then return the plaintext received,
-    /// starting from any the handshake reads already decrypted.
     async fn answer(&mut self) -> Vec<u8> {
         let mut received = self.plaintext();
         while !received.ends_with(b"\r\n\r\n") {
@@ -220,9 +177,6 @@ impl Server {
         received
     }
 
-    /// Every plaintext byte the client sends until it closes the connection,
-    /// starting from any that earlier reads, the handshake's included, already
-    /// decrypted.
     async fn drain(&mut self) -> Vec<u8> {
         let mut received = self.plaintext();
         while self.receive(4096).await > 0 {
@@ -232,9 +186,6 @@ impl Server {
     }
 }
 
-/// A server config for `version` sending `tickets` TLS 1.3 tickets, and the
-/// production client profile trusting only its certificate, with a store that
-/// reports the tickets it holds.
 fn trusted_pair(
     version: &'static rustls::SupportedProtocolVersion,
     tickets: usize,
@@ -276,9 +227,6 @@ fn trusted_pair(
     (Arc::new(server), Arc::new(config), stored)
 }
 
-/// Decide an exchange over TLS `version` while the server sends `record`,
-/// releasing the decision only once the client shows that it processed the
-/// whole record. Returns the outcome and the plaintext the server received.
 async fn allowed_after(
     record: Record,
     version: &'static rustls::SupportedProtocolVersion,
@@ -328,7 +276,6 @@ async fn allowed_after(
         };
         assert!(!pending.is_empty(), "{record:?}: nothing to send");
         server.send_in_two_fragments(&pending, &mut raw).await;
-        // The client-side sign that it processed the whole record.
         match record {
             Record::SessionTicket => {
                 stored.wait_for(|tickets| *tickets >= 1).await.unwrap();
@@ -400,12 +347,6 @@ async fn a_close_notify_while_deciding_ends_the_connection_and_the_request_is_un
     .expect("bounded TLS decision");
 }
 
-/// The fixture control behind "no plaintext reached the server": the drain
-/// counts plaintext that earlier reads already decrypted. A client driven by
-/// hand sends its Finished and a short application record in one write and
-/// closes. However TCP splits that write, the server reads until rustls holds
-/// the record's three plaintext bytes, so the drain always starts with them
-/// buffered and must still report them.
 #[tokio::test(flavor = "current_thread")]
 async fn the_drain_counts_plaintext_decrypted_before_it_starts() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -440,8 +381,6 @@ async fn the_drain_counts_plaintext_decrypted_before_it_starts() {
                     }
                 }
             }
-            // The client's Finished is queued; the fragment follows it in the
-            // same write.
             std::io::Write::write_all(&mut tls.writer(), b"GET").unwrap();
             let mut last = Vec::new();
             while tls.wants_write() {
@@ -452,8 +391,6 @@ async fn the_drain_counts_plaintext_decrypted_before_it_starts() {
         };
         let server = async {
             let mut server = Server::accept(&listener, server_config, 4096).await;
-            // The precondition: the record is decrypted and buffered before
-            // the drain starts.
             while server.buffered() < 3 {
                 assert!(
                     server.receive(4096).await > 0,

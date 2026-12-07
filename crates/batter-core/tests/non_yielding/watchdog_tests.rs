@@ -17,8 +17,6 @@ fn unlaunched_child() -> FixtureChild {
 fn startup_polled_after_the_child_panic_reaches_final_validation() {
     let mut child = FixtureChild::spawn("blocked-request-failure").unwrap();
     let limit = WaitPolicy::for_scenario(&child.scenario).maximum_wait();
-    // Synchronize on actual capture, not an assumed delay. Both drain and the
-    // deliberate panic must be buffered before the first startup-policy poll.
     while !child
         .capture
         .snapshot()
@@ -48,8 +46,6 @@ fn blocked_runtime_wait_uses_the_captured_drain_deadline() {
         let started = child.started;
         let run = child.wait_for_scenario().unwrap();
         let drain = run.output.observed("drain-requested").unwrap();
-        // Inspect the deadline actually passed to wait(), independently of the
-        // policy calculation. Fast startup must not hide a fixed-deadline reset.
         assert_eq!(
             started + run.deadline_after_start,
             drain + OBSERVATION_LIMIT,
@@ -61,8 +57,6 @@ fn blocked_runtime_wait_uses_the_captured_drain_deadline() {
                 .is_some_and(|at| at >= run.deadline_after_start),
             "{run:?}"
         );
-        // A correct recorded deadline must not hide waiting for a later bound.
-        // This allowance tolerates scheduling delay; it is not an OS guarantee.
         assert!(
             run.kill_requested_at.unwrap() < run.deadline_after_start + OBSERVATION_LIMIT,
             "watchdog kill was late: {run:?}"
@@ -95,8 +89,6 @@ fn parent_unwind_kills_reaps_and_joins_capture_reader() {
     let pid = child.child.id();
     let started = child.started;
     child.wait_for_event("fixture-entered");
-    // wait_for_event bounds when startup evidence was captured; unwind timing
-    // starts once the parent observes it.
     let unwind_started = Instant::now();
     let failure = std::thread::spawn(move || {
         let _child = child;
@@ -109,15 +101,11 @@ fn parent_unwind_kills_reaps_and_joins_capture_reader() {
         unwind < EXIT_LIMIT,
         "unwind cleanup took {unwind:?}; expected completion before {EXIT_LIMIT:?}"
     );
-    // The child arms its emergency exit only after spawn, so completing within
-    // EMERGENCY_LIMIT of spawn proves cleanup did not wait for that exit, however
-    // much of the interval startup consumed.
     let total = started.elapsed();
     assert!(
         total < launch::EMERGENCY_LIMIT,
         "spawn to cleanup took {total:?}; the child emergency exit may have ended it"
     );
-    // Linux /proc retains zombies: absence proves both termination and reap.
     #[cfg(target_os = "linux")]
     assert!(!std::path::PathBuf::from(format!("/proc/{pid}")).exists());
     #[cfg(not(target_os = "linux"))]
@@ -129,10 +117,6 @@ fn parent_pipe_closure_ends_blocked_runtime_without_cleanup() {
     let mut child = FixtureChild::spawn("non-yielding").unwrap();
     child.wait_for_event("runtime-drop-started");
     drop(child.parent_pipe.take());
-    // Start the hang guard after closure, not at spawn: startup and drain are
-    // bounded by wait_for_event, and sampling after the drop gives the child
-    // the whole window. The guard polls, so the exit code, not this window,
-    // separates PARENT_GONE from a later EMERGENCY_DEADLINE exit.
     let limit = child.started.elapsed() + EXIT_LIMIT;
     child
         .wait(limit)
@@ -147,14 +131,9 @@ fn parent_pipe_closure_ends_blocked_runtime_without_cleanup() {
 
 #[test]
 fn emergency_deadline_covers_blocked_work_and_incomplete_launch() {
-    // Start together so the two independent ten-second bounds overlap.
     let mut blocked = FixtureChild::spawn("stuck-before-runtime").unwrap();
     let mut unlaunched = unlaunched_child();
     blocked.wait_for_event("fixture-entered");
-    // Each child spawns its emergency thread before reading the launch record.
-    // The blocked child's captured fixture-entered therefore follows that
-    // spawn, so its guard still catches a late emergency exit. The unlaunched child
-    // emits no evidence, so only the startup allowance can bound its arming.
     let entered = blocked
         .capture
         .snapshot()
@@ -251,8 +230,6 @@ fn watchdog_rejects_a_kill_before_its_deadline() {
     let before_kill = child.started.elapsed();
     child.kill_and_reap().unwrap();
     let after_kill = child.started.elapsed();
-    // The recorded request must match an independent clock, or anchoring the
-    // deadline to it would hide a wrong timestamp.
     let requested = child.kill_requested_at.unwrap();
     assert!(
         before_kill <= requested && requested <= after_kill,
@@ -304,8 +281,6 @@ fn delayed_capture_cannot_make_an_early_kill_look_timely() {
 
 #[test]
 fn timely_kill_requests_do_not_turn_other_exit_statuses_into_sigkill() {
-    // Unix wait statuses: ordinary exits plus SIGTERM, SIGALRM and SIGABRT.
-    // Real natural-exit/kill races are covered above; this isolates classification.
     for raw in [0, 7 << 8, 15, 14, 6] {
         let run = ChildRun {
             status: ExitStatus::from_raw(raw),
@@ -373,8 +348,6 @@ fn capture_overflow_cannot_hide_late_forbidden_evidence() {
 #[test]
 fn event_overflow_keeps_draining_and_preserves_its_cause() {
     let run = ChildRun::run("event-overflow");
-    // The fixture fills the pipe after exceeding the event bound. Only a reader
-    // that keeps draining allows an ordinary exit rather than a watchdog kill.
     assert!(run.status.success() && !run.kill_requested(), "{run:?}");
     let error = run
         .validate(
@@ -491,9 +464,6 @@ fn optimized_parent_death_probe_rejects_invalid_child_evidence() {
             "forbidden orphan event",
         ),
     ] {
-        // Supply the real launch/EOF protocol, but deliberately violate the
-        // termination contract after the probe kills the owner. Keep a separate
-        // bound even if a regression prevents the probe from closing stdin.
         let script = format!(
             "import signal, sys\nsignal.alarm(6)\nsys.stdin.readline()\n\
              print('batter-fixture:report-unjoined-cleanup-skipped', flush=True)\n\

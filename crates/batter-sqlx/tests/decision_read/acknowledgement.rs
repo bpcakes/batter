@@ -1,12 +1,9 @@
-//! Provisional rows cannot escape to a decision mapper before the response ends.
 use super::{
     OperationOwner, Peer, PgDecisionError, PgDecisionQuery, PgRow, Row, SQL, Script, drive_until,
     query, read, retired_after_statement, sent_statement, unmapped,
 };
 use std::{pin::pin, time::Duration};
 
-/// The row arrives before PostgreSQL acknowledges its command; the read
-/// returns it only after the acknowledgement.
 #[tokio::test]
 async fn a_row_is_returned_only_after_its_command_is_acknowledged() {
     let peer = Peer::start(Script::RowThenCommit(42)).await;
@@ -14,7 +11,6 @@ async fn a_row_is_returned_only_after_its_command_is_acknowledged() {
     let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
     let mut pending = pin!(read(&database, owner.context()).fetch_one(query()));
     drive_until(pending.as_mut(), &peer, 0, sent_statement).await;
-    // The row was written; CommandComplete and ReadyForQuery are held.
     let early = tokio::time::timeout(Duration::from_millis(50), pending.as_mut()).await;
     assert!(early.is_err(), "returned before acknowledgement: {early:?}");
     peer.release();
@@ -22,8 +18,6 @@ async fn a_row_is_returned_only_after_its_command_is_acknowledged() {
     retired_after_statement(&peer, &database, 0).await;
 }
 
-/// An error PostgreSQL reports after the row, as a deferred constraint does at
-/// commit, is the outcome; the row is never returned.
 #[tokio::test]
 async fn an_error_after_the_row_is_the_outcome() {
     let peer = Peer::start(Script::RowThenDeferredError(42)).await;
@@ -46,10 +40,6 @@ async fn an_error_after_the_row_is_the_outcome() {
     retired_after_statement(&peer, &database, 0).await;
 }
 
-/// Two rows arrive before a deferred commit error: `fetch_one` and
-/// `fetch_optional` stay pending until Sync, run no mapper, and report the
-/// server's `Statement` error rather than `MultipleRows` (which claims the
-/// statement completed and committed).
 #[tokio::test]
 async fn deferred_error_after_two_rows_reports_statement_not_multiple_rows() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -147,10 +137,6 @@ async fn fetch_all_only_maps_rows_from_an_acknowledged_response() {
     }
 }
 
-/// `execute` returns the affected-row result only after the response ends, so
-/// an error that follows CommandComplete, as a deferred constraint's does at
-/// commit, is its outcome; a result taken at CommandComplete would claim a
-/// write that never committed.
 #[tokio::test]
 async fn execute_reports_an_error_after_its_command_completed() {
     let peer = Peer::start(Script::RowThenDeferredError(42)).await;

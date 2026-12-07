@@ -5,7 +5,6 @@ use crate::config::JobsConfigValidationError;
 use crate::shutdown_signal::RuntimeShutdownSignalError;
 use crate::test_logs::{PANIC_SENTINEL, SentinelPayload, panicked_join_error};
 
-/// What a chain-walking reporter such as `anyhow` or `eyre` would print.
 fn rendered_chain(error: &(dyn Error + 'static)) -> Vec<String> {
     let mut rendered = Vec::new();
     let mut next = Some(error);

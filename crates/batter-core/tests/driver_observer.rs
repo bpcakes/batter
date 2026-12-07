@@ -51,7 +51,6 @@ async fn observer_survives_last_owner_drop_before_coordinator_first_poll() {
         })
         .unwrap();
 
-    // No await on this current-thread runtime: the coordinator has not polled.
     let pending_owner = supervisor.start();
     assert_eq!(pending_owner.status().readiness(), Readiness::Starting);
     let observer = pending_owner.observer();
@@ -104,7 +103,6 @@ async fn coordinator_panic_is_retained_after_last_owner_drop_before_first_poll()
         })
         .unwrap();
 
-    // The coordinator cannot poll until this current-thread test yields.
     let pending_owner = supervisor.start();
     assert_eq!(pending_owner.status().readiness(), Readiness::Starting);
     let observer = pending_owner.observer();
@@ -118,8 +116,6 @@ async fn coordinator_panic_is_retained_after_last_owner_drop_before_first_poll()
         .unwrap_err();
     assert!(error.is_panic());
     assert_eq!(captures_dropped.load(Ordering::SeqCst), 1);
-    // The capture panicked in the coordinator while skipping dependent cleanup,
-    // rather than in a finalizer task whose failure would produce a report.
     assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
     drop(observer);
     let retained = tokio::time::timeout(Duration::from_secs(5), another_observer.wait())
@@ -148,7 +144,6 @@ fn observer_created_after_completion_retains_report_after_owners_and_runtime_dro
         assert!(report.is_success());
         assert_eq!(running.status().readiness(), Readiness::Stopped);
 
-        // Construct a new observer from an owner clone after publication.
         let another_owner = running.clone();
         let observer = another_owner.observer();
         drop(another_owner);
@@ -252,8 +247,6 @@ fn observer_panics_when_owning_runtime_drops_before_publication() {
         Supervisor::with_process_capacity(budget(), ProcessCapacity::new(1).unwrap()).start()
     };
     let observer = running.observer();
-    // Entering a current-thread runtime does not drive its spawned futures.
-    // No outcome can have been published before the runtime destroys its tasks.
     drop(owner_runtime);
 
     runtime().block_on(async {

@@ -1,5 +1,3 @@
-//! Optional live execution services, separate from the serializable job context.
-
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,15 +17,11 @@ pub struct JobExecutionUpdate<'a> {
     pub checkpoint: Option<&'a Value>,
 }
 
-/// A live execution operation failed.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum JobExecutionError {
-    /// The exact run/attempt/worker no longer holds a live lease.
     LeaseLost,
-    /// The runtime's handler deadline has elapsed.
     DeadlineElapsed,
-    /// Persistence did not acknowledge a successful commit.
     PersistenceFailed,
     InvalidProgress(JobProgressValidationError),
     InvalidCheckpoint(serde_json::Error),
@@ -77,22 +71,26 @@ impl From<JobExecutionError> for JobFailure {
     }
 }
 
-/// Execution evidence from a callback inside a handler, independent of the
-/// handler's eventual durable job result.
+/// How a callback future that a handler drove was interrupted while the
+/// handler itself went on to return.
+///
+/// A handler adapter that runs application callbacks under its own panic
+/// boundary or deadline can return an ordinary result after one of them was
+/// interrupted. The runtime cannot see that from the returned result, so the
+/// adapter reports it through [`JobExecution::record_contained_interruption`].
+/// A callback that returns, even late or with an error, and whose future is
+/// destroyed without panic needs no report. A panic during destruction after
+/// return is [`Self::Panicked`]. A callback that never started needs no report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobCallbackInterruption {
-    /// Callback construction, polling or destruction panicked.
+    /// Constructing, polling or destroying the callback future panicked.
     Panicked,
-    /// A callback future was dropped because its deadline elapsed.
+    /// The callback future was destroyed while pending because its deadline
+    /// elapsed.
     TimedOut,
-}
-
-/// Report one nested callback interruption at the point the adapter observes
-/// it, before running another callback or classifying the job result. Report
-/// only callbacks that started. A late return or an application error alone
-/// supplies no interruption evidence.
-pub fn record_callback_interruption(execution: JobExecution<'_>, cause: JobCallbackInterruption) {
-    execution.services.record_callback_interruption(cause);
+    /// The callback future was destroyed while pending because it was
+    /// cancelled.
+    Cancelled,
 }
 
 /// Runtime implementation of services for one exact execution.
@@ -108,12 +106,6 @@ pub trait JobExecutionServices: Send + Sync {
         &self,
         update: JobExecutionUpdate<'_>,
     ) -> Result<(), JobExecutionError>;
-
-    /// Record a contained callback interruption on this invocation's shutdown
-    /// clock. Runtimes that classify shutdown using callback history must
-    /// implement this hook. The default discards it for services without
-    /// shutdown accounting.
-    fn record_callback_interruption(&self, _cause: JobCallbackInterruption) {}
 
     /// Observation of this exact invocation's exit, when this runtime owns it.
     ///
@@ -165,6 +157,17 @@ pub trait JobExecutionServices: Send + Sync {
     fn invocation(&self) -> Option<JobInvocation> {
         None
     }
+
+    /// Retain a callback interruption that the handler contained.
+    ///
+    /// The default discards it: the runtime keeps no callback-interruption
+    /// history. A runtime that decides dependency cleanup from such history
+    /// must retain each report exactly as it retains an interruption of the
+    /// handler itself, before it persists the handler's outcome. The handler
+    /// calls this synchronously, possibly from inside a poll, so an
+    /// implementation must return promptly and must not panic: a short
+    /// critical section is fine, but waiting on other work or I/O is not.
+    fn record_contained_interruption(&self, _interruption: JobCallbackInterruption) {}
 }
 
 /// Borrowed services for the current handler invocation.
@@ -191,7 +194,6 @@ pub struct JobExecution<'a> {
 }
 
 impl<'a> JobExecution<'a> {
-    /// Binds an execution snapshot to services supplied by a custom runtime.
     #[must_use]
     pub fn new(context: &'a JobContext, services: &'a dyn JobExecutionServices) -> Self {
         Self { context, services }
@@ -235,13 +237,79 @@ impl<'a> JobExecution<'a> {
         self.services.invocation()
     }
 
+    /// Report that this handler contained an interruption of a callback
+    /// future it drove, instead of letting it end the invocation.
+    ///
+    /// The Runledger worker records each report as an interruption of the job
+    /// handler, exactly as it records a handler panic or timeout, before it
+    /// persists the handler's outcome. The report never changes that outcome.
+    /// Under a supervisor it stays in that supervisor's own shutdown evidence
+    /// and disqualifies conservative dependency cleanup when that supervisor's
+    /// stop is classified, because the destroyed callback may have left
+    /// detached tasks using shared dependencies. A Batter process that
+    /// registered the supervisor therefore skips its dependency cleanup. Other
+    /// supervisors' classifications are unaffected, and the standalone worker
+    /// loop keeps no such history: it discards reports, as it discards handler
+    /// panics and timeouts. Reporting only removes cleanup authority and never
+    /// grants it, so an unnecessary report costs cleanup, not safety.
+    ///
+    /// Reports cover the callback futures a handler adapter drives on the
+    /// application's behalf, such as the phases of a phased-job adapter, and
+    /// that adapter makes them. An interruption the application contains inside
+    /// its own callback, such as an operation, retry attempt or timeout that
+    /// destroys a sub-future and lets the callback return, is part of that
+    /// callback's returned result: it is reported only if the application calls
+    /// this itself.
+    ///
+    /// Report each interrupted callback once, using the first cause that
+    /// interrupted it. If a timeout or cancellation ends a pending callback
+    /// and destroying its future also panics, report the timeout or cancellation.
+    /// If the callback returned `Ok` or `Err`, even late, report
+    /// [`JobCallbackInterruption::Panicked`] only if destroying its future panics.
+    /// This rule applies regardless of the handler's own return value. The
+    /// borrow ends with the invocation, so every report precedes persistence.
+    ///
+    /// ```
+    /// use runledger_core::jobs::{
+    ///     JobCallbackInterruption, JobCompletion, JobExecution, JobExecutionHandler, JobFailure,
+    ///     JobType,
+    /// };
+    /// use runledger_core::prelude::async_trait;
+    /// use serde_json::Value;
+    ///
+    /// // Contains a panicking callback instead of letting it end the handler.
+    /// struct Contained;
+    ///
+    /// #[async_trait]
+    /// impl JobExecutionHandler for Contained {
+    ///     fn job_type(&self) -> JobType<'static> {
+    ///         JobType::new("example.contained")
+    ///     }
+    ///
+    ///     async fn execute(
+    ///         &self,
+    ///         execution: JobExecution<'_>,
+    ///         _payload: Value,
+    ///     ) -> Result<JobCompletion, JobFailure> {
+    ///         let callback = std::panic::catch_unwind(|| -> u32 { panic!("callback failed") });
+    ///         if callback.is_err() {
+    ///             execution.record_contained_interruption(JobCallbackInterruption::Panicked);
+    ///             return Err(JobFailure::terminal("example.callback", "Callback failed."));
+    ///         }
+    ///         Ok(JobCompletion::success())
+    ///     }
+    /// }
+    /// # let _ = Contained;
+    /// ```
+    pub fn record_contained_interruption(&self, interruption: JobCallbackInterruption) {
+        self.services.record_contained_interruption(interruption);
+    }
+
     #[must_use]
     pub fn checkpoint_value(&self) -> Option<&Value> {
         self.context.checkpoint.as_ref()
     }
 
-    /// Decodes the resume snapshot. Applications still own checkpoint versions
-    /// and domain validation; an absent checkpoint is distinct from malformed JSON.
     pub fn checkpoint<T: DeserializeOwned>(&self) -> Result<Option<T>, serde_json::Error> {
         self.checkpoint_value()
             .cloned()
@@ -264,7 +332,6 @@ impl<'a> JobExecution<'a> {
         self.services.persist_progress(update).await
     }
 
-    /// Serializes and durably commits a checkpoint without changing progress.
     pub async fn save_checkpoint<T: Serialize + Sync + ?Sized>(
         &self,
         checkpoint: &T,

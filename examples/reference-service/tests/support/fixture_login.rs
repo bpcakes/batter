@@ -1,4 +1,3 @@
-//! Owned fixture pools that authenticate as a separately provisioned login.
 use std::{
     future::Future,
     sync::{Arc, Mutex},
@@ -22,18 +21,12 @@ use super::{
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Run a case with a fresh restricted login owned by this outer cleanup owner.
-/// The case is joined before the role is dropped, so an assertion panic cannot
-/// skip role cleanup. A completed case has consumed every lease it created. If a
-/// run is still pending, a lease holding the role's grants makes `DROP ROLE`
-/// fail; both errors are returned and the role keeps its five-minute expiry.
 pub(super) async fn with_login<F, Fut>(case: F) -> ProbeResult
 where
     F: FnOnce(String, String) -> Fut,
     Fut: Future<Output = ProbeResult> + Send + 'static,
 {
     let catalog = super::fixture_observation::admin().await?;
-    // The SQL identifier contains only this literal prefix and decimal digits.
     let role = format!(
         "fixture_login_{}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
@@ -57,7 +50,6 @@ where
     Ok(())
 }
 
-/// Declare pools for a case that never selects one of them by key.
 pub(super) fn declared(pools: Vec<PlannedPool>) -> Result<ConnectionPlan, FixtureError> {
     let mut plan = ConnectionPlan::declare(0);
     for pool in pools {
@@ -76,9 +68,6 @@ pub(super) fn one() -> PgPoolOptions {
         .acquire_timeout(Duration::from_secs(10))
 }
 
-/// The reference application's own pool settings and declared session profile.
-/// Public hooks reset the policy after connect and before idle reuse; the
-/// crate-private acquisition check of `PgProfiledPool` is not reproduced.
 fn reference_login_pool(profile: PgSessionProfile) -> Result<PgPoolOptions, BoxError> {
     let profile = Arc::new(profile);
     let on_release = Arc::clone(&profile);
@@ -111,7 +100,6 @@ pub async fn principals_and_authority() -> ProbeResult {
                     secret(password),
                 ));
                 let plan = plan.finish()?;
-                // Index 0 in its own plan: it must not select `owner` here.
                 let mut other = ConnectionPlan::declare(0);
                 let foreign = other.pool(PlannedPool::lease_login(one()));
                 let _other = other.finish()?;
@@ -122,8 +110,6 @@ pub async fn principals_and_authority() -> ProbeResult {
                 let restricted = db.pool(login).expect("declared password-login pool");
                 assert!(std::ptr::eq(owner, &db.pools()[0]));
                 assert!(std::ptr::eq(restricted, &db.pools()[1]));
-                // system_user names the authenticated identity and method. SET ROLE
-                // or SET SESSION AUTHORIZATION on an owner connection cannot change it.
                 let owner_identity: (String, String, Option<String>) =
                     sqlx::query_as("SELECT current_database()::text, session_user::text, system_user")
                         .fetch_one(owner)
@@ -144,7 +130,7 @@ pub async fn principals_and_authority() -> ProbeResult {
                     role.clone(),
                     Some(format!("scram-sha-256:{role}")),
                     false,
-                    true, // The reference profile, not the server default, set the path.
+                    true,
                 );
                 assert_eq!(login_identity, expected);
                 assert_ne!(admin, role);
@@ -153,7 +139,6 @@ pub async fn principals_and_authority() -> ProbeResult {
             })
         })
         .await?;
-        // The runner closed both pools before consuming the lease; clones observe it.
         assert_eq!(pools.len(), 2);
         assert!(pools.iter().all(PgPool::is_closed));
         Ok(())
@@ -209,9 +194,6 @@ pub async fn cancelled_waiter_retains_pools() -> ProbeResult {
     .await
 }
 
-/// The restricted pool's after_connect announces its session, then never
-/// finishes; the body cancels the waiter. The observer must still witness that
-/// backend's absence after both registered pools close.
 async fn cancel_during_login_check(role: &str, password: &str) -> ProbeResult {
     let (sender, receiver) = oneshot::channel::<(i32, String)>();
     let sender = Arc::new(Mutex::new(Some(sender)));
@@ -225,7 +207,7 @@ async fn cancel_during_login_check(role: &str, password: &str) -> ProbeResult {
             if let Some(sender) = take(&sender) {
                 let _ = sender.send(identity);
             }
-            std::future::pending::<()>().await; // Only waiter cancellation ends this.
+            std::future::pending::<()>().await;
             Ok(())
         })
     });
@@ -252,15 +234,11 @@ async fn cancel_during_login_check(role: &str, password: &str) -> ProbeResult {
     let (pid, user) = identity.await?;
     assert!(pid > 0);
     assert_eq!(user, role);
-    // Cancellation is not a failure: the run retained and cleaned everything.
     assert!(report.is_ok(), "{report:?}");
     assert_eq!(report.databases.len(), 1);
     Ok(())
 }
 
-/// The lease-login pool is checked first and never finishes; the restricted
-/// pool is declared second and eager. Its login connection proves it was
-/// registered before the first check, since the waiter was cancelled there.
 async fn cancel_before_login_check(role: &str, password: &str) -> ProbeResult {
     let (sender, receiver) = oneshot::channel::<()>();
     let sender = Arc::new(Mutex::new(Some(sender)));

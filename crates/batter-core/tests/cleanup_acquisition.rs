@@ -115,7 +115,6 @@ async fn command_early_error_still_finalizes_the_acquired_resource() {
     );
 }
 
-/// A lower-level factory can yield a complete pair, then panic on destruction.
 struct PanicOnDrop<T>(Option<T>);
 impl<T: Unpin> Future for PanicOnDrop<T> {
     type Output = Result<T, Infallible>;

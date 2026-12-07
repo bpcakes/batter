@@ -436,9 +436,6 @@ async fn waiter_drop_across_acquisition_and_registration_retains_one_cleanup_own
             let slot = scope.supervisor().reserve_cleanup("resource").unwrap();
             let resource = String::from("acquired");
             acquired_tx.send(()).unwrap();
-            // A deliberately suspended transfer proves cancelling the borrowed
-            // waiter does not cancel the owning initializer. Production code should
-            // register immediately, without inserting this test-only suspension.
             register_rx.await.unwrap();
             slot.register(move || async move {
                 closing_tx.send(()).unwrap();

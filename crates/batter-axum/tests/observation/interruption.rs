@@ -32,8 +32,6 @@ async fn expiry_before_bulkhead_execution_retains_correlated_deadline_telemetry(
             .assemble(GuardedRouter::new().route(
                 "/work",
                 get(|admitted: AdmittedRequest| async move {
-                    // Exhaust the budget within one poll. The enclosing timer cannot
-                    // observe expiry before admission returns its interruption response.
                     while tokio::time::Instant::now() < admitted.context().deadline() {
                         std::hint::spin_loop();
                     }
@@ -123,7 +121,6 @@ async fn only_the_returned_interruption_response_classifies_the_operation() {
                         if return_interruption {
                             response
                         } else {
-                            // A discarded rendering must not taint an unrelated 503.
                             StatusCode::SERVICE_UNAVAILABLE.into_response()
                         }
                     }),

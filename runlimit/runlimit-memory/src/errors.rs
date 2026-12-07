@@ -1,6 +1,3 @@
-//! Failures both bounded stores share: a poisoned shard, and an atomic batch
-//! the shards reject before any quota is evaluated.
-
 use runlimit_core::BatchError;
 use thiserror::Error;
 

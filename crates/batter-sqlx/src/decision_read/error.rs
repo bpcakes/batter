@@ -1,4 +1,3 @@
-//! The exhaustive outcome of a decision read that returned no result.
 use crate::SqlxFailure;
 use batter_core::operation::Interruption;
 use std::{error::Error, fmt};
