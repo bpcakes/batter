@@ -1,6 +1,9 @@
+//! Exercises the public API as a standalone consumer of the packaged crate.
+
 use batter_at_rest::{
-    BorrowedSealedPayload, ContentDescriptor, Context, Envelope, Error, KeyId, Keyring, MacKey,
-    SealedPayload, SealedPayloadRef, SecretKey, TAG_BYTES, WrappedKey,
+    BorrowedSealedPayload, ContentDescriptor, Context, Envelope, Error, FORMAT_VERSION, KeyId,
+    Keyring, MAC_BYTES, MacKey, SealedPayload, SealedPayloadRef, SecretKey, TAG_BYTES, WrappedKey,
+    constant_time_eq,
 };
 
 const FIXTURE: &str = include_str!("fixtures/envelope-v1.txt");
@@ -15,7 +18,10 @@ fn fixture_bytes(name: &str) -> Vec<u8> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).expect("fixture hex digits are ASCII");
+            u8::from_str_radix(digits, 16).expect("fixture byte has two hex digits")
+        })
         .collect()
 }
 
@@ -29,12 +35,16 @@ fn assert_split_rotation_opens(
     let descriptor = ContentDescriptor::decode(descriptor_bytes)?;
     let wrapper = WrappedKey::decode_for(&descriptor, &envelope.wrapped_key().encode())?;
     let reconstructed = Envelope::from_parts(descriptor, wrapper);
-    assert_eq!(reconstructed, *envelope);
+    assert_eq!(
+        reconstructed, *envelope,
+        "decoding the split fields must reconstruct the rotated envelope"
+    );
     assert_eq!(
         keyring
             .open(context, SealedPayloadRef::new(&reconstructed, body)?)?
             .as_slice(),
-        b"portable secret"
+        b"portable secret",
+        "the reconstructed envelope must open the original body"
     );
     Ok(())
 }
@@ -178,12 +188,10 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
     let encoded = fixture_bytes("sealed_payload");
     let expected_body = fixture_bytes("body");
     let expected_plaintext = fixture_bytes("plaintext");
-    let key_id = KeyId::new("primary-2026")?;
-    let master_key: [u8; 32] = fixture_bytes("master_key").try_into().unwrap();
-    let keyring = Keyring::new(
-        key_id.clone(),
-        [(key_id, SecretKey::from_bytes(master_key))],
-    )?;
+    let key_id = KeyId::try_from("primary-2026")?;
+    assert_eq!(key_id.as_ref(), "primary-2026");
+    let master_key = SecretKey::try_from_slice(&fixture_bytes("master_key"))?;
+    let keyring = Keyring::new(key_id.clone(), [(key_id, master_key)])?;
     let context = Context::for_row(
         "example-service",
         "private-record",
@@ -194,6 +202,14 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
 
     let borrowed = BorrowedSealedPayload::decode(&encoded)?;
     let owned = SealedPayload::decode(&encoded)?;
+    assert_eq!(
+        borrowed.envelope().content_descriptor().format_version(),
+        FORMAT_VERSION
+    );
+    assert_eq!(
+        borrowed.envelope().content_descriptor().payload_nonce(),
+        fixture_bytes("payload_nonce").as_slice()
+    );
     let body_offset = encoded.len() - expected_body.len();
     assert!(expected_body.len() > TAG_BYTES);
     assert_eq!(borrowed.ciphertext(), expected_body);
@@ -242,6 +258,137 @@ fn independent_fixture_opens_from_borrowed_canonical_encoding() -> Result<(), Er
     assert_eq!(
         missing_keyring.open(&context, borrowed.as_ref()).err(),
         Some(Error::KeyUnavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_consumer_can_compare_fixed_length_digests_without_a_key() {
+    let expected = [0x9e_u8; 32];
+    let matching = [0x9e_u8; 32];
+    let mut first_byte_mismatch = expected;
+    first_byte_mismatch[0] ^= 0x01;
+    let mut last_byte_mismatch = expected;
+    last_byte_mismatch[31] ^= 0x01;
+
+    assert!(constant_time_eq(&expected, &matching));
+    assert!(!constant_time_eq(&expected, &first_byte_mismatch));
+    assert!(!constant_time_eq(&expected, &last_byte_mismatch));
+    assert!(!constant_time_eq(&expected, &expected[..31]));
+    assert!(!constant_time_eq(&expected[..31], &expected));
+    assert!(constant_time_eq(b"", b""));
+    assert!(!constant_time_eq(b"", &expected));
+}
+
+#[test]
+fn independent_consumer_derives_mac_key_and_frames_segments() -> Result<(), Error> {
+    assert_eq!(
+        MacKey::derive_hkdf(b"", None, b"").err(),
+        Some(Error::InvalidMacKey)
+    );
+    assert_eq!(
+        MacKey::derive_hkdf(b"", Some(b"salt"), b"info").err(),
+        Some(Error::InvalidMacKey)
+    );
+
+    let ikm = [0x3c_u8; 32];
+    let identity_key = MacKey::derive_hkdf(&ikm, Some(b"example-salt"), b"identity:v1")?;
+    let other_purpose_key = MacKey::derive_hkdf(&ikm, Some(b"example-salt"), b"identity:v2")?;
+    let unsalted_key = MacKey::derive_hkdf(&ikm, None, b"")?;
+
+    let owner = b"account-42";
+    let resource = b"record-17";
+    let owner_len = u32::try_from(owner.len())
+        .expect("owner length fits u32")
+        .to_be_bytes();
+    let resource_len = u32::try_from(resource.len())
+        .expect("resource length fits u32")
+        .to_be_bytes();
+    let framed = [
+        owner_len.as_slice(),
+        owner.as_slice(),
+        resource_len.as_slice(),
+        resource.as_slice(),
+    ];
+
+    let tag = identity_key.sign_segments(framed);
+    assert_eq!(
+        tag,
+        identity_key.sign(b"\x00\x00\x00\x0aaccount-42\x00\x00\x00\x09record-17"),
+        "length-prefixed segments must match the canonical concatenated bytes"
+    );
+    identity_key.verify_segments(framed, &tag)?;
+    assert_eq!(
+        identity_key.verify_segments(
+            [
+                9_u32.to_be_bytes().as_slice(),
+                b"account-4",
+                10_u32.to_be_bytes().as_slice(),
+                b"2record-17",
+            ],
+            &tag,
+        ),
+        Err(Error::AuthenticationFailed)
+    );
+    assert_eq!(
+        other_purpose_key.verify_segments(framed, &tag),
+        Err(Error::AuthenticationFailed)
+    );
+    let unsalted_tag = unsalted_key.sign_segments(framed);
+    unsalted_key.verify_segments(framed, &unsalted_tag)?;
+    assert_eq!(
+        unsalted_key.verify_segments(framed, &tag),
+        Err(Error::AuthenticationFailed)
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_consumer_verifies_node_mac_fixture_and_slice_import() -> Result<(), Error> {
+    let raw_key = fixture_bytes("mac_key");
+    let message = fixture_bytes("mac_message");
+    let expected_tag = fixture_bytes("mac_tag");
+    let key = MacKey::try_from_slice(&raw_key)?;
+    assert_eq!(key.sign(&message).as_slice(), expected_tag.as_slice());
+    key.verify(&message, &expected_tag)?;
+
+    let mut tail_mutated_key = raw_key;
+    tail_mutated_key[MAC_BYTES - 1] ^= 0x01;
+    assert_eq!(
+        MacKey::try_from_slice(&tail_mutated_key)?.verify(&message, &expected_tag),
+        Err(Error::AuthenticationFailed)
+    );
+    let mut flipped_tag = expected_tag.clone();
+    flipped_tag[MAC_BYTES - 1] ^= 0x01;
+    let mut oversized_tag = expected_tag;
+    oversized_tag.push(0);
+    for bad_tag in [b"".as_slice(), &flipped_tag, &oversized_tag] {
+        assert_eq!(
+            key.verify(&message, bad_tag),
+            Err(Error::AuthenticationFailed)
+        );
+    }
+
+    let ikm = fixture_bytes("mac_hkdf_ikm");
+    let salt = fixture_bytes("mac_hkdf_salt");
+    let info = fixture_bytes("mac_hkdf_info");
+    let salted = MacKey::derive_hkdf(&ikm, Some(&salt), &info)?;
+    let unsalted = MacKey::derive_hkdf(&ikm, None, &info)?;
+    let expected_salted_tag = fixture_bytes("mac_hkdf_tag");
+    let expected_unsalted_tag = fixture_bytes("mac_hkdf_unsalted_tag");
+    assert_eq!(
+        salted.sign(&message).as_slice(),
+        expected_salted_tag.as_slice()
+    );
+    assert_eq!(
+        unsalted.sign(&message).as_slice(),
+        expected_unsalted_tag.as_slice()
+    );
+    salted.verify(&message, &expected_salted_tag)?;
+    unsalted.verify(&message, &expected_unsalted_tag)?;
+    assert_eq!(
+        MacKey::derive_hkdf(&ikm, None, b"")?.verify(&message, &expected_unsalted_tag),
+        Err(Error::AuthenticationFailed)
     );
     Ok(())
 }

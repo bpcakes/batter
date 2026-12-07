@@ -3,8 +3,11 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::BorrowedSealedPayload;
 
+mod bindings;
+mod errors;
 mod fixed_buffers;
 mod rewrap;
+mod vectors;
 
 const FIXTURE: &str = include_str!("../../tests/fixtures/envelope-v1.txt");
 
@@ -50,117 +53,6 @@ fn seal_open_round_trip_empty_and_nonempty_plaintext_with_fresh_randomness() {
         assert_eq!(
             keyring.open(&context, second.as_ref()).unwrap().as_slice(),
             plaintext
-        );
-    }
-}
-
-#[test]
-fn every_row_context_component_is_authenticated() {
-    let keyring = keyring("primary", &[("primary", 7)]);
-    let sealed = keyring.seal(&row_context(), b"sensitive payload").unwrap();
-    let mismatches = [
-        Context::for_row(
-            "another",
-            "private-record",
-            b"account-42",
-            b"record-17",
-            "record-bytes-v1",
-        )
-        .unwrap(),
-        Context::for_row(
-            "example-service",
-            "other-purpose",
-            b"account-42",
-            b"record-17",
-            "record-bytes-v1",
-        )
-        .unwrap(),
-        Context::for_row(
-            "example-service",
-            "private-record",
-            b"account-43",
-            b"record-17",
-            "record-bytes-v1",
-        )
-        .unwrap(),
-        Context::for_row(
-            "example-service",
-            "private-record",
-            b"account-42",
-            b"record-18",
-            "record-bytes-v1",
-        )
-        .unwrap(),
-        Context::for_row(
-            "example-service",
-            "private-record",
-            b"account-42",
-            b"record-17",
-            "record-bytes-v2",
-        )
-        .unwrap(),
-    ];
-
-    for mismatch in &mismatches {
-        assert_eq!(
-            keyring.open(mismatch, sealed.as_ref()).unwrap_err(),
-            Error::AuthenticationFailed
-        );
-    }
-}
-
-#[test]
-fn tenant_token_binding_authenticates_tenant_and_schema_and_differs_from_row_binding() {
-    let keyring = keyring("primary", &[("primary", 7)]);
-    let context = Context::for_tenant_token(
-        "example-service",
-        "external-token",
-        b"account-42",
-        "token-v1",
-    )
-    .unwrap();
-    let sealed = keyring.seal(&context, b"bearer-token").unwrap();
-    assert_eq!(context.encoded(), fixture()["tenant_context"]);
-    assert_eq!(
-        keyring.open(&context, sealed.as_ref()).unwrap().as_slice(),
-        b"bearer-token"
-    );
-
-    for mismatch in [
-        Context::for_tenant_token("another", "external-token", b"account-42", "token-v1").unwrap(),
-        Context::for_tenant_token(
-            "example-service",
-            "other-purpose",
-            b"account-42",
-            "token-v1",
-        )
-        .unwrap(),
-        Context::for_tenant_token(
-            "example-service",
-            "external-token",
-            b"account-43",
-            "token-v1",
-        )
-        .unwrap(),
-        Context::for_tenant_token(
-            "example-service",
-            "external-token",
-            b"account-42",
-            "token-v2",
-        )
-        .unwrap(),
-        Context::for_row(
-            "example-service",
-            "external-token",
-            b"account-42",
-            b"token-row",
-            "token-v1",
-        )
-        .unwrap(),
-    ] {
-        assert_eq!(
-            keyring.open(&mismatch, sealed.as_ref()).unwrap_err(),
-            Error::AuthenticationFailed
         );
     }
 }
@@ -274,36 +166,21 @@ fn descriptor_wrapper_and_body_substitution_or_tampering_is_rejected() {
 }
 
 #[test]
-fn wrapper_key_id_substitution_fails_even_when_both_ids_have_identical_key_bytes() {
-    let keyring = keyring("primary", &[("primary", 7), ("another", 7)]);
-    let context = row_context();
-    let sealed = keyring.seal(&context, b"payload").unwrap();
-    let mut wrapped_bytes = sealed.envelope().wrapped_key().encode();
-    assert_eq!(wrapped_bytes[0], 7);
-    wrapped_bytes[1..8].copy_from_slice(b"another");
-    let substituted =
-        WrappedKey::decode_for(sealed.envelope().content_descriptor(), &wrapped_bytes).unwrap();
-    let substituted_envelope = sealed.envelope().with_wrapped_key(substituted);
-
-    assert_eq!(
-        keyring
-            .open(
-                &context,
-                SealedPayloadRef::new(&substituted_envelope, sealed.ciphertext()).unwrap(),
-            )
-            .unwrap_err(),
-        Error::AuthenticationFailed
-    );
-}
-
-#[test]
 fn oversize_plaintext_and_randomness_failure_are_explicit() {
     let keyring = keyring("primary", &[("primary", 7)]);
     let context = row_context();
     let oversized = vec![0_u8; MAX_PLAINTEXT_BYTES + 1];
-    assert_eq!(
-        keyring.seal(&context, &oversized).unwrap_err(),
-        Error::PlaintextTooLarge
+    let oversize_error = keyring.seal(&context, &oversized).unwrap_err();
+    assert_eq!(oversize_error, Error::PlaintextTooLarge);
+    errors::assert_value_free_error(
+        oversize_error,
+        &[
+            "primary",
+            "example-service",
+            "account-42",
+            "record-17",
+            "67108865",
+        ],
     );
 
     let mut failing = FailingRandom;
@@ -350,188 +227,6 @@ fn maximum_context_and_key_id_seal_decode_and_open() {
         keyring.open(&context, decoded.as_ref()).unwrap().as_slice(),
         b"payload"
     );
-}
-
-#[test]
-fn aes_256_gcm_matches_the_nist_known_answer() {
-    let encrypted = encrypt_bytes(&[0_u8; 32], &[0_u8; 12], &[], &[0_u8; 16]).unwrap();
-    assert_eq!(
-        encrypted,
-        hex("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919")
-    );
-    assert_eq!(
-        decrypt_bytes(&[0_u8; 32], &[0_u8; 12], &[], &encrypted)
-            .unwrap()
-            .as_slice(),
-        &[0_u8; 16]
-    );
-}
-
-#[test]
-fn hkdf_sha256_matches_rfc_5869_appendix_a_one() {
-    let ikm = vec![0x0b; 22];
-    let salt = hex("000102030405060708090a0b0c");
-    let info = hex("f0f1f2f3f4f5f6f7f8f9");
-    let mut output = [0_u8; 42];
-    Hkdf::<Sha256>::new(Some(&salt), &ikm)
-        .expand(&info, &mut output)
-        .unwrap();
-
-    assert_eq!(
-        output.as_slice(),
-        hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
-    );
-}
-
-#[test]
-fn deterministic_envelope_matches_the_independent_node_fixture() {
-    let fixture = fixture();
-    let master_key: [u8; SECRET_KEY_BYTES] = fixture["master_key"].as_slice().try_into().unwrap();
-    let key_id = std::str::from_utf8(&fixture["key_id"]).unwrap();
-    let keyring = Keyring::new(
-        KeyId::new(key_id).unwrap(),
-        [(
-            KeyId::new(key_id).unwrap(),
-            SecretKey::from_bytes(master_key),
-        )],
-    )
-    .unwrap();
-    let context = row_context();
-    assert_eq!(context.encoded(), fixture["context"]);
-    let mut random = FixedRandom::new(
-        [
-            fixture["data_key"].as_slice(),
-            fixture["payload_nonce"].as_slice(),
-            fixture["wrapping_nonce"].as_slice(),
-        ]
-        .concat(),
-    );
-
-    let sealed = keyring
-        .seal_with_random(&context, &fixture["plaintext"], &mut random)
-        .unwrap();
-    assert!(random.is_exhausted());
-    assert_eq!(
-        sealed.envelope().content_descriptor().encode().as_slice(),
-        fixture["descriptor"]
-    );
-    assert_eq!(
-        sealed.envelope().wrapped_key().encode(),
-        fixture["wrapped_key"]
-    );
-    assert_eq!(sealed.envelope().encode(), fixture["envelope"]);
-    assert_eq!(sealed.ciphertext(), fixture["body"]);
-    assert_eq!(sealed.encode(), fixture["sealed_payload"]);
-
-    let stored_descriptor = ContentDescriptor::decode(&fixture["descriptor"]).unwrap();
-    let stored_wrapper =
-        WrappedKey::decode_for(&stored_descriptor, &fixture["wrapped_key"]).unwrap();
-    let stored_envelope = Envelope::from_parts(stored_descriptor, stored_wrapper);
-    assert_eq!(
-        keyring
-            .open(
-                &context,
-                SealedPayloadRef::new(&stored_envelope, &fixture["body"]).unwrap(),
-            )
-            .unwrap()
-            .as_slice(),
-        fixture["plaintext"]
-    );
-
-    let stored_composite = SealedPayload::decode(&fixture["sealed_payload"]).unwrap();
-    assert_eq!(
-        keyring
-            .open(&context, stored_composite.as_ref())
-            .unwrap()
-            .as_slice(),
-        fixture["plaintext"]
-    );
-    let borrowed_composite = BorrowedSealedPayload::decode(&fixture["sealed_payload"]).unwrap();
-    assert_eq!(borrowed_composite.envelope(), stored_composite.envelope());
-    assert_eq!(borrowed_composite.ciphertext(), fixture["body"]);
-    assert_eq!(
-        keyring
-            .open(&context, borrowed_composite.as_ref())
-            .unwrap()
-            .as_slice(),
-        fixture["plaintext"]
-    );
-}
-
-#[test]
-fn errors_never_echo_sensitive_input_values() {
-    let sensitive_values = [
-        "sensitive-key-id",
-        "sensitive-plaintext",
-        "sensitive-owner",
-        "sensitive-resource",
-    ];
-    for error in [
-        Error::InvalidSecretKey,
-        Error::InvalidKeyId,
-        Error::DuplicateKeyId,
-        Error::CurrentKeyUnavailable,
-        Error::KeyUnavailable,
-        Error::InvalidContext,
-        Error::PlaintextTooLarge,
-        Error::MalformedEncoding,
-        Error::UnsupportedVersion,
-        Error::TrailingData,
-        Error::AuthenticationFailed,
-        Error::RandomnessUnavailable,
-        Error::CryptographicFailure,
-    ] {
-        let rendered = format!("{error} {error:?}");
-        for sensitive in sensitive_values {
-            assert!(!rendered.contains(sensitive));
-        }
-    }
-}
-
-#[test]
-fn real_validation_and_open_errors_do_not_echo_rejected_values() {
-    let invalid_id = "sensitive/key/id";
-    let invalid_context = "Sensitive-Namespace";
-    let key_error = KeyId::new(invalid_id).unwrap_err();
-    let context_error = Context::for_row(
-        invalid_context,
-        "purpose",
-        b"sensitive-owner",
-        b"sensitive-resource",
-        "schema",
-    )
-    .unwrap_err();
-
-    let source = keyring("sensitive-key-id", &[("sensitive-key-id", 7)]);
-    let context = row_context();
-    let sealed = source.seal(&context, b"sensitive-plaintext").unwrap();
-    let missing_error = keyring("another", &[("another", 8)])
-        .open(&context, sealed.as_ref())
-        .unwrap_err();
-    let wrong_context = Context::for_row(
-        "example-service",
-        "private-record",
-        b"sensitive-owner",
-        b"sensitive-resource",
-        "record-bytes-v1",
-    )
-    .unwrap();
-    let authentication_error = source.open(&wrong_context, sealed.as_ref()).unwrap_err();
-
-    let rendered = format!(
-        "{key_error} {key_error:?} {context_error} {context_error:?} \
-         {missing_error} {missing_error:?} {authentication_error} {authentication_error:?}"
-    );
-    for sensitive in [
-        invalid_id,
-        invalid_context,
-        "sensitive-key-id",
-        "sensitive-plaintext",
-        "sensitive-owner",
-        "sensitive-resource",
-    ] {
-        assert!(!rendered.contains(sensitive));
-    }
 }
 
 struct FailingRandom;

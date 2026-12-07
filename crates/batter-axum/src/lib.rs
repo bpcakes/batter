@@ -1,9 +1,11 @@
 //! Axum HTTP observation, request admission, and browser transport boundaries for Batter.
 //! The workspace targets Unix backends. Windows is unsupported and not planned.
 //!
-//! This bounds obtaining a response, NOT streaming its body or a WebSocket
-//! session. It does not detect disconnects that the transport does not surface
-//! by dropping the handler future. Bodies, proxy trust and auth remain
+//! Admission bounds obtaining a response, NOT streaming its body or a WebSocket
+//! session. A body that outlives its handler gets its own lifetime from
+//! [`AdmittedRequest::into_streaming_response`]. Nothing here detects
+//! disconnects that the transport does not surface by dropping the handler
+//! future or the body. Request bodies, proxy trust and auth remain
 //! application-owned. Trusted request correlation is explicitly opt-in. The
 //! [`browser`] module supplies validated cookie/header mechanics without an
 //! account, session, authorization, CORS, or CSRF-token model; a group's
@@ -12,7 +14,10 @@
 //!
 //! [`HttpBoundary`] is the canonical composition: it keeps probes outside
 //! admission and installs correlation with the single HTTP observer outermost,
-//! so the layer order is library-owned. Named [`RouteGroup`]s give sets of
+//! so the layer order is library-owned. For a probes-only server with no
+//! guarded routes (such as a worker health and diagnostics server),
+//! [`ProbeBoundary`] builds the same sealed [`AssembledHttp`] without a
+//! [`RequestPolicy`] or [`GuardedRouter`]. Named [`RouteGroup`]s give sets of
 //! guarded routes their own [`RequestPolicy`] and optional [`BrowserPolicy`]
 //! inside that same fixed order. A router built by another router builder joins
 //! through [`GuardedRouter::from_router`] and serves only its declared routes. Only the outermost observer emits a
@@ -34,6 +39,8 @@ mod observation;
 mod readiness;
 mod rendering;
 mod serving;
+mod streaming;
+mod unwind;
 
 pub mod low_level;
 
@@ -45,13 +52,15 @@ pub mod browser;
 pub use admitted::{AdmittedRequest, AdmittedRequestRejection};
 pub use boundary::{
     AssembledHttp, BoundaryAssemblyError, BrowserPolicy, GroupPolicy, GuardedRouter, HttpBoundary,
-    InProcessClient, InProcessRefusal, MutationCheckWaiver, ProbePath, ProbePathError,
-    ProbeRegistrationError, RouteGroup, RouteGroupError, RouteInventory, RouteInventoryError,
+    InProcessClient, InProcessRefusal, MutationCheckWaiver, ProbeBoundary, ProbePath,
+    ProbePathError, ProbeRegistrationError, RouteGroup, RouteGroupError, RouteInventory,
+    RouteInventoryError,
 };
 pub use correlation::{CorrelationId, render_infrastructure_failure};
 pub use readiness::{
     ReadinessDecision, ReadinessPolicy, default_readiness_level, readiness_status,
 };
+pub use streaming::{BodyBudget, BodyScope};
 
 use axum::{
     Json,
@@ -59,18 +68,27 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use batter_core::{ConfigurationError, lifecycle::OperationAdmission, operation::Interruption};
-use rendering::PolicyResponse;
+use rendering::{PolicyResponse, RendererParts};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tracing::Level;
 
+/// Lock adapter-owned state, recovering it after a panic elsewhere: every
+/// value guarded this way stays consistent between statements, so a poisoned
+/// lock carries no torn update.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sync;
 
 /// Application-selected HTTP completion-event level, carried in response extensions.
 ///
-/// [`low_level::observe_http`] and [`low_level::request_scope`] read this from the response returned by
-/// their inner middleware. Without it, 5xx responses emit WARN and other responses
+/// [`HttpBoundary`] and [`low_level::operational_http`] read this from the
+/// response returned by their inner middleware. Without it, 5xx responses emit WARN and other responses
 /// emit INFO. A future dropped before a response still emits WARN. This changes
 /// only event severity: actual status, HTTP outcome, sanitized fields and the
 /// number of events stay unchanged. The `batter.http` span remains at INFO.
@@ -82,7 +100,9 @@ type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sy
 /// observation. The extension is retained on the response and is not an HTTP
 /// header. Request extensions, client headers and route names do not select levels.
 /// Middleware replacing a response or its status must retain, replace or remove
-/// this extension to match its policy. The status-only probes do not set an override.
+/// this extension to match its policy. The empty-body liveness probe sets no
+/// override, rendered liveness removes one, and readiness probes set their
+/// policy's severity.
 /// Only the outermost observer emits a completion event, so it reads the
 /// override retained on the response it actually returns.
 ///
@@ -92,7 +112,7 @@ type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sy
 ///
 /// ```
 /// use axum::{Extension, Router, http::StatusCode, middleware, routing::get};
-/// use batter_axum::{HttpObservationLevel, low_level::observe_http};
+/// use batter_axum::{HttpObservationLevel, low_level::operational_http};
 /// use tracing::Level;
 ///
 /// let app: Router = Router::new()
@@ -100,7 +120,7 @@ type FailureRenderer = dyn Fn(HttpFailure, &Parts) -> PolicyResponse + Send + Sy
 ///         // Application policy has identified this as expected unavailability.
 ///         (Extension(HttpObservationLevel(Level::INFO)), StatusCode::SERVICE_UNAVAILABLE)
 ///     }))
-///     .layer(middleware::from_fn(observe_http));
+///     .layer(middleware::from_fn(operational_http));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpObservationLevel(pub Level);
@@ -137,6 +157,10 @@ pub struct RequestPolicy {
 /// [`InProcessClient::request`] lists, so redispatch cannot mutate the original
 /// observer, admit the new request or present cookies under its decision.
 /// Public correlation and application extensions remain available.
+/// The final responder sharing a custom renderer’s request metadata releases
+/// that metadata under the dispatcher captured with it. If that dispatcher
+/// has expired or tracing already has its dispatcher slot borrowed, the
+/// release runs in the current context.
 ///
 /// ```
 /// use axum::response::Response;
@@ -160,7 +184,7 @@ enum FailureRendering {
     Default,
     Custom {
         renderer: Arc<FailureRenderer>,
-        original_parts: Arc<Parts>,
+        original_parts: Arc<RendererParts>,
     },
 }
 
@@ -169,7 +193,9 @@ impl FailureRendering {
         match &policy.failure_renderer {
             Some(renderer) => Self::Custom {
                 renderer: renderer.clone(),
-                original_parts: Arc::new(correlation::renderer_parts(original_parts.clone())),
+                original_parts: Arc::new(RendererParts::new(correlation::renderer_parts(
+                    original_parts.clone(),
+                ))),
             },
             None => Self::Default,
         }
@@ -181,7 +207,7 @@ impl FailureRendering {
             Self::Custom {
                 renderer,
                 original_parts,
-            } => renderer(failure, original_parts.as_ref()).into_response(),
+            } => renderer(failure, &original_parts.parts).into_response(),
         }
     }
 }

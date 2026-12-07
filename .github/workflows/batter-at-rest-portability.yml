@@ -3,6 +3,9 @@ name: Batter at-rest crate portability
 on:
   pull_request:
     paths:
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "clippy.toml"
       - "crates/batter-at-rest/**"
       - "scripts/check-batter-at-rest-portability.sh"
       - ".github/workflows/batter-at-rest-portability.yml"
@@ -10,6 +13,9 @@ on:
     branches:
       - master
     paths:
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "clippy.toml"
       - "crates/batter-at-rest/**"
       - "scripts/check-batter-at-rest-portability.sh"
       - ".github/workflows/batter-at-rest-portability.yml"
@@ -27,7 +33,7 @@ concurrency:
 
 jobs:
   detached-package:
-    name: Rust 1.100.0 detached source and package
+    name: Rust detached source and package
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -36,8 +42,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust 1.100.0
-        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Install pinned Rust
+        run: rustup toolchain install --profile minimal --component clippy
 
       - name: Run the repository portability gate
         run: scripts/check-batter-at-rest-portability.sh

@@ -24,7 +24,13 @@ pub(crate) type QueryFuture<'e, T> = crate::SendFuture<'e, Result<T, sqlx::Error
 ///
 /// Sealing does not choose SQLx's wire protocol: a value whose arguments were
 /// taken through `sqlx::Execute::take_arguments` runs as a simple query, which
-/// can carry several commands. Only [`crate::PgDecisionRead`] refuses such a value.
+/// can carry several commands. Final decision reads before external effects
+/// instead require [`crate::PgDecisionQuery`] on [`crate::PgDecisionRead`].
+///
+/// Migration: `PgNativeQuery::take_bound_arguments` was removed; pass a
+/// [`crate::PgDecisionQuery`] to [`crate::PgDecisionRead`], or call
+/// `sqlx::Execute::take_arguments(&mut query)` directly on a concrete native
+/// SQLx query when explicit argument extraction is required.
 ///
 /// ```compile_fail,E0603
 /// use batter_sqlx::native_query::sealed::Sealed;
@@ -44,10 +50,11 @@ pub(crate) type QueryFuture<'e, T> = crate::SendFuture<'e, Result<T, sqlx::Error
 /// A generic consumer passes its query to the owner that supplies the executor.
 ///
 /// ```no_run
-/// async fn first<Q: batter_sqlx::PgNativeQuery>(
-///     read: batter_sqlx::PgDecisionRead<'_>, query: Q,
-/// ) -> Result<Q::Output, batter_sqlx::PgDecisionError> {
-///     read.fetch_one(query).await
+/// async fn first<Q: batter_sqlx::PgNativeQuery, E>(
+///     queries: &batter_sqlx::PgQueryHandle<'_, impl Fn(batter_core::operation::OperationError<sqlx::Error>) -> E>,
+///     query: Q,
+/// ) -> Result<Q::Output, E> {
+///     queries.fetch_one(query).await
 /// }
 /// ```
 ///

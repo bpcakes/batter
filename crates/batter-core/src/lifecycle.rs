@@ -11,6 +11,13 @@ use crate::lifecycle::state::Supervision;
 mod caller_owned;
 mod capability;
 pub(crate) use capability::StartupPhase;
+mod continuation;
+
+/// Lower-level adapter seams with caller-owned obligations, apart from the
+/// protected admission path.
+pub mod low_level {
+    pub use super::continuation::{OperationContinuation, admit_root_with_continuation};
+}
 mod driver;
 mod managed;
 mod process;
@@ -53,7 +60,6 @@ use crate::{
     scoped_dispatch, validation,
 };
 use std::{future::Future, pin::Pin, time::Duration};
-use tokio::sync::mpsc;
 
 /// Phase budgets, measured from one recorded stop time. Scheduling delays consume
 /// that allowance; entering a later phase cannot restart its clock. These rely on
@@ -246,13 +252,15 @@ pub struct Supervisor {
     coordinator: LifecycleCoordinator,
     budget: ShutdownBudget,
     process: Option<ProcessHandle>,
-    queued: Option<mpsc::Receiver<process::QueuedProcess>>,
+    queued: Option<process::ProcessQueue>,
 }
 
 impl Supervisor {
     /// Build an initially unready supervisor, without spawning anything.
     pub fn new(budget: ShutdownBudget) -> Self {
-        let (coordinator, approval) = LifecycleCoordinator::new(Supervision::Driven);
+        // Checked by `ShutdownBudget::new`, which bounds the whole sum.
+        let (coordinator, approval) =
+            LifecycleCoordinator::new(Supervision::Driven(budget.drain + budget.cancel));
         Self {
             ownership: Some(SupervisorOwnership::new(coordinator.clone(), approval)),
             components: Vec::new(),
@@ -661,10 +669,8 @@ impl Supervisor {
             .await;
         // No new descendants can arrive after forced cancellation. Transfer all
         // already admitted queue entries into the owned JoinSet before abort.
-        if let Some(queued) = &mut self.queued {
-            while let Ok(task) = queued.try_recv() {
-                tasks.spawn_process(task);
-            }
+        if let Some(queued) = self.queued.take() {
+            queued.drain_after_close(|task| tasks.spawn_process(task));
         }
         tasks.collect_ready(&self.coordinator);
         let abort_requested = tasks.abort_unfinished();
@@ -762,7 +768,7 @@ impl Supervisor {
 }
 
 async fn receive_process(
-    queued: &mut Option<mpsc::Receiver<process::QueuedProcess>>,
+    queued: &mut Option<process::ProcessQueue>,
 ) -> Option<process::QueuedProcess> {
     match queued {
         Some(queued) => queued.recv().await,

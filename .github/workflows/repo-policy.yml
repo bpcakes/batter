@@ -30,7 +30,19 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install --profile minimal --component rustfmt --component clippy
+      - name: Check workflow runner platforms
+        run: |
+          ruby scripts/test_ci_platforms.rb
+          ruby scripts/check_ci_platforms.rb
+      - name: Check workspace contracts against the base tree
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/master' }}
+        run: python3 scripts/check_workspace_contracts.py --base "$BASE"
+      - name: Check process-global installation in library targets
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/scripts/library-clippy
+        run: cargo clippy --workspace --exclude 'batter-example-*' --lib --all-features --locked -- -A clippy::all -A clippy::pedantic -D clippy::disallowed_methods
       - name: Cache Jig runtime
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -42,6 +54,14 @@ jobs:
         run: scripts/jig file-budget validate
       - name: Test script controls and source packaging
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Check package manifests and local documentation links
+        run: python3 scripts/check_package.py
+      - name: Model-check the flags revision guard and its mutation controls
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  tla2tools.jar' | sha256sum --check
+          python3 "$GITHUB_WORKSPACE/formal/flags-revision-guard/check.py" tla2tools.jar
       - name: Check repository file-budget policy
         env:
           JIG_EVENT_NAME: ${{ github.event_name }}

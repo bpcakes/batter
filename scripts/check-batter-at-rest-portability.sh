@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly REQUIRED_RUST_TOOLCHAIN="1.100.0"
-readonly EXPECTED_RUST_VERSION="1.100.0"
 readonly EXPECTED_PACKAGE="batter-at-rest"
 readonly EXPECTED_VERSION="0.0.1"
 readonly EXPECTED_LICENSE="MIT"
@@ -26,8 +24,10 @@ if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
     exit 1
 fi
 
+REQUIRED_RUST_TOOLCHAIN=$(python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["toolchain"]["channel"])' < "$repo_root/rust-toolchain.toml")
+readonly REQUIRED_RUST_TOOLCHAIN
 if ! rust_version=$(rustc "+$REQUIRED_RUST_TOOLCHAIN" --version 2>&1); then
-    printf 'batter-at-rest portability: install Rust %s with `rustup toolchain install %s --profile minimal`\n' \
+    printf 'batter-at-rest portability: install Rust %s with `rustup toolchain install %s --profile minimal --component clippy`\n' \
         "$REQUIRED_RUST_TOOLCHAIN" "$REQUIRED_RUST_TOOLCHAIN" >&2
     printf '%s\n' "$rust_version" >&2
     exit 1
@@ -152,6 +152,7 @@ cargo_environment=(
     "HOME=$HOME"
     "PATH=$PATH"
     "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
+    "RUSTDOCFLAGS=-D warnings"
 )
 for passthrough_name in \
     ALL_PROXY all_proxy \
@@ -184,7 +185,7 @@ cargo_msrv() {
 validate_source_manifest_policy() {
     local manifest_path=$1
 
-    python3 - "$manifest_path" <<'PYTHON'
+    python3 - "$manifest_path" "$repo_root" <<'PYTHON'
 import sys
 import tomllib
 from pathlib import Path
@@ -240,9 +241,24 @@ if isinstance(targets, dict):
         if isinstance(target, dict):
             reject_workspace_dependencies(target, f"target.{target_name}")
 
-lints = manifest.get("lints")
-if isinstance(lints, dict) and lints.get("workspace") is True:
+lints = manifest.get("lints", {})
+if lints.get("workspace") is True:
     reject("workspace inheritance is forbidden for lints")
+
+repo_root = Path(sys.argv[2])
+workspace = tomllib.loads((repo_root / "Cargo.toml").read_text())["workspace"]
+for group, rules in workspace["lints"].items():
+    for rule, level in rules.items():
+        if lints.get(group, {}).get(rule) != level:
+            reject(f"standalone lints.{group}.{rule} must match the workspace")
+
+clippy_config = manifest_path.with_name("clippy.toml")
+if not clippy_config.is_file():
+    reject("standalone clippy.toml is missing")
+settings = tomllib.loads(clippy_config.read_text())
+for name, value in tomllib.loads((repo_root / "clippy.toml").read_text()).items():
+    if settings.get(name) != value:
+        reject(f"standalone clippy.toml setting {name} must match the workspace")
 PYTHON
 }
 
@@ -274,7 +290,7 @@ validate_detached_manifest() {
         --arg package "$EXPECTED_PACKAGE" \
         --arg version "$EXPECTED_VERSION" \
         --arg license "$EXPECTED_LICENSE" \
-        --arg rust "$EXPECTED_RUST_VERSION" '
+        --arg rust "$REQUIRED_RUST_TOOLCHAIN" '
             .workspace_root == $crate_dir
             and (.workspace_members | length == 1)
             and (.packages | length == 1)
@@ -310,7 +326,7 @@ validate_detached_manifest() {
             --arg package "$EXPECTED_PACKAGE" \
             --arg version "$EXPECTED_VERSION" \
             --arg license "$EXPECTED_LICENSE" \
-            --arg rust "$EXPECTED_RUST_VERSION" '
+            --arg rust "$REQUIRED_RUST_TOOLCHAIN" '
                 [
                     if .workspace_root != $crate_dir then
                         "workspace_root: expected \($crate_dir | tojson), got \(.workspace_root | tojson)"
@@ -585,19 +601,27 @@ run_sensitivity_checks() {
     printf 'batter-at-rest portability: Git inventory, workspace, dependency-source, parent-path, and Cargo-config sensitivity checks passed\n'
 }
 
-run_sensitivity_checks
+check_crate() {
+    local crate_dir=$1
+    local target_dir=$2
+
+    cargo_msrv "$crate_dir" "$target_dir" test --all-features --locked
+    cargo_msrv "$crate_dir" "$target_dir" test --doc --locked
+    cargo_msrv "$crate_dir" "$target_dir" check --all-targets --locked
+    cargo_msrv "$crate_dir" "$target_dir" clippy --all-targets --all-features --locked -- -D warnings
+    cargo_msrv "$crate_dir" "$target_dir" doc --all-features --no-deps --locked
+}
 
 detached_crate="$portability_root/detached/batter-at-rest"
 copy_crate "$detached_crate"
 validate_detached_manifest "$detached_crate" "$portability_root/detached-metadata.json"
+run_sensitivity_checks
 node "$detached_crate/tests/fixtures/generate-envelope-v1.mjs" --check
 printf 'batter-at-rest portability: detached manifest and dependency metadata passed\n'
 
 cargo_msrv "$detached_crate" "$target_root/detached" generate-lockfile
-cargo_msrv "$detached_crate" "$target_root/detached" test --locked
-cargo_msrv "$detached_crate" "$target_root/detached" test --test public_api --locked
-cargo_msrv "$detached_crate" "$target_root/detached" check --all-targets --locked
-printf 'batter-at-rest portability: detached source tests and all-target check passed\n'
+check_crate "$detached_crate" "$target_root/detached"
+printf 'batter-at-rest portability: detached source tests, all-target check, Clippy, and rustdoc passed\n'
 
 cargo_msrv "$detached_crate" "$target_root/detached" package --allow-dirty
 package_files=("$target_root"/detached/package/batter-at-rest-*.crate)
@@ -631,9 +655,7 @@ for required_artifact_path in \
     fi
 done
 validate_detached_manifest "$unpacked_crate" "$portability_root/package-metadata.json"
-cargo_msrv "$unpacked_crate" "$target_root/unpacked" test --locked
-cargo_msrv "$unpacked_crate" "$target_root/unpacked" test --test public_api --locked
-cargo_msrv "$unpacked_crate" "$target_root/unpacked" check --all-targets --locked
+check_crate "$unpacked_crate" "$target_root/unpacked"
 
 # A separate manifest proves consumer resolution without this package's test or
 # workspace dependencies. Reuse public-API cases, but depend only on the artifact.
@@ -655,5 +677,5 @@ PY
 cp "$unpacked_crate/tests/public_api.rs" "$consumer_root/tests/public_api.rs"
 cp "$unpacked_crate/tests/fixtures/envelope-v1.txt" "$consumer_root/tests/fixtures/envelope-v1.txt"
 cargo_msrv "$consumer_root" "$target_root/unpacked" test
-printf 'batter-at-rest portability: verified package and unpacked artifact tests passed\n'
+printf 'batter-at-rest portability: verified package and unpacked artifact tests, all-target check, Clippy, and rustdoc passed\n'
 printf 'batter-at-rest portability: separate consumer passed against the unpacked artifact\n'

@@ -511,6 +511,25 @@ fn shared() {{
         with self.assertRaisesRegex(ValueError, "no test executables"):
             matrix.test_shards(matrix.WORKSPACE_TESTS, b'{"reason":"build-finished","success":true}', 4)
 
+    def test_selectors_sharing_a_binary_stay_in_one_cargo_invocation(self):
+        def artifact(package, kind, name, test=True):
+            return json.dumps({"reason": "compiler-artifact", "package_id": package,
+                               "executable": name, "profile": {"test": test},
+                               "target": {"kind": [kind], "name": name}}).encode()
+
+        build = b"\n".join([
+            artifact("one", "bin", "first", False), artifact("two", "bin", "second", False),
+            artifact("one", "test", "shared"), artifact("two", "test", "shared"),
+            artifact("one", "bench", "benchmark"), artifact("two", "test", "other"),
+            artifact("three", "test", "independent"),
+        ])
+        shards = matrix.test_shards(matrix.WORKSPACE_TESTS, build, 4)
+        self.assertEqual(len(shards), 2)
+        owners = [s for s in shards if "shared" in s]
+        self.assertEqual(len(owners), 1)
+        self.assertTrue({"benchmark", "other", "--no-fail-fast"} <= set(owners[0]))
+        self.assertNotIn("independent", owners[0])
+
     def test_build_can_exhaust_the_shared_execution_budget(self):
         artifact = json.dumps({"reason": "compiler-artifact", "executable": "bin",
                                "target": {"kind": ["lib"], "name": "sample"},

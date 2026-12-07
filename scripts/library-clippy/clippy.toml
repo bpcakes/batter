@@ -1,0 +1,15 @@
+# This profile is applied only to library targets. Each package may select different dependencies.
+disallowed-methods = [
+  { path = "std::panic::set_hook", reason = "The executable owns the process panic hook." },
+  { path = "std::panic::take_hook", reason = "The executable owns the process panic hook." },
+  { path = "std::panic::update_hook", allow-invalid = true, reason = "The executable owns the process panic hook." },
+  { path = "tracing::subscriber::set_global_default", allow-invalid = true },
+  { path = "tracing_core::dispatcher::set_global_default", allow-invalid = true },
+  { path = "tracing::dispatcher::set_global_default", allow-invalid = true },
+  { path = "tracing_subscriber::fmt::init", allow-invalid = true },
+  { path = "tracing_subscriber::fmt::try_init", allow-invalid = true },
+  { path = "tracing_subscriber::fmt::SubscriberBuilder::init", allow-invalid = true },
+  { path = "tracing_subscriber::fmt::SubscriberBuilder::try_init", allow-invalid = true },
+  { path = "tracing_subscriber::util::SubscriberInitExt::init", allow-invalid = true },
+  { path = "tracing_subscriber::util::SubscriberInitExt::try_init", allow-invalid = true },
+]

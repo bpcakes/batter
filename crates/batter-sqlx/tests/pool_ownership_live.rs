@@ -48,7 +48,15 @@ fn options() -> PgPoolOptions {
         .acquire_timeout(Duration::from_secs(2))
 }
 
+fn require_no_ambient_hostaddr() {
+    assert!(
+        std::env::var_os("PGHOSTADDR").is_none(),
+        "unset PGHOSTADDR before running live PostgreSQL suites"
+    );
+}
+
 fn connection() -> PgConnectOptions {
+    require_no_ambient_hostaddr();
     PgConnectOptions::from_str(
         &std::env::var("DATABASE_URL").expect("explicit live runner requires DATABASE_URL"),
     )
@@ -56,6 +64,7 @@ fn connection() -> PgConnectOptions {
 }
 
 fn authentication_connections() -> (PgConnectOptions, PgConnectOptions) {
+    require_no_ambient_hostaddr();
     let accepted = PgConnectOptions::from_str(
         &std::env::var("BATTER_SQLX_AUTH_ACCEPT_URL")
             .expect("live runner requires a password-authenticated PostgreSQL URL"),
@@ -359,14 +368,15 @@ async fn authentication_error_keeps_pool_cleanup() -> Result {
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn cancelled_acquisition_keeps_pool_cleanup() -> Result {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
+    let address = listener.local_addr()?;
     let observed = Arc::new(Mutex::new(None));
     let published = observed.clone();
     let command = Command::new(operation(), cleanup_budget(), move |scope| {
         Box::pin(async move {
             let target = PgConnectOptions::new_without_pgpass()
                 .host("127.0.0.1")
-                .port(port)
+                .hostaddr(address.ip())
+                .port(address.port())
                 .username("unused")
                 .database("unused")
                 .ssl_mode(PgSslMode::Disable);

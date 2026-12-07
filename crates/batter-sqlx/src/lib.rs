@@ -20,6 +20,17 @@
 //! # Ok(id) }
 //! ```
 //!
+//! With SQLx 0.9.1, an inherited `PGHOSTADDR` selects the TCP address even
+//! when the URL names a host or the caller sets `PgConnectOptions::host`.
+//! Migration: for a direct SQLx application that previously selected the URL
+//! host, change `PGHOSTADDR=127.0.0.2 ./service` to `env -u PGHOSTADDR ./service`.
+//! A stale address can silently reach another server.
+//!
+//! With `statement_cache_capacity(0)`, a persistent query in a transaction
+//! that first returns a custom type can fail with SQLSTATE `26000`,
+//! `unnamed prepared statement does not exist`. On 0.9.1, add
+//! `.persistent(false)` to the affected query or enable the statement cache.
+//!
 //! Exceptional manual ownership is confined to [`low_level`]. The lease/session
 //! APIs below are low-level connection disposition, not atomic result evidence.
 //!
@@ -40,15 +51,13 @@
 //! the pool's `max_connections`. Applications own remote outcome reconciliation.
 //!
 //! For the last decision before an irreversible external effect, use
-//! [`PgDecisionRead`]: one prepared native statement whose connection is
-//! retired for every outcome, with nothing awaited after its result.
+//! [`PgDecisionRead`] with [`PgDecisionQuery`]: one prepared OID-bound
+//! statement whose connection is retired for every outcome, with nothing
+//! awaited after its result.
 //!
-//! Migration: `batter-sqlx` enables SQLx's `offline` feature for its private
-//! decision executor, so custom [`sqlx::Executor`] and
-//! `sqlx_core::any::AnyConnectionBackend` implementations in the same build
-//! must implement `describe`, and crates depending on another SQLx driver crate
-//! directly rather than through `sqlx` must enable that driver's `offline`
-//! feature.
+//! Migration: `batter-sqlx` no longer enables SQLx's `macros` or `offline`
+//! features on its normal dependency graph; enable `sqlx/macros` directly in
+//! consumer crates that invoke `sqlx::query!` or `#[derive(sqlx::FromRow)]`.
 //!
 #![forbid(unsafe_code)]
 
@@ -60,6 +69,7 @@ mod atomic_policy;
 mod atomic_runner;
 mod decision_read;
 mod failure;
+mod migration;
 mod native_query;
 mod pooled_query;
 mod profile;
@@ -87,8 +97,13 @@ pub use atomic_runner::{
 /// Caller-owned transactions and pools. These entry points require explicit
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].
 pub mod low_level;
-pub use decision_read::{PgDecisionError, PgDecisionRead, PgDecisionStage, try_get_unique};
+pub use decision_read::{
+    PgDecisionBind, PgDecisionColumn, PgDecisionDecode, PgDecisionError, PgDecisionMap,
+    PgDecisionQuery, PgDecisionRead, PgDecisionScalar, PgDecisionStage, try_get_unique,
+};
 pub use failure::{FailureClass, SqlxFailure};
+pub use migration::NonTransactionalMigration;
+use migration::{NoTxMigrationPolicy, validate_migrator};
 pub use native_query::PgNativeQuery;
 pub use pooled_query::PgQueryHandle;
 pub use profile::{PgProfileError, PgSessionProfile, PgSessionTimeouts};
@@ -131,8 +146,12 @@ pub(crate) fn acquire(
 /// until its caller drops it. Disposition follows the outcome of the work run
 /// through [`Self::with_connection`]. [`Self::with_retiring_connection`]
 /// consumes the same owner without any pool-return transition. There is no
-/// asynchronous Drop, transaction manager, automatic replay, or protection
-/// from process death.
+/// asynchronous Drop, transaction manager, Batter-initiated replay, or
+/// protection from process death. SQLx 0.9.1 itself sends a statement again,
+/// outside a server transaction, when its first response is SQLSTATE `26000` or
+/// a stale cached-plan `0A000`; a statement that already caused a
+/// non-transactional effect, such as `nextval`, can repeat it. Batter cannot
+/// disable that upstream replay.
 ///
 /// Pool return cannot be requested directly:
 ///
@@ -285,9 +304,27 @@ impl PgLease {
     /// before pool return. Await inside the caller's operation budget.
     ///
     /// The original `MigrateError` is retained as `sqlx::Error::Migrate` inside
-    /// the redacted [`SqlxFailure`]. No automatic replay or provisioning policy
-    /// is introduced.
+    /// the redacted [`SqlxFailure`]. Batter adds no replay or provisioning
+    /// policy. Because SQLx 0.9.1 executes `no_tx` migrations outside a
+    /// transaction where the driver can itself send a statement again after a
+    /// first-response `26000` or stale-plan `0A000`, this protected path rejects
+    /// `no_tx` forward migrations before sending SQL with
+    /// [`NonTransactionalMigration`] inside `sqlx::Error::Configuration`.
+    ///
+    /// Migration: `PgLease::migrate` now refuses `no_tx` forward migrations;
+    /// callers that explicitly authorize SQLx 0.9.1's non-transactional driver
+    /// resend must use [`low_level::migrate_allowing_no_tx_replay`].
     pub async fn migrate(self, migrator: &sqlx::migrate::Migrator) -> Result<(), SqlxFailure> {
+        self.migrate_with_policy(migrator, NoTxMigrationPolicy::Reject)
+            .await
+    }
+
+    pub(crate) async fn migrate_with_policy(
+        self,
+        migrator: &sqlx::migrate::Migrator,
+        no_tx: NoTxMigrationPolicy,
+    ) -> Result<(), SqlxFailure> {
+        validate_migrator(migrator, no_tx)?;
         self.with_connection(async |session| {
             migrator
                 .run_direct(None, session.native_connection(), false)
@@ -372,7 +409,14 @@ impl PgLease {
     /// interruption nor retirement proves rollback or authorizes replay.
     /// Await inside the caller's operation budget. A retired
     /// session still waiting on a lock remains on the server until the lock is
-    /// granted; no automatic replay or provisioning policy is introduced.
+    /// granted. Batter adds no replay or provisioning policy, and rejects
+    /// `no_tx` forward migrations before locking or executing SQL with
+    /// [`NonTransactionalMigration`] inside [`managed::ManagedApplyError::Migration`].
+    ///
+    /// Migration: `PgLease::migrate_and_apply` now refuses `no_tx` forward
+    /// migrations; callers that explicitly authorize SQLx 0.9.1's
+    /// non-transactional driver resend must use
+    /// [`low_level::migrate_and_apply_allowing_no_tx_replay`].
     ///
     /// ```no_run
     /// use batter_core::operation::OperationContext;
@@ -432,6 +476,7 @@ impl PgLease {
             manifest,
             async |_, _| Ok(()),
             ConnectionDisposition::ReturnToPool,
+            NoTxMigrationPolicy::Reject,
         ));
         operation.await
     }
@@ -474,6 +519,12 @@ impl PgLease {
     /// # Errors
     /// [`managed::ManagedApplyWithError`] retains application refusals, native
     /// apply errors and continuity failures separately, with redacted formatting.
+    ///
+    /// Migration: `PgLease::migrate_and_apply_with` now refuses `no_tx` forward
+    /// migrations with [`NonTransactionalMigration`] inside
+    /// [`managed::ManagedApplyError::Migration`]; callers that explicitly
+    /// authorize SQLx 0.9.1's non-transactional driver resend must use
+    /// [`low_level::migrate_and_apply_with_allowing_no_tx_replay`].
     pub async fn migrate_and_apply_with<E>(
         self,
         migrator: &sqlx::migrate::Migrator,
@@ -481,7 +532,11 @@ impl PgLease {
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<(), E>,
     ) -> Result<managed::AppliedManagedObjects, managed::ManagedApplyWithError<E>> {
         Box::pin(managed::application::migrate_and_apply_with(
-            self, migrator, manifest, work,
+            self,
+            migrator,
+            manifest,
+            work,
+            NoTxMigrationPolicy::Reject,
         ))
         .await
     }
@@ -552,6 +607,10 @@ pub async fn probe(
 /// The registered finalizer awaits native close after dependent work stops.
 /// Clones share both capacity and closure; closing one closes all views. This
 /// does not prove remote cancellation or detached server-session termination.
+/// If supervision skips cleanup, the finalizer drops its handle without
+/// awaiting pool closure. Surviving handles keep the pool live. When the client
+/// disconnects, PostgreSQL cleans up open transactions after detecting the
+/// disconnect. Client exit sets no deadline for rollback or lock release.
 ///
 /// ```no_run
 /// use batter_core::cleanup::{CleanupBudget, CleanupStack};
