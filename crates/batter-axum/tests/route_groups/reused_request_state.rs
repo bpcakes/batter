@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use batter_axum::{CorrelationId, InProcessRefusal, low_level};
+use batter_axum::{CorrelationId, InProcessRefusal, RequestInterruptionResponder, low_level};
 use std::{
     convert::Infallible,
     future::{Ready, ready},
@@ -48,6 +48,9 @@ async fn a_map_with_only_batter_records_is_refused() {
         .unwrap();
     let mut captured = fixture.captured(asterisk).await;
     assert!(captured.remove::<OriginalUri>().is_some());
+    // Remove admission's interruption responder too, so only private records
+    // remain to trigger the refusal.
+    assert!(captured.remove::<RequestInterruptionResponder>().is_some());
     assert_no_routing_record(&captured).await;
     // What remains is the boundary's own state for the earlier request.
     assert!(captured.get::<CorrelationId>().is_some());
@@ -99,19 +102,24 @@ async fn a_map_captured_behind_a_low_level_wrapper_is_refused() {
     // The operational wrappers add their marker beside the observer's
     // record, and the quota wrapper its quota record. `request_scope`
     // records its own observation even outside a supported composition.
+    let mut scoped = captured_behind(|service| {
+        from_fn_with_state(policy, low_level::request_scope).layer(service)
+    })
+    .await;
+    // Remove admission's responder so `request_scope`'s own observation record
+    // is what refuses this map.
+    assert!(scoped.remove::<RequestInterruptionResponder>().is_some());
     let captured = [
         captured_behind(|service| from_fn(low_level::operational_http).layer(service)).await,
         captured_behind(|service| from_fn(low_level::operational_http_with_quota).layer(service))
             .await,
-        captured_behind(|service| {
-            from_fn_with_state(policy, low_level::request_scope).layer(service)
-        })
-        .await,
+        scoped,
     ];
     assert!(captured[0].get::<CorrelationId>().is_some());
     assert!(captured[1].get::<CorrelationId>().is_some());
 
     for map in [observed].into_iter().chain(captured) {
+        assert!(map.get::<RequestInterruptionResponder>().is_none());
         fixture.assert_refused(reusing("/view/9", map)).await;
     }
     assert_eq!(count(&fixture.views), 0);
