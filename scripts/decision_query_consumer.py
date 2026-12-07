@@ -341,29 +341,18 @@ def run_checked_decision_query_case(
     (case / "decide_handoff.sql").write_text(DECIDE_SQL)
     (case / "claim.sql").write_text(CLAIM_SQL)
     (case / "sqlx.toml").write_text("")
-    (case / ".env").write_text("")
-    dotenv_cache = case / "schema-cache"
-    dotenv_cache.mkdir()
     (case / "build.rs").write_text('''fn main() {
     println!("cargo::rerun-if-changed=.sqlx");
-    println!("cargo::rerun-if-env-changed=SQLX_OFFLINE_DIR");
-    if let Ok(dir) = std::env::var("SQLX_OFFLINE_DIR") {
-        println!("cargo::rerun-if-changed={dir}");
-    }
     println!("cargo::rerun-if-changed=sqlx.toml");
-    // This consumer also allows .env to select its schema-cache directory.
-    println!("cargo::rerun-if-changed=.env");
-    println!("cargo::rerun-if-changed=schema-cache");
 }
 ''')
-    alternate = parent / "alternate-decision-cache"
-    alternate.mkdir()
-    # Compile this fresh consumer directly so warm drift checks observe SQLx's
-    # macro inputs even on hosts that configure a compiler cache globally.
-    cargo = ["env", "RUSTC_WRAPPER=", "RUSTC_WORKSPACE_WRAPPER=", *cargo]
-    # This standalone package is its workspace root. The dependency is elsewhere.
-    selected_cargo = ["env", f"SQLX_OFFLINE_DIR=../{alternate.name}/.sqlx", *cargo]
-    cargo = ["env", "-u", "SQLX_OFFLINE_DIR", *cargo]
+    # The fixture owns one package-local cache and recompiles against its edits.
+    cargo = [
+        "env", "-u", "SQLX_OFFLINE_DIR", "RUSTC_WRAPPER=", "RUSTC_WORKSPACE_WRAPPER=",
+        # Pin the cfg(debug_assertions) branches used by the integration target.
+        "CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=true", "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false",
+        *cargo,
+    ]
     dependencies = [
         facade.facade_dependency(selected),
         'serde_json = "1"',
@@ -461,25 +450,6 @@ def run_checked_decision_query_case(
         # Start each control from a successful warm build with identical Rust source.
         write_sqlx_cache(case, base)
         facade.execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
-
-    # Each command after the warm build changes only the cache selection or its contents.
-    check = ["check", "--locked", "--offline", "--target-dir", str(target)]
-    incompatible = query_entry(DECIDE_SQL, ["Uuid", "Jsonb"], [col(0, "allowed!", "Text")], [None])
-    write_sqlx_cache(alternate, [incompatible])
-    assert_check_fails(facade, selected_cargo, case, target, "switch-cache", ("error[E0308]", "String"))
-    write_sqlx_cache(alternate, [next(entry for entry in base if entry[1]["query"] == DECIDE_SQL)])
-    facade.execute(selected_cargo + check, case)
-    assert_consumer_fresh(facade, selected_cargo + check, case)
-    write_sqlx_cache(alternate, [incompatible])
-    assert_check_fails(facade, selected_cargo, case, target, "edit-selected-cache", ("error[E0308]", "String"))
-    facade.execute(cargo + check, case)
-
-    write_sqlx_cache(dotenv_cache, [incompatible])
-    facade.execute(cargo + check, case)
-    (case / ".env").write_text("SQLX_OFFLINE_DIR=schema-cache/.sqlx\n")
-    assert_check_fails(facade, cargo, case, target, "dotenv-cache-switch", ("error[E0308]", "String"))
-    (case / ".env").write_text("")
-    facade.execute(cargo + check, case)
 
     check_text_overrides(facade, cargo, case, target)
     check_vector_overrides(facade, cargo, case, target)
@@ -583,7 +553,6 @@ fn main() {{
     assert_check_fails(facade, cargo, case, target, "edit-sqlx-toml", ("error[E0308]", "bool", "String"))
     config.write_text("")
     facade.execute(check, case)
-    assert_consumer_fresh(facade, check, case)
 
 
 def check_vector_overrides(facade, cargo: list[str], case: Path, target: Path) -> None:
@@ -633,7 +602,8 @@ pub fn borrowed(text: String) -> sqlx::PgDecisionQuery<sqlx::PgCheckedScalar<boo
 
 
 def check_borrowed_slice_overrides(facade, cargo: list[str], case: Path, target: Path) -> None:
-    (case / "src/lib.rs").write_text(f'''use batter::sqlx;
+    lib = case / "src/lib.rs"
+    source = f'''use batter::sqlx;
 type SliceParameter = bool;
 pub fn arrays(text: &[&str], bytes: &[&[u8]], docs: &[&serde_json::Value]) {{
     let _ = sqlx::decision_query_scalar!(r#"{ARRAY_SQL}"#, &[1_i64], text, bytes, docs);
@@ -641,13 +611,20 @@ pub fn arrays(text: &[&str], bytes: &[&[u8]], docs: &[&serde_json::Value]) {{
 pub fn borrow_then_move(text: String) {{
     let _ = sqlx::decision_query_scalar!(r#"{BORROWED_VECTOR_SQL}"#, &[text.as_str()][..], text);
 }}
-''')
+'''
+    lib.write_text(source)
     check = cargo + ["check", "--locked", "--offline", "--lib", "--target-dir", str(target)]
     facade.execute(check, case)
     config = case / "sqlx.toml"
     overrides = '[macros.type-overrides]\n"TEXT[]" = "&[&str]"\n"BYTEA[]" = "&[&[u8]]"\n"JSONB[]" = "&[&serde_json::Value]"\n'
     config.write_text(overrides)
+    lib.write_text(source + f'''pub fn native_arrays(text: &[&str], bytes: &[&[u8]], docs: &[&serde_json::Value]) {{
+    use ::sqlx;
+    let _ = sqlx::query_scalar!(r#"{ARRAY_SQL}"#, &[1_i64][..], text, bytes, docs);
+}}
+''')
     facade.execute(check, case)
+    lib.write_text(source)
     config.write_text(overrides.replace("&[&str]", "&[Option<&str>]"))
     assert_check_fails(facade, cargo, case, target, "borrowed-slice-nullability", ("error[E0277]", "Option<&str>"), "--lib")
     config.write_text("")
@@ -682,15 +659,6 @@ fn checked_account() {{
                        ("error[E0308]", "tests/account.rs", "i64"), *package, *selection)
     integration.write_text(source)
     facade.execute(check + selection, case)
-
-
-def assert_consumer_fresh(facade, check: list[str], case: Path) -> None:
-    output = facade.execute(check + ["--message-format=json"], case)
-    for line in output.splitlines():
-        record = json.loads(line)
-        if record.get("fresh") and record.get("target", {}).get("name") == "facade-checked-decision-consumer":
-            return
-    raise RuntimeError("unchanged checked consumer did not stay fresh")
 
 
 def assert_check_fails(

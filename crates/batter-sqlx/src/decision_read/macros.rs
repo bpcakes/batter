@@ -12,104 +12,18 @@ mod expand;
 /// returning no non-`VOID` columns, accepted only by
 /// [`crate::PgDecisionRead::execute`].
 ///
-/// Requires `sqlx` with its `macros` feature (plus any optional SQLx type
-/// features such as `json` used by the statement's parameters) in the
-/// **calling** crate; `batter-sqlx` itself keeps `macros`, `offline`, and
-/// `json` disabled. Verification runs against committed `.sqlx/` offline
-/// metadata when `SQLX_OFFLINE=true` or the package's database URL is absent or
-/// empty. Online checks use live PostgreSQL descriptions and participate in
-/// `cargo sqlx prepare` and `cargo sqlx prepare --check`.
+/// The calling crate needs a direct `sqlx` dependency with the `macros`
+/// feature and any SQLx type features the query uses (for example, `json`).
+/// Using `sqlx.toml` requires `sqlx/sqlx-toml`, including for type overrides
+/// and custom database URL variables.
 ///
-/// Start each offline and online check in a fresh Cargo build directory and
-/// disable compiler caches such as sccache so every selected query expands.
-/// SQLx 0.9.1 uses default-feature Cargo metadata to choose which workspace
-/// packages to rebuild. A package that enables macros through an optional
-/// feature can therefore reuse its offline build during an online check, even
-/// when `--all-features` reaches Cargo.
-///
-/// Select the packages, targets, features, and Cargo profile used by the build
-/// being verified. The example uses the shipping `release` profile. A development
-/// check can skip queries behind `#[cfg(not(debug_assertions))]`. For a
-/// package-local `.sqlx/`, run these commands from the package
-/// directory, substituting your package name. Use the same explicit, absolute
-/// `SQLX_OFFLINE_DIR` for offline verification and the shipped build. SQLx searches
-/// that directory before the package and workspace caches, while `prepare --check`
-/// compares live descriptions to `.sqlx/`. The example verifies that the shipping
-/// directory is the prepared cache or a byte-identical copy. Export the selector
-/// in both jobs even if development builds take it from `.env` or Cargo config.
-/// During `prepare --check`, Cargo must allow the CLI to set `SQLX_OFFLINE=false`
-/// and use its own temporary `SQLX_OFFLINE_DIR` for newly described queries.
-///
-/// Before the online check, export the URL of the intended database for the CLI
-/// and for **each selected query package**. List their distinct variable names
-/// in the loop below. The default is `DATABASE_URL`. For example, if a member's
-/// `sqlx.toml` sets `common.database-url-var = "REPORTING_DATABASE_URL"`, use
-/// `for url_var in DATABASE_URL REPORTING_DATABASE_URL`. A successful CLI
-/// connection still allows a member with an absent or empty URL to use cached metadata.
-/// SQLx prepares queries on its own connections. For unqualified names, configure
-/// those connections with the effective role and ordered `search_path` that
-/// [`crate::PgSessionProfile`] applies at execution. Prefer schema-qualified
-/// references such as `SELECT worker.decide()`: two schemas in the same database
-/// can define `decide()` with different return types.
-///
-/// ```sh
-/// fresh_schema_check() (
-///   schema_dir=$(mktemp -d) || exit 1
-///   trap 'rm -rf "$schema_dir"' EXIT
-///   export CARGO_TARGET_DIR="$schema_dir" CARGO_BUILD_BUILD_DIR="$schema_dir"
-///   export RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
-///   "$@"
-/// )
-/// for url_var in DATABASE_URL; do
-///   if [ -z "$(printenv "$url_var")" ]; then
-///     echo "Export $url_var for live schema verification" >&2
-///     exit 1
-///   fi
-/// done
-/// release_cache=$(CDPATH= cd -- "${SQLX_OFFLINE_DIR:-.sqlx}" && pwd -P) || exit 1
-/// export SQLX_OFFLINE_DIR="$release_cache"
-/// profile=release
-/// diff -qr .sqlx "$SQLX_OFFLINE_DIR" &&
-/// SQLX_OFFLINE=true fresh_schema_check \
-///   cargo check --locked -p my_consumer --all-targets --all-features --profile "$profile" &&
-/// fresh_schema_check \
-///   cargo sqlx prepare --check -- --locked -p my_consumer --all-targets --all-features --profile "$profile"
-/// ```
-///
-/// For a shared workspace cache, run from the workspace root. Replace
-/// `-p my_consumer` with Cargo's `--workspace` in both commands and add SQLx's
-/// `--workspace` before `--check` to select the root `.sqlx/`. The CLI passes
-/// its connection URL to Cargo as `DATABASE_URL`, so members using that name
-/// must target that database. Verify packages separately with package-local
-/// caches if identical SQL needs different descriptions on different databases.
-/// Run both checks for each distinct set of queries selected by your shipping
-/// and test configurations, including custom profiles, feature combinations,
-/// and target triples when they affect conditional compilation.
-/// SQLx can warn about unused metadata and still succeed when a
-/// target containing a query was skipped.
-///
-/// For incremental offline builds on stable Rust, track the metadata sources in
-/// the consuming package's `build.rs`. This example uses a package-local
-/// `.sqlx/` and an optional `SQLX_OFFLINE_DIR` set in Cargo's environment.
-/// Use an absolute path for that variable in a workspace so Cargo and SQLx
-/// resolve it identically. Track the workspace `.sqlx/` as well if queries
-/// use that directory. Use paths relative to the consuming package for
-/// `rerun-if-changed` directives that name workspace files.
-///
-/// ```no_run
-/// println!("cargo::rerun-if-changed=.sqlx");
-/// println!("cargo::rerun-if-env-changed=SQLX_OFFLINE_DIR");
-/// if let Ok(dir) = std::env::var("SQLX_OFFLINE_DIR") {
-///     println!("cargo::rerun-if-changed={dir}");
-/// }
-/// ```
-///
-/// Include directives only for metadata directories your project uses. If
-/// SQLx loads the selector from a `.env` file, export the same value to Cargo
-/// before each build, or track that file and each cache directory it can
-/// select with `rerun-if-changed` in the consuming package.
-/// If the package uses a `sqlx.toml` for type overrides, also add
-/// `println!("cargo::rerun-if-changed=sqlx.toml");` for that file.
+/// SQLx checks each query when Cargo expands the macro, using the description
+/// from its build connection or offline metadata. Consumers select the
+/// targets, features, and profiles that contain their queries and keep the
+/// metadata used by each package (including dependencies) current. Live
+/// descriptions must come from the intended server and database. For
+/// unqualified names, use the same effective role and ordered `search_path`
+/// as the decision pool.
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed
@@ -218,12 +132,9 @@ macro_rules! decision_query_execute {
 /// Build a compile-time-checked single-column scalar [`crate::PgDecisionQuery`]
 /// for [`crate::PgDecisionRead::fetch_one`], `fetch_optional`, or `fetch_all`.
 ///
-/// Requires `sqlx` with its `macros` feature (plus any optional SQLx type
-/// features such as `json` used by the statement) in the **calling** crate;
-/// `batter-sqlx` keeps `macros`, `offline`, and `json` disabled. See
-/// [`crate::decision_query_execute!`] for verifying the shipped offline metadata
-/// against each package's live database, selecting targets and features,
-/// tracking incremental builds, and supported text and array mappings.
+/// The calling crate needs `sqlx/macros` and the query's SQLx type features.
+/// See [`crate::decision_query_execute!`] for SQLx configuration, schema
+/// inputs, and supported text and array bind types.
 ///
 /// Accepts either an inline string literal (or `+`-concatenated literals) or
 /// `file = "relative/path.sql"` (relative to `CARGO_MANIFEST_DIR`), followed
