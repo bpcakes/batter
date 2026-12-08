@@ -43,12 +43,11 @@ impl Error for PgScopeRolledBack {}
 /// Execute with fail-fast SQL: an ordinary SQL/body rejection acknowledges
 /// rollback of the whole transaction before returning its consumer error.
 ///
-/// `scope.sql(...)` does not create a per-operation savepoint. One private guard
-/// is created at transaction birth so failed SQL cannot hide a replaced boundary.
-/// Boundary/validation loss, interruption and failed cleanup remain terminal and
-/// uncertain. Success still requires acknowledged commit. Use
-/// [`PgPolicyScope::recoverable_sql`] for an explicitly recoverable operation, or
-/// [`super::run_atomic_with`] for the existing recoverable default.
+/// `scope.sql(...)` uses one birth-time guard savepoint instead of per-call
+/// savepoints; losses reach the matching [`PgFailurePolicy`] method, and
+/// forging or releasing the guard is outside the guarantees. Success still
+/// requires acknowledged commit; use [`PgPolicyScope::recoverable_sql`] for an
+/// explicitly recoverable call or [`super::run_atomic_with`] for the default.
 ///
 /// `P::Error: From<PgScopeRolledBack>` handles attempts to continue after a caught
 /// rejection. The required uncertainty policy is unchanged. Application-created
@@ -190,9 +189,9 @@ impl FastScope {
                 });
                 Err(FastError::Application(error))
             }
-            Err(failure) => {
-                self.inner.poison(failure.loss());
-                Err(FastError::Terminal(failure))
+            Err(lost) => {
+                self.inner.poison(lost.poison());
+                Err(FastError::Terminal(lost.failure))
             }
         }
     }

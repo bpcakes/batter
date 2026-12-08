@@ -14,6 +14,9 @@ use batter_sqlx::{FailureClass, PgLease, SqlxFailure, probe};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{error::Error, time::Duration};
 
+#[path = "offline/atomic_probe.rs"]
+mod atomic_probe;
+
 #[allow(
     dead_code,
     unused_imports,

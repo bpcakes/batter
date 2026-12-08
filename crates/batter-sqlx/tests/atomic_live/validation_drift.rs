@@ -1,7 +1,7 @@
 use super::{fixture, support::Result};
 use batter_sqlx::{
-    PgScopeError, PgScopeFailure, PgSessionProfile, PgSessionTimeouts, PgTransactionError,
-    low_level::PgAtomicTransaction,
+    PgCommitError, PgScopeError, PgScopeFailure, PgSessionProfile, PgSessionTimeouts,
+    PgTransactionError, low_level::PgAtomicTransaction,
 };
 
 #[tokio::test]
@@ -34,12 +34,12 @@ async fn combined_validation_rejects_each_setting_and_recovers_local_changes() -
             ("timezone", "Europe/Prague"),
         ] {
             let tx = PgAtomicTransaction::begin_profiled(&fixture.pool, &profile).await?;
-            let error = tx.application(async |sql| {
+            let (tx, _) = tx.application(async |sql| {
                 sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
                     .bind(key).bind(value).execute(sql.executor()).await
-            }).await.unwrap_err();
-            assert!(matches!(error, PgScopeError::Terminal(PgScopeFailure::Transaction(cause))
-                if matches!(*cause, PgTransactionError::Query(_))), "{key}");
+            }).await?;
+            let error = tx.commit().await.unwrap_err();
+            assert!(matches!(error, PgCommitError::NotSubmitted(_)), "{key}");
 
             let tx = PgAtomicTransaction::begin_profiled(&fixture.pool, &profile).await?;
             let (tx, rejection) = tx.operation(async |sql| {
@@ -79,15 +79,23 @@ async fn combined_validation_rejects_role_and_schema_privilege_drift() -> Result
             format!("SET SESSION AUTHORIZATION {role}"),
         ] {
             let tx = PgAtomicTransaction::begin_profiled(&fixture.pool, &profile).await?;
-            let result = tx
+            let (tx, _) = tx
                 .application(async |sql| {
                     sqlx::raw_sql(sqlx::AssertSqlSafe(statement.clone()))
                         .execute(sql.executor())
                         .await
                 })
+                .await?;
+            let result = tx
+                .application(async |_| {
+                    panic!("role drift must be rejected before work");
+                    #[expect(unreachable_code, reason = "names the return type")]
+                    Ok::<(), ()>(())
+                })
                 .await;
             assert!(
-                matches!(result, Err(PgScopeError::Terminal(_))),
+                matches!(&result, Err(PgScopeError::Terminal(PgScopeFailure::Transaction(cause)))
+                    if matches!(**cause, PgTransactionError::Query(_))),
                 "{statement}"
             );
         }

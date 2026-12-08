@@ -1,7 +1,7 @@
 use super::{fixture, profile_timeouts::complete, replacement, support::Result};
 use batter_sqlx::{
-    PgAtomicError, PgAtomicUncertainty, PgReadOnlySnapshot, PgScopeError, PgScopeFailure,
-    PgScopeLoss, PgSnapshotError, PgTransactionError, run_atomic_profiled,
+    PgAtomicError, PgReadOnlySnapshot, PgScopeError, PgScopeFailure, PgScopeLoss, PgSnapshotError,
+    PgTransactionError, run_atomic_profiled,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -16,7 +16,7 @@ async fn transaction_timeout_drift_poison_retains_cause_and_retires() -> Result 
             let mut original = None;
             let mut previous = None;
             let error = run_atomic_profiled(&fixture.pool, &profile, async |scope| {
-                let failure = scope
+                scope
                     .application(async |sql| {
                         previous = Some(super::pid(sql).await?);
                         sqlx::query("SELECT set_config($1, '0', false)")
@@ -24,6 +24,14 @@ async fn transaction_timeout_drift_poison_retains_cause_and_retires() -> Result 
                             .execute(sql.executor())
                             .await?;
                         Ok::<_, sqlx::Error>(())
+                    })
+                    .await
+                    .expect("the drifting operation itself returns");
+                let failure = scope
+                    .application(async |_| {
+                        panic!("timeout drift must be found before work");
+                        #[expect(unreachable_code, reason = "names the return type")]
+                        Ok::<(), ()>(())
                     })
                     .await
                     .expect_err("timeout drift must poison the scope");
@@ -48,11 +56,10 @@ async fn transaction_timeout_drift_poison_retains_cause_and_retires() -> Result 
             })
             .await
             .expect_err("caught drift cannot commit");
-            let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
-                result: Ok(42),
-                cause: PgScopeLoss::Transaction(cause),
-            }) = error
-            else {
+            let PgAtomicError::CommitNotSubmitted(evidence) = error else {
+                panic!("profile drift never submitted COMMIT");
+            };
+            let (Ok(42), PgScopeLoss::Transaction(cause)) = evidence.into_parts() else {
                 panic!("lost output or terminal cause");
             };
             assert!(Arc::ptr_eq(&cause, original.as_ref().unwrap()));

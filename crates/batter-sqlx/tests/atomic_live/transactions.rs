@@ -1,5 +1,5 @@
 use super::*;
-use batter_sqlx::{PgScopeError, PgScopeFailure, PgTransactionError};
+use batter_sqlx::{PgCommitError, PgScopeError, PgScopeFailure, PgTransactionError};
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
@@ -227,7 +227,7 @@ async fn swallowed_sql_error_and_application_error_are_terminal() -> Result {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
-async fn deferred_and_transport_commit_failures_are_unconfirmed() -> Result {
+async fn deferred_commit_failure_is_unconfirmed_and_lost_session_never_submits() -> Result {
     let mut fixture = fixture().await?;
     let body = async {
         let (tx, previous) = transaction(&fixture.pool).await?;
@@ -235,12 +235,17 @@ async fn deferred_and_transport_commit_failures_are_unconfirmed() -> Result {
             sqlx::raw_sql("CREATE TEMP TABLE atomic_deferred(id integer UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO atomic_deferred VALUES (1), (1)").execute(sql.executor()).await?;
             Ok::<_, sqlx::Error>(())
         }).await?;
-        let failure = tx.commit().await.unwrap_err();
-        assert!(matches!(failure.cause(), PgTransactionError::Query(error) if error.native().as_database_error().unwrap().code().as_deref() == Some("23505")));
+        let PgCommitError::Unconfirmed(failure) = tx.commit().await.unwrap_err() else {
+            panic!("a failed submitted COMMIT is unconfirmed");
+        };
+        assert!(matches!(failure.cause().native().as_database_error().and_then(|e| e.code()).as_deref(), Some("23505")));
         replacement(&fixture.pool, previous).await?;
         let (tx, previous) = transaction(&fixture.pool).await?;
         sqlx::query("SELECT pg_terminate_backend($1)").bind(previous).execute(&mut fixture.observer).await?;
-        let _unconfirmed = tx.commit().await.unwrap_err();
+        let PgCommitError::NotSubmitted(evidence) = tx.commit().await.unwrap_err() else {
+            panic!("a native validation failure before COMMIT is not an unconfirmed commit");
+        };
+        assert!(!format!("{evidence:?} {evidence}").contains("terminat"));
         replacement(&fixture.pool, previous).await?;
         Ok(())
     }.await;

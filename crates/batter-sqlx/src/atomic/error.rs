@@ -56,7 +56,9 @@ pub enum PgScopeError<E> {
 }
 
 /// Why a scope cannot acknowledge disposition. Shared native causes keep their
-/// identity even when the callback ignores, translates, or retries an error.
+/// identity across error translation; change variants classify as
+/// [`crate::PgAtomicUncertainty::ScopeLost`] while abandonment and unprobed
+/// disconnects classify as [`crate::PgAtomicError::CommitNotSubmitted`].
 #[derive(Clone)]
 pub enum PgScopeLoss {
     /// A polled operation was dropped before it returned a usable owner.
@@ -188,19 +190,156 @@ impl<E: Error + 'static> Error for PgScopeFailure<E> {
     }
 }
 
-/// Commit was not acknowledged. This never authorizes replay or returns an owner.
-/// Cancellation of the commit future produces no returned value at all and must
-/// also be reconciled by the application as an uncertain outcome.
-pub struct CommitUnconfirmed(pub(crate) PgTransactionError);
+/// Why [`crate::low_level::PgAtomicTransaction::commit`] returned no
+/// acknowledgement; every variant retires the owner and never authorizes
+/// replay. Migration: replaces `CommitUnconfirmed` (pre-commit validation
+/// failures now return `NotSubmitted` or `TransactionChanged`).
+///
+/// ```no_run
+/// use batter_sqlx::{PgCommitError, low_level::PgAtomicTransaction};
+/// # async fn example(tx: PgAtomicTransaction) {
+/// match tx.commit().await {
+///     Ok(_committed) => {}
+///     Err(PgCommitError::NotSubmitted(evidence)) => { let _ = evidence.cause(); }
+///     Err(PgCommitError::TransactionChanged(change)) => { let _ = change; }
+///     Err(PgCommitError::Unconfirmed(unconfirmed)) => { let _ = unconfirmed.cause(); }
+/// }
+/// # }
+/// ```
+pub enum PgCommitError {
+    /// Pre-commit validation failed natively; `COMMIT` was never submitted.
+    NotSubmitted(CommitNotSubmitted),
+    /// Pre-commit validation observed the transaction end or change mode;
+    /// holds a change variant of [`PgTransactionError`].
+    TransactionChanged(PgTransactionError),
+    /// `COMMIT` was submitted and its acknowledgement was not observed.
+    Unconfirmed(CommitUnconfirmed),
+}
 
-impl CommitUnconfirmed {
-    /// Inspect the retained cause explicitly.
-    pub fn cause(&self) -> &PgTransactionError {
+impl PgCommitError {
+    pub(crate) fn before_submission(cause: PgTransactionError) -> Self {
+        match cause {
+            PgTransactionError::Query(native) => Self::NotSubmitted(CommitNotSubmitted(native)),
+            PgTransactionError::TransactionBoundaryLost
+            | PgTransactionError::TransactionIsolationChanged
+            | PgTransactionError::TransactionAccessChanged => Self::TransactionChanged(cause),
+        }
+    }
+}
+
+impl fmt::Debug for PgCommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for PgCommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotSubmitted(_) => "PostgreSQL commit not submitted",
+            Self::TransactionChanged(_) => "PostgreSQL transaction changed before commit",
+            Self::Unconfirmed(_) => "PostgreSQL commit unconfirmed",
+        })
+    }
+}
+
+impl Error for PgCommitError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::NotSubmitted(evidence) => evidence,
+            Self::TransactionChanged(cause) => cause,
+            Self::Unconfirmed(unconfirmed) => unconfirmed,
+        })
+    }
+}
+
+/// Pre-commit validation failed natively so the owner retired without
+/// submitting `COMMIT`. Does not confirm server rollback, exclude earlier
+/// body transaction-control SQL or external effects, or authorize replay.
+///
+/// ```no_run
+/// use batter_sqlx::{PgCommitError, low_level::PgAtomicTransaction};
+/// # async fn example(tx: PgAtomicTransaction) {
+/// if let Err(PgCommitError::NotSubmitted(evidence)) = tx.commit().await {
+///     let native: batter_sqlx::SqlxFailure = evidence.into_cause();
+///     let _ = native.class();
+/// }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0603
+/// fn forge(cause: batter_sqlx::SqlxFailure) -> batter_sqlx::CommitNotSubmitted {
+///     batter_sqlx::CommitNotSubmitted(cause)
+/// }
+/// ```
+/// ```compile_fail,E0277
+/// fn launder(unconfirmed: batter_sqlx::CommitUnconfirmed) -> batter_sqlx::CommitNotSubmitted {
+///     unconfirmed.into()
+/// }
+/// ```
+/// ```compile_fail,E0277
+/// fn launder(
+///     outcome: batter_sqlx::PgAtomicError<(), ()>,
+/// ) -> batter_sqlx::CommitNotSubmitted {
+///     outcome.into()
+/// }
+/// ```
+pub struct CommitNotSubmitted(pub(crate) SqlxFailure);
+
+impl CommitNotSubmitted {
+    /// Inspect the native validation failure explicitly.
+    pub fn cause(&self) -> &SqlxFailure {
         &self.0
     }
 
-    /// Retain the typed cause when translating into a domain uncertainty error.
-    pub fn into_cause(self) -> PgTransactionError {
+    /// Retain the native validation failure in a domain error.
+    pub fn into_cause(self) -> SqlxFailure {
+        self.0
+    }
+}
+
+impl fmt::Debug for CommitNotSubmitted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for CommitNotSubmitted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PostgreSQL commit not submitted")
+    }
+}
+
+impl Error for CommitNotSubmitted {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// `COMMIT` was submitted without observed acknowledgement; the transaction
+/// may have committed and the application must reconcile. Migration: retains
+/// [`SqlxFailure`] directly instead of `PgTransactionError`; pre-commit
+/// validation failures now use [`PgCommitError`].
+///
+/// ```no_run
+/// use batter_sqlx::{PgCommitError, low_level::PgAtomicTransaction};
+/// # async fn example(tx: PgAtomicTransaction) {
+/// if let Err(PgCommitError::Unconfirmed(unconfirmed)) = tx.commit().await {
+///     let native: batter_sqlx::SqlxFailure = unconfirmed.into_cause();
+///     let _ = native.class();
+/// }
+/// # }
+/// ```
+pub struct CommitUnconfirmed(pub(crate) SqlxFailure);
+
+impl CommitUnconfirmed {
+    /// Inspect the retained native cause explicitly.
+    pub fn cause(&self) -> &SqlxFailure {
+        &self.0
+    }
+
+    /// Retain the native cause when translating into a domain uncertainty error.
+    pub fn into_cause(self) -> SqlxFailure {
         self.0
     }
 }

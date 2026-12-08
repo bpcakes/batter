@@ -26,3 +26,12 @@ length boundary.
 [Transactional scopes](crates/batter-sqlx/src/native_query/scope.rs),
 [pooled queries](crates/batter-sqlx/src/pooled_query.rs), and
 [decision reads](crates/batter-sqlx/src/decision_read.rs).
+
+**Breaking:** The SQLx adapter's atomic outcomes separate a `COMMIT` the runner
+never submitted (`PgAtomicError::CommitNotSubmitted`) from an unconfirmed one,
+and some outcomes that were `Uncertain` now arrive as `CommitNotSubmitted`.
+Profile drift a body makes inside an operation is found by the next check, not
+by that operation. The replacement items carry the before/after migration:
+[runner outcomes](crates/batter-sqlx/src/atomic_runner/outcome.rs),
+[failure policies](crates/batter-sqlx/src/atomic_policy.rs), and the
+[low-level commit](crates/batter-sqlx/src/atomic/error.rs).

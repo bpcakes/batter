@@ -133,12 +133,12 @@ async fn runner_cannot_commit_after_caught_operation_cancellation() -> Result {
             Ok::<_, PgScopeError<sqlx::Error>>(91)
         })
         .await;
+        let Err(PgAtomicError::CommitNotSubmitted(evidence)) = result else {
+            panic!("abandonment never submitted COMMIT");
+        };
         assert!(matches!(
-            result,
-            Err(PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
-                result: Ok(91),
-                cause: PgScopeLoss::OperationAbandoned,
-            }))
+            evidence.into_parts(),
+            (Ok(91), PgScopeLoss::OperationAbandoned)
         ));
         fixture.replacement_and_close().await
     }

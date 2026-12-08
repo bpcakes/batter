@@ -1,15 +1,17 @@
+mod outcome;
+
+pub use outcome::{PgAtomicError, PgAtomicUncertainty, PgCommitNotSubmitted};
+
 use crate::{
-    PgScopeError, PgScopeLoss, PgScopedSql, PgTransactionError, atomic::PgAtomicTransaction,
+    PgScopeError, PgScopeLoss, PgScopedSql,
+    atomic::{PgAtomicTransaction, Poison},
 };
 use sqlx::PgPool;
-use std::{error::Error, fmt};
 
-/// Execute one atomic workflow, releasing its output only after COMMIT is
-/// acknowledged. A rejection is returned only after acknowledged ROLLBACK.
-/// Uncertainty retains the body's result without presenting it as committed.
-///
-/// Bound this entire future with an OperationContext when needed. Cancellation
-/// or panic retires the session and returns no output; neither proves rollback.
+/// Execute one atomic workflow, releasing its output only after `COMMIT` is
+/// acknowledged and returning rejections only after `ROLLBACK`. See
+/// [`PgAtomicError`] for exhaustive completion outcomes; bound with an
+/// `OperationContext` when a deadline or cancellation lineage is needed.
 /// There is no await after completion acknowledgement. Deliberate external side
 /// effects or exporting values through captured state are not sandboxed.
 ///
@@ -76,7 +78,7 @@ pub struct PgAtomicScope {
 enum ScopeState {
     Live(PgAtomicTransaction),
     InFlight,
-    Poisoned(PgScopeLoss),
+    Poisoned(Poison),
 }
 
 impl PgAtomicScope {
@@ -90,27 +92,14 @@ impl PgAtomicScope {
         let owner = match self.state {
             ScopeState::Live(owner) => owner,
             ScopeState::InFlight => {
-                return Err(PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
-                    result,
-                    cause: PgScopeLoss::OperationAbandoned,
-                }));
+                return Err(PgAtomicError::scope_lost(result, Poison::abandoned()));
             }
-            ScopeState::Poisoned(cause) => {
-                return Err(PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
-                    result,
-                    cause,
-                }));
-            }
+            ScopeState::Poisoned(poison) => return Err(PgAtomicError::scope_lost(result, poison)),
         };
         match result {
             Ok(output) => match owner.commit().await {
                 Ok(_) => Ok(output),
-                Err(cause) => Err(PgAtomicError::Uncertain(
-                    PgAtomicUncertainty::CommitUnconfirmed {
-                        output,
-                        cause: cause.into_cause(),
-                    },
-                )),
+                Err(error) => Err(PgAtomicError::commit_failed(output, error)),
             },
             Err(rejection) => match owner.rollback().await {
                 Ok(_) => Err(PgAtomicError::Rejected(rejection)),
@@ -125,12 +114,13 @@ impl PgAtomicScope {
         match std::mem::replace(&mut self.state, ScopeState::InFlight) {
             ScopeState::Live(owner) => Ok(owner),
             state => {
-                let cause = match state {
-                    ScopeState::InFlight => PgScopeLoss::OperationAbandoned,
-                    ScopeState::Poisoned(cause) => cause,
+                let poison = match state {
+                    ScopeState::InFlight => Poison::abandoned(),
+                    ScopeState::Poisoned(poison) => poison,
                     ScopeState::Live(_) => unreachable!(),
                 };
-                self.poison(cause.clone());
+                let cause = poison.cause().clone();
+                self.poison(poison);
                 Err(cause)
             }
         }
@@ -140,8 +130,8 @@ impl PgAtomicScope {
         self.state = ScopeState::Live(owner);
     }
 
-    pub(crate) fn poison(&mut self, cause: PgScopeLoss) {
-        self.state = ScopeState::Poisoned(cause);
+    pub(crate) fn poison(&mut self, poison: Poison) {
+        self.state = ScopeState::Poisoned(poison);
     }
 
     /// Execute inside a private savepoint. A normal application error rolls back
@@ -154,109 +144,15 @@ impl PgAtomicScope {
         let owner = self
             .take_owner()
             .map_err(|cause| PgScopeError::Terminal(cause.into()))?;
-        match owner.operation(work).await {
+        match owner.scoped(work).await {
             Ok((owner, result)) => {
                 self.restore(owner);
                 result.map_err(PgScopeError::Application)
             }
-            Err(failure) => {
-                self.poison(failure.loss());
-                Err(PgScopeError::Terminal(failure))
+            Err(lost) => {
+                self.poison(lost.poison());
+                Err(PgScopeError::Terminal(lost.failure))
             }
         }
-    }
-}
-
-/// Exhaustive disposition of a whole atomic workflow. Formatting is redacted;
-/// domain outputs and original causes are retained for explicit reconciliation.
-pub enum PgAtomicError<T, E> {
-    /// Acquisition or setup failed before the callback was invoked.
-    Begin(PgTransactionError),
-    /// Domain rejection after acknowledged rollback of the original transaction.
-    Rejected(E),
-    /// Disposition was not acknowledged; retains provisional output/rejection
-    /// and its original failure or explicit abandonment reason.
-    Uncertain(PgAtomicUncertainty<T, E>),
-}
-
-/// Only unacknowledged dispositions. Known begin failures and acknowledged
-/// rejections cannot be constructed as members of this type.
-/// ```compile_fail,E0308
-/// use batter_sqlx::{PgAtomicError, PgAtomicUncertainty};
-/// let uncertain: PgAtomicUncertainty<(), ()> = PgAtomicError::Rejected(());
-/// ```
-pub enum PgAtomicUncertainty<T, E> {
-    /// The body succeeded, but commit was not acknowledged. No automatic replay.
-    CommitUnconfirmed {
-        /// Provisional body output; not evidence of durable effects.
-        output: T,
-        /// Original completion failure.
-        cause: PgTransactionError,
-    },
-    /// The body rejected, but rollback was not acknowledged.
-    RollbackUnconfirmed {
-        /// Original domain rejection.
-        rejection: E,
-        /// Original completion failure.
-        cause: PgTransactionError,
-    },
-    /// An operation lost its owner through cancellation or a terminal failure.
-    /// The callback result is retained, but no disposition can be confirmed.
-    ScopeLost {
-        /// Provisional result, including any returned operation/cleanup causes.
-        result: Result<T, E>,
-        /// First terminal cause, or explicit abandonment when no error returned.
-        cause: PgScopeLoss,
-    },
-}
-
-impl<T, E> fmt::Debug for PgAtomicError<T, E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-impl<T, E> fmt::Display for PgAtomicError<T, E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Begin(_) => "PostgreSQL atomic workflow setup failed",
-            Self::Rejected(_) => "PostgreSQL atomic workflow rejected and rolled back",
-            Self::Uncertain(_) => "PostgreSQL atomic workflow disposition unconfirmed",
-        })
-    }
-}
-impl<T, E: Error + 'static> Error for PgAtomicError<T, E> {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Begin(cause) => Some(cause),
-            Self::Rejected(error) => Some(error),
-            Self::Uncertain(error) => error.source(),
-        }
-    }
-}
-
-impl<T, E> fmt::Debug for PgAtomicUncertainty<T, E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-
-impl<T, E> fmt::Display for PgAtomicUncertainty<T, E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::CommitUnconfirmed { .. } => "PostgreSQL atomic workflow commit unconfirmed",
-            Self::RollbackUnconfirmed { .. } => "PostgreSQL atomic workflow rollback unconfirmed",
-            Self::ScopeLost { .. } => "PostgreSQL atomic workflow scope lost",
-        })
-    }
-}
-
-impl<T, E: Error + 'static> Error for PgAtomicUncertainty<T, E> {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(match self {
-            Self::CommitUnconfirmed { cause, .. } | Self::RollbackUnconfirmed { cause, .. } => {
-                cause
-            }
-            Self::ScopeLost { cause, .. } => cause,
-        })
     }
 }

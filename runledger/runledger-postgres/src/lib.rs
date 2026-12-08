@@ -463,10 +463,10 @@ pub mod prelude {
         DbTx, FrameworkConstraintSpec, IntentCorrelationState, IntentReconciliation, MIGRATOR,
         MigrationCleanupError, MigrationLockTimeout, MigrationTimeoutSetting,
         OnlineIndexExecutionError, OnlineIndexPhase, OnlineIndexPreparation, OnlineIndexProblem,
-        OnlineIndexRollbackError, PgAtomicError, PgAtomicUncertainty, PgFailurePolicy,
-        PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope, PgScopeFailure,
-        PgScopeLoss, PgSessionProfile, PgSessionTimeouts, QueryError, QueryErrorCategory,
-        QueryErrorKind, RequiredIntentError, RetainedIntent, RunledgerDatabase,
+        OnlineIndexRollbackError, PgAtomicError, PgAtomicUncertainty, PgCommitNotSubmitted,
+        PgFailurePolicy, PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope, PgQueueScope,
+        PgScopeFailure, PgScopeLoss, PgSessionProfile, PgSessionTimeouts, QueryError,
+        QueryErrorCategory, QueryErrorKind, RequiredIntentError, RetainedIntent, RunledgerDatabase,
         SchemaCompatibilityError, WorkflowJobLinkTriggerDiagnostic, WorkflowJobLinkTriggerProblem,
         ensure_schema_compatible_after_idempotency_cutover, migrate_after_idempotency_cutover,
         prepare_online_indexes_for_external_migrator, run_atomic, run_atomic_fail_fast_with,
@@ -486,10 +486,10 @@ mod atomic;
 pub use atomic::{
     AcceptedIntentOutcome, AcceptedIntentState, CorrelatedDefinition, CorrelatedJob,
     IntentConflict, IntentCorrelationState, IntentReconciliation, PgAtomicError,
-    PgAtomicUncertainty, PgFailurePolicy, PgIntentScope, PgPolicyIntentScope, PgPolicyQueueScope,
-    PgQueueScope, PgScopeError, PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgScopedSql,
-    PgTransactionError, RequiredIntentError, RetainedIntent, run_atomic, run_atomic_fail_fast_with,
-    run_atomic_with,
+    PgAtomicUncertainty, PgCommitNotSubmitted, PgFailurePolicy, PgIntentScope, PgPolicyIntentScope,
+    PgPolicyQueueScope, PgQueueScope, PgScopeError, PgScopeFailure, PgScopeLoss, PgScopeRolledBack,
+    PgScopedSql, PgTransactionError, RequiredIntentError, RetainedIntent, SqlxFailure, run_atomic,
+    run_atomic_fail_fast_with, run_atomic_with,
 };
 pub use migrations::SchemaCompatibilitySnapshot;
 

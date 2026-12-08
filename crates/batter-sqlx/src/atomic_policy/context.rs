@@ -138,7 +138,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PgScopeFailure, PgScopeLoss, PgTransactionError};
+    use crate::{
+        PgCommitNotSubmitted, PgScopeFailure, PgScopeLoss, PgTransactionError, SqlxFailure,
+    };
     use batter_core::operation::{Interruption, OperationOwner};
     use std::time::Duration;
 
@@ -155,7 +157,10 @@ mod tests {
         fn scope_lost(&self, _: PgScopeFailure<BeginFailure>) -> BeginFailure {
             panic!("closed pool must prevent scope execution")
         }
-        fn commit_unconfirmed(&self, _: (), _: PgTransactionError) -> BeginFailure {
+        fn commit_not_submitted(&self, _: PgCommitNotSubmitted<(), BeginFailure>) -> BeginFailure {
+            panic!("closed pool must prevent commit")
+        }
+        fn commit_unconfirmed(&self, _: (), _: SqlxFailure) -> BeginFailure {
             panic!("closed pool must prevent commit")
         }
         fn rollback_unconfirmed(&self, _: BeginFailure, _: PgTransactionError) -> BeginFailure {
@@ -235,7 +240,10 @@ mod tests {
         fn scope_lost(&self, _: PgScopeFailure<Unreachable>) -> Unreachable {
             panic!("scope attempted")
         }
-        fn commit_unconfirmed(&self, _: (), _: PgTransactionError) -> Unreachable {
+        fn commit_not_submitted(&self, _: PgCommitNotSubmitted<(), Unreachable>) -> Unreachable {
+            panic!("commit attempted")
+        }
+        fn commit_unconfirmed(&self, _: (), _: SqlxFailure) -> Unreachable {
             panic!("commit attempted")
         }
         fn rollback_unconfirmed(&self, _: Unreachable, _: PgTransactionError) -> Unreachable {

@@ -5,9 +5,9 @@ use super::{
 };
 use batter_core::operation::{Interruption, OperationError, OperationOwner};
 use batter_sqlx::{
-    PgAtomicUncertainty, PgFailurePolicy, PgPolicyScope, PgScopeFailure, PgScopeLoss,
-    PgSessionProfile, PgSessionTimeouts, PgTransactionError, run_atomic_profiled_with_in,
-    run_atomic_with_in,
+    PgAtomicUncertainty, PgCommitNotSubmitted, PgFailurePolicy, PgPolicyScope, PgScopeFailure,
+    PgScopeLoss, PgSessionProfile, PgSessionTimeouts, PgTransactionError, SqlxFailure,
+    run_atomic_profiled_with_in, run_atomic_with_in,
 };
 use std::time::Duration;
 
@@ -22,7 +22,10 @@ impl PgFailurePolicy<i64> for CancelOnCommit<'_> {
     fn scope_lost(&self, failure: PgScopeFailure<Failure>) -> Failure {
         Policy.scope_lost(failure)
     }
-    fn commit_unconfirmed(&self, output: i64, cause: PgTransactionError) -> Failure {
+    fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<i64, Failure>) -> Failure {
+        Policy.commit_not_submitted(evidence)
+    }
+    fn commit_unconfirmed(&self, output: i64, cause: SqlxFailure) -> Failure {
         self.0.cancel();
         Policy.commit_unconfirmed(output, cause)
     }
@@ -81,7 +84,7 @@ async fn policy_commit_uncertainty_survives_completion_poll_cancellation() -> Re
             };
             let PgAtomicUncertainty::CommitUnconfirmed {
                 output: 73,
-                cause: PgTransactionError::Query(cause),
+                cause,
             } = *outcome else {
                 panic!("provisional output and native commit cause must survive mapping")
             };

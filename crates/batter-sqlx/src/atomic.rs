@@ -1,13 +1,21 @@
+mod continuity;
 mod error;
 pub(crate) mod fast;
 pub(crate) mod scope;
 
-pub use error::{CommitUnconfirmed, PgScopeError, PgScopeFailure, PgScopeLoss, PgTransactionError};
+#[cfg(test)]
+pub(crate) use continuity::Classified;
+use continuity::Unconfirmed;
+pub(crate) use continuity::{ChangeEvidence, Lost, Poison};
+pub use error::{
+    CommitNotSubmitted, CommitUnconfirmed, PgCommitError, PgScopeError, PgScopeFailure,
+    PgScopeLoss, PgTransactionError,
+};
 pub use scope::PgScopedSql;
 use scope::{ScopeSavepoint, command, normalize};
 
 use crate::PgLease;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 
 /// Low-level READ COMMITTED, READ WRITE PostgreSQL transaction owner.
 /// Prefer [`crate::run_atomic`], which withholds outputs until completion.
@@ -15,8 +23,10 @@ use sqlx::PgPool;
 /// Every SQL scope consumes the owner. Cancellation, panic, boundary loss and
 /// all completion paths retire the physical connection; retirement does not
 /// confirm server rollback. Acquisition resets session state before BEGIN. The
-/// top-level XID is assigned at birth and checked after every scope and before
-/// completion. Use PostgreSQL 18 or later.
+/// top-level XID is assigned at birth and read again after every scope's SQL,
+/// before `ROLLBACK`, and, without a declared profile, before `COMMIT`. A
+/// declared profile is checked before every scope's work and before `COMMIT`.
+/// Use PostgreSQL 18 or later.
 ///
 /// ```no_run
 /// use batter_sqlx::low_level::PgAtomicTransaction;
@@ -46,7 +56,11 @@ use sqlx::PgPool;
 /// ```
 /// ```compile_fail,E0451
 /// fn forge() {
-///     let _ = batter_sqlx::low_level::PgAtomicTransaction { lease: todo!(), xid: String::new() };
+///     let _ = batter_sqlx::low_level::PgAtomicTransaction {
+///         lease: todo!(),
+///         xid: String::new(),
+///         profile: None,
+///     };
 /// }
 /// ```
 #[must_use = "complete the transaction through a consuming operation"]
@@ -111,9 +125,11 @@ impl PgAtomicTransaction {
             "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
         )
         .await?;
-        let xid = sqlx::query_scalar("SELECT pg_catalog.pg_current_xact_id()::text")
+        // Simple-query + pg_catalog-qualified to match every later continuity read.
+        let xid = sqlx::raw_sql("SELECT pg_catalog.pg_current_xact_id()::pg_catalog.text")
             .fetch_one(lease.connection_mut())
-            .await?;
+            .await?
+            .try_get(0)?;
         Ok(Self {
             lease,
             xid,
@@ -137,12 +153,9 @@ impl PgAtomicTransaction {
     }
 
     /// Run a composable library operation inside its own savepoint.
-    ///
-    /// `Ok((owner, Err(error)))` means savepoint rollback and revalidation both
-    /// succeeded, so none of this operation's transactional writes remain.
-    /// Nontransactional effects such as sequence increments are not reversed.
-    /// Terminal errors preserve the primary error when recovery also fails.
-    /// Cancellation never returns an owner, including during savepoint cleanup.
+    /// `Ok((owner, Err(error)))` confirms savepoint rollback and revalidation;
+    /// terminal failures retire the session immediately without continuity
+    /// probing (which runs only in canonical runners).
     ///
     /// ```no_run
     /// # async fn example(tx: batter_sqlx::low_level::PgAtomicTransaction) -> Result<(), Box<dyn std::error::Error>> {
@@ -161,13 +174,7 @@ impl PgAtomicTransaction {
         mut self,
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
     ) -> Result<(Self, Result<T, E>), PgScopeFailure<E>> {
-        // No native connection escapes this owner, and every returning operation
-        // already validated session/transaction state. A profile also observes
-        // external schema existence/USAGE, which another session can change while
-        // this owner is idle; keep its opening check before invoking work.
-        if self.profile.is_some() {
-            self.validate().await?;
-        }
+        self.check_profile().await?;
         let savepoint = ScopeSavepoint::begin(self.lease.connection_mut()).await?;
         let result = work(&mut PgScopedSql {
             connection: self.lease.connection_mut(),
@@ -176,17 +183,14 @@ impl PgAtomicTransaction {
         match result {
             Ok(value) => {
                 self.validate().await?;
-                // RELEASE merges subtransactions without changing the checked
-                // top-level XID, role or GUCs. Its acknowledgement still matters:
-                // failure or cancellation must not return a reusable owner.
                 savepoint.release(self.lease.connection_mut()).await?;
                 Ok((self, Ok(value)))
             }
+            // An aborted subtransaction rejects SELECT until rolled back to savepoint.
             Err(application) => {
-                // An aborted subtransaction cannot execute the validation SELECT
-                // until rollback. A missing guard cannot yield a reusable owner.
                 let recovery = async {
-                    savepoint.rollback(self.lease.connection_mut()).await?;
+                    savepoint.rewind(self.lease.connection_mut()).await?;
+                    savepoint.release(self.lease.connection_mut()).await?;
                     self.validate().await
                 }
                 .await;
@@ -194,23 +198,49 @@ impl PgAtomicTransaction {
                     Ok(()) => Ok((self, Err(application))),
                     Err(recovery) => Err(PgScopeFailure::Recovery {
                         application,
-                        recovery: recovery.into(),
+                        recovery: std::sync::Arc::new(recovery),
                     }),
                 }
             }
         }
     }
 
-    /// Validate continuity, then commit with no intervening application code.
-    /// There is no await after the acknowledged COMMIT before returning evidence.
-    /// Dropping this future may lose acknowledgement even if PostgreSQL commits.
-    pub async fn commit(mut self) -> Result<PgCommitConfirmed, CommitUnconfirmed> {
-        self.validate().await.map_err(CommitUnconfirmed)?;
-        command(self.lease.connection_mut(), "COMMIT")
+    pub(crate) async fn scoped<T, E>(
+        mut self,
+        work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<T, E>,
+    ) -> Result<(Self, Result<T, E>), Lost<E>> {
+        // Profile runs before work (never after body SQL) to catch prior-scope drift and external revocations.
+        self.check_profile().await?;
+        let savepoint = ScopeSavepoint::begin(self.lease.connection_mut()).await?;
+        let result = work(&mut PgScopedSql {
+            connection: self.lease.connection_mut(),
+        })
+        .await;
+        let unconfirmed = Unconfirmed::new(self, &savepoint);
+        match result {
+            Ok(value) => {
+                let owner = unconfirmed.settle().await.map_err(Lost::transaction)?;
+                Ok((owner, Ok(value)))
+            }
+            Err(application) => match unconfirmed.recover().await {
+                Ok(owner) => Ok((owner, Err(application))),
+                Err(recovery) => Err(Lost::recovery(application, recovery)),
+            },
+        }
+    }
+
+    /// Check the profile (or continuity when unprofiled), then submit `COMMIT`
+    /// with no await after acknowledgement; dropping may lose acknowledgement.
+    /// Migration: returns [`PgCommitError`] instead of [`CommitUnconfirmed`].
+    pub async fn commit(mut self) -> Result<PgCommitConfirmed, PgCommitError> {
+        if let Err(cause) = self.check_before_commit().await {
+            return Err(PgCommitError::before_submission(cause));
+        }
+        sqlx::raw_sql("COMMIT")
+            .execute(self.lease.connection_mut())
             .await
-            .map_err(CommitUnconfirmed)?;
-        // The lease retires even after acknowledgement: arbitrary SQL may have
-        // changed session settings or acquired session advisory locks.
+            .map_err(|error| PgCommitError::Unconfirmed(CommitUnconfirmed(error.into())))?;
+        // Always retire even after acknowledged COMMIT: body SQL may have changed session state or advisory locks.
         Ok(PgCommitConfirmed(()))
     }
 
@@ -222,11 +252,20 @@ impl PgAtomicTransaction {
     }
 
     async fn validate(&mut self) -> Result<(), PgTransactionError> {
-        scope::validate_transaction(
-            self.lease.connection_mut(),
-            &self.xid,
-            self.profile.as_ref(),
-        )
-        .await
+        scope::validate_transaction(self.lease.connection_mut(), &self.xid).await
+    }
+
+    async fn check_profile(&mut self) -> Result<(), PgTransactionError> {
+        match &self.profile {
+            None => Ok(()),
+            Some(profile) => Ok(profile.verify(self.lease.connection_mut()).await?),
+        }
+    }
+
+    async fn check_before_commit(&mut self) -> Result<(), PgTransactionError> {
+        match self.profile {
+            Some(_) => self.check_profile().await,
+            None => self.validate().await,
+        }
     }
 }

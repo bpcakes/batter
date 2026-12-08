@@ -127,11 +127,10 @@ async fn poisoned_scope_repeats_original_cause_without_invoking_work() -> Result
         })
         .await
         .expect_err("poisoned scope cannot commit");
-        let PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost {
-            result: Ok(99),
-            cause: PgScopeLoss::Transaction(cause),
-        }) = error
-        else {
+        let PgAtomicError::CommitNotSubmitted(evidence) = error else {
+            panic!("a native poison never submitted COMMIT");
+        };
+        let (Ok(99), PgScopeLoss::Transaction(cause)) = evidence.into_parts() else {
             panic!("expected first poison");
         };
         assert!(Arc::ptr_eq(&cause, original.as_ref().expect("first cause")));

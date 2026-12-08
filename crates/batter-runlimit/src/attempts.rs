@@ -110,7 +110,8 @@ impl<T, R> Authentication<T, R> {
 
 /// Application output and native retry-state evidence from the same transaction.
 /// It is confirmed only as the runner's `Ok` result. In `PgAtomicError::Uncertain`
-/// it remains provisional, just like every other atomic body output.
+/// and `PgAtomicError::CommitNotSubmitted` it remains provisional, just like
+/// every other atomic body output.
 pub struct AttemptCompletionOutput<T, R> {
     authentication: Authentication<T, R>,
     completion: AttemptCompletion,
@@ -295,8 +296,8 @@ impl AttemptRunner {
     }
 
     /// Observe native admission and committed completion without exposing raw
-    /// subjects or application data. Completion is emitted only after commit
-    /// acknowledgement. Observer panics cannot replace the durable outcome.
+    /// subjects or application data; uncertain, interrupted, or never-submitted
+    /// completions report `CommitUncertain`, and observer panics never replace outcomes.
     pub fn with_observer(mut self, observer: Arc<dyn AttemptObserver>) -> Self {
         self.limiter = self.limiter.with_observer(observer.clone());
         self.observer = Some(observer);
@@ -400,21 +401,10 @@ impl AttemptRunner {
                     phase: AttemptPhase::Completion,
                 },
             });
-            if let Some(observer) = &self.observer {
-                let event = match &result {
-                    Ok(output) => Some(AttemptObservation::Completed(output.completion)),
-                    Err(AttemptError::Atomic(PgAtomicError::Uncertain(_)))
-                    | Err(AttemptError::Interrupted { .. }) => {
-                        Some(AttemptObservation::CommitUncertain)
-                    }
-                    Err(AttemptError::Atomic(PgAtomicError::Rejected(
-                        PgScopeError::Application(AttemptWriteError::Stale),
-                    ))) => Some(AttemptObservation::Stale),
-                    _ => None,
-                };
-                if let Some(event) = event {
-                    observe_attempt_safely(observer.as_ref(), event);
-                }
+            if let Some(observer) = &self.observer
+                && let Some(event) = completion_event(&result)
+            {
+                observe_attempt_safely(observer.as_ref(), event);
             }
             result
         })
@@ -423,6 +413,28 @@ impl AttemptRunner {
 
     fn admit<'a>(&'a self, subject: AttemptSubject<'a>) -> NativeAdmission<'a> {
         Box::pin(self.limiter.admit(subject))
+    }
+}
+
+// `decide` runs arbitrary SQL, so CommitNotSubmitted stays conservatively CommitUncertain.
+fn completion_event<T, R, V, E>(
+    result: &Result<AttemptCompletionOutput<T, R>, AttemptError<T, R, V, E>>,
+) -> Option<AttemptObservation> {
+    match result {
+        Ok(output) => Some(AttemptObservation::Completed(output.completion)),
+        Err(AttemptError::Atomic(
+            PgAtomicError::Uncertain(_) | PgAtomicError::CommitNotSubmitted(_),
+        ))
+        | Err(AttemptError::Interrupted { .. }) => Some(AttemptObservation::CommitUncertain),
+        Err(AttemptError::Atomic(PgAtomicError::Rejected(PgScopeError::Application(
+            AttemptWriteError::Stale,
+        )))) => Some(AttemptObservation::Stale),
+        Err(
+            AttemptError::Denied(_)
+            | AttemptError::Admission(_)
+            | AttemptError::Verification(_)
+            | AttemptError::Atomic(PgAtomicError::Begin(_) | PgAtomicError::Rejected(_)),
+        ) => None,
     }
 }
 

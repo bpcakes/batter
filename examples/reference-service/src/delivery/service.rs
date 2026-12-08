@@ -222,6 +222,9 @@ impl SubmitAttemptError {
                 SubmitError::Rejected(error)
             }
             PgAtomicError::Rejected(CommandFailure::Storage(error)) => SubmitError::Storage(error),
+            PgAtomicError::CommitNotSubmitted(evidence) => {
+                SubmitError::NotCommitted(Box::new(evidence))
+            }
             PgAtomicError::Uncertain(error) => {
                 SubmitError::Uncertain(UncertainSubmission::Atomic(Box::new(error)))
             }

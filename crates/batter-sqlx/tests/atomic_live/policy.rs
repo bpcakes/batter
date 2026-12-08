@@ -1,7 +1,7 @@
 use super::*;
 use batter_sqlx::{
-    PgAtomicUncertainty, PgFailurePolicy, PgScopeFailure, PgScopeLoss, PgTransactionError,
-    run_atomic_with,
+    PgAtomicUncertainty, PgCommitNotSubmitted, PgFailurePolicy, PgScopeFailure, PgScopeLoss,
+    PgTransactionError, SqlxFailure, run_atomic_with,
 };
 use std::{fmt, sync::Arc};
 
@@ -10,6 +10,7 @@ pub(super) enum Failure {
     Sql(sqlx::Error),
     Begin(PgTransactionError),
     Scope(Box<PgScopeFailure<Self>>),
+    NotSubmitted(Box<PgCommitNotSubmitted<i64, Self>>),
     Completion(Box<PgAtomicUncertainty<i64, Self>>),
     Rejected(&'static str),
     RolledBack(batter_sqlx::PgScopeRolledBack),
@@ -39,7 +40,10 @@ impl PgFailurePolicy<i64> for Policy {
     fn scope_lost(&self, failure: PgScopeFailure<Failure>) -> Failure {
         Failure::Scope(Box::new(failure))
     }
-    fn commit_unconfirmed(&self, output: i64, cause: PgTransactionError) -> Failure {
+    fn commit_not_submitted(&self, evidence: PgCommitNotSubmitted<i64, Failure>) -> Failure {
+        Failure::NotSubmitted(Box::new(evidence))
+    }
+    fn commit_unconfirmed(&self, output: i64, cause: SqlxFailure) -> Failure {
         Failure::Completion(Box::new(PgAtomicUncertainty::CommitUnconfirmed {
             output,
             cause,
@@ -231,7 +235,10 @@ async fn policy_completion_uncertainty_keeps_output_and_rejection() -> Result {
             Ok(73)
         }).await.unwrap_err();
         let Failure::Completion(outcome) = error else { panic!("commit uncertainty") };
-        assert!(matches!(*outcome, PgAtomicUncertainty::CommitUnconfirmed { output: 73, cause: PgTransactionError::Query(_) }));
+        let PgAtomicUncertainty::CommitUnconfirmed { output: 73, cause } = *outcome else {
+            panic!("the server answered the submitted COMMIT with an error")
+        };
+        assert_eq!(cause.native().as_database_error().and_then(|e| e.code()).as_deref(), Some("23505"));
         let error = run_atomic_with(&fixture.pool, &Policy, async |mut scope| {
             let previous = scope.sql(async |sql| Ok(pid(sql).await?)).await?;
             sqlx::query("SELECT pg_terminate_backend($1)").bind(previous)

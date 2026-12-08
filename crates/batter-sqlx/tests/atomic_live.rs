@@ -5,6 +5,8 @@
 mod cancellation;
 #[path = "atomic_live/commit.rs"]
 mod commit;
+#[path = "atomic_live/commit_submission.rs"]
+mod commit_submission;
 #[path = "atomic_live/decision_backend.rs"]
 mod decision_backend;
 #[path = "atomic_live/decision_read.rs"]
@@ -31,6 +33,8 @@ mod policy;
 mod policy_cancellation;
 #[path = "atomic_live/policy_context.rs"]
 mod policy_context;
+#[path = "atomic_live/probe_notifications.rs"]
+mod probe_notifications;
 #[path = "atomic_live/profile.rs"]
 mod profile;
 #[path = "atomic_live/profile_batch.rs"]
@@ -53,10 +57,20 @@ mod profiled_pool_drift;
 mod query_helpers;
 #[path = "atomic_live/query_pool.rs"]
 mod query_pool;
+#[path = "atomic_live/recovery_probe.rs"]
+mod recovery_probe;
+#[path = "atomic_live/rerun.rs"]
+mod rerun;
+#[path = "atomic_live/rerun_rules.rs"]
+mod rerun_rules;
 #[path = "atomic_live/runner.rs"]
 mod runner;
+#[path = "atomic_live/savepoint_identity.rs"]
+mod savepoint_identity;
 #[path = "atomic_live/session_state.rs"]
 mod session_state;
+#[path = "atomic_live/session_tampering.rs"]
+mod session_tampering;
 #[path = "atomic_live/snapshots.rs"]
 mod snapshots;
 mod support;
@@ -68,7 +82,16 @@ mod validation;
 mod validation_drift;
 
 use batter_sqlx::{PgScopedSql, low_level::PgAtomicTransaction};
+use futures_util::FutureExt;
 use support::{Fixture, Result};
+
+// Convert test panics to Err so session close and table cleanup still run.
+async fn unwound(body: impl Future<Output = Result>) -> Result {
+    match std::panic::AssertUnwindSafe(body).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::other("live case body panicked").into()),
+    }
+}
 
 async fn fixture() -> Result<Fixture> {
     versioned_fixture().await

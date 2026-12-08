@@ -32,7 +32,8 @@ batter-core.workspace = true
 # Pin the SQLx facade (which in turn pins sqlx-postgres and sqlx-core by exact
 # version) to the wire-tested 0.9.1 driver so the decision read's wire contract
 # (at most one Bind-phase stale-plan reprepare, zero Execute-phase resends)
-# matches the driver actually compiled.
+# matches the driver actually compiled. Atomic outcomes also rely on its error,
+# I/O and simple-query behavior.
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "uuid"] }
 
 [dev-dependencies]

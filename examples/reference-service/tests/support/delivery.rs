@@ -24,7 +24,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const OWNER_A: &str = "00000000-0000-0000-0000-000000000101";
 const OWNER_B: &str = "00000000-0000-0000-0000-000000000102";
-const TOKEN_A: &str = "reference-live-token-a";
+pub(super) const TOKEN_A: &str = "reference-live-token-a";
 const TOKEN_B: &str = "reference-live-token-b";
 
 fn settings(owner: &str, token: &str, extra: &[(&str, &str)]) -> ServingSettings {
@@ -125,7 +125,7 @@ async fn raw_request(
     })
 }
 
-async fn envelope_request(
+pub(super) async fn envelope_request(
     app: &InProcessRequestClient,
     method: Method,
     path: &str,
@@ -143,21 +143,26 @@ async fn envelope_request(
     Ok((response.status, body))
 }
 
-fn assert_code(status: StatusCode, body: &Value, expected_status: StatusCode, code: &str) {
+pub(super) fn assert_code(
+    status: StatusCode,
+    body: &Value,
+    expected_status: StatusCode,
+    code: &str,
+) {
     assert_eq!(status, expected_status, "unexpected response: {body}");
     assert_eq!(body["code"], code, "unexpected response: {body}");
 }
 
-struct CommandFixture {
-    pool: PgPool,
-    app_a: InProcessRequestClient,
+pub(super) struct CommandFixture {
+    pub(super) pool: PgPool,
+    pub(super) app_a: InProcessRequestClient,
     app_b: InProcessRequestClient,
     owner_a: Uuid,
-    record_a: Uuid,
+    pub(super) record_a: Uuid,
     record_b: Uuid,
 }
 
-async fn prepare_commands(pool: PgPool) -> TestResult<CommandFixture> {
+pub(super) async fn prepare_commands(pool: PgPool) -> TestResult<CommandFixture> {
     initialize_schema(&pool).await?;
     initialize_schema(&pool).await?;
     let database = super::profiled::configured(&pool);

@@ -116,7 +116,7 @@ async fn protected_work<E>(
         guard.rollback(connection).await
     };
     let recovery = match recovery {
-        Ok(()) => validate_transaction(connection, &xid, None).await,
+        Ok(()) => validate_transaction(connection, &xid).await,
         Err(error) => Err(error),
     };
     if let Err(error) = recovery {
@@ -137,7 +137,7 @@ async fn protected_work<E>(
     if before != after || !public_policy_holds(connection, manifest).await? {
         return Err(ManagedApplyWithError::ManagedStateChanged);
     }
-    validate_transaction(connection, &xid, None)
+    validate_transaction(connection, &xid)
         .await
         .map_err(|error| ManagedApplyWithError::Unconfirmed {
             error,

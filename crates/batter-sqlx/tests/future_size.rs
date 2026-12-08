@@ -4,9 +4,9 @@
 
 use batter_core::operation::{OperationContext, OperationOwner};
 use batter_sqlx::{
-    PgDecisionDecode, PgDecisionQuery, PgDecisionRead, PgFailurePolicy, PgLease, PgProfiledPool,
-    PgQueryHandle, PgScopeFailure, PgScopeLoss, PgScopeRolledBack, PgSessionProfile,
-    PgTransactionError,
+    PgCommitNotSubmitted, PgDecisionDecode, PgDecisionQuery, PgDecisionRead, PgFailurePolicy,
+    PgLease, PgProfiledPool, PgQueryHandle, PgScopeFailure, PgScopeLoss, PgScopeRolledBack,
+    PgSessionProfile, PgTransactionError, SqlxFailure,
 };
 use std::{future::Future, time::Duration};
 
@@ -65,7 +65,10 @@ impl PgFailurePolicy<i64> for Policy {
     fn scope_lost(&self, _: PgScopeFailure<Rejected>) -> Rejected {
         Rejected
     }
-    fn commit_unconfirmed(&self, _: i64, _: PgTransactionError) -> Rejected {
+    fn commit_not_submitted(&self, _: PgCommitNotSubmitted<i64, Rejected>) -> Rejected {
+        Rejected
+    }
+    fn commit_unconfirmed(&self, _: i64, _: SqlxFailure) -> Rejected {
         Rejected
     }
     fn rollback_unconfirmed(&self, _: Rejected, _: PgTransactionError) -> Rejected {
@@ -177,6 +180,16 @@ async fn atomic_runner_futures_keep_callback_state_behind_one_allocation() {
         batter_sqlx::run_atomic_profiled_in(database, context, "size.atomic", async |scope| {
             scope.fetch_one(query()).await
         }),
+    );
+    bounded(
+        "run_atomic_profiled_rerun_in",
+        batter_sqlx::run_atomic_profiled_rerun_in(
+            database,
+            context,
+            "size.rerun",
+            batter_sqlx::PgRerunAuthorization::transaction_scoped_body(),
+            async |scope| scope.fetch_one(query()).await,
+        ),
     );
     bounded(
         "run_atomic_in with 16 KiB of callback state",
