@@ -1,5 +1,6 @@
 """Check source archives and active documentation links."""
 import hashlib
+import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,6 +10,17 @@ import unittest
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(path):
+    """Import a script by path, however this test module itself was imported."""
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+eligible = load(ROOT / "scripts/package.py").eligible
 
 
 class ArchiveTests(unittest.TestCase):
@@ -57,14 +69,24 @@ class ArchiveTests(unittest.TestCase):
                         "runledger/runledger-test-support/migrations/202603280001_runledger_baseline.up.sql",
                         "runledger/.sqlx/query-example.json",
                         "runledger/runledger-postgres/.sqlx/query-example.json",
-                        "runledger/runledger-runtime/.sqlx/query-example.json"]
+                        "runledger/runledger-runtime/.sqlx/query-example.json",
+                        "formal/example/check.py", "formal/example/Example.tla",
+                        "formal/example/Example.cfg", "formal/example/ExampleView.ts"]
             excluded = [".agent/state/receipts.jsonl", ".agent/plans/old.md", ".agent/.cache/runtime.json", ".agent/.cache/adopt/backup.md",
                         ".agent/runtime/session.json", ".agent/tmp/note.md",
                         ".agent/state/adopt-last.json", ".agent/plans/example.md.lock",
                         ".env", "target/cache.rs", "validation/local/check.json",
                         "crates/batter/target/cache.rs", "examples/postgres-lifecycle/target/cache.rs",
                         "examples/postgres-lifecycle/.env", "runledger/runledger-postgres/.env",
-                        "runledger/runledger-postgres/target/cache.rs"]
+                        "runledger/runledger-postgres/target/cache.rs",
+                        "crates/batter/Example.tla", "crates/batter/local.cfg",
+                        "crates/batter/ExampleView.ts",
+                        "formal/example/Example.toolbox/Model_1/MC.tla",
+                        "formal/example/Example.toolbox/Model_1/MC.cfg",
+                        "formal/example/Example.toolbox/Model_1/Example.tla",
+                        "formal/example/Example_TTrace_1700000000.tla",
+                        "formal/example/SpecTE.tla", "formal/example/SpecTE.cfg",
+                        "formal/example/TE.tla", "formal/example/TE.cfg"]
             for name in included + excluded:
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,6 +124,15 @@ class ArchiveTests(unittest.TestCase):
                 for name in excluded:
                     self.assertNotIn("batter/" + name, names)
                 self.assertTrue(archive.getinfo("batter/scripts/jig").external_attr >> 16 & 0o111)
+
+    def test_formal_checkers_ship_with_the_models_they_read(self):
+        checkers = sorted((ROOT / "formal").glob("*/check.py"))
+        self.assertTrue(checkers)
+        for checker in checkers:
+            module = load(checker)
+            for required in (checker, module.MODEL, module.CONFIG):
+                self.assertTrue(required.is_file(), required)
+                self.assertTrue(eligible(required, ROOT), required)
 
 
 if __name__ == "__main__":

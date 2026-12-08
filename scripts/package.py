@@ -28,6 +28,11 @@ def eligible(path: Path, root: Path) -> bool:
     named = {"LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock", ".gitignore", ".gitattributes", ".gitkeep"}
     if relative.as_posix() in {"scripts/jig", ".jig/runtime-version"}:
         return True
+    # Each formal checker reads the model and configuration beside it; a chart view
+    # labels the same model. Toolbox models and TLC error traces are local output.
+    if relative.parts[0] == "formal" and path.suffix in {".tla", ".cfg", ".ts"}:
+        trace = path.stem in {"SpecTE", "TE"} or "_TTrace_" in path.name
+        return len(relative.parts) == 3 and not trace
     return path.name != "SHA256SUMS" and (path.suffix in allowed or path.name in named)
 
 

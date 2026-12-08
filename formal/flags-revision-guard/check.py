@@ -6,13 +6,14 @@ import subprocess
 import tempfile
 
 MODEL = Path(__file__).with_name("RevisionGuard.tla")
+CONFIG = MODEL.with_suffix(".cfg")
 HISTORY = ("ChangingWriteKeepsHistory", "NoForeignHistoryChange")
 
 
 def check(jar, model, config, violation=None):
     with tempfile.TemporaryDirectory() as work:
         (Path(work) / MODEL.name).write_text(model)
-        (Path(work) / "RevisionGuard.cfg").write_text(config)
+        (Path(work) / CONFIG.name).write_text(config)
         result = subprocess.run(
             ["java", "-cp", jar, "tlc2.TLC", "-workers", "1", "RevisionGuard"],
             cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
@@ -31,7 +32,7 @@ def main():
     parser.add_argument("jar", type=Path, help="path to tla2tools.jar")
     jar = parser.parse_args().jar.resolve(strict=True)
     model = MODEL.read_text()
-    config = MODEL.with_suffix(".cfg").read_text()
+    config = CONFIG.read_text()
     required = {"TypeOK", *HISTORY}
     if not required <= set(re.findall(r"^INVARIANT\s+(\w+)\s*$", config, re.MULTILINE)):
         raise SystemExit("The checked configuration must include the type and both history invariants")
