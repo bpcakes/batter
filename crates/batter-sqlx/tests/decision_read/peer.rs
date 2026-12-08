@@ -27,6 +27,8 @@ pub enum Script {
     RowThenDeferredError(i64),
     RowsThenDeferredError(i64, i64),
     VoidRow,
+    NullRow,
+    NoRows,
     CommandDone,
     Empty,
     TruncatedDescribe,

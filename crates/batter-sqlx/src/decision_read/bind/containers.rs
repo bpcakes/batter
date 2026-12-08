@@ -115,6 +115,8 @@ impl<E: ArrayElement, const N: usize> Sealed for [E; N] {
     }
 }
 impl<E: ArrayElement, const N: usize> PgDecisionBind for [E; N] {}
+impl<E: ExactElement<W>, W, const N: usize> CheckedBind<[W; N]> for [E; N] where Self: PgDecisionBind
+{}
 impl<W: 'static, E: CheckedElement<W>, const N: usize> CheckedBind<&'static [W]> for [E; N] where
     Self: PgDecisionBind
 {
@@ -130,6 +132,10 @@ impl<E: ArrayElement, const N: usize> Sealed for &[E; N] {
     }
 }
 impl<E: ArrayElement, const N: usize> PgDecisionBind for &[E; N] {}
+impl<E: ExactElement<W>, W, const N: usize> CheckedBind<[W; N]> for &[E; N] where
+    Self: PgDecisionBind
+{
+}
 impl<W: 'static, E: CheckedElement<W>, const N: usize> CheckedBind<&'static [W]> for &[E; N] where
     Self: PgDecisionBind
 {

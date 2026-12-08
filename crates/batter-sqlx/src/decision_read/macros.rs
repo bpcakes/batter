@@ -1,8 +1,8 @@
 mod expand;
 
 /// Checks inline SQL or `file = "./query.sql"` for an execute-only [`crate::PgDecisionQuery`].
-/// Enable `sqlx/macros`, the query's SQLx type features, and `sqlx/sqlx-toml` if using `sqlx.toml`.
-/// Supply current offline metadata or a build connection matching the runtime database, role, and search path.
+/// Enable `sqlx/macros`, the query's type features, and `sqlx/sqlx-toml` when using `sqlx.toml`.
+/// Match the runtime database, role, and search path; watch metadata/`sqlx.toml` in `build.rs` or build fresh without untracked compiler caches.
 #[macro_export]
 macro_rules! decision_query_execute {
     (file = $path:literal $(,)?) => {

@@ -12,8 +12,14 @@ from pathlib import Path
 
 
 DECIDE_SQL = 'SELECT app.decide_handoff($1, $2) AS "allowed!"'
+DECIDE_FILE_SQL = 'SELECT app.decide_handoff_file($1, $2) AS "allowed!"'
 DECIDE_3ARG_SQL = 'SELECT app.decide_handoff($1, $2, $3) AS "allowed!"'
+NULLABLE_EXPR_SQL = "SELECT app.handoff_note($1) AS note"
+TABLE_LABEL_SQL = "SELECT label FROM app.handoffs WHERE id = $1"
+TABLE_NOTE_SQL = "SELECT note FROM app.handoffs WHERE id = $1"
+TEXT_AND_BYTES_SQL = 'SELECT char_length($1::text) + octet_length($2::bytea) AS "n!"'
 CLAIM_SQL = "SELECT app.claim_handoff($1)"
+CLAIM_FILE_SQL = "SELECT app.claim_handoff_file($1)"
 NO_COLUMNS_SQL = "DO $$ BEGIN NULL; END $$"
 TEXT_EXECUTE_SQL = "SELECT app.record_handoff($1)"
 LEGACY_JSON_SQL = 'SELECT json_typeof($1::json) AS "kind!"'
@@ -49,6 +55,15 @@ def col(ordinal: int, name: str, type_info: str) -> dict:
     return {"ordinal": ordinal, "name": name, "type_info": type_info, "origin": "Expression"}
 
 
+def table_col(ordinal: int, name: str, type_info: str, table: str, column: str) -> dict:
+    return {
+        "ordinal": ordinal,
+        "name": name,
+        "type_info": type_info,
+        "origin": {"Table": {"table": table, "name": column}},
+    }
+
+
 def write_sqlx_cache(case: Path, entries: list[tuple[str, dict]]) -> None:
     sqlx_dir = case / ".sqlx"
     sqlx_dir.mkdir(exist_ok=True)
@@ -66,7 +81,13 @@ def write_sqlx_cache(case: Path, entries: list[tuple[str, dict]]) -> None:
 def baseline_entries() -> list[tuple[str, dict]]:
     return [
         query_entry(DECIDE_SQL, ["Uuid", "Jsonb"], [col(0, "allowed!", "Bool")], [None]),
+        query_entry(DECIDE_FILE_SQL, ["Uuid", "Jsonb"], [col(0, "allowed!", "Bool")], [None]),
+        query_entry(NULLABLE_EXPR_SQL, ["Uuid"], [col(0, "note", "Text")], [None]),
+        query_entry(TABLE_LABEL_SQL, ["Uuid"], [table_col(0, "label", "Text", "handoffs", "label")], [False]),
+        query_entry(TABLE_NOTE_SQL, ["Uuid"], [table_col(0, "note", "Text", "handoffs", "note")], [True]),
+        query_entry(TEXT_AND_BYTES_SQL, ["Text", "Bytea"], [col(0, "n!", "Int4")], [None]),
         query_entry(CLAIM_SQL, ["Uuid"], [col(0, "claim_handoff", "Void")], [None]),
+        query_entry(CLAIM_FILE_SQL, ["Uuid"], [col(0, "claim_handoff_file", "Void")], [None]),
         query_entry(NO_COLUMNS_SQL, [], [], []),
         query_entry(TEXT_EXECUTE_SQL, ["Text"], [col(0, "record_handoff", "Void")], [None]),
         query_entry(LEGACY_JSON_SQL, ["Json"], [col(0, "kind!", "Text")], [None]),
@@ -126,6 +147,36 @@ async fn decide_from_file(
         ctx,
     );
     read.fetch_one(query).await
+}}
+
+#[allow(dead_code)]
+async fn decide_nullable_expr(
+    read: PgDecisionRead<'_>,
+    id: Uuid,
+) -> Result<Option<Option<String>>, batter::sqlx::PgDecisionError> {{
+    let query: PgDecisionQuery<PgCheckedScalar<Option<String>>> =
+        sqlx::decision_query_scalar!("{NULLABLE_EXPR_SQL}", id);
+    read.fetch_optional(query).await
+}}
+
+#[allow(dead_code)]
+async fn decide_table_label(
+    read: PgDecisionRead<'_>,
+    id: Uuid,
+) -> Result<String, batter::sqlx::PgDecisionError> {{
+    let query: PgDecisionQuery<PgCheckedScalar<String>> =
+        sqlx::decision_query_scalar!("{TABLE_LABEL_SQL}", id);
+    read.fetch_one(query).await
+}}
+
+#[allow(dead_code)]
+async fn decide_table_note(
+    read: PgDecisionRead<'_>,
+    id: Uuid,
+) -> Result<Option<Option<String>>, batter::sqlx::PgDecisionError> {{
+    let query: PgDecisionQuery<PgCheckedScalar<Option<String>>> =
+        sqlx::decision_query_scalar!("{TABLE_NOTE_SQL}", id);
+    read.fetch_optional(query).await
 }}
 
 #[allow(dead_code)]
@@ -338,8 +389,8 @@ def run_checked_decision_query_case(
     case = parent / "checked-decision-query"
     (case / "src").mkdir(parents=True)
     (case / "tests").mkdir()
-    (case / "decide_handoff.sql").write_text(DECIDE_SQL)
-    (case / "claim.sql").write_text(CLAIM_SQL)
+    (case / "decide_handoff.sql").write_text(DECIDE_FILE_SQL)
+    (case / "claim.sql").write_text(CLAIM_FILE_SQL)
     (case / "sqlx.toml").write_text("")
     (case / "build.rs").write_text('''fn main() {
     println!("cargo::rerun-if-changed=.sqlx");
@@ -443,6 +494,61 @@ def run_checked_decision_query_case(
             ],
             ("error[E0308]", "Query"),
         ),
+        (
+            "file-scalar-cache-miss",
+            [entry for entry in base if entry[1]["query"] != DECIDE_FILE_SQL],
+            ("no cached data for this query",),
+        ),
+        (
+            "file-scalar-param-drift",
+            [
+                *(entry for entry in base if entry[1]["query"] != DECIDE_FILE_SQL),
+                query_entry(DECIDE_FILE_SQL, ["Uuid", "Int8"], [col(0, "allowed!", "Bool")], [None]),
+            ],
+            ("error[E0308]", "i64"),
+        ),
+        (
+            "file-scalar-return-drift",
+            [
+                *(entry for entry in base if entry[1]["query"] != DECIDE_FILE_SQL),
+                query_entry(DECIDE_FILE_SQL, ["Uuid", "Jsonb"], [col(0, "allowed!", "Text")], [None]),
+            ],
+            ("error[E0308]", "String"),
+        ),
+        (
+            "file-execute-returning-row",
+            [
+                *(entry for entry in base if entry[1]["query"] != CLAIM_FILE_SQL),
+                query_entry(CLAIM_FILE_SQL, ["Uuid"], [col(0, "claim_handoff_file", "Bool")], [None]),
+            ],
+            ("error[E0308]", "Query"),
+        ),
+        (
+            "table-column-dropped-not-null",
+            [
+                *(entry for entry in base if entry[1]["query"] != TABLE_LABEL_SQL),
+                query_entry(
+                    TABLE_LABEL_SQL,
+                    ["Uuid"],
+                    [table_col(0, "label", "Text", "handoffs", "label")],
+                    [True],
+                ),
+            ],
+            ("error[E0308]", "Option<String>", "String"),
+        ),
+        (
+            "table-column-set-not-null",
+            [
+                *(entry for entry in base if entry[1]["query"] != TABLE_NOTE_SQL),
+                query_entry(
+                    TABLE_NOTE_SQL,
+                    ["Uuid"],
+                    [table_col(0, "note", "Text", "handoffs", "note")],
+                    [False],
+                ),
+            ],
+            ("error[E0308]", "Option<String>", "String"),
+        ),
     ]
     for label, entries, expected in metadata_drifts:
         write_sqlx_cache(case, entries)
@@ -452,6 +558,7 @@ def run_checked_decision_query_case(
         facade.execute(cargo + ["check", "--locked", "--offline", "--target-dir", str(target)], case)
 
     check_text_overrides(facade, cargo, case, target)
+    check_owned_scalar_overrides(facade, cargo, case, target)
     check_vector_overrides(facade, cargo, case, target)
     check_borrowed_slice_overrides(facade, cargo, case, target)
     check_query_targets(facade, cargo, case, target)
@@ -583,6 +690,117 @@ fn main() {{
     config.write_text('[macros.type-overrides]\nTEXT = "bool"\n')
     assert_check_fails(facade, cargo, case, target, "edit-sqlx-toml", ("error[E0308]", "bool", "String"))
     config.write_text("")
+    facade.execute(check, case)
+
+
+def check_owned_scalar_overrides(facade, cargo: list[str], case: Path, target: Path) -> None:
+    check = cargo + ["check", "--locked", "--offline", "--target-dir", str(target)]
+    config = case / "sqlx.toml"
+    main = case / "src/main.rs"
+
+    main.write_text(f'''use batter::sqlx;
+use std::borrow::Cow;
+use std::sync::Arc;
+fn main() {{
+    let boxed_text: Box<str> = "ready".into();
+    let arc_text: Arc<str> = "ready".into();
+    let boxed_bytes: Box<[u8]> = b"ok".as_slice().into();
+    let arc_bytes: Arc<[u8]> = b"ok".as_slice().into();
+    let local_text = String::from("ready");
+    let local_bytes = vec![1_u8, 2];
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, &boxed_text, &boxed_bytes);
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, Some(boxed_text), Some(boxed_bytes));
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, &arc_text, &arc_bytes);
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, Some(arc_text), Some(arc_bytes));
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, Cow::Borrowed(local_text.as_str()), Cow::Borrowed(local_bytes.as_slice()));
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, local_text, local_bytes);
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, "ok", [1_u8, 2]);
+}}
+''')
+    config.write_text("")
+    facade.execute(check, case)
+
+    box_source = f'''use batter::sqlx;
+fn main() {{
+    let text: Box<str> = "ready".into();
+    let bytes: Box<[u8]> = b"ok".as_slice().into();
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, &text, &bytes);
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, Some(text.clone()), Some(bytes.clone()));
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, text, bytes);
+}}
+'''
+    main.write_text(box_source)
+    config.write_text('[macros.type-overrides]\nTEXT = "Box<str>"\nBYTEA = "Box<[u8]>"\n')
+    facade.execute(check, case)
+    main.write_text(f'''use batter::sqlx;
+fn main() {{
+    let bytes: Box<[u8]> = b"ok".as_slice().into();
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, "ready", bytes);
+}}
+''')
+    assert_check_fails(facade, cargo, case, target, "box-str-rejects-borrowed", ("error[E0308]", "Box<str>"))
+    main.write_text(f'''use batter::sqlx;
+fn main() {{
+    let text: Box<str> = "ready".into();
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, text, &b"ok"[..]);
+}}
+''')
+    assert_check_fails(facade, cargo, case, target, "box-bytes-rejects-borrowed", ("error[E0308]", "Box<[u8]>"))
+
+    main.write_text(f'''use batter::sqlx;
+use std::sync::Arc;
+fn main() {{
+    let text: Arc<str> = "ready".into();
+    let bytes: Arc<[u8]> = b"ok".as_slice().into();
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, &text, &bytes);
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, Some(Arc::clone(&text)), Some(Arc::clone(&bytes)));
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, text, bytes);
+}}
+''')
+    config.write_text('[macros.type-overrides]\nTEXT = "std::sync::Arc<str>"\nBYTEA = "std::sync::Arc<[u8]>"\n')
+    facade.execute(check, case)
+    main.write_text(box_source)
+    assert_check_fails(facade, cargo, case, target, "arc-override-rejects-box", ("error[E0308]", "Arc<str>"))
+
+    main.write_text(f'''use batter::sqlx;
+use std::borrow::Cow;
+fn main() {{
+    let local_text = String::from("ready");
+    let local_bytes = vec![1_u8, 2];
+    let text = Cow::Borrowed(local_text.as_str());
+    let bytes = Cow::Borrowed(local_bytes.as_slice());
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, &text, &bytes);
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, Some(text), Some(bytes));
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, Cow::Owned(local_text), Cow::Owned(local_bytes));
+}}
+''')
+    config.write_text('[macros.type-overrides]\nTEXT = "std::borrow::Cow<\'_, str>"\nBYTEA = "std::borrow::Cow<\'_, [u8]>"\n')
+    facade.execute(check, case)
+    main.write_text(f'''use batter::sqlx;
+fn main() {{
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, "ready", &b"ok"[..]);
+}}
+''')
+    assert_check_fails(facade, cargo, case, target, "cow-override-rejects-borrowed", ("error[E0308]", "Cow"))
+
+    main.write_text(f'''use batter::sqlx;
+fn main() {{
+    let fixed = [1_u8, 2];
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, "ready", &fixed);
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, "ready", Some([1, 2]));
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, "ready", fixed);
+}}
+''')
+    config.write_text('[macros.type-overrides]\nBYTEA = "[u8; 2]"\n')
+    facade.execute(check, case)
+    main.write_text(f'''use batter::sqlx;
+fn main() {{
+    let _ = sqlx::decision_query_scalar!(r#"{TEXT_AND_BYTES_SQL}"#, "ready", [1_u8, 2, 3]);
+}}
+''')
+    assert_check_fails(facade, cargo, case, target, "byte-array-length-mismatch", ("error[E0277]", "[u8; 3]", "[u8; 2]"))
+    config.write_text("")
+    main.write_text("fn main() {}\n")
     facade.execute(check, case)
 
 

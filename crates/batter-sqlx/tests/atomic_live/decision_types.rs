@@ -228,13 +228,13 @@ async fn verify_checked_execute_and_cardinality(
     require!(database.pool().size() == 0, "retired after checked DO")?;
 
     // Legacy `json` routine lookup rejects bare jsonb OID 3802 (assignment-only cast),
-    // while explicit `$1::json` succeeds.
+    // while explicit `$1::json` succeeds even when SQLx describes both parameters as `json`.
     let bare_json =
         PgDecisionRead::within(database, owner.context(), BUDGET, "decision.json_bare")?
-            .fetch_one(
-                PgDecisionQuery::scalar::<String>("SELECT json_typeof($1)")
-                    .bind(json!({"ok": true})),
-            )
+            .fetch_one(decision_query_scalar!(
+                r#"SELECT json_typeof($1) AS "kind!""#,
+                json!({"ok": true}),
+            ))
             .await;
     require!(
         matches!(
@@ -248,10 +248,10 @@ async fn verify_checked_execute_and_cardinality(
 
     let cast_json =
         PgDecisionRead::within(database, owner.context(), BUDGET, "decision.json_cast")?
-            .fetch_one(
-                PgDecisionQuery::scalar::<String>("SELECT json_typeof($1::json)")
-                    .bind(json!({"ok": true})),
-            )
+            .fetch_one(decision_query_scalar!(
+                r#"SELECT json_typeof($1::json) AS "kind!""#,
+                json!({"ok": true}),
+            ))
             .await?;
     require!(cast_json == "object", "explicit $1::json cast succeeds")?;
     require!(database.pool().size() == 0, "retired after cast json")?;
@@ -289,6 +289,33 @@ async fn decision_read_checked_macros_run_live_and_preserve_retirement_and_cardi
                 .await?;
         require!(from_file == 99, "checked file scalar returned exact value")?;
         require!(database.pool().size() == 0, "retired after file scalar")?;
+
+        let nullable_null =
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.null")?
+                .fetch_optional(decision_query_scalar!(
+                    "SELECT $1::bigint AS value",
+                    None::<i64>,
+                ))
+                .await?;
+        require!(
+            nullable_null == Some(None),
+            "checked nullable scalar preserves SQL NULL as Some(None)"
+        )?;
+        let nullable_some =
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.some")?
+                .fetch_optional(decision_query_scalar!(
+                    "SELECT $1::bigint AS value",
+                    Some(7_i64),
+                ))
+                .await?;
+        require!(
+            nullable_some == Some(Some(7)),
+            "checked nullable scalar preserves non-NULL value as Some(Some(v))"
+        )?;
+        require!(
+            database.pool().size() == 0,
+            "retired after checked nullable scalar"
+        )?;
 
         super::checked_types::check_inferred_binds(database, &owner).await?;
         verify_checked_execute_and_cardinality(database, &owner, &acquired).await

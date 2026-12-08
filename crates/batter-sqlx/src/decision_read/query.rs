@@ -275,7 +275,7 @@ impl PgDecisionQuery<()> {
         }
     }
 
-    /// Maps each acknowledged row. [`try_get_unique`] checks the exact column name and type, including for SQL `NULL`.
+    /// Maps each acknowledged row. [`try_get_unique`] checks the exact column name and SQL type compatibility, including for SQL `NULL`.
     /// Migration: use this for multi-column decisions previously using the preview `decision_query_as!` and `PgCheckedRow`.
     /// Migration: returns `PgDecisionQuery<PgDecisionTryMap<F, O>>` in place of `PgDecisionQuery<F>`.
     pub fn try_map<O, F>(self, mapper: F) -> PgDecisionQuery<PgDecisionTryMap<F, O>>

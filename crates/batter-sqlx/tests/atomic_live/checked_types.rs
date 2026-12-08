@@ -9,6 +9,7 @@ use batter_sqlx::{PgDecisionRead, PgProfiledPool, decision_query_scalar};
 use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(5);
+const CITEXT_LOCK: &str = "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended('batter-decision-citext'::text, 0::bigint))";
 
 // Online SQLx preparation must see the citext extension on its search path.
 async fn compare_accounts(database: &PgProfiledPool, owner: &OperationOwner) -> Result {
@@ -49,6 +50,13 @@ async fn compare_in_fixture(
     fixture: &mut DecisionFixture,
     database: &PgProfiledPool,
 ) -> Result {
+    // Hold through CaseSchema teardown so concurrent runs cannot race on citext creation or CASCADE drop.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        sqlx::query(CITEXT_LOCK).execute(&mut fixture.observer),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("timed out waiting for citext fixture lock"))??;
     let owner = OperationOwner::new(Duration::from_secs(30))?;
     let installed: Option<String> = bounded(
         sqlx::query_scalar(

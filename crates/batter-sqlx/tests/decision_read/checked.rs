@@ -243,3 +243,91 @@ async fn checked_macros_preserve_multiple_rows_and_no_command_guards() {
     assert_checked_wire(&empty, &database, 0, "DO $$ BEGIN NULL; END $$", &[], &[]).await;
     database.pool().close().await;
 }
+
+#[tokio::test]
+async fn checked_nullable_scalar_distinguishes_sql_null_from_no_rows() {
+    let owner = OperationOwner::new(BUDGET).unwrap();
+    let context = owner.context();
+
+    let value_peer = Peer::start(Script::Row(42)).await;
+    let value_db = value_peer.database();
+    let value_query: PgDecisionQuery<PgCheckedScalar<Option<i64>>> =
+        decision_query_scalar!("SELECT $1::bigint AS value", Some(42_i64));
+    assert_eq!(
+        read(&value_db, context)
+            .fetch_optional(value_query)
+            .await
+            .unwrap(),
+        Some(Some(42))
+    );
+    assert_checked_wire(
+        &value_peer,
+        &value_db,
+        0,
+        "SELECT $1::bigint AS value",
+        &[encode::INT8],
+        &[Some(&42_i64.to_be_bytes()[..])],
+    )
+    .await;
+    value_db.pool().close().await;
+
+    let null_peer = Peer::start(Script::NullRow).await;
+    let null_db = null_peer.database();
+    let null_optional: PgDecisionQuery<PgCheckedScalar<Option<i64>>> =
+        decision_query_scalar!("SELECT $1::bigint AS value", None::<i64>);
+    assert_eq!(
+        read(&null_db, context)
+            .fetch_optional(null_optional)
+            .await
+            .unwrap(),
+        Some(None)
+    );
+    assert_checked_wire(
+        &null_peer,
+        &null_db,
+        0,
+        "SELECT $1::bigint AS value",
+        &[encode::INT8],
+        &[None],
+    )
+    .await;
+    assert_eq!(
+        read(&null_db, context)
+            .fetch_one(decision_query_scalar!(
+                "SELECT $1::bigint AS value",
+                None::<i64>,
+            ))
+            .await
+            .unwrap(),
+        None
+    );
+    null_db.pool().close().await;
+
+    let empty_peer = Peer::start(Script::NoRows).await;
+    let empty_db = empty_peer.database();
+    let missing_optional: PgDecisionQuery<PgCheckedScalar<Option<i64>>> =
+        decision_query_scalar!("SELECT $1::bigint AS value", None::<i64>);
+    assert_eq!(
+        read(&empty_db, context)
+            .fetch_optional(missing_optional)
+            .await
+            .unwrap(),
+        None
+    );
+    let missing_one = read(&empty_db, context)
+        .fetch_one(decision_query_scalar!(
+            "SELECT $1::bigint AS value",
+            None::<i64>,
+        ))
+        .await
+        .unwrap_err();
+    let PgDecisionError::Statement(failure) = missing_one else {
+        panic!("expected RowNotFound on zero rows, got {missing_one:?}");
+    };
+    assert!(
+        matches!(failure.native(), sqlx::Error::RowNotFound),
+        "expected RowNotFound, got {:?}",
+        failure.native()
+    );
+    empty_db.pool().close().await;
+}

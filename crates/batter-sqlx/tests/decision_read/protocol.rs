@@ -304,6 +304,11 @@ impl Conversation {
                     data_row(out, &[Some(Vec::new())]);
                     message(out, b'C', b"SELECT 1\0");
                 }
+                Script::NullRow => {
+                    data_row(out, &[None]);
+                    message(out, b'C', b"SELECT 1\0");
+                }
+                Script::NoRows => message(out, b'C', b"SELECT 0\0"),
                 Script::CommandDone => message(out, b'C', b"DO\0"),
                 Script::Empty => message(out, b'I', &[]),
                 Script::TruncatedDescribe => row(out, 1),

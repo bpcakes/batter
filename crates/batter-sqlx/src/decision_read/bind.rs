@@ -326,7 +326,7 @@ macro_rules! impl_cow {
             }
         }
         impl PgDecisionBind for Cow<'_, $borrowed> {}
-        impl CheckedBind<&'static $borrowed> for Cow<'_, $borrowed> {}
+        impl CheckedBind<Cow<'static, $borrowed>> for Cow<'_, $borrowed> {}
         impl private::NonOptional for Cow<'_, $borrowed> {
             fn encode_opt_ref(
                 v: Option<&Self>,
@@ -341,7 +341,7 @@ macro_rules! impl_cow {
             }
         }
         impl PgDecisionBind for &Cow<'_, $borrowed> {}
-        impl CheckedBind<&'static $borrowed> for &Cow<'_, $borrowed> {}
+        impl CheckedBind<Cow<'static, $borrowed>> for &Cow<'_, $borrowed> {}
         impl private::NonOptional for &Cow<'_, $borrowed> {
             fn encode_opt_ref(
                 v: Option<&Self>,
@@ -355,8 +355,8 @@ macro_rules! impl_cow {
 
 impl_owned_scalar!(
     bool => bool, i16 => i16, i32 => i32, i64 => i64, f32 => f32, f64 => f64, Uuid => Uuid,
-    String => String, Box<str> => &'static str, Arc<str> => &'static str,
-    Vec<u8>, Box<[u8]> => &'static [u8], Arc<[u8]> => &'static [u8],
+    String => String, Box<str> => Box<str>, Arc<str> => Arc<str>,
+    Vec<u8>, Box<[u8]> => Box<[u8]>, Arc<[u8]> => Arc<[u8]>,
 );
 impl_owned_element!(
     bool, i16, i32, i64, f32, f64, Uuid, String, Box<str> => String, Vec<u8>, Box<[u8]> => Vec<u8>,
