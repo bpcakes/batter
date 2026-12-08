@@ -236,4 +236,32 @@ fn test_support_errors_implement_redacted_diagnostic() {
         SqlState::parse("22012"),
         "report body cause"
     );
+
+    let foreign_body: FixtureReport<(), sqlx::Error> = FixtureReport {
+        body: Err(BodyFailure::Returned(db_error(Some("23505")))),
+        acquisitions: Vec::new(),
+        databases: Vec::new(),
+        drain: Ok(()),
+    };
+    assert_eq!(
+        foreign_body
+            .diagnostic_cause_with(sqlx_diagnostic_cause)
+            .sqlstate,
+        SqlState::parse("23505"),
+        "foreign body cause"
+    );
+
+    let cleanup_only: FixtureReport<(), ()> = FixtureReport {
+        body: Ok(()),
+        acquisitions: Vec::new(),
+        databases: Vec::new(),
+        drain: Err(FixtureError::InvalidBudget),
+    };
+    assert_eq!(
+        cleanup_only
+            .diagnostic_cause_with(|()| unreachable!("body succeeded"))
+            .code,
+        "sqlx.fixture_invalid_budget",
+        "cleanup cause without a body diagnostic"
+    );
 }

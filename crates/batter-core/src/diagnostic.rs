@@ -10,7 +10,7 @@ use tokio::{sync::AcquireError, task::JoinError};
 /// Validated 5-byte ASCII `[0-9A-Z]{5}` SQLSTATE syntax carrier.
 ///
 /// Enforces SQLSTATE grammar (not provenance) and forbids direct construction:
-/// ```compile_fail,E0451
+/// ```compile_fail,E0423
 /// use batter_core::SqlState;
 /// let _ = SqlState(*b"bad!!");
 /// ```

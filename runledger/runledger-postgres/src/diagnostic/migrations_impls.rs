@@ -112,7 +112,7 @@ fn online_index_problem_cause(problem: OnlineIndexProblem) -> DiagnosticCause {
     match problem {
         OnlineIndexProblem::Missing => DiagnosticCause::new(
             "runledger.online_index_missing",
-            "Runledger online index is missing although its migration is applied",
+            "Runledger online index is missing",
         ),
         OnlineIndexProblem::Invalid => DiagnosticCause::new(
             "runledger.online_index_invalid",

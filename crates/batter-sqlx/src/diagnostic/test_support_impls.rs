@@ -26,10 +26,9 @@ impl RedactedDiagnostic for AmbientHostAddress {
 impl RedactedDiagnostic for FixtureError {
     fn diagnostic_cause(&self) -> DiagnosticCause {
         match self {
-            Self::InvalidBudget => DiagnosticCause::new(
-                "sqlx.fixture_invalid_budget",
-                "fixture timeout budget is invalid",
-            ),
+            Self::InvalidBudget => {
+                DiagnosticCause::new("sqlx.fixture_invalid_budget", "fixture budget is invalid")
+            }
             Self::BatchCapacity => DiagnosticCause::new(
                 "sqlx.fixture_batch_capacity",
                 "fixture batch exceeded capacity",
@@ -93,19 +92,41 @@ impl RedactedDiagnostic for AcquisitionFailure {
     }
 }
 
-impl<E: RedactedDiagnostic> RedactedDiagnostic for BodyFailure<E> {
-    fn diagnostic_cause(&self) -> DiagnosticCause {
+impl<E> BodyFailure<E> {
+    /// Extract a redacted diagnostic cause by projecting a returned body error with `map`.
+    #[must_use]
+    pub fn diagnostic_cause_with(
+        &self,
+        map: impl FnOnce(&E) -> DiagnosticCause,
+    ) -> DiagnosticCause {
         match self {
-            Self::Returned(error) => error.diagnostic_cause(),
+            Self::Returned(error) => map(error),
             Self::Task(error) => error.diagnostic_cause(),
         }
     }
 }
 
+impl<E: RedactedDiagnostic> RedactedDiagnostic for BodyFailure<E> {
+    fn diagnostic_cause(&self) -> DiagnosticCause {
+        self.diagnostic_cause_with(RedactedDiagnostic::diagnostic_cause)
+    }
+}
+
 impl<T, E: RedactedDiagnostic> RedactedDiagnostic for FixtureReport<T, E> {
     fn diagnostic_cause(&self) -> DiagnosticCause {
+        self.diagnostic_cause_with(RedactedDiagnostic::diagnostic_cause)
+    }
+}
+
+impl<T, E> FixtureReport<T, E> {
+    /// Extract the first failure's redacted diagnostic cause, projecting a returned body error with `map`.
+    #[must_use]
+    pub fn diagnostic_cause_with(
+        &self,
+        map: impl FnOnce(&E) -> DiagnosticCause,
+    ) -> DiagnosticCause {
         if let Err(error) = &self.body {
-            return error.diagnostic_cause();
+            return error.diagnostic_cause_with(map);
         }
         if let Some(error) = self
             .acquisitions
