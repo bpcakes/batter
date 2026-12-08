@@ -129,6 +129,7 @@ mod callback;
 pub mod catalog;
 pub mod config;
 mod dead_letter_hook;
+mod diagnostic;
 pub mod error;
 pub mod intent_promoter;
 pub mod observer;

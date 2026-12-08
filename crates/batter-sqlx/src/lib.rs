@@ -68,6 +68,7 @@ mod atomic_context;
 mod atomic_policy;
 mod atomic_runner;
 mod decision_read;
+mod diagnostic;
 mod failure;
 mod migration;
 mod native_query;
@@ -101,6 +102,7 @@ pub use decision_read::{
     PgDecisionBind, PgDecisionColumn, PgDecisionDecode, PgDecisionError, PgDecisionMap,
     PgDecisionQuery, PgDecisionRead, PgDecisionScalar, PgDecisionStage, try_get_unique,
 };
+pub use diagnostic::{migrate_diagnostic_cause, sqlx_diagnostic_cause};
 pub use failure::{FailureClass, SqlxFailure};
 pub use migration::NonTransactionalMigration;
 use migration::{NoTxMigrationPolicy, validate_migrator};

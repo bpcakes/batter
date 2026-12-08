@@ -55,11 +55,13 @@
 
 #![forbid(unsafe_code)]
 
+mod diagnostic;
 mod phased_handler;
 mod phases;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
+pub use diagnostic::job_execution_diagnostic_cause;
 pub use phased_handler::{
     JobFinalization, JobWork, LateJobFinalization, LateJobSettlement, PhasedJob, PhasedJobFailure,
     PhasedJobHandler,
