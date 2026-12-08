@@ -209,15 +209,22 @@ async fn notify_until(
     Ok(sent)
 }
 
-async fn listening_rounds(case: &Case<'_>) -> Result {
+async fn listening_rounds(case: &Case<'_>, notifier: &tokio::sync::Mutex<PgConnection>) -> Result {
     let escape = case.statement("LISTEN {channel}; INSERT INTO {table} VALUES (1); COMMIT");
+    let notify = format!("NOTIFY {}", case.channel);
+    let synced = AtomicUsize::new(0);
     for round in 0..20 {
         let error = run_atomic(case.pool, async |scope| {
             let _ = scope
                 .application(async |sql| {
-                    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(escape.clone()))
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(escape.clone()))
                         .execute(sql.executor())
-                        .await;
+                        .await?;
+                    // Commit an external NOTIFY while this session is actively listening, before recovery/probe.
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(notify.clone()))
+                        .execute(&mut *notifier.lock().await)
+                        .await?;
+                    synced.fetch_add(1, Ordering::SeqCst);
                     Err::<(), _>(sqlx::Error::Protocol("rejected after COMMIT".into()))
                 })
                 .await;
@@ -238,9 +245,13 @@ async fn listening_rounds(case: &Case<'_>) -> Result {
                 calls.fetch_add(1, Ordering::SeqCst);
                 scope
                     .application(async |sql| {
-                        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(escape.clone()))
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(escape.clone()))
                             .execute(sql.executor())
-                            .await;
+                            .await?;
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(notify.clone()))
+                            .execute(&mut *notifier.lock().await)
+                            .await?;
+                        synced.fetch_add(1, Ordering::SeqCst);
                         Err::<i32, _>(sqlx::Error::Protocol("failed after COMMIT".into()))
                     })
                     .await
@@ -253,6 +264,11 @@ async fn listening_rounds(case: &Case<'_>) -> Result {
         };
         assert!(uncertain(&error), "round {round}");
     }
+    assert_eq!(
+        synced.load(Ordering::SeqCst),
+        30,
+        "one synchronized NOTIFY per round"
+    );
     assert_eq!(case.rows().await?, 30, "one published write per body run");
     Ok(())
 }
@@ -263,9 +279,12 @@ async fn notifications_from_other_sessions_keep_a_committed_body_uncertain() -> 
     let mut fixture = fixture().await?;
     let url = support::live_url("DATABASE_URL", "live checks require DATABASE_URL")?;
     let body = with_case(&mut fixture, "others", async |case| {
+        let notifier = tokio::sync::Mutex::new(PgConnection::connect(&url).await?);
         let notifiers = Notifiers::start(&url, case.channel, 3);
-        let rounds = unwound(listening_rounds(case)).await;
+        let rounds = unwound(listening_rounds(case, &notifier)).await;
+        let closed = notifier.into_inner().close().await.map_err(Into::into);
         let (sent, stopped) = notifiers.stop().await;
+        let rounds = support::combine(rounds, closed);
         let rounds = support::combine(rounds, stopped);
         support::combine(rounds, require!(sent > 0, "notifiers sent nothing"))
     })

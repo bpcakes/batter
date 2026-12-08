@@ -48,7 +48,7 @@ impl Classified {
     fn released(cause: PgTransactionError) -> Self {
         let evidence = match Failure::of_statement(&cause) {
             Failure::Disconnected => ChangeEvidence::NoneObserved,
-            Failure::Unresolved => ChangeEvidence::Observed,
+            Failure::Desynchronized | Failure::Unresolved => ChangeEvidence::Observed,
         };
         Self::probed(cause, evidence)
     }
@@ -119,12 +119,13 @@ pub(crate) struct Unconfirmed<'s> {
     savepoint: &'s ScopeSavepoint,
 }
 
-// Classify strictly by error variant and terminal socket `io::ErrorKind`, never SQLSTATE or text:
-// non-disconnect errors (server ErrorResponse, Protocol, Decode, transient I/O) leave the session
-// potentially responsive and cannot prove absence.
+// Classify strictly by error variant and terminal socket `io::ErrorKind`, never SQLSTATE or text.
+// `Protocol` may leave SQLx's `pending_ready_for_query_count > 0` (e.g., COPY-IN), so probing
+// further can hang in `wait_until_ready`; retire conservatively as `Observed` without probing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
     Disconnected,
+    Desynchronized,
     Unresolved,
 }
 
@@ -140,6 +141,7 @@ impl Failure {
                 | io::ErrorKind::TimedOut => Self::Disconnected,
                 _ => Self::Unresolved,
             },
+            sqlx::Error::Protocol(_) => Self::Desynchronized,
             _ => Self::Unresolved,
         }
     }
@@ -198,7 +200,9 @@ impl Probe {
             | (Answer::Failed(Failure::Disconnected), _) => {
                 Self::Decided(ChangeEvidence::NoneObserved)
             }
-            (Answer::Changed, _) => Self::Decided(ChangeEvidence::Observed),
+            (Answer::Changed | Answer::Failed(Failure::Desynchronized), _) => {
+                Self::Decided(ChangeEvidence::Observed)
+            }
             (Answer::Failed(Failure::Unresolved), Savepoint::Held) => Self::Rewind,
             (Answer::Failed(Failure::Unresolved), Savepoint::Released) => Self::Rollback,
         }
@@ -207,7 +211,9 @@ impl Probe {
     fn after_verify(reply: Result<(), Failure>) -> Self {
         match reply {
             Ok(()) | Err(Failure::Disconnected) => Self::Decided(ChangeEvidence::NoneObserved),
-            Err(Failure::Unresolved) => Self::Decided(ChangeEvidence::Observed),
+            Err(Failure::Desynchronized | Failure::Unresolved) => {
+                Self::Decided(ChangeEvidence::Observed)
+            }
         }
     }
 
@@ -216,6 +222,7 @@ impl Probe {
             // Rewind alone does not prove identity: a replacement block can reuse the savepoint name.
             Ok(()) => Self::Reread,
             Err(Failure::Disconnected) => Self::Decided(ChangeEvidence::NoneObserved),
+            Err(Failure::Desynchronized) => Self::Decided(ChangeEvidence::Observed),
             Err(Failure::Unresolved) => Self::Rollback,
         }
     }
@@ -225,7 +232,9 @@ impl Probe {
             Answer::Original | Answer::Failed(Failure::Disconnected) => {
                 Self::Decided(ChangeEvidence::NoneObserved)
             }
-            Answer::Changed => Self::Decided(ChangeEvidence::Observed),
+            Answer::Changed | Answer::Failed(Failure::Desynchronized) => {
+                Self::Decided(ChangeEvidence::Observed)
+            }
             Answer::Failed(Failure::Unresolved) => Self::Rollback,
         }
     }
@@ -233,7 +242,9 @@ impl Probe {
     fn after_rollback(reply: Result<(), Failure>) -> Self {
         match reply {
             Err(Failure::Disconnected) => Self::Decided(ChangeEvidence::NoneObserved),
-            Ok(()) | Err(Failure::Unresolved) => Self::Decided(ChangeEvidence::Observed),
+            Ok(()) | Err(Failure::Desynchronized | Failure::Unresolved) => {
+                Self::Decided(ChangeEvidence::Observed)
+            }
         }
     }
 }
@@ -288,9 +299,11 @@ impl<'s> Unconfirmed<'s> {
     }
 
     async fn classify(mut self, cause: PgTransactionError, savepoint: Savepoint) -> Classified {
-        let probe = match cause.change_evidence() {
-            ChangeEvidence::Observed => ChangeEvidence::Observed,
-            ChangeEvidence::NoneObserved => self.probe(savepoint).await,
+        let probe = match (cause.change_evidence(), Failure::of_statement(&cause)) {
+            (ChangeEvidence::Observed, _) | (_, Failure::Desynchronized) => {
+                ChangeEvidence::Observed
+            }
+            (ChangeEvidence::NoneObserved, _) => self.probe(savepoint).await,
         };
         Classified::probed(cause, probe)
     }

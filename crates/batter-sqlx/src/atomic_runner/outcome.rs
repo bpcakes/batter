@@ -4,10 +4,9 @@ use crate::{
 };
 use std::{error::Error, fmt, sync::Arc};
 
-/// Exhaustive disposition of an atomic workflow; formatting is redacted and
-/// original causes are retained. Profile checks run before work and before
-/// `COMMIT` (never after body SQL); match exhaustively instead of classifying
-/// error text or SQLSTATEs.
+/// Exhaustive atomic workflow disposition with redacted formatting and retained
+/// causes. Profile checks run before work and before `COMMIT` (never after body
+/// SQL); match exhaustively instead of inspecting error text or SQLSTATEs.
 ///
 /// ```no_run
 /// use batter_sqlx::{PgAtomicError, run_atomic};
@@ -85,10 +84,9 @@ pub enum PgAtomicUncertainty<T, E> {
     },
 }
 
-/// Runner retired its session without submitting `COMMIT` and continuity checks
-/// observed no transaction change. Does not confirm server rollback, exclude
-/// body transaction-control SQL before a disconnect/abandonment, or authorize
-/// replay by itself (use [`crate::run_atomic_profiled_rerun_in`]).
+/// Runner retired without submitting `COMMIT` and saw no transaction change.
+/// Does not confirm rollback, exclude body transaction control before
+/// disconnect/abandonment, or authorize replay ([`crate::run_atomic_profiled_rerun_in`]).
 ///
 /// ```no_run
 /// use batter_sqlx::{PgAtomicError, PgScopeLoss, run_atomic};

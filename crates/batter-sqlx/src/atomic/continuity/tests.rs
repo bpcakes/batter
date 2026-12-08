@@ -62,8 +62,11 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
         let error = sqlx::Error::Io(io::Error::new(kind, "transient"));
         assert_eq!(Failure::of(&error), Failure::Unresolved, "{kind:?}");
     }
+    assert_eq!(
+        Failure::of(&sqlx::Error::Protocol("execute: unexpected message".into())),
+        Failure::Desynchronized
+    );
     let answered = [
-        sqlx::Error::Protocol("execute: unexpected message".into()),
         sqlx::Error::Database(Box::new(ServerError)),
         sqlx::Error::RowNotFound,
         sqlx::Error::Decode("decode".into()),
@@ -84,7 +87,7 @@ fn only_a_failed_connection_proves_that_nothing_can_answer() {
     );
     let protocol =
         PgTransactionError::Query(sqlx::Error::Protocol("unexpected message".into()).into());
-    assert_eq!(Failure::of_statement(&protocol), Failure::Unresolved);
+    assert_eq!(Failure::of_statement(&protocol), Failure::Desynchronized);
     for change in changes() {
         assert_eq!(Failure::of_statement(&change), Failure::Unresolved);
     }
@@ -241,15 +244,19 @@ fn every_probe_path_keeps_the_classification_invariant() {
                 Answer::Original,
                 Answer::Changed,
                 Answer::Failed(Failure::Disconnected),
+                Answer::Failed(Failure::Desynchronized),
                 Answer::Failed(Failure::Unresolved),
             ]
             .map(Reply::Read)
             .to_vec(),
-            Probe::Rewind | Probe::Verify | Probe::Rollback => {
-                [Ok(()), Err(Failure::Disconnected), Err(Failure::Unresolved)]
-                    .map(Reply::Statement)
-                    .to_vec()
-            }
+            Probe::Rewind | Probe::Verify | Probe::Rollback => [
+                Ok(()),
+                Err(Failure::Disconnected),
+                Err(Failure::Desynchronized),
+                Err(Failure::Unresolved),
+            ]
+            .map(Reply::Statement)
+            .to_vec(),
             Probe::Decided(evidence) => {
                 *paths += 1;
                 check(savepoint, evidence, path);
@@ -296,6 +303,21 @@ fn every_probe_path_keeps_the_classification_invariant() {
                 Savepoint::Held => present,
                 Savepoint::Released => true,
             };
+        let desync_pos = path.iter().position(|(_, reply)| {
+            matches!(
+                reply,
+                Reply::Read(Answer::Failed(Failure::Desynchronized))
+                    | Reply::Statement(Err(Failure::Desynchronized))
+            )
+        });
+        if let Some(pos) = desync_pos {
+            assert_eq!(
+                pos + 1,
+                path.len(),
+                "protocol desync must stop probing immediately: {savepoint:?} {path:?}"
+            );
+            assert_eq!(evidence, ChangeEvidence::Observed, "{savepoint:?} {path:?}");
+        }
         if evidence == ChangeEvidence::NoneObserved {
             assert!(
                 original_with_savepoint || disconnected,
@@ -311,5 +333,5 @@ fn every_probe_path_keeps_the_classification_invariant() {
     for savepoint in [Savepoint::Held, Savepoint::Released] {
         walk(savepoint, Probe::Read, &mut Vec::new(), &mut paths);
     }
-    assert_eq!(paths, 21, "every path was checked");
+    assert_eq!(paths, 29, "every path was checked");
 }

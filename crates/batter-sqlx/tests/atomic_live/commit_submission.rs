@@ -8,8 +8,7 @@ use batter_sqlx::{
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
-use support::{OBSERVE, bounded, require};
-use tokio::time::Instant;
+use support::{bounded, observe, require};
 
 pub(super) struct Sessions {
     pub(super) observer: PgPool,
@@ -57,20 +56,15 @@ pub(super) async fn end_session(observer: &PgPool, pid: i32) -> Result {
     )
     .await??;
     require!(terminated, "backend termination was refused")?;
-    let deadline = Instant::now() + OBSERVE;
-    loop {
-        let alive: bool = bounded(
+    observe("terminated backend remained", async || {
+        let alive: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
                 .bind(pid)
-                .fetch_one(observer),
-        )
-        .await??;
-        if !alive {
-            return Ok(());
-        }
-        require!(Instant::now() < deadline, "terminated backend remained")?;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+                .fetch_one(observer)
+                .await?;
+        Ok((!alive).then_some(()))
+    })
+    .await
 }
 
 async fn write(sql: &mut PgScopedSql<'_>, table: &str) -> std::result::Result<i32, sqlx::Error> {

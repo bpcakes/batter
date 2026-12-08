@@ -8,15 +8,22 @@ use sqlx::{
 use std::{
     io::ErrorKind,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Notify,
     task::JoinHandle,
 };
 
 const SSL_REQUEST: [u8; 4] = 80_877_103_i32.to_be_bytes();
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+const BOUND: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug)]
 enum RollbackReply {
@@ -27,16 +34,31 @@ enum RollbackReply {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum DesyncAt {
+    Validation,
+    ProbeRead,
+    ProbeRewind,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Script {
     ProbeRollback(RollbackReply),
     DirectRollback(RollbackReply),
+    Desync(DesyncAt),
     FailValidation,
     FailRecoveryRewind,
 }
 
+struct PeerState {
+    queries: Mutex<Vec<String>>,
+    errors: Mutex<Vec<String>>,
+    closed_count: AtomicUsize,
+    closed: Notify,
+}
+
 struct WirePeer {
     address: SocketAddr,
-    queries: Arc<Mutex<Vec<String>>>,
+    state: Arc<PeerState>,
     accept: JoinHandle<()>,
 }
 
@@ -44,19 +66,28 @@ impl WirePeer {
     async fn start(script: Script) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let queries = Arc::new(Mutex::new(Vec::new()));
-        let recorded = queries.clone();
+        let state = Arc::new(PeerState {
+            queries: Mutex::new(Vec::new()),
+            errors: Mutex::new(Vec::new()),
+            closed_count: AtomicUsize::new(0),
+            closed: Notify::new(),
+        });
+        let shared = state.clone();
         let accept = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let recorded = recorded.clone();
+                let shared = shared.clone();
                 tokio::spawn(async move {
-                    let _ = serve(socket, script, recorded).await;
+                    if let Err(error) = serve(socket, script, &shared).await {
+                        shared.errors.lock().unwrap().push(error.to_string());
+                    }
+                    shared.closed_count.fetch_add(1, Ordering::SeqCst);
+                    shared.closed.notify_waiters();
                 });
             }
         });
         Self {
             address,
-            queries,
+            state,
             accept,
         }
     }
@@ -80,7 +111,26 @@ impl WirePeer {
     }
 
     fn queries(&self) -> Vec<String> {
-        self.queries.lock().unwrap().clone()
+        self.state.queries.lock().unwrap().clone()
+    }
+
+    fn assert_clean(&self) {
+        let errors = self.state.errors.lock().unwrap().clone();
+        assert!(errors.is_empty(), "unexpected wire peer errors: {errors:?}");
+    }
+
+    async fn wait_connection_closed(&self) {
+        tokio::time::timeout(BOUND, async {
+            loop {
+                let notified = self.state.closed.notified();
+                if self.state.closed_count.load(Ordering::SeqCst) > 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("physical connection was not closed before pool teardown");
     }
 }
 
@@ -90,13 +140,10 @@ impl Drop for WirePeer {
     }
 }
 
-async fn serve(
-    mut stream: TcpStream,
-    script: Script,
-    queries: Arc<Mutex<Vec<String>>>,
-) -> std::io::Result<()> {
+async fn serve(mut stream: TcpStream, script: Script, state: &PeerState) -> std::io::Result<()> {
     handshake(&mut stream).await?;
     let mut in_transaction = false;
+    let mut continuity_reads = 0usize;
     while let Some((tag, payload)) = read_message(&mut stream).await? {
         match tag {
             b'X' => return Ok(()),
@@ -109,13 +156,27 @@ async fn serve(
                     .iter()
                     .position(|&b| b == 0)
                     .unwrap_or(payload.len());
-                let sql = std::str::from_utf8(&payload[..end]).unwrap();
-                queries.lock().unwrap().push(sql.to_owned());
-                if !handle_query(&mut stream, script, &mut in_transaction, sql).await? {
+                let sql = std::str::from_utf8(&payload[..end])
+                    .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+                state.queries.lock().unwrap().push(sql.to_owned());
+                if !handle_query(
+                    &mut stream,
+                    script,
+                    &mut in_transaction,
+                    &mut continuity_reads,
+                    sql,
+                )
+                .await?
+                {
                     return Ok(());
                 }
             }
-            _ => return Ok(()),
+            other => {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unexpected frontend message tag 0x{other:02x}"),
+                ));
+            }
         }
     }
     Ok(())
@@ -125,6 +186,7 @@ async fn handle_query(
     stream: &mut TcpStream,
     script: Script,
     in_transaction: &mut bool,
+    continuity_reads: &mut usize,
     sql: &str,
 ) -> std::io::Result<bool> {
     if let Script::DirectRollback(reply) = script
@@ -140,12 +202,12 @@ async fn handle_query(
         write_complete(stream, sql, b'I').await?;
         return Ok(true);
     }
-    if sql.starts_with("BEGIN ") {
+    if sql == "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE" {
         *in_transaction = true;
         write_complete(stream, "BEGIN", b'T').await?;
         return Ok(true);
     }
-    if sql.starts_with("SELECT pg_catalog.pg_current_xact_id()::") {
+    if sql == "SELECT pg_catalog.pg_current_xact_id()::pg_catalog.text" {
         let mut reply = row_description_text("xid");
         reply.extend_from_slice(&data_row("42"));
         reply.extend_from_slice(&command_complete("SELECT 1"));
@@ -153,31 +215,66 @@ async fn handle_query(
         stream.write_all(&reply).await?;
         return Ok(true);
     }
-    if sql.starts_with("SAVEPOINT ") {
+    if sql.starts_with("SAVEPOINT batter_") {
         write_complete(stream, "SAVEPOINT", b'T').await?;
         return Ok(true);
     }
+    let is_continuity = sql.contains("pg_current_xact_id_if_assigned");
+    if is_continuity {
+        *continuity_reads += 1;
+    }
     match script {
-        Script::FailValidation if sql.contains("pg_current_xact_id_if_assigned") => {
+        Script::FailValidation if is_continuity => {
             write_error(stream, "25P02", "current transaction is aborted", b'E').await?;
+            return Ok(true);
         }
-        Script::FailRecoveryRewind if sql.starts_with("ROLLBACK TO SAVEPOINT ") => {
+        Script::FailRecoveryRewind if sql.starts_with("ROLLBACK TO SAVEPOINT batter_") => {
             write_error(stream, "3B001", "savepoint does not exist", b'E').await?;
+            return Ok(true);
         }
-        Script::ProbeRollback(reply) => {
-            if sql.contains("pg_current_xact_id_if_assigned") {
+        Script::Desync(at) => match at {
+            DesyncAt::Validation if is_continuity && *continuity_reads == 1 => {
+                // CopyInResponse with no ReadyForQuery leaves the peer in COPY-IN mode.
+                stream.write_all(&frame(b'G', &[0_u8, 0, 0])).await?;
+                return Ok(true);
+            }
+            DesyncAt::ProbeRead if is_continuity && *continuity_reads == 1 => {
                 write_error(stream, "25P02", "current transaction is aborted", b'E').await?;
-            } else if sql.starts_with("ROLLBACK TO SAVEPOINT ") {
+                return Ok(true);
+            }
+            DesyncAt::ProbeRead if is_continuity && *continuity_reads == 2 => {
+                stream.write_all(&frame(b'G', &[0_u8, 0, 0])).await?;
+                return Ok(true);
+            }
+            DesyncAt::ProbeRewind if is_continuity && *continuity_reads <= 2 => {
+                write_error(stream, "25P02", "current transaction is aborted", b'E').await?;
+                return Ok(true);
+            }
+            DesyncAt::ProbeRewind if sql.starts_with("ROLLBACK TO SAVEPOINT batter_") => {
+                stream.write_all(&frame(b'G', &[0_u8, 0, 0])).await?;
+                return Ok(true);
+            }
+            _ => {}
+        },
+        Script::ProbeRollback(reply) => {
+            if is_continuity && *continuity_reads <= 2 {
+                write_error(stream, "25P02", "current transaction is aborted", b'E').await?;
+                return Ok(true);
+            }
+            if sql.starts_with("ROLLBACK TO SAVEPOINT batter_") {
                 write_error(stream, "3B001", "savepoint does not exist", b'E').await?;
-            } else if sql == "ROLLBACK" {
+                return Ok(true);
+            }
+            if sql == "ROLLBACK" {
                 return write_rollback_reply(stream, reply).await;
-            } else {
-                write_complete(stream, "SELECT 0", b'T').await?;
             }
         }
-        _ => write_complete(stream, "SELECT 0", b'T').await?,
+        _ => {}
     }
-    Ok(true)
+    Err(std::io::Error::new(
+        ErrorKind::InvalidData,
+        format!("unexpected simple query for {script:?}: {sql}"),
+    ))
 }
 
 async fn write_rollback_reply(
@@ -205,6 +302,18 @@ async fn write_rollback_reply(
     }
 }
 
+fn bounded_body_len(raw: i32, header_bytes: usize) -> std::io::Result<usize> {
+    let total = usize::try_from(raw)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "negative frame length"))?;
+    if total < header_bytes || total > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("frame length {total} outside {header_bytes}..={MAX_FRAME_BYTES}"),
+        ));
+    }
+    Ok(total - header_bytes)
+}
+
 async fn handshake(stream: &mut TcpStream) -> std::io::Result<()> {
     let mut header = [0_u8; 8];
     stream.read_exact(&mut header).await?;
@@ -214,7 +323,7 @@ async fn handshake(stream: &mut TcpStream) -> std::io::Result<()> {
         stream.read_exact(&mut header).await?;
         length = i32::from_be_bytes(header[0..4].try_into().unwrap());
     }
-    let mut rest = vec![0_u8; usize::try_from(length - 8).unwrap()];
+    let mut rest = vec![0_u8; bounded_body_len(length, 8)?];
     stream.read_exact(&mut rest).await?;
 
     let mut reply = frame(b'R', &0_i32.to_be_bytes());
@@ -240,7 +349,7 @@ async fn read_message(stream: &mut TcpStream) -> std::io::Result<Option<(u8, Vec
     }
     let mut len_bytes = [0_u8; 4];
     stream.read_exact(&mut len_bytes).await?;
-    let body_len = usize::try_from(i32::from_be_bytes(len_bytes) - 4).unwrap();
+    let body_len = bounded_body_len(i32::from_be_bytes(len_bytes), 4)?;
     let mut body = vec![0_u8; body_len];
     stream.read_exact(&mut body).await?;
     Ok(Some((tag[0], body)))
@@ -290,7 +399,7 @@ fn row_description_text(name: &str) -> Vec<u8> {
     body.push(0);
     body.extend_from_slice(&0_i32.to_be_bytes());
     body.extend_from_slice(&0_i16.to_be_bytes());
-    body.extend_from_slice(&25_i32.to_be_bytes()); // TEXT OID
+    body.extend_from_slice(&25_i32.to_be_bytes());
     body.extend_from_slice(&(-1_i16).to_be_bytes());
     body.extend_from_slice(&(-1_i32).to_be_bytes());
     body.extend_from_slice(&0_i16.to_be_bytes());
@@ -302,6 +411,32 @@ fn data_row(value: &str) -> Vec<u8> {
     body.extend_from_slice(&i32::try_from(value.len()).unwrap().to_be_bytes());
     body.extend_from_slice(value.as_bytes());
     frame(b'D', &body)
+}
+
+fn classify_queries(queries: &[String]) -> Vec<&'static str> {
+    queries
+        .iter()
+        .filter(|q| q.as_str() != "DEALLOCATE ALL")
+        .map(|q| {
+            if q == "ROLLBACK" {
+                "ROLLBACK"
+            } else if q == "DISCARD ALL" {
+                "DISCARD"
+            } else if q.starts_with("BEGIN ") {
+                "BEGIN"
+            } else if q.starts_with("SELECT pg_catalog.pg_current_xact_id()::") {
+                "XID"
+            } else if q.starts_with("SAVEPOINT batter_") {
+                "SAVEPOINT"
+            } else if q.contains("pg_current_xact_id_if_assigned") {
+                "CONTINUITY"
+            } else if q.starts_with("ROLLBACK TO SAVEPOINT batter_") {
+                "REWIND"
+            } else {
+                "OTHER"
+            }
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -326,8 +461,20 @@ async fn unresolved_probe_rollback_errors_stay_uncertain_while_eof_is_not_submit
             ),
         }
         let _ = conn.close().await;
+        peer.assert_clean();
     }
 
+    let expected_probe = [
+        "ROLLBACK",
+        "DISCARD",
+        "BEGIN",
+        "XID",
+        "SAVEPOINT",
+        "CONTINUITY",
+        "CONTINUITY",
+        "REWIND",
+        "ROLLBACK",
+    ];
     for reply in [
         RollbackReply::ServerError,
         RollbackReply::ProtocolError,
@@ -343,7 +490,10 @@ async fn unresolved_probe_rollback_errors_stay_uncertain_while_eof_is_not_submit
         })
         .await
         .unwrap_err();
+        peer.wait_connection_closed().await;
+        assert_eq!(pool.size(), 0);
         pool.close().await;
+        peer.assert_clean();
         assert!(
             matches!(
                 error,
@@ -351,7 +501,7 @@ async fn unresolved_probe_rollback_errors_stay_uncertain_while_eof_is_not_submit
             ),
             "reply {reply:?} must remain ScopeLost, got {error:?}"
         );
-        assert_eq!(peer.queries().last().map(String::as_str), Some("ROLLBACK"));
+        assert_eq!(classify_queries(&peer.queries()), expected_probe);
     }
 
     let peer = WirePeer::start(Script::ProbeRollback(RollbackReply::DisconnectEof)).await;
@@ -364,9 +514,82 @@ async fn unresolved_probe_rollback_errors_stay_uncertain_while_eof_is_not_submit
     })
     .await
     .unwrap_err();
+    peer.wait_connection_closed().await;
+    assert_eq!(pool.size(), 0);
     pool.close().await;
+    peer.assert_clean();
     assert!(matches!(error, PgAtomicError::CommitNotSubmitted(_)));
-    assert_eq!(peer.queries().last().map(String::as_str), Some("ROLLBACK"));
+    assert_eq!(classify_queries(&peer.queries()), expected_probe);
+}
+
+#[tokio::test]
+async fn protocol_desync_stops_probing_without_hanging() {
+    let cases = [
+        (
+            DesyncAt::Validation,
+            &[
+                "ROLLBACK",
+                "DISCARD",
+                "BEGIN",
+                "XID",
+                "SAVEPOINT",
+                "CONTINUITY",
+            ][..],
+        ),
+        (
+            DesyncAt::ProbeRead,
+            &[
+                "ROLLBACK",
+                "DISCARD",
+                "BEGIN",
+                "XID",
+                "SAVEPOINT",
+                "CONTINUITY",
+                "CONTINUITY",
+            ][..],
+        ),
+        (
+            DesyncAt::ProbeRewind,
+            &[
+                "ROLLBACK",
+                "DISCARD",
+                "BEGIN",
+                "XID",
+                "SAVEPOINT",
+                "CONTINUITY",
+                "CONTINUITY",
+                "REWIND",
+            ][..],
+        ),
+    ];
+    for (at, expected) in cases {
+        let peer = WirePeer::start(Script::Desync(at)).await;
+        let pool = peer.pool();
+        let error = tokio::time::timeout(
+            BOUND,
+            run_atomic(&pool, async |scope| {
+                let _ = scope
+                    .application(async |_| Ok::<(), std::io::Error>(()))
+                    .await;
+                Ok::<_, std::io::Error>(1_i32)
+            }),
+        )
+        .await
+        .expect("protocol desync must not hang in wait_until_ready")
+        .unwrap_err();
+        peer.wait_connection_closed().await;
+        assert_eq!(pool.size(), 0);
+        pool.close().await;
+        peer.assert_clean();
+        assert!(
+            matches!(
+                error,
+                PgAtomicError::Uncertain(PgAtomicUncertainty::ScopeLost { .. })
+            ),
+            "desync at {at:?} must stay ScopeLost, got {error:?}"
+        );
+        assert_eq!(classify_queries(&peer.queries()), expected);
+    }
 }
 
 #[tokio::test]
@@ -378,25 +601,21 @@ async fn low_level_operation_retires_without_probing_after_validation_or_recover
         .operation(async |_| Ok::<(), std::io::Error>(()))
         .await
         .unwrap_err();
+    peer.wait_connection_closed().await;
+    assert_eq!(pool.size(), 0);
     pool.close().await;
+    peer.assert_clean();
     assert!(matches!(error, PgScopeFailure::Transaction(_)));
-    let queries = peer.queries();
     assert_eq!(
-        queries
-            .iter()
-            .filter(|q| q.contains("pg_current_xact_id_if_assigned"))
-            .count(),
-        1,
-        "low-level operation must not probe continuity: {queries:?}"
-    );
-    assert!(
-        !queries
-            .iter()
-            .any(|q| q.starts_with("ROLLBACK TO SAVEPOINT"))
-    );
-    assert_eq!(
-        queries.iter().filter(|q| q.as_str() == "ROLLBACK").count(),
-        1
+        classify_queries(&peer.queries()),
+        [
+            "ROLLBACK",
+            "DISCARD",
+            "BEGIN",
+            "XID",
+            "SAVEPOINT",
+            "CONTINUITY"
+        ]
     );
 
     let peer = WirePeer::start(Script::FailRecoveryRewind).await;
@@ -406,23 +625,13 @@ async fn low_level_operation_retires_without_probing_after_validation_or_recover
         .operation(async |_| Err::<(), _>(std::io::Error::other("body rejected")))
         .await
         .unwrap_err();
+    peer.wait_connection_closed().await;
+    assert_eq!(pool.size(), 0);
     pool.close().await;
+    peer.assert_clean();
     assert!(matches!(error, PgScopeFailure::Recovery { .. }));
-    let queries = peer.queries();
-    assert!(
-        !queries
-            .iter()
-            .any(|q| q.contains("pg_current_xact_id_if_assigned"))
-    );
     assert_eq!(
-        queries
-            .iter()
-            .filter(|q| q.starts_with("ROLLBACK TO SAVEPOINT"))
-            .count(),
-        1
-    );
-    assert_eq!(
-        queries.iter().filter(|q| q.as_str() == "ROLLBACK").count(),
-        1
+        classify_queries(&peer.queries()),
+        ["ROLLBACK", "DISCARD", "BEGIN", "XID", "SAVEPOINT", "REWIND"]
     );
 }
