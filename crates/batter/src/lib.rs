@@ -95,7 +95,7 @@ pub use batter_core::*;
 
 /// Synchronous envelope encryption, stable MAC keys, and unkeyed digest comparison.
 ///
-/// Enabled by the `at-rest` feature. The implementation remains the standalone
+/// Enabled by the `at-rest` feature. The implementation is the
 /// [`batter_at_rest`] package, and every item has the same type identity through
 /// the direct and facade paths.
 ///

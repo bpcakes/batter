@@ -62,11 +62,13 @@ def validate_graph(metadata, root):
         return {names[p] for p in seen}
 
     for name, ident in selected.items():
-        if any(n == 'batter' or n.startswith('batter-') for n in closure(ident)):
-            raise ValueError('native Runlimit cannot depend on Batter: ' + name)
+        if any(n == 'batter' or (n.startswith('batter-') and n != 'batter-core')
+               for n in closure(ident)):
+            raise ValueError('native Runlimit may depend only on batter-core among Batter packages: '
+                             + name)
     core = closure(selected['runlimit-core'])
-    if core & {'tokio', 'axum', 'tower', 'http', 'sqlx'}:
-        raise ValueError('native core must be runtime, transport and database independent')
+    if core & {'axum', 'tower', 'http', 'sqlx'}:
+        raise ValueError('native core must be transport and database independent')
     for package in packages:
         if package['name'] == 'batter-core' and any(n.startswith('runlimit-') for n in closure(package['id'])):
             raise ValueError('foundation cannot depend on native Runlimit')
@@ -168,7 +170,11 @@ def package_archives(root, directory):
     directory = Path(directory).resolve()
     if directory == root or root in directory.parents:
         raise ValueError(f'package verification directory {directory} is inside the checkout')
-    packages = [argument for suffix in NATIVE for argument in ('-p', 'runlimit-' + suffix)]
+    # runlimit-core depends on the unpublished foundation, whose dev-dependency is
+    # batter-test-support. Packaging both in the same invocation lets Cargo verify
+    # against their local archives, as publishing them first would.
+    packages = ['-p', 'batter-test-support', '-p', 'batter-core',
+                *(argument for suffix in NATIVE for argument in ('-p', 'runlimit-' + suffix))]
     environment = {**os.environ, 'PWD': str(directory)}
     for features in ([], ['--all-features']):
         command = ['cargo', 'package', '--allow-dirty', '--locked', '--target-dir',

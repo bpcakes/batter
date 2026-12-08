@@ -1,32 +1,5 @@
 use crate::{JobPhasesRejection, NativeReport, PhasedJobFailure};
 use batter_core::{DiagnosticCause, RedactedDiagnostic};
-use runledger_core::jobs::JobExecutionError;
-
-/// Extract value-free diagnostic metadata from a native [`JobExecutionError`].
-/// Emits Runledger `JobFailure` codes while omitting checkpoint JSON errors and progress counts.
-#[must_use]
-pub fn job_execution_diagnostic_cause(error: &JobExecutionError) -> DiagnosticCause {
-    match error {
-        JobExecutionError::LeaseLost => {
-            DiagnosticCause::new("job.lease_owner_mismatch", "job lease ownership was lost")
-        }
-        JobExecutionError::DeadlineElapsed => {
-            DiagnosticCause::new("job.timeout_exceeded", "job execution deadline elapsed")
-        }
-        JobExecutionError::PersistenceFailed => DiagnosticCause::new(
-            "job.progress_persist_failed",
-            "job progress commit was not acknowledged",
-        ),
-        JobExecutionError::InvalidProgress(_) => {
-            DiagnosticCause::new("job.invalid_progress", "job progress values are invalid")
-        }
-        JobExecutionError::InvalidCheckpoint(_) => DiagnosticCause::new(
-            "job.invalid_checkpoint",
-            "job checkpoint serialization failed",
-        ),
-        _ => DiagnosticCause::new("job.execution_failed", "job execution operation failed"),
-    }
-}
 
 impl RedactedDiagnostic for JobPhasesRejection {
     fn diagnostic_cause(&self) -> DiagnosticCause {
@@ -58,15 +31,6 @@ impl<T, E> PhasedJobFailure<T, E> {
     }
 }
 
-impl<T> PhasedJobFailure<T, JobExecutionError> {
-    /// Extract value-free, secret-safe diagnostic metadata for handlers whose
-    /// error type is [`JobExecutionError`].
-    #[must_use]
-    pub fn diagnostic_cause(&self) -> DiagnosticCause {
-        self.diagnostic_cause_with(job_execution_diagnostic_cause)
-    }
-}
-
 impl<T, E: RedactedDiagnostic> RedactedDiagnostic for PhasedJobFailure<T, E> {
     fn diagnostic_cause(&self) -> DiagnosticCause {
         self.diagnostic_cause_with(RedactedDiagnostic::diagnostic_cause)
@@ -82,61 +46,14 @@ impl RedactedDiagnostic for NativeReport {
 #[cfg(test)]
 mod tests {
     use crate::{
-        JobPhasesRejection, PgScopeError, PhasedJobFailure, RequiredIntentError, grants,
-        job_execution_diagnostic_cause, native,
+        JobPhasesRejection, PgScopeError, PhasedJobFailure, RequiredIntentError, grants, native,
     };
     use batter_core::{
         ConfigurationError, DiagnosticCause, RedactedDiagnostic, SqlState,
         operation::{OperationOwner, PhasedOperation},
     };
-    use runledger_core::jobs::{JobCompletion, JobExecutionError, JobProgressValidationError};
+    use runledger_core::jobs::{JobCompletion, JobExecutionError};
     use std::{io, time::Duration};
-
-    #[test]
-    fn job_execution_error_classifies_all_variants_and_redacts_json_errors() {
-        assert_eq!(
-            job_execution_diagnostic_cause(&JobExecutionError::LeaseLost).code,
-            "job.lease_owner_mismatch",
-            "lease lost code"
-        );
-        assert_eq!(
-            job_execution_diagnostic_cause(&JobExecutionError::DeadlineElapsed).code,
-            "job.timeout_exceeded",
-            "deadline elapsed code"
-        );
-        assert_eq!(
-            job_execution_diagnostic_cause(&JobExecutionError::PersistenceFailed).code,
-            "job.progress_persist_failed",
-            "persistence failed code"
-        );
-        assert_eq!(
-            job_execution_diagnostic_cause(&JobExecutionError::InvalidProgress(
-                JobProgressValidationError::NegativeDone { actual: -1 }
-            ))
-            .code,
-            "job.invalid_progress",
-            "invalid progress code"
-        );
-
-        let secret = "secret-checkpoint-marker-4b9a";
-        let json_err = serde_json::from_str::<u64>(&format!("\"{secret}\""))
-            .expect_err("type mismatch embeds offending JSON string in serde_json::Error");
-        assert!(
-            json_err.to_string().contains(secret),
-            "source serde_json::Error must carry the secret marker to prove redaction"
-        );
-        let checkpoint_cause =
-            job_execution_diagnostic_cause(&JobExecutionError::InvalidCheckpoint(json_err));
-        assert_eq!(
-            checkpoint_cause.code, "job.invalid_checkpoint",
-            "invalid checkpoint code"
-        );
-        let rendered = format!("{checkpoint_cause} {checkpoint_cause:?}");
-        assert!(
-            !rendered.contains(secret),
-            "checkpoint diagnostic must not leak JSON error input: {rendered}"
-        );
-    }
 
     #[tokio::test]
     async fn phased_job_failure_with_native_job_execution_error_covers_rejected_and_phases() {
@@ -219,6 +136,7 @@ mod tests {
 
         assert_impl::<JobPhasesRejection>();
         assert_impl::<PhasedJobFailure<(), io::Error>>();
+        assert_impl::<PhasedJobFailure<(), JobExecutionError>>();
         assert_impl::<RequiredIntentError>();
         assert_impl::<grants::RunledgerGrantError>();
         assert_impl::<PgScopeError<io::Error>>();

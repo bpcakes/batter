@@ -319,6 +319,7 @@ name = "batter-at-rest"
 version = "0.0.1"
 dependencies = [
  "aes-gcm",
+ "batter-core",
  "ctutils",
  "getrandom 0.4.3",
  "hkdf",
@@ -2846,6 +2847,7 @@ name = "runledger-core"
 version = "0.13.0"
 dependencies = [
  "async-trait",
+ "batter-core",
  "chrono",
  "proptest",
  "serde",
@@ -2938,6 +2940,7 @@ dependencies = [
 name = "runlimit-core"
 version = "0.4.0"
 dependencies = [
+ "batter-core",
  "hmac",
  "serde",
  "serde_json",

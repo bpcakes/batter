@@ -1,4 +1,4 @@
-//! Exercises the public API as a standalone consumer of the packaged crate.
+//! Exercises the public API as an external consumer of the crate.
 
 use batter_at_rest::{
     BorrowedSealedPayload, ContentDescriptor, Context, Envelope, Error, FORMAT_VERSION, KeyId,

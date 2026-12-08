@@ -79,11 +79,42 @@ fn runledger_facade_exposes_redacted_diagnostics() {
         Some(202609050001),
         "facade SchemaCompatibilityError preserves migration version"
     );
-    let job_cause = batter::runledger::job_execution_diagnostic_cause(
-        &batter::runledger::native::core::jobs::JobExecutionError::LeaseLost,
-    );
+    let job_cause =
+        batter::runledger::native::core::jobs::JobExecutionError::LeaseLost.diagnostic_cause();
     assert_eq!(
         job_cause.code, "job.lease_owner_mismatch",
-        "facade exposes job_execution_diagnostic_cause"
+        "facade JobExecutionError implements RedactedDiagnostic"
+    );
+}
+
+#[cfg(feature = "at-rest")]
+#[test]
+fn at_rest_facade_exposes_redacted_diagnostics() {
+    use batter::RedactedDiagnostic;
+
+    let cause = batter::at_rest::Error::AuthenticationFailed.diagnostic_cause();
+    assert_eq!(
+        cause.code, "at_rest.authentication_failed",
+        "facade at-rest Error implements RedactedDiagnostic"
+    );
+}
+
+#[cfg(feature = "runlimit")]
+#[test]
+fn runlimit_facade_exposes_redacted_diagnostics() {
+    use batter::RedactedDiagnostic;
+    use batter::runlimit::native::{FixedWindowPolicy, PolicyId, ScopeId};
+
+    let error = FixedWindowPolicy::new(
+        PolicyId::new("login").expect("valid policy id"),
+        ScopeId::new("ip").expect("valid scope id"),
+        0,
+        std::time::Duration::from_secs(60),
+    )
+    .expect_err("a zero limit is rejected");
+    assert_eq!(
+        error.diagnostic_cause().code,
+        "runlimit.fixed_window_zero_limit",
+        "facade Runlimit PolicyError implements RedactedDiagnostic"
     );
 }

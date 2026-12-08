@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use batter_core::{DiagnosticCause, RedactedDiagnostic};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -49,23 +50,43 @@ impl std::error::Error for JobExecutionError {
     }
 }
 
+impl JobExecutionError {
+    const fn labels(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::LeaseLost => ("job.lease_owner_mismatch", "job lease ownership was lost"),
+            Self::DeadlineElapsed => ("job.timeout_exceeded", "job execution deadline elapsed"),
+            Self::PersistenceFailed => (
+                "job.progress_persist_failed",
+                "job progress commit was not acknowledged",
+            ),
+            Self::InvalidProgress(_) => ("job.invalid_progress", "job progress values are invalid"),
+            Self::InvalidCheckpoint(_) => (
+                "job.invalid_checkpoint",
+                "job checkpoint serialization failed",
+            ),
+        }
+    }
+}
+
+/// Emits the same codes as the [`JobFailure`] conversion with fixed summaries,
+/// omitting checkpoint JSON errors and progress counts.
+impl RedactedDiagnostic for JobExecutionError {
+    fn diagnostic_cause(&self) -> DiagnosticCause {
+        let (code, summary) = self.labels();
+        DiagnosticCause::new(code, summary)
+    }
+}
+
 impl From<JobExecutionError> for JobFailure {
     fn from(error: JobExecutionError) -> Self {
+        let (code, _) = error.labels();
+        let message = error.to_string();
         match error {
-            JobExecutionError::LeaseLost => {
-                Self::lease_expired("job.lease_owner_mismatch", error.to_string())
-            }
-            JobExecutionError::DeadlineElapsed => {
-                Self::timeout("job.timeout_exceeded", error.to_string())
-            }
-            JobExecutionError::PersistenceFailed => {
-                Self::retryable("job.progress_persist_failed", error.to_string())
-            }
-            JobExecutionError::InvalidProgress(_) => {
-                Self::terminal("job.invalid_progress", error.to_string())
-            }
-            JobExecutionError::InvalidCheckpoint(_) => {
-                Self::terminal("job.invalid_checkpoint", error.to_string())
+            JobExecutionError::LeaseLost => Self::lease_expired(code, message),
+            JobExecutionError::DeadlineElapsed => Self::timeout(code, message),
+            JobExecutionError::PersistenceFailed => Self::retryable(code, message),
+            JobExecutionError::InvalidProgress(_) | JobExecutionError::InvalidCheckpoint(_) => {
+                Self::terminal(code, message)
             }
         }
     }

@@ -42,15 +42,17 @@ def manifest_errors(packages, channel):
             related = target == "batter" or target.startswith(("batter-", "runlimit-", "runledger-"))
             if not related:
                 continue
-            if name in {"batter-core", "batter-at-rest", "batter-test-support"}:
+            if name in {"batter-core", "batter-test-support"}:
                 errors.append(f"{name} cannot depend on {target}")
             elif name == "batter-outbound-http":
                 if target != "batter-core" or not dep["optional"] or dep["kind"] is not None:
                     errors.append(f"{name}: only the optional batter-core operation bridge is allowed")
+            elif name == "batter-at-rest" and target != "batter-core":
+                errors.append(f"{name} may depend only on batter-core")
             elif target == "batter" and area in {"crates", "runledger", "runlimit"}:
                 errors.append(f"{name} cannot depend on the facade")
-            elif name.startswith("runlimit-") and target.startswith("batter-"):
-                errors.append(f"{name} cannot depend on {target}")
+            elif name.startswith("runlimit-") and target.startswith("batter-") and target != "batter-core":
+                errors.append(f"{name} may depend only on batter-core among Batter packages")
     return errors
 
 

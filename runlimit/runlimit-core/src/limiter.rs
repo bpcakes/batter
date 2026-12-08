@@ -6,8 +6,8 @@ use crate::{BatchDecision, Check, Decision, RateLimitPolicy};
 ///
 /// Implementations evaluate one check or an atomic batch using their own
 /// authoritative time source. The returned futures are [`Send`], so adapters
-/// can await them on a multithreaded executor without Runlimit depending on a
-/// particular async runtime.
+/// can await them on a multithreaded executor. The trait names no async
+/// runtime, but a backend may require one: `runlimit-postgres` requires Tokio.
 ///
 /// Single checks and batches have separate error types. A single check has
 /// no batch structure to validate, so its error type never carries a variant
