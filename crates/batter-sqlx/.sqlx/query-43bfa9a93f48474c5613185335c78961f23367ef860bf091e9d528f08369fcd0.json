@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT $1::bigint[] IS NOT DISTINCT FROM ARRAY[1::bigint, NULL] AND $2::bigint[] IS NULL AS \"matched!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "matched!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "43bfa9a93f48474c5613185335c78961f23367ef860bf091e9d528f08369fcd0"
+}

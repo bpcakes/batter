@@ -4,7 +4,10 @@ use super::{
     support::{Result, require},
 };
 use batter_core::operation::OperationOwner;
-use batter_sqlx::{PgDecisionError, PgDecisionQuery, PgDecisionRead, PgProfiledPool};
+use batter_sqlx::{
+    PgDecisionError, PgDecisionQuery, PgDecisionRead, PgProfiledPool, decision_query_execute,
+    decision_query_scalar,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
@@ -161,6 +164,161 @@ async fn decision_read_binds_builtin_oids_and_fails_closed_on_multiple_rows() ->
         require!(all == [10, 20], "fetch_all returns both rows in order")?;
         require!(database.pool().size() == 0, "retired after fetch_all")?;
         Ok(())
+    })
+    .await
+}
+
+async fn verify_checked_execute_and_cardinality(
+    database: &PgProfiledPool,
+    owner: &OperationOwner,
+    acquired: &[String],
+) -> Result {
+    let exec_sql = "SELECT pg_notify($1::text, $2::text)";
+    let read = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.exec")?;
+    let (exec_res, executed) = statements(read.execute(decision_query_execute!(
+        "SELECT pg_notify($1::text, $2::text)",
+        "decision_channel",
+        "ready",
+    )))
+    .await;
+    let _ = exec_res?;
+    require!(
+        matches!(executed.split_last(), Some((last, before))
+            if last == exec_sql && before == acquired),
+        "checked execute ran zero catalog lookup queries"
+    )?;
+    require!(database.pool().size() == 0, "retired after checked execute")?;
+
+    let multi_err = PgDecisionRead::within(
+        database,
+        owner.context(),
+        BUDGET,
+        "decision.checked.multi_one",
+    )?
+    .fetch_one(decision_query_scalar!(
+        r#"SELECT value AS "value!" FROM generate_series(1::bigint, 3) AS value ORDER BY value"#,
+    ))
+    .await;
+    require!(
+        matches!(multi_err, Err(PgDecisionError::MultipleRows)),
+        "checked fetch_one fails closed on >1 row"
+    )?;
+    require!(database.pool().size() == 0, "retired after MultipleRows")?;
+
+    let all = PgDecisionRead::within(
+        database,
+        owner.context(),
+        BUDGET,
+        "decision.checked.multi_all",
+    )?
+    .fetch_all(decision_query_scalar!(
+        r#"SELECT value AS "value!" FROM generate_series(1::bigint, 3) AS value ORDER BY value"#,
+    ))
+    .await?;
+    require!(all == [1, 2, 3], "checked fetch_all returns all rows")?;
+    require!(
+        database.pool().size() == 0,
+        "retired after checked fetch_all"
+    )?;
+
+    let do_res = PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.do")?
+        .execute(decision_query_execute!("DO $$ BEGIN NULL; END $$"))
+        .await?;
+    require!(do_res.rows_affected() == 0, "DO block reports zero rows")?;
+    require!(database.pool().size() == 0, "retired after checked DO")?;
+
+    // Legacy `json` routine lookup rejects bare jsonb OID 3802 (assignment-only cast),
+    // while explicit `$1::json` succeeds even when SQLx describes both parameters as `json`.
+    let bare_json =
+        PgDecisionRead::within(database, owner.context(), BUDGET, "decision.json_bare")?
+            .fetch_one(decision_query_scalar!(
+                r#"SELECT json_typeof($1) AS "kind!""#,
+                json!({"ok": true}),
+            ))
+            .await;
+    require!(
+        matches!(
+            &bare_json,
+            Err(PgDecisionError::Statement(failure))
+                if matches!(failure.native(), sqlx::Error::Database(db) if db.code().as_deref() == Some("42883"))
+        ),
+        "bare jsonb OID 3802 fails function lookup for legacy json parameter (42883)"
+    )?;
+    require!(database.pool().size() == 0, "retired after bare json error")?;
+
+    let cast_json =
+        PgDecisionRead::within(database, owner.context(), BUDGET, "decision.json_cast")?
+            .fetch_one(decision_query_scalar!(
+                r#"SELECT json_typeof($1::json) AS "kind!""#,
+                json!({"ok": true}),
+            ))
+            .await?;
+    require!(cast_json == "object", "explicit $1::json cast succeeds")?;
+    require!(database.pool().size() == 0, "retired after cast json")?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn decision_read_checked_macros_run_live_and_preserve_retirement_and_cardinality() -> Result {
+    decision_case(profiled_on, async |_, _, database| {
+        let owner = OperationOwner::new(Duration::from_secs(30))?;
+        let acquired = acquisition(database.pool()).await?;
+
+        let read =
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.scalar")?;
+        let (scalar, executed) = statements(read.fetch_one(decision_query_scalar!(
+            r#"SELECT $1::bigint AS "value!""#,
+            42,
+        )))
+        .await;
+        require!(scalar? == 42, "checked scalar returned exact value")?;
+        require!(
+            matches!(executed.split_last(), Some((last, before))
+                if last == r#"SELECT $1::bigint AS "value!""# && before == acquired.as_slice()),
+            "checked scalar ran zero catalog lookup queries"
+        )?;
+        require!(database.pool().size() == 0, "retired after checked scalar")?;
+
+        let from_file =
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.file")?
+                .fetch_one(decision_query_scalar!(
+                    file = "tests/decision_read/checked_scalar.sql",
+                    99_i64,
+                ))
+                .await?;
+        require!(from_file == 99, "checked file scalar returned exact value")?;
+        require!(database.pool().size() == 0, "retired after file scalar")?;
+
+        let nullable_null =
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.null")?
+                .fetch_optional(decision_query_scalar!(
+                    "SELECT $1::bigint AS value",
+                    None::<i64>,
+                ))
+                .await?;
+        require!(
+            nullable_null == Some(None),
+            "checked nullable scalar preserves SQL NULL as Some(None)"
+        )?;
+        let nullable_some =
+            PgDecisionRead::within(database, owner.context(), BUDGET, "decision.checked.some")?
+                .fetch_optional(decision_query_scalar!(
+                    "SELECT $1::bigint AS value",
+                    Some(7_i64),
+                ))
+                .await?;
+        require!(
+            nullable_some == Some(Some(7)),
+            "checked nullable scalar preserves non-NULL value as Some(Some(v))"
+        )?;
+        require!(
+            database.pool().size() == 0,
+            "retired after checked nullable scalar"
+        )?;
+
+        super::checked_types::check_inferred_binds(database, &owner).await?;
+        verify_checked_execute_and_cardinality(database, &owner, &acquired).await
     })
     .await
 }

@@ -26,6 +26,10 @@ pub enum Script {
     RowThenCommit(i64),
     RowThenDeferredError(i64),
     RowsThenDeferredError(i64, i64),
+    VoidRow,
+    NullRow,
+    NoRows,
+    CommandDone,
     Empty,
     TruncatedDescribe,
     StalePlanBind(StalePlan, StaleBindFailures),
@@ -70,6 +74,34 @@ pub struct Transcript {
     pub messages: Vec<Frontend>,
     pub parsed: Vec<(String, Vec<u32>)>,
     pub end: End,
+}
+
+pub(super) async fn baseline_acquisition() -> Vec<Frontend> {
+    let peer = Peer::start(Script::Row(1)).await;
+    let database = peer.database();
+    drop(database.pool().acquire().await.unwrap().detach());
+    let messages = peer.ended(0).await.messages;
+    database.pool().close().await;
+    messages
+}
+
+pub(super) fn assert_exact_decision_transcript(
+    messages: &[Frontend],
+    acquisition: &[Frontend],
+    sql: &str,
+    expected_bind: Vec<crate::frontend::Argument>,
+) {
+    let mut expected = acquisition.to_vec();
+    expected.extend([
+        Frontend::NamedParse(sql.into()),
+        Frontend::Describe,
+        Frontend::Sync,
+        Frontend::Bind(expected_bind),
+        Frontend::Execute,
+        Frontend::Close,
+        Frontend::Sync,
+    ]);
+    assert_eq!(messages, expected.as_slice());
 }
 
 type Transcripts = Arc<Mutex<Vec<Transcript>>>;
