@@ -260,8 +260,8 @@ where
         .and_then(|event| event.payload.get("error_code"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let attempt_retry_delay_ms = sqlx::query_scalar::<_, Option<i32>>(
-        "SELECT retry_delay_ms
+    let (attempt_outcome, attempt_retry_delay_ms): (Option<String>, Option<i32>) = sqlx::query_as(
+        "SELECT outcome::text, retry_delay_ms
          FROM job_attempts
          WHERE job_id = $1
            AND run_number = 1
@@ -270,7 +270,7 @@ where
     .bind(job_id)
     .fetch_one(&pool)
     .await
-    .expect("fetch attempt retry delay");
+    .expect("fetch attempt outcome and retry delay");
 
     let observation = RetryDelayOverrideObservation {
         status: persisted.status,
@@ -279,6 +279,7 @@ where
         retry_event_requested_retry_at,
         retry_event_count: retry_events.len(),
         failed_event_error_code,
+        attempt_outcome,
         attempt_retry_delay_ms,
         default_retry_delay_ms,
         db_now_before,

@@ -1,16 +1,17 @@
 use std::time::Duration;
 
 use runledger_core::jobs::{
-    JobFailureKind, JobRetryTiming, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
+    JobRetryTiming, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
     WorkflowStepEnqueueBuilder, WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::test_support::workflow_run_release_lock_key;
 use runledger_postgres::jobs::{
     CompleteExternalWorkflowStepInput, ExternalWorkflowStepTerminalOutcome, JobContinuationUpdate,
-    JobFailureUpdate, JobQueueRecord, WorkflowRunDbRecord, WorkflowStepDbRecord,
-    cancel_workflow_run_tx, claim_jobs_for_types, complete_external_workflow_step_tx,
-    complete_job_continuation_with_outcome, complete_job_failure, complete_job_success,
-    enqueue_workflow_run, get_job_by_id, list_workflow_steps,
+    JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind, JobQueueRecord, WorkflowRunDbRecord,
+    WorkflowStepDbRecord, cancel_workflow_run_tx, claim_jobs_for_types,
+    complete_external_workflow_step_tx, complete_job_continuation_with_outcome,
+    complete_job_failure, complete_job_success, enqueue_workflow_run, get_job_by_id,
+    list_workflow_steps,
 };
 use serde_json::json;
 use sqlx::types::Uuid;
@@ -1401,13 +1402,14 @@ async fn retryable_workflow_job_failure_returns_step_to_enqueued() {
         job.run_number,
         job.attempt,
         job.worker_id.as_deref().expect("claimed job has worker id"),
-        &JobFailureUpdate::new(
-            JobFailureKind::Retryable,
-            "test.retryable",
-            "retryable failure",
-            Some(1),
-        )
-        .with_retry_timing(JobRetryTiming::After(Duration::from_millis(1))),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Retryable(
+                JobFailureRetry::new(1, Some(JobRetryTiming::After(Duration::from_millis(1))))
+                    .expect("valid policy delay"),
+            ),
+            code: "test.retryable",
+            message: "retryable failure",
+        },
     )
     .await
     .expect("complete job with retryable failure");

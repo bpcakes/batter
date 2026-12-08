@@ -3,11 +3,11 @@ use super::schema;
 use super::support::{Fixture, Result, quote, require, require_denied, require_within_policy};
 use batter::runledger::RunledgerDatabase;
 use batter::runledger::grants::RunledgerOperation;
-use batter::runledger::native::core::jobs::{JobFailureKind, JobType, JobTypeName};
+use batter::runledger::native::core::jobs::{JobType, JobTypeName};
 use batter::runledger::native::postgres::jobs::{
     self, JobCompletionUpdate, JobContinuationUpdate, JobDefinitionUpsert, JobEnqueue,
-    JobFailureUpdate, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobQueueRecord,
-    JobRunningUpdate,
+    JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity,
+    JobOrdinaryProgressUpdate, JobQueueRecord, JobRunningUpdate,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -199,12 +199,7 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
                 claim.run_number,
                 claim.attempt,
                 "grants-worker",
-                &JobFailureUpdate::new(
-                    JobFailureKind::Retryable,
-                    "grants.failed",
-                    "retained failure",
-                    Some(1),
-                ),
+                &JobFailureUpdate { kind: JobFailureUpdateKind::Retryable(JobFailureRetry::new(1, None).expect("valid policy delay")), code: "grants.failed", message: "retained failure" },
             )
             .await?;
             require_status(&probe, &jobs_schema, failing_id, expected).await?;

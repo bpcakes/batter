@@ -118,42 +118,72 @@ pub struct JobSuccessCompletionOutcome {
     pub progress_total: Option<i64>,
 }
 
-/// Failure details supplied to the persistence lifecycle.
-///
-/// `policy_retry_delay_ms` supplies the ordinary retry policy. `retry_timing`
-/// is an optional handler lower bound. PostgreSQL commits the later schedule.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct JobFailureUpdate<'a> {
-    pub kind: JobFailureKind,
-    pub code: &'a str,
-    pub message: &'a str,
+/// Positive policy backoff and an optional handler-requested lower bound for the next attempt.
+#[derive(Clone, Copy, Debug)]
+pub struct JobFailureRetry {
+    policy_delay_ms: i32,
     pub retry_timing: Option<JobRetryTiming>,
-    pub policy_retry_delay_ms: Option<i32>,
 }
 
-impl<'a> JobFailureUpdate<'a> {
+impl JobFailureRetry {
+    /// Constructs retry input. Returns `job.invalid_retry_timing` for a nonpositive delay.
+    pub fn new(policy_delay_ms: i32, retry_timing: Option<JobRetryTiming>) -> crate::Result<Self> {
+        Self::checked_new(policy_delay_ms, retry_timing).ok_or_else(|| {
+            crate::jobs::errors::invalid_retry_timing_error(format!(
+                "policy retry delay must be greater than zero, got {policy_delay_ms}"
+            ))
+        })
+    }
+
+    /// Constructs retry input in const or runtime contexts. Returns `None` for a nonpositive delay.
     #[must_use]
-    pub const fn new(
-        kind: JobFailureKind,
-        code: &'a str,
-        message: &'a str,
-        policy_retry_delay_ms: Option<i32>,
-    ) -> Self {
-        Self {
-            kind,
-            code,
-            message,
-            retry_timing: None,
-            policy_retry_delay_ms,
+    pub const fn checked_new(
+        policy_delay_ms: i32,
+        retry_timing: Option<JobRetryTiming>,
+    ) -> Option<Self> {
+        if policy_delay_ms <= 0 {
+            return None;
         }
+        Some(Self {
+            policy_delay_ms,
+            retry_timing,
+        })
     }
 
     #[must_use]
-    pub const fn with_retry_timing(mut self, retry_timing: JobRetryTiming) -> Self {
-        self.retry_timing = Some(retry_timing);
-        self
+    pub const fn policy_delay_ms(self) -> i32 {
+        self.policy_delay_ms
     }
+}
+
+/// Retry-capable failures require a policy even when the database may find the attempt exhausted.
+#[derive(Clone, Copy, Debug)]
+pub enum JobFailureUpdateKind {
+    Retryable(JobFailureRetry),
+    Timeout(JobFailureRetry),
+    LeaseExpired(JobFailureRetry),
+    Terminal,
+    Panicked,
+}
+
+impl JobFailureUpdateKind {
+    pub(in crate::jobs) const fn classify(self) -> (JobFailureKind, Option<JobFailureRetry>) {
+        match self {
+            Self::Retryable(retry) => (JobFailureKind::Retryable, Some(retry)),
+            Self::Timeout(retry) => (JobFailureKind::Timeout, Some(retry)),
+            Self::LeaseExpired(retry) => (JobFailureKind::LeaseExpired, Some(retry)),
+            Self::Terminal => (JobFailureKind::Terminal, None),
+            Self::Panicked => (JobFailureKind::Panicked, None),
+        }
+    }
+}
+
+/// Failure details to persist for the leased attempt.
+#[derive(Clone, Debug)]
+pub struct JobFailureUpdate<'a> {
+    pub kind: JobFailureUpdateKind,
+    pub code: &'a str,
+    pub message: &'a str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

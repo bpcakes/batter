@@ -341,12 +341,13 @@ async fn strict_unstarted_claim_release_rejects_a_stale_attempt_identity() {
         stale_identity.run_number,
         stale_identity.attempt,
         stale_identity.worker_id,
-        &JobFailureUpdate::new(
-            JobFailureKind::Retryable,
-            "job.test.release_stale_attempt",
-            "create a newer lease attempt",
-            Some(1),
-        ),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Retryable(
+                JobFailureRetry::new(1, None).expect("valid policy delay"),
+            ),
+            code: "job.test.release_stale_attempt",
+            message: "create a newer lease attempt",
+        },
     )
     .await
     .expect("complete first attempt with a retry");

@@ -544,7 +544,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use runledger_core::jobs::{JobFailureKind, JobStatus, JobType};
+    use runledger_core::jobs::{JobStatus, JobType};
     use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
     use serde_json::json;
 
@@ -552,8 +552,9 @@ mod tests {
     use crate::jobs::transaction_isolation::ensure_read_committed_tx;
     use crate::jobs::{
         CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobDefinitionUpsert, JobEnqueue,
-        JobFailureUpdate, JobRequeueStatePolicy, JobScope, RequeueableJobStatus, claim_jobs,
-        complete_job_failure, enqueue_job, upsert_job_definition_tx,
+        JobFailureUpdate, JobFailureUpdateKind, JobRequeueStatePolicy, JobScope,
+        RequeueableJobStatus, claim_jobs, complete_job_failure, enqueue_job,
+        upsert_job_definition_tx,
     };
 
     #[tokio::test]
@@ -681,12 +682,11 @@ mod tests {
                                 run_number,
                                 attempt,
                                 &worker_id,
-                                &JobFailureUpdate::new(
-                                    JobFailureKind::Terminal,
-                                    "job.test.snapshot_race",
-                                    "terminal transition between recovery reads",
-                                    None,
-                                ),
+                                &JobFailureUpdate {
+                                    kind: JobFailureUpdateKind::Terminal,
+                                    code: "job.test.snapshot_race",
+                                    message: "terminal transition between recovery reads",
+                                },
                             )
                             .await?;
                         }

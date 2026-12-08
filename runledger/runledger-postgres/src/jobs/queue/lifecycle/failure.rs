@@ -8,8 +8,8 @@ use crate::{DbPool, DbTx, Error, Result};
 use super::super::super::errors::invalid_retry_timing_error;
 use super::super::super::row_decode::parse_job_type_name;
 use super::super::super::types::{
-    JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureUpdate,
-    JobLeaseIdentity,
+    JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureRetry,
+    JobFailureUpdate, JobLeaseIdentity,
 };
 #[cfg(test)]
 use super::super::failure_transition::RetryTimingSource;
@@ -28,14 +28,6 @@ struct FailureLookupRow {
     job_type: runledger_core::jobs::JobTypeName,
     organization_id: Option<Uuid>,
     completion_base_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Copy)]
-struct FailureOutcome<'a> {
-    details: FailureDetails<'a>,
-    retry_timing: Option<JobRetryTiming>,
-    policy_retry_delay_ms: Option<i32>,
-    dead_letter_reason: Option<JobDeadLetterReason>,
 }
 
 async fn load_failure_lookup_row(
@@ -94,27 +86,6 @@ async fn load_failure_lookup_row(
     .transpose()
 }
 
-fn failure_outcome<'a>(
-    attempt: i32,
-    max_attempts: i32,
-    failure: &'a JobFailureUpdate<'a>,
-) -> FailureOutcome<'a> {
-    let dead_letter_reason = if !failure.kind.is_retryable() {
-        Some(JobDeadLetterReason::FailureKindNonRetryable)
-    } else if attempt >= max_attempts {
-        Some(JobDeadLetterReason::AttemptsExhausted)
-    } else {
-        None
-    };
-
-    FailureOutcome {
-        details: FailureDetails::new(failure.kind.as_db_value(), failure.code, failure.message),
-        retry_timing: failure.retry_timing,
-        policy_retry_delay_ms: failure.policy_retry_delay_ms,
-        dead_letter_reason,
-    }
-}
-
 fn retry_delay_milliseconds(delay: std::time::Duration) -> Result<i32> {
     let rounded_milliseconds =
         delay.as_millis() + u128::from(!delay.subsec_nanos().is_multiple_of(1_000_000));
@@ -161,19 +132,9 @@ fn round_retry_at_to_postgres_precision(retry_at: DateTime<Utc>) -> Result<DateT
 
 fn resolve_retry_timing(
     completion_base_at: DateTime<Utc>,
-    policy_retry_delay_ms: Option<i32>,
-    handler_retry_timing: Option<JobRetryTiming>,
+    retry: JobFailureRetry,
 ) -> Result<ResolvedRetryTiming> {
-    let Some(policy_retry_delay_ms) = policy_retry_delay_ms else {
-        return Err(invalid_retry_timing_error(
-            "policy retry delay is required for a retryable failure".to_owned(),
-        ));
-    };
-    if policy_retry_delay_ms <= 0 {
-        return Err(invalid_retry_timing_error(format!(
-            "policy retry delay must be greater than zero, got {policy_retry_delay_ms}"
-        )));
-    }
+    let policy_retry_delay_ms = retry.policy_delay_ms();
     let policy_next_run_at = completion_base_at
         .checked_add_signed(chrono::Duration::milliseconds(i64::from(
             policy_retry_delay_ms,
@@ -184,7 +145,7 @@ fn resolve_retry_timing(
             ))
         })?;
 
-    let requested_retry_not_before = match handler_retry_timing {
+    let requested_retry_not_before = match retry.retry_timing {
         None => None,
         Some(JobRetryTiming::After(delay)) => {
             if delay.is_zero() {
@@ -296,10 +257,10 @@ pub async fn complete_job_failure_with_outcome_for_lease(
             .await;
     };
 
-    let outcome = failure_outcome(identity.attempt, lookup.max_attempts, failure);
+    let (kind, retry) = failure.kind.classify();
     let transition = HandlerFailureTransition::new(
         identity,
-        outcome.details,
+        FailureDetails::new(kind.as_db_value(), failure.code, failure.message),
         DeadLetterSnapshot::new(
             &lookup.job_type,
             lookup.organization_id,
@@ -308,25 +269,28 @@ pub async fn complete_job_failure_with_outcome_for_lease(
         ),
     );
 
-    let disposition = if let Some(reason) = outcome.dead_letter_reason {
-        transition.apply_terminal(&mut tx).await?;
-        JobFailureCompletionDisposition::DeadLettered { reason }
-    } else {
-        let retry_timing = resolve_retry_timing(
-            lookup.completion_base_at,
-            outcome.policy_retry_delay_ms,
-            outcome.retry_timing,
-        )?;
-        transition.apply_retry(&mut tx, retry_timing).await?;
-        match retry_timing.handler_hint_won_not_before() {
-            Some(requested_retry_at) => JobFailureCompletionDisposition::RetryScheduledAt {
-                requested_retry_at,
-                next_run_at: retry_timing.effective_next_run_at(),
-            },
-            None => JobFailureCompletionDisposition::RetryScheduled {
-                retry_delay_ms: retry_timing.policy_retry_delay_ms(),
-                next_run_at: retry_timing.effective_next_run_at(),
-            },
+    let disposition = match retry {
+        Some(retry) if identity.attempt < lookup.max_attempts => {
+            let retry_timing = resolve_retry_timing(lookup.completion_base_at, retry)?;
+            transition.apply_retry(&mut tx, retry_timing).await?;
+            match retry_timing.handler_hint_won_not_before() {
+                Some(requested_retry_at) => JobFailureCompletionDisposition::RetryScheduledAt {
+                    requested_retry_at,
+                    next_run_at: retry_timing.effective_next_run_at(),
+                },
+                None => JobFailureCompletionDisposition::RetryScheduled {
+                    retry_delay_ms: retry_timing.policy_retry_delay_ms(),
+                    next_run_at: retry_timing.effective_next_run_at(),
+                },
+            }
+        }
+        remaining => {
+            let reason = match remaining {
+                Some(_) => JobDeadLetterReason::AttemptsExhausted,
+                None => JobDeadLetterReason::FailureKindNonRetryable,
+            };
+            transition.apply_terminal(&mut tx).await?;
+            JobFailureCompletionDisposition::DeadLettered { reason }
         }
     };
 
@@ -341,7 +305,7 @@ pub async fn complete_job_failure_with_outcome_for_lease(
         run_number: identity.run_number,
         attempt: identity.attempt,
         max_attempts: lookup.max_attempts,
-        failure_kind: failure.kind,
+        failure_kind: kind,
         failure_code: failure.code.to_owned(),
         failure_message: failure.message.to_owned(),
         checkpoint: lookup.checkpoint_snapshot,
@@ -375,27 +339,33 @@ mod tests {
     }
 
     #[test]
-    fn failure_outcome_uses_core_retry_eligibility() {
-        for (kind, expected_dead_letter_reason) in [
-            (JobFailureKind::Retryable, None),
-            (
-                JobFailureKind::Terminal,
-                Some(JobDeadLetterReason::FailureKindNonRetryable),
-            ),
-            (JobFailureKind::Timeout, None),
-            (JobFailureKind::LeaseExpired, None),
-            (
-                JobFailureKind::Panicked,
-                Some(JobDeadLetterReason::FailureKindNonRetryable),
-            ),
+    fn failure_inputs_preserve_kind_and_core_retry_eligibility() {
+        use crate::jobs::JobFailureUpdateKind as Input;
+        let retry = retry(1, None);
+        for (input, expected) in [
+            (Input::Retryable(retry), JobFailureKind::Retryable),
+            (Input::Timeout(retry), JobFailureKind::Timeout),
+            (Input::LeaseExpired(retry), JobFailureKind::LeaseExpired),
+            (Input::Terminal, JobFailureKind::Terminal),
+            (Input::Panicked, JobFailureKind::Panicked),
         ] {
-            let failure = JobFailureUpdate::new(kind, "job.test", "test failure", Some(1));
+            let (kind, policy) = input.classify();
+            assert_eq!(kind, expected);
+            assert_eq!(policy.is_some(), expected.is_retryable());
+        }
+    }
 
-            assert_eq!(
-                failure_outcome(1, 2, &failure).dead_letter_reason,
-                expected_dead_letter_reason,
-                "unexpected policy for {kind:?}"
-            );
+    fn retry(ms: i32, hint: Option<JobRetryTiming>) -> JobFailureRetry {
+        JobFailureRetry::new(ms, hint).expect("valid policy delay")
+    }
+
+    #[test]
+    fn policy_delay_is_validated_at_construction() {
+        for delay in [i32::MIN, -1, 0] {
+            assert_invalid_retry_timing(JobFailureRetry::new(delay, None));
+        }
+        for delay in [1, i32::MAX] {
+            assert_eq!(retry(delay, None).policy_delay_ms(), delay);
         }
     }
 
@@ -432,10 +402,12 @@ mod tests {
         let completion_base_at = completion_base_at();
         let resolved = resolve_retry_timing(
             completion_base_at,
-            Some(1),
-            Some(JobRetryTiming::After(
-                Duration::from_millis(1) + Duration::from_nanos(1),
-            )),
+            retry(
+                1,
+                Some(JobRetryTiming::After(
+                    Duration::from_millis(1) + Duration::from_nanos(1),
+                )),
+            ),
         )
         .expect("relative retry timing should resolve");
 
@@ -461,8 +433,7 @@ mod tests {
         let requested_retry_at = completion_base_at + ChronoDuration::microseconds(2_123_456);
         let resolved = resolve_retry_timing(
             completion_base_at,
-            Some(1_000),
-            Some(JobRetryTiming::At(requested_retry_at)),
+            retry(1_000, Some(JobRetryTiming::At(requested_retry_at))),
         )
         .expect("absolute retry timing should resolve");
 
@@ -485,8 +456,7 @@ mod tests {
         let expected_retry_at = completion_base_at + ChronoDuration::nanoseconds(2_123_457_000);
         let resolved = resolve_retry_timing(
             completion_base_at,
-            Some(1_000),
-            Some(JobRetryTiming::At(requested_retry_at)),
+            retry(1_000, Some(JobRetryTiming::At(requested_retry_at))),
         )
         .expect("sub-microsecond absolute retry timing should resolve");
 
@@ -511,8 +481,7 @@ mod tests {
         ] {
             let resolved = resolve_retry_timing(
                 completion_base_at,
-                Some(1_000),
-                Some(JobRetryTiming::At(requested_retry_at)),
+                retry(1_000, Some(JobRetryTiming::At(requested_retry_at))),
             )
             .expect("past or equal absolute retry timing should resolve");
 
@@ -535,7 +504,7 @@ mod tests {
     #[test]
     fn policy_backoff_applies_without_a_handler_hint() {
         let completion_base_at = completion_base_at();
-        let resolved = resolve_retry_timing(completion_base_at, Some(2_500), None)
+        let resolved = resolve_retry_timing(completion_base_at, retry(2_500, None))
             .expect("policy-only retry should resolve");
 
         assert!(matches!(resolved, ResolvedRetryTiming::PolicyOnly { .. }));
@@ -552,8 +521,7 @@ mod tests {
         let completion_base_at = completion_base_at();
         let resolved = resolve_retry_timing(
             completion_base_at,
-            Some(2_500),
-            Some(JobRetryTiming::After(Duration::ZERO)),
+            retry(2_500, Some(JobRetryTiming::After(Duration::ZERO))),
         )
         .expect("zero lower bound should fall back to policy");
 
@@ -570,8 +538,7 @@ mod tests {
     fn retry_resolution_rejects_timestamp_overflow() {
         assert_invalid_retry_timing(resolve_retry_timing(
             DateTime::<Utc>::MAX_UTC,
-            Some(1),
-            Some(JobRetryTiming::After(Duration::from_millis(1))),
+            retry(1, Some(JobRetryTiming::After(Duration::from_millis(1)))),
         ));
     }
 
@@ -591,8 +558,7 @@ mod tests {
         let completion_base_at = completion_base_at();
         let resolved = resolve_retry_timing(
             completion_base_at,
-            Some(1_000),
-            Some(JobRetryTiming::At(DateTime::<Utc>::MIN_UTC)),
+            retry(1_000, Some(JobRetryTiming::At(DateTime::<Utc>::MIN_UTC))),
         )
         .expect("irrelevant past lower bound should fall back to policy");
 

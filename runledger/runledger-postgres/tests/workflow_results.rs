@@ -1,14 +1,14 @@
 use std::time::Duration;
 
 use runledger_core::jobs::{
-    JobFailureKind, JobType, StepKey, WorkflowRunEnqueueBuilder, WorkflowRunStatus,
-    WorkflowStepEnqueueBuilder, WorkflowStepStatus, WorkflowType,
+    JobType, StepKey, WorkflowRunEnqueueBuilder, WorkflowRunStatus, WorkflowStepEnqueueBuilder,
+    WorkflowStepStatus, WorkflowType,
 };
 use runledger_postgres::jobs::{
     CompleteExternalWorkflowStepInput, DEFAULT_WORKFLOW_RUN_WAIT_TIMEOUT,
     ExternalWorkflowStepTerminalOutcome, JobCompletionUpdate, JobDefinitionUpsert,
-    JobFailureUpdate, WorkflowRunHandleError, WorkflowRunHandleScope, WorkflowRunReadScope,
-    WorkflowRunWaitOptions, cancel_workflow_run_tx, claim_jobs_for_types,
+    JobFailureUpdate, JobFailureUpdateKind, WorkflowRunHandleError, WorkflowRunHandleScope,
+    WorkflowRunReadScope, WorkflowRunWaitOptions, cancel_workflow_run_tx, claim_jobs_for_types,
     complete_external_workflow_step, complete_job_failure, complete_job_success,
     enqueue_workflow_run_handle, list_workflow_steps, retrieve_workflow_run_handle,
     upsert_job_definition_tx, workflow_run_handle,
@@ -745,12 +745,11 @@ async fn workflow_handle_reports_unsuccessful_terminal_run() {
         job.run_number,
         job.attempt,
         &worker_id,
-        &JobFailureUpdate::new(
-            JobFailureKind::Terminal,
-            "job.test.terminal_failure",
-            "result step failed terminally",
-            None,
-        ),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Terminal,
+            code: "job.test.terminal_failure",
+            message: "result step failed terminally",
+        },
     )
     .await
     .expect("fail result job terminally");

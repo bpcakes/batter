@@ -6,10 +6,10 @@ use runledger_core::jobs::{
     JobDeadLetterReason, JobEventType, JobFailureKind, JobRetryTiming, JobStatus, JobType,
 };
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobFailureCompletionDisposition, JobFailureUpdate,
-    JobQueueRecord, claim_jobs, complete_job_failure, complete_job_failure_with_outcome,
-    enqueue_job, get_job_by_id, list_job_events, reap_expired_leases,
-    reap_expired_leases_with_terminal_records, upsert_job_definition_tx,
+    JobDefinitionUpsert, JobEnqueue, JobFailureCompletionDisposition, JobFailureRetry,
+    JobFailureUpdate, JobFailureUpdateKind, JobQueueRecord, claim_jobs, complete_job_failure,
+    complete_job_failure_with_outcome, enqueue_job, get_job_by_id, list_job_events,
+    reap_expired_leases, reap_expired_leases_with_terminal_records, upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory, QueryErrorKind};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -17,6 +17,12 @@ use serde_json::{Value, json};
 use sqlx::{Row, types::Uuid};
 
 const JOB_TYPE: &str = "jobs.test.retry_delay_validation";
+
+const fn retryable(hint: Option<JobRetryTiming>) -> JobFailureUpdateKind {
+    JobFailureUpdateKind::Retryable(
+        JobFailureRetry::checked_new(1_000, hint).expect("valid policy delay"),
+    )
+}
 
 async fn register_job_definition(pool: &DbPool) {
     let mut tx = pool.begin().await.expect("begin setup tx");
@@ -279,49 +285,33 @@ async fn retryable_failure_rejects_invalid_retry_timing_without_mutating_lease()
     .await;
 
     let too_large_delay = Duration::from_millis(i32::MAX as u64 + 1);
-    for (retry_timing, policy_retry_delay_ms) in [
-        (None, None),
-        (None, Some(0)),
-        (Some(JobRetryTiming::After(too_large_delay)), Some(1_000)),
-    ] {
-        assert_invalid_retry_timing_error(
-            complete_job_failure(
-                &pool,
-                job.id,
-                job.run_number,
-                job.attempt,
-                &worker_id,
-                &match retry_timing {
-                    Some(retry_timing) => JobFailureUpdate::new(
-                        JobFailureKind::Retryable,
-                        "job.test.retry_timing_invalid",
-                        "retryable failure timing should be rejected",
-                        policy_retry_delay_ms,
-                    )
-                    .with_retry_timing(retry_timing),
-                    None => JobFailureUpdate::new(
-                        JobFailureKind::Retryable,
-                        "job.test.retry_timing_invalid",
-                        "retryable failure timing should be rejected",
-                        policy_retry_delay_ms,
-                    ),
-                },
-            )
-            .await
-            .expect_err("invalid retry timing should be rejected"),
-        );
-        assert_job_unchanged(&pool, job_id, &before).await;
-        assert_eq!(
-            load_attempt_mutation_snapshot(&pool, job.id, job.run_number, job.attempt).await,
-            attempt_before
-        );
-        assert_event_types(
+    assert_invalid_retry_timing_error(
+        complete_job_failure(
             &pool,
-            job_id,
-            &[JobEventType::Enqueued, JobEventType::Leased],
+            job.id,
+            job.run_number,
+            job.attempt,
+            &worker_id,
+            &JobFailureUpdate {
+                kind: retryable(Some(JobRetryTiming::After(too_large_delay))),
+                code: "job.test.retry_timing_invalid",
+                message: "retryable failure timing should be rejected",
+            },
         )
-        .await;
-    }
+        .await
+        .expect_err("invalid retry timing should be rejected"),
+    );
+    assert_job_unchanged(&pool, job_id, &before).await;
+    assert_eq!(
+        load_attempt_mutation_snapshot(&pool, job.id, job.run_number, job.attempt).await,
+        attempt_before
+    );
+    assert_event_types(
+        &pool,
+        job_id,
+        &[JobEventType::Enqueued, JobEventType::Leased],
+    )
+    .await;
 
     complete_job_failure(
         &pool,
@@ -329,12 +319,11 @@ async fn retryable_failure_rejects_invalid_retry_timing_without_mutating_lease()
         job.run_number,
         job.attempt,
         &worker_id,
-        &JobFailureUpdate::new(
-            JobFailureKind::Terminal,
-            "job.test.terminal_without_retry_delay",
-            "terminal failure does not need retry delay",
-            None,
-        ),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Terminal,
+            code: "job.test.terminal_without_retry_delay",
+            message: "terminal failure does not need retry delay",
+        },
     )
     .await
     .expect("terminal failure should allow absent retry delay");
@@ -357,28 +346,31 @@ async fn retryable_failure_rejects_invalid_retry_timing_without_mutating_lease()
 }
 
 #[tokio::test]
-async fn terminal_panicked_and_exhausted_failures_ignore_invalid_retry_timing() {
+async fn terminal_panicked_and_exhausted_failures_dead_letter_without_retry_timing() {
     let (pool, database) = setup_ephemeral_pool("postgres_retry_timing_ignored", 4).await;
     record_postgres_18_server_version(&pool).await;
     register_job_definition(&pool).await;
 
     let cases = [
         (
-            "terminal_invalid_timing",
+            "terminal",
+            JobFailureUpdateKind::Terminal,
             JobFailureKind::Terminal,
             3,
             "job.test.terminal_original",
             JobDeadLetterReason::FailureKindNonRetryable,
         ),
         (
-            "panicked_invalid_timing",
+            "panicked",
+            JobFailureUpdateKind::Panicked,
             JobFailureKind::Panicked,
             3,
             "job.test.panicked_original",
             JobDeadLetterReason::FailureKindNonRetryable,
         ),
         (
-            "exhausted_invalid_timing",
+            "exhausted_invalid_hint",
+            retryable(Some(JobRetryTiming::After(Duration::MAX))),
             JobFailureKind::Retryable,
             1,
             "job.test.retryable_original",
@@ -386,7 +378,7 @@ async fn terminal_panicked_and_exhausted_failures_ignore_invalid_retry_timing() 
         ),
     ];
 
-    for (case_name, kind, max_attempts, failure_code, expected_reason) in cases {
+    for (case_name, input, kind, max_attempts, failure_code, expected_reason) in cases {
         let job_id = enqueue_test_job_with_max_attempts(&pool, case_name, Some(max_attempts)).await;
         let worker_id = format!("worker-{case_name}");
         let job = claim_one_job(&pool, &worker_id).await;
@@ -398,13 +390,11 @@ async fn terminal_panicked_and_exhausted_failures_ignore_invalid_retry_timing() 
             job.run_number,
             job.attempt,
             &worker_id,
-            &JobFailureUpdate::new(
-                kind,
-                failure_code,
-                "original failure should survive ignored invalid timing",
-                None,
-            )
-            .with_retry_timing(JobRetryTiming::After(Duration::ZERO)),
+            &JobFailureUpdate {
+                kind: input,
+                code: failure_code,
+                message: "original failure",
+            },
         )
         .await
         .expect("terminal or exhausted failure should bypass retry timing validation");
@@ -431,11 +421,11 @@ async fn terminal_panicked_and_exhausted_failures_ignore_invalid_retry_timing() 
         assert!(attempt.finished_at.is_some());
         assert_eq!(attempt.outcome.as_deref(), Some(kind.as_db_value()));
         assert_eq!(attempt.error_code.as_deref(), Some(failure_code));
-        assert_eq!(
-            attempt.error_message.as_deref(),
-            Some("original failure should survive ignored invalid timing")
-        );
+        assert_eq!(attempt.error_message.as_deref(), Some("original failure"));
         assert_eq!(attempt.retry_delay_ms, None);
+        assert_eq!(attempt.requested_retry_not_before, None);
+        assert_eq!(attempt.effective_next_run_at, None);
+        assert_eq!(attempt.retry_timing_source, None);
 
         assert_event_types(
             &pool,
@@ -455,6 +445,11 @@ async fn terminal_panicked_and_exhausted_failures_ignore_invalid_retry_timing() 
 
 #[tokio::test]
 async fn shorter_handler_retry_hint_is_audited_while_policy_backoff_wins() {
+    const FAILURE: JobFailureUpdate<'static> = JobFailureUpdate {
+        kind: retryable(Some(JobRetryTiming::After(Duration::from_nanos(1)))),
+        code: "job.test.relative_retry_timing",
+        message: "retry after a positive sub-millisecond delay",
+    };
     let (pool, database) = setup_ephemeral_pool("postgres_retry_timing_relative", 4).await;
     record_postgres_18_server_version(&pool).await;
     register_job_definition(&pool).await;
@@ -468,13 +463,7 @@ async fn shorter_handler_retry_hint_is_audited_while_policy_backoff_wins() {
         job.run_number,
         job.attempt,
         &worker_id,
-        &JobFailureUpdate::new(
-            JobFailureKind::Retryable,
-            "job.test.relative_retry_timing",
-            "retry after a positive sub-millisecond delay",
-            Some(1_000),
-        )
-        .with_retry_timing(JobRetryTiming::After(Duration::from_nanos(1))),
+        &FAILURE,
     )
     .await
     .expect("persist relative retry timing");
@@ -558,12 +547,11 @@ async fn policy_only_retry_persists_coherent_attempt_and_event() {
         job.run_number,
         job.attempt,
         &worker_id,
-        &JobFailureUpdate::new(
-            JobFailureKind::Retryable,
-            "job.test.policy_only_retry_timing",
-            "retry with policy backoff only",
-            Some(1_000),
-        ),
+        &JobFailureUpdate {
+            kind: retryable(None),
+            code: "job.test.policy_only_retry_timing",
+            message: "retry with policy backoff only",
+        },
     )
     .await
     .expect("persist policy-only retry timing");
@@ -642,13 +630,11 @@ async fn absolute_retry_timing_preserves_provider_reset_time_without_a_delay_lim
         job.run_number,
         job.attempt,
         &worker_id,
-        &JobFailureUpdate::new(
-            JobFailureKind::Retryable,
-            "provider.rate_limited",
-            "retry at provider reset",
-            Some(1_000),
-        )
-        .with_retry_timing(JobRetryTiming::At(requested_retry_at)),
+        &JobFailureUpdate {
+            kind: retryable(Some(JobRetryTiming::At(requested_retry_at))),
+            code: "provider.rate_limited",
+            message: "retry at provider reset",
+        },
     )
     .await
     .expect("persist absolute retry timing");
@@ -742,13 +728,11 @@ async fn past_handler_not_before_cannot_shorten_policy_backoff() {
         job.run_number,
         job.attempt,
         &worker_id,
-        &JobFailureUpdate::new(
-            JobFailureKind::Retryable,
-            "provider.reset_already_passed",
-            "provider reset has already passed",
-            Some(1_000),
-        )
-        .with_retry_timing(JobRetryTiming::At(requested_retry_at)),
+        &JobFailureUpdate {
+            kind: retryable(Some(JobRetryTiming::At(requested_retry_at))),
+            code: "provider.reset_already_passed",
+            message: "retry at provider reset",
+        },
     )
     .await
     .expect("persist past absolute retry timing");
