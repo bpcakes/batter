@@ -37,7 +37,6 @@ async fn unsampled_interruptions_share_the_rings_and_are_never_stop_time_evidenc
     let mut history = CallbackHistory::default();
     let abort = aborted_observer().await;
 
-    // Alternate timed and untimed entries so both kinds also face eviction.
     let limit = MAX_RECENT_PRIOR_RECORDS;
     for pair in 0..limit {
         for at in [Some(Instant::now()), None] {
@@ -72,7 +71,6 @@ async fn unsampled_interruptions_share_the_rings_and_are_never_stop_time_evidenc
         assert!(matches!(settlement, RuntimeSettlement::Unsettled(_)));
     }
 
-    // After delivery, an enclosing stop can promote timestamped entries only.
     stop.request_enclosing_since(Instant::now());
     let classified = waiting.classify_assuming_owned_callbacks();
     assert!(matches!(classified, RuntimeSettlement::Unsettled(_)));

@@ -244,12 +244,9 @@ impl RuntimeShutdownSettlement {
     }
 }
 
-/// Bounded native settlement evidence, explicitly partial when interrupted.
-/// This is an internal report, not
-/// a wire payload. Retains every loop outcome and descendant failure observed in
-/// settlement; ordinary business outcomes remain durable job records.
-/// Before classification, interruption diagnostics describe the registry snapshot.
-/// The classified report includes earlier enclosing clocks received by classification.
+/// Bounded internal settlement evidence retaining observed loop and descendant
+/// failures; before classification it reflects the registry snapshot, and
+/// classification reconciles any earlier enclosing stop clock received since.
 #[must_use = "inspect native settlement before releasing its dependencies"]
 pub struct RuntimeShutdownReport {
     cause: RuntimeShutdownCause,
@@ -401,11 +398,9 @@ impl RuntimeShutdownReport {
         self.observations.signal_panic.as_ref()
     }
 
-    /// Consume this report into the single authoritative shutdown outcome.
-    /// Classification reconciles the captured interruption history against the
-    /// enclosing stop clock at this call, including updates since report delivery.
-    /// Historical callback interruptions remain `Unsettled`, even if every
-    /// tracked task subsequently joins: untracked children cannot be accounted for.
+    /// Consume this report into its authoritative shutdown outcome, reconciling
+    /// captured interruption history against the latest enclosing stop clock.
+    /// Historical callback interruptions remain `Unsettled` because detached work is unproved.
     ///
     /// ```compile_fail
     /// use runledger_runtime::RuntimeShutdownReport;

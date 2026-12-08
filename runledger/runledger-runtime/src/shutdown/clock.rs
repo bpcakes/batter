@@ -3,7 +3,6 @@ use tokio::{
     time::Instant,
 };
 
-/// The supervisor's timer and a lower bound in its domain, captured together.
 #[derive(Clone)]
 pub(crate) struct CapturedClock {
     pub(crate) runtime: Handle,

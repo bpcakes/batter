@@ -1,5 +1,3 @@
-//! Loop-local task admission and join harvesting backed by [`TaskRegistry`].
-
 use super::{SharedJoin, TaskRegistry};
 use futures_util::{StreamExt, stream::FuturesUnordered, task::noop_waker_ref};
 use std::{
@@ -27,7 +25,6 @@ impl<T: Clone> Future for TaskWait<T> {
     }
 }
 
-/// Native loop-local admission and waiting, with joins independently retained above it.
 pub(crate) struct TaskSet<T: Clone + Send + Sync + 'static> {
     registry: TaskRegistry,
     name: &'static str,

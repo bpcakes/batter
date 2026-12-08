@@ -5,15 +5,9 @@
 //! registration and driver startup. Native local-loop acknowledgement controls component readiness;
 //! dependency health and explicit application approval remain separate. No durable
 //! startup control job, termination gate or application report channel is required.
-//! After startup transfers the running owner, await
-//! [`batter_core::lifecycle::RunningSupervisor::wait_checked`] (or
-//! [`batter_core::lifecycle::RunningSupervisor::wait_outcome`] to distinguish a
-//! clean stop after earlier callback interruptions from a failed stop) for the
-//! complete managed settlement and process cleanup classification. A native
-//! settlement cannot by itself prove remote effects or arbitrary detached work
-//! stopped; applications whose callbacks own all their work may opt into
-//! [`low_level::register_in_assuming_owned_callbacks`] at the root so dependency
-//! cleanup still runs after earlier callback interruptions.
+//! Await [`batter_core::lifecycle::RunningSupervisor::wait_checked`] or `wait_outcome`
+//! for settlement and cleanup classification; opt into
+//! [`low_level::register_in_assuming_owned_callbacks`] only when callbacks detach no work.
 //!
 //! [`PhasedJob`] owns handler work/finalization with borrowed execution services.
 //! Its required failure classifier receives complete phase evidence.
@@ -195,40 +189,13 @@ pub mod native {
     pub use runledger_test_support as test_support;
 }
 
-/// Original native shutdown evidence from a single Runledger worker.
+/// Original native shutdown evidence from one Runledger worker (`downcast_ref::<NativeReport>()`).
+/// Unreconciled per-component diagnostics only; read process cleanup authority from
+/// [`batter_core::lifecycle::ShutdownOutcome`] and [`batter_core::lifecycle::ShutdownReport::cleanup`].
 ///
-/// The process report retains this concrete type under
-/// `managed[*].outcome.settlement`; use `downcast_ref::<NativeReport>()` for
-/// explicit diagnostic inspection of native loop and callback evidence. Default
-/// formatting uses native redacted diagnostics.
-///
-/// This value is an **unreconciled per-component diagnostic snapshot**, never
-/// process-level cleanup authority: a peer managed component can reveal an
-/// earlier process stop clock after this worker settled, causing
-/// [`batter_core::lifecycle::SettlementEvidence::disposition`] to downgrade to
-/// [`ManagedDisposition::Unsettled`] while the downcast `NativeReport` keeps
-/// its original [`RuntimeSettlement`]. Always read process-wide cleanup
-/// authority from [`batter_core::lifecycle::ShutdownOutcome`] (and inspect
-/// [`batter_core::lifecycle::ShutdownReport::cleanup`] for which finalizers
-/// actually ran or were skipped), not from this type or from any single
-/// component's evidence. Use
-/// [`batter_core::lifecycle::SettlementEvidence::disposition`] only to explain
-/// this single managed component's reconciled contribution to the process
-/// decision: a sibling direct or managed component can still cause the
-/// supervisor to skip process cleanup even when this worker is
-/// [`ManagedDisposition::Clean`].
-///
-/// Migration: `NativeReport::is_success`, `NativeReport::allows_dependency_cleanup`,
-/// `NativeReport::disposition`, and `impl ManagedSettlement for NativeReport`
-/// were removed so callers cannot act on unreconciled native snapshots; match
-/// [`batter_core::lifecycle::ShutdownOutcome`] (and inspect
-/// [`batter_core::lifecycle::ShutdownReport::cleanup`]) for process-wide
-/// cleanup decisions, read
-/// [`batter_core::lifecycle::SettlementEvidence::disposition`] only to explain
-/// this worker's reconciled input, and downcast `NativeReport` only for
-/// diagnostics via [`Self::native`] or [`Self::settlement`].
-///
-/// The classification is owned and cannot be forged or relabeled by consumers:
+/// Migration: `is_success`, `allows_dependency_cleanup`, `disposition`, and
+/// `impl ManagedSettlement for NativeReport` were removed; use `ShutdownOutcome`
+/// or [`batter_core::lifecycle::SettlementEvidence::disposition`].
 ///
 /// ```compile_fail,E0451
 /// # fn forge(settlement: runledger_runtime::RuntimeSettlement) {
@@ -263,9 +230,7 @@ impl NativeReport {
     }
 }
 
-/// Private settlement carrier so [`NativeReport`] never implements
-/// [`ManagedSettlement`] publicly and cannot expose an unreconciled
-/// disposition even when that trait is imported.
+// Private carrier keeps ManagedSettlement off public NativeReport.
 struct ClassifiedNativeReport(NativeReport);
 
 impl ManagedSettlement for ClassifiedNativeReport {

@@ -71,7 +71,6 @@ async fn classification_uses_the_enclosing_clock_even_after_report_delivery() {
         low_level::request_shutdown_since(&parent, later);
         let driver = supervisor.shutdown_report(test_budget());
         wait_for_queued_report(&driver).await;
-        // Exercise both the queued report and the report already held by its consumer.
         if assuming_owned {
             low_level::request_shutdown_since(&parent, enclosing);
         }
@@ -80,7 +79,6 @@ async fn classification_uses_the_enclosing_clock_even_after_report_delivery() {
             low_level::request_shutdown_since(&parent, enclosing);
         }
         drop(parent);
-        // Classification only revisits the inventory captured at the native boundary.
         registry.record_callback(RuntimeCallbackFailure::TimedOut {
             callback: "after_snapshot",
         });
@@ -174,7 +172,7 @@ fn cross_runtime_terminal_harvest_uses_the_captured_clock_for_aborts() {
     let driver = {
         let _entered = caller.enter();
         assert!(Instant::now() < cutoff);
-        supervisor.shutdown_report(test_budget()) // harvests the second join on the caller
+        supervisor.shutdown_report(test_budget())
     };
     let settlement = owner.block_on(async {
         low_level::request_shutdown_since(&parent, cutoff);

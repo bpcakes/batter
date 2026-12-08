@@ -56,7 +56,6 @@ fn a_prelaunch_stop_wakes_registered_deadline_observers_for_either_clock_offset(
                 tokio::time::advance(owner_advance).await;
             }
             let expected = Instant::now() - Duration::from_secs(2);
-            // The prelaunch observation belongs to `preparing`'s clock, not `owner`'s.
             assert_eq!(old_deadline.instant_on_current_clock(), None);
             assert_eq!(old_deadline.remaining(), Some(Duration::from_secs(1)));
 
@@ -86,8 +85,6 @@ fn a_prelaunch_stop_wakes_registered_deadline_observers_for_either_clock_offset(
             assert_eq!(rebound.remaining(), Some(Duration::from_secs(1)));
             assert_eq!(state.stop_started(), Some(expected));
 
-            // Subsequent waits on the rebound observation stay pending across
-            // same-clock start_driver() until the clock genuinely tightens.
             {
                 wakes.reset();
                 let mut next = std::pin::pin!(rebound.changed());
@@ -115,8 +112,6 @@ fn a_prelaunch_stop_wakes_registered_deadline_observers_for_either_clock_offset(
             }
             rebound
         });
-        // On `preparing`, the rebound observation refuses to expose `owner`'s raw
-        // instant while still reporting owner-clock remaining duration accurately.
         preparing.block_on(async {
             assert_eq!(rebound.instant_on_current_clock(), None);
             assert_eq!(rebound.remaining(), Some(Duration::ZERO));
@@ -138,7 +133,6 @@ fn waiting_after_a_clock_rebind_resolves_immediately_without_comparing_clocks() 
     owner.block_on(async {
         tokio::time::advance(Duration::from_secs(90)).await;
         let expected = Instant::now() - Duration::from_secs(2);
-        // Rebind occurs between reading the prelaunch deadline and awaiting changes.
         state.bind_driver_timer();
         let mut changed = std::pin::pin!(old_deadline.changed());
         let Poll::Ready(rebound) = changed
@@ -343,8 +337,6 @@ fn superseded_prelaunch_deadline_rejects_projections_after_owner_clock_advances(
     let rebound = owner.block_on(async {
         tokio::time::advance(Duration::from_secs(90)).await;
         state.bind_driver_timer();
-        // Advance the owning runtime past the entire abort allowance while
-        // `preparing` stays frozen at its prelaunch instant.
         tokio::time::advance(TEST_ALLOWANCE + Duration::from_secs(10)).await;
         let rebound = state.abort_deadline().unwrap();
         assert!(rebound.was_rebound());
@@ -357,8 +349,6 @@ fn superseded_prelaunch_deadline_rejects_projections_after_owner_clock_advances(
         assert_eq!(old_deadline.instant_on_current_clock(), None);
         rebound
     });
-    // Back on the frozen `preparing` runtime, the old witness must reject both
-    // projections instead of reporting positive remaining time or a stale instant.
     preparing.block_on(async {
         assert_eq!(
             old_deadline.remaining(),
@@ -370,8 +360,6 @@ fn superseded_prelaunch_deadline_rejects_projections_after_owner_clock_advances(
             None,
             "superseded prelaunch observation must not expose stale instant on preparing clock"
         );
-        // Refreshing via `changed()` yields the rebound observation, whose
-        // `remaining()` reflects the expired owner clock.
         let mut waiter = std::pin::pin!(old_deadline.changed());
         let Poll::Ready(refreshed) = waiter
             .as_mut()

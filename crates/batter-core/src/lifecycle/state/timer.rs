@@ -3,8 +3,7 @@ use tokio::{
     time::Instant,
 };
 
-/// A lower bound can shorten an allowance or establish expiry. Only a current
-/// sample can prove that a deadline is still in the future.
+// Only Current proves a deadline is still in the future; LowerBound only shortens/expires.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClockSample {
     Current(Instant),
@@ -38,7 +37,6 @@ impl ClockSample {
     }
 }
 
-/// Multithread Tokio runtimes and off-runtime requests use the system clock.
 #[derive(Clone)]
 pub(crate) enum DriverClock {
     System,
@@ -88,8 +86,6 @@ impl DriverClock {
     }
 }
 
-/// Before ownership, only a stop request establishes a timer. Owned launch fixes
-/// the timer, while first poll independently enables readiness.
 pub(super) enum DriverState {
     Unbound,
     PrelaunchStop(DriverClock),

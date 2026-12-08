@@ -67,7 +67,6 @@ impl AdmissionState {
         }
     }
 
-    /// Returns whether an already observable stop moved to the owner's clock.
     fn bind_driver_timer(&mut self) -> bool {
         let previous = match &self.driver {
             DriverState::PrelaunchStop(timer) => Some(timer),
@@ -141,8 +140,6 @@ impl Shared {
         }
     }
 
-    /// The stop time plus the recorded allowance, bound to this coordinator,
-    /// its active clock domain, and its clock-domain epoch.
     pub(super) fn abort_deadline(self: &Arc<Self>) -> Option<AbortDeadline> {
         let state = self.lock();
         let Supervision::Driven(allowance) = state.supervision else {
@@ -292,8 +289,6 @@ impl Shared {
         self.lock().stop_clock.started()
     }
 
-    /// Sample both ends on the driver clock. A lower bound cannot establish
-    /// a duration for the histogram. Recorder callbacks run after this returns.
     pub(super) fn shutdown_duration(&self) -> Option<std::time::Duration> {
         let state = self.lock();
         let Some(StopWindow::Recorded {
@@ -342,8 +337,6 @@ impl Shared {
         state.stop_clock.cancelled()
     }
 
-    /// Wait until the driver-bound stop clock moves earlier than `known`.
-    /// Callers only enter after launch has bound the driver clock.
     pub(super) async fn stop_before(&self, known: Instant) -> Instant {
         loop {
             let changed = self.changed.notified();
@@ -356,8 +349,6 @@ impl Shared {
         }
     }
 
-    /// Wait until [`Self::abort_deadline`] moves earlier on the same clock
-    /// domain or rebinds onto the owning driver's clock domain.
     pub(super) async fn abort_deadline_changed(
         self: &Arc<Self>,
         known: &AbortDeadline,
@@ -490,8 +481,7 @@ impl Shared {
     }
 }
 
-/// One Tokio timer wheel registration follows the coordinator through every
-/// phase, including when a caller-owned future resumes on a different runtime.
+// Keeps one Tokio timer-wheel registration even if a caller-owned future moves runtimes.
 pub(super) struct PhaseTimer(std::pin::Pin<Box<tokio::time::Sleep>>);
 
 impl PhaseTimer {

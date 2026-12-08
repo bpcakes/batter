@@ -69,11 +69,9 @@ pub enum RuntimeShutdownFailure {
     EvictedStopInterruptions {
         at_least: NonZeroU64,
     },
-    /// Callbacks were interrupted before stopping began. This count never
-    /// expires and disqualifies cooperative cleanup on
-    /// [`crate::RuntimeShutdownReport::classify`];
-    /// [`crate::low_level::classify_assuming_owned_callbacks`] permits cleanup
-    /// only when the caller explicitly accepts callback-ownership obligations.
+    /// Callbacks were interrupted before stopping began; denies cleanup on
+    /// [`crate::RuntimeShutdownReport::classify`] and permits it only via
+    /// [`crate::low_level::classify_assuming_owned_callbacks`].
     EarlierCallbackInterruptions {
         count: u64,
     },

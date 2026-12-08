@@ -67,7 +67,6 @@ struct ShutdownState {
     signal_panic: Option<crate::RuntimeShutdownSignalPanic>,
 }
 
-/// Position of an interruption relative to the locked native stop request.
 pub(crate) enum InterruptionTime {
     BeforeStop {
         sampled_at: Option<tokio::time::Instant>,
@@ -111,8 +110,7 @@ impl ShutdownState {
     }
 }
 
-/// Read-only view shared with an unclassified report. Holding it keeps the
-/// final clock observable without keeping the shutdown watch channel open.
+// Shared with unclassified reports without keeping the shutdown watch channel open.
 pub(crate) struct EnclosingStopClock(Arc<Mutex<ShutdownState>>);
 
 impl EnclosingStopClock {
@@ -280,8 +278,7 @@ impl ShutdownSignal {
             .is_some()
     }
 
-    /// Sample under the request lock so even a failed sample retains its
-    /// ordering relative to the native request.
+    // Sample under the request lock to serialize ordering against native stop requests.
     pub(crate) fn interruption_time(&self) -> InterruptionTime {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.interruption_time(|| self.clock.sample())

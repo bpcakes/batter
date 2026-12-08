@@ -384,7 +384,6 @@ async fn enclosing_stop_clock_reclassifies_same_poll_callback_and_abort_out_of_p
 #[tokio::test(start_paused = true)]
 async fn ring_overflow_after_enclosing_stop_reports_truncation_without_claiming_prior_interruptions()
  {
-    // 1. 65 callbacks after enclosing_started (0 before) -> 0 prior, 64 retained, 1 truncated.
     let (shutdown, _rx) = crate::shutdown::ShutdownSignal::channel();
     let registry = crate::settlement::TaskRegistry::supervised(shutdown.clone());
     let enclosing_started = tokio::time::Instant::now();
@@ -420,7 +419,6 @@ async fn ring_overflow_after_enclosing_stop_reports_truncation_without_claiming_
             )
     ));
 
-    // 2. 65 best-effort aborts after enclosing_started (0 before) -> 0 prior, 64 retained, 1 truncated.
     let (abort_shutdown, _rx) = crate::shutdown::ShutdownSignal::channel();
     let abort_registry = crate::settlement::TaskRegistry::supervised(abort_shutdown.clone());
     let abort_started = tokio::time::Instant::now();
@@ -547,8 +545,6 @@ async fn two_entry_boundary_eviction_remains_exact() {
 
 #[tokio::test(start_paused = true)]
 async fn mixed_ring_eviction_across_stop_boundary_reports_uncertainty_bounds() {
-    // 2 prior callbacks + 65 post-stop callbacks (evicting 3 records across the
-    // stop timestamp), plus 1 exact prior abort -> 2..=3 prior, 1..=2 truncated.
     let (mixed_shutdown, _rx) = crate::shutdown::ShutdownSignal::channel();
     let mixed_registry = crate::settlement::TaskRegistry::supervised(mixed_shutdown.clone());
     mixed_registry.record_callback(RuntimeCallbackFailure::TimedOut {
@@ -578,7 +574,6 @@ async fn mixed_ring_eviction_across_stop_boundary_reports_uncertainty_bounds() {
         RuntimeShutdownSettlement::Settled,
         RuntimeShutdownObservations::default(),
     );
-    // Callback ring evicted 3 records (1..=2 prior, 1..=2 stop-time), plus 1 exact prior abort -> 2..=3 prior!
     assert_eq!(
         mixed_report.callback_history(),
         RuntimeCallbackHistory::UncertainBoundary {
@@ -642,7 +637,6 @@ async fn oversized_prior_callback_panics_bound_retained_bytes_and_report_promote
     let (shutdown, _rx) = crate::shutdown::ShutdownSignal::channel();
     let registry = crate::settlement::TaskRegistry::supervised(shutdown.clone());
     let earliest_at = tokio::time::Instant::now();
-    // Place a 4-byte UTF-8 character across `MAX_PRIOR_PANIC_MESSAGE_BYTES` (bytes 1022..1026).
     let mut payload = "x".repeat(MAX_PRIOR_PANIC_MESSAGE_BYTES - 2);
     payload.push('\u{1f980}');
     payload.push_str(&"y".repeat(1_048_576 - payload.len()));
@@ -661,7 +655,6 @@ async fn oversized_prior_callback_panics_bound_retained_bytes_and_report_promote
             <= MAX_RECENT_PRIOR_RECORDS * MAX_PRIOR_PANIC_MESSAGE_BYTES
     );
 
-    // 1. Historical stop after `latest_at`: messages stay unpromoted, omitted bytes = 0.
     tokio::time::advance(Duration::from_secs(1)).await;
     let after_all = tokio::time::Instant::now();
     shutdown.handle().request_since(after_all);
@@ -683,7 +676,6 @@ async fn oversized_prior_callback_panics_bound_retained_bytes_and_report_promote
     );
     assert_eq!(hist_report.truncated_callback_panic_bytes(), 0);
 
-    // 2. Enclosing stop at `earliest_at`: all 64 promote with bounded UTF-8 messages and exact omitted byte total.
     shutdown.handle().request_since(earliest_at);
     let (prom_obs, _) = registry.settlement_snapshot();
     let prom_report = RuntimeShutdownReport::from_observations(

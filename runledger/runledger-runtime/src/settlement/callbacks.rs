@@ -1,5 +1,3 @@
-//! Callback and best-effort abort history reconciled against enclosing stop clocks.
-
 #[cfg(test)]
 mod tests;
 
@@ -12,8 +10,7 @@ use std::{collections::VecDeque, num::NonZeroU64};
 use tokio::time::Instant;
 
 pub(crate) const MAX_RECENT_PRIOR_RECORDS: usize = 64;
-/// Maximum UTF-8 bytes retained per pre-stop callback panic message in the
-/// 64-entry reconciliation ring (at most 64 KiB across the entire ring).
+// Caps pre-stop panic payload retention at 64 KiB across the 64-entry ring.
 pub(crate) const MAX_PRIOR_PANIC_MESSAGE_BYTES: usize = 1024;
 
 /// Pre-forwarding callback and best-effort-abort interruption accounting after

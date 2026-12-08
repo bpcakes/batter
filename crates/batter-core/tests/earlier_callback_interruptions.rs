@@ -1,5 +1,4 @@
-//! Exhaustive `ShutdownOutcome` classification, conservative vs assumed
-//! callback-ownership cleanup, and late process stop-clock reconciliation.
+//! Earlier callback interruption classification and stop-clock reconciliation tests.
 #![deny(unused_must_use)]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
@@ -457,9 +456,6 @@ fn register_peer_clock_workers(
                     t1_peer_stop
                 },
                 async move {
-                    // During initialization this parks on `b_stopped_rx`; once `stop` sends on
-                    // `b_stopped_tx`, `drive` calls `request_since(t1_peer_stop)` before polling
-                    // `settlement` again.
                     let _ = b_stopped_rx.await;
                     let _ = b_tightened_tx.send(());
                     let _ = parent_checked_rx.await;
@@ -626,7 +622,6 @@ async fn failed_cleanup_or_sibling_failure_after_earlier_interruptions_remains_f
         ManagedDisposition::CleanupPermittedAfterEarlierInterruptions { count, latest_at };
     let skipped = ManagedDisposition::CleanupSkippedAfterEarlierInterruptions { count, latest_at };
 
-    // 1. Permitted cleanup runs, and a finalizer returns an error -> Failed.
     let mut failing_cleanup = Supervisor::new(shutdown_budget());
     register_managed_disposition(&mut failing_cleanup, "worker", permitted);
     failing_cleanup
@@ -642,7 +637,6 @@ async fn failed_cleanup_or_sibling_failure_after_earlier_interruptions_remains_f
     let report = failed.report().expect("report failure");
     assert_eq!(report.cleanup.records[0].outcome, CleanupOutcome::Failed);
 
-    // 2. Sibling direct component fails while managed component has skipped policy -> Failed.
     let mut sibling_failed = Supervisor::new(shutdown_budget());
     register_managed_disposition(&mut sibling_failed, "worker", skipped);
     sibling_failed
@@ -659,7 +653,6 @@ async fn failed_cleanup_or_sibling_failure_after_earlier_interruptions_remains_f
         ShutdownOutcome::Failed(_)
     ));
 
-    // 3. Mixed managed components (one permitted, one skipped) -> skips cleanup and sums counts.
     let mut mixed = Supervisor::new(shutdown_budget());
     register_managed_disposition(&mut mixed, "worker_a", permitted);
     register_managed_disposition(
@@ -747,7 +740,6 @@ async fn draining_finite_work_can_still_admit_descendants_after_managed_earlier_
         .try_spawn("parent.step", move |scope| async move {
             entered.send(()).unwrap();
             scope.signal().draining().await;
-            // Synchronize strictly after the coordinator harvests the managed wrapper exit.
             worker_observed_rx.await.unwrap();
             let child = scope
                 .try_spawn("child.step", |_| async {

@@ -98,7 +98,6 @@ pub(super) trait StopClock {
         &self,
         known: &Self::Deadline,
     ) -> impl Future<Output = Self::Deadline> + Send;
-    /// When forced cancellation began, which can precede its observation.
     fn cancelled_at(&self) -> Option<Instant>;
 }
 

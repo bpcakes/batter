@@ -5,27 +5,12 @@ use crate::{
 };
 use std::num::NonZeroU64;
 
-/// Complete process report, including teardown failures and unreaped work.
-/// Awaiting a raw driver outcome does not by itself establish successful shutdown.
-/// Owned drivers expose checked completion for ordinary applications through
-/// [`super::RunningSupervisor::wait_checked`] and
-/// [`super::RunningSupervisor::shutdown_checked`], and exhaustive classification
-/// through [`super::RunningSupervisor::wait_outcome`] and
-/// [`super::RunningSupervisor::shutdown_outcome`]. Their raw report methods
-/// return a [`super::SharedShutdownReport`] on coordinator success; binding or
-/// explicitly dropping that raw report bypasses the `must_use` lint.
-/// Debug and Display are redacted: retained task and cleanup errors are reachable
-/// only through the public fields, never through formatting.
+/// Complete process shutdown report; Debug and Display redact task and cleanup errors.
+/// Prefer [`super::RunningSupervisor::wait_outcome`] / `wait_checked`; only a
+/// coordinator-published [`super::SharedShutdownReport`] can mint outcome witnesses.
 ///
-/// This struct gains fields as the foundation grows and is constructed only by
-/// the coordinator; match it with `..` rather than exhaustively. Only an
-/// immutable [`super::SharedShutdownReport`] published by an owned coordinator
-/// can mint [`super::ShutdownSuccess`] or [`super::ShutdownOutcome`] witnesses.
-///
-/// Migration: `ShutdownReport` is now `#[non_exhaustive]`; replace exhaustive
-/// struct patterns with `ShutdownReport { cause, .. }`, and obtain test reports
-/// by driving a [`super::Supervisor`] (`run_until` or `shutdown_report`) rather
-/// than constructing a `ShutdownReport` literal.
+/// Migration: `#[non_exhaustive]`; match with `..` and drive a [`super::Supervisor`]
+/// instead of constructing a literal.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]

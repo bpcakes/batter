@@ -492,11 +492,9 @@ impl Supervisor {
     /// or unjoined direct task causes conservative skipping of resource finalizers
     /// (not false success).
     ///
-    /// Keep the first-poll Tokio runtime with time enabled alive and driving its timer through
-    /// drain, cancellation, reap and managed observation, including when polling
-    /// the driver elsewhere. A current-thread runtime needs an active `block_on`.
-    /// Then drive all finalizers in one time domain for their total [`CleanupBudget`].
-    /// [`Self::start`] keeps the whole protocol on its launch runtime.
+    /// Keep the first-poll Tokio runtime with time enabled driven through reap and
+    /// managed observation, then run cleanup in one time domain; [`Self::start`]
+    /// keeps the whole protocol on its launch runtime.
     ///
     /// Construction takes ownership immediately, while factories and readiness
     /// remain inert until polling. Dropping even a never-polled driver signals
@@ -603,8 +601,7 @@ impl Supervisor {
         // work and cleanup are destroyed (and recorded) first.
         let mut terminal = crate::telemetry::record::ShutdownTerminal::new();
         let (report, coordinator) = self.drive(shutdown, &mut terminal).await;
-        // Sample the final stop clock after Stopped and drive destruction.
-        // The disabled metrics shim leaves the supplier unevaluated.
+        // Sample after Stopped and drive destruction; disabled metrics leave the closure unevaluated.
         terminal.finish(&report, || coordinator.shared.shutdown_duration());
         report
     }

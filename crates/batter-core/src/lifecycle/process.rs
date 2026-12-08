@@ -201,10 +201,9 @@ impl ProcessScope {
         self.process.coordinator.signal()
     }
 
-    /// Submit a bounded descendant under this active ancestor. It has its own
-    /// process lifetime; dropping the parent task's receipt cannot cancel it.
-    /// Publishing an uncooperative managed exit closes descendant admission,
-    /// including before its direct wrapper join is collected.
+    /// Submit a bounded descendant under this active ancestor; dropping the parent's
+    /// receipt does not cancel it. An uncooperative managed exit closes descendant
+    /// admission even before its wrapper join is collected.
     pub fn try_spawn<F, Fut, T, E>(
         &self,
         name: &'static str,

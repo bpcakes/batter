@@ -2,8 +2,6 @@ use super::timer::{ClockSample, DriverClock};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Whether a stop-clock observation belongs to the initial clock or to a clock
-/// domain rebound onto the owning driver at launch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DeadlineEpoch {
     #[default]
@@ -11,10 +9,7 @@ pub(crate) enum DeadlineEpoch {
     Rebound,
 }
 
-/// Both drain and forced cancellation retain the same stop window. Tightening
-/// that window never moves the instant at which cancellation actually began.
-/// Forced cancellation retains its [`ClockSample`] so an uncertain lower bound
-/// closes admission without publishing a fabricated cancellation timestamp.
+// Forced retains ClockSample so a lower-bound fallback closes admission without publishing a timestamp.
 #[derive(Clone, Copy, Default)]
 pub(super) enum StopClock {
     #[default]
@@ -28,7 +23,6 @@ pub(super) enum StopClock {
 
 #[derive(Clone, Copy)]
 pub(super) enum StopWindow {
-    /// Drain preceded launch and the remaining allowance could not be established.
     PrelaunchBudgetLost(Instant),
     Recorded {
         started: ClockSample,
@@ -108,8 +102,6 @@ impl StopClock {
         }
     }
 
-    /// Returns whether a previously settled component's interruption now
-    /// overlaps the tightened process stop window.
     pub(super) fn tighten(&mut self, candidate: ClockSample) -> bool {
         let window = match self {
             Self::NotStopping => {
@@ -159,9 +151,7 @@ impl StopClock {
         }
     }
 
-    /// No managed work has started before launch. Transfer the time already
-    /// spent draining onto the new owner's timeline, sampling the owner first
-    /// so time spent reading the old clock consumes the allowance.
+    // Sample the owner first so time spent reading the previous clock consumes allowance.
     pub(super) fn rebind(&mut self, previous: &DriverClock, owner: &DriverClock) {
         let Some(window) = self.window() else { return };
         let now = owner.sample().lower_bound();

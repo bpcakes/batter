@@ -1,32 +1,13 @@
-//! The process stop clock as a shutdown signal reads it: the abort deadline,
-//! its moves, and when forced cancellation began.
-
 use super::{
     super::state::{ClockSample, DeadlineEpoch, DriverClock, Shared},
     ShutdownSignal,
 };
 use std::{fmt, sync::Arc, time::Duration};
 
-/// Observed supervisor abort deadline bound to its originating coordinator,
-/// active Tokio clock domain, and clock-domain epoch.
+/// Observed supervisor abort deadline bound to its coordinator, clock domain, and epoch.
 ///
-/// Returned by [`ShutdownSignal::abort_deadline`] and
-/// [`super::RunningComponent::abort_deadline`]. Wait for tightening or
-/// launch-time clock rebinding with [`Self::changed`], validate clock-domain
-/// compatibility before scheduling local timers with
-/// [`Self::instant_on_current_clock`], or query the owner-clock remaining
-/// interval with [`Self::remaining`].
-///
-/// Because every observation retains its originating supervisor and clock
-/// domain, callers cannot compare one supervisor's deadline against another or
-/// silently schedule a rebound instant on the wrong runtime's clock.
-///
-/// Migration: `ShutdownSignal::abort_deadline` and
-/// `RunningComponent::abort_deadline` now return `Option<AbortDeadline>`
-/// instead of `Option<tokio::time::Instant>`, and `ShutdownSignal::abort_deadline_before`
-/// was replaced by [`AbortDeadline::changed`]. Call
-/// [`Self::instant_on_current_clock`] to obtain a clock-validated
-/// `tokio::time::Instant` or [`Self::remaining`] for cross-clock duration checks.
+/// Migration: `abort_deadline` returns `Option<AbortDeadline>` instead of `Option<Instant>`,
+/// and [`Self::changed`] replaces `abort_deadline_before`.
 ///
 /// ```compile_fail,E0451
 /// fn forge(instant: tokio::time::Instant) -> batter_core::lifecycle::AbortDeadline {
@@ -88,35 +69,19 @@ impl AbortDeadline {
         Arc::ptr_eq(&self.shared, shared)
     }
 
-    /// Return the abort instant only if this observation's clock epoch is still
-    /// active on the originating supervisor and the current thread/runtime
-    /// shares this observation's Tokio clock domain (the same current-thread
-    /// runtime, or any multithread/system clock).
-    ///
-    /// Returns `None` if launch-time clock rebinding superseded this prelaunch
-    /// observation (refresh via [`Self::changed`] or
-    /// [`ShutdownSignal::abort_deadline`]) or if the current thread/runtime
-    /// uses an incompatible clock domain, so a caller cannot accidentally pass
-    /// a stale or foreign instant into `tokio::time::sleep_until`.
+    /// Return the abort instant if this epoch is still current and the current
+    /// thread/runtime shares this observation's Tokio clock domain.
     #[must_use]
     pub fn instant_on_current_clock(&self) -> Option<tokio::time::Instant> {
         let compatible = self.clock.shares_domain(&DriverClock::capture());
         (compatible && self.is_current()).then_some(self.instant)
     }
 
-    /// Remaining duration until this abort deadline, sampled on the clock
-    /// domain that owns it.
-    ///
-    /// Returns `Some(Duration::ZERO)` once the deadline has passed on its
-    /// owning clock, or `None` if launch-time clock rebinding superseded this
-    /// observation (refresh via [`Self::changed`] or
-    /// [`ShutdownSignal::abort_deadline`]) or the owning clock could not be
-    /// sampled.
+    /// Remaining duration until this abort deadline on its owning clock, or `None`
+    /// if superseded by launch-time clock rebinding or unsampleable.
     #[must_use]
     pub fn remaining(&self) -> Option<Duration> {
-        // Sampling a foreign runtime waits for a helper thread, and launch can
-        // rebind the clock meanwhile. Validate afterwards so the sample was
-        // taken while this observation was still current.
+        // Validate epoch after foreign-thread sampling so the sample preceded any launch rebind.
         let ClockSample::Current(now) = self.clock.sample() else {
             return None;
         };
@@ -124,35 +89,20 @@ impl AbortDeadline {
             .then(|| self.instant.saturating_duration_since(now))
     }
 
-    /// The epoch moves at most once, from initial to rebound at launch, so an
-    /// epoch still current now was current for everything read before.
+    // Epoch moves at most once (Initial -> Rebound at launch).
     fn is_current(&self) -> bool {
         self.shared.is_current_deadline_epoch(self.epoch)
     }
 
-    /// Whether this observation was translated onto the owning driver's clock
-    /// after a prelaunch drain on a different Tokio clock domain.
+    /// Whether launch-time rebinding translated this prelaunch observation onto the driver clock.
     #[must_use]
     pub const fn was_rebound(&self) -> bool {
         matches!(self.epoch, DeadlineEpoch::Rebound)
     }
 
-    /// Wait until the originating supervisor's abort deadline either moves
-    /// earlier on the same clock domain or rebinds onto the owning driver's
-    /// clock domain, and return the updated [`AbortDeadline`].
+    /// Wait until this abort deadline moves earlier or rebinds onto the driver clock.
     ///
-    /// On a fixed clock the deadline moves only earlier, when a component
-    /// reveals a stop time before the recorded one, such as a native runtime
-    /// that had already begun stopping. If `self` was observed before launch
-    /// and the supervisor launches on a different Tokio clock domain, this
-    /// resolves immediately with the rebound observation regardless of the
-    /// numeric offset between the two clocks. Resolves at once if the
-    /// supervisor's current observation already differs in clock domain or
-    /// precedes `self` on the same domain. Read-only: waiting changes nothing.
-    ///
-    /// Migration: replaces `ShutdownSignal::abort_deadline_before` and
-    /// `ShutdownSignal::abort_deadline_changed`; call `abort.changed().await`
-    /// directly on the observation returned by [`ShutdownSignal::abort_deadline`].
+    /// Migration: replaces `ShutdownSignal::abort_deadline_before` and `abort_deadline_changed`.
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};
@@ -200,29 +150,11 @@ impl fmt::Debug for AbortDeadline {
 }
 
 impl ShutdownSignal {
-    /// When the owning supervisor stops waiting for cooperative cancellation
-    /// and requests abort of unfinished direct tasks: its recorded stop time
-    /// plus its drain and cancel allowances.
+    /// Observed abort deadline (stop time plus drain and cancel allowances), or
+    /// `None` before drain or on a standalone handle. Read-only; use
+    /// [`AbortDeadline::changed`] to watch tightening or launch-time rebinding.
     ///
-    /// `None` before drain is requested, and always for a standalone handle,
-    /// which no supervisor budget governs. A component that owns descendants
-    /// can use the remaining interval to end them itself, so that it returns
-    /// joined rather than aborted; an abort makes the supervisor skip
-    /// dependent cleanup. This is an observation, not a guarantee: on a fixed
-    /// clock a tighter stop moves the instant earlier, never later, and launch
-    /// on a different Tokio clock transfers the elapsed time onto the driver's
-    /// clock domain (with an unmeasurable remaining allowance expiring at
-    /// launch). Call [`AbortDeadline::changed`] to wake on either tightening
-    /// or clock rebinding, [`AbortDeadline::instant_on_current_clock`] to
-    /// validate clock compatibility before scheduling local timers, and
-    /// [`AbortDeadline::remaining`] to measure remaining time on the owning
-    /// clock; scheduling delay can still pass the deadline unnoticed, and an
-    /// abandoned driver cancels without phases.
-    ///
-    /// Migration: returns `Option<AbortDeadline>` instead of
-    /// `Option<tokio::time::Instant>`; read
-    /// [`AbortDeadline::instant_on_current_clock`] or
-    /// [`AbortDeadline::remaining`].
+    /// Migration: returns `Option<AbortDeadline>` instead of `Option<tokio::time::Instant>`.
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget,
@@ -247,29 +179,9 @@ impl ShutdownSignal {
         self.shared.abort_deadline()
     }
 
-    /// When forced cooperative cancellation was first requested: when the
-    /// owning supervisor's drain phase ended, or when an emergency stop, such
-    /// as an abandoned driver's, requested it. The drain phase ends when its
-    /// allowance runs out if a direct task outlasts it, and earlier once every
-    /// direct task has finished.
-    ///
-    /// Returns `None` before forced cancellation or when the exact
-    /// cancellation instant could not be sampled on the owning driver clock
-    /// (for example, an uncertain lower-bound fallback on a foreign runtime or
-    /// a translated prelaunch forced stop). Even with an exact sample, this
-    /// method returns `None` if the caller uses a different clock domain.
-    /// For a current-thread Tokio driver, the caller must be on that same
-    /// runtime. Multithread Tokio runtimes and threads outside Tokio share
-    /// the system clock. Use [`Self::is_cancelled`] to check cancellation
-    /// from any thread.
-    ///
-    /// The supervisor's driver records the instant as it requests the
-    /// cancellation, before anyone can observe it, so work that shares the
-    /// cancel allowance with the operations cancelled then, such as closing
-    /// connections halfway to [`Self::abort_deadline`], measures from here
-    /// rather than from its own, possibly later, observation of
-    /// [`Self::cancelled`]. The driver's own scheduling delay can still make
-    /// the instant later than the drain allowance. Read-only, like the deadline.
+    /// Instant when forced cancellation began, or `None` before cancellation,
+    /// without an exact sample, or on an incompatible clock domain. Use
+    /// [`Self::is_cancelled`] for clock-independent checks.
     ///
     /// ```
     /// use batter_core::{cleanup::CleanupBudget, lifecycle::{ShutdownBudget, Supervisor}};

@@ -1,10 +1,4 @@
-//! Opt-in external PostgreSQL regressions for clean stops after earlier
-//! Runledger callback interruptions: conservative default skip versus root
-//! callback-ownership opt-in.
-//!
-//! Selected and enforced by `scripts/sqlx_live.py` (`scripts/test_sqlx_live.sh`)
-//! against `BATTER_SQLX_ADMIN_URL` so `cargo test -p batter-runledger --features test-support`
-//! remains worker-free and database-free.
+//! External PostgreSQL regressions for clean stops after earlier Runledger callback interruptions.
 #![deny(unused_must_use)]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]

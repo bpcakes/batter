@@ -6,41 +6,30 @@ use tokio::{sync::watch, task::JoinError, time::Instant};
 
 /// Exhaustive native termination and dependency-cleanup classification.
 ///
-/// Every interruption timestamp must be comparable to the stop instant supplied
-/// to [`super::ManagedComponent`] by the process driver. Independent, adjustable
-/// Tokio clocks may disagree. Return [`Self::Unsettled`] if the adapter cannot
-/// establish when an interruption occurred on the process clock.
+/// Interruption timestamps must share the process stop clock; return [`Self::Unsettled`]
+/// if ordering cannot be established.
 ///
-/// Migration: `ManagedSettlement::is_success` and
-/// `ManagedSettlement::allows_dependency_cleanup` were replaced by
-/// [`ManagedSettlement::disposition`] returning this enum, so a native report
-/// cannot claim success while denying dependency cleanup; map any unproved
-/// termination (`!allows_dependency_cleanup`) to [`Self::Unsettled`] and only
-/// `(true, true)` to [`Self::Clean`].
+/// Migration: replaces `ManagedSettlement::{is_success, allows_dependency_cleanup}`;
+/// map `!allows_dependency_cleanup` to [`Self::Unsettled`] and `(true, true)` to [`Self::Clean`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManagedDisposition {
     /// Complete native shutdown succeeded and dependency cleanup is permitted.
     Clean,
-    /// This stop settled cooperatively after `count` earlier callback interruptions
-    /// (most recently at `latest_at`), and an explicit caller obligation permits
-    /// dependency cleanup unless an enclosing component reveals an earlier stop clock.
+    /// Cooperative stop after `count` prior interruptions; caller obligation permits cleanup unless an earlier stop clock overlaps `latest_at`.
     CleanupPermittedAfterEarlierInterruptions {
         /// Total callback interruptions observed before native shutdown began.
         count: NonZeroU64,
         /// Monotonic timestamp of the most recent prior callback interruption.
         latest_at: Instant,
     },
-    /// This stop settled cooperatively after `count` earlier callback interruptions
-    /// (most recently at `latest_at`), and conservative policy disqualifies dependency cleanup.
+    /// Cooperative stop after `count` prior interruptions; conservative policy skips cleanup.
     CleanupSkippedAfterEarlierInterruptions {
         /// Total callback interruptions observed before native shutdown began.
         count: NonZeroU64,
         /// Monotonic timestamp of the most recent prior callback interruption.
         latest_at: Instant,
     },
-    /// Native shutdown failed after cooperative termination that permits dependency
-    /// cleanup unless `latest_prior_interruption_at` overlaps an earlier enclosing
-    /// process stop clock.
+    /// Native shutdown failed after cooperative termination; permits cleanup unless `latest_prior_interruption_at` overlaps an earlier stop clock.
     FailedWithCleanupPermitted {
         /// Most recent prior callback interruption when caller policy permitted cleanup, if any.
         latest_prior_interruption_at: Option<Instant>,
@@ -67,8 +56,6 @@ impl ManagedDisposition {
         )
     }
 
-    /// Most recent historical callback-interruption timestamp retained by this
-    /// disposition, when present.
     #[must_use]
     pub(crate) const fn latest_prior_interruption_at(self) -> Option<Instant> {
         match self {
@@ -81,9 +68,7 @@ impl ManagedDisposition {
         }
     }
 
-    /// Reclassify retained prior-interruption timing against an enclosing
-    /// process stop timestamp. Any interruption at or after `stop_started`
-    /// overlapped process shutdown and downgrades to [`Self::Unsettled`].
+    /// Downgrade to [`Self::Unsettled`] if retained prior interruptions overlap `stop_started`.
     #[must_use]
     pub fn reconcile_stop_clock(self, stop_started: Instant) -> Self {
         if self
@@ -96,7 +81,6 @@ impl ManagedDisposition {
         }
     }
 
-    /// Whether this stop itself settled cooperatively without stop-time failures.
     #[must_use]
     pub(crate) const fn stopped_cooperatively(self) -> bool {
         matches!(
@@ -109,11 +93,9 @@ impl ManagedDisposition {
 }
 
 /// Original typed native report plus its adapter's termination classification.
-/// Classification does not discard native errors, aborted tasks or descendants.
 #[derive(Clone)]
 pub struct SettlementEvidence {
     diagnostic: Diagnostic,
-    /// Every panic caught from the adapter's hooks, in call order.
     pub(super) classification_failures: Vec<ManagedFailure>,
 }
 
@@ -156,18 +138,11 @@ impl SettlementEvidence {
         }
     }
 
-    /// Exhaustive termination and cleanup classification for this single
-    /// managed component, reconciled against any earlier process stop clock
-    /// observed by the coordinator.
+    /// Reconciled termination and cleanup input for this managed component.
+    /// Read process-wide cleanup authority from [`crate::lifecycle::ShutdownOutcome`]
+    /// and [`crate::lifecycle::ShutdownReport::cleanup`].
     ///
-    /// This explains only this component's input to the coordinator's cleanup
-    /// decision. Always read process-wide cleanup authority from
-    /// [`crate::lifecycle::ShutdownOutcome`] and inspect
-    /// [`crate::lifecycle::ShutdownReport::cleanup`] for which finalizers
-    /// actually ran or were skipped.
-    ///
-    /// Migration: replace `SettlementEvidence::is_success` and
-    /// `SettlementEvidence::allows_dependency_cleanup` with a match on `evidence.disposition()`.
+    /// Migration: replaces `SettlementEvidence::{is_success, allows_dependency_cleanup}`.
     #[must_use]
     pub fn disposition(&self) -> ManagedDisposition {
         match &self.diagnostic {
@@ -182,9 +157,7 @@ impl SettlementEvidence {
         }
     }
 
-    /// Borrow the original adapter diagnostic report for explicit trusted
-    /// inspection. Returns `None` if extraction panicked or the payload has
-    /// a different type.
+    /// Borrow the adapter diagnostic report, or `None` if extraction panicked or types differ.
     pub fn downcast_ref<R: Any + Send + Sync + 'static>(&self) -> Option<&R> {
         match &self.diagnostic {
             Diagnostic::Retained { report, .. } => report.downcast_ref(),

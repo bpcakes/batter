@@ -1,13 +1,8 @@
-//! Consuming settlement classification and unforgeable cleanup authority.
-
 use super::{RuntimeShutdownFailure, RuntimeShutdownReport};
 
-/// The consuming, report-derived classification of shutdown and cleanup authority.
-///
-/// Match all three outcomes at the application shutdown boundary. The distinct,
-/// opaque payloads cannot be constructed, relabeled, or separated from their
-/// evidence by downstream code. Only the two cleanup-safe payloads can yield a
-/// permit, and doing so consumes the payload. Neither reports nor payloads clone.
+/// Consuming, non-clonable shutdown and cleanup-authority classification.
+/// Match all three variants; opaque payloads cannot be forged or relabeled, and
+/// only cleanup-safe payloads consume into a permit.
 ///
 /// ```compile_fail
 /// use runledger_runtime::{RuntimeSettlement, RuntimeStoppedWithFailures};
@@ -74,10 +69,9 @@ impl RuntimeCleanSettlement {
     }
 }
 
-/// A failed shutdown whose dependency cleanup is authorized either by
-/// conservative [`RuntimeShutdownReport::classify`] or by
-/// [`crate::low_level::classify_assuming_owned_callbacks`] under the caller's
-/// callback-ownership obligation.
+/// Failed shutdown whose dependency cleanup is authorized by
+/// [`RuntimeShutdownReport::classify`] or
+/// [`crate::low_level::classify_assuming_owned_callbacks`].
 ///
 /// ```compile_fail
 /// use runledger_runtime::RuntimeStoppedWithFailures;
@@ -145,20 +139,9 @@ impl RuntimeUnsettled {
     }
 }
 
-/// An externally unforgeable capability to release dependencies after shutdown.
-///
-/// Values originate only from consuming [`RuntimeShutdownReport::classify`]
-/// (conservative settlement) or
-/// [`crate::low_level::classify_assuming_owned_callbacks`] (which authorizes
-/// cleanup after strictly historical callback interruptions under the caller's
-/// explicit callback-ownership promise) and extracting a cleanup-permitting
-/// outcome. This type is neither `Clone` nor `Copy`. An application cleanup
-/// adapter must require and consume the permit. When issued through
-/// [`crate::low_level::classify_assuming_owned_callbacks`], its validity relies
-/// on callback ownership and the cutoff observed at classification. An
-/// enclosing owner must supply its final cutoff before classifying, or retain
-/// the interruption evidence and reconcile it again before releasing shared
-/// dependencies. The permit itself cannot observe later peer stops.
+/// Unforgeable, non-cloneable capability to release dependencies after shutdown.
+/// Minted only by [`RuntimeShutdownReport::classify`] or
+/// [`crate::low_level::classify_assuming_owned_callbacks`]; cannot observe later peer stops.
 ///
 /// ```compile_fail
 /// use runledger_runtime::RuntimeShutdownCleanupPermit;

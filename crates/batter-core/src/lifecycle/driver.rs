@@ -11,25 +11,12 @@ use std::{
 use tokio::{sync::watch, task::JoinError};
 use tracing::Instrument;
 
-/// Evidence that an owned supervisor coordinator task terminated without
-/// publishing a [`ShutdownReport`].
+/// Library-minted proof that an owned coordinator task terminated without
+/// publishing a [`ShutdownReport`]. Formatting omits panic payloads; inspect
+/// [`JoinError`] via [`Deref`], [`Self::join_error`], or `Error::source`.
 ///
-/// Only the owned-driver completion monitor constructs this value when joining
-/// the coordinator task, so an unrelated Tokio [`JoinError`] cannot mint a
-/// [`ShutdownFailure::Coordinator`] or [`super::FailedShutdown`] witness via
-/// [`check_shutdown`], [`super::classify_shutdown`], or
-/// [`super::ShutdownOutcome::from_checked`].
-///
-/// Direct `Debug` and `Display` formatting omits panic payloads. The native
-/// [`JoinError`] remains reachable via [`Deref`], [`Self::join_error`],
-/// [`Self::as_arc`], [`Self::into_join_error`], and
-/// [`std::error::Error::source`].
-///
-/// Migration: [`DriverOutcome`] and [`ShutdownFailure::Coordinator`] now carry
-/// [`CoordinatorFailure`] instead of raw `Arc<JoinError>`; inspect `JoinError`
-/// methods directly through [`Deref`] or [`Self::join_error`], or call
-/// [`Self::as_arc`] / [`Self::into_join_error`] when an `Arc<JoinError>` is
-/// needed.
+/// Migration: [`DriverOutcome`] and [`ShutdownFailure::Coordinator`] now wrap
+/// [`CoordinatorFailure`] instead of `Arc<JoinError>`.
 ///
 /// ```compile_fail,E0451
 /// use std::sync::Arc;
@@ -94,12 +81,9 @@ impl std::error::Error for CoordinatorFailure {
     }
 }
 
-/// An owned driver's retained result, including a coordinator panic/abort.
-/// A [`CoordinatorFailure`] does not establish that asynchronous cleanup
-/// completed. An `Ok` report must still be inspected for task and cleanup
-/// failures. Prefer [`RunningSupervisor::wait_outcome`] or
-/// [`RunningSupervisor::shutdown_outcome`] (or `wait_checked` /
-/// `shutdown_checked`) for ordinary application completion.
+/// Retained result of an owned driver; [`CoordinatorFailure`] leaves cleanup
+/// unproved and `Ok` still requires inspecting task/cleanup outcomes. Prefer
+/// [`RunningSupervisor::wait_outcome`] or `wait_checked`.
 pub type DriverOutcome = Result<SharedShutdownReport, CoordinatorFailure>;
 
 /// Evidence that the published process report passed [`ShutdownReport::is_success`].
@@ -611,7 +595,6 @@ impl RunningSupervisor {
 }
 
 impl Supervisor {
-    /// Bind the owner clock at synchronous launch, before exposing shutdown control.
     pub(crate) fn owned_shutdown_handle(&self) -> ShutdownHandle {
         self.coordinator.shared.bind_driver_timer();
         self.handle()

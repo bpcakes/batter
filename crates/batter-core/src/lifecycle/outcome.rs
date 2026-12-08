@@ -1,18 +1,12 @@
-//! Exhaustive shutdown classification separating clean stops after earlier
-//! callback interruptions from shutdown failures.
-
 use super::{
     DriverOutcome, RunningSupervisor, SharedShutdownReport, ShutdownFailure, ShutdownSuccess,
     SupervisorObserver, UnapprovedSupervisor, report::ReportClassification,
 };
 use std::{fmt, num::NonZeroU64};
 
-/// Evidence that shutdown settled cooperatively after earlier callback
-/// interruptions and all registered finalizers succeeded under an explicit
-/// callback-ownership obligation.
-///
-/// Only library classification of a completed report can construct this value.
-/// Formatting omits retained task, cleanup and panic error contents.
+/// Library-minted proof that shutdown settled after earlier callback interruptions
+/// and all registered finalizers succeeded under an explicit ownership obligation.
+/// Formatting omits retained error and panic contents.
 ///
 /// ```compile_fail,E0451
 /// use batter_core::lifecycle::CleanedUpAfterEarlierInterruptions;
@@ -50,12 +44,9 @@ impl CleanedUpAfterEarlierInterruptions {
     }
 }
 
-/// Evidence that shutdown settled cooperatively, while registered finalizers
-/// were conservatively skipped solely because callbacks were interrupted before
-/// shutdown began.
-///
-/// Only library classification of a completed report can construct this value.
-/// Formatting omits retained task, cleanup and panic error contents.
+/// Library-minted proof that shutdown settled cooperatively while finalizers were
+/// conservatively skipped solely due to earlier callback interruptions.
+/// Formatting omits retained error and panic contents.
 ///
 /// ```compile_fail,E0451
 /// use batter_core::lifecycle::CleanupSkippedAfterEarlierInterruptions;
@@ -93,20 +84,11 @@ impl CleanupSkippedAfterEarlierInterruptions {
     }
 }
 
-/// Evidence that shutdown failed rather than settling cleanly or solely with
-/// earlier callback interruptions.
+/// Library-minted proof of a failed shutdown. Formatting omits task, cleanup,
+/// and panic contents while preserving coordinator sources via `Error::source`.
 ///
-/// Only library classification of a completed report or coordinator error can
-/// construct this value. Formatting delegates to [`ShutdownFailure`], omitting
-/// native task, cleanup and panic contents while preserving coordinator source
-/// chains via [`std::error::Error::source`].
-///
-/// Migration: [`ShutdownOutcome::Failed`] now wraps [`FailedShutdown`] instead
-/// of [`ShutdownFailure`] directly so an unclassified [`ShutdownFailure`] from
-/// `wait_checked()` cannot be relabeled as [`ShutdownOutcome::Failed`]; call
-/// [`Self::failure`] or [`Self::into_failure`] to inspect the underlying
-/// [`ShutdownFailure`], or [`Self::report`] for the completed report when
-/// present.
+/// Migration: [`ShutdownOutcome::Failed`] wraps [`FailedShutdown`] instead of
+/// [`ShutdownFailure`]; use [`Self::failure`], [`Self::into_failure`], or [`Self::report`].
 ///
 /// ```compile_fail,E0451
 /// use batter_core::lifecycle::{FailedShutdown, ShutdownFailure};
@@ -165,11 +147,8 @@ impl std::error::Error for FailedShutdown {
     }
 }
 
-/// Exhaustive process shutdown classification, separating a clean stop after
+/// Exhaustive process shutdown classification separating clean stops after
 /// earlier callback interruptions from shutdown failures.
-///
-/// Match all four variants at the application exit boundary instead of
-/// inspecting [`super::ShutdownReport`] fields by hand.
 ///
 /// ```no_run
 /// use batter_core::lifecycle::{RunningSupervisor, ShutdownOutcome};

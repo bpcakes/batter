@@ -63,32 +63,20 @@ fn freeze_records(
     records
 }
 
-/// Native adapter evidence about all work owned by its runtime, including its
-/// descendants. Implement on an adapter report wrapping the original native
-/// report. Business failures need not prohibit releasing dependencies, whereas
-/// unknown termination, aborted work and interrupted callbacks must do so unless
-/// an explicit root obligation covers historical callback interruptions.
+/// Native adapter evidence covering all work owned by its runtime and descendants.
+/// Unknown exits, aborts, and interrupted callbacks must deny cleanup unless an
+/// explicit root obligation covers historical callback interruptions.
 ///
-/// Migration: replace separate `ManagedSettlement::is_success` and
-/// `ManagedSettlement::allows_dependency_cleanup` methods with one exhaustive
-/// [`Self::disposition`] returning [`ManagedDisposition`]; map any report that
-/// did not establish dependency cleanup (`!allows_dependency_cleanup`) to
-/// [`ManagedDisposition::Unsettled`], and return [`ManagedDisposition::Clean`]
-/// only when both `is_success` and `allows_dependency_cleanup` held.
+/// Migration: replaces `is_success` / `allows_dependency_cleanup` with
+/// [`Self::disposition`].
 pub trait ManagedSettlement: Send + Sync + 'static {
     /// Classify termination and cleanup using the process clock for every
     /// interruption timestamp, as required by [`ManagedDisposition`].
     fn disposition(&self) -> ManagedDisposition;
 
     /// Convert this settlement into the diagnostic payload retained for
-    /// [`SettlementEvidence::downcast_ref`].
-    ///
-    /// Defaults to retaining `self`. Adapters whose raw native classification
-    /// can diverge from the coordinator's reconciled
-    /// [`SettlementEvidence::disposition`] should implement
-    /// [`ManagedSettlement`] on a private wrapper and override this method to
-    /// expose only a diagnostic view that cannot report an unreconciled
-    /// disposition.
+    /// [`SettlementEvidence::downcast_ref`] (defaults to `self`). Override on a
+    /// private wrapper to hide unreconciled native dispositions.
     fn into_diagnostic(self) -> Arc<dyn Any + Send + Sync>
     where
         Self: Sized,
@@ -141,17 +129,9 @@ pub struct ManagedComponent<R> {
 }
 
 impl<R: ManagedSettlement> ManagedComponent<R> {
-    /// Transfer an initialized-observer, stop observer/control and complete
-    /// native driver together, before returning from a registration factory.
-    /// Do not spawn native work before that validated factory runs.
-    ///
-    /// The stop callback may tighten the supplied instant only with a timestamp
-    /// from a comparable clock. If the native clock cannot be compared, return
-    /// the supplied instant and report [`ManagedDisposition::Unsettled`] whenever
-    /// the missing timing evidence could change the settlement decision.
-    ///
-    /// This adapter-level example owns one actual native child. A multi-task
-    /// runtime must supply its complete descendant report in the same place.
+    /// Transfer initialized, stopping, stop-clock, and settlement futures together
+    /// inside a registration factory. `stop` may tighten the instant only from a
+    /// comparable clock; return the input and [`ManagedDisposition::Unsettled`] if uncertain.
     ///
     /// ```
     /// use batter_core::{BoxError, cleanup::CleanupBudget, operation::OperationContext,

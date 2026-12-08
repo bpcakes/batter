@@ -10,13 +10,9 @@ use crate::{
 };
 use std::sync::Arc;
 
-/// Enclosing-clock shutdown capability minted only after
-/// [`PreparedSupervisor::start_with_enclosing_clock`] verifies that the native
-/// and enclosing runtimes share a comparable Tokio clock domain.
-///
-/// Use [`crate::low_level::request_shutdown_since`] to forward an enclosing
-/// owner's recorded stop instant. Only the owner can establish which clock
-/// produced that instant.
+/// Enclosing-clock shutdown capability minted by
+/// [`PreparedSupervisor::start_with_enclosing_clock`] after validating clock
+/// compatibility; pass to [`crate::low_level::request_shutdown_since`].
 ///
 /// Migration: `EnclosingSupervisorShutdown::request_shutdown_since` moved to
 /// [`crate::low_level::request_shutdown_since`].
@@ -103,14 +99,10 @@ impl PreparedSupervisor {
         )
     }
 
-    /// Start inside an enclosing supervisor that forwards its Tokio stop timestamps.
-    /// Both owners must share a runtime or use multithread runtimes with the system
-    /// monotonic clock. Validation precedes every native task spawn and mints the
-    /// sole [`EnclosingSupervisorShutdown`] capability for forwarding parent clocks.
+    /// Start inside an enclosing supervisor that shares a comparable Tokio clock
+    /// domain, validating before spawning any task and minting [`EnclosingSupervisorShutdown`].
     ///
-    /// Migration: `PreparedSupervisor::start_with_enclosing_clock` now returns
-    /// `(Supervisor, EnclosingSupervisorShutdown)` so clock-forwarding authority
-    /// requires validated clock-domain compatibility.
+    /// Migration: now returns `(Supervisor, EnclosingSupervisorShutdown)`.
     ///
     /// ```no_run
     /// # async fn launch(prepared: runledger_runtime::PreparedSupervisor, budget: runledger_runtime::RuntimeShutdownBudget)

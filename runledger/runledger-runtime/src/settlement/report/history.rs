@@ -10,23 +10,16 @@ impl RuntimeShutdownReport {
         &self.descendants.callback_failures
     }
 
-    /// Proven lower bound on callback interruptions observed before shutdown
-    /// began; exact unless [`Self::callback_history`] is
-    /// [`RuntimeCallbackHistory::UncertainBoundary`] or unsampled events
-    /// could fall on either side of an enclosing stop.
+    /// Proven lower bound on callback interruptions before shutdown began; exact
+    /// unless [`Self::callback_history`] is [`RuntimeCallbackHistory::UncertainBoundary`]
+    /// or unsampled events could precede an enclosing stop.
     #[must_use]
     pub fn prior_callback_interruptions(&self) -> u64 {
         self.descendants.history.min_prior_count()
     }
 
-    /// Monotonic timestamp of the most recent prior callback or best-effort
-    /// descendant-abort interruption, when [`Self::callback_history`] is
-    /// [`RuntimeCallbackHistory::Exact`].
-    ///
-    /// Returns `None` when no historical interruption occurred or when ring
-    /// eviction spanned an enclosing stop boundary so the latest pre-stop
-    /// timestamp is unrecoverable. Unsampled pre-request interruptions also
-    /// prevent publishing an exact latest timestamp.
+    /// Latest pre-stop interruption timestamp when [`Self::callback_history`] is
+    /// [`RuntimeCallbackHistory::Exact`]; `None` otherwise or with unsampled/uncertain history.
     #[must_use]
     pub fn latest_prior_callback_interruption_at(&self) -> Option<Instant> {
         self.descendants.history.exact_latest_prior_at()

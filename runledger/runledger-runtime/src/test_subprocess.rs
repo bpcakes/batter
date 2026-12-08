@@ -1,4 +1,3 @@
-//! Native libtest fixtures share the workspace's parent-death and deadline guards.
 #![allow(dead_code, reason = "this suite uses part of the shared Unix fixture")]
 #![allow(clippy::unwrap_used, reason = "fixture failures fail the test")]
 

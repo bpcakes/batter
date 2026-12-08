@@ -670,7 +670,6 @@ fn first_poll_requires_a_timer_before_opening_admission() {
 #[tokio::test(start_paused = true)]
 async fn abort_deadline_follows_the_stop_clock_and_only_moves_earlier() {
     let allowance = std::time::Duration::from_secs(3);
-    // A standalone coordinator has no phases, before or after drain.
     let standalone = Arc::new(Shared::new(Supervision::Standalone));
     standalone.request();
     assert_eq!(standalone.abort_deadline(), None);
@@ -688,12 +687,10 @@ async fn abort_deadline_follows_the_stop_clock_and_only_moves_earlier() {
         Some(requested + allowance)
     );
     assert!(!initial.was_rebound());
-    // Forced cancellation and later requests cannot extend the clock.
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     state.force_cancel();
     state.request();
     assert_eq!(state.abort_deadline(), Some(initial));
-    // An earlier native stop time tightens it.
     state.request_since(earlier);
     let tightened = state.abort_deadline().unwrap();
     assert_eq!(
@@ -717,7 +714,6 @@ async fn abort_deadline_changed_resolves_only_when_the_deadline_moves_earlier_on
         Some(requested + allowance)
     );
     assert!(!first.was_rebound());
-    // While the deadline stays put on the same clock, nothing resolves.
     let mut waiting = std::pin::pin!(first.changed());
     assert!(
         waiting
@@ -734,7 +730,6 @@ async fn abort_deadline_changed_resolves_only_when_the_deadline_moves_earlier_on
             .is_pending(),
         "no earlier deadline was published"
     );
-    // An earlier stop wakes the waiter with the new deadline.
     state.request_since(earliest);
     let moved = waiting
         .as_mut()
