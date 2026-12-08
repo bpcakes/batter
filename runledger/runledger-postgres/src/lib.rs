@@ -338,6 +338,7 @@
 
 use std::fmt;
 
+mod diagnostic;
 mod error;
 pub mod grants;
 pub mod jobs;

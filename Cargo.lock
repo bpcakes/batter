@@ -2858,6 +2858,7 @@ dependencies = [
 name = "runledger-postgres"
 version = "0.13.0"
 dependencies = [
+ "batter-core",
  "batter-sqlx",
  "chrono",
  "cron",
@@ -2877,6 +2878,7 @@ name = "runledger-runtime"
 version = "0.13.0"
 dependencies = [
  "async-trait",
+ "batter-core",
  "chrono",
  "cron",
  "futures-util",

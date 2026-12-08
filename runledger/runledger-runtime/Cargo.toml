@@ -33,6 +33,7 @@ large_stack_frames = "deny"
 
 [dependencies]
 async-trait = "0.1"
+batter-core.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 cron = { workspace = true }
 futures-util = "0.3"
