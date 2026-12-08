@@ -40,24 +40,7 @@ const fn legacy_workflow_read_scope(organization_id: Option<Uuid>) -> WorkflowRu
     }
 }
 
-/// Loads a workflow run using the legacy nullable visibility scope.
-///
-/// `None` retains its historical admin visibility across global and
-/// organization-owned workflow runs. Prefer
-/// [`get_workflow_run_by_id_with_scope`] for new code.
-pub async fn get_workflow_run_by_id(
-    pool: &DbPool,
-    organization_id: Option<Uuid>,
-    workflow_run_id: Uuid,
-) -> Result<Option<WorkflowRunDbRecord>> {
-    get_workflow_run_by_id_with_scope(
-        pool,
-        legacy_workflow_read_scope(organization_id),
-        workflow_run_id,
-    )
-    .await
-}
-
+/// Loads a workflow run by ID, returning `None` if it is absent or outside `scope`.
 pub async fn get_workflow_run_by_id_with_scope(
     pool: &DbPool,
     scope: WorkflowRunReadScope,
