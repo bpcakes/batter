@@ -2,6 +2,7 @@ mod command_impls;
 mod lifecycle_impls;
 mod operation_impls;
 mod policy_impls;
+mod service_impls;
 
 use std::{convert::Infallible, fmt, io, sync::Arc};
 use tokio::{sync::AcquireError, task::JoinError};

@@ -4,7 +4,10 @@ use batter_core::{
     cleanup::CleanupBudget,
     lifecycle::{ComponentExit, ProcessTaskError, ShutdownBudget, Supervisor},
     operation::OperationOwner,
-    service::{self, NoDiagnostics, ServiceReadinessError},
+    service::{
+        self, DiagnosticCompletion, DiagnosticOutcome, Diagnostics, NoDiagnostics,
+        ServiceReadinessError,
+    },
     startup::Startup,
 };
 use std::{fmt, io, sync::Arc, time::Duration};
@@ -171,4 +174,100 @@ fn process_task_error_diagnostic_cause_with_bridges_foreign_errors() {
     let terminated_cause =
         terminated.diagnostic_cause_with(|_| panic!("terminated must not invoke error mapper"));
     assert_eq!(terminated_cause.code, "process.task_terminated");
+}
+
+struct InstallPanicDiagnostics;
+
+impl Diagnostics for InstallPanicDiagnostics {
+    type Report = ();
+
+    fn install(
+        self,
+        _completion: DiagnosticCompletion,
+    ) -> impl Future<Output = Self::Report> + Send + 'static {
+        panic!("install boom {SECRET}");
+        #[allow(
+            unreachable_code,
+            reason = "satisfy return type after intentional panic"
+        )]
+        async {}
+    }
+}
+
+struct TaskPanicDiagnostics;
+
+impl Diagnostics for TaskPanicDiagnostics {
+    type Report = ();
+
+    async fn install(self, completion: DiagnosticCompletion) {
+        let _ = completion.wait().await;
+        panic!("task boom {SECRET}");
+    }
+}
+
+#[tokio::test]
+async fn diagnostic_outcome_projects_completed_install_panic_and_task_failure() {
+    let completed = DiagnosticOutcome::Completed(42_u32);
+    assert_eq!(
+        completed.diagnostic_cause().code,
+        "service.diagnostics_completed"
+    );
+    let projected = completed.diagnostic_cause_with(|count| {
+        assert_eq!(*count, 42);
+        DiagnosticCause::new("adapter.custom", "adapter custom report")
+    });
+    assert_eq!(projected.code, "adapter.custom");
+
+    let second = Duration::from_secs(1);
+    let cleanup = CleanupBudget::new(second, second, second).unwrap();
+    let budget = ShutdownBudget::new(second, second, second, cleanup).unwrap();
+    let make_startup = || {
+        Startup::protected(
+            Supervisor::new(budget),
+            OperationOwner::new(Duration::from_secs(5))
+                .unwrap()
+                .into_context(),
+            cleanup,
+            async move |scope| {
+                scope
+                    .registration()
+                    .register("worker", |startup| async move {
+                        let running = startup.acknowledge_started();
+                        running.draining().await;
+                        Ok(running.stopped())
+                    })
+                    .unwrap();
+                Ok::<(), io::Error>(())
+            },
+        )
+    };
+
+    let install_owner = service::start(make_startup(), InstallPanicDiagnostics);
+    let install_obs = install_owner.observer();
+    assert_eq!(install_obs.wait_ready().await, Ok(()));
+    install_owner.request_shutdown();
+    let install_completion = install_obs.wait().await;
+    assert_eq!(
+        install_completion.service().diagnostic_cause().code,
+        "shutdown.clean"
+    );
+    let install_diag = install_completion.diagnostics().diagnostic_cause();
+    assert_eq!(
+        install_diag.code,
+        "service.diagnostics_installation_panicked"
+    );
+    assert_redacted(install_diag);
+
+    let task_owner = service::start(make_startup(), TaskPanicDiagnostics);
+    let task_obs = task_owner.observer();
+    assert_eq!(task_obs.wait_ready().await, Ok(()));
+    task_owner.request_shutdown();
+    let task_completion = task_obs.wait().await;
+    assert_eq!(
+        task_completion.service().diagnostic_cause().code,
+        "shutdown.clean"
+    );
+    let task_diag = task_completion.diagnostics().diagnostic_cause();
+    assert_eq!(task_diag.code, "service.diagnostics_task_panicked");
+    assert_redacted(task_diag);
 }

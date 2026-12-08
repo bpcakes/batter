@@ -1,7 +1,7 @@
 use super::prefer_primary_metadata;
 use crate::{
-    MigrationCleanupError, MigrationLockTimeout, OnlineIndexExecutionError, OnlineIndexProblem,
-    OnlineIndexRollbackError, SchemaCompatibilityError,
+    MigrationCleanupError, MigrationLockTimeout, OnlineIndexExecutionError, OnlineIndexPhase,
+    OnlineIndexProblem, OnlineIndexRollbackError, SchemaCompatibilityError,
 };
 use batter_core::{DiagnosticCause, RedactedDiagnostic};
 use batter_sqlx::{PgSnapshotError, migrate_diagnostic_cause, sqlx_diagnostic_cause};
@@ -175,12 +175,20 @@ fn online_index_execution_cause(
         Some(restoration) => prefer_primary_metadata(primary, sqlx_diagnostic_cause(restoration)),
         None => (primary.sqlstate, primary.migration),
     };
-    DiagnosticCause::new(
-        "runledger.online_index_execution_failed",
-        "Runledger online index execution failed",
-    )
-    .with_sqlstate(sqlstate)
-    .with_migration(migration)
+    let (code, summary) = if error.phase() == OnlineIndexPhase::Restore {
+        (
+            "runledger.online_index_restore_failed",
+            "Runledger online index succeeded, but session restoration failed",
+        )
+    } else {
+        (
+            "runledger.online_index_execution_failed",
+            "Runledger online index execution failed",
+        )
+    };
+    DiagnosticCause::new(code, summary)
+        .with_sqlstate(sqlstate)
+        .with_migration(migration)
 }
 
 fn online_index_rollback_cause(

@@ -352,4 +352,32 @@ mod tests {
         assert_eq!(restore_cause.migration, Some(202609050001));
         assert_eq!(restore_cause.sqlstate, None);
     }
+
+    #[test]
+    fn online_index_restore_phase_is_distinct_from_build_failure() {
+        let build = SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+            "idx_job_queue_scope_created_id",
+            Some(202609050001),
+            OnlineIndexPhase::Build,
+            SchemaCompatibilityError::Query(db_error(Some("55P03"))),
+            None,
+        ));
+        let restore =
+            SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+                "idx_job_queue_scope_created_id",
+                Some(202609050001),
+                OnlineIndexPhase::Restore,
+                SchemaCompatibilityError::Query(db_error(Some("55P03"))),
+                None,
+            ));
+        let build_cause = build.diagnostic_cause();
+        let restore_cause = restore.diagnostic_cause();
+        assert_eq!(build_cause.code, "runledger.online_index_execution_failed");
+        assert_eq!(restore_cause.code, "runledger.online_index_restore_failed");
+        assert_ne!(build_cause.code, restore_cause.code);
+        assert_eq!(restore_cause.sqlstate, SqlState::parse("55P03"));
+        assert_eq!(restore_cause.migration, Some(202609050001));
+        assert_redacted(build_cause);
+        assert_redacted(restore_cause);
+    }
 }
