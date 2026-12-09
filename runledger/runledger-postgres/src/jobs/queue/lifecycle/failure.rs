@@ -209,12 +209,13 @@ pub async fn complete_job_failure(
     worker_id: &str,
     failure: &JobFailureUpdate<'_>,
 ) -> Result<()> {
-    complete_job_failure_for_lease(
+    complete_job_failure_with_outcome_for_lease(
         pool,
         JobLeaseIdentity::new(job_id, run_number, attempt, worker_id),
         failure,
     )
     .await
+    .map(|_| ())
 }
 
 pub async fn complete_job_failure_for_lease(

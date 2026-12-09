@@ -4,11 +4,11 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::jobs::{
     CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobEnqueue, JobEnqueueDisposition,
-    JobFailureUpdate, JobFailureUpdateKind, JobOrdinaryProgressUpdate, JobRequeueStatePolicy,
-    JobScope, RequeueableJobStatus, cancel_job, compare_and_requeue_job,
-    compare_and_requeue_job_tx, complete_job_failure, enqueue_job_with_outcome_tx,
-    enqueue_workflow_run, get_job_by_id, heartbeat_job, list_job_events, list_workflow_steps,
-    update_job_ordinary_progress,
+    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate,
+    JobRequeueStatePolicy, JobScope, RequeueableJobStatus, cancel_job, compare_and_requeue_job,
+    compare_and_requeue_job_tx, complete_job_failure_with_outcome_for_lease,
+    enqueue_job_with_outcome_tx, enqueue_workflow_run, get_job_by_id, heartbeat_job,
+    list_job_events, list_workflow_steps, update_job_ordinary_progress,
 };
 use runledger_postgres::{DbPool, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -960,12 +960,9 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
     )
     .await
     .expect("persist resumable progress before dead letter");
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt,
-        worker_id,
+        JobLeaseIdentity::new(claim.id, claim.run_number, claim.attempt, worker_id),
         &JobFailureUpdate {
             kind: JobFailureUpdateKind::Terminal,
             code: "job.test.dead_letter",
@@ -1004,15 +1001,17 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
     assert_eq!(second_claim.run_number, 2);
     assert_eq!(second_claim.progress_done, Some(900));
     assert_eq!(second_claim.checkpoint, Some(checkpoint));
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        second_claim.id,
-        second_claim.run_number,
-        second_claim.attempt,
-        second_claim
-            .worker_id
-            .as_deref()
-            .expect("second claimed worker id"),
+        JobLeaseIdentity::new(
+            second_claim.id,
+            second_claim.run_number,
+            second_claim.attempt,
+            second_claim
+                .worker_id
+                .as_deref()
+                .expect("second claimed worker id"),
+        ),
         &JobFailureUpdate {
             kind: JobFailureUpdateKind::Terminal,
             code: "job.test.dead_letter_again",

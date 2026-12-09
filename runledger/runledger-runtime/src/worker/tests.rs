@@ -14,9 +14,9 @@ use runledger_core::jobs::{
 use runledger_postgres::jobs::{
     JobCompletionUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureRetry, JobFailureUpdate,
     JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate,
-    claim_prestart_jobs, complete_job_failure, complete_job_success, enqueue_job,
-    enqueue_workflow_run, get_job_by_id, heartbeat_job, list_job_events, list_workflow_steps,
-    mark_job_running, reap_expired_leases, release_unstarted_job_claim,
+    claim_prestart_jobs, complete_job_failure_with_outcome_for_lease, complete_job_success,
+    enqueue_job, enqueue_workflow_run, get_job_by_id, heartbeat_job, list_job_events,
+    list_workflow_steps, mark_job_running, reap_expired_leases, release_unstarted_job_claim,
     update_job_ordinary_progress, upsert_job_definition_tx,
 };
 use runledger_test_support::{
