@@ -61,6 +61,23 @@ pub(crate) async fn atomic<T, E>(
     let owner = PgAtomicTransaction::begin_with_profile(pool, profile)
         .await
         .map_err(PgAtomicError::Begin)?;
+    run_scope(owner, work).await
+}
+
+pub(crate) async fn atomic_profiled_pool<T, E>(
+    database: &crate::PgProfiledPool,
+    work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+) -> Result<T, PgAtomicError<T, E>> {
+    let owner = PgAtomicTransaction::begin_profiled_pool(database)
+        .await
+        .map_err(PgAtomicError::Begin)?;
+    run_scope(owner, work).await
+}
+
+async fn run_scope<T, E>(
+    owner: PgAtomicTransaction,
+    work: impl AsyncFnOnce(&mut PgAtomicScope) -> Result<T, E>,
+) -> Result<T, PgAtomicError<T, E>> {
     let mut scope = PgAtomicScope::new(owner);
     let result = work(&mut scope).await;
     scope.finish(result).await
