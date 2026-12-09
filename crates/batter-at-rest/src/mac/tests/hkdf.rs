@@ -11,8 +11,6 @@ fn explicit_hkdf_matches_rfc_5869_case_one_prefix() {
     let key = MacKey::derive_hkdf(&input_key_material, Some(&salt), &info)
         .expect("non-empty RFC 5869 IKM must derive");
 
-    // The RFC vector publishes 42 output bytes. MacKey deliberately owns the
-    // first 32 bytes because HMAC-SHA256 keys in this crate are fixed-size.
     assert_eq!(key.bytes.as_ref().as_ref(), &expected);
     let expected_key = MacKey::from_bytes(expected);
     let tag = key.sign(b"rfc-5869-case-1-message");

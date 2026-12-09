@@ -38,32 +38,17 @@ const WORKFLOW_STEP_JOB_LINK_EXPAND_MIGRATION_VERSION: i64 = 202608240001;
 const WORKFLOW_STEP_JOB_LINK_CONTRACT_MIGRATION_VERSION: i64 = 202608240002;
 const JOB_SUMMARY_PAGINATION_MIGRATION_VERSION: i64 = 202609050001;
 const COMPATIBILITY_FENCE_EXEMPT_MIGRATION_VERSIONS: &[i64] = &[
-    // Adds replay lineage and a read-only metrics view without changing legacy writes.
     REPLAY_METRICS_MIGRATION_VERSION,
-    // Replaces only the metrics view definition; queue storage is unchanged.
     CONTINUATION_METRICS_VALIDATION_MIGRATION_VERSION,
-    // Adds opt-in columns and constraints whose defaults preserve legacy behavior.
     WORKFLOW_CONTINUATION_MIGRATION_VERSION,
-    // Adds a claim table that is unused until the coordinated enqueue API is called.
     WORKFLOW_ACTIVE_CLAIMS_MIGRATION_VERSION,
-    // Adds nullable retry-audit columns that legacy writers leave empty.
     HANDLER_RETRY_AUDIT_MIGRATION_VERSION,
-    // Adds nullable resource columns; legacy leasing remains compatible until
-    // an application opts a row into resource coordination.
     JOB_EXECUTION_RESOURCES_MIGRATION_VERSION,
-    // Adds recovery lineage and snapshots that legacy writers never invoke.
     WORKFLOW_RECOVERIES_MIGRATION_VERSION,
-    // Adds an opt-in intent table that older workers and non-retention writers
-    // ignore. Promoted rows deliberately fence linked-job deletion, so rollout
-    // must order application retention as documented by the public API.
     JOB_ENQUEUE_INTENTS_MIGRATION_VERSION,
-    // Refactors only the continuation metrics view query; its columns and
-    // result semantics are unchanged.
     CONTINUATION_METRICS_CTE_MIGRATION_VERSION,
-    // Keeps the legacy reciprocal column as a trigger-maintained projection so
-    // old and new binaries can coexist before the fenced contract migration.
     WORKFLOW_STEP_JOB_LINK_EXPAND_MIGRATION_VERSION,
-    JOB_SUMMARY_PAGINATION_MIGRATION_VERSION, // Additive pagination indexes.
+    JOB_SUMMARY_PAGINATION_MIGRATION_VERSION,
 ];
 const TEST_HARNESS_POOL_CONNECTIONS: u32 = 4;
 
@@ -207,7 +192,6 @@ async fn schema_snapshot_starts_after_authoritative_locks_settle() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await;
-    // Release even when the observation fails, so the fixture never strands a task.
     swap.commit().await.expect("atomic incompatible-state swap");
     let result = tokio::time::timeout(Duration::from_secs(10), verifier)
         .await
@@ -639,9 +623,6 @@ async fn seed_and_expand_workflow_job_links(pool: &PgPool) -> Uuid {
     .expect("insert workflow job-link run");
     let legacy_step_id = insert_job_workflow_step(pool, workflow_run_id, "legacy").await;
 
-    // The released writer populated both columns in one transaction because
-    // the baseline's deferred symmetry triggers rejected either one-sided
-    // shape at commit.
     let mut legacy_tx = pool.begin().await.expect("begin legacy writer tx");
     let legacy_job_id = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO job_queue (
@@ -678,8 +659,6 @@ async fn seed_and_expand_workflow_job_links(pool: &PgPool) -> Uuid {
         .expect("legacy writer inserts authoritative step relationship");
     legacy_tx.commit().await.expect("commit legacy writer tx");
 
-    // Simulate one-sided historical data from an externally disabled trigger;
-    // the expand migration must repair this before changing trigger semantics.
     sqlx::query(
         "ALTER TABLE workflow_steps
          DISABLE TRIGGER trg_workflow_steps_job_linkage_symmetry",
@@ -713,8 +692,6 @@ async fn seed_and_expand_workflow_job_links(pool: &PgPool) -> Uuid {
 }
 
 async fn assert_expand_mixed_writers(pool: &PgPool, workflow_run_id: Uuid) -> Uuid {
-    // The new writer stores only workflow_steps.job_id. The expand trigger
-    // projects it into the deprecated column for an old binary's readers.
     let new_step_id = insert_job_workflow_step(pool, workflow_run_id, "new-writer").await;
     let new_job_id = insert_direct_job(pool).await;
     sqlx::query("UPDATE workflow_steps SET job_id = $2 WHERE id = $1")
@@ -734,8 +711,6 @@ async fn assert_expand_mixed_writers(pool: &PgPool, workflow_run_id: Uuid) -> Uu
         Some(new_step_id)
     );
 
-    // An old writer remains valid during the same expand window by completing
-    // its established queue-insert/step-update dual-write transaction.
     let old_step_id = insert_job_workflow_step(pool, workflow_run_id, "old-writer").await;
     let mut old_tx = pool.begin().await.expect("begin old writer tx");
     let old_job_id = sqlx::query_scalar::<_, Uuid>(
@@ -937,8 +912,6 @@ async fn assert_expand_trigger_guard_rejections(pool: &PgPool) {
 }
 
 async fn assert_expand_trigger_modes(pool: &PgPool) {
-    // Firing on a safe superset of UPDATE statements still protects every
-    // relationship-column mutation and should not be rejected as schema drift.
     sqlx::query("DROP TRIGGER trg_workflow_steps_job_linkage_compatibility ON workflow_steps")
         .execute(pool)
         .await
@@ -1129,8 +1102,6 @@ async fn workflow_step_job_link_rollout_backfills_and_supports_mixed_writers() {
         .await;
 
     let workflow_run_id = seed_and_expand_workflow_job_links(&harness.pool).await;
-    // Apply later additive indexes while deliberately retaining expand-schema
-    // triggers and mixed writers; the contract migration remains unapplied.
     apply_runledger_migration(&harness.pool, JOB_SUMMARY_PAGINATION_MIGRATION_VERSION).await;
     let new_job_id = assert_expand_mixed_writers(&harness.pool, workflow_run_id).await;
     assert_expand_trigger_guard_rejections(&harness.pool).await;

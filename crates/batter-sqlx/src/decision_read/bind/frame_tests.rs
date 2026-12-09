@@ -39,9 +39,6 @@ impl Encode<'_, Postgres> for PanicIfEncoded<'_> {
     }
 }
 
-/// Probes `PgArgumentBuffer`'s `(len, capacity, ptr)` by binding a `NULL`
-/// parameter (4-byte `-1` length prefix) and optionally trimming capacity to
-/// `len + spare` so any subsequent buffer growth forces a reallocation.
 struct CapProbe<'a> {
     reserve_spare: Option<usize>,
     observed: &'a Cell<(usize, usize, usize)>,
@@ -129,8 +126,6 @@ fn query_bind_checks_prefix_and_exact_preflight_before_sqlx_allocates() {
     let scalar_json = json!("hi");
     assert_exact_query_boundary(&[&scalar_json][..], 20 + 4 + (1 + 4));
 
-    // When only 2 bytes remain in the frame, even SQL NULL (4-byte prefix)
-    // must fail before PgArguments::add runs.
     let budget = 128 * 1024;
     let called = AtomicBool::new(false);
     let mut args = EncodedArguments::new();
@@ -145,9 +140,6 @@ fn query_bind_checks_prefix_and_exact_preflight_before_sqlx_allocates() {
     assert!(!called.load(Ordering::SeqCst));
     assert_eq!(args.encoded_bytes(), budget - 2);
 
-    // Repeated borrowed text[], bytea[], and jsonb[] after a prior 96 KiB
-    // parameter must all reject through PgDecisionQuery::bind under a
-    // 128 KiB budget without expanding into a 320 MiB buffer.
     let text_chunk = "t".repeat(32 * 1024);
     let text_refs: Vec<&str> = vec![text_chunk.as_str(); 10_000];
     let byte_chunk = vec![0xab_u8; 32 * 1024];
@@ -214,10 +206,10 @@ fn rejected_jsonb_and_native_binds_never_grow_the_argument_buffer() {
     // rejection would append [0; 4] + payload (> 4 spare bytes) and reallocate.
     args.set_max_bytes(len_before + 4 + 60);
 
-    let one_byte_over_scalar = json!({"k": "a".repeat(52)}); // 1 + 60 = 61 bytes > 60
+    let one_byte_over_scalar = json!({"k": "a".repeat(52)});
     let large_scalar = json!({"payload": "x".repeat(4096)});
     let elem = json!({"p": "y".repeat(20)});
-    let two_elem_over: Vec<&Value> = vec![&elem, &elem]; // 20 + 8 + 2*(1+28) = 86 > 60
+    let two_elem_over: Vec<&Value> = vec![&elem, &elem];
     let repeated_over: Vec<&Value> = vec![&large_scalar; 10_000];
     let wide_text = "z".repeat(61);
     let text_arr = ["a".repeat(20), "b".repeat(20)];
@@ -246,8 +238,6 @@ fn rejected_jsonb_and_native_binds_never_grow_the_argument_buffer() {
         assert_eq!(args.encoded_bytes(), len_before);
     }
 
-    // Also verify depth rejection happens before PgArguments::add even when
-    // plenty of byte budget remains.
     args.set_max_bytes(len_before + 4 + 4096);
     let deep = nested_array(MAX_JSONB_CONTAINER_DEPTH + 1);
     let deep_arr = [None, Some(&deep)];
@@ -265,9 +255,6 @@ fn rejected_jsonb_and_native_binds_never_grow_the_argument_buffer() {
         assert_eq!(args.encoded_bytes(), len_before);
     }
 
-    // Bind a final 4-byte NULL probe: if none of the rejections above grew the
-    // buffer, this fits inside the 4 reserved spare bytes with identical
-    // capacity and backing pointer.
     args.add_oid_bound(CapProbe {
         reserve_spare: None,
         observed: &after,

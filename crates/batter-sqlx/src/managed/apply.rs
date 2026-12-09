@@ -1,5 +1,3 @@
-//! Library-ordered migrate-then-apply on one leased connection.
-
 use crate::CompletionStatus;
 use crate::migration::{NoTxMigrationPolicy, validate_migrator};
 
@@ -284,13 +282,9 @@ async fn apply(
     execute(connection, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .await
         .map_err(statement)?;
-    // Validate SQL-language bodies against the migrated catalog regardless of
-    // the session default.
     execute(connection, "SET LOCAL check_function_bodies = on")
         .await
         .map_err(statement)?;
-    // Library statements and rendering run under the canonical settings;
-    // `create` restores the session's own values around each source.
     let settings = RenderSettings::apply(connection).await.map_err(statement)?;
     let (rows, origin) = lock_ledger(connection, manifest).await?;
     let authorized = release::authorize(manifest, &rows, origin)?;
@@ -316,8 +310,6 @@ async fn apply(
     ))
 }
 
-/// Retire, drop and execute what this apply changes, and return the executed
-/// entries and the retired counts.
 async fn execute_changes<'m>(
     connection: &mut PgConnection,
     settings: &RenderSettings,
@@ -355,8 +347,6 @@ async fn execute_changes<'m>(
         let holder = live.get(object.identity()).and_then(|live| live.kind);
         drop_holder(connection, object, holder).await?;
     }
-    // Routines first, so a trigger of either kind binds the body this
-    // transaction installs.
     for trigger_phase in [false, true] {
         for object in pending
             .iter()
@@ -368,8 +358,6 @@ async fn execute_changes<'m>(
     Ok((pending, retired))
 }
 
-/// Every declared object as installed now, with its oid and rendered hash;
-/// an object absent or of another kind fails the apply.
 pub(super) async fn installed_objects<'m>(
     connection: &mut PgConnection,
     manifest: &'m ManagedObjectManifest,
@@ -390,8 +378,6 @@ pub(super) async fn installed_objects<'m>(
         .collect()
 }
 
-/// The entries whose ledger row is absent, whose kind or source checksum
-/// changed, or whose live definition no longer renders to the recorded hash.
 fn pending_entries<'m>(
     manifest: &'m ManagedObjectManifest,
     recorded: &HashMap<&str, &catalog::LedgerRow>,
@@ -424,8 +410,6 @@ fn live_kinds(
         .filter_map(|object| object.kind.map(|kind| (object.oid, kind)))
 }
 
-/// Create the ledger when absent, lock it against concurrent appliers and
-/// verifiers, and return its rows after checking its exact shape.
 async fn lock_ledger(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
@@ -474,14 +458,8 @@ async fn lock_ledger(
     Ok((catalog::load_ledger_rows(connection, ledger).await?, origin))
 }
 
-/// Execute one source statement and require that it wrote exactly its
-/// declared identity, of its declared kind, in this transaction.
-///
-/// A trigger that PostgreSQL cannot replace in place was dropped by
-/// [`drop_holder`] earlier in this transaction, which holds `ACCESS EXCLUSIVE`
-/// on its table until commit, so no other session reads or writes the table
-/// while the trigger is absent or observes the new trigger bound to an
-/// earlier routine body.
+// Replaced triggers were already dropped earlier in this txn under ACCESS
+// EXCLUSIVE, blocking concurrent table access until commit.
 async fn create(
     connection: &mut PgConnection,
     settings: &RenderSettings,
@@ -522,9 +500,8 @@ async fn create(
     }
 }
 
-/// Revoke `PUBLIC` `EXECUTE` where `PUBLIC` holds it, then require that it no
-/// longer does: a revoke by a role that did not grant the privilege succeeds
-/// with only a warning.
+// Re-check after REVOKE: revoking a privilege granted by another role
+// succeeds in PostgreSQL with only a warning.
 async fn revoke_public_execute(
     connection: &mut PgConnection,
     installed: &[(&ManagedObject, i64, [u8; 32])],
@@ -561,8 +538,6 @@ async fn revoke_public_execute(
     }
 }
 
-/// Replace ledger rows: drop undeclared rows, upsert re-executed entries and
-/// record the set row. Rows of unchanged entries keep their original time.
 async fn record(
     connection: &mut PgConnection,
     authorized: release::AuthorizedRelease<'_>,

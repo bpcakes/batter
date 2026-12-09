@@ -1,14 +1,9 @@
-//! Stack-safe iterative JSON text counting, bounded encoding, and non-recursive
-//! owned [`serde_json::Value`] disposal for [`super::jsonb`].
-
 use super::frame::BIND_FRAME_LIMIT_ERR;
 use serde_json::Value;
 use sqlx::error::BoxDynError;
 use std::io::Write;
 
-/// Maximum enclosing JSON array/object depth accepted on bind, matching
-/// `serde_json::Deserializer`'s default `remaining_depth = 128` limit (`127`
-/// nested containers around leaf values).
+// Matches serde_json default remaining_depth=128 (127 nested containers).
 pub(super) const MAX_JSONB_CONTAINER_DEPTH: usize = 127;
 
 fn check_limit(current: usize, additional: usize, limit: usize) -> Result<usize, BoxDynError> {
@@ -272,9 +267,6 @@ fn push_container(value: Value, worklist: &mut Vec<OwnedChildren>) {
     }
 }
 
-/// Drop an owned [`Value`] without recursing on the call stack or copying
-/// sibling elements into a second buffer. Owning iterators consume children
-/// from each container's existing allocation using `O(depth)` worklist frames.
 pub(super) fn drop_value_iteratively(root: Value) {
     let mut worklist = Vec::new();
     drop_value_with_worklist(root, &mut worklist);

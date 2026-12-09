@@ -53,7 +53,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let secret = env::var("RUNLIMIT_KEY_SECRET")?;
     let key_hasher = KeyHasher::new(secret.as_bytes())?;
 
-    // Address extraction and subject normalization remain application-owned.
     let client = key_hasher.hash_for(&client_policy, b"client-network:192.0.2.4");
     let identity = key_hasher.hash_for(&identity_policy, b"user@example.test");
 

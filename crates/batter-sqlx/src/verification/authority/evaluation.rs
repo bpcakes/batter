@@ -1,9 +1,6 @@
 use super::super::report::{Finding, VerificationError};
 use std::task::Poll;
 
-/// One budget shared by every phase of captured-catalog evaluation.
-/// Checkpoints count object/role visits, not elapsed time. The owned operation
-/// observes its cancellation and clock whenever a checkpoint returns Pending.
 pub(crate) struct Evaluation {
     visits: usize,
     observed_findings: usize,

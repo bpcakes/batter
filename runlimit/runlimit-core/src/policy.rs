@@ -145,8 +145,6 @@ impl QuotaPeriod {
             });
         }
 
-        // Both conversions are guaranteed by the checks above; they are kept as
-        // errors rather than panics so this path never unwinds.
         let millis = u64::try_from(period.as_millis()).map_err(|_| QuotaPeriodError::TooLarge {
             actual: period,
             maximum: MAX_WINDOW,
@@ -183,7 +181,6 @@ impl QuotaPeriod {
         self.0.get().cast_signed()
     }
 
-    /// The period scaled by `factor`, saturating, and capped at `cap`.
     pub(crate) fn scaled(self, factor: NonZeroU64, cap: Self) -> Self {
         Self(self.0.saturating_mul(factor).min(cap.0))
     }
@@ -527,7 +524,6 @@ fn fingerprint(
     limit: Capacity,
     window: QuotaPeriod,
 ) -> PolicyFingerprint {
-    // v1 = domain || id || NUL || scope || NUL || limit_u64_be || window_ms_u64_be
     let mut digest = Sha256::new();
     digest.update(FIXED_WINDOW_FINGERPRINT_DOMAIN);
     digest.update(id.as_str().as_bytes());
@@ -756,8 +752,6 @@ fn gcra_fingerprint(
     period: QuotaPeriod,
     burst_capacity: Capacity,
 ) -> PolicyFingerprint {
-    // v1 = domain || id || NUL || scope || NUL || quota_u64_be
-    //      || period_ms_u64_be || burst_capacity_u64_be
     let mut digest = Sha256::new();
     digest.update(GCRA_FINGERPRINT_DOMAIN);
     digest.update(id.as_str().as_bytes());

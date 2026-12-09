@@ -1,6 +1,3 @@
-//! The one schema a limiter's tables live in, and the `search_path` every
-//! limiter transaction and migration runs under.
-
 use std::{fmt, sync::Arc};
 
 use thiserror::Error;
@@ -81,12 +78,10 @@ impl PostgresSchema {
         &self.0.name
     }
 
-    /// The name as one quoted identifier, as `to_regnamespace` reads it.
     pub(crate) fn quoted(&self) -> &str {
         &self.0.quoted
     }
 
-    /// The `search_path` value the limiter pins: the schema, then `pg_temp`.
     pub(crate) fn search_path(&self) -> &str {
         &self.0.search_path
     }
@@ -129,7 +124,6 @@ pub enum SchemaPolicyError {
     PublicCreateAllowed,
 }
 
-/// A schema for unit tests whose pools never connect.
 #[cfg(test)]
 pub(crate) fn unit_test_schema() -> PostgresSchema {
     PostgresSchema::new("runlimit_unit").expect("a valid schema name")

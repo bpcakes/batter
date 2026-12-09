@@ -20,7 +20,6 @@ use std::{process::ExitCode, str::FromStr, time::Duration};
     reason = "the complete verification walkthrough reads in execution order"
 )]
 async fn main() -> ExitCode {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     if std::env::var_os("BATTER_VERIFY_ALLOW_LATER").is_some() {
         eprintln!(
@@ -134,7 +133,6 @@ async fn main() -> ExitCode {
     let context = batter::operation::OperationOwner::new(Duration::from_secs(30))
         .map(|owner| owner.into_context())
         .expect("constant verification budget is valid");
-    // Lazy pool construction performs no connection work outside the operation.
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_lazy_with(options);
@@ -246,9 +244,6 @@ fn build_role(
         })
         .row_type_public_usage(AuthorityAllowance::Allow),
     )?;
-    // A superuser can own arbitrary objects through catalog paths whose pinned-role
-    // dependencies are not exhaustively visible. Its explicit opt-in therefore
-    // disables the narrower current-database ownership conclusion too.
     manifest.database_ownership(if !allow_owner && !allow_superuser {
         AuthorityAllowance::Deny
     } else {

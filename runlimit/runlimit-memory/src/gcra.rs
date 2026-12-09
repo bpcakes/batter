@@ -27,8 +27,6 @@ mod gcra_algorithm {
 
     pub(crate) struct GcraAlgorithm;
 
-    /// Single-use, non-`Copy` GCRA consumption proof constructed only by
-    /// [`GcraAlgorithm::evaluate`].
     pub(crate) struct PendingConsumption {
         counter_key: CounterKey,
         pending: PendingAllowance,

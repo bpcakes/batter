@@ -1,6 +1,3 @@
-//! Deterministic stalls at the handoff and socket writer, using the production
-//! connection driver and gate. The peer never drives the client connection.
-
 use super::*;
 use crate::{Exchange, ResponseLimit, StartRefusal, send};
 use bytes::Bytes;
@@ -119,8 +116,6 @@ async fn expired_or_cancelled_handoff_never_submits_a_request() {
 
 #[tokio::test(start_paused = true)]
 async fn stalled_exchange_has_no_background_writer_and_never_resumes_writing_after_stop() {
-    // Exercise a queued request (zero written) and a partially written body,
-    // with both interruption reasons. These are the two late-write windows.
     for partial in [false, true] {
         for cancel in [false, true] {
             let cancelled_flag = AtomicBool::new(false);
@@ -172,8 +167,6 @@ async fn stalled_exchange_has_no_background_writer_and_never_resumes_writing_aft
             writable.store(true, Ordering::SeqCst);
             let mut received = vec![0; before];
             peer.read_exact(&mut received).await.unwrap();
-            // Make the writer runnable without polling its exchange. A spawned
-            // connection task would now send the queued request/body.
             tokio::task::yield_now().await;
             assert_eq!(
                 written.load(Ordering::SeqCst),

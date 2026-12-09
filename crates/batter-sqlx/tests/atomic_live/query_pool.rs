@@ -241,8 +241,6 @@ async fn pooled_query_observed_output_survives_cleanup_cancellation() -> Result 
         let value = queries
             .fetch_one(sqlx::query("SELECT 42::bigint AS value").map(
                 |row: sqlx::postgres::PgRow| {
-                    // SQLx has observed the native result. Its mapper cancels before
-                    // the lease's asynchronous BEGIN/ROLLBACK return handshake.
                     owner.cancel();
                     row.get::<i64, _>("value")
                 },

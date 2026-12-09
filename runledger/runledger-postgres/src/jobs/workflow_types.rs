@@ -26,18 +26,15 @@ pub struct WorkflowRunDbRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Classified result of enqueueing with a reusable workflow active key.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum EnqueueActiveWorkflowOutcome {
-    /// A new workflow run and active claim were inserted.
     Inserted(WorkflowRunDbRecord),
     /// The active key is still owned by a prior non-quiesced workflow run.
     ///
     /// This can be a terminal canceled run whose live handler lease has not
     /// quiesced yet.
     ExistingActive(WorkflowRunDbRecord),
-    /// The permanent idempotency key matched an identical prior request.
     ExistingIdempotent(WorkflowRunDbRecord),
 }
 
@@ -50,7 +47,6 @@ impl EnqueueActiveWorkflowOutcome {
     }
 }
 
-/// Recovery shape. New modes may be added without changing lineage storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WorkflowRecoveryMode {
@@ -67,7 +63,6 @@ impl WorkflowRecoveryMode {
     }
 }
 
-/// Request for an immutable, lineage-linked workflow replay.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WorkflowRecoveryRequest<'a> {
@@ -88,10 +83,6 @@ pub struct WorkflowRecoveryRequest<'a> {
 }
 
 impl<'a> WorkflowRecoveryRequest<'a> {
-    /// Creates a recovery request for an exactly global source.
-    ///
-    /// Use [`Self::organization_id`] for an organization-owned source and
-    /// [`Self::source_step_id`] to add optional audit lineage.
     #[must_use]
     pub const fn new(
         source_run_id: Uuid,
@@ -109,15 +100,12 @@ impl<'a> WorkflowRecoveryRequest<'a> {
         }
     }
 
-    /// Selects an organization-owned source instead of an exactly global one.
     #[must_use]
     pub const fn organization_id(mut self, organization_id: Uuid) -> Self {
         self.organization_id = Some(organization_id);
         self
     }
 
-    /// Records the source step that motivated recovery without narrowing the
-    /// full-workflow replay.
     #[must_use]
     pub const fn source_step_id(mut self, source_step_id: Uuid) -> Self {
         self.source_step_id = Some(source_step_id);
@@ -125,21 +113,16 @@ impl<'a> WorkflowRecoveryRequest<'a> {
     }
 }
 
-/// Whether a recovery request created a run or resolved idempotently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WorkflowRecoveryDisposition {
-    /// A new recovery run and lineage row were committed.
     Inserted,
-    /// The same source and request key already produced this run.
     Existing,
 }
 
-/// Classified result of immutable workflow recovery.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WorkflowRecoveryOutcome {
-    /// The newly inserted or previously existing recovery run.
     pub run: WorkflowRunDbRecord,
     pub disposition: WorkflowRecoveryDisposition,
 }
@@ -220,11 +203,8 @@ pub struct WorkflowRunCountFilter<'a> {
 /// global and organization-owned rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowRunReadScope {
-    /// Match only a workflow run whose `organization_id` is `NULL`.
     Global,
-    /// Match only workflow runs owned by this exact organization.
     Organization(Uuid),
-    /// Match workflow runs regardless of organization ownership.
     Admin,
 }
 
@@ -250,7 +230,6 @@ impl WorkflowRunReadScope {
     }
 }
 
-/// Explicit-scope input for listing workflow runs.
 #[derive(Debug, Clone)]
 pub struct WorkflowRunReadListFilter<'a> {
     pub scope: WorkflowRunReadScope,
@@ -260,7 +239,6 @@ pub struct WorkflowRunReadListFilter<'a> {
     pub offset: i64,
 }
 
-/// Explicit-scope input for counting workflow runs.
 #[derive(Debug, Clone)]
 pub struct WorkflowRunReadCountFilter<'a> {
     pub scope: WorkflowRunReadScope,
@@ -325,10 +303,6 @@ pub struct AppendWorkflowStepsResult {
     pub outcome: AppendWorkflowStepsOutcome,
 }
 
-/// Compatibility alias for the former handle-only scope name.
-///
-/// Handles now use [`WorkflowRunReadScope`] so their status, run, and result
-/// reads share the same visibility model as the public workflow read APIs.
 pub type WorkflowRunHandleScope = WorkflowRunReadScope;
 
 #[derive(Clone)]
@@ -362,7 +336,6 @@ pub struct WorkflowRunWaitOptions {
     pub poll_interval: Duration,
 }
 
-/// Default workflow result wait timeout used by [`WorkflowRunWaitOptions`].
 pub const DEFAULT_WORKFLOW_RUN_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl Default for WorkflowRunWaitOptions {
@@ -380,11 +353,6 @@ pub struct WorkflowRunResultRecord {
     pub workflow_type: WorkflowTypeName,
     pub organization_id: Option<Uuid>,
     pub result_step_key: StepKeyName,
-    /// JSON output produced by the declared result step.
-    ///
-    /// If the workflow succeeds but the declared result step did not persist
-    /// output, [`WorkflowRunHandle::get_result`] returns
-    /// [`WorkflowRunHandleError::ResultMissing`].
     pub result: Value,
     pub finished_at: DateTime<Utc>,
 }

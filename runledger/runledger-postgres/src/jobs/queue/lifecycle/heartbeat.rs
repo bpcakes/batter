@@ -25,7 +25,6 @@ pub async fn heartbeat_job(
     .await
 }
 
-/// Renews an exact live job lease.
 pub async fn heartbeat_job_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,

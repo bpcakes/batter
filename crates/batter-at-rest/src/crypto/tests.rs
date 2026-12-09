@@ -233,8 +233,6 @@ struct FailingRandom;
 
 impl RandomSource for FailingRandom {
     fn fill(&mut self, destination: &mut [u8]) -> Result<(), Error> {
-        // getrandom permits modified output on failure. Never treat a partial
-        // fill as a usable key or nonce, including during changed-key rewrap.
         let partial = destination.len() / 2;
         destination[..partial].fill(0xa5);
         Err(Error::RandomnessUnavailable)

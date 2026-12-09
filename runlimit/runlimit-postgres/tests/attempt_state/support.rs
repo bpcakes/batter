@@ -1,5 +1,3 @@
-//! The script vocabulary, the observation recorder, the scripted memory clock
-//! and the migrated disposable schema shared by the attempt state tests.
 use crate::schema::IsolatedSchema;
 use runlimit_core::{
     PolicyId, QuotaPeriod, ScopeId,
@@ -23,23 +21,17 @@ pub const MINUTE: u64 = 60_000;
 
 #[derive(Clone, Copy)]
 pub enum Step {
-    /// Moves both clocks forward by this many minutes.
     Advance(u64),
-    /// Admits; an admitted receipt takes the next receipt index.
     Admit,
-    /// Completes the receipt with this index.
     Complete(usize, AttemptOutcome),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Seen {
     Admitted,
-    /// Whole minutes until the live lease expires, rounded up.
     Busy(u64),
-    /// Whole minutes of remaining backoff, rounded up.
     Backoff(u64),
     StorageCapacity,
-    /// Outcome, consecutive failures and the exact delay in minutes.
     Applied(AttemptOutcome, u32, u64),
     Stale,
     CommitUncertain,
@@ -105,7 +97,6 @@ pub fn policy() -> AttemptPolicy {
     .unwrap()
 }
 
-/// One disposable schema holding the attempt table.
 pub struct Database(IsolatedSchema);
 impl Deref for Database {
     type Target = IsolatedSchema;
@@ -123,8 +114,6 @@ impl Database {
             .unwrap();
         Self(schema)
     }
-    /// Moves the server clock by `minutes` relative to every stored instant:
-    /// forward when positive, backwards when negative.
     pub async fn advance(&self, minutes: i64) {
         sqlx::query(
             "UPDATE runlimit_attempts SET last_failure_ms=last_failure_ms-$1,\

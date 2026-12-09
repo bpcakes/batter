@@ -11,13 +11,9 @@ pub const JOB_SCHEDULE_MAX_JITTER_SECONDS: i32 = 86_400;
 
 #[derive(Clone, Debug)]
 pub struct JobScheduleRecord {
-    /// Stable schedule row identifier.
     pub id: Uuid,
-    /// Unique schedule name.
     pub name: String,
-    /// Job type enqueued whenever the schedule fires.
     pub job_type: JobTypeName,
-    /// Optional organization scope copied into jobs created by this schedule.
     pub organization_id: Option<Uuid>,
     /// JSON payload template copied into each scheduled job before runtime
     /// schedule metadata is merged.
@@ -29,10 +25,7 @@ pub struct JobScheduleRecord {
     /// Schedule upserts preserve this value for existing rows; use
     /// `set_job_schedule_active` to pause or resume a schedule intentionally.
     pub is_active: bool,
-    /// Maximum deterministic jitter, in seconds, applied when computing the next
-    /// fire cursor. Must not exceed [`JOB_SCHEDULE_MAX_JITTER_SECONDS`].
     pub max_jitter_seconds: i32,
-    /// Next UTC instant at which this schedule is due for materialization.
     pub next_fire_at: DateTime<Utc>,
 }
 
@@ -58,11 +51,9 @@ pub struct JobScheduleRecord {
 pub struct JobScheduleUpsert<'a> {
     /// Stable unique schedule name without surrounding whitespace.
     pub name: &'a str,
-    /// Job type to enqueue whenever the schedule fires.
     pub job_type: JobType<'a>,
     /// Optional organization scope for enqueued jobs on first insert.
     pub organization_id: Option<Uuid>,
-    /// JSON payload copied into each job created by the scheduler.
     pub payload_template: &'a Value,
     /// UTC cron expression without surrounding whitespace, validated on upsert
     /// and parsed again when the schedule fires.
@@ -76,7 +67,6 @@ pub struct JobScheduleUpsert<'a> {
     pub max_jitter_seconds: i32,
 }
 
-/// One catalog-owned schedule sync entry.
 #[derive(Clone, Debug)]
 pub struct JobScheduleCatalogSyncEntry<'a> {
     /// Schedule definition fields to upsert. Unlike plain schedule upserts,
@@ -85,10 +75,8 @@ pub struct JobScheduleCatalogSyncEntry<'a> {
     pub upsert: JobScheduleUpsert<'a>,
 }
 
-/// Result returned by [`crate::jobs::sync_catalog_job_schedules_tx`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct JobScheduleCatalogSyncReport {
-    /// Schedule names upserted and active state applied during this sync.
     pub synced_schedule_names: Vec<String>,
 }

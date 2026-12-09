@@ -163,7 +163,6 @@ impl Endpoint {
     }
 }
 
-/// A PostgreSQL endpoint qualified for the serving process.
 #[derive(Clone)]
 pub(super) struct ServingEndpoint(Endpoint);
 
@@ -181,7 +180,6 @@ impl ServingEndpoint {
     }
 }
 
-/// A PostgreSQL endpoint qualified only for offline maintenance.
 #[derive(Clone)]
 pub(super) struct MaintenanceEndpoint(Endpoint);
 

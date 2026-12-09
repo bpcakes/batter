@@ -1,23 +1,10 @@
-//! Conservative lexical validation of one managed-object statement.
-//!
-//! The scanner follows PostgreSQL's lexical rules only as far as needed to find
-//! the statement header and its end: whitespace, `--` and nested `/* */`
-//! comments, standard and `E''` strings, quoted identifiers, dollar quotes and
-//! positional parameters. Statement termination follows `psql`'s heuristic for
-//! `BEGIN ATOMIC` routine bodies, so a source file that `psql` runs as one
-//! statement is accepted here as one statement.
-
 use super::{Identity, MAX_SOURCE_BYTES, ManagedObjectError, ManagedObjectKind};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Token<'a> {
-    /// An unquoted word: keyword, identifier or number text, as written.
     Word(&'a str),
-    /// A quoted identifier with doubled quotes collapsed.
     Quoted(String),
-    /// One punctuation or operator character.
     Punct(u8),
-    /// A string constant, dollar-quoted string or positional parameter.
     Literal,
 }
 
@@ -149,7 +136,6 @@ fn block_comment(bytes: &[u8], start: usize) -> Result<usize, ManagedObjectError
     Err(ManagedObjectError::SourceStatement)
 }
 
-/// Return the index after the closing quote of a string starting at `start`.
 fn string(bytes: &[u8], start: usize, escapes: StringSyntax) -> Result<usize, ManagedObjectError> {
     let escapes = escapes == StringSyntax::Escaped;
     let mut index = start + 1;
@@ -190,7 +176,6 @@ fn quoted_identifier(bytes: &[u8], start: usize) -> Result<(String, usize), Mana
     Err(ManagedObjectError::SourceStatement)
 }
 
-/// Return the index after an opening `$tag$` delimiter at `start`.
 fn dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
     let mut index = start + 1;
     match bytes.get(index) {
@@ -288,8 +273,6 @@ impl<'a> Cursor<'_, 'a> {
         matched
     }
 
-    /// One identifier as PostgreSQL resolves it: unquoted words fold ASCII
-    /// letters to lowercase; quoted identifiers keep their exact spelling.
     fn identifier(&mut self) -> Option<String> {
         let identifier = match self.peek()? {
             Token::Word(word) => word.to_ascii_lowercase(),
@@ -313,8 +296,6 @@ impl<'a> Cursor<'_, 'a> {
         Ok((schema, name))
     }
 
-    /// `{BEFORE | AFTER | INSTEAD OF} event [OR event ...] ON`, where an event is
-    /// `INSERT`, `DELETE`, `TRUNCATE` or `UPDATE [OF column [, ...]]`.
     fn trigger_events(&mut self) -> Result<(), ManagedObjectError> {
         let timed = self.keyword("before")
             || self.keyword("after")
@@ -351,10 +332,6 @@ impl<'a> Cursor<'_, 'a> {
     }
 }
 
-/// Accept one statement with at most one trailing semicolon. Inside a
-/// `CREATE FUNCTION` or `CREATE PROCEDURE` statement, `psql` treats unquoted
-/// `BEGIN` ... `END` (and `CASE` ... `END` within it) outside parentheses as a
-/// `BEGIN ATOMIC` body whose semicolons do not end the statement.
 fn single_statement(
     tokens: &[Token<'_>],
     routine: StatementKind,

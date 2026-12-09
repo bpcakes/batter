@@ -81,11 +81,10 @@ pub async fn shared_retry_and_close() -> ProbeResult {
     phase(&left, CleanupPhase::AwaitingRetry).await;
     phase(&right, CleanupPhase::AwaitingRetry).await;
     let pool = admin().await?;
-    control.retry_with(pool.clone()); // One request must wake both independent runs.
+    control.retry_with(pool.clone());
     let (mut left, mut right) = (left, right);
     let (a, b) = tokio::join!(left.wait_for(BOUND), right.wait_for(BOUND));
     assert!(a.unwrap().is_some() && b.unwrap().is_some());
-    // Both drivers finish before either consumer closes their shared pool.
     let a = ObservedRun::new(left, control.clone(), pool.clone(), catalog.clone())
         .finish(BOUND)
         .await?;
@@ -123,7 +122,7 @@ pub async fn replacement_before_first_attempt() -> ProbeResult {
         });
     tokio::time::timeout(BOUND, entered).await??;
     assert!(run.cleanup_progress().is_empty());
-    control.retry_with(original); // Unread updates before cleanup coalesce.
+    control.retry_with(original);
     control.retry_with(replacement.clone());
     release.send(()).unwrap();
     let report = ObservedRun::new(run, control, replacement, catalog.clone())

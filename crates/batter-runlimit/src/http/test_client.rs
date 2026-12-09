@@ -1,5 +1,3 @@
-//! The explicit synthetic test transport of a prepared quota boundary.
-
 use axum::{
     body::Body,
     extract::{ConnectInfo, Request},
@@ -35,7 +33,6 @@ use std::net::SocketAddr;
 /// ```
 #[derive(Clone)]
 pub struct TestClient {
-    /// Built only by `PreparedHttp::in_process`.
     pub(super) client: RouterClient,
 }
 

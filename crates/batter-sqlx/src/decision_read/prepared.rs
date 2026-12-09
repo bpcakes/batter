@@ -1,21 +1,7 @@
-//! Private one-statement wire driver for [`super::PgDecisionRead`].
-//!
-//! `PgDecisionRead` extracts the query's owned SQL text and `PgArguments`
-//! before acquiring a connection, then runs the bound statement directly on
-//! `&mut PgConnection` without exposing or implementing [`sqlx::Executor`].
-//! Because `Bound::take_arguments` always supplies `Some(PgArguments)`, SQLx
-//! always uses the extended protocol (`Parse`, `Bind`, `Execute`), never its
-//! multi-command simple query protocol.
-//!
-//! Every response is drained through `CommandComplete` and `ReadyForQuery`
-//! before any row decoder runs:
-//! - a text with no command yields `EmptyQueryResponse` without `CommandComplete`
-//!   and fails closed with [`WireFailure::NoCommand`];
-//! - `fetch_single` tracks cardinality explicitly (`Zero`, `One`, `Multiple`)
-//!   and fails closed with [`WireFailure::MultipleRows`] when a completed
-//!   command yields more than one row.
-
-use super::PgDecisionDecode;
+use super::{
+    PgDecisionDecode, PgDecisionExecute,
+    checked::{ExecuteRows, validate_void_row},
+};
 use futures_util::TryStreamExt;
 use sqlx::{
     Connection, Either, Execute as SqlxExecute, Executor, PgConnection, Postgres, SqlStr,
@@ -43,6 +29,11 @@ enum SingleRow {
     Zero,
     One(PgRow),
     Multiple,
+}
+
+pub(super) struct ExecuteOutput {
+    result: PgQueryResult,
+    unexpected_row: Option<sqlx::Error>,
 }
 
 impl<'c> Prepared<'c> {
@@ -92,17 +83,32 @@ impl<'c> Prepared<'c> {
         self,
         sql: SqlStr,
         arguments: PgArguments,
-    ) -> Result<PgQueryResult, WireFailure> {
-        self.collect(sql, arguments, PgQueryResult::default(), |total, step| {
-            if let Either::Left(result) = step {
-                total.extend([result]);
-            }
-        })
+        rows: ExecuteRows,
+    ) -> Result<ExecuteOutput, WireFailure> {
+        self.collect(
+            sql,
+            arguments,
+            ExecuteOutput {
+                result: PgQueryResult::default(),
+                unexpected_row: None,
+            },
+            |output, step| match step {
+                Either::Left(result) => output.result.extend([result]),
+                Either::Right(row) => match rows {
+                    ExecuteRows::Ignore => {}
+                    ExecuteRows::VoidOnly => {
+                        if output.unexpected_row.is_none()
+                            && let Err(error) = validate_void_row(&row)
+                        {
+                            output.unexpected_row = Some(error);
+                        }
+                    }
+                },
+            },
+        )
         .await
     }
 
-    /// Drain the driver stream through `CommandComplete` and `ReadyForQuery`
-    /// before releasing accumulated output to any caller row decoder.
     async fn collect<T>(
         self,
         sql: SqlStr,
@@ -131,7 +137,6 @@ impl fmt::Debug for Prepared<'_> {
     }
 }
 
-/// Owned SQL text and OID-bound parameters handed once to `PgConnection`.
 struct Bound {
     sql: SqlStr,
     supply: Supply,
@@ -156,7 +161,6 @@ impl SqlxExecute<'static, Postgres> for Bound {
         self.sql
     }
 
-    // Always describe on the decision connection itself.
     fn statement(&self) -> Option<&PgStatement> {
         None
     }
@@ -253,19 +257,22 @@ impl<D: PgDecisionDecode> Mode<D> for FetchAll {
     }
 }
 
-impl Mode<()> for Execute {
-    type Wire = PgQueryResult;
+impl<D: PgDecisionExecute> Mode<D> for Execute {
+    type Wire = ExecuteOutput;
     type Output = PgQueryResult;
 
     fn run<'c>(
         prepared: Prepared<'c>,
         sql: SqlStr,
         arguments: PgArguments,
-    ) -> impl Future<Output = Result<PgQueryResult, WireFailure>> + Send + 'c {
-        prepared.execute(sql, arguments)
+    ) -> impl Future<Output = Result<ExecuteOutput, WireFailure>> + Send + 'c {
+        prepared.execute(sql, arguments, D::ROWS)
     }
 
-    fn decode((): (), wire: PgQueryResult) -> Result<PgQueryResult, sqlx::Error> {
-        Ok(wire)
+    fn decode(_: D, wire: ExecuteOutput) -> Result<PgQueryResult, sqlx::Error> {
+        if let Some(error) = wire.unexpected_row {
+            return Err(error);
+        }
+        Ok(wire.result)
     }
 }

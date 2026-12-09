@@ -1,6 +1,3 @@
-//! The in-process transport over a caller-composed router, and the
-//! arrival-shaped entry check it shares with the protected client.
-
 use crate::{
     HttpFailure, InProcessRefusal, RequestInterruptionResponder, render_infrastructure_failure,
 };
@@ -243,28 +240,10 @@ impl RouterClient {
     }
 }
 
-/// Whether the request carries the interruption responder that request
-/// admission installs for the request it admits.
-///
-/// The type is public, so the private-record list does not hold it, but it
-/// has no public constructor: one is present only in a request that
-/// admission already processed, or in a map copied from one. Request
-/// admission inserts it beside the operation context, so this also catches
-/// every map admission wrote that still holds both. The context alone is not
-/// checked, including in a map the caller removed the responder from: a
-/// caller can build one, so a request that carries only that is a caller's
-/// choice.
 fn carries_admission_responder(extensions: &axum::http::Extensions) -> bool {
     extensions.get::<RequestInterruptionResponder>().is_some()
 }
 
-/// Whether the request carries a record that Axum routing writes. Batter's
-/// own private records are checked separately, by
-/// `correlation::carries_private_record`.
-///
-/// Only public Axum types and the public extractor are consulted. Any
-/// path-parameter result except the missing-parameters rejection counts as
-/// present, so a rejection added by a later Axum release fails closed.
 async fn carries_routing_record(parts: &mut Parts) -> bool {
     let extensions = &parts.extensions;
     if extensions.get::<MatchedPath>().is_some()

@@ -13,7 +13,6 @@ const NAMES: &[&str] = &[
     "BATTER_OTLP_ENDPOINT",
 ];
 
-// Application names, defaults and precedence live at this root.
 pub(super) struct Config {
     pub bind: SocketAddr,
     pub request_budget: ResponseConstructionBudget,

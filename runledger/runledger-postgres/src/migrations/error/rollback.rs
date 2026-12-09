@@ -33,7 +33,6 @@ impl OnlineIndexRollbackError {
         }
     }
 
-    /// Original repair error or refusal, for trusted inspection.
     #[must_use]
     pub fn operation_error(&self) -> &SchemaCompatibilityError {
         &self.operation

@@ -1,16 +1,3 @@
-//! The decision phase over the production gate, guarded writer, handoff and
-//! connection driver, with controlled I/O and a paused clock. The peer half
-//! never drives the client connection; a test that answers spawns only the
-//! peer.
-//!
-//! The primary evidence that an unsent outcome sent no request is the handoff
-//! count, `handoffs()`: test builds count every `send_request` call the
-//! decided path makes. Every unsent test in this module and in `ended`, the
-//! socket and TLS decision tests and the teardown test of an allow after a
-//! stop require that count unchanged, and a handoff adds exactly one. The
-//! peer-side byte checks beside it are secondary evidence: a gap in a peer
-//! fixture leaves the count's evidence intact.
-
 use super::*;
 use crate::{
     Body, DecidedExchange, Handed, ResponseLimit, StartRefusal, UnknownReason, UnsentReason,
@@ -46,11 +33,6 @@ const REFUSAL: &str = "refusal";
 type Choice = Verdict<&'static str, &'static str>;
 type Decided = DecidedExchange<&'static str, &'static str>;
 
-/// Bind `$exchange` to the production decision phase asking `$decide`, with
-/// no scope, on a fresh duplex connection under a `BUDGET` gate, as
-/// `send_decided` does. Setting `$cancel` cancels it; `$peer` is the far end.
-/// The gate, connection and clocks it borrows live until the end of the
-/// enclosing block.
 macro_rules! deciding {
     ($decide:expr => $exchange:ident, $cancel:ident, $peer:pat) => {
         let $cancel = AtomicBool::new(false);
@@ -74,8 +56,6 @@ macro_rules! deciding {
     };
 }
 
-/// Invoke `decide` by value, as `send_decided` does. Called directly, an
-/// async closure would be invoked by reference instead.
 fn invoke(
     decide: impl AsyncFnOnce(Instant) -> Choice,
     deadline: Instant,
@@ -90,7 +70,6 @@ fn gate(cancel: &AtomicBool) -> Gate<impl Fn() -> bool + '_> {
     }
 }
 
-/// The client half under the production guard and hyper's HTTP/1 handshake.
 async fn connect<F: Fn() -> bool>(
     stream: DuplexStream,
     gate: &Gate<F>,
@@ -103,7 +82,6 @@ async fn connect<F: Fn() -> bool>(
     .unwrap()
 }
 
-/// Ready once the test sets the flag; the test drives every poll itself.
 fn cancellation(cancel: &AtomicBool) -> impl Future<Output = ()> + '_ {
     poll_fn(move |_| {
         if cancel.load(Ordering::SeqCst) {
@@ -126,17 +104,14 @@ fn limit() -> ResponseLimit {
     ResponseLimit::new(1024).unwrap()
 }
 
-/// Poll `future` exactly once from this task.
 async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
-/// A decision that answers what the test sends through `verdict`.
 fn answered_by(verdict: oneshot::Receiver<Choice>) -> impl AsyncFnOnce(Instant) -> Choice {
     async move |_| verdict.await.unwrap()
 }
 
-/// Records that the decision future was dropped.
 struct DropFlag(Arc<AtomicBool>);
 
 impl Drop for DropFlag {
@@ -145,7 +120,6 @@ impl Drop for DropFlag {
     }
 }
 
-/// A decision that never completes, and the flag its destruction sets.
 fn stalled() -> (Arc<AtomicBool>, impl AsyncFnOnce(Instant) -> Choice) {
     let dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(dropped.clone());
@@ -155,7 +129,6 @@ fn stalled() -> (Arc<AtomicBool>, impl AsyncFnOnce(Instant) -> Choice) {
     })
 }
 
-/// Everything the client wrote, read after the exchange dropped its half.
 async fn written(mut peer: DuplexStream) -> Vec<u8> {
     let mut received = Vec::new();
     peer.read_to_end(&mut received).await.unwrap();
@@ -164,7 +137,6 @@ async fn written(mut peer: DuplexStream) -> Vec<u8> {
 
 #[tokio::test(start_paused = true)]
 async fn a_refusal_writes_no_request_and_returns_the_refusal() {
-    // The clock is paused, so the gate below is created at this instant.
     let exchange_deadline = Instant::now() + BUDGET;
     let asked = Arc::new(AtomicUsize::new(0));
     let seen = asked.clone();
@@ -190,14 +162,10 @@ async fn a_refusal_writes_no_request_and_returns_the_refusal() {
     assert!(written(peer).await.is_empty(), "a refusal wrote");
 }
 
-/// `send_request` calls the decided path has made on this thread so far. Every
-/// unsent outcome must leave it unchanged, and a handoff adds exactly one.
 pub(super) fn handoffs() -> usize {
     HANDOFFS.with(std::cell::Cell::get)
 }
 
-/// Answer one request, then keep reading until the client closes. Returns
-/// every byte the client wrote.
 fn serve(mut peer: DuplexStream) -> JoinHandle<Vec<u8>> {
     tokio::spawn(async move {
         let mut received = Vec::new();
@@ -311,7 +279,6 @@ enum Stop {
     Cancellation,
 }
 
-/// The decision completes and a stop becomes ready before the next poll.
 async fn verdict_ready_with(verdict: Choice, stop: Stop) -> Decided {
     let (answer, answers) = oneshot::channel();
     deciding!(answered_by(answers) => exchange, cancel, peer);
@@ -324,7 +291,6 @@ async fn verdict_ready_with(verdict: Choice, stop: Stop) -> Decided {
     let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
         panic!("{stop:?}: the exchange kept going");
     };
-    // The completed exchange has dropped its connection.
     assert!(written(peer).await.is_empty(), "{stop:?}: wrote");
     outcome
 }
@@ -354,14 +320,10 @@ async fn a_completed_decision_is_reported_even_when_a_stop_is_ready_in_the_same_
     );
 }
 
-/// One decision poll consumes `elapsed` before returning an allow verdict,
-/// like a poll that blocks. Returns the outcome and what reached the peer.
 async fn allowed_after_a_poll_lasting(elapsed: Duration) -> (Decided, Vec<u8>) {
     let decide = async move |_| {
         let clock = advance(elapsed);
         tokio::pin!(clock);
-        // advance changes the paused clock before yielding, so polling it
-        // once models synchronous work inside this one decision poll.
         poll_fn(|cx| {
             let _ = clock.as_mut().poll(cx);
             Poll::Ready(Verdict::<&str, &str>::Allow(GRANT))
@@ -385,7 +347,6 @@ async fn an_allow_verdict_after_the_deadline_never_hands_off() {
     assert_eq!(outcome.label(), "allowed_unsent.deadline");
     assert_eq!(handoffs(), before, "a late verdict called send_request");
     assert!(received.is_empty(), "a late verdict handed off");
-    // The control: the same verdict on time reaches the peer.
     let (on_time, received) = allowed_after_a_poll_lasting(Duration::ZERO).await;
     assert!(
         matches!(
@@ -405,10 +366,8 @@ async fn dropping_the_exchange_while_deciding_drops_the_decision_and_the_connect
         deciding!(decide => exchange, _cancel, peer);
         assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
         peer
-        // Leaving this block drops the pinned exchange and its connection.
     };
     assert!(dropped.load(Ordering::SeqCst), "the decision survived");
-    // The connection was dropped too, so the peer reads the end of the stream.
     assert!(written(peer).await.is_empty(), "a dropped exchange wrote");
 }
 
@@ -419,7 +378,6 @@ async fn the_decision_is_polled_only_by_the_exchange() {
     let decide = async move |_| {
         poll_fn(|cx| {
             counted.fetch_add(1, Ordering::SeqCst);
-            // Ask to be polled again at once, as busy work would.
             cx.waker().wake_by_ref();
             Poll::<Choice>::Pending
         })

@@ -1,19 +1,3 @@
-//! Every path through which a source reaches `std::env`, found in code with
-//! comments and literals removed, so no spelling of an import or a call is
-//! missed: a leading `::`, an alias, `self`, a glob, a group wrapped over
-//! several lines and a macro fragment such as `std::env::$function` all
-//! count.
-//!
-//! The reader does not resolve names, so it is conservative: an import or an
-//! alias of `std` itself, `extern crate std`, any path below `std::env` that
-//! names an item [`ALLOWED`] does not list, and any `env::` path to one of
-//! [`READS`] whatever names its root all count. Raw identifiers are read as
-//! their names and are never keywords. It cannot see a path that a
-//! procedural macro generates or code that `include!` inserts.
-
-/// Items of `std::env` that read nothing of the environment: types, the
-/// process's arguments and executable, and the helpers that only transform
-/// values the caller supplies.
 pub(crate) const ALLOWED: [&str; 13] = [
     "VarError",
     "JoinPathsError",
@@ -30,8 +14,6 @@ pub(crate) const ALLOWED: [&str; 13] = [
     "split_paths",
 ];
 
-/// `source` with every comment, string and character literal replaced by
-/// spaces, so their text can name nothing. Lifetimes are kept.
 pub(crate) fn code_of(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
@@ -82,7 +64,6 @@ fn block_comment(text: &[char]) -> usize {
     text.len()
 }
 
-/// The length of a raw string literal at the start of `text`, if one is.
 fn raw_string(text: &[char]) -> Option<usize> {
     let start = match text {
         ['r', ..] => 1,
@@ -116,7 +97,6 @@ fn quoted(text: &[char], quote: char) -> usize {
     text.len()
 }
 
-/// A character literal's length, or one for a lifetime's quote.
 fn character(text: &[char]) -> usize {
     match text {
         ['\'', '\\', ..] => quoted(text, '\''),
@@ -129,17 +109,9 @@ fn is_identifier(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// One token of code with comments and literals removed.
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
-    /// An identifier, a keyword or a macro fragment such as `$root`; a raw
-    /// identifier `r#name` keeps its name and is marked raw, so it is never
-    /// a keyword.
-    Ident {
-        name: String,
-        raw: bool,
-    },
-    /// `::`.
+    Ident { name: String, raw: bool },
     Path,
     Punct(char),
 }
@@ -185,8 +157,6 @@ fn tokens(code: &str) -> Vec<Token> {
     tokens
 }
 
-/// The functions that read or change the environment, or a directory found
-/// through it, counted below any `env` path, whatever names its root.
 pub(crate) const READS: [&str; 10] = [
     "var",
     "var_os",
@@ -200,8 +170,6 @@ pub(crate) const READS: [&str; 10] = [
     "temp_dir",
 ];
 
-/// The paths of one use tree starting at `tokens[*at]`, each as its
-/// segments, groups expanded, `self` resolved and aliases dropped.
 fn use_tree(tokens: &[Token], at: &mut usize, prefix: &[String], out: &mut Vec<Vec<String>>) {
     let mut path = prefix.to_vec();
     if tokens.get(*at) == Some(&Token::Path) {
@@ -230,8 +198,6 @@ fn use_tree(tokens: &[Token], at: &mut usize, prefix: &[String], out: &mut Vec<V
                         }
                         Some(Token::Punct(',')) => *at += 1,
                         Some(_) => {
-                            // A token no tree starts with, such as a macro
-                            // repetition, is skipped, so the walk always ends.
                             let before = *at;
                             use_tree(tokens, at, &path, out);
                             if *at == before {
@@ -255,12 +221,7 @@ fn use_tree(tokens: &[Token], at: &mut usize, prefix: &[String], out: &mut Vec<V
     out.push(path);
 }
 
-/// Whether a `use` path reaches the environment: it imports `std` itself or
-/// all of it, `std::env` itself, a glob or group of it, an item of it that
-/// [`ALLOWED`] does not list, or one of [`READS`] below any `env`.
 fn use_reaches(path: &[String]) -> bool {
-    // A reading function below any `env`, whatever names its root, as in a
-    // macro's `use $root::env::var`.
     if path
         .windows(2)
         .any(|pair| pair[0] == "env" && READS.contains(&pair[1].as_str()))
@@ -275,17 +236,11 @@ fn use_reaches(path: &[String]) -> bool {
     }
 }
 
-/// How many paths of `source` reach the environment: every `use` path that
-/// does, `extern crate std`, every expression path below `std::env` that
-/// names an item [`ALLOWED`] does not list, and every `env::` path to one of
-/// [`READS`] whatever its root, so a macro fragment such as `$root::env::var`
-/// or an alias of `std` is counted too.
 pub(crate) fn reads(source: &str) -> usize {
     let tokens = tokens(&code_of(source));
     let mut count = 0;
     let mut index = 0;
     while index < tokens.len() {
-        // `use<..>` is a precise capture bound, not an import.
         if tokens[index].keyword("use") && tokens.get(index + 1) != Some(&Token::Punct('<')) {
             let mut at = index + 1;
             let mut paths = Vec::new();
@@ -318,7 +273,6 @@ pub(crate) fn reads(source: &str) -> usize {
         };
         let path_at = |offset: usize| tokens.get(index + offset) == Some(&Token::Path);
         if tokens[index].named("std") && path_at(1) && segment(2) == Some("env") {
-            // `std::env` and the item after it, if any.
             let reaches = if path_at(3) {
                 match tokens.get(index + 4) {
                     Some(Token::Ident { name, .. }) => !ALLOWED.contains(&name.as_str()),

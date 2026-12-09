@@ -1,7 +1,3 @@
-//! How an owned body is destroyed: application panics on each side of the
-//! hand-over, the order of the completion event and application destructors,
-//! and the request span's lifetime when an admitted request is kept.
-
 use super::support::{
     Closed, DESTROYED, Escaped, FINISHED, Marker, assert_finished, budget, client, drain, finished,
     get, next, paused, paused_with, ready,
@@ -27,7 +23,6 @@ use std::{
 };
 use tracing_subscriber::prelude::*;
 
-/// Return the panic that escaped the handler.
 fn panicking_request(capture: &Capture, guarded: GuardedRouter) -> Box<dyn std::any::Any + Send> {
     paused(capture, async move {
         let handle = ready();
@@ -56,7 +51,6 @@ fn a_panicking_builder_still_cancels_the_scope_it_received_and_is_observed() {
     );
     assert_eq!(panicked.downcast_ref::<&str>(), Some(&"builder failed"));
     assert_eq!(escaped.context().check(), Err(Interruption::Cancelled));
-    // An application failure, not a peer that went away.
     let event = assert_finished(&capture, "WARN", "panicked");
     assert!(event.contains("bytes=0"), "{event}");
     assert!(!event.contains("builder failed"), "{event}");
@@ -92,11 +86,6 @@ fn a_handler_that_panics_after_the_hand_over_is_observed_as_panicked() {
     assert!(!event.contains("handler failed"), "{event}");
 }
 
-/// A transport's task catches a panicking poll and only then destroys the
-/// body, outside the unwind. The body still names the panic, not the peer.
-/// The unwind was the body's last call into its source, so its scope is
-/// cancelled at once, before the body is destroyed: a context that escaped
-/// the stream starts nothing more in between.
 #[test]
 fn a_stream_that_panics_while_polled_is_observed_as_panicked_when_destroyed() {
     let capture = Capture::new();
@@ -139,7 +128,6 @@ fn a_stream_that_panics_while_polled_is_observed_as_panicked_when_destroyed() {
     assert!(!event.contains("stream failed"), "{event}");
 }
 
-/// Never produces a frame, and panics when asked whether it has ended.
 struct EndQueryPanics {
     _marker: Marker,
 }
@@ -160,7 +148,6 @@ impl http_body::Body for EndQueryPanics {
     }
 }
 
-/// Neither a holder query nor destruction may enter the source to discover EOF.
 #[test]
 fn releasing_an_unpolled_body_uses_only_recorded_evidence() {
     let capture = Capture::new();
@@ -199,9 +186,6 @@ fn releasing_an_unpolled_body_uses_only_recorded_evidence() {
     assert!(!foreign.contains(DESTROYED), "{foreign}");
 }
 
-/// Panics when first asked for its size, and records from its destructor
-/// whether its scope was already cancelled and how many completion events
-/// had been emitted by then.
 struct SizeQueryPanics {
     scope: OperationContext,
     capture: Arc<Capture>,
@@ -231,10 +215,6 @@ impl Drop for SizeQueryPanics {
     }
 }
 
-/// The hand-over asks the built body for its size. It owns the body first,
-/// so a query that unwinds there ends it like any other: the scope cancelled
-/// and one `panicked` event emitted before the application's body is
-/// destroyed, and the panic still reaching the caller.
 #[test]
 fn a_size_query_that_panics_at_the_hand_over_ends_the_body_before_destroying_it() {
     let capture = Arc::new(Capture::new());
@@ -260,11 +240,6 @@ fn a_size_query_that_panics_at_the_hand_over_ends_the_body_before_destroying_it(
     assert!(!event.contains("size query failed"), "{event}");
 }
 
-/// A body its holder discards before its end is `dropped`, not a failure: here
-/// Axum strips the body of a HEAD request routed to the GET handler, and
-/// admission discards a response the handler built before its
-/// response-construction budget ran out, even one under a head Hyper would
-/// refuse, which Hyper was never handed.
 #[test]
 fn a_body_discarded_by_head_or_by_a_construction_timeout_is_observed_as_dropped() {
     for (head, length) in [(true, None), (false, None), (false, Some("+5"))] {
@@ -292,7 +267,6 @@ fn a_body_discarded_by_head_or_by_a_construction_timeout_is_observed_as_dropped(
                             built
                         });
                         if !head {
-                            // Outlasts the one-second construction budget.
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
                         response
@@ -319,8 +293,6 @@ fn a_body_discarded_by_head_or_by_a_construction_timeout_is_observed_as_dropped(
     }
 }
 
-/// An unpolled contentless response supplies no terminal evidence. A length
-/// describing another response cannot mark this body completed.
 #[test]
 fn releasing_an_unpolled_contentless_response_is_observed_as_dropped() {
     for (method, status) in [
@@ -355,8 +327,6 @@ fn releasing_an_unpolled_contentless_response_is_observed_as_dropped() {
     }
 }
 
-/// The completion event precedes the application's destructors, which may
-/// panic, both when the stream ends and when the transport drops the body.
 #[test]
 fn the_completion_event_precedes_the_application_bodys_destruction() {
     for (ends, outcome) in [(true, "completed"), (false, "dropped")] {
@@ -409,8 +379,6 @@ fn the_completion_event_precedes_the_application_bodys_destruction() {
     }
 }
 
-/// Refusal owes one error even for an empty source. Dropping another refused
-/// response unpolled reports the same cancellation.
 #[test]
 fn a_refused_start_with_an_empty_body_is_reported_cancelled_unpolled() {
     let capture = Capture::new();
@@ -426,7 +394,6 @@ fn a_refused_start_with_an_empty_body_is_reported_cancelled_unpolled() {
                          again: AdmittedRequest,
                          unpolled: AdmittedRequest| async move {
                             let admitted = once.into_streaming_response(budget(60, 5), |_scope| ());
-                            // The request's one body already started.
                             let mut refused =
                                 again.into_streaming_response(budget(60, 5), |_scope| ());
                             assert!(!refused.body().is_end_stream());
@@ -461,9 +428,6 @@ fn a_refused_start_with_an_empty_body_is_reported_cancelled_unpolled() {
     );
 }
 
-/// The request span belongs to the observer. An admitted request the
-/// application keeps beyond the response neither holds it open nor releases it
-/// later under another subscriber.
 #[test]
 fn an_admitted_request_kept_beyond_its_response_does_not_hold_the_request_span() {
     let closed = Closed::default();
@@ -492,8 +456,6 @@ fn an_admitted_request_kept_beyond_its_response_does_not_hold_the_request_span()
     assert!(names.contains(&"batter.http"), "{names:?}");
 }
 
-/// A clean end advertised before the deadline stays final across that deadline.
-/// A body first queried after expiry still owes its holder the error.
 #[test]
 fn an_empty_bodys_hint_and_next_poll_agree_across_expiry() {
     for polled_before_expiry in [false, true] {
@@ -533,9 +495,6 @@ fn an_empty_bodys_hint_and_next_poll_agree_across_expiry() {
     }
 }
 
-/// Axum reads `size_hint()` after hand-over to synthesize `Content-Length` on
-/// HEAD and to strip nonempty 2xx CONNECT bodies. Preserve the source hint
-/// without reclassifying those contentless responses as length-declared.
 #[test]
 fn head_keeps_content_length_and_connect_strips_nonempty_body_from_source_size_hint() {
     for method in [Method::HEAD, Method::CONNECT] {
@@ -578,7 +537,6 @@ fn head_keeps_content_length_and_connect_strips_nonempty_body_from_source_size_h
     }
 }
 
-/// A conditional GET and HEAD use the exact size of the same representation.
 #[test]
 fn conditional_get_keeps_the_representation_length_on_not_modified() {
     let capture = Capture::new();
@@ -633,9 +591,6 @@ fn conditional_get_keeps_the_representation_length_on_not_modified() {
     );
 }
 
-/// Response parts drop before `OwnedBody` if the hand-over `size_hint()`
-/// panics. Cancel the scope before propagating that panic so response
-/// extensions holding the body context observe cancellation immediately.
 #[test]
 fn a_size_query_panic_cancels_the_scope_before_response_extensions_drop() {
     #[derive(Clone)]
@@ -650,8 +605,6 @@ fn a_size_query_panic_cancels_the_scope_before_response_extensions_drop() {
                 self.scope.check() == Err(Interruption::Cancelled),
                 unwinding,
             ));
-            // Exercise a secondary panic, while keeping regressions observable
-            // as test failures even on a runner shared with other tests.
             if !unwinding {
                 panic!("extension cleanup failed");
             }

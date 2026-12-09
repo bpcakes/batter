@@ -1,17 +1,9 @@
-//! The decided path under Tokio's cooperative budget: a stalled setup and a
-//! pending decision that a task without budget still stops, a deadline that
-//! passes while the stop sources are polled, a decision ready at a stop with
-//! the budget spent, and a delivered end read before the decision can allow a
-//! handoff, also when the read itself spends the budget.
-
 use super::*;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     task::coop::{consume_budget, has_budget_remaining, poll_proceed},
 };
 
-/// A decision that never completes and spends the whole budget of every poll,
-/// as a loop over an always-ready channel would.
 async fn spend_every_budget() -> Choice {
     loop {
         consume_budget().await;
@@ -39,7 +31,6 @@ async fn a_decision_that_spends_the_budget_is_still_stopped_at_the_deadline() {
     assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
     assert!(!has_budget_remaining(), "the decision left budget");
     advance(BUDGET).await;
-    // The timer cannot report the deadline with the budget spent; the gate can.
     let Poll::Ready(outcome) = poll_once(exchange.as_mut()).await else {
         panic!("a decision that spent the budget outlived the deadline");
     };
@@ -50,10 +41,6 @@ async fn a_decision_that_spends_the_budget_is_still_stopped_at_the_deadline() {
     );
 }
 
-/// An exchange that is only ever polled after other work spent the task's
-/// budget still stops at its deadline: once the gate has stopped it asks the
-/// pending decision and reads the stops itself, rather than waiting for a poll
-/// with budget.
 #[tokio::test(start_paused = true)]
 async fn an_exchange_polled_without_budget_still_stops_at_the_deadline() {
     let cancel = AtomicBool::new(false);
@@ -87,19 +74,13 @@ async fn an_exchange_polled_without_budget_still_stops_at_the_deadline() {
     );
 }
 
-/// Which stop is ready when the exchange is next polled.
 #[derive(Clone, Copy, Debug)]
 enum Stop {
     Deadline,
     Cancellation,
 }
 
-/// The exchange's poll with `stop` ready and the task's budget spent, after
-/// a decision that answers `verdict` on its second poll without using the
-/// budget.
 async fn ready_at_a_stop_without_budget(verdict: Choice, stop: Stop) -> Decided {
-    // Start from a task poll with its whole budget, so the first poll below
-    // asks the decision.
     tokio::task::yield_now().await;
     let cancel = AtomicBool::new(false);
     let gate = gate(&cancel);
@@ -138,9 +119,6 @@ async fn ready_at_a_stop_without_budget(verdict: Choice, stop: Stop) -> Decided 
     outcome
 }
 
-/// A stop does not hide a decision that is ready in the same poll, even with
-/// the task's budget spent: once the gate has stopped no handoff can follow,
-/// so the exchange asks the decision and reports its verdict.
 #[tokio::test(start_paused = true)]
 async fn with_the_budget_spent_a_decision_ready_at_a_stop_is_still_reported() {
     for (stop, allowed) in [
@@ -157,16 +135,12 @@ async fn with_the_budget_spent_a_decision_ready_at_a_stop_is_still_reported() {
     }
 }
 
-/// Whether the task's cooperative budget is spent when the exchange is next
-/// polled.
 #[derive(Clone, Copy, Debug)]
 enum Budget {
     Left,
     Spent,
 }
 
-/// The peer ends its side while the decision is pending, and the decision is
-/// ready to allow when the exchange is next polled with `budget`.
 async fn allowed_after_the_peer_ended(budget: Budget) -> (Decided, Vec<u8>) {
     let cancel = AtomicBool::new(false);
     let gate = gate(&cancel);
@@ -174,7 +148,6 @@ async fn allowed_after_the_peer_ended(budget: Budget) -> (Decided, Vec<u8>) {
     let timer = sleep_until(gate.deadline);
     let cancelled = cancellation(&cancel);
     tokio::pin!(timer, cancelled);
-    // Pending once, then allows, without using the budget itself.
     let start = |_| {
         let decision = async {
             tokio::task::yield_now().await;
@@ -193,7 +166,6 @@ async fn allowed_after_the_peer_ended(budget: Budget) -> (Decided, Vec<u8>) {
     );
     tokio::pin!(exchange);
     assert!(poll_once(exchange.as_mut()).await.is_pending(), "too soon");
-    // Delivered: the next read of the client's half returns the end.
     peer.shutdown().await.unwrap();
     match budget {
         Budget::Left => {}
@@ -207,9 +179,6 @@ async fn allowed_after_the_peer_ended(budget: Budget) -> (Decided, Vec<u8>) {
     (outcome, written(peer).await)
 }
 
-/// Tokio's read stops at a spent budget without looking at the delivered end.
-/// The exchange then yields instead of asking the decision, so the next poll
-/// reads the end first and the allowed request is not handed off.
 #[tokio::test(start_paused = true)]
 async fn a_spent_budget_defers_the_decision_until_a_delivered_end_is_read() {
     for budget in [Budget::Left, Budget::Spent] {
@@ -222,21 +191,15 @@ async fn a_spent_budget_defers_the_decision_until_a_delivered_end_is_read() {
     }
 }
 
-/// Which stop ends a setup that never completes.
 #[derive(Clone, Copy, Debug)]
 enum SetupStop {
     Cancellation,
     ConnectTimeout,
     Deadline,
-    /// The connect deadline and the exchange deadline have both passed.
     Both,
 }
 
-/// A setup that never completes, composed as `run` composes it, polled once
-/// with budget and once more with the task's budget spent after `stop`.
-/// Returns that poll and the decision's invocations.
 async fn stalled_setup_without_budget(stop: SetupStop) -> (Poll<Decided>, usize) {
-    // Start from a task poll with its whole budget.
     tokio::task::yield_now().await;
     let cancel = AtomicBool::new(false);
     let invoked = AtomicUsize::new(0);
@@ -288,10 +251,6 @@ async fn stalled_setup_without_budget(stop: SetupStop) -> (Poll<Decided>, usize)
     (outcome, invoked.load(Ordering::SeqCst))
 }
 
-/// The setup wait's `tokio::select!` polls no branch without budget, so a
-/// task that leaves the exchange none would keep a stalled setup forever. The
-/// decided setup wait reads its stops directly instead: cancellation, then the
-/// exchange deadline, then the connect deadline.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_setup_polled_without_budget_still_stops() {
     for (stop, label) in [
@@ -309,17 +268,12 @@ async fn a_stalled_setup_polled_without_budget_still_stops() {
     }
 }
 
-/// A deadline that passes while the stop sources are polled, after a decision
-/// that spent the budget, ends that poll: the timer cannot report it without
-/// budget, so the gate is read after the timer.
 #[tokio::test(start_paused = true)]
 async fn a_deadline_passing_while_the_stops_are_polled_ends_that_poll() {
     let cancel = AtomicBool::new(false);
     let gate = gate(&cancel);
     let (connection, peer) = idle().await;
     let timer = sleep_until(gate.deadline);
-    // Polled after the decision and before the timer: the deadline passes
-    // here, and the gate read after both polls sees it.
     let cancelled = poll_fn(|_| {
         jump(BUDGET);
         Poll::<()>::Pending
@@ -345,19 +299,12 @@ async fn a_deadline_passing_while_the_stops_are_polled_ends_that_poll() {
     );
 }
 
-/// How far a modelled TLS session has read on an idle connection.
 #[derive(Clone, Copy, Debug)]
 enum Session {
-    /// Post-handshake records that yield no plaintext are waiting.
     Records,
-    /// Only the peer's close, delivered behind them, remains.
     Close,
 }
 
-/// A connection that models tokio-rustls's read loop on an idle connection:
-/// records that yield no plaintext are read for as long as the task's budget
-/// lasts, and the close queued behind them needs one more read. Writes are
-/// counted.
 struct RecordsThenClose {
     session: Session,
     written: Arc<AtomicUsize>,
@@ -400,9 +347,6 @@ impl AsyncWrite for RecordsThenClose {
     }
 }
 
-/// The idle read itself can spend the budget on records before it reaches a
-/// close that was already delivered, so the budget check follows the read: the
-/// exchange yields instead of asking, and the next poll reads the close.
 #[tokio::test(start_paused = true)]
 async fn a_read_that_spends_the_budget_defers_the_decision_until_the_close_is_read() {
     tokio::task::yield_now().await;
@@ -448,9 +392,6 @@ async fn a_read_that_spends_the_budget_defers_the_decision_until_the_close_is_re
     );
 }
 
-/// Once the exchange has read the peer's end, a poll without budget needs no
-/// read, so a ready verdict is still taken in that poll: the deferral applies
-/// only while the connection runs.
 #[tokio::test(start_paused = true)]
 async fn after_the_end_is_read_a_poll_without_budget_still_takes_the_verdict() {
     tokio::task::yield_now().await;
@@ -460,7 +401,6 @@ async fn after_the_end_is_read_a_poll_without_budget_still_takes_the_verdict() {
     let timer = sleep_until(gate.deadline);
     let cancelled = cancellation(&cancel);
     tokio::pin!(timer, cancelled);
-    // Delivered before the first poll, which reads it while the decision waits.
     peer.shutdown().await.unwrap();
     let start = |_| {
         let decision = async {

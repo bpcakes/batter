@@ -531,8 +531,6 @@ fn collect_allowances<'a, W: ValidationWork>(
             if let Some(entry) = index.routine(name) {
                 choices.push((&entry.privileges, entry.allow_owner));
             } else if index.discovery_includes(name.schema()) {
-                // The catalog determines which routine default applies; any
-                // forbidden observed authority is still reported during inspection.
                 choices.push((
                     &index.defaults.definer_routines.privileges,
                     index.defaults.definer_routines.allow_owner,

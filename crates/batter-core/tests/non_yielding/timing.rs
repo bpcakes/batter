@@ -1,4 +1,3 @@
-// Suite-local composition: shared mechanics, foundation-owned controls.
 include!("../../../../test-support/process/timing.rs");
 
 use super::{fixture, launch};

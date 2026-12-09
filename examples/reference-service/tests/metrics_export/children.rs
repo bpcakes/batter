@@ -1,5 +1,3 @@
-//! Child scenarios. Assertion failures panic and fail the parent validation.
-
 use crate::{
     COMPLETE, PRIVATE,
     collector::{Behavior, Collector, Value, find, series},
@@ -58,7 +56,6 @@ fn multi(future: impl Future<Output = ()>) {
         .block_on(future);
 }
 
-/// Injected serving settings; the child environment is empty.
 pub fn settings(database: &str, endpoint: &str, acquire_ms: &str) -> ServingSettings {
     let pairs = [
         (
@@ -89,7 +86,6 @@ pub async fn refused_address() -> String {
     address.to_string()
 }
 
-/// The protected startup failure retained unchanged beside diagnostics.
 type Cause = StartupCause<InitializationError<InitializationFailure>>;
 
 fn startup_failure(completion: &ServiceCompletion, cause: fn(&Cause) -> bool) {
@@ -123,8 +119,6 @@ fn exported(completion: &ServiceCompletion) -> &ExportReport {
     report
 }
 
-/// The final request carries the startup cleanup outcome with its canonical
-/// catalog description, and no shutdown because no driver ran.
 fn assert_cleanup_exported(collector: &Collector) {
     let requests = collector.requests();
     assert_eq!(requests.len(), 1, "exactly one final export");
@@ -167,7 +161,6 @@ async fn installation_before_startup() {
     let collector = Collector::start(Behavior::Accept).await.unwrap();
     let settings = settings(&refused_address().await, &collector.endpoint(), "200");
     let owner = runtime::start(runtime::prepare(settings).unwrap());
-    // No await or executor yield occurs between start and this competing install.
     let competing_install_succeeded = catalog::install(NoopRecorder).is_ok();
     let completion = owner.wait().await;
     assert!(
@@ -226,8 +219,6 @@ async fn owner_loss() {
         runtime::prepare(settings(&address, &collector.endpoint(), "3000")).unwrap(),
     );
     let observer = owner.observer();
-    // Partial setup: the pool cleanup is registered and native acquisition is
-    // pending behind a withheld handshake.
     let (socket, _) = timeout(Duration::from_secs(3), database.accept())
         .await
         .unwrap()
@@ -238,7 +229,6 @@ async fn owner_loss() {
             .is_err()
     );
     drop(owner);
-    // Startup cleanup completed and the final export is in flight.
     collector
         .wait_requests(1, Duration::from_secs(3))
         .await

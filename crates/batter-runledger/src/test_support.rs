@@ -18,9 +18,9 @@
 
 use batter_core::{ConfigurationError, operation::RootDeadline};
 use runledger_core::jobs::{
-    JobCompletion, JobContext, JobExecution, JobExecutionError, JobExecutionServices,
-    JobExecutionUpdate, JobFailure, JobHandler, JobInvocation, JobInvocationHookPanics,
-    JobInvocationOwner, JobProgressValidationError, validate_job_progress,
+    JobCallbackInterruption, JobCompletion, JobContext, JobExecution, JobExecutionError,
+    JobExecutionServices, JobExecutionUpdate, JobFailure, JobHandler, JobInvocation,
+    JobInvocationHookPanics, JobInvocationOwner, JobProgressValidationError, validate_job_progress,
 };
 use runledger_core::prelude::async_trait;
 use serde_json::Value;
@@ -36,7 +36,6 @@ use std::{
 use tokio::time::Instant;
 use uuid::Uuid;
 
-/// Lease owner recorded in the context of every invocation driven here.
 const WORKER_ID: &str = "test-support";
 
 /// One handler invocation declared for a test: a budget, the claimed job's
@@ -49,7 +48,9 @@ const WORKER_ID: &str = "test-support";
 /// polled and enforces it as the worker does; it destroys the handler future
 /// before it ends the invocation, on every exit and when the future itself is
 /// destroyed; and it returns the contained exit-hook panics instead of
-/// dropping them. No end, drop or join obligation is left with the test.
+/// dropping them, with every callback interruption the handler reported
+/// through [`JobExecution::record_contained_interruption`]. No end, drop or
+/// join obligation is left with the test.
 ///
 /// Pass the value a catalog registers: `handler.into_job_handler()` for a
 /// [`runledger_core::jobs::JobExecutionHandler`] or
@@ -98,6 +99,8 @@ const WORKER_ID: &str = "test-support";
 /// assert!(matches!(run.exit, HandlerExit::Returned(Ok(_))));
 /// assert_eq!(run.persisted.checkpoint, Some(serde_json::json!(2)));
 /// assert!(run.exit_hook_panics.is_empty());
+/// // Both phase futures returned and were destroyed without panic.
+/// assert!(run.contained_interruptions.is_empty());
 /// # Ok::<(), Box<dyn std::error::Error>>(()) })?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -221,11 +224,7 @@ impl HandlerInvocation {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn for_context(budget: Duration, context: JobContext) -> Result<Self, ConfigurationError> {
-        // The same acceptance as every Batter root budget. The instant is not
-        // kept: execution, not declaration, starts the clock.
         RootDeadline::after(budget)?;
-        // The queue row's own checks: `run_number > 0`, and `attempt > 0` once
-        // claimed.
         if context.run_number <= 0 {
             return Err(ConfigurationError::Zero("job run number"));
         }
@@ -395,7 +394,6 @@ impl HandlerInvocation {
         progress_done: Option<i64>,
         progress_total: Option<i64>,
     ) -> Result<Self, JobProgressValidationError> {
-        // The row's own constraint, as `validate_job_progress` documents it.
         validate_job_progress(progress_done, progress_total)?;
         self.progress_done = progress_done;
         self.progress_total = progress_total;
@@ -437,28 +435,22 @@ impl HandlerInvocation {
             progress_done,
             progress_total,
         } = self;
-        // Declared in the worker's order: destroying this future drops the
-        // handler future before the owner ends the invocation.
         let owner = JobInvocationOwner::new();
         let services = Services {
             deadline: Instant::now() + budget,
             invocation: owner.invocation(),
-            // The row as the claim left it: what earlier attempts committed.
             persisted: Mutex::new(PersistedProgress {
                 progress_done,
                 progress_total,
                 checkpoint: context.checkpoint.clone(),
             }),
+            contained_interruptions: Mutex::default(),
         };
         let exit = {
             let execution = JobExecution::new(&context, &services);
-            // Dispatch inside the unwind boundary, as the worker's async dispatch
-            // does: a handler can panic while constructing its future.
             let dispatch =
                 pin!(async move { handler.execute_with_services(execution, payload).await });
             match tokio::time::timeout_at(services.deadline, CatchUnwind(dispatch)).await {
-                // Deadline precedence does not depend on which future the
-                // timeout polled first.
                 Ok(observed) if Instant::now() < services.deadline => match observed {
                     Ok(returned) => HandlerExit::Returned(returned),
                     Err(payload) => {
@@ -467,7 +459,6 @@ impl HandlerInvocation {
                         HandlerExit::Panicked(message)
                     }
                 },
-                // A late panic is a timeout; its payload is released the same way.
                 Ok(Err(payload)) => {
                     release_panic_payload(payload);
                     HandlerExit::TimedOut
@@ -476,10 +467,12 @@ impl HandlerInvocation {
             }
         };
         let exit_hook_panics = owner.end();
+        let (persisted, contained_interruptions) = services.into_evidence();
         HandlerRun {
             exit,
-            persisted: services.into_persisted(),
+            persisted,
             exit_hook_panics,
+            contained_interruptions,
         }
     }
 }
@@ -498,6 +491,14 @@ pub struct HandlerRun {
     /// The worker retains these as callback evidence; a test should assert
     /// that they are empty rather than drop them.
     pub exit_hook_panics: JobInvocationHookPanics,
+    /// Callback interruptions the handler contained and reported, in report
+    /// order. A supervised worker records each one as an interruption of the
+    /// job handler, which disqualifies conservative dependency cleanup when
+    /// that supervisor's stop is classified; the standalone worker loop
+    /// discards them. [`crate::PhasedJob`] reports a phase that panics during
+    /// destruction even after returning. Phases that return and are destroyed
+    /// without panic contribute no report of their own.
+    pub contained_interruptions: Vec<JobCallbackInterruption>,
 }
 
 /// How a driven handler invocation ended, as the worker would observe it.
@@ -536,19 +537,23 @@ pub struct PersistedProgress {
     pub checkpoint: Option<Value>,
 }
 
-/// Services for one invocation: the worker's deadline and exit claim, with the
-/// queue row replaced by memory.
 struct Services {
     deadline: Instant,
     invocation: JobInvocation,
     persisted: Mutex<PersistedProgress>,
+    contained_interruptions: Mutex<Vec<JobCallbackInterruption>>,
 }
 
 impl Services {
-    fn into_persisted(self) -> PersistedProgress {
-        self.persisted
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn into_evidence(self) -> (PersistedProgress, Vec<JobCallbackInterruption>) {
+        (
+            self.persisted
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+            self.contained_interruptions
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 }
 
@@ -566,11 +571,18 @@ impl JobExecutionServices for Services {
         Some(self.invocation.clone())
     }
 
+    // Retained as the worker retains it: one record per report.
+    fn record_contained_interruption(&self, interruption: JobCallbackInterruption) {
+        self.contained_interruptions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(interruption);
+    }
+
     async fn persist_progress(
         &self,
         update: JobExecutionUpdate<'_>,
     ) -> Result<(), JobExecutionError> {
-        // The worker refuses writes at or after the deadline and never extends it.
         if Instant::now() >= self.deadline {
             return Err(JobExecutionError::DeadlineElapsed);
         }
@@ -578,8 +590,6 @@ impl JobExecutionServices for Services {
             .persisted
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Omitted fields retain their durable values, and the effective pair
-        // is validated as the row constraint validates it.
         let progress_done = update.progress_done.or(persisted.progress_done);
         let progress_total = update.progress_total.or(persisted.progress_total);
         validate_job_progress(progress_done, progress_total)
@@ -593,7 +603,6 @@ impl JobExecutionServices for Services {
     }
 }
 
-/// Contain a handler panic at the poll boundary, as the worker does.
 struct CatchUnwind<F>(F);
 
 impl<F: Future + Unpin> Future for CatchUnwind<F> {
@@ -618,10 +627,6 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     "non-string panic payload".to_owned()
 }
 
-/// Release a caught handler panic as [`JobInvocationHookPanics`] releases
-/// notification panics: drop a string payload and retain any other allocation,
-/// because an opaque `panic_any` payload's destructor can itself panic and must
-/// not run inside the drive.
 fn release_panic_payload(payload: Box<dyn Any + Send>) {
     if !payload.is::<String>() && !payload.is::<&'static str>() {
         std::mem::forget(payload);

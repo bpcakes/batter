@@ -83,8 +83,6 @@ async fn commit_failure_retains_source_and_does_not_claim_cancellation() {
     assert_eq!(status, "PENDING");
     assert_eq!(events, 0);
     teardown_ephemeral_pool(pool, database).await;
-    // An unknown outcome is its own top-level variant: a `QueryError` match,
-    // and any SQLSTATE classification behind it, can never absorb it.
     let Error::CommitUnconfirmed(unconfirmed) = &error else {
         panic!("unconfirmed commit must not be a query classification")
     };

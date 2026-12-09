@@ -1,8 +1,6 @@
 //! `send_decided_in`: the decision's context ends at the exchange deadline
 //! under the caller's cancellation, which is read before the deadline and
 //! after the verdict. `decided_scope` covers when the decision's scope ends.
-//!
-//! Each test prepares its request before its context's budget starts.
 #![cfg(feature = "operation")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
@@ -42,15 +40,11 @@ fn owner(budget: Duration) -> OperationOwner {
     OperationOwner::new(budget).expect("a valid budget")
 }
 
-/// Hand the decision's context to the test. Receiving it shows that the
-/// decision was invoked.
 fn hand_over(keep: oneshot::Sender<OperationContext>, decision: OperationContext) {
     keep.send(decision)
         .expect("the test awaits the decision's context");
 }
 
-/// The exchange ended, the peer closed its side, and not one request byte
-/// reached it: no byte read, so no complete request and no partial one.
 async fn assert_no_request(peer: &Peer) {
     peer.wait_closed(1).await;
     assert!(peer.requests().is_empty(), "{:?}", peer.requests());
@@ -77,7 +71,6 @@ async fn the_decision_context_ends_at_the_exchange_deadline_under_the_callers_ca
     peer.single_request().await;
 }
 
-/// The context form is Send, so a worker can spawn it with a cloned context.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_context_form_runs_on_a_spawned_task() {
     let peer = Peer::start([Step::Read, write(OK)]).await;
@@ -102,14 +95,11 @@ async fn the_context_form_runs_on_a_spawned_task() {
     peer.single_request().await;
 }
 
-/// The context form forwards the caller's response limit too: a body larger
-/// than the limit is reported as too large, with the grant and the status.
 #[tokio::test]
 async fn the_context_form_keeps_the_callers_response_limit() {
     let peer = Peer::start([Step::Read, write(OK)]).await;
     let request = effect(&peer);
     let operation = owner(Duration::from_secs(5));
-    // The peer's body is two bytes.
     let outcome = request
         .send_decided_in(operation.context(), limit(1), async |_| {
             Verdict::<_, ()>::Allow("grant")
@@ -144,10 +134,6 @@ async fn the_decisions_own_run_stops_at_the_exchange_deadline() {
             }
         })
         .await;
-    // The decision's own deadline and the exchange's are the same instant.
-    // If the decision observed it first, its verdict is reported; if the
-    // exchange's timer was seen while the decision was still pending, the
-    // decision was dropped. Both are documented, and neither sends.
     assert!(
         matches!(
             &outcome,
@@ -183,8 +169,6 @@ async fn a_decision_that_observes_cancellation_is_reported_with_its_verdict() {
     assert_no_request(&peer).await;
 }
 
-/// The gate checks the caller's cancellation after the verdict, so an allow
-/// verdict returned after the decision saw the cancellation is not handed off.
 #[tokio::test]
 async fn an_allow_verdict_after_observed_cancellation_is_not_handed_off() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
@@ -210,10 +194,6 @@ async fn an_allow_verdict_after_observed_cancellation_is_not_handed_off() {
     assert_no_request(&peer).await;
 }
 
-/// A cancellation that first happens inside the decision's own final poll is
-/// still seen after the verdict, because the gate reads cancellation afresh
-/// then: the allow verdict returned in that same poll is not handed off. A
-/// check cached at the start of that poll would hand it off.
 #[tokio::test]
 async fn cancellation_during_the_verdicts_own_poll_is_seen_after_the_verdict() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
@@ -222,8 +202,6 @@ async fn cancellation_during_the_verdicts_own_poll_is_seen_after_the_verdict() {
     let caller = &operation;
     let outcome = request
         .send_decided_in(operation.context(), limit(1024), async move |decision| {
-            // No await: the cancellation, its observation through the
-            // decision's context and the verdict share one poll.
             caller.cancel();
             assert!(
                 matches!(decision.check(), Err(Interruption::Cancelled)),
@@ -240,8 +218,6 @@ async fn cancellation_during_the_verdicts_own_poll_is_seen_after_the_verdict() {
     assert_no_request(&peer).await;
 }
 
-/// The decision's context observes the caller's cancellation. Its own scope
-/// ending is shown under stops that leave the caller's context alone.
 #[tokio::test]
 async fn cancellation_while_deciding_is_undecided_and_reaches_the_decision_context() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
@@ -289,7 +265,6 @@ async fn a_cancelled_context_never_invokes_the_decision() {
     peer.assert_untouched().await;
 }
 
-/// The lowest instant the clock represents: nothing can be subtracted from it.
 fn lowest_instant() -> Instant {
     let mut lowest = Instant::now();
     let mut step = Duration::MAX;
@@ -302,10 +277,6 @@ fn lowest_instant() -> Instant {
     lowest
 }
 
-/// The context's cancellation is read before the exchange deadline is
-/// derived. At the lowest representable deadline the reserve cannot be
-/// subtracted, so an uncancelled context is refused for its deadline, and a
-/// cancelled one still reports cancellation without invoking the decision.
 #[tokio::test]
 async fn cancellation_is_reported_where_no_exchange_deadline_can_be_derived() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
@@ -382,8 +353,6 @@ async fn cancellation_during_tls_setup_never_invokes_the_decision() {
         "asked before TLS completed"
     );
     assert_eq!(peer.connections(), 1);
-    // The connection carried its ClientHello, nothing after it and no
-    // request marker anywhere.
     peer.wait_closed(1).await;
     assert_client_hello_only(&peer.stream(0));
     assert_no_request_markers(&peer.stream(0), "/v1/effects");

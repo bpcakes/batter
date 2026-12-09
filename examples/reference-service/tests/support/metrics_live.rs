@@ -1,5 +1,3 @@
-//! Live metrics export through the production executable and PostgreSQL 18.
-
 use super::{
     ProbeResult,
     collector::{Behavior, Collector, counter, find, series},
@@ -14,7 +12,6 @@ use sqlx::{PgPool, types::Uuid};
 use std::{net::SocketAddr, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The configured production owner for `AUTH_TOKEN`.
 const OWNER: u128 = 1;
 const HTTP_LIMIT: Duration = Duration::from_secs(2);
 const READY_LIMIT: Duration = Duration::from_secs(8);
@@ -38,12 +35,10 @@ pub async fn exported_command_worker_and_shutdown() {
 pub async fn collector_failure_preserves_authoritative_results() {
     super::with_database_bound(bound(), |pool| async move {
         initialize_schema(&pool).await?;
-        // A refused collector: the listener is closed before the child starts.
         let refused = Collector::start(Behavior::Accept).await?;
         let endpoint = refused.endpoint();
         refused.close().await?;
         let result = served_at(&pool, &endpoint, 1).await;
-        // A collector that accepts each request, then never answers it.
         let stalled = Collector::start(Behavior::StallHeaders).await?;
         let result = match result {
             Ok(()) => served(&pool, &stalled, 2).await,
@@ -55,8 +50,6 @@ pub async fn collector_failure_preserves_authoritative_results() {
 }
 
 fn bound() -> Duration {
-    // Each run may use its bind, readiness, HTTP, execution and exporting reap
-    // limits; headroom covers fixture setup and SQL observations.
     (ExecutableChild::lifecycle_observation_budget()
         + Duration::from_secs(8)
         + READY_LIMIT
@@ -78,9 +71,6 @@ async fn served(pool: &PgPool, collector: &Collector, index: u128) -> ProbeResul
     served_at(pool, &collector.endpoint(), index).await
 }
 
-/// One authenticated command executed by the native worker, then SIGTERM.
-/// The command, durable effect and clean pool shutdown are authoritative;
-/// the collector behavior must not change any of them.
 async fn served_at(pool: &PgPool, collector: &str, index: u128) -> ProbeResult {
     let record = Uuid::from_u128(301 + index);
     sqlx::query("INSERT INTO reference_records (id, owner_id, generation) VALUES ($1, $2, 1)")
@@ -138,8 +128,6 @@ fn final_export_is_representative(exported: &[super::collector::Series]) -> Prob
             Err(format!("final export omitted {what}").into())
         }
     };
-    // Probes are not operations: only the one admitted command constructs a
-    // response inside the HTTP operation boundary.
     let http = [
         ("operation", "http.response_construction"),
         ("outcome", "succeeded"),

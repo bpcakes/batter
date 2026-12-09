@@ -1,11 +1,3 @@
-//! A whole extension map from an earlier dispatch is refused at client entry,
-//! before the router, any layer or any handler runs. The maps the refusal
-//! tests replay come from a bare Axum router, so they carry Axum's routing
-//! records and none of Batter's private ones: only the routing check can
-//! refuse them. The logging test is the exception: it replays a map from the
-//! boundary, so it can also show the source dispatch's own completion. Maps
-//! that carry Batter's records are covered in `reused_request_state.rs`.
-
 use super::{
     capture::Capture,
     support::{SECOND, body_text, count, ready_handle, request, request_policy},
@@ -38,10 +30,8 @@ use std::{
 use tower::ServiceExt;
 use tracing::instrument::WithSubscriber;
 
-/// The extension map a handler or service captured from the request it served.
 pub type Slot = Arc<Mutex<Option<Extensions>>>;
 
-/// An application extension that a caller attaches to its requests.
 #[derive(Clone, Debug)]
 pub struct Label(pub &'static str);
 
@@ -51,9 +41,7 @@ pub const REFUSAL_BODY: &str =
 pub struct Fixture {
     pub client: InProcessClient,
     slot: Slot,
-    /// Requests that reached the application's own layer.
     entered: Arc<AtomicUsize>,
-    /// Calls of the `/view/{id}` handler.
     pub views: Arc<AtomicUsize>,
 }
 
@@ -129,7 +117,6 @@ impl Fixture {
         }
     }
 
-    /// Dispatch `request` and return the extension map its handler captured.
     pub async fn captured(&self, request: Request) -> Extensions {
         let _ = self.client.request(request).await;
         self.slot.lock().unwrap().take().unwrap()
@@ -139,13 +126,10 @@ impl Fixture {
         self.captured(get_request(path)).await
     }
 
-    /// Requests that reached the application's own layer so far.
     pub fn entered(&self) -> usize {
         count(&self.entered)
     }
 
-    /// Send `request`, which the client must refuse before any application
-    /// layer or handler runs.
     pub async fn assert_refused(&self, request: Request) {
         let (entered, views) = (count(&self.entered), count(&self.views));
         let response = self.client.request(request).await;
@@ -163,11 +147,6 @@ fn capturing(slot: &Slot) -> MethodRouter {
     })
 }
 
-/// The extension map of `request` dispatched through a bare Axum router with
-/// the fixture's source patterns and no Batter layer, so it carries Axum's
-/// routing records and none of Batter's private ones. A map captured inside
-/// the boundary would also carry those, and the private-record check would
-/// refuse it whatever the routing check decided.
 pub async fn natively_captured(request: Request) -> Extensions {
     let slot = Slot::default();
     let fallback = slot.clone();
@@ -190,7 +169,6 @@ pub fn get_request(path: &str) -> Request {
     request(Method::GET, path)
 }
 
-/// A new request to `path` whose extension map is `extensions`.
 pub fn reusing(path: &str, extensions: Extensions) -> Request {
     let mut request = get_request(path);
     *request.extensions_mut() = extensions;
@@ -252,8 +230,6 @@ async fn a_map_with_an_invalid_utf8_capture_is_refused_for_a_valid_path() {
         .assert_refused(reusing("/view/9", captured.clone()))
         .await;
 
-    // Without the nameable records the extractor's rejection is the only
-    // evidence left, and it alone refuses the request.
     let mut alone = captured;
     alone.remove::<MatchedPath>();
     alone.remove::<NestedPath>();
@@ -270,7 +246,6 @@ async fn a_map_with_an_invalid_utf8_capture_is_refused_for_a_valid_path() {
 async fn a_map_captured_in_a_fallback_is_refused() {
     let fixture = Fixture::new().await;
     let captured = natively_captured(get_request("/missing/path")).await;
-    // A fallback dispatch writes only the original URI and an empty capture list.
     assert!(captured.get::<MatchedPath>().is_none());
     assert!(captured.get::<NestedPath>().is_none());
     assert_eq!(
@@ -280,8 +255,6 @@ async fn a_map_captured_in_a_fallback_is_refused() {
     assert!(raw_params(&captured).await.unwrap().is_empty());
     fixture.assert_refused(reusing("/view/9", captured)).await;
 
-    // A path no route pattern can match reaches the catch-all fallback
-    // without a path-parameter record, but still with the original URI.
     let asterisk = Request::builder()
         .method(Method::OPTIONS)
         .uri("*")
@@ -310,8 +283,6 @@ async fn a_map_from_a_native_nested_service_is_refused_with_its_private_record()
     );
     native.oneshot(get_request("/mounted/inner")).await.unwrap();
     let captured = slot.lock().unwrap().take().unwrap();
-    // A nested service receives Axum's private nested matched-path record
-    // instead of a `MatchedPath`.
     assert!(captured.get::<MatchedPath>().is_none());
     assert_eq!(captured.get::<NestedPath>().unwrap().as_str(), "/mounted");
     assert!(raw_params(&captured).await.unwrap().is_empty());
@@ -319,7 +290,6 @@ async fn a_map_from_a_native_nested_service_is_refused_with_its_private_record()
     let mut isolated = captured.clone();
     isolated.remove::<NestedPath>();
     isolated.remove::<OriginalUri>();
-    // The private record is present: native routing prefixes its pattern.
     let probe = Router::new().route(
         "/plain",
         get(|matched: MatchedPath| async move { matched.as_str().to_owned() }),
@@ -332,7 +302,6 @@ async fn a_map_from_a_native_nested_service_is_refused_with_its_private_record()
 
     let fixture = Fixture::new().await;
     fixture.assert_refused(reusing("/view/9", captured)).await;
-    // Without any nameable record, the path-parameter record still refuses it.
     fixture.assert_refused(reusing("/view/9", isolated)).await;
     assert_eq!(count(&fixture.views), 0);
 }
@@ -340,12 +309,9 @@ async fn a_map_from_a_native_nested_service_is_refused_with_its_private_record()
 #[tokio::test]
 async fn each_routing_record_alone_is_refused() {
     let fixture = Fixture::new().await;
-    // Maps from a bare router carry no private Batter record, so only the
-    // routing check can refuse what is left of them.
     let routed = natively_captured(get_request("/source/7")).await;
     let nested = natively_captured(get_request("/outer/3/source/7")).await;
     let unmatched = natively_captured(get_request("/missing")).await;
-    // A static route has no capture, and its match still writes a list.
     let fixed = natively_captured(get_request("/source")).await;
     assert_eq!(fixed.get::<MatchedPath>().unwrap().as_str(), "/source");
     assert!(raw_params(&fixed).await.unwrap().is_empty());
@@ -362,9 +328,6 @@ async fn each_routing_record_alone_is_refused() {
     alone.insert(OriginalUri(Uri::from_static("/elsewhere")));
     fixture.assert_refused(reusing("/view/9", alone)).await;
 
-    // The path-parameter record has no public type; remove every nameable
-    // record around it, with captures and with the empty list of a fallback
-    // and of a static route.
     for mut parameters in [routed, unmatched, fixed] {
         parameters.remove::<MatchedPath>();
         parameters.remove::<NestedPath>();
@@ -405,7 +368,6 @@ fn a_refusal_emits_one_error_and_no_completion_or_request_fields() {
     for leaked in ["4242424242", "5151515151", "/view", "/source", "source_id"] {
         assert!(!text.contains(leaked), "{leaked}: {text}");
     }
-    // The source dispatch itself completed on the ambient dispatch.
     assert!(
         ambient.text().contains("HTTP response boundary finished"),
         "{}",

@@ -36,6 +36,7 @@ sqlx-postgres = ["dep:sqlx"]
 
 [dependencies]
 async-trait = "0.1"
+batter-core.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

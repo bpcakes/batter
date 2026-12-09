@@ -1,6 +1,3 @@
-//! The one disposable-schema fixture shared by every live `PostgreSQL` suite.
-//!
-//! Each suite is its own test binary and uses a different part of this module.
 #![allow(
     dead_code,
     reason = "each live suite compiles this module and uses a different subset"
@@ -20,15 +17,10 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
-/// Names the disposable database every ignored live test requires.
 pub const TEST_DATABASE_URL: &str = "RUNLIMIT_POSTGRES_TEST_DATABASE_URL";
 
 static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
-/// Reads the live test database URL after refusing ambient `PGHOSTADDR`.
-///
-/// Under `SQLx` 0.9.1, an inherited `PGHOSTADDR` overrides an explicit URL host
-/// and can direct destructive test migrations and triggers to another server.
 pub fn database_url() -> String {
     assert!(
         std::env::var_os("PGHOSTADDR").is_none(),
@@ -38,14 +30,10 @@ pub fn database_url() -> String {
         .expect("RUNLIMIT_POSTGRES_TEST_DATABASE_URL is required for ignored integration tests")
 }
 
-/// The schema [`admin_pool`]'s sessions search and create tables in.
 pub fn default_schema() -> PostgresSchema {
     PostgresSchema::new("public").expect("public is a valid limiter schema")
 }
 
-/// Connects with `search_path` set to [`default_schema`]'s `public`, so the
-/// fixture's own unqualified queries read the tables a limiter pinned to it
-/// writes, whatever path the test URL's role would otherwise use.
 pub async fn admin_pool(maximum_connections: u32) -> PgPool {
     let options = PgConnectOptions::from_str(&database_url())
         .expect("parse the integration-test database URL")
@@ -57,28 +45,18 @@ pub async fn admin_pool(maximum_connections: u32) -> PgPool {
         .expect("connect to integration-test PostgreSQL")
 }
 
-/// A uniquely named schema, the pools bound to it, and the admin pool that
-/// drops it.
-///
-/// Dynamic SQL here interpolates only fixture-generated schema identifiers.
-/// Values continue to use bind parameters. `AssertSqlSafe` marks these audited
-/// statements for `SQLx`.
 pub struct IsolatedSchema {
-    /// Connected to the default schema; creates and drops the isolated one.
     pub admin_pool: PgPool,
-    /// Every connection resolves unqualified names in the isolated schema.
     pub pool: PgPool,
     pub schema: String,
     additional_pools: Vec<PgPool>,
 }
 
 impl IsolatedSchema {
-    /// Creates an empty schema with its own two-connection admin pool.
     pub async fn create(label: &str, maximum_connections: u32) -> Self {
         Self::create_with_admin(admin_pool(2).await, label, maximum_connections).await
     }
 
-    /// Creates an empty schema that `admin_pool` owns and later drops.
     pub async fn create_with_admin(
         admin_pool: PgPool,
         label: &str,
@@ -131,20 +109,16 @@ impl IsolatedSchema {
         pool
     }
 
-    /// The isolated schema as a limiter's schema.
     pub fn limiter_schema(&self) -> PostgresSchema {
         PostgresSchema::new(self.schema.clone()).expect("fixture schema names are valid")
     }
 
-    /// Opens another pool bound to the same schema; teardown closes it.
     pub async fn additional_pool(&mut self, maximum_connections: u32) -> PgPool {
         let pool = Self::schema_bound_pool(&self.schema, maximum_connections).await;
         self.additional_pools.push(pool.clone());
         pool
     }
 
-    /// Closes every schema-bound pool, drops the schema, then closes the admin
-    /// pool.
     pub async fn teardown(self) {
         for pool in self.additional_pools {
             pool.close().await;
@@ -170,11 +144,6 @@ impl IsolatedSchema {
     }
 }
 
-/// Builds a subject whose counter lands in `capacity_shard` under `policy`.
-///
-/// The persisted shard is the XOR of the leading fingerprint and subject
-/// bytes. Every other subject byte is `fill`, which tells subjects in one
-/// shard apart.
 pub fn key_in_capacity_shard<P: RateLimitPolicy>(
     policy: &P,
     capacity_shard: u8,
@@ -185,7 +154,6 @@ pub fn key_in_capacity_shard<P: RateLimitPolicy>(
     SubjectKey::from_digest(digest)
 }
 
-/// Returns the persisted capacity shard of `subject` under `policy`.
 pub fn capacity_shard_for<P: RateLimitPolicy>(policy: &P, subject: SubjectKey) -> i16 {
     i16::from(policy.fingerprint().as_bytes()[0] ^ subject.as_bytes()[0])
 }

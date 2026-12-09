@@ -17,8 +17,6 @@ use std::{
 use thiserror::Error;
 
 type Key = ([u8; 32], [u8; 32]);
-/// One retained subject. A lease's token is the generation of its receipt. A
-/// subject that becomes [`AttemptState::Clear`] is removed, not retained.
 struct Entry {
     policy: AttemptPolicy,
     state: AttemptState<u64>,
@@ -31,7 +29,6 @@ struct State {
     cursor: Option<Key>,
 }
 impl State {
-    /// The evaluation instant for a clock sample. It never decreases.
     fn advance(&mut self, sample: Duration) -> Duration {
         self.now = self.now.max(sample);
         self.now
@@ -182,7 +179,6 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
         let evaluated = if stored.is_none() && full {
             Err(AttemptDenial::StorageCapacity)
         } else {
-            // A subject without an entry is `Clear`.
             let evaluation = match &stored {
                 Some(entry) => entry.state.admit(&entry.policy, now),
                 None => AttemptState::Clear.admit(policy, now),
@@ -191,7 +187,6 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
                 AdmitEvaluation::Grant(pending) => Ok(pending),
                 AdmitEvaluation::Denied(denied) => {
                     let denial = denied.denial().into();
-                    // The denial's own held state is what the entry retains.
                     if let Some(entry) = stored {
                         entry.state = denied.held().into();
                     }
@@ -251,8 +246,6 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
             .map_err(|_| MemoryAttemptCompletionError)?;
         let state = &mut *guard;
         let now = state.advance(self.clock.now());
-        // A receipt from another store names no reservation here, whatever
-        // generation it carries.
         let same_store = Weak::ptr_eq(&receipt.store, &Arc::downgrade(&self.state));
         let result = match state.entries.get_mut(&receipt.key) {
             Some(entry) if same_store => {
@@ -260,8 +253,6 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
                     entry
                         .state
                         .complete(&entry.policy, now, &receipt.generation, outcome);
-                // The state stored and the result reported both come from this
-                // one evaluation.
                 let next = match evaluation {
                     CompleteEvaluation::Applied(applied) => applied.released().into(),
                     CompleteEvaluation::Stale { settled } => settled,
@@ -291,8 +282,6 @@ impl<C: Clock> MemoryAttemptLimiter<C> {
         Ok(result)
     }
 }
-/// Retains the state of a subject whose reservation could not be made, as
-/// every other evaluation retains its own. A `Clear` subject is removed.
 fn retain(entries: &mut BTreeMap<Key, Entry>, key: &Key, unleased: UnleasedAttempt) {
     match unleased {
         UnleasedAttempt::Clear => {
@@ -305,13 +294,7 @@ fn retain(entries: &mut BTreeMap<Key, Entry>, key: &Key, unleased: UnleasedAttem
         }
     }
 }
-/// Keys one admission's cleanup examines, and the size of its stack scratch.
 const CLEANUP_SCAN: usize = 16;
-/// Settles the next keys after the cursor and reclaims those that reach
-/// [`AttemptState::Clear`]: no live lease and a full quiet period since the
-/// last failure. A retained entry keeps its settled state, so an expired lease
-/// is stored as its failure. The cursor rests on the last examined key, or
-/// wraps when nothing follows it.
 fn cleanup(state: &mut State, now: Duration) {
     use std::ops::Bound::{Excluded, Unbounded};
     let mut scratch = [([0; 32], [0; 32]); CLEANUP_SCAN];

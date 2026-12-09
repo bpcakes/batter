@@ -1,5 +1,3 @@
-//! The library-built HTTP client profile.
-
 use crate::{
     limits::ConnectTimeout,
     origin::{Origin, Scheme},
@@ -80,7 +78,6 @@ impl Client {
     }
 }
 
-/// The TLS configuration used directly by the owned connection.
 fn tls_config(scheme: Scheme) -> Result<rustls::ClientConfig, ClientError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)

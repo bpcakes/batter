@@ -168,9 +168,6 @@ pub fn check_command<T, E>(
 }
 
 impl<T, E> CommandReport<T, E> {
-    /// The same classification as [`Self::is_success`], moving the work value
-    /// out on success. Every field is named, so a new report field cannot be
-    /// skipped here silently. There is no panic path.
     pub(super) fn into_checked(self) -> Result<CommandSuccess<T>, CommandFailure<T, E>> {
         match self {
             Self {

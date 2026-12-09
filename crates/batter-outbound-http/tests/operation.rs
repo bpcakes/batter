@@ -1,9 +1,4 @@
 //! `send_in` under an `OperationContext`'s deadline and cancellation.
-//!
-//! Cancellation before the start proves nothing was sent; cancellation after
-//! the start never claims more than the peer's evidence supports. Each test
-//! prepares its request before its context's budget starts, so client
-//! construction time under load cannot use up the budget.
 #![cfg(feature = "operation")]
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
@@ -117,7 +112,6 @@ async fn cancellation_while_the_body_stalls_keeps_the_status() {
     let operation = owner(Duration::from_secs(5));
     let (outcome, ()) = tokio::join!(request.send_in(operation.context(), limit(1024)), async {
         peer.wait_writes(1).await;
-        // Let the head and the first body bytes reach the exchange.
         tokio::time::sleep(millis(300)).await;
         operation.cancel();
     });
@@ -133,9 +127,6 @@ async fn cancellation_while_the_body_stalls_keeps_the_status() {
     peer.single_request().await;
 }
 
-/// The exchange is not polled between the request reaching the peer and the
-/// final await, so the head and the cancellation are both ready at that poll;
-/// the head wins.
 #[tokio::test(flavor = "current_thread")]
 async fn head_ready_with_cancellation_is_kept() {
     let peer = Peer::start([Step::Read, write(HEAD_ONLY)]).await;
@@ -160,8 +151,6 @@ async fn head_ready_with_cancellation_is_kept() {
     peer.single_request().await;
 }
 
-/// Without a head, a cancellation and an expired timer that are both ready
-/// at the next poll report the cancellation, like batter-core's precedence.
 #[tokio::test(flavor = "current_thread")]
 async fn cancellation_ready_with_the_expired_timer_is_reported() {
     let peer = Peer::start([Step::Read, Step::Hold]).await;
@@ -182,9 +171,6 @@ async fn cancellation_ready_with_the_expired_timer_is_reported() {
     peer.single_request().await;
 }
 
-/// During the body as well, a cancellation and an expired timer that are both
-/// ready at the next poll report the cancellation. The head arrives with part
-/// of a declared body and the rest never comes.
 #[tokio::test(flavor = "current_thread")]
 async fn cancellation_ready_with_the_expired_timer_during_the_body_is_reported() {
     let script = [
@@ -204,8 +190,6 @@ async fn cancellation_ready_with_the_expired_timer_during_the_body_is_reported()
         outcome = &mut exchange => panic!("finished before the request arrived: {outcome:?}"),
     }
     peer.wait_writes(1).await;
-    // Let the head arrive, then poll once so the exchange starts reading the
-    // body before both the timer and the cancellation become ready.
     tokio::time::sleep(millis(100)).await;
     tokio::select! {
         biased;
@@ -226,9 +210,6 @@ async fn context_deadline_bounds_the_exchange_and_returns_before_it() {
     let operation = owner(millis(600));
     let outcome = request.send_in(operation.context(), limit(1024)).await;
     assert_within_reserve(operation.context().deadline(), Instant::now());
-    // The classification arrives before the context expires, so an outer timer
-    // at the same deadline would not discard it. RESERVE is not a recording
-    // budget: recording belongs in a separately reserved finalization phase.
     assert_eq!(operation.context().check(), Ok(()));
     assert!(
         matches!(outcome, Exchange::Unknown(UnknownReason::Deadline)),
@@ -298,8 +279,6 @@ async fn cancellation_during_tls_setup_is_not_started() {
     );
     assert!(outcome.proves_unsent());
     assert_eq!(peer.connections(), 1);
-    // The connection carried its ClientHello, nothing after it and no
-    // request marker anywhere.
     peer.wait_closed(1).await;
     assert_client_hello_only(&peer.stream(0));
     assert_no_request_markers(&peer.stream(0), "/v1/effects");

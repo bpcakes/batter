@@ -68,6 +68,7 @@ mod atomic_context;
 mod atomic_policy;
 mod atomic_runner;
 mod decision_read;
+mod diagnostic;
 mod failure;
 mod migration;
 mod native_query;
@@ -98,9 +99,11 @@ pub use atomic_runner::{
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].
 pub mod low_level;
 pub use decision_read::{
-    PgDecisionBind, PgDecisionColumn, PgDecisionDecode, PgDecisionError, PgDecisionMap,
-    PgDecisionQuery, PgDecisionRead, PgDecisionScalar, PgDecisionStage, try_get_unique,
+    PgCheckedExecute, PgCheckedScalar, PgDecisionBind, PgDecisionBindable, PgDecisionColumn,
+    PgDecisionDecode, PgDecisionError, PgDecisionExecute, PgDecisionMap, PgDecisionQuery,
+    PgDecisionRead, PgDecisionScalar, PgDecisionStage, PgDecisionTryMap, try_get_unique,
 };
+pub use diagnostic::{migrate_diagnostic_cause, sqlx_diagnostic_cause};
 pub use failure::{FailureClass, SqlxFailure};
 pub use migration::NonTransactionalMigration;
 use migration::{NoTxMigrationPolicy, validate_migrator};
@@ -123,16 +126,8 @@ use sqlx::{
 };
 use std::{future::Future, pin::Pin};
 
-/// A future erased once at an adapter boundary, as SQLx erases its own pool
-/// query futures. Unerased adapter futures would add their whole state and
-/// type depth to every enclosing consumer future's size, layout and `Send`
-/// proof. Erase at operation boundaries (plus `acquire` below), never at every
-/// internal layer.
 pub(crate) type SendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// SQLx does not erase `PgPool::acquire`, whose future is large and deeply
-/// nested. Futures generic over consumer types are laid out in the consumer's
-/// crate, so they acquire through this erasure instead.
 pub(crate) fn acquire(
     pool: &PgPool,
 ) -> SendFuture<'static, Result<PoolConnection<Postgres>, sqlx::Error>> {
@@ -279,8 +274,6 @@ impl PgLease {
         outcome
     }
 
-    // Share the consuming disposition path with native query helpers. They retain
-    // the query result before this potentially cancellable cleanup begins.
     async fn finish_query(mut self, success: CompletionStatus) {
         let success = success == CompletionStatus::Succeeded;
         if success {
@@ -291,7 +284,6 @@ impl PgLease {
                 self.return_to_pool(ready);
             }
         }
-        // Failed work/cleanup, or cancellation before proof, retires on drop.
     }
 
     /// Apply an application-selected native SQLx migration bundle on this lease.
@@ -541,7 +533,6 @@ impl PgLease {
         .await
     }
 
-    /// Native SQLx pool return after acknowledged successful completion.
     fn return_to_pool(mut self, _ready: PoolReturnReady) {
         drop(self.connection.take());
     }
@@ -572,7 +563,6 @@ pub async fn probe(
 ) -> Result<(), OperationError<SqlxFailure>> {
     context
         .run("postgres.probe", |_| async {
-            // The enclosing boundary already bounds acquisition and query together.
             let connection = pool.acquire().await.map_err(SqlxFailure::from)?;
             let lease = PgLease {
                 connection: Some(connection),

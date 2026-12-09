@@ -1,5 +1,3 @@
-//! The opaque in-process request client that sealed assembly consumes into.
-
 use crate::low_level::RouterClient;
 use axum::{body::Body, extract::Request, response::Response};
 #[cfg(doc)]
@@ -128,9 +126,6 @@ pub struct InProcessClient {
 }
 
 impl InProcessClient {
-    /// Prepare the assembled router once, exactly as a served router is
-    /// prepared, through [`RouterClient::new`], which documents the pinned
-    /// Axum preparation.
     pub(super) fn new(router: axum::Router) -> Self {
         Self {
             prepared: RouterClient::new(router),
@@ -428,7 +423,6 @@ pub struct InProcessRefusal {
 }
 
 impl InProcessRefusal {
-    /// The marker of a refusal by [`RouterClient::request`], its only caller.
     pub(crate) const fn new() -> Self {
         Self { _private: () }
     }

@@ -1,10 +1,11 @@
 use std::time::Duration;
 
-use runledger_core::jobs::{JobFailureKind, JobStatus, JobType};
+use runledger_core::jobs::{JobStatus, JobType};
 use runledger_postgres::jobs::{
-    JobCompletionUpdate, JobContinuationUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureUpdate,
-    JobLeaseIdentity, cancel_job, claim_jobs, claim_jobs_for_types, claim_prestart_jobs,
-    complete_job_continuation, complete_job_failure, complete_job_success, enqueue_job,
+    JobCompletionUpdate, JobContinuationUpdate, JobDefinitionUpsert, JobEnqueue, JobFailureRetry,
+    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, cancel_job, claim_jobs,
+    claim_jobs_for_types, claim_prestart_jobs, complete_job_continuation,
+    complete_job_failure_with_outcome_for_lease, complete_job_success, enqueue_job,
     enqueue_job_with_execution_resource, get_job_by_id, heartbeat_job, reap_expired_leases,
     reap_expired_leases_with_diagnostics, release_unstarted_job_claim, upsert_job_definition_tx,
 };
@@ -698,18 +699,21 @@ async fn every_non_cancellation_lease_exit_releases_the_exact_resource_owner() {
         .expect("claim for failure")
         .pop()
         .expect("claim");
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        failed.id,
-        failed.run_number,
-        failed.attempt,
-        failed.worker_id.as_deref().expect("worker"),
-        &JobFailureUpdate::new(
-            JobFailureKind::Retryable,
-            "provider.retryable",
-            "retry",
-            Some(1),
+        JobLeaseIdentity::new(
+            failed.id,
+            failed.run_number,
+            failed.attempt,
+            failed.worker_id.as_deref().expect("worker"),
         ),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Retryable(
+                JobFailureRetry::new(1, None).expect("valid policy delay"),
+            ),
+            code: "provider.retryable",
+            message: "retry",
+        },
     )
     .await
     .expect("fail job");

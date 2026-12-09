@@ -1,5 +1,3 @@
-//! Index predicates and progress must retain their literal/database identity.
-
 use std::time::Duration;
 
 use runledger_postgres::{OnlineIndexProblem, SchemaCompatibilityError};
@@ -221,8 +219,6 @@ async fn progress_in_a_cloned_database_does_not_prevent_local_invalid_index_repa
     assert!(!index_catalog(&local.pool).await[CREATED_INDEX].1);
     let identity = oid(&local.pool, CREATED_INDEX).await;
 
-    // Clone through the existing fixture's database identities and lifecycle.
-    // All template connections must be closed; no catalog OIDs are fabricated.
     let mut other = Harness::fresh("online_progress_other").await;
     let options = local.pool.connect_options();
     let mut admin = PgConnection::connect_with(&(*options).clone().database("postgres"))
@@ -258,9 +254,6 @@ async fn progress_in_a_cloned_database_does_not_prevent_local_invalid_index_repa
         .expect("open cloned fixture");
     assert_eq!(oid(&other.pool, CREATED_INDEX).await, identity);
 
-    // REINDEX TABLE reports the existing index OID before taking its exclusive
-    // index lock. A held reloption change blocks that index without blocking
-    // the table's ShareLock or any local-database operation.
     let mut holder = other.pool.begin().await.expect("index lock holder");
     sqlx::raw_sql("ALTER INDEX idx_job_queue_created_id SET (fillfactor = 90)")
         .execute(&mut *holder)

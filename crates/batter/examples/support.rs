@@ -30,18 +30,13 @@ pub fn register_signals(supervisor: &mut Supervisor) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// A failed example: its body, its shutdown, or both, each kept whole for a
-/// trusted application sink.
 #[allow(
     dead_code,
     reason = "not every example awaits a body beside its shutdown"
 )]
 pub enum CompletionFailure {
-    /// The body failed and shutdown succeeded.
     Body(BoxError),
-    /// Shutdown failed after the body succeeded.
     Shutdown(ShutdownFailure),
-    /// Both failed independently.
     Both {
         body: BoxError,
         shutdown: ShutdownFailure,

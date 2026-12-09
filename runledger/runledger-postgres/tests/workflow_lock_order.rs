@@ -1,9 +1,3 @@
-//! Lock-order regressions for workflow completion.
-//!
-//! Completion and reaper batches take the workflow-run row `FOR UPDATE`
-//! before any workflow-step row. Concurrency tests park transactions at a gate held by
-//! a third session, so the interleaving that used to deadlock is deterministic.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,7 +43,6 @@ async fn register_job_definition(pool: &DbPool, job_type: JobType<'static>) {
     tx.commit().await.expect("commit job definition setup");
 }
 
-// Mirrors the crate-private workflow-run release advisory lock key.
 fn workflow_run_release_lock_key(workflow_run_id: Uuid) -> i64 {
     const NAMESPACE: u64 = 0x7275_6e6c_9e37_79b9;
     let value = workflow_run_id.as_u128();
@@ -145,10 +138,6 @@ async fn disjoint_branch_completions_do_not_deadlock_on_the_run_row() {
         .expect("claim both roots");
     assert_eq!(jobs.len(), 2);
 
-    // FOR KEY SHARE is compatible with FOR SHARE but not FOR UPDATE. Before the
-    // fix, each completion took the run row FOR SHARE while releasing its
-    // dependent and parked here before upgrading to FOR UPDATE, so opening the
-    // gate made the two upgrades wait on each other.
     let mut gate = pool.begin().await.expect("begin gate");
     sqlx::query("SELECT 1 FROM workflow_runs WHERE id = $1 FOR KEY SHARE")
         .bind(run.id)
@@ -204,8 +193,6 @@ async fn whole_run_step_lockers_do_not_deadlock_with_a_dependent_declared_first(
     register_job_definition(&pool, job_type).await;
     let payload = json!({});
     let metadata = json!({});
-    // Declaring the dependent first gives it the smaller step id, so step-id
-    // order disagrees with dependency order.
     let workflow = WorkflowRunEnqueueBuilder::new(
         WorkflowType::new("workflow.test.lock_order_inverted"),
         &metadata,
@@ -251,10 +238,6 @@ async fn whole_run_step_lockers_do_not_deadlock_with_a_dependent_declared_first(
         .pop()
         .expect("prerequisite job claimed");
 
-    // Holding the exclusive release lock parks job completion inside its lock
-    // sequence. Before the fix it already held the prerequisite step there, and
-    // external completion then locked the dependent and waited on the
-    // prerequisite; opening the gate closed the cycle.
     let mut gate = pool.begin().await.expect("begin gate");
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(workflow_run_release_lock_key(run.id))
@@ -296,8 +279,6 @@ async fn whole_run_step_lockers_do_not_deadlock_with_a_dependent_declared_first(
         .await
         .map(|_| ())
     });
-    // Fixed code returns a release conflict while the gate is held. The old
-    // order waits on the job's step. Observe either, never merely elapsed time.
     let rendezvous = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             if external_completion.is_finished() {
@@ -337,8 +318,6 @@ async fn whole_run_step_lockers_do_not_deadlock_with_a_dependent_declared_first(
     job_result.expect("job completion succeeds");
     match external_result {
         Ok(()) => {}
-        // The gate is indistinguishable from an in-progress cancellation, which
-        // external completion reports instead of waiting for.
         Err(Error::QueryError(error)) if error.code() == "workflow.release_conflict" => {}
         Err(error) => panic!("unexpected external completion failure: {error:?}"),
     }

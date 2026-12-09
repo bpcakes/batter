@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 'ABC'::citext <> $1 AS \"different!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "different!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        {
+          "Custom": {
+            "name": "citext",
+            "kind": "Simple"
+          }
+        }
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b8bdf52199f0b60a535f64b9838e52247c633b79ba3bc699f2953fa2762898b6"
+}

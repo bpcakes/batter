@@ -1,7 +1,5 @@
 use super::*;
 
-/// Kill the worker after the application outcome commits but while native
-/// completion is blocked. Redelivery must retain the provider's lower bound.
 pub(super) async fn probe(
     pool: &PgPool,
     fixture: &ProviderFixture,
@@ -32,7 +30,6 @@ pub(super) async fn probe(
     let first =
         ExecutableChild::start_provider_worker(endpoint, provider_url, "retry-interrupted")?;
     let observed = observe_blocked_completion(pool, submitted.job_id).await;
-    // Always settle the started process and the explicit database lock first.
     let crashed = crash(first, endpoint.to_owned(), provider_url.to_owned()).await;
     let unlocked = blocker
         .rollback()

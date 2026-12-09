@@ -1,9 +1,4 @@
 //! Report formatting never discloses retained task or cleanup error contents.
-//!
-//! `ShutdownReport`, `TaskRecord`, `CleanupReport` and `CleanupRecord` redact
-//! Debug and Display like the command and startup reports. Retained errors stay
-//! reachable only through the public fields, so disclosure is an explicit read.
-//! `BlockingError` likewise never formats a retained panic payload.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -65,7 +60,6 @@ async fn shutdown_and_cleanup_reports_redact_error_contents_in_debug_and_display
         format!("{}", *report)
     );
 
-    // Disclosure is a deliberate field read, never a formatting side effect.
     assert_eq!(
         report.tasks[0].error.as_ref().unwrap().to_string(),
         "task-secret-marker"
@@ -100,7 +94,6 @@ async fn blocking_error_formatting_never_discloses_panic_payloads() {
     assert_eq!(format!("{panicked:?}"), "Panicked(..)");
     assert_eq!(format!("{panicked:#?}"), "Panicked(..)");
     assert_eq!(panicked.to_string(), "blocking work panicked");
-    // Disclosure is a deliberate payload read, never a formatting side effect.
     assert_eq!(
         payload.try_inspect(|value| value.downcast_ref::<&str>().copied()),
         Ok(Some("payload-secret-marker"))
@@ -117,15 +110,12 @@ async fn blocking_error_formatting_never_discloses_panic_payloads() {
     );
     assert_eq!(format!("{not_started:?}"), "NotStarted");
     assert_eq!(format!("{abandoned:?}"), "Abandoned(Cancelled)");
-    // Each outcome reads differently, so a log line cannot merge them.
     let displays: BTreeSet<String> = [&not_admitted, &not_started, &abandoned, &panicked]
         .iter()
         .map(ToString::to_string)
         .collect();
     assert_eq!(displays.len(), 4, "{displays:?}");
 
-    // Display omits causes; `source()` chains them (Panicked and NotStarted
-    // have none), and the variant fields stay readable by matching.
     let overloaded = BlockingError::NotAdmitted(AdmissionError::Overloaded);
     assert_eq!(
         overloaded.source().unwrap().to_string(),
@@ -138,7 +128,6 @@ async fn blocking_error_formatting_never_discloses_panic_payloads() {
     );
     assert!(not_started.source().is_none());
 
-    // The error boxes like any application error and stays redacted.
     boxable(&panicked);
     let boxed: BoxError = panicked.into();
     let formatted = format!("{boxed:?} {boxed:#?} {boxed}");

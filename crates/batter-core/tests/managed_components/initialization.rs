@@ -40,15 +40,12 @@ async fn completion_boundary(completion: Completion) {
             let on_drop = matches!(completion, Completion::CancelInDrop)
                 .then(|| CancelOnDrop(stopping.clone()));
             let initialized = poll_fn(move |cx| {
-                // Keep this guard alive until the completed future is destroyed.
                 let _retained = &on_drop;
                 match completion {
                     Completion::CancelInPoll | Completion::FailureAndCancellation => {
                         stopping.cancel()
                     }
                     Completion::ExpireInPoll => {
-                        // Advance the test clock during this single poll without
-                        // returning Pending to the managed driver's select loop.
                         let mut advancing = Box::pin(tokio::time::advance(Duration::from_secs(11)));
                         let _ = advancing.as_mut().poll(cx);
                         assert_eq!(
@@ -92,7 +89,6 @@ async fn completion_boundary(completion: Completion) {
         .unwrap();
     let running = process.start();
     let ready = running.status().wait_ready().await;
-    // Always drain and join even when the original defect allowed readiness.
     let report = running.shutdown().await.unwrap();
     assert!(ready.is_err(), "interrupted initialization became ready");
     let outcome = &report.managed[0].outcome;

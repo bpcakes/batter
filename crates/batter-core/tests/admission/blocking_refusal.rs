@@ -1,6 +1,3 @@
-//! Refused or interrupted admission destroys blocking work uncalled and
-//! never hands it to Tokio.
-
 use crate::blocking_support::{Unrun, bulkhead, fresh, owner};
 use crate::bulkhead_testing::BulkheadTestExt;
 use batter_core::{
@@ -81,7 +78,6 @@ async fn wait_cancellation_interrupts_admission_before_work_starts() {
         let work = probe.closure();
         async move { bulkhead.run_blocking(&context, Admission::Wait, work).await }
     });
-    // One yield queues the waiter for the held permit.
     tokio::task::yield_now().await;
     owner.cancel();
     assert!(matches!(
@@ -103,7 +99,6 @@ async fn unpolled_call_and_dropped_admission_wait_do_no_work() {
     let call = bulkhead.run_blocking(&context, Admission::Reject, unpolled.closure());
     drop(call);
     unpolled.assert_destroyed_uncalled();
-    // The unpolled call took no permit.
     let held = bulkhead.hold(&context, Admission::Reject).await.unwrap();
 
     let dropped = Unrun::default();
@@ -119,15 +114,11 @@ async fn unpolled_call_and_dropped_admission_wait_do_no_work() {
     dropped.assert_destroyed_uncalled();
 }
 
-/// Queue `wait` for the held permit, then grant it and pass the one-second
-/// deadline in one step. On the current-thread scheduler the woken waiter
-/// runs before the driver next fires timers, so its deadline timer is unfired.
 async fn granted_after_an_unfired_deadline<T: Send + 'static>(
     held: impl Send + 'static,
     wait: impl Future<Output = T> + Send + 'static,
 ) -> T {
     let waiter = tokio::spawn(wait);
-    // One yield lets the waiter register its deadline timer and queue.
     tokio::task::yield_now().await;
     drop(held);
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -156,8 +147,6 @@ async fn admission_granted_after_an_unfired_deadline_never_starts_work() {
     assert!(bulkhead.hold(&fresh(), Admission::Reject).await.is_ok());
 }
 
-/// Control for the recheck: if Tokio stops granting the permit before the
-/// timer fires, this fails and the recheck test no longer exercises it.
 #[tokio::test(start_paused = true)]
 async fn semaphore_wait_can_complete_after_an_unfired_deadline() {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -186,8 +175,6 @@ fn polling_outside_a_runtime_panics_before_admission() {
         .enable_time()
         .build()
         .unwrap();
-    // With the only slot held by work in another runtime, admitting
-    // before checking this call's runtime would return `NotAdmitted(Overloaded)` instead of panicking.
     let held = runtime
         .block_on(bulkhead.hold(&context, Admission::Reject))
         .unwrap();
@@ -213,7 +200,6 @@ fn polling_outside_a_runtime_panics_before_admission() {
 fn polling_on_a_runtime_without_timers_panics_before_admission() {
     let bulkhead = bulkhead(1);
     let context = fresh();
-    // No `enable_time`: the result wait could not set its deadline timer.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -221,7 +207,6 @@ fn polling_on_a_runtime_without_timers_panics_before_admission() {
     let call = bulkhead.run_blocking(&context, Admission::Reject, probe.closure());
     let polled = catch_unwind(AssertUnwindSafe(|| runtime.block_on(call)));
     assert!(polled.is_err());
-    // The closure was never handed to Tokio, and no permit stayed with it.
     probe.assert_destroyed_uncalled();
     let check_runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()

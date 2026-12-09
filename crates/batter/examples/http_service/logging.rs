@@ -4,7 +4,6 @@ use tracing_subscriber::{EnvFilter, filter::FromEnvError};
 
 const DEFAULT_FILTER: &str = "batter=info,http_service=info";
 
-// Source traversal is deliberate; normal formatting uses shared static metadata.
 pub(super) type LogConfigurationError = RedactedError<FromEnvError>;
 
 pub(super) fn filter(value: Result<String, VarError>) -> Result<EnvFilter, LogConfigurationError> {

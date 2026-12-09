@@ -11,7 +11,6 @@ use batter::{
 };
 use std::time::Duration;
 
-// Run every failure through both application expectations, not only the first.
 fn expectations() -> [fn(QuotaOutcome) -> Outcome; 2] {
     [
         |result| expect_admission(result).map(|_| ()),
@@ -96,8 +95,6 @@ fn interrupted_admitted_work_keeps_its_admission_evidence() {
     }
 }
 
-// The response metadata encodes the admitted allowance, so a shadow denial,
-// which carries none, is not the admission the consumer expects.
 #[test]
 fn a_shadow_denied_admission_has_no_allowance_to_encode() {
     let denial = QuotaDenial::new(Capacity::new(1).unwrap(), Duration::from_secs(17));

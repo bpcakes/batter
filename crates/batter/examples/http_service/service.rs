@@ -15,7 +15,6 @@ pub(super) async fn run<D: Diagnostics>(
     let (owner, address) = starting.into_ready().await?;
     tracing::info!(%address, "HTTP listener bound");
     let completion = owner.wait().await;
-    // Diagnostic failures remain advisory; lifecycle failures determine exit.
     tracing::debug!(diagnostics = ?completion.diagnostics(), "diagnostics completed");
     if matches!(completion.service(), ServiceOutcome::Shutdown(Ok(_))) {
         Ok(())

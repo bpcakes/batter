@@ -53,8 +53,6 @@ fn register_dependency_health(
         Duration::from_secs(1),
     )?;
     let health = HealthMonitor::new(policy, || async {
-        // Demonstration only, like the read in /work. Replace the whole future
-        // with a native dependency probe, including connection acquisition.
         tokio::time::sleep(Duration::from_millis(10)).await;
         Ok::<_, std::io::Error>(())
     })
@@ -67,8 +65,6 @@ struct AppState {
     outbound: Bulkhead,
 }
 
-/// The admitted request carries the boundary's operation context, the generated
-/// request ID and the admission policy's interruption envelope.
 async fn work(State(state): State<AppState>, admitted: AdmittedRequest) -> Response {
     let id = admitted.correlation_id();
     match state
@@ -78,7 +74,6 @@ async fn work(State(state): State<AppState>, admitted: AdmittedRequest) -> Respo
             Admission::Reject,
             "demo.read",
             |_scope| async {
-                // Demonstration only: replace this read with a real dependency call.
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 Ok::<_, Infallible>("ok\n")
             },
@@ -111,14 +106,10 @@ async fn router(
     let application = GuardedRouter::new()
         .route("/work", get(work))
         .route("/fail", get(fail))
-        // A body that outlives its handler gets a lifetime of its own.
         .route("/events", get(events::events))
         .with_state(AppState {
             outbound: Bulkhead::new(bulkhead_capacity),
         });
-    // The boundary owns the layer order: probes outside admission, one
-    // observer with correlation outermost, admission around every guarded route.
-    // Guarded handlers extract the request that admission recorded.
     HttpBoundary::new(policy)
         .with_liveness(ProbePath::new("/live").expect("static liveness path is valid"))
         .expect("liveness path is unique")
@@ -133,7 +124,6 @@ async fn router(
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     report_exit(run().await)
 }
@@ -169,8 +159,6 @@ async fn run() -> Result<(), BoxError> {
     let supervisor = Supervisor::new(support::shutdown_budget());
     let lifecycle = supervisor.status();
     let admission = supervisor.operation_admission();
-    // The initializer borrows the protected scope across awaits; `?` combines
-    // unrelated errors into `ApplicationError` and the bound address is returned.
     let startup = Startup::protected(
         supervisor,
         batter::operation::OperationOwner::new(Duration::from_secs(15))?.into_context(),

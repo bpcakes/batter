@@ -1,5 +1,3 @@
-//! Concurrent reindex reports its replacement OID before the original is valid.
-
 use std::time::Duration;
 
 use runledger_postgres::{
@@ -94,8 +92,6 @@ impl Reindex {
                 .await?;
             Ok(())
         });
-        // The first writer wait still reports the original OID. Wait past the
-        // actual build and validation, when progress names the replacement.
         let progress = "SELECT p.index_relid::bigint FROM pg_catalog.pg_stat_progress_create_index p
             WHERE p.datid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
               AND p.command = 'REINDEX CONCURRENTLY' AND p.phase = 'waiting for old snapshots'

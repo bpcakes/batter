@@ -1,6 +1,3 @@
-//! Unix signal registration contracts, including the child processes that
-//! receive real signals.
-
 use super::*;
 use crate::{
     cleanup::CleanupBudget,

@@ -1,9 +1,3 @@
-//! One use of each kind of entry `clippy.toml` disallows, each under an
-//! expectation that Clippy rejects it. rustc ignores Clippy expectations, and
-//! a Clippy run with `-D warnings` fails on an unfulfilled one, so the build
-//! fails if the crate's `clippy.toml` stops being read or stops covering
-//! these shapes. Nothing here runs.
-
 #![allow(
     dead_code,
     clippy::let_underscore_future,

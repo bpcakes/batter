@@ -58,8 +58,6 @@ fn worker_with_capacity(max_global_concurrency: usize) -> WorkerLoop {
     )
 }
 
-// A single slot and a poll interval no test waits out: only a job exit or a
-// stop request can end the capacity wait.
 fn saturated_worker(shutdown: watch::Receiver<bool>, tasks: TaskRegistry) -> WorkerLoop {
     WorkerLoop::with_tasks(
         lazy_pool(),
@@ -269,8 +267,6 @@ async fn worker_refills_exhausted_capacity_on_job_exit_without_poll_delay() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker = tokio::spawn(run_worker_loop(pool.clone(), registry, config, shutdown_rx));
 
-    // Every claim fills the only slot; with the old capacity wait each refill
-    // would have waited out the 30 s poll interval.
     let deadline = Instant::now() + Duration::from_secs(10);
     while runs.load(Ordering::SeqCst) < JOBS {
         assert!(

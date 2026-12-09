@@ -167,7 +167,6 @@ async fn invalid_registration_and_unstarted_supervisor_drop_release_the_bound_li
     }
 }
 
-/// A layer that counts how often Axum builds the service it wraps.
 #[derive(Clone)]
 struct CountBuilds(Arc<AtomicUsize>);
 
@@ -194,7 +193,6 @@ async fn layers_built_once(register: RegisterHttp) {
     let builds = Arc::new(AtomicUsize::new(0));
     let mut supervisor = supervisor();
     let handle = supervisor.handle();
-    // A layer over a handler route is applied lazily, when Axum prepares the router.
     let app = Router::new()
         .route("/", get(|| async { "served" }))
         .layer(CountBuilds(builds.clone()));
@@ -261,8 +259,6 @@ async fn startup_abandonment(register: RegisterHttp) {
                 scope
                     .supervisor()
                     .on_cleanup("dependency", move || async move {
-                        // This fails if startup retains the registered server capture
-                        // while closing a resource that the server could still use.
                         let rebound = TcpListener::bind(address).await?;
                         cleanup_tx.send(()).unwrap();
                         release_rx.await.unwrap();

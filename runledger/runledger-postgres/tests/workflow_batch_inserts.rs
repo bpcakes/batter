@@ -130,7 +130,6 @@ async fn multi_chunk_graph_preserves_fields_edges_audit_and_snapshot_idempotency
         run.id
     );
     assert_eq!(counts(&pool).await, (1, 270, 537, 1, 1));
-    // The single initial root still has one ordinary ENQUEUED audit event.
     let event: String = sqlx::query_scalar("SELECT event_type::text FROM job_events")
         .fetch_one(&pool)
         .await
@@ -157,7 +156,6 @@ async fn failure_in_later_step_or_edge_chunk_rolls_back_the_owned_transaction() 
             "EXISTS (SELECT 1 FROM workflow_steps WHERE id=NEW.dependent_step_id AND step_key='s269')",
         ),
     ] {
-        // Fail after earlier chunks have succeeded, exercising the actual transaction boundary.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION reject_late_row() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN IF {predicate} THEN RAISE EXCEPTION 'injected late row failure'; END IF; RETURN NEW; END $$;
             CREATE TRIGGER reject_late BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION reject_late_row();")))

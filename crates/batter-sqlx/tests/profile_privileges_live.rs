@@ -76,8 +76,6 @@ async fn profiles_use_effective_role_function_permissions() -> Result {
 }
 
 async fn restore_then_cleanup(admin: &mut PgConnection, restore: &str, cleanup: &str) -> Result {
-    // Separate acknowledgements: a failed fixture drop must not roll back the
-    // restoration of a pre-existing grant. Attempt both and retain both errors.
     let restored = bounded(sqlx::raw_sql(sqlx::AssertSqlSafe(restore)).execute(&mut *admin))
         .await
         .and_then(|result| result.map(|_| ()).map_err(Into::into));
@@ -97,7 +95,6 @@ async fn function_acl_restore_survives_fixture_drop_failure() -> Result {
     .parse()?;
     let mut admin = bounded(PgConnection::connect_with(&options)).await??;
     let schema = format!("profile_cleanup_{}", uuid::Uuid::new_v4().simple());
-    // Use a test-owned function for fault injection, leaving the built-in ACL alone.
     let body = async {
         bounded(
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(

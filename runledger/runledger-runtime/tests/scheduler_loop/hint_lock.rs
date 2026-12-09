@@ -116,8 +116,6 @@ async fn scheduler_shutdown_finishes_while_post_commit_hint_is_table_blocked() {
     let hint_waiting = wait_blocked(&pool, scheduler_pid, blocker_pid).await;
     shutdown.send(true).expect("shutdown request");
     let stopped = timeout(Duration::from_secs(3), &mut scheduler).await;
-    // Probe while the table lock remains held: timeout recovery must return a
-    // usable connection with the original settings, not abandon a pending read.
     let settings = if stopped.is_ok() {
         timeout(Duration::from_secs(2), session_settings(&scheduler_pool))
             .await
@@ -219,9 +217,6 @@ async fn failed_hint_waits_the_poll_interval_before_another_materialization() {
     assert!(wait_blocked(&pool, scheduler_pid, blocker_pid).await);
     let hint_waiting_at = Instant::now();
 
-    // Acquiring this single pooled connection while the table remains locked
-    // proves the hint failed and completed rollback. Retain it until new work
-    // is claimable, so even an incorrectly early next pass cannot miss that work.
     let connection = timeout(Duration::from_secs(3), scheduler_pool.acquire())
         .await
         .expect("hint returns its connection despite table lock")
@@ -233,9 +228,6 @@ async fn failed_hint_waits_the_poll_interval_before_another_materialization() {
         .expect("remove the hint failure");
     insert_due_schedules(&pool, "next-pass-", 1, YEARLY_CRON).await;
     assert_eq!(scheduled_jobs(&pool).await, 1, "partial pass committed");
-    // The sleep starts between observing the blocked read and acquiring its
-    // returned connection. Cross most of the configured interval, retaining
-    // room for the negative probe below. Keep real time running during SQL I/O.
     advance_clock_to(hint_waiting_at + POLL - Duration::from_secs(5)).await;
     drop(connection);
     sleep(QUIET_WINDOW).await;
@@ -244,8 +236,6 @@ async fn failed_hint_waits_the_poll_interval_before_another_materialization() {
         1,
         "failed hint must wait the full poll interval"
     );
-    // Cross the latest possible expiry and require the SAME owner to resume;
-    // a hard-coded delay, stuck loop or lingering SQL failure cannot pass.
     advance_clock_to(hint_returned_at + POLL + Duration::from_millis(1)).await;
     wait_until(
         "new schedule materializes",

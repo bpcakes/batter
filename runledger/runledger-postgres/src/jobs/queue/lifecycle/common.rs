@@ -51,9 +51,6 @@ pub(super) async fn lock_live_job_lease_tx(
     Ok(row)
 }
 
-/// Acquires the live row using the transaction's existing timeout policy.
-/// Bounded progress transactions keep their caps until commit; completion
-/// transactions use the wrapper above to cap only initial lock acquisition.
 pub(super) async fn lock_live_job_lease_with_current_timeouts_tx(
     tx: &mut DbTx<'_>,
     identity: JobLeaseIdentity<'_>,

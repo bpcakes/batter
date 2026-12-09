@@ -19,7 +19,6 @@ pub struct JobLeaseIdentity<'a> {
 }
 
 impl<'a> JobLeaseIdentity<'a> {
-    /// Creates an identity for one exact live job lease.
     #[must_use]
     pub const fn new(job_id: Uuid, run_number: i32, attempt: i32, worker_id: &'a str) -> Self {
         Self {
@@ -59,14 +58,6 @@ pub struct JobOrdinaryProgressUpdate<'a> {
     pub checkpoint: Option<&'a Value>,
 }
 
-/// Legacy stage-bearing progress input.
-///
-/// New callers should use [`JobRunningUpdate`] with
-/// [`crate::jobs::mark_job_running`] for a `RUNNING` transition, or
-/// [`JobOrdinaryProgressUpdate`] with
-/// [`crate::jobs::update_job_ordinary_progress`] for ordinary progress. This
-/// compatibility input preserves arbitrary historical stage writes while
-/// downstream callers migrate to the typed lifecycle APIs.
 #[deprecated(
     since = "0.11.0",
     note = "use JobRunningUpdate with mark_job_running for RUNNING, or JobOrdinaryProgressUpdate with update_job_ordinary_progress for ordinary progress"
@@ -87,7 +78,6 @@ pub struct JobCompletionUpdate<'a> {
     pub output: Option<&'a Value>,
 }
 
-/// Progress and scheduling data for a successful handler continuation.
 #[derive(Clone, Debug)]
 pub struct JobContinuationUpdate<'a> {
     /// How long to wait before the next run becomes claimable. Zero means the
@@ -106,9 +96,7 @@ pub struct JobContinuationOutcome {
     pub job_id: Uuid,
     pub job_type: JobTypeName,
     pub organization_id: Option<Uuid>,
-    /// The run whose attempt completed successfully.
     pub completed_run_number: i32,
-    /// The newly pending run number.
     pub next_run_number: i32,
     pub attempt: i32,
     pub max_attempts: i32,
@@ -130,66 +118,83 @@ pub struct JobSuccessCompletionOutcome {
     pub progress_total: Option<i64>,
 }
 
-/// Failure details supplied to the persistence lifecycle.
-///
-/// `policy_retry_delay_ms` supplies the ordinary retry policy. `retry_timing`
-/// is an optional handler lower bound. PostgreSQL commits the later schedule.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct JobFailureUpdate<'a> {
-    pub kind: JobFailureKind,
-    pub code: &'a str,
-    pub message: &'a str,
-    /// Optional handler-selected not-before lower bound.
+/// Positive policy backoff and an optional handler-requested lower bound for the next attempt.
+#[derive(Clone, Copy, Debug)]
+pub struct JobFailureRetry {
+    policy_delay_ms: i32,
     pub retry_timing: Option<JobRetryTiming>,
-    /// Required ordinary policy backoff when the failure remains retryable.
-    pub policy_retry_delay_ms: Option<i32>,
 }
 
-impl<'a> JobFailureUpdate<'a> {
-    /// Creates a failure update with ordinary policy backoff and no handler
-    /// lower bound.
+impl JobFailureRetry {
+    /// Constructs retry input. Returns `job.invalid_retry_timing` for a nonpositive delay.
+    pub fn new(policy_delay_ms: i32, retry_timing: Option<JobRetryTiming>) -> crate::Result<Self> {
+        Self::checked_new(policy_delay_ms, retry_timing).ok_or_else(|| {
+            crate::jobs::errors::invalid_retry_timing_error(format!(
+                "policy retry delay must be greater than zero, got {policy_delay_ms}"
+            ))
+        })
+    }
+
+    /// Constructs retry input in const or runtime contexts. Returns `None` for a nonpositive delay.
     #[must_use]
-    pub const fn new(
-        kind: JobFailureKind,
-        code: &'a str,
-        message: &'a str,
-        policy_retry_delay_ms: Option<i32>,
-    ) -> Self {
-        Self {
-            kind,
-            code,
-            message,
-            retry_timing: None,
-            policy_retry_delay_ms,
+    pub const fn checked_new(
+        policy_delay_ms: i32,
+        retry_timing: Option<JobRetryTiming>,
+    ) -> Option<Self> {
+        if policy_delay_ms <= 0 {
+            return None;
+        }
+        Some(Self {
+            policy_delay_ms,
+            retry_timing,
+        })
+    }
+
+    #[must_use]
+    pub const fn policy_delay_ms(self) -> i32 {
+        self.policy_delay_ms
+    }
+}
+
+/// Retry-capable failures require a policy even when the database may find the attempt exhausted.
+#[derive(Clone, Copy, Debug)]
+pub enum JobFailureUpdateKind {
+    Retryable(JobFailureRetry),
+    Timeout(JobFailureRetry),
+    LeaseExpired(JobFailureRetry),
+    Terminal,
+    Panicked,
+}
+
+impl JobFailureUpdateKind {
+    pub(in crate::jobs) const fn classify(self) -> (JobFailureKind, Option<JobFailureRetry>) {
+        match self {
+            Self::Retryable(retry) => (JobFailureKind::Retryable, Some(retry)),
+            Self::Timeout(retry) => (JobFailureKind::Timeout, Some(retry)),
+            Self::LeaseExpired(retry) => (JobFailureKind::LeaseExpired, Some(retry)),
+            Self::Terminal => (JobFailureKind::Terminal, None),
+            Self::Panicked => (JobFailureKind::Panicked, None),
         }
     }
-
-    /// Adds the handler-selected retry lower bound.
-    #[must_use]
-    pub const fn with_retry_timing(mut self, retry_timing: JobRetryTiming) -> Self {
-        self.retry_timing = Some(retry_timing);
-        self
-    }
 }
 
-/// Durable outcome of completing one failed attempt.
+/// Failure details to persist for the leased attempt.
+#[derive(Clone, Debug)]
+pub struct JobFailureUpdate<'a> {
+    pub kind: JobFailureUpdateKind,
+    pub code: &'a str,
+    pub message: &'a str,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum JobFailureCompletionDisposition {
-    /// Another attempt was scheduled from a relative delay.
     RetryScheduled {
-        /// Persisted positive delay, rounded up to millisecond precision.
         retry_delay_ms: i32,
-        /// Effective claim time calculated from the PostgreSQL completion clock.
         next_run_at: DateTime<Utc>,
     },
-    /// The handler's lower bound selected the effective retry schedule.
     RetryScheduledAt {
-        /// Handler not-before time, rounded up to PostgreSQL microsecond
-        /// precision when necessary.
         requested_retry_at: DateTime<Utc>,
-        /// Effective claim time. This is never earlier than policy backoff.
         next_run_at: DateTime<Utc>,
     },
     DeadLettered {
@@ -209,7 +214,6 @@ pub struct JobFailureCompletionOutcome {
     pub failure_kind: JobFailureKind,
     pub failure_code: String,
     pub failure_message: String,
-    /// Latest durable checkpoint observed while locking the failed attempt.
     pub checkpoint: Option<Value>,
     pub disposition: JobFailureCompletionDisposition,
 }

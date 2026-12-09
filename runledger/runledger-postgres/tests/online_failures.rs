@@ -63,8 +63,6 @@ async fn cancelling_the_runner_releases_the_backend_and_lock_before_the_writer()
     let pid = waiting_builder(&harness.pool).await;
     runner.abort();
     assert!(runner.await.expect_err("runner cancelled").is_cancelled());
-    // The writer remains held: termination must follow disconnect detection,
-    // not eventual completion of the concurrent build or a profile timeout.
     wait_for_backend_exit(&harness.pool, pid).await;
     assert!(!index_catalog(&harness.pool).await["idx_job_queue_scope_created_id"].1);
     assert!(
@@ -253,11 +251,6 @@ async fn verification_uses_the_migration_lock_for_invalid_indexes_without_build_
         .fetch_one(&harness.pool)
         .await
         .expect("interrupted index identity");
-    // No visible or hidden CREATE progress can satisfy the classifier here.
-    // This isolates the advisory fallback used, for example, while protected
-    // repair inspects and transactionally drops the INVALID index before its
-    // replacement build, or during a cooperating manual DROP INDEX CONCURRENTLY
-    // under the migration lock.
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT NOT EXISTS (
@@ -406,7 +399,6 @@ async fn external_preparation_exposes_the_same_typed_lock_wait_expiry() {
 async fn lock_wait_honors_the_profile_lock_timeout() {
     let harness = Harness::fresh("online_idx_lock_timeout").await;
     raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
-    // A 250 ms lock_timeout under a 2 s statement_timeout.
     assert_lock_wait_expires(
         &harness,
         MigrationTimeoutSetting::Lock,
@@ -443,8 +435,6 @@ async fn lock_wait_honors_the_profile_statement_timeout_when_lock_timeout_is_zer
 async fn lock_wait_honors_the_profile_transaction_timeout_when_the_others_are_zero() {
     let harness = Harness::fresh("online_idx_transaction_timeout").await;
     raw_apply_through(&harness.pool, LAST_VERSION_BEFORE_SUMMARY_PAGINATION).await;
-    // Before the polling lock, a 500 ms transaction_timeout terminated the
-    // blocking pg_advisory_lock session; the poll must keep that bound.
     assert_lock_wait_expires(&harness, MigrationTimeoutSetting::Transaction, Duration::from_millis(500), |pool| async move {
         migrate_with_transaction_timeout(&pool, Duration::from_millis(500)).await
     })

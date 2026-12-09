@@ -1,4 +1,3 @@
-//! Only the adapter can import the dispatch trait and invoke a query's driver.
 use super::QueryFuture;
 use sqlx::{
     Executor, IntoArguments, Postgres,
@@ -43,8 +42,6 @@ pub trait Dispatch<Q, O> {
         X: 'e + Executor<'e, Database = Postgres>;
 }
 
-// The same native helpers for every sealed type: each type's own SQLx methods
-// keep its row mapping, so `Map` keeps its mapper and `QueryScalar` its decoding.
 macro_rules! native_helpers {
     ($query:ty, $output:ty) => {
         fn fetch_one<'e, X>(query: $query, executor: X) -> QueryFuture<'e, $output>

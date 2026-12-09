@@ -18,8 +18,6 @@ pub trait JobHandler: Send + Sync {
         payload: Value,
     ) -> Result<JobCompletion, JobFailure>;
 
-    /// Runtime dispatch with live execution services. Legacy handlers retain
-    /// their existing execute contract through this default implementation.
     async fn execute_with_services(
         &self,
         execution: JobExecution<'_>,
@@ -49,10 +47,6 @@ pub trait JobHandlerRegistry {
     }
 }
 
-/// Opt-in handler contract with runtime-owned deadline and persistence services.
-///
-/// Register `handler.into_job_handler()` with an existing registry or catalog.
-/// Legacy `JobHandler` implementations do not need to change.
 #[async_trait]
 pub trait JobExecutionHandler: Send + Sync {
     fn job_type(&self) -> JobType<'static>;

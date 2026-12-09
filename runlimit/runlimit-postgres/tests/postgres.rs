@@ -77,7 +77,6 @@ fn available(decision: &Decision) -> u64 {
     }
 }
 
-/// Describes an outcome without its backend-measured durations.
 fn shape(decision: &Decision) -> String {
     match decision.view() {
         DecisionView::Allowed { allowance } => format!(
@@ -114,7 +113,6 @@ impl Observer for RecordingObserver {
                 .lock()
                 .unwrap()
                 .push((cleanup.requested(), cleanup.outcome())),
-            // The PostgreSQL backend has no local capacity to report.
             Observation::Capacity(_) => {}
         }
     }
@@ -154,7 +152,6 @@ fn published_create_migration_is_immutable_and_later_migrations_are_additive() {
     );
 }
 
-/// Connects to the default schema with the bundled migrations applied.
 async fn test_pool(maximum_connections: u32) -> PgPool {
     let pool = admin_pool(maximum_connections).await;
     PostgresLimiter::new(pool.clone(), support::default_schema())
@@ -164,15 +161,11 @@ async fn test_pool(maximum_connections: u32) -> PgPool {
     pool
 }
 
-/// An empty isolated schema for tests that run migrations themselves.
 async fn migration_schema(maximum_connections: u32) -> IsolatedSchema {
     IsolatedSchema::create("migration", maximum_connections).await
 }
 
-/// An isolated schema holding the published table and its cardinality ledger.
 async fn cleanup_schema(maximum_connections: u32) -> IsolatedSchema {
-    // Keep applying the bundled migrations in the default schema: these
-    // tests also cover coexistence with an already-migrated application.
     let admin_pool = test_pool(1).await;
     let fixture =
         IsolatedSchema::create_with_admin(admin_pool, "cleanup", maximum_connections).await;
@@ -642,9 +635,6 @@ EXECUTE FUNCTION {schema}.sleep_before_delete();
     .expect("pool query after cancellation succeeds");
     assert_eq!(probe_after_cancellation, 1);
 
-    // Observe through an independent connection after the injected statement
-    // would have completed if either deadline had only dropped its query
-    // future.
     sleep(Duration::from_millis(1_100)).await;
     let row_exists_sql = format!(
         r"
@@ -701,8 +691,6 @@ async fn pool_wait_does_not_spend_admission_or_cleanup_operation_budget() {
             .await
             .is_pending()
     );
-    // Exceed the work budget only after polling into the pool wait. An early
-    // deadline must expire; a fresh one leaves headroom for delayed SQL and commit.
     sleep(pool_wait).await;
     drop(held_connection);
 
@@ -761,8 +749,6 @@ async fn migration_coexists_with_an_ignore_missing_host_and_discards_errors() {
     let pool = fixture.pool.clone();
     let limiter = PostgresLimiter::new(pool.clone(), fixture.limiter_schema());
 
-    // Both migrators must opt in to a shared SQLx history. Exercise both run
-    // orders twice so each migrator sees the other's already-applied version.
     run_test_host_migrations(&pool).await;
     limiter
         .migrate()
@@ -799,9 +785,6 @@ SELECT
     .expect("check both migration products");
     assert_eq!(tables_exist, (true, true));
 
-    // A checksum error occurs after SQLx takes its session advisory lock. The
-    // failed migration connection must be closed instead of returned locked to
-    // this single-connection pool.
     sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2")
         .bind(vec![0_u8; 48])
         .bind(PUBLISHED_CREATE_MIGRATION_VERSION)
@@ -934,8 +917,6 @@ async fn cancelling_migration_discards_its_session_lock() {
         .await
         .expect("read migration backend PID");
 
-    // Block history inspection after SQLx has acquired its session-scoped
-    // migration lock, then observe that lock before cancelling the future.
     let mut blocker = setup_pool
         .begin()
         .await
@@ -1513,9 +1494,6 @@ async fn undecodable_upsert_field_is_storage_invariant_before_commit() {
     let shard = 43;
     let subject = key_in_capacity_shard(&policy, shard, 1);
 
-    // Keep the SQL operation valid while changing the returned field's wire
-    // type. The update reaches RETURNING, but shaping it as an i64 must fail
-    // before commit and roll back both the counter and capacity reservation.
     sqlx::query(AssertSqlSafe(format!(
         "ALTER TABLE {schema}.runlimit_fixed_windows ALTER COLUMN used TYPE NUMERIC"
     )))
@@ -2089,8 +2067,6 @@ WHERE
     assert_eq!(deleted_rows, 1);
 }
 
-/// The `Limiter` contract requires that an unpolled future performs no work.
-/// This is the PostgreSQL counterpart of the memory crate's laziness tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn unpolled_limiter_futures_consume_no_quota() {
@@ -2104,8 +2080,6 @@ async fn unpolled_limiter_futures_consume_no_quota() {
     let check = Check::new(subject.bind(&policy));
     let checks = [check];
 
-    // Go through the trait, not the inherent methods, because the contract
-    // under test belongs to `Limiter`.
     drop(Limiter::check(&limiter, &check));
     drop(Limiter::check_all(&limiter, &checks));
 
@@ -2556,8 +2530,6 @@ FOR UPDATE
             .await
     });
 
-    // The check starts while the original window is active, then remains
-    // blocked until well after it expires.
     sleep(Duration::from_millis(250)).await;
     blocker.commit().await.expect("release counter row");
 
@@ -2613,8 +2585,6 @@ async fn successive_lock_waits_share_the_remaining_server_deadline() {
             .await
     });
     wait_for_advisory_waiters(&observer, "WITH RECURSIVE acquired", 1).await;
-    // Spend most of the operation budget on the first lock. The next statement
-    // must receive only the remainder, not a fresh one-second server timeout.
     sleep(Duration::from_millis(600)).await;
     logical.rollback().await.expect("release logical lock");
     let error = tokio::time::timeout(Duration::from_secs(2), request)

@@ -1,9 +1,4 @@
 //! The TLS ClientHello the fixed profile sends.
-//!
-//! The test build compiles reqwest's HTTP/2 support (see this package's
-//! dev-dependencies), as an unrelated dependency could through feature
-//! unification. The profile must still offer only HTTP/1.1 in ALPN, and TLS
-//! 1.3 or 1.2.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -18,7 +13,6 @@ use std::time::Duration;
 const ALPN: u16 = 0x0010;
 const SUPPORTED_VERSIONS: u16 = 0x002b;
 
-/// The extensions of one ClientHello record, as (type, data) pairs.
 fn extensions(record: &[u8]) -> Vec<(u16, Vec<u8>)> {
     let mut reader = Reader(record);
     assert_eq!(reader.u8(), 0x16, "not a TLS handshake record");
@@ -122,9 +116,6 @@ async fn client_hello_offers_only_http1_and_modern_tls() {
         .map(|(_, data)| tls_versions(data))
         .expect("a supported_versions extension");
     assert!(!versions.is_empty());
-    // TLS 1.3 (0x0304) and TLS 1.2 (0x0303) only, apart from GREASE values.
-    // rustls supports no older version, so this pins the TLS backend and its
-    // version list rather than detecting a weaker minimum.
     for version in versions {
         let grease = version & 0x0f0f == 0x0a0a;
         assert!(
@@ -132,8 +123,6 @@ async fn client_hello_offers_only_http1_and_modern_tls() {
             "{version:#06x}"
         );
     }
-    // The client passed ring explicitly: building it and sending a ClientHello
-    // installed no process-default provider. The handshake never completes.
     assert!(
         rustls::crypto::CryptoProvider::get_default().is_none(),
         "the client installed a process-default crypto provider"

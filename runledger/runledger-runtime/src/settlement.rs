@@ -1,5 +1,3 @@
-//! Shared observation of native-owned descendant joins.
-
 use futures_util::{
     FutureExt, StreamExt,
     future::{BoxFuture, Shared},
@@ -99,7 +97,6 @@ enum RuntimeTaskDisposition {
     OwnerCancelled,
 }
 
-/// A native descendant whose join has not completed at the report boundary.
 #[derive(Clone, Debug)]
 pub struct UnsettledRuntimeTask {
     pub task: &'static str,
@@ -216,7 +213,6 @@ struct State {
     prior_callback_interruptions: u64,
 }
 
-/// The supervisor retains this registry independently of individual loop futures.
 #[derive(Clone, Default)]
 pub(crate) struct TaskRegistry(Arc<RegistryInner>);
 
@@ -372,9 +368,6 @@ impl TaskRegistry {
         )
     }
 
-    /// The prepared task couples provenance and live initiating state. The
-    /// registry derives both cancellation classification and phase-specific
-    /// abort behavior from that single private type.
     pub(crate) fn spawn_shutdown_signal_on(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -545,9 +538,6 @@ impl TaskRegistry {
                 .as_ref()
                 .is_some_and(ShutdownSignal::is_requested);
             if state.shutdown.is_some() && !stopping && entry.aborted && result.is_err() {
-                // Routine best-effort aborts must neither stop processing nor
-                // accumulate an unbounded history. They still forbid claiming
-                // that application descendants settled cooperatively.
                 state.prior_callback_interruptions =
                     state.prior_callback_interruptions.saturating_add(1);
             } else if state.shutdown.is_some() && (stopping || result.is_err()) {
@@ -731,7 +721,6 @@ impl<T: Clone> Future for TaskWait<T> {
     }
 }
 
-/// Native loop-local admission and waiting, with joins independently retained above it.
 pub(crate) struct TaskSet<T: Clone + Send + Sync + 'static> {
     registry: TaskRegistry,
     name: &'static str,

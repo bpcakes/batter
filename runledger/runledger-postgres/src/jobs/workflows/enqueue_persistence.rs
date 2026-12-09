@@ -18,13 +18,6 @@ pub(super) async fn insert_workflow_run_record_tx(
     payload: &WorkflowRunEnqueue<'_>,
     enqueue_request: &JsonValue,
 ) -> Result<WorkflowRunInsertOutcome> {
-    // Every new workflow stores its canonical request so a future recovery can
-    // reconstruct the original DAG safely. Idempotency still only applies when
-    // an idempotency key is present.
-    // The conflict clause is selected from static literals only; all request
-    // data remains bound below. This dynamic SQL is not SQLx macro-checked, so
-    // keep the returned columns and bind order aligned with WorkflowRunEnqueueRow
-    // and the workflow_runs insert list.
     let insert_sql = format!(
         "INSERT INTO workflow_runs (
             workflow_type,
@@ -109,8 +102,6 @@ pub(super) async fn try_load_existing_idempotent_workflow_run_tx(
     idempotency_key: &str,
     enqueue_request: &JsonValue,
 ) -> Result<Option<WorkflowRunEnqueueRow>> {
-    // Lock a matched committed row while the enqueue transaction compares and
-    // returns the idempotent result.
     let run = if let Some(organization_id) = payload.organization_id() {
         sqlx::query_as!(
             WorkflowRunEnqueueRow,

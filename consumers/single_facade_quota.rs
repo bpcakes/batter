@@ -1,5 +1,3 @@
-//! Application expectations retain the complete unexpected native quota outcome.
-
 use super::Outcome;
 use batter::runlimit::{
     Admission, RunResult,
@@ -10,7 +8,6 @@ use std::{convert::Infallible, error::Error, fmt};
 
 type QuotaOutcome = RunResult<(), Infallible, BatchCheckError>;
 
-/// The result is inspectable explicitly, but never printed by this report.
 pub(super) struct UnexpectedQuotaOutcome {
     expected: &'static str,
     pub(super) result: QuotaOutcome,
@@ -43,7 +40,6 @@ impl Error for UnexpectedQuotaOutcome {
     }
 }
 
-/// The one allowance an admitted single-check batch leaves.
 pub(super) fn expect_admission(result: QuotaOutcome) -> Outcome<Allowance> {
     if let RunResult::Admitted {
         admission: Admission::Allowed { allowances },

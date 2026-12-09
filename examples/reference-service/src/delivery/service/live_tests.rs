@@ -1,4 +1,3 @@
-//! A per-service test seam after actual transaction acknowledgement and retention.
 use super::*;
 use batter::{
     BoxError,
@@ -20,8 +19,6 @@ impl AfterSettlement {
     pub(super) async fn interrupt(&self) {
         self.fired.store(true, Ordering::SeqCst);
         self.owner.cancel();
-        // Force the operation boundary to observe interruption instead of a
-        // returned marker. Production has no suspension here; this is a test seam.
         std::future::pending::<()>().await;
     }
 }
@@ -77,8 +74,6 @@ pub(in crate::delivery) async fn admitted_commit(
         rows, 1,
         "command, effect, delivery and native job committed together"
     );
-    // Run the same service and bulkhead again: released capacity and exact
-    // replay must produce the retained identity with no second enqueue.
     service.after_settlement = None;
     let fresh = OperationOwner::new(Duration::from_secs(5))?;
     let replay = service

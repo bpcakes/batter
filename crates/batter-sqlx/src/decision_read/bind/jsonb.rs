@@ -1,25 +1,8 @@
-//! Patch-free, stack-safe, frame-bounded PostgreSQL `jsonb` (`OID 3802`) and
-//! `jsonb[]` (`OID 3807`) parameter bindings for [`serde_json::Value`].
-//!
-//! Avoids four upstream hazards:
-//! 1. `sqlx-postgres` 0.9.1's `Json<T>` registers `patch_with` callbacks whose
-//!    `apply_patches` indexes `&parameters[arg_index]` unchecked; writing binary
-//!    version-1 `jsonb` directly avoids `patch_with`.
-//! 2. `sqlx/json` enables `serde_json/raw_value` globally; declaring OIDs
-//!    `3802`/`3807` directly leaves `sqlx/json` opt-in for consumers.
-//! 3. `serde_json::to_writer` and `Value::drop` recurse; both run iteratively
-//!    on reusable worklists with a
-//!    [`super::jsonb_walk::MAX_JSONB_CONTAINER_DEPTH`] (`127`) cap.
-//! 4. PostgreSQL 18 caps the entire `Bind` frame at
-//!    [`super::frame::PQ_LARGE_MESSAGE_LIMIT`]; [`BoundedCounter`] preflights
-//!    exact payload length and container depth before `PgArguments::add` runs,
-//!    and [`BoundedBuf`] enforces the same ceiling while writing.
-
 pub(super) use super::jsonb_walk::drop_value_iteratively;
 #[cfg(test)]
 pub(super) use super::jsonb_walk::{MAX_JSONB_CONTAINER_DEPTH, Step};
 use super::{
-    EncodedArguments, PgDecisionBind, add_oid_arr, add_oid_bound, add_oid_opt,
+    CheckedBind, EncodedArguments, PgDecisionBind, add_oid_arr, add_oid_bound, add_oid_opt,
     frame::{BIND_FRAME_LIMIT_ERR, WireBudget, ensure_fits},
     jsonb_walk::{
         BoundedBuf, BoundedCounter, JsonSink, drop_value_with_worklist, write_json_bounded,
@@ -34,10 +17,8 @@ use sqlx::{
     postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, types::Oid},
 };
 
-/// Built-in `pg_type.oid` for `jsonb` (`src/include/catalog/pg_type.dat`).
 pub(super) const JSONB_OID: Oid = Oid(3802);
 
-/// Built-in `pg_type.oid` for `jsonb[]` (`_jsonb`, `src/include/catalog/pg_type.dat`).
 pub(super) const JSONB_ARRAY_OID: Oid = Oid(3807);
 
 #[derive(Clone, Copy)]
@@ -142,7 +123,7 @@ impl WireBudget for JsonbArray<'_> {
             .ok_or(BIND_FRAME_LIMIT_ERR)?;
         ensure_fits(min_wire, remaining)?;
         let mut counter = BoundedCounter::new(remaining);
-        counter.count(min_wire)?; // 20-byte 1D array header + all 4-byte element length words.
+        counter.count(min_wire)?;
         let mut stack = Vec::new();
         for index in 0..len {
             if let Some(value) = self.slice.get(index) {
@@ -220,6 +201,7 @@ impl Sealed for Value {
     }
 }
 impl PgDecisionBind for Value {}
+impl CheckedBind<Value> for Value {}
 impl NonOptional for Value {
     fn encode_opt_ref(v: Option<&Self>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         let max_bytes = args.max_bytes();
@@ -233,6 +215,7 @@ impl Sealed for &Value {
     }
 }
 impl PgDecisionBind for &Value {}
+impl CheckedBind<Value> for &Value {}
 impl NonOptional for &Value {
     fn encode_opt_ref(v: Option<&Self>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         let max_bytes = args.max_bytes();
@@ -240,6 +223,8 @@ impl NonOptional for &Value {
     }
 }
 
+impl super::private::CheckedElement<Value> for Option<Value> {}
+impl super::private::ExactElement<Value> for Value {}
 impl ScalarElement for Value {
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         encode_jsonb_slice(s.map(JsonbSlice::Owned), args)
@@ -266,6 +251,8 @@ impl ScalarElement for Value {
     }
 }
 
+impl super::private::CheckedElement<Value> for &Value {}
+impl super::private::CheckedElement<Value> for Option<&Value> {}
 impl ScalarElement for &Value {
     fn encode_arr(s: Option<&[Self]>, args: &mut EncodedArguments) -> Result<(), BoxDynError> {
         encode_jsonb_slice(s.map(JsonbSlice::Borrowed), args)

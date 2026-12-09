@@ -61,8 +61,6 @@ async fn commit_in_flight_cancellation_and_disconnect_are_uncertain() -> Result 
         .await;
         blocking.rollback().await?;
         blocker.close().await?;
-        // Cleanup may wait for the retired COMMIT to settle after releasing its
-        // blocker. It does not infer rollback from client cancellation.
         support::bounded(
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
                 .execute(&mut fixture.observer),

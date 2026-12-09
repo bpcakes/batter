@@ -1,6 +1,3 @@
-//! Each route group's browser policy decides whether its requests may present
-//! ambient browser credentials through `BrowserCredentials`.
-
 use super::support::{
     ORIGIN, SECOND, assert_private, body_text, browser_group, exact_origin, ready_handle, request,
     request_policy,
@@ -28,7 +25,6 @@ use tower::ServiceExt;
 
 const PROBLEM: &str = r#"{"type":"about:blank","title":"Internal Server Error","status":500,"code":"internal_error"}"#;
 
-/// Report what the request's group let the handler read.
 async fn session(credentials: Result<BrowserCredentials, BrowserCredentialsRejection>) -> String {
     let name = CookieName::new("session").unwrap();
     match credentials {
@@ -91,14 +87,12 @@ async fn a_checked_group_presents_cookies_only_after_its_mutation_checks() {
     );
     let app = app(policy, GuardedRouter::new().route("/account", any(session))).await;
     let ok = |body: &str| (StatusCode::OK, body.to_owned());
-    // Safe methods are not checked and present cookies.
     let viewed = read(&app, with_cookie(Method::GET, "/account", "session=a")).await;
     assert_eq!(viewed, ok("session:a"));
     for method in [Method::POST, Method::DELETE] {
         let saved = from_site(method, "/account", ORIGIN, "other=x; session=a");
         assert_eq!(read(&app, saved).await, ok("session:a"));
     }
-    // A failed check renders the rejection; the handler never reads the cookie.
     let forged = from_site(
         Method::POST,
         "/account",
@@ -108,13 +102,11 @@ async fn a_checked_group_presents_cookies_only_after_its_mutation_checks() {
     let (status, body) = read(&app, forged).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(body.starts_with("browser:"), "{body}");
-    // The presented fields keep the parser's ambiguity rules.
     let duplicate = from_site(Method::POST, "/account", ORIGIN, "session=a; session=b");
     assert_eq!(read(&app, duplicate).await, ok("cookie:DuplicateTarget"));
     let absent = from_site(Method::POST, "/account", ORIGIN, "other=x");
     assert_eq!(read(&app, absent).await, ok("session:absent"));
 
-    // The extractor must preserve every Cookie field before parsing.
     for (first, later, expected) in [
         (
             "other=x",
@@ -151,7 +143,6 @@ async fn a_group_without_ambient_credentials_refuses_them_on_every_mutation() {
     let policy = waived(&handle, MutationCheckWaiver::NoAmbientCredentials);
     let app = app(policy, routes).await;
     for method in [Method::GET, Method::HEAD, Method::OPTIONS, Method::TRACE] {
-        // The plain extractor's status shows the grant even without a body.
         let strict = app
             .request(with_cookie(method.clone(), "/reports/strict", "session=a"))
             .await;
@@ -169,7 +160,6 @@ async fn a_group_without_ambient_credentials_refuses_them_on_every_mutation() {
         Method::DELETE,
         extension,
     ] {
-        // Refused from the exact origin, and whether or not a cookie is sent.
         for request in [
             from_site(method.clone(), "/reports", ORIGIN, "session=a"),
             request(method.clone(), "/reports"),
@@ -178,12 +168,9 @@ async fn a_group_without_ambient_credentials_refuses_them_on_every_mutation() {
             let expected = (StatusCode::OK, "refused:UncheckedMutation".to_owned());
             assert_eq!(refused, expected, "{method}");
         }
-        // Routes that read no ambient credential keep serving mutations.
         let token = read(&app, request(method.clone(), "/reports/token")).await;
         assert_eq!(token, (StatusCode::OK, "created".to_owned()), "{method}");
     }
-    // The plain extractor answers the sanitized composition-error response
-    // inside the group's private-response headers.
     let response = app
         .request(with_cookie(Method::POST, "/reports/strict", "session=a"))
         .await;
@@ -205,7 +192,6 @@ async fn an_application_checked_group_presents_cookies_on_unchecked_mutations() 
         GuardedRouter::new().route("/callback", any(session)),
     )
     .await;
-    // Batter checks nothing: the waiver hands verification to the application.
     let cross_site = from_site(
         Method::POST,
         "/callback",
@@ -221,7 +207,6 @@ async fn routes_without_a_browser_policy_present_no_cookies() {
     let handle = ready_handle();
     let plain = GroupPolicy::new(request_policy(&handle, SECOND));
     let app = app(plain, GuardedRouter::new().route("/plain", any(session))).await;
-    // A named group and the default group, neither with a browser policy.
     for path in ["/plain", "/default"] {
         for method in [Method::GET, Method::POST] {
             let refused = read(&app, with_cookie(method.clone(), path, "session=a")).await;
@@ -229,7 +214,6 @@ async fn routes_without_a_browser_policy_present_no_cookies() {
             assert_eq!(refused, expected, "{method} {path}");
         }
     }
-    // Lower-level compositions install no group, and a bare router no layer.
     let lower_level = Router::new()
         .route("/work", get(session))
         .layer(middleware::from_fn_with_state(
@@ -247,8 +231,6 @@ async fn routes_without_a_browser_policy_present_no_cookies() {
     }
 }
 
-/// An application layer that swaps GET and POST before the handler, as a
-/// method-override layer would.
 async fn swap_method(mut request: Request, next: Next) -> Response {
     let swapped = if request.method() == Method::POST {
         Method::GET
@@ -267,7 +249,6 @@ async fn an_application_layer_cannot_change_the_groups_decision() {
         .layer(middleware::from_fn(swap_method));
     let policy = waived(&handle, MutationCheckWaiver::NoAmbientCredentials);
     let app = app(policy, routes).await;
-    // The gate decided from the method the request arrived with.
     let posted = read(&app, with_cookie(Method::POST, "/reports", "session=a")).await;
     assert_eq!(posted.1, "refused:UncheckedMutation");
     let viewed = read(&app, with_cookie(Method::GET, "/reports", "session=a")).await;

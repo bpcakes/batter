@@ -99,22 +99,28 @@ async fn expired_lease_rejects_worker_lifecycle_updates() {
     )
     .await;
     expire_job_lease(&pool, failure_job_id).await;
-    let failure_error = complete_job_failure(
+    let failure_error = complete_job_failure_with_outcome_for_lease(
         &pool,
-        failure_claim.id,
-        failure_claim.run_number,
-        failure_claim.attempt,
-        failure_claim
-            .worker_id
-            .as_deref()
-            .expect("claimed job has worker id"),
-        &JobFailureUpdate::new(
-            JobFailureKind::Retryable,
-            "job.test.expired_failure",
-            "expired failure should not persist",
-            Some(1_000),
-        )
-        .with_retry_timing(JobRetryTiming::After(Duration::from_millis(1_000))),
+        JobLeaseIdentity::new(
+            failure_claim.id,
+            failure_claim.run_number,
+            failure_claim.attempt,
+            failure_claim
+                .worker_id
+                .as_deref()
+                .expect("claimed job has worker id"),
+        ),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Retryable(
+                JobFailureRetry::new(
+                    1_000,
+                    Some(JobRetryTiming::After(Duration::from_millis(1_000))),
+                )
+                .expect("valid policy delay"),
+            ),
+            code: "job.test.expired_failure",
+            message: "expired failure should not persist",
+        },
     )
     .await
     .expect_err("expired lease failure completion should fail");

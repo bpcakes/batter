@@ -1,11 +1,3 @@
-//! The supported operation-to-object inventory for this source version.
-//!
-//! Each entry names the exact relation, relation-level privileges PostgreSQL
-//! cannot express per column, and the column lists the statements of this
-//! version read, insert and update. Entries are sorted by relation and column so
-//! a review diff stays readable, and a native query or migration change is
-//! expected to change this file.
-
 pub(super) const INTENTS: &str = "job_enqueue_intents";
 pub(super) const QUEUE: &str = "job_queue";
 pub(super) const ATTEMPTS: &str = "job_attempts";

@@ -21,9 +21,7 @@ async fn protected_batch_denies_each_policy_without_charging_other_checks() {
     .in_process();
 
     let cases = [
-        // Charge owner-a and peer one.
         ("Bearer secret-a", "127.0.0.1:10001", StatusCode::OK, 1),
-        // Owner-a is exhausted; the failed batch must leave peer two available.
         (
             "Bearer secret-a",
             "127.0.0.2:10002",
@@ -31,7 +29,6 @@ async fn protected_batch_denies_each_policy_without_charging_other_checks() {
             1,
         ),
         ("Bearer secret-b", "127.0.0.2:10002", StatusCode::OK, 2),
-        // Peer two is exhausted; the failed batch must leave owner-c available.
         (
             "Bearer secret-c",
             "127.0.0.2:10002",

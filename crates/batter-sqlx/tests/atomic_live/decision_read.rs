@@ -1,10 +1,3 @@
-//! Decision reads on PostgreSQL 18, always on a profiled pool: one statement,
-//! nothing after it on its session, and no pool return. SQLx's own statement
-//! events list what each read executed; `pg_stat_activity` shows the retired
-//! backend's last statement until it ends; pool size and a later backend show
-//! the connection never returned. Table-writing cases are in `decision_table`.
-//! Like every live decision case, these run through `decision_case`, on a
-//! profiled pool whose search path is `public`.
 use super::{
     decision_backend::{
         self, Backend, DecisionFixture as Fixture, IDENTITY, last_statement_then_gone,
@@ -54,7 +47,6 @@ impl<S: Subscriber> Layer<S> for Statements {
     }
 }
 
-// SQLx logs a short summary and, when that abbreviates it, the full statement.
 #[derive(Default)]
 struct Sql {
     summary: String,
@@ -87,7 +79,6 @@ impl Visit for Sql {
     }
 }
 
-/// Every statement SQLx executed while `future` ran, in order.
 pub(super) async fn statements<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
     let statements = Statements::default();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(statements.clone()));
@@ -99,13 +90,10 @@ pub(super) async fn statements<T>(future: impl Future<Output = T>) -> (T, Vec<St
     (output, executed)
 }
 
-/// A one-connection profiled pool on the fixture's database, closed through its
-/// registered cleanup; all four server timeouts are disabled.
 pub(super) fn profiled(fixture: &Fixture) -> Result<(CleanupStack, PgProfiledPool)> {
     profiled_with(fixture, "public", PgSessionTimeouts::disabled(), None)
 }
 
-/// A profiled pool whose search path names only `schema`.
 pub(super) fn profiled_on(
     fixture: &Fixture,
     schema: &str,
@@ -123,10 +111,6 @@ fn profiled_with(
     profiled_from(options, schema, timeouts, setting)
 }
 
-/// A profiled pool on the `public` path whose sessions never check for a
-/// closed client while a statement runs, whatever the login sets
-/// `client_connection_check_interval` to by default. A retired waiter therefore
-/// keeps waiting on the server after its socket closes.
 pub(super) fn profiled_keeping_waiters(
     fixture: &Fixture,
 ) -> Result<(CleanupStack, PgProfiledPool)> {
@@ -157,13 +141,10 @@ fn profiled_from(
     Ok((cleanup, database))
 }
 
-/// Await the pool's registered closure; callers run it whether or not their
-/// body succeeded.
 pub(super) async fn close(cleanup: CleanupStack) -> Result {
     let second = Duration::from_secs(1);
     let budget = CleanupBudget::new(second, second, second)?;
     let report = cleanup.close(budget).await;
-    // An unsuccessful report is the error itself, so every hook outcome survives.
     if report.is_success() {
         Ok(())
     } else {
@@ -171,16 +152,12 @@ pub(super) async fn close(cleanup: CleanupStack) -> Result {
     }
 }
 
-/// The statements SQLx logs while acquiring a new connection from `pool`; the
-/// connection is detached afterwards, so no release hook runs.
 pub(super) async fn acquisition(pool: &PgPool) -> Result<Vec<String>> {
     let (connection, executed) = statements(bounded(pool.acquire())).await;
     drop(connection??.detach());
     Ok(executed)
 }
 
-/// The decision was the last statement SQLx executed, and the only time it ran;
-/// whatever precedes it is the profiled pool's acquisition work.
 fn decided_last(executed: &[String], sql: &str) -> bool {
     executed.last().map(String::as_str) == Some(sql)
         && executed
@@ -229,8 +206,6 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
             )?;
             require!(pool.size() == 0, "success never returns the connection")?;
             last_statement_then_gone(&mut fixture.observer, first, IDENTITY).await?;
-            // Hold the previous session detached. The failing decision must
-            // report its own backend even when acquisition opens a replacement.
             let mut previous = bounded(pool.acquire()).await??.detach();
             let pooled: Backend =
                 bounded(sqlx::query_as(IDENTITY).fetch_one(&mut previous)).await??;
@@ -301,7 +276,6 @@ async fn decision_read_retires_after_success_failure_and_completion_poll_cancell
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
-    // Distinct timeouts and a custom setting, to observe inside the statement.
     let profile = |fixture: &Fixture, _: &str| {
         let seconds = Duration::from_secs;
         let timeouts = PgSessionTimeouts::new(seconds(7), seconds(3), seconds(11), seconds(13))?;
@@ -315,7 +289,6 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
     decision_case(profile, async |_, fixture, database| {
         let login = fixture.pool.connect_options().get_username().to_owned();
         let owner = OperationOwner::new(Duration::from_secs(30))?;
-        // Control: what acquiring a new profiled connection alone executes.
         let acquired = acquisition(database.pool()).await?;
         let observe = format!("SELECT own.*, current_user::text, current_schema()::text, \
             current_setting('statement_timeout'), current_setting('app.decision') FROM ({IDENTITY}) AS own");
@@ -357,7 +330,6 @@ async fn decision_read_runs_under_the_verified_profile_and_retires() -> Result {
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
-    // Its retired waiters must outlive their closed sockets on the server.
     let profile = |fixture: &Fixture, _: &str| profiled_keeping_waiters(fixture);
     decision_case(profile, async |_, fixture, database| {
         let pool = database.pool();
@@ -407,13 +379,11 @@ async fn decision_read_interruptions_report_their_stage_and_retire() -> Result {
                 "interrupted during the statement"
             )?;
             require!(pool.size() == 0, "interruption retires at once")?;
-            // Retirement is local: the server still runs the interrupted statement.
             decision_backend::blocked(&mut fixture.observer, backend).await?;
 
         }
         let next: Backend = bounded(sqlx::query_as(IDENTITY).fetch_one(pool)).await??;
         require!(!fixture.retired.contains(&next), "a retired backend was reused")?;
-        // Local close completes while the retired sessions still wait on the lock.
         bounded(pool.close()).await?;
         for backend in fixture.retired.clone() {
             decision_backend::blocked(&mut fixture.observer, backend).await?;

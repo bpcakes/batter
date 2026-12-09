@@ -1,10 +1,3 @@
-//! Application-owned schema: versioned migrations plus managed objects.
-//!
-//! `migrations/` keeps tables and data changes as forward-only history. The
-//! routines, trigger and constraint trigger in `objects/` are edited in place;
-//! each release applies them after the migrations and verifies both ledgers
-//! before readiness.
-
 use batter::{
     BoxError,
     operation::OperationContext,
@@ -24,11 +17,8 @@ use batter::{
 use sqlx::{PgPool, migrate::Migrator};
 use std::fmt;
 
-/// Every versioned migration this release ships.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
-/// The managed routines, the trigger that keeps `updated_at` current and the
-/// deferred constraint trigger that requires a note at commit.
 pub fn managed_objects() -> Result<ManagedObjectManifest, BoxError> {
     Ok(ManagedObjectManifest::new(
         ManagedRevision::new(1).expect("valid revision"),
@@ -58,8 +48,6 @@ pub fn managed_objects() -> Result<ManagedObjectManifest, BoxError> {
     )?)
 }
 
-/// The exact SQLx ledger history this release expects. SQLx creates its
-/// ledger in the connection's first search-path schema, `public` by default.
 pub fn migration_manifest() -> Result<SqlxMigrationManifest, BoxError> {
     Ok(SqlxMigrationManifest::new(
         QualifiedName::new("public", "_sqlx_migrations")?,
@@ -73,7 +61,6 @@ pub fn migration_manifest() -> Result<SqlxMigrationManifest, BoxError> {
     )?)
 }
 
-/// Setup: run the migrations, then apply the managed objects, on one lease.
 pub async fn apply(
     pool: &PgPool,
     context: &OperationContext,
@@ -87,8 +74,6 @@ pub async fn apply(
         .await?)
 }
 
-/// Readiness gate: the SQLx history and every managed object must be exactly
-/// this release's, with no out-of-band drift.
 pub async fn verify_release(
     pool: &PgPool,
     context: &OperationContext,
@@ -104,10 +89,7 @@ pub async fn verify_release(
     }
 }
 
-/// The database is not this release's schema. Findings stay in the retained
-/// report for a trusted sink; Display and Debug name no object.
 pub struct SchemaMismatch {
-    /// The complete verification report.
     pub report: VerificationReport,
 }
 

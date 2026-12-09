@@ -9,7 +9,6 @@ use super::{AuthorityFixture, FindingKind, RolePolicy, exec, finding, names_poli
 use sqlx::{Connection, PgConnection};
 use std::time::Duration;
 
-// This bounds external PostgreSQL lock progress, not verifier semantics.
 const EXTERNAL_LOCK_ALLOWANCE: Duration = Duration::from_secs(20);
 
 async fn lock_is_pending(observer: &mut PgConnection, pid: i32, relation: i64) -> Result<bool> {
@@ -152,7 +151,6 @@ async fn verification_catalog_resolution_preserves_serving_state() -> Result {
         let pool = fixture.login_with_options(&names.login_a, [("search_path", path)]).await?;
         let mut native = pool.begin().await?;
         exec(&mut *native, format!("CREATE SCHEMA {}", quote(&format!("{}_native", names.schema_a)))).await?;
-        // Exact overloads can win even when pg_catalog is placed first.
         exec(&mut *native, format!("SET LOCAL search_path = pg_catalog, {}, pg_temp", quote(&names.schema_a))).await?;
         let prefix: String = sqlx::query_scalar("SELECT left(nspname, 3) FROM pg_catalog.pg_namespace WHERE nspname=$1")
             .bind(&names.schema_a).fetch_one(&mut *native).await?;
@@ -194,7 +192,6 @@ async fn verification_ledger_descendant_truncate_waits_for_snapshot() -> Result 
         exec(&mut fixture.admin, format!("CREATE TABLE {child} () INHERITS ({ledger})")).await?;
         exec(&mut fixture.admin, format!("INSERT INTO {child} VALUES (2, '\\x02', false)")).await?;
         let pool = fixture.login(&names.login_a).await?;
-        // SELECT on the parent permits reading descendants without a separate child grant.
         let versions: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT version FROM {ledger} ORDER BY version")))
             .fetch_all(&pool).await?;
         require!(versions == vec![1,2], "descendant control did not contribute a ledger row")?;

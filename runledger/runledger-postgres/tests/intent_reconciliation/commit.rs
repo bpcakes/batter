@@ -1,4 +1,3 @@
-//! Drop an actual COMMIT acknowledgement after PostgreSQL reports success.
 use super::fixture::*;
 use runledger_core::jobs::JobType;
 use runledger_postgres::jobs::{JobEnqueueIntent, JobEnqueueIntentDisposition, JobScope};
@@ -40,7 +39,6 @@ async fn unconfirmed_commit_recovers_the_same_intent_without_duplicate_submissio
     let address = listener.local_addr().expect("proxy listener address");
     let armed = Arc::new(AtomicBool::new(false));
     let guard = Arc::clone(&armed);
-    // One lazy pool connection; no preflight connection or detached proxy tasks.
     let proxy = tokio::spawn(async move {
         tokio::time::timeout(Duration::from_secs(15), async {
             let (client, _) = listener.accept().await?;

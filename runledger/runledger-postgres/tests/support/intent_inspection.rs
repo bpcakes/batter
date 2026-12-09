@@ -1,5 +1,3 @@
-//! Administrative inspection for tests that assert full promotion diagnostics.
-//! Consumer correlation uses the protected atomic reader instead.
 use runledger_postgres::jobs::{
     JobEnqueueIntentReadListFilter, JobEnqueueIntentRecord, JobReadScope,
     list_job_enqueue_intents_with_scope,

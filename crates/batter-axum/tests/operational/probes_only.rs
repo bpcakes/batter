@@ -1,6 +1,3 @@
-//! Probes-only worker health servers assembled through `ProbeBoundary` without
-//! `low_level`, `RequestPolicy`, `OperationAdmission`, or `GuardedRouter`.
-
 mod policy;
 mod serving;
 
