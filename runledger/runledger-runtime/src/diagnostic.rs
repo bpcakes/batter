@@ -5,7 +5,9 @@ mod tests;
 use crate::{
     Error, ReaperError, RuntimeError, RuntimeSettlement, RuntimeShutdownFailure,
     RuntimeShutdownReport, RuntimeShutdownSignalError, RuntimeStartupStopped, SchedulerError,
-    WorkerError, config::JobsConfigValidationError, registry::JobRegistryError,
+    WorkerError,
+    config::{JobsConfigValidationError, JobsEnvironmentError},
+    registry::JobRegistryError,
 };
 use batter_core::{DiagnosticCause, RedactedDiagnostic};
 
@@ -105,9 +107,19 @@ impl RedactedDiagnostic for JobsConfigValidationError {
     }
 }
 
+impl RedactedDiagnostic for JobsEnvironmentError {
+    fn diagnostic_cause(&self) -> DiagnosticCause {
+        DiagnosticCause::new(
+            "runledger.runtime_invalid_environment",
+            "jobs runtime environment setting is invalid",
+        )
+    }
+}
+
 impl RedactedDiagnostic for RuntimeError {
     fn diagnostic_cause(&self) -> DiagnosticCause {
         match self {
+            Self::InvalidEnvironment(error) => error.diagnostic_cause(),
             Self::InvalidJobsConfig { source } => source.diagnostic_cause(),
             Self::MixedRegistrySources => DiagnosticCause::new(
                 "runledger.runtime_mixed_registry_sources",

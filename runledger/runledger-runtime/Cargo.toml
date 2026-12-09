@@ -12,6 +12,7 @@ homepage = "https://github.com/bpcakes/batter"
 documentation = "https://docs.rs/runledger-runtime"
 keywords = ["jobs", "workflows", "postgres", "queue"]
 categories = ["asynchronous", "database"]
+exclude = ["tests/native_entrypoints.rs"]
 
 [lints.rust]
 warnings = "deny"

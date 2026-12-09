@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use runledger_core::jobs::{JobFailureKind, JobRetryTiming, JobStage, JobTypeName};
+use runledger_core::jobs::{JobFailureKind, JobRetryTiming, JobTypeName};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
@@ -30,14 +30,8 @@ impl<'a> JobLeaseIdentity<'a> {
     }
 }
 
-/// The progress, checkpoint, and audit data committed with a `RUNNING`
-/// transition.
-///
-/// [`crate::jobs::mark_job_running`] persists this update atomically with the
-/// stage transition and execution-start marker. Do not split that transition
-/// into a stage-only call followed by an ordinary progress update: a crash
-/// between separate writes would lose the durable resume state for the started
-/// attempt.
+/// Progress and checkpoint data committed atomically with a `RUNNING` transition.
+/// Migration: replace `JobProgressUpdate { stage: Some(JobStage::Running), .. }` with `JobRunningUpdate`.
 #[derive(Clone, Debug)]
 pub struct JobRunningUpdate<'a> {
     pub progress_done: Option<i64>,
@@ -45,26 +39,27 @@ pub struct JobRunningUpdate<'a> {
     pub checkpoint: Option<&'a Value>,
 }
 
-/// An ordinary in-flight progress and checkpoint update.
+/// Stage-free in-flight progress and checkpoint update.
+/// Migration: replace `JobProgressUpdate { stage: None, .. }` with `JobOrdinaryProgressUpdate`.
 ///
-/// This input intentionally cannot change a job stage. Use
-/// [`JobRunningUpdate`] with [`crate::jobs::mark_job_running`] when execution
-/// starts so the `RUNNING` transition and durable resume state remain one
-/// transaction.
+/// ```compile_fail,E0432
+/// use runledger_postgres::jobs::JobProgressUpdate;
+/// ```
+///
+/// ```compile_fail,E0432
+/// use runledger_postgres::prelude::JobProgressUpdate;
+/// ```
+///
+/// ```compile_fail,E0560
+/// use runledger_core::jobs::JobStage;
+/// use runledger_postgres::jobs::JobOrdinaryProgressUpdate;
+/// let update = JobOrdinaryProgressUpdate {
+///     stage: Some(JobStage::Scheduled),
+///     progress_done: None, progress_total: None, checkpoint: None,
+/// };
+/// ```
 #[derive(Clone, Debug)]
 pub struct JobOrdinaryProgressUpdate<'a> {
-    pub progress_done: Option<i64>,
-    pub progress_total: Option<i64>,
-    pub checkpoint: Option<&'a Value>,
-}
-
-#[deprecated(
-    since = "0.11.0",
-    note = "use JobRunningUpdate with mark_job_running for RUNNING, or JobOrdinaryProgressUpdate with update_job_ordinary_progress for ordinary progress"
-)]
-#[derive(Clone, Debug)]
-pub struct JobProgressUpdate<'a> {
-    pub stage: Option<JobStage>,
     pub progress_done: Option<i64>,
     pub progress_total: Option<i64>,
     pub checkpoint: Option<&'a Value>,
