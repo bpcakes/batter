@@ -559,10 +559,9 @@ PoolReturn(a) ==
 Break(a) ==
   /\ pc[a] \in Active
   /\ Return(a,
-       CASE pc[a] \in {"lock", "check", "setup", "table", "migrate", "recorded",
-                       "migrating"}
+       CASE pc[a] \in {"lock", "setup", "table", "migrate", "recorded", "migrating"}
               -> "migration"
-         [] pc[a] \in {"begin", "apply"} -> "statement"
+         [] pc[a] \in {"check", "begin", "apply"} -> "statement"
          [] pc[a] \in {"commit", "ack"} -> "commit_unconfirmed"
          [] OTHER -> "ok")
   /\ UNCHANGED <<manifest, pending, database, locks, flight, overlapped, verifier>>
@@ -710,8 +709,6 @@ ReceiptMeansCommitted == \A a \in Appliers: receipt[a] => flight[a] = "committed
 \* leave the definitions alone: the verifier's lock does not hold them back.
 VerifierComparesOneCommit == vpc = "rendered" => seen.objects = seen.ledger
 
-\* The same for a snapshot of the release installed at the start, commit 1,
-\* taken before either applier has committed. Implied by the property above;
 \* A refused release committed nothing. Without the early read the refusal
 \* comes after the migrator ran, which can leave new schema under the previous
 \* release's objects. Migrations and setup objects are separate properties, so
@@ -723,6 +720,8 @@ RefusalMigratesNothing ==
 RefusalPreparesNothing ==
   \A a \in Appliers: outcome[a] = "release" => ~prepared[a]
 
+\* The same for a snapshot of the release installed at the start, commit 1,
+\* taken before either applier has committed. Implied by the property above;
 \* check.py asks for a counterexample to this one so that its control without
 \* the verifier's lock cannot pass on a snapshot taken after the first apply.
 VerifierComparesInstalledCommit ==

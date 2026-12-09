@@ -411,9 +411,9 @@ impl PgLease {
     /// non-transactional driver resend must use
     /// [`low_level::migrate_and_apply_allowing_no_tx_replay`].
     ///
-    /// Migration: a release refused as a downgrade or revision conflict no longer
-    /// runs its pending migrations first; a deployment that relied on them must
-    /// run them with [`Self::migrate`].
+    /// Migration: a release the ledger already refuses as a downgrade or revision
+    /// conflict no longer runs its pending migrations (use [`Self::migrate`]); a
+    /// later refusal from the apply transaction still leaves committed migrations.
     ///
     /// ```no_run
     /// use batter_core::operation::OperationContext;
