@@ -1,4 +1,4 @@
-//! A failed observation must not hide an already-applied state transition.
+//! Memory store observer panic containment tests.
 
 use std::{
     num::NonZeroUsize,

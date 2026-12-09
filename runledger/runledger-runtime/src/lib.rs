@@ -85,8 +85,9 @@
 //! #     ) -> std::result::Result<JobCompletion, JobFailure> { Ok(JobCompletion::success()) }
 //! # }
 //!
-//! let signal = RuntimeShutdownSignal::unix_termination()?;
 //! let budget = RuntimeShutdownBudget::new(Duration::from_secs(30), Duration::from_secs(5))?;
+//! let config = JobsConfig::from_env()?;
+//! let promoter = IntentPromoterConfig::from_env_with_jobs_config_defaults(&config)?;
 //! let catalog = JobCatalog::new().handler(MyHandler);
 //! catalog.sync_definitions(&pool).await?;
 //! async fn close_accounted_pool(
@@ -96,7 +97,9 @@
 //!     pool.close().await;
 //! }
 //!
-//! let supervisor = Supervisor::builder_from_env(&pool)?
+//! let signal = RuntimeShutdownSignal::unix_termination()?;
+//! let supervisor = Supervisor::builder(&pool, config)?
+//!     .with_intent_promoter_config(promoter)
 //!     .with_catalog(&catalog)
 //!     .build()?;
 //!

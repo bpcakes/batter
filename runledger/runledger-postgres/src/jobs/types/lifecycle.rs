@@ -30,19 +30,8 @@ impl<'a> JobLeaseIdentity<'a> {
     }
 }
 
-/// The progress, checkpoint, and audit data committed with a `RUNNING`
-/// transition.
-///
-/// [`crate::jobs::mark_job_running`] persists this update atomically with the
-/// stage transition and execution-start marker. Do not split that transition
-/// into a stage-only call followed by an ordinary progress update: a crash
-/// between separate writes would lose the durable resume state for the started
-/// attempt.
-///
-/// Migration: replace `JobProgressUpdate { stage: Some(JobStage::Running), .. }`
-/// with `JobRunningUpdate` and [`crate::jobs::mark_job_running`], or its
-/// `_for_lease` form. No stage-bearing shim is retained because it would restore
-/// arbitrary stage writes through a progress operation.
+/// Progress and checkpoint data committed atomically with a `RUNNING` transition.
+/// Migration: replace `JobProgressUpdate { stage: Some(JobStage::Running), .. }` with `JobRunningUpdate`.
 #[derive(Clone, Debug)]
 pub struct JobRunningUpdate<'a> {
     pub progress_done: Option<i64>,
@@ -50,16 +39,8 @@ pub struct JobRunningUpdate<'a> {
     pub checkpoint: Option<&'a Value>,
 }
 
-/// An ordinary in-flight progress and checkpoint update.
-///
-/// This input intentionally cannot change a job stage. Use
-/// [`JobRunningUpdate`] with [`crate::jobs::mark_job_running`] when execution
-/// starts so the `RUNNING` transition and durable resume state remain one
-/// transaction.
-///
-/// Migration: replace `JobProgressUpdate { stage: None, .. }` with
-/// `JobOrdinaryProgressUpdate`; ordinary progress has no stage field. Completion
-/// and rescheduling belong to their lifecycle operations, not progress updates.
+/// Stage-free in-flight progress and checkpoint update.
+/// Migration: replace `JobProgressUpdate { stage: None, .. }` with `JobOrdinaryProgressUpdate`.
 ///
 /// ```compile_fail,E0432
 /// use runledger_postgres::jobs::JobProgressUpdate;

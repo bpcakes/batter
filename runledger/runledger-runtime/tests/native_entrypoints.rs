@@ -1,4 +1,3 @@
-//! Isolated Unix signals and environment input through native entrypoints.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 
 #[allow(dead_code, reason = "shared bounded process capture")]
@@ -94,7 +93,19 @@ fn child_fixture() {
                 .disable_scheduler()
                 .build()
                 .unwrap();
-            let report = worker::run(supervisor, signal, budget(), || event("initialized")).await;
+            let report = if scenario == "ctrl-c-only" {
+                let mut driver = supervisor.run_until_shutdown_report(signal, budget());
+                // Spawn after driver::start so the current-thread runtime polls
+                // shutdown_signal (registering ctrl_c) before announcing readiness.
+                tokio::spawn(async {
+                    event("initialized");
+                })
+                .await
+                .unwrap();
+                (&mut driver).await
+            } else {
+                worker::run(supervisor, signal, budget(), || event("initialized")).await
+            };
             let RuntimeSettlement::Clean(clean) = report.classify() else {
                 panic!("expected clean signal settlement");
             };
@@ -131,9 +142,18 @@ impl Fixture {
         if let Some(value) = value {
             command.env(scenario, value);
         }
-        let capture = capture::Capture::start(reader).unwrap();
-        let child = command.spawn().unwrap();
+        let mut child = command.spawn().unwrap();
+        // Drop command before Capture::start so no pipe writer survives if
+        // spawning or capture setup unwinds.
         drop(command);
+        let capture = match capture::Capture::start(reader) {
+            Ok(capture) => capture,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("failed to start fixture output capture: {error}");
+            }
+        };
         let mut fixture = Self {
             child,
             capture,
@@ -270,20 +290,24 @@ async fn readiness_announcement_observes_initialization_and_suppresses_stopped_s
             shutdown.request_shutdown();
         }
         let mut announced = false;
-        let report = worker::run(
-            supervisor,
-            RuntimeShutdownSignal::pending(),
-            budget(),
-            || {
-                assert_eq!(
-                    startup.snapshot(),
-                    runledger_runtime::RuntimeStartup::Initialized
-                );
-                announced = true;
-                shutdown.request_shutdown();
-            },
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            worker::run(
+                supervisor,
+                RuntimeShutdownSignal::pending(),
+                budget(),
+                || {
+                    assert_eq!(
+                        startup.snapshot(),
+                        runledger_runtime::RuntimeStartup::Initialized
+                    );
+                    announced = true;
+                    shutdown.request_shutdown();
+                },
+            ),
         )
-        .await;
+        .await
+        .expect("readiness announcement timed out");
         assert_eq!(announced, !stop_before_initialization);
         assert!(matches!(report.classify(), RuntimeSettlement::Clean(_)));
     }

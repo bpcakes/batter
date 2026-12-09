@@ -5,13 +5,17 @@ mod worker;
 
 pub mod shared;
 
+use std::io::Write;
 use std::time::Duration;
 
 use runledger_core::jobs::{JobCompletion, JobContext, JobFailure, JobType};
 use runledger_core::prelude::async_trait;
 use runledger_runtime::{
     RuntimeSettlement, RuntimeShutdownBudget, RuntimeShutdownCleanupPermit, RuntimeShutdownSignal,
-    Supervisor, catalog::JobCatalog, registry::JobHandler,
+    Supervisor,
+    catalog::JobCatalog,
+    config::{IntentPromoterConfig, JobsConfig},
+    registry::JobHandler,
 };
 use serde_json::Value;
 use shared::{GREETING_JOB, Greeting};
@@ -44,19 +48,27 @@ impl JobHandler for PrintGreeting {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let signal = RuntimeShutdownSignal::unix_termination()?;
     let budget = RuntimeShutdownBudget::new(Duration::from_secs(30), Duration::from_secs(5))?;
-    let database = database::connect(&std::env::var("DATABASE_URL")?).await?;
+    let config = JobsConfig::from_env()?;
+    let promoter = IntentPromoterConfig::from_env_with_jobs_config_defaults(&config)?;
+    let database_url = std::env::var("DATABASE_URL")?;
+
+    let database = database::connect(&database_url).await?;
     let pool = database.pool().clone();
     runledger_postgres::migrate_after_idempotency_cutover(&database).await?;
     let catalog = JobCatalog::new().handler(PrintGreeting);
     catalog.sync_definitions(&pool).await?;
 
-    let supervisor = Supervisor::builder_from_env(&pool)?
+    let signal = RuntimeShutdownSignal::unix_termination()?;
+    let supervisor = Supervisor::builder(&pool, config)?
+        .with_intent_promoter_config(promoter)
         .with_catalog(&catalog)
         .build()?;
     let report = worker::run(supervisor, signal, budget, || {
-        println!("worker ready; local runtime loops initialized");
+        let _ = writeln!(
+            std::io::stdout(),
+            "worker ready; local runtime loops initialized"
+        );
     })
     .await;
     match report.classify() {

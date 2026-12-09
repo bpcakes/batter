@@ -226,15 +226,8 @@ async fn persist_progress_mutation_for_lease(
     Ok(())
 }
 
-/// Marks a positional live lease as running and atomically persists its
-/// checkpoint and progress.
-///
-/// Prefer [`mark_job_running_for_lease`] in custom runtimes that already hold
-/// a [`JobLeaseIdentity`].
-///
-/// Migration: replace `update_job_progress(..., &JobProgressUpdate { stage:
-/// Some(JobStage::Running), .. })` with `mark_job_running(..., &JobRunningUpdate
-/// { .. })`. Arbitrary stage writes have no replacement progress operation.
+/// Marks a positional live lease as `RUNNING` and atomically persists its checkpoint and progress.
+/// Migration: replace `update_job_progress` (`stage: Some(JobStage::Running)`) with `mark_job_running` and `JobRunningUpdate`.
 pub async fn mark_job_running(
     pool: &DbPool,
     job_id: Uuid,
@@ -251,15 +244,8 @@ pub async fn mark_job_running(
     .await
 }
 
-/// Marks an exact live lease as running and atomically persists its checkpoint
-/// and progress.
-///
-/// This is intentionally an update-taking transition rather than a zero-input
-/// `mark_running` operation: a caller must commit the initial durable resume
-/// state in the same transaction as `RUNNING`.
-///
-/// Migration: replace `update_job_progress_for_lease` with
-/// `mark_job_running_for_lease` and `JobRunningUpdate` when entering `RUNNING`.
+/// Marks an exact live lease as `RUNNING` and atomically persists its checkpoint and progress.
+/// Migration: replace `update_job_progress_for_lease` (`stage: Some(JobStage::Running)`) with `mark_job_running_for_lease`.
 pub async fn mark_job_running_for_lease(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,
@@ -268,14 +254,8 @@ pub async fn mark_job_running_for_lease(
     persist_progress_mutation_for_lease(pool, identity, ProgressMutation::running(update)).await
 }
 
-/// Updates ordinary progress for a positional live lease without changing its
-/// stage.
-///
-/// Prefer [`update_job_ordinary_progress_for_lease`] in custom runtimes that
-/// already hold a [`JobLeaseIdentity`].
-///
-/// Migration: replace `update_job_progress` with `update_job_ordinary_progress`
-/// and `JobOrdinaryProgressUpdate` when the old update had `stage: None`.
+/// Updates ordinary progress for a positional live lease without changing its stage.
+/// Migration: replace `update_job_progress` (`stage: None`) with `update_job_ordinary_progress` and `JobOrdinaryProgressUpdate`.
 ///
 /// ```compile_fail,E0432
 /// use runledger_postgres::jobs::update_job_progress;
@@ -296,13 +276,8 @@ pub async fn update_job_ordinary_progress(
     .await
 }
 
-/// Updates ordinary progress for an exact live job lease without changing its
-/// stage.
-///
-/// Migration: replace `update_job_progress_for_lease` with
-/// `update_job_ordinary_progress_for_lease` and `JobOrdinaryProgressUpdate` when
-/// the old update had `stage: None`. No deprecated shim is retained: the old
-/// input permits arbitrary stage writes.
+/// Updates ordinary progress for an exact live lease without changing its stage.
+/// Migration: replace `update_job_progress_for_lease` (`stage: None`) with `update_job_ordinary_progress_for_lease`.
 ///
 /// ```compile_fail,E0432
 /// use runledger_postgres::jobs::update_job_progress_for_lease;

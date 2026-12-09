@@ -335,10 +335,8 @@ pub enum AttemptObservation {
     CommitUncertain,
 }
 
-/// Observer must not contain raw subjects. Panics are isolated by backends.
-/// Caught string payloads are released; opaque payloads and their resources are
-/// deliberately leaked without running their destructors. The same panic-hook,
-/// abort and blocking limits as [`crate::Observer`] apply.
+/// Observer must not contain raw subjects; panics are isolated by backends.
+/// String payloads are dropped; opaque payloads are leaked without running `Drop` (same limits as [`crate::Observer`]).
 pub trait AttemptObserver: Send + Sync {
     /// Receives an attempt lifecycle event.
     fn observe(&self, observation: AttemptObservation);

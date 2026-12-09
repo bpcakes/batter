@@ -1,4 +1,4 @@
-//! Observer containment includes disposal of the caught payload.
+//! Observer panic containment tests.
 
 use std::{
     panic::panic_any,

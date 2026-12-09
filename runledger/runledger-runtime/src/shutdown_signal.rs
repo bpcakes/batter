@@ -122,22 +122,14 @@ impl ShutdownSignalTaskState {
 }
 
 impl RuntimeShutdownSignal {
-    /// Install SIGINT and SIGTERM listeners on the current Tokio runtime.
-    ///
-    /// Call this at the executable root before starting application work. Both
-    /// listeners are installed before this returns; a signal arriving before
-    /// submission remains observable by the supervised signal future. Setup
-    /// errors are returned to the root, never replaced by an inert listener.
-    /// The returned signal has runtime-owned cancellation accounting, like
-    /// [`Self::ctrl_c`]. Dropping it does not restore OS default dispositions:
-    /// Tokio's process-wide signal handlers remain installed.
+    /// Installs SIGINT and SIGTERM listeners on the current Tokio runtime.
+    /// Call right before starting the supervisor; dropping or partial setup failure keeps Tokio's process-wide handlers installed.
     ///
     /// # Errors
     /// Returns the native I/O error if either listener cannot be installed.
     ///
     /// # Panics
-    /// Panics outside a Tokio runtime with I/O enabled. Keep that runtime alive
-    /// and driven through shutdown, including while waiting on another runtime.
+    /// Panics outside a Tokio runtime with I/O enabled.
     ///
     /// ```no_run
     /// # async fn example(pool: &runledger_postgres::DbPool, registry: runledger_runtime::registry::JobRegistry) -> Result<(), Box<dyn std::error::Error>> {

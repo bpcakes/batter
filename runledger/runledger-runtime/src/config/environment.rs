@@ -19,15 +19,8 @@ impl JobsEnvironmentError {
 type Lookup<'a> = &'a mut dyn FnMut(&str) -> Result<String, VarError>;
 
 impl JobsConfig {
-    /// Read worker settings, defaulting only when a variable is absent.
-    /// Invalid Unicode, malformed numbers, blank worker IDs and values outside
-    /// the environment bounds are errors. Lease TTL must be at least 10 seconds
-    /// and reaper retry delay at least 1000 ms; other numeric minima are one.
-    /// Claim batches cannot exceed [`JOBS_CLAIM_BATCH_SIZE_MAX`].
-    ///
-    /// Migration: `JobsConfig::from_env()` now returns `Result`; use
-    /// `let config = JobsConfig::from_env()?;`. No infallible shim is retained
-    /// because it would restore silent replacement of invalid configuration.
+    /// Reads worker settings, defaulting only absent variables and rejecting invalid or out-of-range values.
+    /// Migration: `JobsConfig::from_env()` now returns `Result`; append `?`.
     ///
     /// ```no_run
     /// # fn example() -> Result<(), runledger_runtime::config::JobsEnvironmentError> {
@@ -93,12 +86,8 @@ impl JobsConfig {
 }
 
 impl IntentPromoterConfig {
-    /// Read promoter settings, defaulting only absent variables to 500 ms and 16.
-    /// Polling must be nonzero and batches must be between one and 1000.
-    ///
-    /// Migration: `IntentPromoterConfig::from_env()` now returns `Result`; use
-    /// `let config = IntentPromoterConfig::from_env()?;`. No infallible shim
-    /// preserves the invalid-as-absent behavior.
+    /// Reads promoter settings, defaulting only absent variables (500 ms, batch 16).
+    /// Migration: `IntentPromoterConfig::from_env()` now returns `Result`; append `?`.
     ///
     /// ```no_run
     /// # fn example() -> Result<(), runledger_runtime::config::JobsEnvironmentError> {
@@ -112,12 +101,8 @@ impl IntentPromoterConfig {
         })
     }
 
-    /// Read promoter settings, inheriting worker cadence only for absent variables.
-    /// Invalid supplied or inherited values are rejected, never clamped.
-    ///
-    /// Migration: `IntentPromoterConfig::from_env_with_jobs_config_defaults` now
-    /// returns `Result`; append `?` to the call. No infallible shim is retained
-    /// because it would restore invalid-as-absent configuration.
+    /// Reads promoter settings, inheriting worker cadence for absent variables and rejecting invalid values.
+    /// Migration: `IntentPromoterConfig::from_env_with_jobs_config_defaults` now returns `Result`; append `?`.
     ///
     /// ```no_run
     /// # fn example() -> Result<(), runledger_runtime::config::JobsEnvironmentError> {
