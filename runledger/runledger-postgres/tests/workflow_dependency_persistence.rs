@@ -536,11 +536,11 @@ async fn malformed_cross_run_dependencies_fail_closed_before_dependent_mutation(
     drop(listener);
     let pool_closed = timeout(Duration::from_secs(5), pool.close()).await;
     drop(pool);
-    database
-        .teardown()
-        .await
-        .expect("drop the workflow database");
+    let teardown = timeout(Duration::from_secs(30), database.teardown()).await;
     pool_closed.expect("close the pool after releasing the listener");
+    teardown
+        .expect("drop the workflow database within the teardown timeout")
+        .expect("drop the workflow database");
 }
 
 #[tokio::test]

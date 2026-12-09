@@ -413,6 +413,9 @@ fn with_database_name(admin_url: &str, database_name: &str) -> String {
 }
 
 #[cfg(test)]
+static LIFECYCLE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -420,7 +423,6 @@ mod tests {
 
     const CLEANUP_ATTEMPTS: usize = 100;
     const CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
-    static LIFECYCLE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     async fn setup_modes_preserve_migration_history_semantics() {

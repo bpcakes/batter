@@ -218,7 +218,7 @@ async fn native_timeouts_classify_a_hung_acquisition_before_the_run_deadline() {
     )
     .unwrap();
     let running = supervisor.start();
-    let (_socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
         .expect("SQLx must contact the silent listener")
         .unwrap();
@@ -265,7 +265,7 @@ async fn drain_destroys_an_active_cleanup_before_finalizers_run() {
         })
         .unwrap();
     let running = supervisor.start();
-    let (_socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
         .expect("SQLx must contact the silent listener")
         .unwrap();

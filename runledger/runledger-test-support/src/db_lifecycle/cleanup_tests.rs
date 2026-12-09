@@ -1,8 +1,7 @@
 use super::*;
 
 const ADMITTED_URL: &str = "RUNLEDGER_CLEANUP_TEST_ADMITTED_URL";
-const TEST_NAME: &str =
-    "db_lifecycle::cleanup_tests::acquired_cleanup_retains_admin_options_and_exact_names";
+const CHILD_TEST_NAME: &str = "db_lifecycle::cleanup_tests::acquired_cleanup_child";
 
 #[test]
 fn with_database_name_ignores_slashes_in_query_or_fragment() {
@@ -31,22 +30,27 @@ async fn acquired_cleanup_retains_admin_options_and_exact_names() {
     // Transfer the admitted endpoint to a child whose environment sets
     // read-only transactions. The test runner and concurrent fixtures keep
     // their original environment.
-    let Ok(url) = std::env::var(ADMITTED_URL) else {
-        let url = admin_database_url().await;
-        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", TEST_NAME])
-            .env(ADMITTED_URL, url)
-            .env("PGOPTIONS", "-c default_transaction_read_only=on")
-            .output()
-            .expect("launch cleanup probe");
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "cleanup probe failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    };
+    let _guard = LIFECYCLE_TEST_LOCK.lock().await;
+    let _budget = acquire_test_db_connection_budget(2).await;
+    let url = admin_database_url().await;
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", CHILD_TEST_NAME, "--ignored"])
+        .env(ADMITTED_URL, url)
+        .env("PGOPTIONS", "-c default_transaction_read_only=on")
+        .output()
+        .expect("launch cleanup probe");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "cleanup probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "helper entrypoint launched explicitly by acquired_cleanup_retains_admin_options_and_exact_names"]
+async fn acquired_cleanup_child() {
+    let url = std::env::var(ADMITTED_URL).expect("admitted URL transferred by parent test");
 
     // Enter with already-resolved read/write admin options. Reparsing the URL
     // during teardown would inherit PGOPTIONS and run DROP in a read-only
@@ -104,6 +108,8 @@ async fn acquired_cleanup_retains_admin_options_and_exact_names() {
 
 #[tokio::test]
 async fn standalone_cleanup_ignores_a_longer_name_with_an_existing_prefix() {
+    let _guard = LIFECYCLE_TEST_LOCK.lock().await;
+    let _budget = acquire_test_db_connection_budget(2).await;
     let admin: PgConnectOptions = admin_database_url()
         .await
         .parse()
@@ -130,10 +136,20 @@ async fn standalone_cleanup_ignores_a_longer_name_with_an_existing_prefix() {
     .fetch_one(&pool)
     .await;
     let cleanup = drop_database(&name).await;
+    let still_exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM pg_catalog.pg_database WHERE datname::text = $1)",
+    )
+    .bind(&name)
+    .fetch_one(&pool)
+    .await;
     pool.close().await;
     cleanup.expect("remove the exact database");
     attempt.expect("nonexistent database is a no-op");
     assert!(retained.expect("observe the database at the identifier limit"));
+    assert!(
+        !still_exists.expect("observe database removal after exact cleanup"),
+        "exact cleanup must remove the database"
+    );
 }
 
 #[tokio::test]

@@ -38,10 +38,7 @@ sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-toki
 [dev-dependencies]
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
-# `async-await-macro` enables `async-await` and provides `poll!` for the atomic
-# and decision tests; a lone `-p batter-sqlx` build must not rely on another
-# package enabling it.
-futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await-macro"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util", "net", "io-util"] }
 sqlx = { version = "=0.9.1", default-features = false, features = ["tls-rustls-ring", "macros", "json", "sqlx-toml"] }
 batter-test-support.workspace = true
