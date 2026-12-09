@@ -1,10 +1,3 @@
-//! Keep polling and destruction under the same tracing subscriber.
-//!
-//! `tracing::instrument::WithDispatch` restores the subscriber only while
-//! polling. A task can be destroyed elsewhere, so it does not protect either
-//! Drop events or nested span destruction. Wrap the entire owning future,
-//! outside its `Instrumented` wrapper, rather than only a borrowed inner body.
-
 mod shared_output;
 pub(crate) use shared_output::SharedOutput;
 
@@ -48,12 +41,10 @@ impl<F: Future> Future for ScopedDispatch<F> {
     }
 }
 
-/// Async entry points call this inside their body to capture on first poll.
 pub(crate) fn scope<F>(future: F) -> ScopedDispatch<F> {
     with_dispatch(future, tracing::dispatcher::get_default(Clone::clone))
 }
 
-/// Queued work passes the dispatcher captured when admission was requested.
 pub(crate) fn with_dispatch<F>(future: F, dispatch: Dispatch) -> ScopedDispatch<F> {
     ScopedDispatch {
         inner: Some(future),
@@ -61,12 +52,6 @@ pub(crate) fn with_dispatch<F>(future: F, dispatch: Dispatch) -> ScopedDispatch<
     }
 }
 
-/// A task output that keeps its producer's dispatcher and span for destruction.
-///
-/// Tokio drops an unclaimed `JoinHandle` output in its task harness or wherever
-/// the handle is dropped, outside any [`ScopedDispatch`]. Return this from inside
-/// the scoped future instead: an output nobody claims is still destroyed under
-/// the dispatcher and span that were current when it was produced.
 pub(crate) struct ScopedOutput<R> {
     value: Option<R>,
     dispatch: Dispatch,
@@ -74,7 +59,6 @@ pub(crate) struct ScopedOutput<R> {
 }
 
 impl<R> ScopedOutput<R> {
-    /// Capture the current dispatcher and span; call inside the scoped future.
     pub(crate) fn capture(value: R) -> Self {
         Self {
             value: Some(value),
@@ -83,8 +67,6 @@ impl<R> ScopedOutput<R> {
         }
     }
 
-    /// Claim the output; the claimant's own context then owns its destruction.
-    /// The producer's span is still released under the producer's dispatcher.
     pub(crate) fn into_inner(mut self) -> R {
         self.value
             .take()
@@ -173,8 +155,6 @@ mod tests {
                 _child: child,
             })
         });
-        // The inner future is !Unpin and has never been polled. Dropping it
-        // also releases its parent span, which belongs to the original registry.
         let fallback = crate::test_dispatch::new(tracing_subscriber::registry());
         tracing::dispatcher::with_default(&fallback, || drop(future));
         let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
@@ -292,7 +272,6 @@ mod tests {
         assert!(drop_lines(&ambient).is_empty());
     }
 
-    /// Records span closes in the producer's registry.
     #[derive(Clone, Default)]
     struct Closed(Arc<Mutex<Vec<&'static str>>>);
 
@@ -307,7 +286,6 @@ mod tests {
         }
     }
 
-    /// The output holds the last reference to a child span with a parent.
     fn nested_output() -> (Closed, ScopedOutput<()>, tracing::Dispatch) {
         use tracing_subscriber::layer::SubscriberExt;
         let closed = Closed::default();
@@ -326,7 +304,6 @@ mod tests {
     #[test]
     fn unclaimed_output_releases_its_nested_span_under_the_producer() {
         let (closed, output, _producer) = nested_output();
-        // A different registry would panic on, or misroute, the parent close.
         let fallback = crate::test_dispatch::new(tracing_subscriber::registry());
         tracing::dispatcher::with_default(&fallback, || drop(output));
         assert_eq!(*closed.0.lock().unwrap(), ["output.child", "output.parent"]);

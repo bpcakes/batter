@@ -1,5 +1,3 @@
-//! A locked ledger authorizes one manifest before object mutation.
-
 use super::{
     ManagedApplyError, ManagedObjectManifest, ManagedReleaseError, ManagedRevision, SET_ROW,
     catalog, statement,
@@ -60,8 +58,6 @@ pub(super) fn authorize<'a>(
     Ok(AuthorizedRelease(manifest))
 }
 
-/// The caller holds ACCESS EXCLUSIVE and has verified the exact legacy shape.
-/// A baseline may establish ordering, but may not simultaneously change content.
 pub(super) async fn upgrade_legacy(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,

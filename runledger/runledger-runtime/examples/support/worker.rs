@@ -2,8 +2,6 @@ use runledger_runtime::{
     RuntimeShutdownBudget, RuntimeShutdownReport, RuntimeShutdownSignal, Supervisor,
 };
 
-/// Observe initialization while the native owner drives shutdown independently.
-/// This announces local loop initialization, not database health or job success.
 pub async fn run(
     supervisor: Supervisor,
     signal: RuntimeShutdownSignal,

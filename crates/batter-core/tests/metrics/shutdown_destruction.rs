@@ -1,5 +1,3 @@
-//! Shutdown completion follows destruction of the caller's owned stop future.
-
 use super::{capture::Capture, shutdown_budget};
 use batter_core::{
     lifecycle::{Readiness, Supervisor},

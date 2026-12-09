@@ -1,5 +1,3 @@
-//! The closed outcome of one exchange.
-
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use std::fmt;

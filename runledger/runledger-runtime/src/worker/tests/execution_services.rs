@@ -246,8 +246,6 @@ impl JobExecutionHandler for ControlledWriteHandler {
         };
         *self.outcome.lock().expect("write outcome") = Some(code);
         self.returned.notify_one();
-        // Deliberately swallow the failure: the runtime must still stop a handler
-        // when its progress operation discovers lease loss.
         pending::<()>().await;
         Ok(JobCompletion::success())
     }
@@ -379,8 +377,6 @@ async fn assert_deadline_bounds_blocked_progress(connections: u32) {
     let (pool, database) =
         setup_ephemeral_pool("execution_services_blocked_write", connections).await;
     record_postgres_server_version(&pool, "blocked progress with a small pool").await;
-    // An independent connection holds the contended row. Even a one-connection
-    // worker pool must reclaim its cancelled progress transaction for completion.
     let lock_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(pool.connect_options().as_ref().clone())

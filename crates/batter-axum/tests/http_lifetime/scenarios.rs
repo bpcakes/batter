@@ -57,8 +57,6 @@ pub fn run(scenario: &str) {
         } else {
             limits::EXERCISE
         };
-        // Join the exercise even on panic, then independently drive teardown.
-        // Both failures are retained in the outer assertion.
         let exercise = if matches!(startup, Ok(Ok(()))) {
             Some(tokio::spawn(async move {
                 tokio::time::timeout(exercise_limit, exercise(&name, access)).await
@@ -95,8 +93,6 @@ fn check_observation(scenario: &str, state: &State, text: &str) {
         if state.count("drain-request-rejected") == 1 {
             assert_eq!(completions.len(), 2, "{text}");
         } else {
-            // A socket can close after response construction but before delivery;
-            // closure alone cannot prove the absence of an observed response.
             assert!((1..=2).contains(&completions.len()), "{text}");
         }
         if completions.len() == 2 {
@@ -218,8 +214,6 @@ async fn keep_alive(scenario: &str, access: Access, mut client: Client) -> Resul
 }
 
 async fn rejected_or_closed(client: &mut Client) {
-    // Ordinary graceful shutdown may close transport before routing. Only
-    // closure/reset or the configured rejection is permitted.
     match client.send("/fast").await {
         Ok(()) => match client.response().await {
             Ok((status, _)) => {
@@ -423,7 +417,6 @@ async fn disconnect(scenario: &str, access: Access, mut client: Client) -> Resul
 
 fn reconcile(scenario: &str, access: &Access, report: &SharedShutdownReport) {
     if scenario == "http-abort" {
-        // The exercise already inspected the intentional report before body release.
         assert_eq!(report.abort_requested, ["http.server"]);
         return;
     }

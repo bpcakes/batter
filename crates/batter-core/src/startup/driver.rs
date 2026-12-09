@@ -222,9 +222,6 @@ impl StartupSignals for NoSignals {
     fn register_reserved(self, _supervisor: &mut crate::lifecycle::Supervisor) {}
 }
 
-// Keep the full initialization/destruction/cleanup report until the monitor
-// wraps it in Arc. Its native layout exceeds 128 bytes on macOS; boxing here
-// would add an allocation immediately before that existing shared allocation.
 #[allow(
     clippy::result_large_err,
     reason = "fires only where the report exceeds 128 bytes, as on macOS; boxing would add an allocation"
@@ -272,7 +269,6 @@ where
                 let (supervisor, _) = scope.into_parts();
                 return Ok((supervisor.start_unapproved(), output));
             }
-            // A failed startup never yields output; destroy it before cleanup.
             discard(output, &mut destruction_panic);
             checked.err().unwrap_or(StartupCause::DestructionPanicked)
         }
@@ -290,7 +286,6 @@ where
     })
 }
 
-/// Destroy rejected output, retaining its panic unless an earlier one exists.
 fn discard<T>(unused: T, destruction_panic: &mut Option<PanicPayload>) {
     let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(unused))) else {
         return;
@@ -381,7 +376,6 @@ where
     let cancelled = context.cancelled();
     let deadline = tokio::time::sleep_until(context.deadline());
     tokio::pin!(draining, cancelled, deadline);
-    // A rejected successful return carries its output out for destruction.
     let result = poll_fn(|cx| {
         if let Err(cause) = check(context, handle) {
             return Poll::Ready(Err((cause, None)));

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT json_typeof($1) AS \"kind!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Json"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7d229bc1be7e0268c24f3fc4c56f2c30f70cd7d0ddbc0f649031de55f82886d4"
+}

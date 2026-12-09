@@ -24,8 +24,6 @@ pub struct State {
 impl State {
     pub fn record(&self, event: &'static str) {
         self.events.record(event);
-        // Fixed fixture names only. Preserve progress even if the parent must kill
-        // a stuck runtime; never panic from diagnostic I/O in resource Drop.
         let _ = writeln!(std::io::stdout().lock(), "batter-http-event:{event}");
         self.changed.notify_waiters();
     }

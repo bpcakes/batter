@@ -19,7 +19,6 @@ type CursorLedgerRow = (
     Option<i64>,
 );
 
-/// Relation identity retained from the backend's pre-snapshot lock proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ProtectedLedger {
     oid: i64,
@@ -50,8 +49,6 @@ pub(super) enum ProtectedRows {
     Unprotected,
 }
 
-/// Inheritance membership is read from the transaction snapshot, unlike the
-/// planner's descendant expansion. Only ordinary standalone ledgers are covered.
 pub(super) async fn has_inheritance(
     transaction: &mut PgTransaction<'_>,
     ledger: ProtectedLedger,
@@ -68,7 +65,6 @@ pub(super) async fn has_inheritance(
     .map_err(|error| VerificationError::Native(error.into()))
 }
 
-/// Result of protecting the ledger before the transaction's first snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LedgerLock {
     Ready(ProtectedLedger),

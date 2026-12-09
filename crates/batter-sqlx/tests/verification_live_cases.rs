@@ -1,5 +1,3 @@
-//! Live acceptance scenarios for generic PostgreSQL verification.
-
 use crate::ParameterAllowance;
 use crate::PublicTableAllowance;
 use crate::RoutineAllowance;
@@ -102,8 +100,6 @@ async fn check_set_role_identity(
     names: &super::Names,
     policy: &VerificationPolicy,
 ) -> Result {
-    // Remove the login's direct path to the ledger so the read can succeed
-    // only while the caller's SET ROLE identity is active.
     exec(
         &mut fixture.admin,
         format!(
@@ -293,9 +289,6 @@ async fn verification_checks_real_login_reachability_and_two_fixture_policies() 
         })
         .await?;
 
-    // Exercise the same owner on an unwinding body. The panic is intentionally
-    // caught by `AuthorityFixture::run`, so the test proves cleanup is retained
-    // for panic paths as well as the normal and error paths above.
     let panic_fixture = AuthorityFixture::create().await?;
     let panic_result = panic_fixture
         .run(|_| {

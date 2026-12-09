@@ -58,8 +58,6 @@ where
         + 'static,
 {
     let harness = super::harness().await?;
-    // Two separate one-slot suite pools: body/catalog diagnostics and session
-    // quiescence. Neither borrows capacity from a closing application pool.
     let observer = PgPoolOptions::new()
         .max_connections(1)
         .connect(harness.admin_database_url())
@@ -92,9 +90,6 @@ where
     }
     .await;
     observer.close().await;
-    // A pending error owns the unfinished run and both administrative pools. A completed
-    // report means cleanup has run before interpreting either result. An observer failure
-    // cannot overwrite the complete body/acquisition/database/drain report.
     let result = report.into_result().map_err(ProbeError::report);
     batter::test_support::finish(result, observation.map_err(ProbeError::new))
         .map_err(|error| Box::new(error) as _)

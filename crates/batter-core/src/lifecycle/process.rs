@@ -182,6 +182,7 @@ pub struct ProcessHandle {
     coordinator: LifecycleCoordinator,
     permits: Arc<Semaphore>,
     sender: mpsc::Sender<QueuedProcess>,
+    published: Arc<Semaphore>,
 }
 
 /// A capability belonging to one actively executing admitted task. Descendants
@@ -222,19 +223,54 @@ pub(super) struct QueuedProcess {
     pub future: Pin<Box<dyn Future<Output = TaskExit> + Send + 'static>>,
 }
 
+// Enqueue under the admission lock, then publish one receive permit outside
+// it so the sole receiver knows a committed entry is available.
+pub(super) struct ProcessQueue {
+    receiver: mpsc::Receiver<QueuedProcess>,
+    published: Arc<Semaphore>,
+}
+
+impl ProcessQueue {
+    pub(super) async fn recv(&mut self) -> Option<QueuedProcess> {
+        let permit = self
+            .published
+            .acquire()
+            .await
+            .expect("queue publication stays open");
+        // Tokio can yield for cooperation even with a ready item. Keep the
+        // permit until receipt so a cancelled select branch returns it.
+        let task = self.receiver.recv().await;
+        permit.forget();
+        task
+    }
+
+    // Admission is already closed under the lock; drain every committed entry,
+    // including ones whose submitters have not yet published receive permits.
+    pub(super) fn drain_after_close(mut self, mut take: impl FnMut(QueuedProcess)) {
+        while let Ok(task) = self.receiver.try_recv() {
+            take(task);
+        }
+    }
+}
+
 impl ProcessHandle {
     pub(super) fn new(
         coordinator: LifecycleCoordinator,
         capacity: ProcessCapacity,
-    ) -> (Self, mpsc::Receiver<QueuedProcess>) {
+    ) -> (Self, ProcessQueue) {
         let (sender, receiver) = mpsc::channel(capacity.0);
+        let published = Arc::new(Semaphore::new(0));
         (
             Self {
                 coordinator,
                 permits: Arc::new(Semaphore::new(capacity.0)),
                 sender,
+                published: published.clone(),
             },
-            receiver,
+            ProcessQueue {
+                receiver,
+                published,
+            },
         )
     }
 
@@ -401,7 +437,7 @@ impl ProcessHandle {
         // Accepted work already belongs to the supervisor. Even if recorder
         // code unwinds, deliver its lease rather than stranding the task/count.
         let start = ProcessStart(Some((begin, lease)));
-        // On the normal path admission recording still precedes task execution.
+        self.published.add_permits(1);
         crate::telemetry::record::process_admitted();
         drop(start);
         Ok(ProcessReceipt { result })
@@ -413,8 +449,6 @@ struct ProcessStart(Option<(oneshot::Sender<ActiveTask>, ActiveTask)>);
 impl Drop for ProcessStart {
     fn drop(&mut self) {
         if let Some((begin, lease)) = self.0.take() {
-            // If the coordinator already dropped the queued future, send drops
-            // the lease and releases its count and capacity instead.
             let _ = begin.send(lease);
         }
     }
@@ -446,5 +480,38 @@ impl<E> fmt::Display for SharedError<E> {
 impl<E: Error + 'static> Error for SharedError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.0.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_driver_waits_for_publication_and_the_forced_sweep_includes_unpublished_entries() {
+        let (sender, receiver) = mpsc::channel(2);
+        let published = Arc::new(Semaphore::new(0));
+        let mut queue = ProcessQueue {
+            receiver,
+            published: published.clone(),
+        };
+        let entry = |name| QueuedProcess {
+            name,
+            future: Box::pin(std::future::pending()),
+        };
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let reservation = sender.try_reserve().unwrap();
+        assert!(std::pin::pin!(queue.recv()).poll(&mut cx).is_pending());
+        reservation.send(entry("first"));
+        assert!(std::pin::pin!(queue.recv()).poll(&mut cx).is_pending());
+
+        published.add_permits(1);
+        assert_eq!(queue.recv().await.unwrap().name, "first");
+        sender.try_send(entry("second")).unwrap();
+        let mut swept = Vec::new();
+        queue.drain_after_close(|task| swept.push(task.name));
+        assert_eq!(swept, ["second"]);
+        assert!(sender.is_closed());
     }
 }

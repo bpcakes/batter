@@ -9,6 +9,26 @@ use std::{
 };
 use tokio::sync::Notify;
 
+pub async fn wait_on_test_clock<F: Future>(deadline: tokio::time::Instant, wait: F) -> F::Output {
+    struct Resume;
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            tokio::time::resume();
+        }
+    }
+    let advance = async {
+        tokio::time::pause();
+        let _resume = Resume;
+        tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+    };
+    tokio::pin!(wait);
+    tokio::select! {
+        biased;
+        result = &mut wait => result,
+        () = advance => wait.await,
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Events(Arc<(EventLog, Notify, Mutex<Vec<String>>)>);
 impl Events {
@@ -39,7 +59,6 @@ impl Events {
         };
         let _ = writeln!(std::io::stderr().lock(), "lifetime wait: {event}");
         loop {
-            // Subscribe before checking so a concurrent broadcast cannot be lost.
             let changed = self.0.1.notified();
             if self.count(event) > 0 {
                 pending.complete = true;
@@ -53,7 +72,6 @@ impl Events {
     }
 }
 
-// The phase owner supplies the deadline; destruction preserves the missing name.
 struct PendingEvent<'a> {
     events: &'a Events,
     event: &'a str,
@@ -74,8 +92,6 @@ impl Drop for DropEvent {
     }
 }
 
-// A stored Notify permit releases a handler even if teardown preceded its wait.
-// The body has its own release permit, independent of request cancellation.
 pub struct StreamBody {
     pub events: Events,
     pub first: bool,

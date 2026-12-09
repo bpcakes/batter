@@ -1,12 +1,12 @@
 use runledger_core::jobs::{
-    JobFailureKind, JobType, StepKey, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder,
-    WorkflowType,
+    JobType, StepKey, WorkflowRunEnqueueBuilder, WorkflowStepEnqueueBuilder, WorkflowType,
 };
 use runledger_postgres::jobs::{
-    JobDefinitionUpsert, JobEnqueue, JobFailureUpdate, JobPayloadUuidArrayFieldUpdate,
-    JobPayloadUuidArrayFieldUpdateRejection, cancel_job, claim_jobs_for_types,
-    complete_job_failure, complete_job_success, enqueue_job, enqueue_workflow_run,
-    list_workflow_steps, update_job_payload_uuid_array_field, upsert_job_definition_tx,
+    JobDefinitionUpsert, JobEnqueue, JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity,
+    JobPayloadUuidArrayFieldUpdate, JobPayloadUuidArrayFieldUpdateRejection, cancel_job,
+    claim_jobs_for_types, complete_job_failure_with_outcome_for_lease, complete_job_success,
+    enqueue_job, enqueue_workflow_run, list_workflow_steps, update_job_payload_uuid_array_field,
+    upsert_job_definition_tx,
 };
 use runledger_postgres::{Error, QueryErrorCategory};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -346,18 +346,19 @@ async fn admin_payload_update_rejects_leased_and_terminal_jobs() {
         .worker_id
         .as_deref()
         .expect("claimed job worker id");
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        dead_lettered_job.id,
-        dead_lettered_job.run_number,
-        dead_lettered_job.attempt,
-        dead_lettered_worker,
-        &JobFailureUpdate::new(
-            JobFailureKind::Terminal,
-            "terminal",
-            "terminal failure",
-            None,
+        JobLeaseIdentity::new(
+            dead_lettered_job.id,
+            dead_lettered_job.run_number,
+            dead_lettered_job.attempt,
+            dead_lettered_worker,
         ),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Terminal,
+            code: "terminal",
+            message: "terminal failure",
+        },
     )
     .await
     .expect("complete dead-lettered job");

@@ -1,13 +1,9 @@
 use sqlx::{Executor, PgConnection, Postgres};
 
-/// Internal query dispatch only. Transaction invariants belong to the owner.
 pub(crate) trait PgQueryExecutor: Send {
     fn executor(&mut self) -> impl Executor<'_, Database = Postgres>;
 }
 
-/// Private write-transaction dispatch. Idle connections and read-only snapshot
-/// capabilities deliberately do not implement this marker. Native DbTx callers
-/// still own their transaction-control obligations; this is not XID evidence.
 pub(crate) trait PgTransactionalExecutor: PgQueryExecutor {}
 
 impl PgTransactionalExecutor for crate::DbTx<'_> {}

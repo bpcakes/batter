@@ -1,4 +1,3 @@
-//! A real invariant-recovery UPDATE retains the finalization reserve.
 use super::super::super::phased::Invocation;
 use super::*;
 
@@ -10,8 +9,6 @@ pub(super) async fn finalization(worker: &DeliveryWorker) -> Result<(), BoxError
     .bind(context.job_id)
     .fetch_one(&worker.pool)
     .await?;
-    // A malformed retained payload enters the existing recovery path without
-    // changing lease identity or relying on a concurrent application writer.
     sqlx::query("UPDATE reference_delivery_effects SET provider_payload = '{}'::jsonb WHERE delivery_id = $1")
         .bind(payload.delivery_id).execute(&worker.pool).await?;
     let mut locked = worker.pool.begin().await?;
@@ -27,8 +24,6 @@ pub(super) async fn finalization(worker: &DeliveryWorker) -> Result<(), BoxError
     )?;
     let invocation = HandlerInvocation::for_context(PROBE_BUDGET, context)?;
     let (run, released) = tokio::join!(invocation.execute(&handler, Value::Null), async {
-        // Witness the actual UPDATE, then keep its row lock for longer than
-        // the entire two-second work budget. Finalization still has time.
         let observed = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
@@ -49,7 +44,6 @@ pub(super) async fn finalization(worker: &DeliveryWorker) -> Result<(), BoxError
         if matches!(observed, Ok(Ok(()))) {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
-        // Release even if the observation failed, then retain that failure.
         locked.rollback().await?;
         observed??;
         Ok::<_, BoxError>(())

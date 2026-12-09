@@ -5,9 +5,10 @@ mod support;
 use batter::{
     BoxError,
     admission::{Admission, Bulkhead, BulkheadCapacity},
-    lifecycle::{Fatal, ProcessCapacity, ShutdownFailure, ShutdownSuccess, Supervisor},
+    lifecycle::{Fatal, ProcessCapacity, Supervisor},
 };
 use std::{convert::Infallible, time::Duration};
+use support::complete;
 use tokio::sync::oneshot;
 
 #[derive(Debug)]
@@ -15,50 +16,8 @@ enum Denial {
     Quota,
 }
 
-/// Both independent failures remain available for a trusted application sink.
-struct CompletionFailure {
-    body: Option<BoxError>,
-    shutdown: Option<ShutdownFailure>,
-}
-
-impl std::fmt::Display for CompletionFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("example operation or shutdown failed")
-    }
-}
-
-impl std::fmt::Debug for CompletionFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
-
-impl std::error::Error for CompletionFailure {}
-
-fn complete(
-    body: Result<(), BoxError>,
-    shutdown: Result<ShutdownSuccess, ShutdownFailure>,
-) -> Result<ShutdownSuccess, BoxError> {
-    match (body, shutdown) {
-        (Ok(()), Ok(success)) => Ok(success),
-        (body, shutdown) => {
-            let failure = CompletionFailure {
-                body: body.err(),
-                shutdown: shutdown.err(),
-            };
-            tracing::warn!(
-                body_failed = failure.body.is_some(),
-                shutdown_failed = failure.shutdown.is_some(),
-                "example did not complete successfully"
-            );
-            Err(Box::new(failure))
-        }
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     tracing_subscriber::fmt().with_target(false).try_init()?;
     let mut supervisor =
@@ -73,8 +32,6 @@ async fn main() -> Result<(), BoxError> {
     })?;
     let handle = supervisor.handle();
     let running = supervisor.start();
-    // Keep body errors inside this block so they cannot return from main and
-    // destroy the runtime before the separately owned cleanup has been awaited.
     let submitted = async {
         handle
             .status()
@@ -82,8 +39,6 @@ async fn main() -> Result<(), BoxError> {
             .await
             .map_err(|_| std::io::Error::other("startup failed"))?;
 
-        // The process task owns bounded execution. A lost HTTP receipt cannot
-        // release capacity while the provider call is running.
         let bulkhead = Bulkhead::new(BulkheadCapacity::new(1)?);
         let request =
             batter::operation::OperationOwner::new(Duration::from_secs(1))?.into_context();
@@ -98,10 +53,8 @@ async fn main() -> Result<(), BoxError> {
             let _ = finished.send(result);
             Ok::<_, Fatal<Infallible>>(())
         })?;
-        drop(receipt); // A disconnected caller is not the operation's owner.
+        drop(receipt);
 
-        // Normal business rejections are values. Only `Err(Fatal(_))` is a
-        // process-task failure, and a plain `?` cannot produce it.
         let denied = process.try_spawn("quota.check", |_scope| async {
             Ok::<_, Fatal<Infallible>>(Err::<(), _>(Denial::Quota))
         })?;
@@ -113,8 +66,6 @@ async fn main() -> Result<(), BoxError> {
     }
     .await;
 
-    // A separate observer retains the result even after the
-    // final driver owner disappears. Last-owner drop requests graceful shutdown.
     let observer = running.observer();
     drop(running);
     let shutdown = observer.wait_checked().await;
@@ -137,7 +88,8 @@ async fn main() -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use batter::cleanup::CleanupOutcome;
+    use batter::{cleanup::CleanupOutcome, lifecycle::ShutdownFailure};
+    use support::CompletionFailure;
 
     #[tokio::test]
     async fn operation_and_shutdown_failures_remain_independently_inspectable() {
@@ -158,17 +110,14 @@ mod tests {
         let body = Err(std::io::Error::other("body-marker").into());
         let error = complete(body, shutdown).unwrap_err();
         let combined = error.downcast_ref::<CompletionFailure>().unwrap();
+        let CompletionFailure::Both { body, shutdown } = combined else {
+            panic!("both failures must be retained")
+        };
         assert_eq!(
-            combined
-                .body
-                .as_ref()
-                .unwrap()
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .to_string(),
+            body.downcast_ref::<std::io::Error>().unwrap().to_string(),
             "body-marker"
         );
-        let Some(ShutdownFailure::Report(report)) = &combined.shutdown else {
+        let ShutdownFailure::Report(report) = shutdown else {
             panic!("failed shutdown must retain its report")
         };
         assert_eq!(report.cleanup.records[0].outcome, CleanupOutcome::Failed);

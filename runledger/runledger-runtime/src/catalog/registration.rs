@@ -14,7 +14,6 @@ use super::{
 };
 
 impl JobCatalog {
-    /// Creates an empty catalog with default definition values.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -24,7 +23,6 @@ impl JobCatalog {
         }
     }
 
-    /// Replaces the definition defaults used by subsequent sync operations.
     #[must_use]
     pub fn defaults(mut self, defaults: JobCatalogDefaults) -> Self {
         self.defaults = defaults;
@@ -55,14 +53,6 @@ impl JobCatalog {
         })
     }
 
-    /// Registers a handler after validating that the declared job type matches
-    /// the handler-provided identity.
-    ///
-    /// New code should use [`Self::try_handler`], which has no parallel declared
-    /// identity.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when job types are blank, mismatched, or duplicated.
     #[deprecated(
         since = "0.11.0",
         note = "use JobCatalog::try_handler(handler); the handler now supplies the catalog identity"
@@ -83,11 +73,6 @@ impl JobCatalog {
         self.insert_handler(handler_type, Arc::new(handler))
     }
 
-    /// Registers a handler after validating a redundant declared job type,
-    /// panicking when validation fails.
-    ///
-    /// New code should use [`Self::handler`], which has no parallel declared
-    /// identity.
     #[must_use]
     #[deprecated(
         since = "0.11.0",
@@ -144,15 +129,6 @@ impl JobCatalog {
             })
     }
 
-    /// Registers a handler with job-specific definition overrides after
-    /// validating a redundant declared job type.
-    ///
-    /// New code should use [`Self::try_handler_with_definition_overrides`],
-    /// which has no parallel declared identity.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError`] when job types are blank, mismatched, or
-    /// duplicated, or when the overrides are invalid.
     #[deprecated(
         since = "0.11.0",
         note = "use JobCatalog::try_handler_with_definition_overrides(handler, overrides); the handler now supplies the catalog identity"
@@ -174,12 +150,6 @@ impl JobCatalog {
             .try_definition_overrides(job_type, overrides)
     }
 
-    /// Registers a handler with job-specific definition overrides after
-    /// validating a redundant declared job type, panicking when validation
-    /// fails.
-    ///
-    /// New code should use [`Self::handler_with_definition_overrides`], which
-    /// has no parallel declared identity.
     #[must_use]
     #[deprecated(
         since = "0.11.0",
@@ -345,16 +315,11 @@ impl JobCatalog {
         registry
     }
 
-    /// Returns whether the catalog has a registered job type.
     #[must_use]
     pub fn contains(&self, job_type: JobType<'_>) -> bool {
         self.jobs.contains_key(job_type.as_str())
     }
 
-    /// Returns a catalog job type when it is registered.
-    ///
-    /// # Errors
-    /// Returns [`CatalogError::UnknownJobType`] when the name is not in the catalog.
     pub fn require_job_type(&self, job_type: &str) -> Result<JobType<'static>, CatalogError> {
         let key = self.require_job_key(job_type)?;
         Ok(self.jobs.get(&key).expect("job key validated").job_type())

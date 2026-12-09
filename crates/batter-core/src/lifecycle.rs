@@ -11,6 +11,13 @@ use crate::lifecycle::state::Supervision;
 mod caller_owned;
 mod capability;
 pub(crate) use capability::StartupPhase;
+mod continuation;
+
+/// Lower-level adapter seams with caller-owned obligations, apart from the
+/// protected admission path.
+pub mod low_level {
+    pub use super::continuation::{OperationContinuation, admit_root_with_continuation};
+}
 mod driver;
 mod managed;
 mod process;
@@ -53,7 +60,6 @@ use crate::{
     scoped_dispatch, validation,
 };
 use std::{future::Future, pin::Pin, time::Duration};
-use tokio::sync::mpsc;
 
 /// Phase budgets, measured from one recorded stop time. Scheduling delays consume
 /// that allowance; entering a later phase cannot restart its clock. These rely on
@@ -180,28 +186,12 @@ impl RegisteredComponent {
     }
 }
 
-/// The library-owned stopping class of a directly registered component.
-///
-/// There are exactly two classes and the registering API selects one. This is
-/// not an application-managed token, join protocol or dependency graph.
 #[derive(Clone)]
 pub(crate) enum ComponentClass {
-    /// Follows ordinary cooperative drain under the existing forced-cancellation
-    /// and abort/reap limits. Within this class, a `StopAtDrain` periodic runner
-    /// stops admission and destroys its active run when it observes drain.
     Ordinary,
-    /// Keeps running bounded periodic work until the coordinator closes support
-    /// admission, which happens no later than forced cancellation. Its
-    /// obligation begins only once it has actually initialized.
     PeriodicSupport(SupportObligation),
 }
 
-/// Whether a support component has initialized and therefore owes support to
-/// other work until the coordinator closes support admission.
-///
-/// Before that, an observed global drain abandons its pending initialization
-/// like any other component, so that exit is expected. Afterwards, returning
-/// success before its own stopping point remains an unexpected early exit.
 #[derive(Clone, Default)]
 pub(crate) struct SupportObligation(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -238,21 +228,20 @@ pub struct Supervisor {
     ownership: Option<SupervisorOwnership>,
     components: Vec<Component>,
     managed: Vec<managed::Registration>,
-    // Retained independently of each runner so history survives panic, abort
-    // and waiter loss and reaches the completion report automatically.
     periodic: Vec<crate::periodic::RetainedHistory>,
     reserved_components: Vec<&'static str>,
     cleanup: CleanupStack,
     coordinator: LifecycleCoordinator,
     budget: ShutdownBudget,
     process: Option<ProcessHandle>,
-    queued: Option<mpsc::Receiver<process::QueuedProcess>>,
+    queued: Option<process::ProcessQueue>,
 }
 
 impl Supervisor {
     /// Build an initially unready supervisor, without spawning anything.
     pub fn new(budget: ShutdownBudget) -> Self {
-        let (coordinator, approval) = LifecycleCoordinator::new(Supervision::Driven);
+        let (coordinator, approval) =
+            LifecycleCoordinator::new(Supervision::Driven(budget.drain + budget.cancel));
         Self {
             ownership: Some(SupervisorOwnership::new(coordinator.clone(), approval)),
             components: Vec::new(),
@@ -337,8 +326,6 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Register one library-owned serial periodic component. See
-    /// [`crate::periodic::register_periodic_in`] for the public entry point.
     pub(crate) fn register_periodic<F, Fut, E>(
         &mut self,
         name: &'static str,
@@ -361,8 +348,6 @@ impl Supervisor {
             ComponentClass::Ordinary
         };
         let lifecycle = RegisteredComponent::new(&self.coordinator);
-        // Support runs admitted during drain are additionally capped by the
-        // already recorded global forced-cancellation boundary.
         let graceful = self.budget.drain;
         self.periodic.push(registration.retained());
         self.components.push(Component {
@@ -606,10 +591,6 @@ impl Supervisor {
         // work and cleanup are destroyed (and recorded) first.
         let mut terminal = crate::telemetry::record::ShutdownTerminal::new();
         let (report, coordinator) = self.drive(shutdown, &mut terminal).await;
-        // The drive future and its owned shutdown future are now destroyed.
-        // Record before returning the report, after Stopped was published.
-        // Native settlement may have tightened the clock after drain began;
-        // the disabled shim leaves this supplier unevaluated.
         terminal.finish(&report, || {
             coordinator
                 .shared
@@ -653,18 +634,12 @@ impl Supervisor {
             .drain_phase(&mut self.queued, &self.coordinator, drain, &managed)
             .await;
         let forced_cancellation = tasks.unfinished(&self.coordinator);
-        // Forced cancellation also closes support admission, so a boundary that
-        // was never reached cannot keep support work running past this point.
         self.coordinator.shared.force_cancel();
         tasks
             .collect_until(&mut self.queued, &self.coordinator, cancel)
             .await;
-        // No new descendants can arrive after forced cancellation. Transfer all
-        // already admitted queue entries into the owned JoinSet before abort.
-        if let Some(queued) = &mut self.queued {
-            while let Ok(task) = queued.try_recv() {
-                tasks.spawn_process(task);
-            }
+        if let Some(queued) = self.queued.take() {
+            queued.drain_after_close(|task| tasks.spawn_process(task));
         }
         tasks.collect_ready(&self.coordinator);
         let abort_requested = tasks.abort_unfinished();
@@ -675,17 +650,11 @@ impl Supervisor {
         }
         let summary = tasks.finish();
         let managed_records = managed::freeze(managed, &self.coordinator, reap).await;
-        // Every runner has now been joined, destroyed or explicitly left
-        // unjoined. Reading the retained history here needs no second join, and
-        // the observed unjoined names mark a snapshot incomplete even when its
-        // runner published a final marker before its task was lost.
         let periodic = self
             .periodic
             .drain(..)
             .map(|retained| retained.into_record(&summary.unjoined_components))
             .collect();
-        // Joining a wrapper does not prove that its hidden children have ended.
-        // Be conservative after panic or forced abort, particularly for servers.
         let unsafe_exit = !abort_requested.is_empty()
             || summary.unsafe_exit
             || managed_records
@@ -714,12 +683,6 @@ impl Supervisor {
         (report, self.coordinator)
     }
 
-    /// Mark the driver started, returning any shutdown cause this already decides.
-    ///
-    /// This is the only emptiness decision. An empty supervisor is a
-    /// configuration failure: its admission closes before the driver counts as
-    /// started, so it can never publish `Ready`, and its shutdown cause is
-    /// [`ShutdownCause::EmptySupervisor`].
     fn start_driver(&self) -> Option<ShutdownCause> {
         let empty = self.managed.is_empty() && self.components.is_empty() && self.process.is_none();
         if empty {
@@ -729,8 +692,6 @@ impl Supervisor {
         empty.then_some(ShutdownCause::EmptySupervisor)
     }
 
-    /// Select the shutdown cause, unless [`Self::start_driver`] already decided
-    /// it before any task was spawned.
     async fn wait_for_shutdown<F>(
         &mut self,
         decided: Option<ShutdownCause>,
@@ -762,7 +723,7 @@ impl Supervisor {
 }
 
 async fn receive_process(
-    queued: &mut Option<mpsc::Receiver<process::QueuedProcess>>,
+    queued: &mut Option<process::ProcessQueue>,
 ) -> Option<process::QueuedProcess> {
     match queued {
         Some(queued) => queued.recv().await,
@@ -770,5 +731,4 @@ async fn receive_process(
     }
 }
 
-// Internal service observation shares the lifecycle transition lock.
 pub(crate) use state::ReadinessProgress;

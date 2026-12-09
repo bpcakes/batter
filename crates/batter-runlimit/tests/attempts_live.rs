@@ -6,9 +6,11 @@ use batter_core::operation::OperationContext;
 use batter_runlimit::attempts::{
     AttemptError, AttemptPhase, AttemptRunner, AttemptWriteError, Authentication,
 };
-use batter_sqlx::{PgAtomicError, PgProfiledPool, PgScopeError, PgSessionProfile};
+use batter_sqlx::{
+    PgAtomicError, PgProfiledPool, PgScopeError, PgSessionProfile, PgSessionTimeouts,
+};
 use runlimit_core::{KeyHasher, PolicyId, QuotaPeriod, ScopeId, attempts::*};
-use runlimit_postgres::attempts::PostgresAttemptLimiter;
+use runlimit_postgres::{PostgresSchema, attempts::PostgresAttemptLimiter};
 use sqlx::PgPool;
 use std::{
     convert::Infallible,
@@ -33,6 +35,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(case: &str, lease_ms: u64) -> Self {
+        assert!(
+            std::env::var_os("PGHOSTADDR").is_none(),
+            "unset PGHOSTADDR before running batter-runlimit live tests"
+        );
         let url = std::env::var("DATABASE_URL").expect("explicit live suite requires DATABASE_URL");
         let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
         let login = options.get_username();
@@ -40,15 +46,17 @@ impl Fixture {
             login,
             login,
             vec!["public".into()],
-            Duration::ZERO,
-            Duration::ZERO,
+            PgSessionTimeouts::disabled(),
         )
         .unwrap();
         let database = batter_sqlx::low_level::connect_profiled_pool(options, profile, 8)
             .await
             .unwrap();
         let pool = database.pool().clone();
-        let native = PostgresAttemptLimiter::new(pool.clone());
+        let native = PostgresAttemptLimiter::new(
+            pool.clone(),
+            PostgresSchema::new(database.profile().schema()).unwrap(),
+        );
         INITIALIZED.get_or_init(|| async {
             let version: String = sqlx::query_scalar("SHOW server_version_num")
                 .fetch_one(&pool).await.unwrap();
@@ -272,7 +280,6 @@ async fn final_replay_rejection_after_password_verification_counts_as_failure() 
             |_| async { Ok::<_, Infallible>(true) },
             async |sql, verified_password| {
                 assert!(verified_password);
-                // The application's replay/account-state decision belongs inside this transaction.
                 sqlx::query("INSERT INTO batter_attempt_events VALUES ($1,'replay-rejected')")
                     .bind(&f.subject)
                     .execute(sql.executor())

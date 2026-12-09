@@ -109,7 +109,6 @@ where
     .await
 }
 
-// Unboxed fail-fast workflow; each public entry point erases it exactly once.
 pub(super) async fn run<T, P: PgFailurePolicy<T>>(
     pool: &PgPool,
     profile: Option<&PgSessionProfile>,

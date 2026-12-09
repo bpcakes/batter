@@ -4,8 +4,8 @@ use super::{
     support::{Result, bounded, require},
 };
 use batter_sqlx::{
-    PgAtomicError, PgReadOnlySnapshot, PgSessionProfile, PgSnapshotError, SqlxFailure,
-    run_atomic_profiled,
+    PgAtomicError, PgReadOnlySnapshot, PgSessionProfile, PgSessionTimeouts, PgSnapshotError,
+    SqlxFailure, run_atomic_profiled,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::{
@@ -20,14 +20,11 @@ use tracing_subscriber::prelude::*;
 const MARKER: &str = "profile-secret-marker-not-a-timezone";
 
 fn policy(login: &str, role: &str) -> Result<PgSessionProfile> {
-    Ok(PgSessionProfile::with_timeouts(
+    Ok(PgSessionProfile::new(
         login,
         role,
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )?)
 }
 
@@ -164,7 +161,6 @@ async fn hook_logging(before_acquire: HookTiming) -> Result {
             })
             .connect_lazy_with((*options).clone());
         if before_acquire {
-            // SQLx only calls before_acquire for an idle connection, not a new one.
             drop(bounded(pool.acquire()).await??);
             bounded(async {
                 while pool.num_idle() != 1 {

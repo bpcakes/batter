@@ -1,9 +1,6 @@
 use super::{PgSessionProfile, mismatch};
 use sqlx::{PgConnection, Row, postgres::PgRow};
 
-// All declared profile facts and atomic continuity come from one statement.
-// Arrays preserve declaration order and missing timeout rows remain explicit;
-// an empty custom-setting or schema result cannot make a partial check pass.
 struct Observation {
     login: String,
     role: String,
@@ -43,7 +40,8 @@ impl PgSessionProfile {
         &self,
         connection: &mut PgConnection,
     ) -> Result<(Option<String>, String, String), sqlx::Error> {
-        let (timeout_names, timeout_values): (Vec<_>, Vec<_>) = self.timeouts().unzip();
+        let (timeout_names, timeout_values): (Vec<_>, Vec<_>) =
+            self.timeouts.as_pairs().into_iter().unzip();
         let (setting_names, setting_values): (Vec<_>, Vec<_>) = [
             ("default_transaction_isolation", "read committed"),
             ("default_transaction_read_only", "off"),
@@ -72,8 +70,6 @@ impl PgSessionProfile {
         {
             return Err(mismatch());
         }
-        // Match the old fetch_one failure for an absent declared timeout, rather
-        // than silently omitting the setting through an inner join.
         if observed.timeouts.iter().any(Option::is_none) {
             return Err(sqlx::Error::RowNotFound);
         }

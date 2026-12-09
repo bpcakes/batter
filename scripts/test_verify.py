@@ -49,6 +49,7 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
         self.assertEqual(calls, [
             ["rustc", "--version", "--verbose"], ["cargo", "--version"],
             ["cargo", "fmt", "--all", "--", "--check"], ["budget"],
+            ["python3", "scripts/check_workspace_contracts.py"],
             ["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--locked",
              "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
             ["cargo", "clippy", "-p", "runlimit-core", "-p", "runlimit-memory", "-p",
@@ -59,8 +60,10 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
              "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
             ["cargo", "clippy", "-p", "batter-example-reference-service", "--all-targets",
              "--locked", "--", "-D", "warnings", "-D", "clippy::mod_module_files"],
-            *[["python3", "scripts/test_matrix.py", part] for part in
-              ["workspace", "no-default-features", "doctests", "consumers", "runlimit", "scripts"]],
+            ["python3", "scripts/test_matrix.py", "workspace"],
+            ["python3", "scripts/test_matrix.py", "no-default-features"],
+            ["python3", "scripts/test_matrix.py", "doctests", "consumers", "runlimit"],
+            ["python3", "scripts/test_matrix.py", "scripts"],
             ["cargo", "doc", "--workspace", "--all-features", "--no-deps", "--locked"],
             ["python3", "scripts/check_http_smokes.py"],
         ])
@@ -68,8 +71,8 @@ if os.environ.get("FAIL_COMMAND") and os.environ["FAIL_COMMAND"] in " ".join([na
         self.assertEqual((self.repo / "Cargo.lock").read_text(), "# retained fixture lock\n")
 
     def test_check_failure_is_not_reported_as_success(self):
-        for command in ["budget", "clippy", "clippy -p batter-runlimit", "test_matrix.py workspace",
-                        "test_matrix.py consumers", "cargo doc", "check_http_smokes.py"]:
+        for command in ["budget", "check_workspace_contracts.py", "clippy", "clippy -p batter-runlimit", "test_matrix.py workspace",
+                        "test_matrix.py doctests consumers runlimit", "cargo doc", "check_http_smokes.py"]:
             with self.subTest(command=command):
                 result, calls = self.run_verify(FAIL_COMMAND=command)
                 self.assertEqual(result.returncode, 9, result.stdout + result.stderr)

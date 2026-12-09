@@ -113,7 +113,6 @@ impl ReapedObserverTasks {
         abort_reaped_observer_fanout(&mut self.in_flight).await;
     }
 
-    /// Whether the next reaped lease's callback would be dropped at the cap.
     pub(super) fn is_saturated(&self) -> bool {
         self.in_flight.len() >= self.max_in_flight
     }
@@ -506,7 +505,6 @@ mod tests {
                 assert!(report.callback_failures().iter().any(|failure| matches!(failure,
                 crate::RuntimeCallbackFailure::Panicked { message, .. } if message == "reaped callback destruction failure")));
             } else {
-                // Both the timeout and its callback-destruction panic are retained.
                 assert_eq!(report.prior_callback_interruptions(), 2);
             }
             assert!(!format!("{report:?}").contains("reaped callback destruction failure"));
@@ -534,7 +532,6 @@ mod tests {
             let error = panicked_join_error(payload).await;
             let log = LogBuffer::default();
             let capture = capture_logs(&log);
-            // Direct use proves the helper is safe even for an unexpected join kind.
             log_reaped_observer_cancelled_join(&error);
             log.assert_redacted_event(
                 "reaped lease observer task was cancelled outside shutdown abort handling",

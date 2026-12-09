@@ -1,10 +1,5 @@
 use crate::{DbPool, DbTx, Error, PgTransactionalExecutor, QueryError, QueryErrorCategory, Result};
 
-/// A transaction whose effective isolation was checked as `READ COMMITTED`.
-///
-/// This is deliberately not dereferenceable: code that needs to execute a
-/// query must opt in through [`Self::as_tx`], while private operation bodies
-/// can require this value in their signature.
 pub(crate) struct ReadCommittedExecutor<'tx, T: PgTransactionalExecutor + ?Sized> {
     tx: &'tx mut T,
 }
@@ -17,8 +12,6 @@ impl<T: PgTransactionalExecutor + ?Sized> ReadCommittedExecutor<'_, T> {
     }
 }
 
-/// An internally owned transaction that was explicitly opened at
-/// `READ COMMITTED` isolation.
 pub(crate) struct OwnedReadCommittedTx<'db> {
     tx: DbTx<'db>,
 }
@@ -52,12 +45,6 @@ async fn rollback_owned_transaction(
     }
 }
 
-/// Opens an internally owned transaction with an explicit `READ COMMITTED`
-/// isolation level.
-///
-/// An internal pool-owning wrapper may call its operation body directly after
-/// this succeeds. Caller-owned transaction APIs must still use
-/// [`ensure_read_committed_tx`] because they did not establish the isolation.
 pub(crate) async fn begin_owned_read_committed_tx<'a>(
     pool: &'a DbPool,
     operation: &'static str,
@@ -81,7 +68,6 @@ pub(crate) async fn begin_owned_read_committed_tx<'a>(
     Ok(OwnedReadCommittedTx { tx })
 }
 
-/// Commits a successful internally owned operation or rolls back its error.
 pub(crate) async fn finish_owned_transaction<T>(
     tx: OwnedReadCommittedTx<'_>,
     operation: &'static str,

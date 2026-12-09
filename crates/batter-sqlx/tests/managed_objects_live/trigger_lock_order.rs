@@ -1,11 +1,3 @@
-//! The order and membership of apply's table locks. Every lock a trigger
-//! statement needs is taken before the first of them runs, partitioned tables
-//! before their partitions. Apply waits for one relation at a time while
-//! holding none of the others, and reads the set again once it holds it. A
-//! concurrent reader turning writer, a write routed through a partitioned
-//! table, or a partition attached meanwhile therefore cannot make it deadlock
-//! with an apply that drops triggers.
-
 use crate::verification::LockStatus;
 
 use super::constraint_triggers::{DEFERRED, IMMEDIATE, check_function, check_log, check_trigger};
@@ -22,7 +14,6 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use std::time::Duration;
 use tokio::time::timeout;
 
-/// A partitioned table with two partitions.
 pub(super) fn partitions(schema: &str) -> String {
     format!(
         "CREATE TABLE {schema}.parted (id bigint NOT NULL, region text NOT NULL)
@@ -32,8 +23,6 @@ pub(super) fn partitions(schema: &str) -> String {
     )
 }
 
-/// The tables of `schema` other than `ledger` on which `backend` holds a
-/// granted lock, as `table:mode`.
 async fn held_table_locks(
     observer: &PgPool,
     backend: i32,
@@ -58,8 +47,6 @@ async fn held_table_locks(
     .await??)
 }
 
-/// A transaction that reads `parted_east` before apply starts and writes
-/// through `parted` once apply waits for `parted_east`.
 fn partition_reader(schema: &str) -> (String, String) {
     (
         format!("SELECT count(*) FROM {schema}.parted_east"),
@@ -67,8 +54,6 @@ fn partition_reader(schema: &str) -> (String, String) {
     )
 }
 
-/// Run `write` in `transaction` within ten seconds, reporting the SQLSTATE of
-/// a failure, such as a deadlock (`40P01`).
 pub(super) async fn concurrent_write(transaction: &mut PgConnection, write: String) -> Result {
     let written = timeout(
         Duration::from_secs(10),
@@ -88,8 +73,6 @@ pub(super) async fn concurrent_write(transaction: &mut PgConnection, write: Stri
     Ok(())
 }
 
-/// Fail unless apply held no table of the schema but its ledger while it
-/// waited.
 fn require_waited_holding_nothing(table: &str, held: &[String]) -> Result {
     if held.is_empty() {
         return Ok(());
@@ -97,13 +80,6 @@ fn require_waited_holding_nothing(table: &str, held: &[String]) -> Result {
     Err(std::io::Error::other(format!("apply waited for {table} while holding {held:?}")).into())
 }
 
-/// Apply `change` while another transaction, which ran `before` before apply
-/// started, runs `write` once apply waits for a lock on `table`, in `mode` or
-/// any mode, then commits. PostgreSQL lets that write ahead of the queued
-/// request unless apply already holds a lock it conflicts with, so both
-/// transactions must commit, and apply must report `expected` created or
-/// replaced and retired counts. While it waits, apply must hold no lock on a
-/// table of the schema other than its ledger.
 async fn lock_order_race(
     fixture: &mut Fixture,
     install: &ManagedObjectManifest,
@@ -157,8 +133,6 @@ async fn lock_order_race(
     )
 }
 
-/// A plain trigger and a constraint trigger, both changed, on one table, or
-/// on a partitioned table and one of its partitions.
 fn lock_order_objects(
     fixture: &Fixture,
     plain: (&str, &str),
@@ -197,8 +171,6 @@ fn lock_order_objects(
         .manifest)
 }
 
-/// The plain trigger sorts first, so a drop taken in identity order would
-/// follow its `SHARE ROW EXCLUSIVE` lock on the same table.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_drops_precede_replacements_on_one_table() -> Result {
@@ -224,9 +196,6 @@ async fn managed_trigger_drops_precede_replacements_on_one_table() -> Result {
     .await
 }
 
-/// The plain trigger on a partitioned table sorts first and locks its
-/// partitions too, so a drop taken in identity order on one of them would
-/// follow that `SHARE ROW EXCLUSIVE` lock.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_drops_precede_replacements_across_a_partition() -> Result {
@@ -250,9 +219,6 @@ async fn managed_trigger_drops_precede_replacements_across_a_partition() -> Resu
     .await
 }
 
-/// A constraint trigger on `parted` and, unless retired, one on its partition
-/// `parted_east` whose name sorts first, so drops in identity order would
-/// lock the partition before its partitioned table.
 fn partition_order_objects(
     fixture: &Fixture,
     child: Option<&str>,
@@ -287,8 +253,6 @@ fn partition_order_objects(
         .manifest)
 }
 
-/// Writes routed through `parted`: one to the other partition before apply
-/// starts, one to `parted_east` once apply waits for `parted`.
 fn routed_writes(schema: &str) -> (String, String) {
     (
         format!("INSERT INTO {schema}.parted (id, region) VALUES (1, 'west')"),
@@ -296,7 +260,6 @@ fn routed_writes(schema: &str) -> (String, String) {
     )
 }
 
-/// Both constraint triggers change, so both must be dropped and re-created.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_drops_lock_partitioned_tables_before_their_partitions() -> Result {
@@ -319,8 +282,6 @@ async fn managed_trigger_drops_lock_partitioned_tables_before_their_partitions()
     .await
 }
 
-/// The partition's constraint trigger is retired, which runs before the
-/// partitioned table's changed constraint trigger is dropped.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_retirements_lock_partitioned_tables_before_their_partitions() -> Result {
@@ -343,7 +304,6 @@ async fn managed_trigger_retirements_lock_partitioned_tables_before_their_partit
     .await
 }
 
-/// The constraint trigger on `parted`, declared with `deferral` or retired.
 pub(super) fn parted_check_objects(
     fixture: &Fixture,
     deferral: Option<&str>,
@@ -369,9 +329,6 @@ pub(super) fn parted_check_objects(
         .manifest)
 }
 
-/// Dropping the changed constraint trigger on `parted` locks every partition
-/// as well. Apply waits for `parted_east` alone, so the reader's write through
-/// `parted` does not queue behind a lock apply already took on `parted`.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_drops_wait_for_one_partition_at_a_time() -> Result {
@@ -394,8 +351,6 @@ async fn managed_trigger_drops_wait_for_one_partition_at_a_time() -> Result {
     .await
 }
 
-/// Retiring the constraint trigger on `parted` drops its partition clones,
-/// so it locks every partition as well, one at a time.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_retirements_wait_for_one_partition_at_a_time() -> Result {
@@ -418,12 +373,6 @@ async fn managed_trigger_retirements_wait_for_one_partition_at_a_time() -> Resul
     .await
 }
 
-/// Another session attaches `parted_north` to `parted` while apply waits for
-/// `parted_east`, so the partition tree apply read no longer lists every
-/// partition its `DROP TRIGGER` locks. A transaction holding `parted_north`
-/// then writes through `parted`. Apply reads the set again once it holds it,
-/// takes the new partition with the rest, and waits for it alone, so both
-/// must commit.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_lock_set_follows_a_partition_attached_during_its_wait() -> Result {
@@ -520,12 +469,6 @@ async fn managed_trigger_lock_set_follows_a_partition_attached_during_its_wait()
     .await
 }
 
-/// A plain trigger on `parted` changes and a constraint trigger on its
-/// partition `parted_east` must be dropped, while a write routed through
-/// `parted` holds it before apply starts and reaches `parted_east` once apply
-/// waits for `parted`. With `managed_trigger_drops_precede_replacements_across_a_partition`,
-/// whose transaction holds the partition first, no fixed lock order serves
-/// both, so apply never waits while holding part of its locks.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_mixed_partition_trigger_changes_let_a_routed_writer_finish() -> Result {
@@ -549,9 +492,6 @@ async fn managed_mixed_partition_trigger_changes_let_a_routed_writer_finish() ->
     .await
 }
 
-/// Waiting for a refused table is an ordinary lock wait: a session
-/// `lock_timeout` bounds it, and the apply then fails before `COMMIT` without
-/// changing anything.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_lock_wait_honours_the_session_lock_timeout() -> Result {

@@ -13,7 +13,7 @@ use batter_runledger::{
     test_support::{HandlerExit, HandlerInvocation},
 };
 use runledger_core::{
-    jobs::{JobCompletion, JobFailure, JobType},
+    jobs::{JobCallbackInterruption, JobCompletion, JobFailure, JobType},
     prelude::async_trait,
 };
 use serde_json::{Value, json};
@@ -154,6 +154,15 @@ async fn borrowed_services_finalize_success_error_panic_and_work_timeout() {
             .await;
         assert!(finalized.load(Ordering::SeqCst));
         assert!(run.exit_hook_panics.is_empty());
+        // Only an interrupted phase is reported; a returned error is not.
+        assert_eq!(
+            run.contained_interruptions,
+            match mode {
+                Mode::WorkPanic => vec![JobCallbackInterruption::Panicked],
+                Mode::WorkTimeout => vec![JobCallbackInterruption::TimedOut],
+                _ => vec![],
+            }
+        );
         if matches!(mode, Mode::Success) {
             assert!(matches!(run.exit, HandlerExit::Returned(Ok(_))));
             assert_eq!(run.persisted.checkpoint, Some(json!(8)));
@@ -284,6 +293,10 @@ async fn impossible_reserve_refuses_both_callbacks() {
         *failure.lock().unwrap(),
         Some(PhasedJobFailure::Rejected(_))
     ));
+    assert!(
+        run.contained_interruptions.is_empty(),
+        "no callback started"
+    );
     assert!(!finalized.load(Ordering::SeqCst));
     assert!(work_context.lock().unwrap().is_none());
 }

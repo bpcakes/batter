@@ -1,11 +1,8 @@
-//! A concurrent DROP, or the name swap of a concurrent reindex, may commit
-//! after the verifier takes its catalog snapshot.
-
 use std::{sync::Arc, time::Duration};
 
 use runledger_postgres::{
-    OnlineIndexProblem, PgSessionProfile, RunledgerDatabase, SchemaCompatibilityError,
-    ensure_schema_compatible_after_idempotency_cutover,
+    OnlineIndexProblem, PgSessionProfile, PgSessionTimeouts, RunledgerDatabase,
+    SchemaCompatibilityError, ensure_schema_compatible_after_idempotency_cutover,
 };
 use sqlx::migrate::Migrate;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
@@ -40,18 +37,22 @@ impl Fixture {
         Self::gated(harness, invalid_oid, false).await
     }
 
-    /// Pauses the restricted public verifier inside a snapshot that still
-    /// contains the index with `snapshot_oid` and validity `valid`.
     async fn gated(harness: Harness, snapshot_oid: i64, valid: bool) -> Self {
         let role = format!("snapshot_reader_{}", sqlx::types::Uuid::new_v4().simple());
         install_gates(&harness.pool, &role, snapshot_oid, valid).await;
         let options = harness.pool.connect_options();
+        let timeouts = PgSessionTimeouts::new(
+            Duration::from_secs(20),
+            Duration::from_secs(20),
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .expect("restricted verifier timeouts");
         let profile = PgSessionProfile::new(
             options.get_username(),
             &role,
             vec!["public".into()],
-            Duration::from_secs(20),
-            Duration::from_secs(20),
+            timeouts,
         )
         .expect("restricted verifier profile");
         let verifier =
@@ -180,9 +181,6 @@ async fn interrupted_index(pool: &PgPool) -> i64 {
 }
 
 async fn install_gates(pool: &PgPool, role: &str, snapshot_oid: i64, valid: bool) {
-    // sql_drop runs after concurrent DROP's waiter phases but before commit.
-    // The RLS policy pauses the actual public verifier's history query after
-    // its own table locks and snapshot setup; it does not replace that query.
     sqlx::raw_sql(AssertSqlSafe(format!(
         "CREATE ROLE {role};
          GRANT USAGE ON SCHEMA public TO {role};
@@ -247,9 +245,6 @@ fn start_drop(pool: PgPool, cooperating: bool) -> JoinHandle<Result<(), SchemaCo
             .execute(&mut *conn)
             .await?;
         if cooperating {
-            // A concurrent manual drop may follow the migration-lock protocol.
-            // Protected repair now removes INVALID indexes transactionally,
-            // so its table lock prevents this older-snapshot interleaving.
             (*conn).lock().await?;
         }
         sqlx::raw_sql("DROP INDEX CONCURRENTLY idx_job_queue_scope_created_id")
@@ -293,7 +288,6 @@ async fn assert_drop_commit_classification(cooperating: bool) {
         .expect("drop or repair succeeds");
     fixture.remove_gates().await;
     assert_eq!(sqlx_history(&fixture.harness.pool).await, history);
-    // A settled manual DROP is repaired by the next cooperating startup.
     migrate_profiled(&fixture.harness.pool)
         .await
         .expect("settled schema");
@@ -359,7 +353,6 @@ async fn verifier_defers_a_reindex_swap_that_commits_inside_its_snapshot() {
     let mut fixture = Fixture::gated(harness, original, true).await;
     let pool = fixture.harness.pool.clone();
     let history = sqlx_history(&pool).await;
-    // An older snapshot stops a real reindex before its name swap.
     let mut older = pool.begin().await.expect("older snapshot");
     sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *older)
@@ -376,8 +369,6 @@ async fn verifier_defers_a_reindex_swap_that_commits_inside_its_snapshot() {
             .await
     });
     reindex_phase(&pool, "waiting for old snapshots").await;
-    // The reindex already listed the snapshots it waits for, so the verifier's
-    // later snapshot does not hold back the swap.
     let database = Arc::clone(&fixture.verifier);
     let verifier =
         tokio::spawn(
@@ -385,7 +376,6 @@ async fn verifier_defers_a_reindex_swap_that_commits_inside_its_snapshot() {
         );
     waiting_at_gate(&pool, VERIFIER_GATE).await;
     older.rollback().await.expect("release older snapshot");
-    // The verifier's table lock keeps the swapped-out original until it ends.
     reindex_phase(&pool, "waiting for readers before marking dead").await;
     assert_ne!(named_oid(&pool).await, original);
     let renamed: String =

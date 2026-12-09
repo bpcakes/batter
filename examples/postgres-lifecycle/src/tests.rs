@@ -317,7 +317,6 @@ async fn cleanup_failure_survives_successful_tasks_and_exits_failure() {
 #[test]
 fn unavailable_diagnostic_sink_does_not_change_failure_status() {
     let result = Err(std::io::Error::other("credential-marker").into());
-    // A zero-length slice is a writer that cannot accept the diagnostic.
     assert_eq!(report_exit(result, &mut &mut [][..]), ExitCode::FAILURE);
 }
 

@@ -1,5 +1,3 @@
-//! Test-only workaround for tracing-core 0.1.36's single-dispatch interest cache.
-//! See tokio-rs/tracing#2874. Never install a global default subscriber here.
 use std::sync::OnceLock;
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
 

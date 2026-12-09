@@ -2,10 +2,10 @@ mod support;
 
 use std::time::Duration;
 
-use runledger_core::jobs::JobFailureKind;
 use runledger_postgres::jobs::{
-    JobContinuationUpdate, JobFailureUpdate, claim_prestart_jobs, complete_job_continuation,
-    complete_job_failure, complete_job_success, release_unstarted_job_claim,
+    JobContinuationUpdate, JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind,
+    JobLeaseIdentity, claim_prestart_jobs, complete_job_continuation,
+    complete_job_failure_with_outcome_for_lease, complete_job_success, release_unstarted_job_claim,
 };
 use runledger_postgres::{Error, QueryErrorCategory, QueryErrorKind};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -97,7 +97,7 @@ async fn unstarted_claim_release_row_lock_wait_preserves_stricter_database_timeo
         Duration::from_secs(2),
         release_unstarted_job_claim(
             &release_pool,
-            runledger_postgres::jobs::JobLeaseIdentity::new(
+            JobLeaseIdentity::new(
                 claimed.id,
                 claimed.run_number,
                 claimed.attempt,
@@ -243,20 +243,23 @@ async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
 
     let failure_worker_id = failure.worker_id.as_deref().expect("failure worker id");
     let failure_blocker = lock_job_row(&pool, failure.id).await;
-    let failure_update = JobFailureUpdate::new(
-        JobFailureKind::Retryable,
-        "job.test.completion_timeout",
-        "completion timeout regression",
-        Some(1_000),
-    );
+    let failure_update = JobFailureUpdate {
+        kind: JobFailureUpdateKind::Retryable(
+            JobFailureRetry::new(1_000, None).expect("valid policy delay"),
+        ),
+        code: "job.test.completion_timeout",
+        message: "completion timeout regression",
+    };
     let failure_error = timeout(
         Duration::from_secs(2),
-        complete_job_failure(
+        complete_job_failure_with_outcome_for_lease(
             &completion_pool,
-            failure.id,
-            failure.run_number,
-            failure.attempt,
-            failure_worker_id,
+            JobLeaseIdentity::new(
+                failure.id,
+                failure.run_number,
+                failure.attempt,
+                failure_worker_id,
+            ),
             &failure_update,
         ),
     )
@@ -383,18 +386,21 @@ async fn completion_restores_caller_timeouts_after_job_row_acquisition() {
     .await
     .expect("complete job after scoped row-lock timeout");
 
-    let failure_update = JobFailureUpdate::new(
-        JobFailureKind::Retryable,
-        "job.test.completion_timeout_scope",
-        "completion timeout scope regression",
-        Some(1_000),
-    );
-    complete_job_failure(
+    let failure_update = JobFailureUpdate {
+        kind: JobFailureUpdateKind::Retryable(
+            JobFailureRetry::new(1_000, None).expect("valid policy delay"),
+        ),
+        code: "job.test.completion_timeout_scope",
+        message: "completion timeout scope regression",
+    };
+    complete_job_failure_with_outcome_for_lease(
         &completion_pool,
-        failure.id,
-        failure.run_number,
-        failure.attempt,
-        failure.worker_id.as_deref().expect("failure worker id"),
+        JobLeaseIdentity::new(
+            failure.id,
+            failure.run_number,
+            failure.attempt,
+            failure.worker_id.as_deref().expect("failure worker id"),
+        ),
         &failure_update,
     )
     .await

@@ -1,7 +1,3 @@
-//! The application's request client inherits the adapter client's entry
-//! check, for Axum's routing records and for the adapter's own private
-//! records alike: it only adds the synthetic peer before delegating.
-
 use super::*;
 use axum::{
     extract::{
@@ -47,7 +43,6 @@ async fn the_request_client_refuses_a_map_from_an_earlier_dispatch() {
     assert!(served.extensions().get::<InProcessRefusal>().is_none());
     let earlier = captured.lock().unwrap().take().unwrap();
 
-    // The whole map of that dispatch, on an otherwise identical request.
     let mut reused = fresh();
     *reused.extensions_mut() = earlier;
     let refused = client.request(reused, peer).await;
@@ -55,9 +50,6 @@ async fn the_request_client_refuses_a_map_from_an_earlier_dispatch() {
     assert!(refused.extensions().get::<InProcessRefusal>().is_some());
     assert!(refused.headers().get("x-request-id").is_none());
 
-    // That map also holds the adapter's own records. A map from a bare Axum
-    // router holds only Axum's routing records, so only the routing check
-    // can refuse it.
     let native = Arc::new(Mutex::new(None));
     let slot = native.clone();
     let bare = axum::Router::new().route(
@@ -82,9 +74,6 @@ async fn the_request_client_refuses_a_map_from_an_earlier_dispatch() {
     );
 }
 
-/// A map holding only the adapter's own records: captured behind the
-/// operational wrapper around a service that is not a `Router`, so no Axum
-/// routing record is in it and only the private-record check can refuse it.
 async fn batter_records_alone() -> Extensions {
     let captured = Arc::new(Mutex::new(None));
     let slot = captured.clone();

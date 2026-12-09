@@ -3,7 +3,7 @@ use super::{
     profile_hook_events::HookEvents,
     support::{Result, bounded, combine, require},
 };
-use batter_sqlx::{PgProfiledPool, PgSessionProfile};
+use batter_sqlx::{PgProfiledPool, PgSessionProfile, PgSessionTimeouts};
 use sqlx::{
     Connection, PgConnection,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -41,7 +41,11 @@ async fn idle_revocation(revocation: Revocation) -> Result {
     let login = format!("profile_login_{}", fixture.key);
     let role = format!("profile_role_{}", fixture.key);
     let schema = format!("profile_schema_{}", fixture.key);
-    let options: PgConnectOptions = std::env::var("BATTER_SQLX_ADMIN_URL")?.parse()?;
+    let options: PgConnectOptions = super::support::live_url(
+        "BATTER_SQLX_ADMIN_URL",
+        "live checks require BATTER_SQLX_ADMIN_URL",
+    )?
+    .parse()?;
     let mut admin = bounded(PgConnection::connect_with(&options)).await??;
     // Only the parameter case owns this cluster-wide ACL entry. The other
     // concurrent cases must not update the same pg_parameter_acl row.
@@ -54,7 +58,6 @@ async fn idle_revocation(revocation: Revocation) -> Result {
     } else {
         String::new()
     };
-    // The names are fixture-generated identifiers; this password is test-only.
     let setup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {login} LOGIN PASSWORD 'profile-regression-password'; \
          CREATE ROLE {role}; CREATE SCHEMA {schema}; \
@@ -63,14 +66,11 @@ async fn idle_revocation(revocation: Revocation) -> Result {
     )))
     .execute(&mut admin)
     .await;
-    let mut profile = PgSessionProfile::with_timeouts(
+    let mut profile = PgSessionProfile::new(
         &login,
         &role,
         vec![schema.clone()],
-        Duration::ZERO,
-        Duration::ZERO,
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )?
     .with_setting("app.tenant", "restricted")?;
     if parameter {
@@ -148,13 +148,10 @@ async fn check_revocation(
         rejected,
         "ordinary acquisition handed out a revoked idle session",
     )?;
-    // Replacement-connection diagnostics are a separate phase from the idle hook.
     events.assert_hook_redacted(
         "error from `before_acquire`",
         &[login, role, "auto_explain.log_analyze"],
     )?;
-    // The hook error discards the old client; replacement also fails setup
-    // until authority is restored. Witness backend exit independently.
     bounded(async {
         loop {
             let exists: bool =
@@ -198,8 +195,6 @@ async fn admitted_idle_backend(
     revocation: Revocation,
 ) -> Result<i32> {
     let mut original = None;
-    // Exercise both fresh setup and ordinary idle reuse under a restricted
-    // role, including a USERSET placeholder without an explicit parameter grant.
     for _ in 0..2 {
         let mut connection = bounded(database.pool().acquire()).await??;
         let (pid, actual_login, actual_role, superuser): (i32, String, String, bool) =
@@ -237,8 +232,6 @@ async fn admitted_idle_backend(
             "idle control must reuse the same backend",
         )?;
         drop(connection);
-        // Revoke only after normalization and idle publication, never while the
-        // after_release hook is still restoring this session's authority.
         bounded(async {
             while database.pool().num_idle() != 1 {
                 tokio::task::yield_now().await;

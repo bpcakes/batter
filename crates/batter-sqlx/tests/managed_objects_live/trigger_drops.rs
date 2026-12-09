@@ -1,8 +1,3 @@
-//! Trigger drops decided from the trigger read under its table's lock: a
-//! retirement or a drop before create never acts on a catalog read that another
-//! session's committed replacement, an earlier retirement's cascade or a
-//! relation replaced under the same name has made stale.
-
 use crate::verification::LockStatus;
 
 use super::constraint_triggers::{
@@ -22,8 +17,6 @@ use sqlx::{AssertSqlSafe, PgPool};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
-/// A failed apply as a test error naming only its redacted variant and
-/// SQLSTATE.
 pub(super) fn with_sqlstate(error: ManagedApplyError) -> BoxError {
     std::io::Error::other(format!(
         "apply failed: {error:?} with SQLSTATE {:?}",
@@ -32,7 +25,6 @@ pub(super) fn with_sqlstate(error: ManagedApplyError) -> BoxError {
     .into()
 }
 
-/// One applying session, one session that races it and one observer.
 pub(super) struct RacePools {
     pub(super) applying: PgPool,
     pub(super) blocker: PgPool,
@@ -49,8 +41,6 @@ impl RacePools {
     }
 }
 
-/// Wait until `backend` waits for any lock on `schema.relation`, as the
-/// catalog visible to `observer` names it.
 pub(super) async fn wait_for_any_lock_wait(
     observer: &PgPool,
     backend: i32,
@@ -85,10 +75,6 @@ pub(super) async fn wait_for_any_lock_wait(
     }
 }
 
-/// Apply `manifest` while the racing session's transaction, which ran
-/// `gate_sql` before apply started, commits only once apply waits for a lock
-/// on `relation`: its `ACCESS EXCLUSIVE` request when `exclusive`, otherwise
-/// any request.
 async fn race(
     fixture: &Fixture,
     pools: &RacePools,
@@ -124,10 +110,6 @@ async fn race(
     Ok(outcome)
 }
 
-/// Apply `manifest` while another session's transaction, which took
-/// `ACCESS EXCLUSIVE` on `records` and ran `replacement` before apply started,
-/// commits only once apply has read the catalog and waits for its own
-/// `ACCESS EXCLUSIVE` request on the table.
 async fn apply_racing(
     fixture: &Fixture,
     pools: &RacePools,
@@ -148,9 +130,6 @@ async fn apply_racing(
     .map_err(with_sqlstate)
 }
 
-/// SQL for the racing session: drop `records_check`, then re-create it as a
-/// constraint trigger (`Some(true)`) or a plain trigger (`Some(false)`), each
-/// with a definition no manifest declares, or leave it removed (`None`).
 fn replacement(schema: &str, constraint: Option<bool>) -> String {
     let create = match constraint {
         Some(true) => format!(
@@ -166,9 +145,6 @@ fn replacement(schema: &str, constraint: Option<bool>) -> String {
     format!("DROP TRIGGER records_check ON {schema}.records; {create}")
 }
 
-/// Install `records_check` as a constraint or plain trigger, then retire that
-/// kind while the racing session replaces it with the other kind. The
-/// retirement must leave the replacement in place.
 async fn retirement_race(
     fixture: &mut Fixture,
     constraint: TriggerKind,
@@ -222,8 +198,6 @@ async fn retirement_race(
         holder(&pools.observer, &schema).await?.1 != constraint,
         "the other kind's replacement did not survive the retirement",
     )?;
-    // Verification is kind-exact too: the other kind holding a retired
-    // identity is not the retired object.
     let reader = fixture.pool(Role::Reader).await?;
     require!(
         verifies(fixture, &reader, &retire.manifest).await?,
@@ -237,9 +211,6 @@ async fn managed_constraint_trigger_retirement_spares_a_concurrent_plain_replace
     Fixture::run(async |fixture| retirement_race(fixture, TriggerKind::Constraint, &[]).await).await
 }
 
-/// The applying login defaults to REPEATABLE READ, so the case also fails if
-/// apply stops pinning READ COMMITTED: the read under the lock would then see
-/// the transaction's first snapshot.
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_trigger_retirement_spares_a_concurrent_constraint_replacement() -> Result {
@@ -268,8 +239,6 @@ async fn managed_triggers_converge_over_any_concurrent_holder() -> Result {
             )
         };
         let install = declare(check_trigger(&schema, DEFERRED)?)?;
-        // Both declarations must drop the installed constraint trigger; the
-        // racing session replaces it with either kind or removes it first.
         let constraint = declare(check_trigger(&schema, IMMEDIATE)?)?;
         let plain = declare(plain_check_trigger(&schema)?)?;
         let pools = RacePools::new(fixture, &[]).await?;
@@ -316,8 +285,6 @@ async fn managed_triggers_converge_over_any_concurrent_holder() -> Result {
     .await
 }
 
-/// Every table holding a `parted_check` trigger, and whether that trigger is a
-/// partition clone of a parent's trigger.
 async fn parted_holders(pool: &PgPool, schema: &str) -> Result<Vec<(String, bool)>> {
     Ok(sqlx::query_as(
         "SELECT c.relname::text, t.tgparentid <> 0
@@ -337,7 +304,6 @@ async fn managed_constraint_trigger_replaces_a_retired_parent_clone_in_one_apply
     Fixture::run(async |fixture| {
         let schema = fixture.schema().to_owned();
         fixture.add_migration(check_log(&schema));
-        // PostgreSQL clones a partitioned parent's trigger onto each partition.
         fixture.add_migration(format!(
             "CREATE TABLE {schema}.parted (id bigint NOT NULL, region text NOT NULL)
                  PARTITION BY LIST (region);
@@ -358,8 +324,6 @@ async fn managed_constraint_trigger_replaces_a_retired_parent_clone_in_one_apply
                 ],
             "the migration did not clone the parent trigger onto the partition",
         )?;
-        // Retiring the parent's trigger also drops its clone, so the declared
-        // partition trigger has nothing left to drop when it is created.
         let objects = fixture.objects_with(
             PublicExecute::Revoke,
             [
@@ -413,8 +377,6 @@ async fn managed_constraint_trigger_replaces_a_retired_parent_clone_in_one_apply
     .await
 }
 
-/// Whether `records_check` on `schema.relation` is a constraint trigger, or
-/// `None` when the relation holds no trigger of that name.
 async fn relation_holder(pool: &PgPool, schema: &str, relation: &str) -> Result<Option<bool>> {
     Ok(sqlx::query_scalar(
         "SELECT t.tgconstraint <> 0 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
@@ -427,11 +389,6 @@ async fn relation_holder(pool: &PgPool, schema: &str, relation: &str) -> Result<
     .await?)
 }
 
-/// Retire the managed plain trigger `records_check` on `relation`, a view or
-/// foreign table that cannot hold a constraint trigger, while the racing
-/// session drops the relation and creates an ordinary table of the same name
-/// whose constraint trigger holds the name. It commits once the drop waits
-/// for the old relation's lock; apply must then refuse the drop it reached.
 async fn replaced_relation_race(
     fixture: &mut Fixture,
     relation: &str,
@@ -496,7 +453,6 @@ async fn replaced_relation_race(
         relation_holder(&pools.observer, &schema, relation).await? == Some(true),
         "the replacement's constraint trigger did not survive",
     )?;
-    // The retirement is kind-exact: the replacement is not the retired object.
     let again = fixture
         .apply(&pools.applying, &retire.manifest)
         .await
@@ -558,7 +514,6 @@ async fn managed_trigger_retirement_refuses_a_foreign_table_replaced_during_its_
                 "DROP SERVER {server} CASCADE; DROP FOREIGN DATA WRAPPER {wrapper} CASCADE"
             ))
             .await;
-        // Report the race's own failure first; cleanup still ran.
         raced.and(cleanup)
     })
     .await

@@ -225,7 +225,6 @@ fn scanner_distinguishes_parameters_identifiers_and_dollar_quotes() {
             Token::Word("c"),
         ]
     );
-    // A different tag inside a dollar quote is content, not a terminator.
     assert_eq!(scan("$a$ $b$ ; $a$").unwrap(), [Token::Literal]);
     assert_eq!(scan("$a$ $b$ ;"), Err(ManagedObjectError::SourceStatement));
 }
@@ -487,7 +486,6 @@ fn constraint_trigger_sources_use_their_own_header_and_trigger_rules() {
         "-- leading comment; with a semicolon\n\
          CREATE CONSTRAINT TRIGGER \"records_touch\" AFTER INSERT ON \"app\".\"records\"
          DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE PROCEDURE app.audit() /* end */",
-        // Timing restrictions are PostgreSQL's, as for plain triggers.
         "CREATE CONSTRAINT TRIGGER records_touch BEFORE TRUNCATE ON app.records
          FOR EACH ROW EXECUTE FUNCTION app.audit();",
     ] {
@@ -498,8 +496,6 @@ fn constraint_trigger_sources_use_their_own_header_and_trigger_rules() {
             "\"records_touch\" ON \"app\".\"records\""
         );
     }
-    // PostgreSQL refuses OR REPLACE for constraint triggers; so does the
-    // manifest. A plain trigger header is not a constraint trigger either.
     for source in [
         "CREATE OR REPLACE CONSTRAINT TRIGGER records_touch AFTER UPDATE ON app.records
          FOR EACH ROW EXECUTE FUNCTION app.audit();",
@@ -539,8 +535,6 @@ fn constraint_trigger_sources_use_their_own_header_and_trigger_rules() {
             "{source}"
         );
     }
-    // Trigger statements have no BEGIN ATOMIC body: a later statement is
-    // another statement.
     for source in [
         "CREATE CONSTRAINT TRIGGER records_touch AFTER UPDATE ON app.records
          FOR EACH ROW EXECUTE FUNCTION app.audit(); BEGIN; END;",
@@ -630,7 +624,6 @@ fn kind_names_are_stable_and_the_digest_covers_them() {
         .map(ManagedObjectKind::as_str),
         ["function", "procedure", "trigger", "constraint_trigger"]
     );
-    // One identity retired as either trigger kind: only the kind string differs.
     let retired = |retirement| manifest(PublicExecute::Revoke, Vec::new(), vec![retirement]);
     let plain = retired(Retirement::trigger(table(), trigger_name()));
     let constraint = retired(Retirement::constraint_trigger(table(), trigger_name()));

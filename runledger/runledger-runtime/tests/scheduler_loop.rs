@@ -1,4 +1,3 @@
-//! Scheduler cadence: full batches drain at once, failures and idle passes wait.
 use std::future::Future;
 use std::time::Duration;
 
@@ -26,10 +25,8 @@ mod pass_gate;
 mod hint_lock;
 
 const JOB_TYPE: &str = "jobs.test.scheduler.cadence";
-/// Fires once a year, so a materialized schedule is not due again during a test.
 const YEARLY_CRON: &str = "0 0 0 1 1 * *";
 const LONG_POLL: Duration = Duration::from_secs(3_600);
-/// Longer than two idle-wait floors, shorter than any deferral or poll interval.
 const QUIET_WINDOW: Duration = Duration::from_millis(1_500);
 
 fn config(claim_batch_size: i64) -> JobsConfig {
@@ -60,8 +57,6 @@ async fn insert_due_schedules(pool: &PgPool, prefix: &str, count: i64, cron_expr
     .expect("insert due schedules");
 }
 
-/// Counts updates of `job_schedules` rows, including rolled-back ones, because
-/// sequence increments are not transactional. `poisoned` makes each update fail.
 async fn count_schedule_updates(pool: &PgPool, poisoned: bool) {
     sqlx::query("CREATE SEQUENCE test_schedule_updates")
         .execute(pool)
@@ -189,9 +184,6 @@ async fn scheduler_loop_wakes_for_a_fire_after_a_partial_pass() {
     .execute(&pool)
     .await
     .expect("distant target");
-    // The first SELECT has already fixed its claim set before this trigger can
-    // move the target. Slow runtime startup therefore cannot turn this into a
-    // test that succeeds by materializing both schedules in the initial pass.
     sqlx::raw_sql(
         "CREATE TABLE test_wake_expected (fire_at timestamptz NOT NULL);
          CREATE FUNCTION test_move_target_after_claim() RETURNS trigger LANGUAGE plpgsql AS $body$
@@ -210,8 +202,6 @@ async fn scheduler_loop_wakes_for_a_fire_after_a_partial_pass() {
     .await
     .expect("install one-shot fixture trigger");
 
-    // One initial due schedule is a partial batch, so immediate full-batch
-    // repoll cannot substitute for the earliest-fire wait under test.
     let (shutdown_tx, task) = start(&pool, 8);
     let observed = timeout(Duration::from_secs(12), async {
         while scheduled_jobs(&pool).await < 2 {
@@ -280,8 +270,6 @@ async fn scheduler_loop_waits_the_poll_interval_after_a_failed_pass() {
     let (pool, database) = setup_ephemeral_pool("runtime_scheduler_failed_pass", 4).await;
     register_job_definition(&pool, JobType::new(JOB_TYPE)).await;
     insert_due_schedules(&pool, "poisoned-", BATCH, YEARLY_CRON).await;
-    // Marking the fire fails, then deferring fails, so the pass rolls back and
-    // leaves every claimed schedule due.
     count_schedule_updates(&pool, true).await;
 
     let (shutdown_tx, task) = start(&pool, BATCH);

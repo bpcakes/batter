@@ -93,8 +93,6 @@ async fn snapshot_timeout_drift_rejects_success_and_preserves_recovered_errors()
                 PgSnapshotError::Transaction(PgTransactionError::Query(_))
             ));
             replacement(&fixture.pool, previous.unwrap()).await?;
-            // Rollback to the private guard also rolls back GUC changes. A
-            // recovered inspection error must retain its original classification.
             let error =
                 PgReadOnlySnapshot::inspect_profiled(&fixture.pool, &profile, async |sql| {
                     sqlx::query("SELECT set_config($1, '0', false)")

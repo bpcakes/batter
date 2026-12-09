@@ -1,4 +1,3 @@
-//! Shared capture assertions; offline controls stay in the `profile` test target.
 macro_rules! require {
     ($condition:expr, $message:expr $(,)?) => {{
         let condition: bool = $condition;

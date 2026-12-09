@@ -1,7 +1,3 @@
-//! Every record of the one private-record list has a fixture holding it and
-//! no other listed record. The in-process client refuses each alone, and the
-//! renderer filter removes each while keeping public values.
-
 use super::{
     CorrelationId, OperationalScope, carries_private_record, private_record_names,
     private_records_present, renderer_parts,
@@ -20,7 +16,10 @@ use axum::{
     extract::Request,
     http::{Extensions, HeaderValue, StatusCode},
 };
-use batter_core::{lifecycle::ShutdownHandle, operation::RootDeadline};
+use batter_core::{
+    lifecycle::{ShutdownHandle, low_level::admit_root_with_continuation},
+    operation::RootDeadline,
+};
 use std::{
     sync::{
         Arc,
@@ -37,25 +36,40 @@ fn scope() -> OperationalScope {
     ))))
 }
 
-/// An admission record with nothing around it. Admission records one only
-/// beside the operational wrapper's marker, which is removed again here.
-fn admission_alone() -> Extensions {
+fn policy() -> RequestPolicy {
     let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
     approval.approve();
-    let policy = RequestPolicy::new(
+    RequestPolicy::new(
         handle.operation_admission(),
         ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
-    );
-    let context = policy
-        .admission
-        .admit_root(RootDeadline::at(Instant::now() + policy.budget))
-        .unwrap()
-        .into_context();
+    )
+}
+
+fn responder() -> RequestInterruptionResponder {
+    let (parts, ()) = Request::new(()).into_parts();
+    RequestInterruptionResponder::from_policy(&policy(), &parts)
+}
+
+fn admission_alone() -> Extensions {
+    let policy = policy();
+    let (owner, continuation) = admit_root_with_continuation(
+        &policy.admission,
+        RootDeadline::at(Instant::now() + policy.budget),
+    )
+    .unwrap();
+    let context = owner.into_context();
     let (parts, ()) = Request::new(()).into_parts();
     let interruption = RequestInterruptionResponder::from_policy(&policy, &parts);
-    let mut extensions = Extensions::new();
-    extensions.insert(scope());
-    admitted::record(&mut extensions, context, interruption);
+    let mut request = Request::new(Body::empty());
+    request.extensions_mut().insert(scope());
+    let correlation = admitted::recorded_under(request.extensions()).unwrap();
+    admitted::record(
+        &mut request,
+        context,
+        interruption,
+        Some((correlation, continuation)),
+    );
+    let mut extensions = std::mem::take(request.extensions_mut());
     extensions.remove::<OperationalScope>();
     assert!(extensions.get::<admitted::Admission>().is_some());
     extensions
@@ -67,7 +81,6 @@ fn alone<T: Clone + Send + Sync + 'static>(record: T) -> (&'static str, Extensio
     (std::any::type_name::<T>(), extensions)
 }
 
-/// Each private record, alone in a map and named by its type.
 fn each_alone() -> Vec<(&'static str, Extensions)> {
     let mut credential = Extensions::new();
     record_credential_access(&mut credential, CredentialAccess::Accepted);
@@ -88,8 +101,6 @@ fn every_listed_private_record_has_a_fixture_holding_only_it() {
     let mut listed = private_record_names();
     let mut fixtures = Vec::new();
     for (name, extensions) in each_alone() {
-        // A fixture that also held another listed record would let that
-        // record's detection stand in for this one's.
         assert_eq!(private_records_present(&extensions), [name]);
         fixtures.push(name);
     }
@@ -130,7 +141,6 @@ async fn each_private_record_alone_is_detected_and_refused_before_the_router_run
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// An application extension the renderer filter must keep.
 #[derive(Clone, Debug, PartialEq)]
 struct Label(&'static str);
 
@@ -142,6 +152,9 @@ fn the_renderer_filter_removes_each_private_record_and_keeps_public_values() {
         *request.extensions_mut() = extensions;
         request.extensions_mut().insert(public.clone());
         request.extensions_mut().insert(Label("kept"));
+        // The responder is public, so the filter keeps it: a renderer inside
+        // a nested low-level admission still receives the outer one.
+        request.extensions_mut().insert(responder());
         let (parts, ()) = request.into_parts();
         let filtered = renderer_parts(parts);
         assert!(
@@ -154,5 +167,12 @@ fn the_renderer_filter_removes_each_private_record_and_keeps_public_values() {
             Some(public.as_str())
         );
         assert_eq!(filtered.extensions.get::<Label>(), Some(&Label("kept")));
+        assert!(
+            filtered
+                .extensions
+                .get::<RequestInterruptionResponder>()
+                .is_some(),
+            "{name}"
+        );
     }
 }

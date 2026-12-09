@@ -63,8 +63,6 @@ pub enum SchedulerError {
         schedule_id: uuid::Uuid,
         source: runledger_postgres::Error,
     },
-    /// A schedule row returned by the runtime claim query disappeared before the
-    /// scheduler could advance or defer its next fire cursor.
     #[error("claimed schedule `{schedule_id}` was missing while {operation}")]
     ClaimedScheduleMissing {
         schedule_id: uuid::Uuid,
@@ -147,22 +145,10 @@ pub enum RuntimeError {
         #[source]
         source: JobsConfigValidationError,
     },
-    /// The supervisor builder received both direct registry and catalog
-    /// registration sources. Choose either [`SupervisorBuilder::with_registry`]
-    /// or [`SupervisorBuilder::with_catalog`] for a single builder.
-    ///
-    /// [`SupervisorBuilder::with_catalog`]: crate::supervisor::SupervisorBuilder::with_catalog
-    /// [`SupervisorBuilder::with_registry`]: crate::supervisor::SupervisorBuilder::with_registry
     #[error(
         "supervisor builder received both a job registry and a job catalog; choose one registration source"
     )]
     MixedRegistrySources,
-    /// The supervisor builder requires a job registry when the worker or reaper
-    /// loop is enabled, but none was provided. Call
-    /// [`SupervisorBuilder::with_registry`] before [`SupervisorBuilder::build`].
-    ///
-    /// [`SupervisorBuilder::with_registry`]: crate::supervisor::SupervisorBuilder::with_registry
-    /// [`SupervisorBuilder::build`]: crate::supervisor::SupervisorBuilder::build
     #[error(
         "supervisor builder requires a job registry when worker or reaper loops are enabled \
          (worker_enabled={worker_enabled}, reaper_enabled={reaper_enabled})"
@@ -171,24 +157,13 @@ pub enum RuntimeError {
         worker_enabled: bool,
         reaper_enabled: bool,
     },
-    /// The supervisor builder must be called from within an active Tokio runtime
-    /// context. Ensure you are calling it inside a `#[tokio::main]`, `#[tokio::test]`,
-    /// or within a spawned task inside an existing runtime.
     #[error("supervisor builder requires an active Tokio runtime")]
     MissingTokioRuntime {
         #[source]
         source: tokio::runtime::TryCurrentError,
     },
-    /// The requested shutdown allowance is too large to represent as a deadline.
-    /// Use a smaller [`RuntimeShutdownBudget`]. Per-task and per-loop outcomes
-    /// are reported by [`RuntimeShutdownFailure`], not by this type.
-    ///
-    /// [`RuntimeShutdownBudget`]: crate::RuntimeShutdownBudget
-    /// [`RuntimeShutdownFailure`]: crate::RuntimeShutdownFailure
     #[error("jobs runtime shutdown timeout {timeout:?} is too large to represent")]
     ShutdownTimeoutTooLarge { timeout: std::time::Duration },
-    /// The graceful and abort allowances cannot be added as a Duration.
-    /// Both inputs are retained because no representable total exists.
     #[error("jobs runtime shutdown budget overflows: graceful {graceful:?}, abort {abort:?}")]
     ShutdownBudgetOverflow {
         graceful: std::time::Duration,

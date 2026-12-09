@@ -1,7 +1,6 @@
 use super::{LINE_CAPACITY, Site, emit};
 use std::io::{self, Write};
 
-/// Records every `write` call separately, so a test can count system writes.
 #[derive(Default)]
 struct Writes(Vec<Vec<u8>>);
 
@@ -22,7 +21,6 @@ impl Write for Writes {
     }
 }
 
-/// Fails every write, as a closed or full descriptor would.
 struct Refuses(usize);
 
 impl Write for Refuses {
@@ -36,7 +34,6 @@ impl Write for Refuses {
     }
 }
 
-/// Accepts nothing, so `write_all` reports `WriteZero`.
 struct Full(usize);
 
 impl Write for Full {

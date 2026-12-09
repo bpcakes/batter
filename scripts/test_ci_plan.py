@@ -67,6 +67,13 @@ class ClosureTests(unittest.TestCase):
         self.assertTrue(all((root / entry).is_dir() for entry in closure), closure)
 
     @unittest.skipUnless(shutil.which("cargo"), "cargo is required for workspace metadata")
+    def test_runlimit_package_inputs_resolve_on_this_tree(self):
+        # The plan's skip proof needs these inputs; an include the planner
+        # cannot resolve here would select the full run for every change.
+        inputs = package_inputs(cargo_metadata(), (RUNLIMIT_PACKAGE,))
+        self.assertIn("runlimit/runlimit-postgres/", inputs)
+
+    @unittest.skipUnless(shutil.which("cargo"), "cargo is required for workspace metadata")
     def test_package_inputs_include_shared_process_sources_loaded_outside_closure(self):
         inputs = package_inputs(cargo_metadata(), ("batter-axum",))
         self.assertIn("test-support/process/launch.rs", inputs)
@@ -195,12 +202,12 @@ class PlanTests(unittest.TestCase):
 
     def test_events_without_a_diff_run_everything_without_lookup(self):
         for event in ("schedule", "workflow_dispatch"):
-            outputs, _ = self.plan(event, ["docs/testing.md"], find_run=fail, closure=fail)
+            outputs, _ = self.plan(event, ["docs/architecture.md"], find_run=fail, closure=fail)
             self.assertEqual(outputs, dict(tree=TREE, tree_verified="false", verified_run="",
                                            runlimit_postgres="true"))
 
     def test_runlimit_runs_only_for_its_inputs(self):
-        cases = [(["docs/testing.md", "crates/batter/src/lib.rs"], "false"),
+        cases = [(["docs/architecture.md", "crates/batter/src/lib.rs"], "false"),
                  (["runlimit/runlimit-core/src/lib.rs"], "true"),
                  (["Cargo.lock"], "true"), (["scripts/ci_plan.py"], "true"),
                  (None, "true")]
@@ -214,18 +221,18 @@ class PlanTests(unittest.TestCase):
         full = dict(tree=TREE, tree_verified="false", verified_run="",
                     runlimit_postgres="true")
         for event in ("pull_request", "merge_group", "push"):
-            outputs, notes = self.plan(event, ["docs/testing.md"], find_run=found, closure=fail)
+            outputs, notes = self.plan(event, ["docs/architecture.md"], find_run=found, closure=fail)
             self.assertEqual(outputs, full, event)
             self.assertIn("Runlimit PostgreSQL inputs are unknown", " ".join(notes))
             self.assertIn("unavailable", " ".join(notes))
 
     def test_only_pushes_reuse_a_recorded_tree(self):
         found = lambda tree: f"https://example.invalid/{tree}"
-        outputs, _ = self.plan("push", ["docs/testing.md"], find_run=found)
+        outputs, _ = self.plan("push", ["docs/architecture.md"], find_run=found)
         self.assertEqual((outputs["tree_verified"], outputs["verified_run"]),
                          ("true", f"https://example.invalid/{TREE}"))
         for event in ("pull_request", "merge_group"):
-            outputs, _ = self.plan(event, ["docs/testing.md"], find_run=found)
+            outputs, _ = self.plan(event, ["docs/architecture.md"], find_run=found)
             self.assertEqual(outputs["tree_verified"], "false", event)
 
     def test_missing_or_failed_lookup_runs_everything(self):

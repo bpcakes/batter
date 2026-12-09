@@ -45,7 +45,6 @@ fn context() -> batter_core::operation::OperationContext {
         .into_context()
 }
 
-/// Typed output that records its destruction.
 struct Output {
     value: u16,
     events: Events,
@@ -79,7 +78,6 @@ async fn typed_output_arrives_with_the_running_owner_and_never_with_observers() 
         async move |scope| {
             scope.stage("resource.acquire")?;
             let slot = scope.reserve_cleanup("resource")?;
-            // The scope borrow and the reservation both cross this await.
             tokio::task::yield_now().await;
             slot.register(move || async move {
                 cleanup_events.lock().unwrap().push("cleanup");
@@ -167,7 +165,6 @@ async fn output_returned_with_an_interruption_is_destroyed_before_cleanup_and_ne
             cleanup_budget(),
             async move |scope| {
                 record_cleanup(scope, scope_events);
-                // The interruption arrives in the poll that returns output.
                 match interruption {
                     "drain" => handle.request(),
                     _ => owner.cancel(),
@@ -241,7 +238,6 @@ async fn rejected_output_destructor_panic_is_retained_and_cleanup_still_runs() {
 
 #[tokio::test]
 async fn secondary_output_panic_with_a_panicking_payload_cannot_bypass_cleanup() {
-    /// A `panic_any` payload whose own destructor panics again.
     struct PanickingPayload;
     impl Drop for PanickingPayload {
         fn drop(&mut self) {
@@ -260,7 +256,6 @@ async fn secondary_output_panic_with_a_panicking_payload_cannot_bypass_cleanup()
             panic!("future-destruction-marker");
         }
     }
-    /// Completes with output, then panics when the completed future is destroyed.
     struct Completing(FuturePanics, Option<OutputPanics>);
     impl std::future::Future for Completing {
         type Output = Result<OutputPanics, RegistrationError>;

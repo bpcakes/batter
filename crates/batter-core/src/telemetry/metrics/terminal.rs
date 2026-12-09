@@ -1,6 +1,3 @@
-//! One record-exactly-once guard shared by every boundary whose result is
-//! known only when it finishes or is destroyed.
-
 use crate::telemetry::metrics::vocabulary::ThreadState;
 
 use super::{AdmissionKind, End, vocabulary};
@@ -8,8 +5,6 @@ use crate::telemetry::Outcome;
 use crate::{admission::AdmissionError, lifecycle::ShutdownCause, retry::RetryExecutionError};
 use tokio::time::Instant;
 
-/// How a guarded boundary without a result ended: destroyed while its thread
-/// unwinds (`panicked`) or otherwise abandoned (`dropped`).
 fn abandoned<T>() -> End<T> {
     if std::thread::panicking() {
         End::Panicked
@@ -18,7 +13,6 @@ fn abandoned<T>() -> End<T> {
     }
 }
 
-/// The metric a guarded boundary records once.
 trait Series {
     /// Label for a boundary destroyed before it finished.
     fn abandoned(&self) -> &'static str;
@@ -26,8 +20,6 @@ trait Series {
     fn record(&mut self, label: &'static str, finished: BoundaryCompletion);
 }
 
-/// Records its series exactly once: on `finish`, or with the shared
-/// abandonment classification when destroyed first.
 struct Terminal<S: Series> {
     series: S,
     armed: bool,
@@ -69,7 +61,6 @@ impl Series for Retry {
     }
 }
 
-/// One retry execution result, or `dropped`/`panicked`.
 pub(crate) struct RetryTerminal(Terminal<Retry>);
 
 impl RetryTerminal {
@@ -96,7 +87,6 @@ impl Series for Bulkhead {
     }
 }
 
-/// One bulkhead decision, or `dropped`/`panicked` for an abandoned wait.
 pub(crate) struct BulkheadTerminal(Terminal<Bulkhead>);
 
 impl BulkheadTerminal {
@@ -126,8 +116,6 @@ impl Series for Attempt {
     }
 }
 
-/// One retry attempt, armed by the retry boundary when it invokes the
-/// attempt's factory; an attempt whose factory never ran has no guard.
 pub(crate) struct AttemptTerminal(Terminal<Attempt>);
 
 impl AttemptTerminal {
@@ -153,8 +141,6 @@ impl Series for Shutdown {
 
     fn record(&mut self, label: &'static str, finished: BoundaryCompletion) {
         let finished = finished == BoundaryCompletion::Finished;
-        // Duration is canonical stop instant to final report; abandoned drivers
-        // produce no report and therefore no duration sample.
         let elapsed = self
             .drain_started
             .filter(|_| finished)
@@ -163,7 +149,6 @@ impl Series for Shutdown {
     }
 }
 
-/// Armed from the start of a supervisor drive; records one shutdown.
 pub(crate) struct ShutdownTerminal(Terminal<Shutdown>);
 
 impl ShutdownTerminal {
@@ -174,12 +159,10 @@ impl ShutdownTerminal {
         }))
     }
 
-    /// Select the cause independently of later stop-clock tightening.
     pub(crate) fn draining(&mut self, cause: ShutdownCause) {
         self.0.series.cause = Some(cause);
     }
 
-    /// Record the completed report using the final canonical stop instant.
     pub(crate) fn finish(
         &mut self,
         report: &crate::lifecycle::ShutdownReport,

@@ -32,8 +32,6 @@ macro_rules! scoped_list {
 
 pub(super) use scoped_list;
 
-// Exact-scope lookups deliberately accept JobScope, so an administrative
-// wildcard cannot accidentally turn tenant-local keys into global identities.
 macro_rules! scoped_lookup {
     ($row:path, $pool:expr, $scope:expr, $prefix:literal, $suffix:expr, $($arg:expr),+ $(,)?) => {
         match $scope {

@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT $1::smallint = 1 AND $2::integer = 2 AND $3::bigint = 3 AND $4::real = 4 AND $5::float8 = 5 AND pg_typeof($1) = 'int2'::regtype AND pg_typeof($2) = 'int4'::regtype AND pg_typeof($3) = 'int8'::regtype AND pg_typeof($4) = 'float4'::regtype AND pg_typeof($5) = 'float8'::regtype AS \"matched!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "matched!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Int4",
+        "Int8",
+        "Float4",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b76aeadd478eb4c64fcd2b2cb3f7baa3067487480ff81a3756d4461c650245b7"
+}

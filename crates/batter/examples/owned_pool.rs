@@ -3,7 +3,7 @@
 //! The executable root owns SIGINT and SIGTERM: either cancels the query, and
 //! the registered pool close still runs under its own cleanup budget.
 
-use batter::sqlx::{PgSessionProfile, SqlxFailure, pool_in, probe};
+use batter::sqlx::{PgSessionProfile, PgSessionTimeouts, SqlxFailure, pool_in, probe};
 use batter::{
     BoxError, RegistrationError,
     cleanup::{CleanupBudget, CleanupReport},
@@ -55,7 +55,6 @@ impl Error for ExampleError {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode, BoxError> {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     let Some(database_url) = std::env::var_os("DATABASE_URL") else {
         eprintln!("DATABASE_URL is required");
@@ -75,8 +74,7 @@ async fn main() -> Result<ExitCode, BoxError> {
         login,
         login,
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )?;
     let second = Duration::from_secs(1);
     let context = OperationOwner::new(Duration::from_secs(5))?.into_context();
@@ -100,7 +98,6 @@ async fn main() -> Result<ExitCode, BoxError> {
     })
     .start_with_unix_signals()?;
 
-    // Default command diagnostics retain causes without formatting their contents.
     Ok(match owner.finish().await {
         Ok(success) => {
             println!(

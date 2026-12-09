@@ -69,10 +69,6 @@ pub(super) async fn apply_job_definition_upsert_tx(
     Ok(())
 }
 
-/// Upserts a job definition while preserving an existing row's `is_enabled`.
-///
-/// Inserts use `payload.is_enabled`; updates keep the stored enabled state and
-/// refresh only the catalog-owned version, retry, timeout, and priority fields.
 pub(super) async fn upsert_job_definition_preserving_enabled_tx(
     tx: &mut DbTx<'_>,
     payload: &JobDefinitionUpsert<'_>,
@@ -104,7 +100,6 @@ pub(super) async fn upsert_job_definition_preserving_enabled_tx(
         payload.max_attempts,
         payload.default_timeout_seconds,
         payload.default_priority,
-        // Used only by the INSERT path; conflicts preserve the stored value.
         payload.is_enabled,
     )
     .execute(&mut **tx)

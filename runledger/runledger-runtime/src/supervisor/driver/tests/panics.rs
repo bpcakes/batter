@@ -56,9 +56,6 @@ impl Drop for BlockingPanicSignal {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::SeqCst);
         let _ = self.drop_entered.take().expect("one destruction").send(());
-        // Disconnection also releases the task if a test assertion fails.
-        // Keep the executor schedulable while this synchronous destructor is
-        // held open: this tests stop ordering, not Tokio worker starvation.
         tokio::task::block_in_place(|| {
             let _ = self.drop_release.recv();
         });
@@ -365,7 +362,6 @@ impl Drop for ChildGuard {
 fn signal_panic_containment_subprocess() {
     const CHILD: &str = "RUNLEDGER_SIGNAL_PANIC_CHILD";
     if let Ok(case) = std::env::var(CHILD) {
-        // Expected caught panics should not fill the child's output pipes.
         std::panic::set_hook(Box::new(|_| {}));
         match case.as_str() {
             "combined" => submitted_signal_case(false, false),

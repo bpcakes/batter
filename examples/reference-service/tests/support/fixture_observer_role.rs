@@ -22,7 +22,6 @@ pub async fn role_cleanup_after_assertion() -> ProbeResult {
 async fn role_case(inject_panic_choice: BodyOutcome) -> ProbeResult {
     let inject_panic = inject_panic_choice == BodyOutcome::Panic;
     let catalog = admin().await?;
-    // The SQL identifier contains only this literal prefix and decimal digits.
     let role = format!(
         "fixture_monitor_{}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
@@ -58,9 +57,6 @@ async fn role_case(inject_panic_choice: BodyOutcome) -> ProbeResult {
 }
 
 pub(super) async fn create_role(catalog: &PgPool, role: &str) -> Result<String, sqlx::Error> {
-    // PostgreSQL quotes the identifier/literals, generates fresh random credentials
-    // and sets expiry from its own clock. A killed process cannot leave a known,
-    // permanently valid password; expiry does not promise role removal.
     let (password, statement): (String, String) = sqlx::query_as(
         "WITH credentials AS MATERIALIZED (SELECT gen_random_uuid()::text AS password)
          SELECT password, format(
@@ -95,8 +91,6 @@ async fn restricted_case(
                 .password(password),
         )
         .await?;
-    // Keep the pool in this cleanup owner while the assertion-bearing task runs.
-    // Its native JoinError cannot unwind past pool close and the caller's DROP ROLE.
     let body_pool = observer_pool.clone();
     let body_catalog = catalog.clone();
     let result = tokio::spawn(async move {

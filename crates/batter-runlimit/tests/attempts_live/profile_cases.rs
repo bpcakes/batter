@@ -4,8 +4,6 @@ use super::*;
 #[ignore = "requires an explicit disposable PostgreSQL 18 DATABASE_URL"]
 async fn admission_and_completion_share_restricted_role_schema_and_rls_settings() {
     let f = ProfileFixture::new().await;
-    // Contaminate the session through the native escape hatch. Mandatory release
-    // and acquisition hooks must restore policy before the native limiter runs.
     let mut connection = f.database.pool().acquire().await.unwrap();
     sqlx::raw_sql("RESET ROLE; SET search_path = public; SET app.tenant = 'wrong'")
         .execute(&mut *connection)
@@ -123,7 +121,10 @@ async fn profile_drift_in_decision_prevents_committed_output() {
     assert!(matches!(result, Err(AttemptError::Atomic(_))));
     // Retirement is not synchronous server rollback; synchronize observation
     // using a native claim of the same row before checking durable audit.
-    let native = PostgresAttemptLimiter::new(f.database.pool().clone());
+    let native = PostgresAttemptLimiter::new(
+        f.database.pool().clone(),
+        PostgresSchema::new(f.database.profile().schema()).unwrap(),
+    );
     assert!(matches!(
         native.admit(f.subject("drift")).await.unwrap(),
         AttemptAdmission::Denied(AttemptDenial::Busy { .. })
@@ -140,8 +141,7 @@ async fn wrong_login_profile_prevents_both_factories() {
         "not_the_login",
         &f.role,
         vec![f.schema.clone()],
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )
     .unwrap();
     let database = batter_sqlx::low_level::connect_profiled_pool_lazy(

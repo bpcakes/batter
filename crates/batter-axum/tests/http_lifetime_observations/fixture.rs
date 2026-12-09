@@ -12,7 +12,7 @@ use axum::{
 };
 use batter_axum::{
     RequestPolicy, ResponseConstructionBudget,
-    low_level::{observe_http, request_admission},
+    low_level::{operational_http, request_admission},
 };
 use batter_core::{
     cleanup::SkipReason,
@@ -70,7 +70,6 @@ async fn upload(
     request: Request,
 ) -> Response {
     let _drop = state.enter(context);
-    // Announce the exact poll boundary, not an elapsed-time guess about upload entry.
     state.events.record("upload-read");
     let body = Body::new(UploadBody {
         inner: Some(request.into_body()),
@@ -153,8 +152,6 @@ impl Fixture {
             })
             .unwrap();
         let running = supervisor.start();
-        // Return ownership before readiness waiting: the driver must retain
-        // this running supervisor even when the startup deadline expires.
         let fixture = Self {
             events,
             handle,
@@ -182,14 +179,11 @@ impl Fixture {
     }
     pub async fn abort_checkpoint_report(&self) -> SharedShutdownReport {
         assert!(self.abort_checkpoint, "terminal report belongs to teardown");
-        // This deliberate mid-exercise observation proves that the body outlives
-        // wrapper abort. The enclosing exercise owns its only diagnostic deadline.
         let report = self.observer.wait().await.unwrap();
         self.events.record("report");
         report
     }
     pub fn assert_clean(&self, report: &SharedShutdownReport) {
-        // Debug is redacted; disclose retained cleanup causes deliberately here.
         let cleanup_errors: Vec<String> = report
             .cleanup
             .records
@@ -258,7 +252,7 @@ fn router(state: HandlerState, policy: RequestPolicy) -> Router {
                 request_admission(State(policy), request, next).await
             }
         }))
-        .layer(middleware::from_fn(observe_http))
+        .layer(middleware::from_fn(operational_http))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let response = response.clone();
             async move {

@@ -1,5 +1,3 @@
-//! Support stopping against native settlement, clocks and dependency cleanup.
-
 use super::support::*;
 use batter_core::{
     cleanup::SkipReason,
@@ -17,8 +15,6 @@ fn native_context() -> batter_core::operation::OperationContext {
     OperationOwner::new(SECOND * 10).unwrap().into_context()
 }
 
-/// Register a native component whose settlement finishes `after` its stop was
-/// requested, reporting the selected cooperation.
 fn register_native(
     supervisor: &mut batter_core::lifecycle::Supervisor,
     after: Duration,
@@ -80,7 +76,6 @@ async fn pending_native_settlement_does_not_stop_support_early() {
     running.status().wait_ready().await.unwrap();
     running.handle().request();
     let success = running.wait_checked().await.unwrap();
-    // Support stops only once the retained native evidence permits cleanup.
     assert_eq!(schedule.starts(), vec![Duration::ZERO, SECOND, SECOND * 2]);
     let report = success.report();
     assert!(report.managed[0].outcome.allows_dependency_cleanup());
@@ -95,8 +90,6 @@ async fn pending_native_settlement_does_not_stop_support_early() {
 async fn unsafe_native_settlement_keeps_support_until_forced_cancellation() {
     let schedule = Schedule::default();
     let mut supervisor = supervisor_with(Duration::from_millis(2_500));
-    // Settlement publishes at once, but it does not permit dependency cleanup,
-    // so a joined wrapper and a finished report are still not a stopped proof.
     register_native(&mut supervisor, Duration::ZERO, Settlement::Pending);
     register_support(&mut supervisor, &schedule);
     supervisor
@@ -113,7 +106,6 @@ async fn unsafe_native_settlement_keeps_support_until_forced_cancellation() {
     assert!(!report.is_success());
     assert!(!report.managed[0].outcome.allows_dependency_cleanup());
     assert_eq!(report.cleanup.skipped[0].reason, SkipReason::UnsafeTaskExit);
-    // The support loop ended at the existing forced-cancellation boundary.
     assert!(Instant::now() >= requested + Duration::from_millis(2_500));
     assert_eq!(
         report.periodic[0].summary.completion,
@@ -127,7 +119,6 @@ async fn support_run_admitted_during_drain_receives_the_forced_deadline() {
     let drain = Duration::from_millis(2_500);
     let budget = SECOND * 10;
     let mut supervisor = supervisor_with(drain);
-    // Uncooperative settlement keeps support admission open until force-cancel.
     register_native(&mut supervisor, Duration::ZERO, Settlement::Pending);
     let (observed, mut deadlines) = mpsc::unbounded_channel();
     register_periodic_in(
@@ -151,8 +142,6 @@ async fn support_run_admitted_during_drain_receives_the_forced_deadline() {
     let forced_at = requested + drain;
     assert_eq!(started, requested + SECOND);
     assert!(started + budget > forced_at);
-    // Inspect the callback's deadline directly: global token cancellation would
-    // otherwise hide a missing cap if the test only observed termination time.
     assert_eq!(deadline, forced_at);
     let report = running.wait_report().await.unwrap();
     assert!(!report.managed[0].outcome.allows_dependency_cleanup());
@@ -168,7 +157,6 @@ async fn an_earlier_native_stop_clock_tightens_support_scheduling() {
             Ok(ManagedComponent::new(
                 async { Ok(()) },
                 pending(),
-                // The native layer reveals that it stopped before this drain.
                 move |parent_started| origin.min(parent_started),
                 pending::<NativeReport>(),
             ))
@@ -181,8 +169,6 @@ async fn an_earlier_native_stop_clock_tightens_support_scheduling() {
     running.handle().request();
     let report = running.wait_report().await.unwrap();
     assert!(!report.is_success());
-    // Forced cancellation ran from the tightened clock at the origin plus the
-    // drain allowance, not from the later locally observed drain.
     assert_eq!(
         schedule.starts(),
         vec![Duration::ZERO, SECOND, SECOND * 2, SECOND * 3],
@@ -211,8 +197,6 @@ async fn support_work_is_destroyed_before_dependency_cleanup() {
         "lease.renewal",
         immediate(SECOND, SECOND, PeriodicShutdown::SupportThroughDrain),
         move |_| {
-            // The witness belongs to the closure itself, so it is destroyed
-            // exactly once, when the whole runner future is destroyed.
             let _ = &witness;
             let started = recorded.started(origin);
             async move {
@@ -250,7 +234,6 @@ async fn active_support_run_stops_after_ordinary_settlement_before_cleanup() {
             let running = startup.acknowledge_started();
             running.draining().await;
             sleep(ordinary_drain).await;
-            // Global drain must not destroy the supporting invocation early.
             assert_eq!(observed.observed(), vec!["support.run.started"]);
             observed.push("ordinary.settled");
             Ok(running.stopped())
@@ -262,7 +245,6 @@ async fn active_support_run_stops_after_ordinary_settlement_before_cleanup() {
     register_periodic_in(
         &mut supervisor,
         "lease.renewal",
-        // The run cannot expire before the coordinator-owned stopping point.
         immediate(SECOND, SECOND * 100, PeriodicShutdown::SupportThroughDrain),
         move |_| {
             let entered = entered.take().expect("one pending support invocation");
@@ -294,8 +276,6 @@ async fn active_support_run_stops_after_ordinary_settlement_before_cleanup() {
     running.handle().request();
     let success = running.wait_checked().await.unwrap();
     let report = success.report();
-    // Checked success alone also permits a cooperative forced cancellation.
-    // The active run must stop promptly when ordinary work settles instead.
     assert_eq!(Instant::now(), requested + ordinary_drain);
     assert!(!report.forced_cancellation);
     assert!(report.abort_requested.is_empty());

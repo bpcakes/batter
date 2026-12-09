@@ -52,7 +52,6 @@
 //! - [Enqueue a workflow DAG](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/workflow_dag.rs)
 //! - [Use an external workflow gate](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/external_gate.rs)
 //! - [Create a scheduled job entrypoint](https://github.com/bpcakes/batter/blob/master/runledger/runledger-postgres/examples/schedule_job.rs)
-//! - [Adopt continuation, retry timing, coordination, and recovery](https://github.com/bpcakes/batter/blob/master/runledger/docs/downstream-agent-guide.md)
 //!
 //! # Prelude
 //!
@@ -131,6 +130,7 @@ mod callback;
 pub mod catalog;
 pub mod config;
 mod dead_letter_hook;
+mod diagnostic;
 pub mod error;
 pub mod intent_promoter;
 pub mod observer;
@@ -203,13 +203,10 @@ pub mod prelude {
     };
 }
 
-/// Reason a low-level runtime loop exited.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RuntimeLoopExit {
-    /// The loop observed a shutdown request or a closed shutdown channel.
     Shutdown,
-    /// The loop rejected invalid runtime-loop configuration before polling.
     InvalidConfig(config::JobsConfigValidationError),
     /// The loop completed without observing shutdown. Supervisors treat this as
     /// an unexpected task exit.

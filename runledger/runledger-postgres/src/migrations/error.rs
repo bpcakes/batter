@@ -35,11 +35,8 @@ pub enum SchemaCompatibilityError {
     },
     Incompatible(MigrateError),
     MigrationUnlock(MigrateError),
-    /// Migration or preparation and its advisory-lock release both failed.
     MigrationCleanup(MigrationCleanupError),
-    /// A local wait for the migration lock exhausted its profile bound.
     MigrationLockTimeout(MigrationLockTimeout),
-    /// Online index execution failed; inspect the retained phase and causes.
     OnlineIndexExecution(OnlineIndexExecutionError),
     /// Guarded INVALID-index removal and its rollback both failed.
     ///
@@ -78,8 +75,6 @@ pub enum SchemaCompatibilityError {
     /// # }
     /// ```
     OnlineIndexRepairCommitUnconfirmed(crate::CommitUnconfirmed),
-    /// A declared online index of an applied migration is absent, `INVALID`,
-    /// or defined differently; see [`OnlineIndexProblem`].
     OnlineIndex {
         index: &'static str,
         problem: OnlineIndexProblem,
@@ -179,5 +174,210 @@ impl From<MigrateError> for SchemaCompatibilityError {
 impl From<sqlx::Error> for SchemaCompatibilityError {
     fn from(error: sqlx::Error) -> Self {
         Self::Query(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostic::tests::{assert_redacted, db_error};
+    use batter_core::{RedactedDiagnostic, SqlState};
+
+    #[test]
+    fn migration_cleanup_keeps_operation_and_unlock_metadata_separate() {
+        let mixed = MigrationCleanupError::new(
+            SchemaCompatibilityError::Incompatible(MigrateError::VersionMismatch(202609050001)),
+            MigrateError::Execute(db_error(Some("55P03"))),
+        );
+        let cause = mixed.diagnostic_cause();
+        assert_eq!(cause.code, "runledger.migration_cleanup_failed");
+        assert_eq!(cause.migration, Some(202609050001));
+        assert_eq!(cause.sqlstate, None);
+        assert_redacted(cause);
+
+        let fallback = MigrationCleanupError::new(
+            SchemaCompatibilityError::LegacyIdempotencySnapshotsMissing {
+                job_count: 1,
+                workflow_count: 0,
+            },
+            MigrateError::Execute(db_error(Some("55P03"))),
+        );
+        let fallback_cause = fallback.diagnostic_cause();
+        assert_eq!(fallback_cause.code, "runledger.migration_cleanup_failed");
+        assert_eq!(fallback_cause.sqlstate, SqlState::parse("55P03"));
+        assert_eq!(fallback_cause.migration, None);
+        assert_redacted(fallback_cause);
+    }
+
+    #[test]
+    fn online_index_execution_and_rollback_keep_metadata_atomic() {
+        let execution = OnlineIndexExecutionError::new(
+            "idx_job_queue_scope_created_id",
+            Some(202609050001),
+            OnlineIndexPhase::Build,
+            SchemaCompatibilityError::LegacyIdempotencySnapshotsMissing {
+                job_count: 1,
+                workflow_count: 0,
+            },
+            Some(db_error(Some("55P03"))),
+        );
+        let exec_cause = execution.diagnostic_cause();
+        assert_eq!(exec_cause.code, "runledger.online_index_execution_failed");
+        assert_eq!(exec_cause.migration, Some(202609050001));
+        assert_eq!(exec_cause.sqlstate, None);
+        assert_redacted(exec_cause);
+
+        let rollback = OnlineIndexRollbackError::new(
+            SchemaCompatibilityError::MissingMigrationHistory {
+                required_first_migration_version: 202609050001,
+            },
+            db_error(Some("55P03")),
+        );
+        let rb_cause = rollback.diagnostic_cause();
+        assert_eq!(rb_cause.code, "runledger.online_index_rollback_failed");
+        assert_eq!(rb_cause.migration, Some(202609050001));
+        assert_eq!(rb_cause.sqlstate, None);
+        assert_redacted(rb_cause);
+    }
+
+    #[test]
+    fn online_index_execution_preserves_unconfirmed_repair_commit_and_rollback() {
+        let transport_unconfirmed =
+            SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+                "idx_job_queue_scope_created_id",
+                Some(202609050001),
+                OnlineIndexPhase::Build,
+                SchemaCompatibilityError::OnlineIndexRepairCommitUnconfirmed(
+                    crate::CommitUnconfirmed::new("drop_invalid_index", sqlx::Error::PoolClosed),
+                ),
+                Some(db_error(Some("55P03"))),
+            ));
+        let cause = transport_unconfirmed.diagnostic_cause();
+        assert_eq!(cause.code, crate::CommitUnconfirmed::CODE);
+        assert_eq!(cause.sqlstate, None);
+        assert_eq!(cause.migration, Some(202609050001));
+        assert_redacted(cause);
+
+        let sqlstate_unconfirmed =
+            SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+                "idx_job_queue_scope_created_id",
+                Some(202609050001),
+                OnlineIndexPhase::Build,
+                SchemaCompatibilityError::OnlineIndexRepairCommitUnconfirmed(
+                    crate::CommitUnconfirmed::new("drop_invalid_index", db_error(Some("40001"))),
+                ),
+                None,
+            ));
+        let sqlstate_cause = sqlstate_unconfirmed.diagnostic_cause();
+        assert_eq!(sqlstate_cause.code, crate::CommitUnconfirmed::CODE);
+        assert_eq!(sqlstate_cause.sqlstate, SqlState::parse("40001"));
+        assert_eq!(sqlstate_cause.migration, Some(202609050001));
+        assert_redacted(sqlstate_cause);
+
+        let nested_rollback =
+            SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+                "idx_job_queue_scope_created_id",
+                Some(202609050001),
+                OnlineIndexPhase::Build,
+                SchemaCompatibilityError::OnlineIndexRollback(OnlineIndexRollbackError::new(
+                    SchemaCompatibilityError::LegacyIdempotencySnapshotsMissing {
+                        job_count: 1,
+                        workflow_count: 0,
+                    },
+                    db_error(Some("08006")),
+                )),
+                None,
+            ));
+        let rb_cause = nested_rollback.diagnostic_cause();
+        assert_eq!(rb_cause.code, "runledger.online_index_rollback_failed");
+        assert_eq!(rb_cause.sqlstate, SqlState::parse("08006"));
+        assert_eq!(rb_cause.migration, Some(202609050001));
+        assert_redacted(rb_cause);
+    }
+
+    #[test]
+    fn migration_cleanup_preserves_commit_unconfirmed_and_execution_preserves_index_problem() {
+        let cleanup_unconfirmed = MigrationCleanupError::new(
+            SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+                "idx_job_queue_scope_created_id",
+                Some(202609050001),
+                OnlineIndexPhase::Build,
+                SchemaCompatibilityError::OnlineIndexRepairCommitUnconfirmed(
+                    crate::CommitUnconfirmed::new("drop_invalid_index", sqlx::Error::PoolClosed),
+                ),
+                None,
+            )),
+            MigrateError::Execute(db_error(Some("55P03"))),
+        );
+        let cleanup_cause = cleanup_unconfirmed.diagnostic_cause();
+        assert_eq!(cleanup_cause.code, crate::CommitUnconfirmed::CODE);
+        assert_eq!(cleanup_cause.sqlstate, None);
+        assert_eq!(cleanup_cause.migration, Some(202609050001));
+        assert_redacted(cleanup_cause);
+
+        let changed =
+            SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+                "idx_job_queue_scope_created_id",
+                Some(202609050001),
+                OnlineIndexPhase::Build,
+                SchemaCompatibilityError::OnlineIndex {
+                    index: "idx_job_queue_scope_created_id",
+                    problem: OnlineIndexProblem::ChangedDuringRepair,
+                },
+                None,
+            ));
+        let changed_cause = changed.diagnostic_cause();
+        assert_eq!(
+            changed_cause.code,
+            "runledger.online_index_changed_during_repair"
+        );
+        assert_eq!(changed_cause.migration, Some(202609050001));
+
+        let changed_with_restore =
+            SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+                "idx_job_queue_scope_created_id",
+                Some(202609050001),
+                OnlineIndexPhase::Build,
+                SchemaCompatibilityError::OnlineIndex {
+                    index: "idx_job_queue_scope_created_id",
+                    problem: OnlineIndexProblem::ChangedDuringRepair,
+                },
+                Some(db_error(Some("55P03"))),
+            ));
+        let restore_cause = changed_with_restore.diagnostic_cause();
+        assert_eq!(
+            restore_cause.code,
+            "runledger.online_index_execution_failed"
+        );
+        assert_eq!(restore_cause.migration, Some(202609050001));
+        assert_eq!(restore_cause.sqlstate, None);
+    }
+
+    #[test]
+    fn online_index_restore_phase_is_distinct_from_build_failure() {
+        let build = SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+            "idx_job_queue_scope_created_id",
+            Some(202609050001),
+            OnlineIndexPhase::Build,
+            SchemaCompatibilityError::Query(db_error(Some("55P03"))),
+            None,
+        ));
+        let restore =
+            SchemaCompatibilityError::OnlineIndexExecution(OnlineIndexExecutionError::new(
+                "idx_job_queue_scope_created_id",
+                Some(202609050001),
+                OnlineIndexPhase::Restore,
+                SchemaCompatibilityError::Query(db_error(Some("55P03"))),
+                None,
+            ));
+        let build_cause = build.diagnostic_cause();
+        let restore_cause = restore.diagnostic_cause();
+        assert_eq!(build_cause.code, "runledger.online_index_execution_failed");
+        assert_eq!(restore_cause.code, "runledger.online_index_restore_failed");
+        assert_ne!(build_cause.code, restore_cause.code);
+        assert_eq!(restore_cause.sqlstate, SqlState::parse("55P03"));
+        assert_eq!(restore_cause.migration, Some(202609050001));
+        assert_redacted(build_cause);
+        assert_redacted(restore_cause);
     }
 }

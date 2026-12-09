@@ -36,7 +36,6 @@ async fn install_publishes_the_catalog_to_the_recorder_it_installs() {
             "{name}"
         );
     }
-    // The installed recorder receives ordinary recording.
     let context = OperationOwner::new(Duration::from_secs(1))
         .unwrap()
         .into_context();
@@ -61,7 +60,6 @@ async fn install_publishes_the_catalog_to_the_recorder_it_installs() {
         capture.count(OPERATION_COMPLETIONS, &[("operation", "example.read")]),
         1.0
     );
-    // A second installation is rejected and hands the recorder back.
     let rejected = Capture::unbounded();
     let returned = install(rejected.clone()).unwrap_err().into_inner();
     assert!(rejected.described().is_empty());

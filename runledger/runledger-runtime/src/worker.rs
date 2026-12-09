@@ -183,9 +183,6 @@ impl WorkerLoop {
             return WorkerLoopControl::Continue;
         }
 
-        // A stop request can overtake an in-flight claim. Its jobs have not
-        // started, so return them to the queue rather than admitting new work
-        // into drain.
         if shutdown::is_requested_or_closed(&self.shutdown) {
             self.release_claims_overtaken_by_stop(claimed).await;
             return WorkerLoopControl::Drain(RuntimeLoopExit::Shutdown);
@@ -227,9 +224,6 @@ impl WorkerLoop {
         }
     }
 
-    // Each release restores the attempt, deletes the unstarted attempt row and
-    // frees any execution-resource claim. A failed release leaves the lease to
-    // reaper recovery, as for any other unreleased claim.
     async fn release_claims_overtaken_by_stop(&self, claimed: Vec<jobs::JobQueueRecord>) {
         let mut released = 0_usize;
         for job in &claimed {
@@ -289,10 +283,6 @@ impl WorkerLoop {
         shutdown::wait_for_request_or_timeout(&mut self.shutdown, self.config.poll_interval).await
     }
 
-    // At capacity only a local job exit can make the next claim admissible, so
-    // observe that exit instead of waiting out the poll interval. The stop request
-    // is polled first: a simultaneous exit cannot defer drain, and the next
-    // iteration rechecks shutdown before any claim.
     async fn wait_for_shutdown_job_exit_or_poll_interval(&mut self) -> bool {
         tokio::select! {
             biased;
@@ -361,8 +351,6 @@ fn log_overtaken_claim_release_failure(
     );
 }
 
-// A miss means the attempt was recovered, reassigned or settled before the
-// release ran, so this worker holds no claim for the reaper to recover.
 fn overtaken_claim_release_no_longer_applies(error: &runledger_postgres::Error) -> bool {
     is_lease_owner_mismatch_error(error) || is_unstarted_claim_release_not_applicable_error(error)
 }

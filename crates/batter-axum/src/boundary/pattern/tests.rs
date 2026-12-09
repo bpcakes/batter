@@ -31,10 +31,8 @@ fn parses_literals_escapes_captures_and_wildcards() {
         Some(vec![literal("{id}"), capture("v"), wildcard("")])
     );
     assert_eq!(parse("/files-{*path}"), Some(vec![wildcard("files-")]));
-    // Escaped braces may also appear inside a parameter name or before it.
     assert_eq!(parse("/{a}}b}"), Some(vec![capture("")]));
     assert_eq!(parse("/{{{id}"), Some(vec![capture("{")]));
-    // A name's first byte may be `/` without splitting the segment.
     assert_eq!(
         parse("/items/{/id}"),
         Some(vec![literal("items"), capture("")])
@@ -69,7 +67,6 @@ fn parses_literals_escapes_captures_and_wildcards() {
     assert_eq!(shared_path("/{id}.json", "/a"), SharedPath::Unanalyzed);
 }
 
-/// Whether the pinned Axum router registers `pattern` on its own.
 fn axum_registers(pattern: &str) -> bool {
     std::panic::catch_unwind(|| {
         let _ = Router::<()>::new()
@@ -195,7 +192,6 @@ const PATTERNS: &[&str] = &[
     "/a/{/x}",
 ];
 
-/// Every constructed witness segment is drawn from these literals and prefixes.
 const SEGMENTS: &[&str] = &["", "a", "b", "ab", "x", "ax", "abx", "{x}"];
 
 fn candidate_paths() -> Vec<String> {
@@ -219,8 +215,6 @@ async fn routes(pattern: &str, path: &str) -> bool {
     router.oneshot(request).await.unwrap().status() == StatusCode::NO_CONTENT
 }
 
-/// Compare the analysis with native Axum routing over every short path built
-/// from the segments a witness can contain.
 #[tokio::test]
 async fn shared_paths_agree_with_native_axum_routing() {
     let paths = candidate_paths();
@@ -250,7 +244,6 @@ async fn shared_paths_agree_with_native_axum_routing() {
     }
 }
 
-/// Every router the index names for `path`, in the order dispatch offers them.
 fn candidates(index: &Index, path: &str) -> Vec<usize> {
     let mut candidates = Vec::new();
     while let Some(router) = index.candidate(path, candidates.last().map_or(0, |last| last + 1)) {
@@ -259,9 +252,6 @@ fn candidates(index: &Index, path: &str) -> Vec<usize> {
     candidates
 }
 
-/// With every pattern as its own router, the index names exactly the patterns
-/// that native Axum routing of each pattern alone matches, for every short
-/// path built from the segments a witness can contain.
 #[tokio::test]
 async fn index_names_exactly_the_patterns_native_axum_routing_matches() {
     let index = Index::new(PATTERNS.iter().map(|pattern| [pattern]));
@@ -293,10 +283,6 @@ fn index_names_each_router_once_and_unanalyzed_routers_always() {
     assert!(analyzed.candidate("*", 0).is_none());
 }
 
-/// Lookup and teardown keep their stack use independent of how many static
-/// segments a pattern has: on a stack far smaller than a Tokio worker's, a
-/// pattern of 20,000 literal segments with all 25 captures between them
-/// matches, misses and drops.
 #[test]
 fn deep_static_patterns_match_and_drop_on_a_small_stack() {
     let thread = std::thread::Builder::new().stack_size(128 * 1024);

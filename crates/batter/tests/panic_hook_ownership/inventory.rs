@@ -1,6 +1,3 @@
-//! The inventory both source scans read: the workspace members, their
-//! library sources minus executable roots and test-only files, and every
-//! checked-in executable root.
 #![allow(dead_code, reason = "shared by two scans; each uses part of it")]
 
 use std::{
@@ -10,19 +7,15 @@ use std::{
 
 use super::modules;
 
-/// Source directories built outside the workspace by consumer scripts.
 pub(crate) const EXTERNAL_SOURCES: [&str; 2] = ["consumers", "runlimit/smoke"];
 
 pub(crate) fn workspace_root() -> PathBuf {
-    // Canonical, so every path below it compares equal to the same path a
-    // module declaration resolves to.
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
         .unwrap()
 }
 
-/// Workspace members as listed in the root manifest's `members` array.
 pub(crate) fn members(root: &Path) -> Vec<String> {
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let start = manifest.find("members = [").expect("workspace members") + "members = [".len();
@@ -37,8 +30,6 @@ pub(crate) fn members(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Library packages: members with `src/lib.rs`, except the example packages,
-/// which are application roots that may own a process hook.
 pub(crate) fn library_sources(root: &Path) -> Vec<PathBuf> {
     members(root)
         .into_iter()
@@ -48,7 +39,6 @@ pub(crate) fn library_sources(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every Rust source below `directory`, with its contents.
 pub(crate) fn rust_sources(directory: &Path, found: &mut Vec<(PathBuf, String)>) {
     let mut entries: Vec<_> = fs::read_dir(directory)
         .unwrap()
@@ -65,11 +55,6 @@ pub(crate) fn rust_sources(directory: &Path, found: &mut Vec<(PathBuf, String)>)
     }
 }
 
-/// The production sources of one library `src` tree: everything except the
-/// files that a `#[cfg(test)]` module loads and no production module does, and
-/// exactly the `roots` that the executable-root inventory classifies, such as
-/// `src/main.rs` and `src/bin/*.rs`. A binary's helper module, and a file under
-/// `src/bin/` whose `main` the inventory does not recognize, are scanned.
 pub(crate) fn production_sources(
     sources: Vec<(PathBuf, String)>,
     roots: &[PathBuf],
@@ -92,7 +77,6 @@ pub(crate) fn is_main_signature(line: &str) -> bool {
     .any(|signature| line.starts_with(signature))
 }
 
-/// The first statement of the top-level `fn main` in `source`.
 pub(crate) fn first_statement_of_main(source: &str) -> Result<&str, &'static str> {
     let lines: Vec<&str> = source.lines().collect();
     let signature = lines
@@ -116,7 +100,6 @@ pub(crate) fn has_main(source: &str) -> bool {
     first_statement_of_main(source) != Err("no top-level main")
 }
 
-/// Rust sources directly in `directory`, plus each subdirectory's `main.rs`.
 pub(crate) fn target_sources(directory: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
@@ -132,8 +115,6 @@ pub(crate) fn target_sources(directory: &Path) -> Vec<PathBuf> {
     sources
 }
 
-/// Paths that a manifest's `[[bin]]`, `[[example]]` and `[[bench]]` tables
-/// declare explicitly.
 pub(crate) fn declared_target_paths(package: &Path) -> Vec<PathBuf> {
     let manifest = fs::read_to_string(package.join("Cargo.toml")).unwrap();
     manifest
@@ -153,9 +134,6 @@ pub(crate) fn declared_target_paths(package: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every checked-in executable root: each workspace member's `src/main.rs`,
-/// `src/bin/`, `examples/`, `benches/` and declared target paths, and the
-/// consumer sources that scripts build outside the workspace.
 pub(crate) fn executable_roots(root: &Path) -> Vec<PathBuf> {
     let mut declared = Vec::new();
     let mut discovered = Vec::new();

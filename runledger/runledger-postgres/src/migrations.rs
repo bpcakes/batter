@@ -51,15 +51,6 @@ type RunledgerMigrationMap = HashMap<i64, &'static sqlx::migrate::Migration>;
 const WORKFLOW_STEP_JOB_LINK_CONTRACT_MIGRATION_VERSION: i64 = 202608240002;
 const AFTER_ROW_INSERT_OR_UPDATE_TRIGGER_TYPE: i16 = 21;
 
-// Trigger names remain exact because the contract migration drops these named
-// objects before removing job_queue.workflow_step_id. The validator below
-// otherwise checks the safety properties needed during the mixed-version
-// window, not byte-for-byte DDL identity: firing on additional UPDATE columns
-// is safe, while changing events, timing, functions, or deferral is not.
-// Migration checksums establish the function source applied initially. This
-// read-only guard validates live catalog wiring and reciprocal data; it does
-// not try to detect privileged post-migration function-body replacement by
-// embedding a second, brittle copy of each PL/pgSQL body.
 #[derive(Clone, Copy)]
 struct WorkflowJobLinkTriggerSpec {
     table_name: &'static str,
@@ -99,7 +90,6 @@ const WORKFLOW_JOB_LINK_EXPAND_TRIGGER_SPECS: [WorkflowJobLinkTriggerSpec; 3] = 
     },
 ];
 
-/// One reason an expand-window workflow/job-link trigger is unsafe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum WorkflowJobLinkTriggerProblem {
@@ -132,7 +122,6 @@ impl fmt::Display for WorkflowJobLinkTriggerProblem {
     }
 }
 
-/// Validation details for one unsafe expand-window workflow/job-link trigger.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct WorkflowJobLinkTriggerDiagnostic {
@@ -260,11 +249,6 @@ pub async fn migrate_after_idempotency_cutover(
     validate_idempotency_cutover_constraints(&mut *conn, database).await
 }
 
-/// Apply the bundled Runledger schema migrations to a PostgreSQL pool.
-///
-/// Deprecated compatibility alias for [`migrate_after_idempotency_cutover`].
-/// The current migration set enforces the enqueue request snapshot cutover, so
-/// this function has the same strict behavior as the new explicit API.
 #[deprecated(
     since = "0.1.2",
     note = "use migrate_after_idempotency_cutover to make the enqueue request snapshot cutover explicit"
@@ -345,7 +329,6 @@ pub async fn ensure_schema_compatible_after_idempotency_cutover(
     })
 }
 
-/// One observed compatible state, not a promise about future schema changes.
 #[derive(Debug)]
 pub struct SchemaCompatibilitySnapshot {
     database_oid: i64,
@@ -353,15 +336,12 @@ pub struct SchemaCompatibilitySnapshot {
     bundle: [u8; 32],
 }
 impl SchemaCompatibilitySnapshot {
-    /// Authoritative schema observed in this snapshot.
     pub fn schema(&self) -> &str {
         &self.schema
     }
-    /// Database OID within the inspected PostgreSQL cluster.
     pub const fn database_oid(&self) -> i64 {
         self.database_oid
     }
-    /// Identity of this binary's migration bundle; see [`crate::migration_bundle`].
     pub const fn bundle_fingerprint(&self) -> &[u8; 32] {
         &self.bundle
     }
@@ -447,13 +427,6 @@ async fn inspect_schema(
     reject_legacy_idempotency_rows(conn, database).await
 }
 
-/// Validate that the target database's SQLx migration history matches the
-/// bundled Runledger migrations.
-///
-/// Deprecated compatibility alias for
-/// [`ensure_schema_compatible_after_idempotency_cutover`]. The current schema
-/// compatibility check rejects keyed legacy rows without enqueue request
-/// snapshots, matching the stricter cutover API.
 #[deprecated(
     since = "0.1.2",
     note = "use ensure_schema_compatible_after_idempotency_cutover to make the enqueue request snapshot cutover explicit"
@@ -794,9 +767,6 @@ async fn validate_idempotency_cutover_constraints(
         return Ok(());
     }
 
-    // PostgreSQL validates each table constraint independently. If one
-    // validation succeeds and the other fails, the next startup skips the valid
-    // constraint and retries the remaining one.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "ALTER TABLE {schema}.job_queue
          VALIDATE CONSTRAINT ck_job_queue_idempotency_enqueue_request",

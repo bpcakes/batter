@@ -63,6 +63,9 @@ impl<E> RedactedError<E> {
     pub fn cause(&self) -> &E {
         &self.cause
     }
+    pub(crate) fn reason(&self) -> &'static str {
+        self.reason
+    }
 }
 impl<E> fmt::Display for RedactedError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

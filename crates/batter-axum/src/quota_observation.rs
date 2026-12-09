@@ -96,10 +96,7 @@ pub(crate) struct QuotaObservation(Arc<Mutex<QuotaRecord>>);
 
 impl QuotaObservation {
     pub(crate) fn snapshot(&self) -> QuotaFacts {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .facts
+        crate::lock(&self.0).facts
     }
 }
 
@@ -191,10 +188,7 @@ impl QuotaRecorder {
     pub fn take(request: &mut Request) -> Option<Self> {
         let observation = request.extensions_mut().remove::<QuotaObservation>()?;
         {
-            let mut record = observation
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut record = crate::lock(&observation.0);
             if record.writer_taken {
                 return None;
             }
@@ -207,11 +201,7 @@ impl QuotaRecorder {
     ///
     /// Dropping the returned writer before completion retains `Unresolved`.
     pub fn start(self) -> StartedQuotaRecorder {
-        self.0
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .facts = QuotaFacts::Unresolved;
+        crate::lock(&self.0.0).facts = QuotaFacts::Unresolved;
         StartedQuotaRecorder(self.0)
     }
 }
@@ -222,11 +212,7 @@ impl StartedQuotaRecorder {
     /// Consumes the only writer. A later nonterminal update cannot be expressed.
     /// This does not prove that the adapter's fact matches the native result.
     pub fn finish(self, facts: QuotaTerminalFacts) {
-        self.0
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .facts = facts.into();
+        crate::lock(&self.0.0).facts = facts.into();
     }
 }
 
@@ -249,7 +235,6 @@ mod tests {
         writer.finish(QuotaTerminalFacts::Allowed);
         assert!(QuotaRecorder::take(&mut original).is_none());
 
-        // This clone still contains the extension, unlike the original request.
         let mut after = Request::new(Body::empty());
         *after.extensions_mut() = before.extensions().clone();
         assert!(QuotaRecorder::take(&mut before).is_none());
@@ -276,7 +261,6 @@ mod tests {
                         return false;
                     };
                     writer.start().finish(QuotaTerminalFacts::Allowed);
-                    // A later claimant must not be allowed to replace a dropped writer.
                     true
                 })
             })

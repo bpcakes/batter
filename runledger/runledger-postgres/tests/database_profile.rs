@@ -1,6 +1,7 @@
 use runledger_postgres::{
-    PgSessionProfile, RunledgerDatabase, ensure_schema_compatible_after_idempotency_cutover,
-    migrate_after_idempotency_cutover, run_atomic,
+    PgSessionProfile, PgSessionTimeouts, RunledgerDatabase,
+    ensure_schema_compatible_after_idempotency_cutover, migrate_after_idempotency_cutover,
+    run_atomic,
 };
 use runledger_test_support::{setup_unmigrated_ephemeral_pool, teardown_ephemeral_pool};
 use std::time::Duration;
@@ -21,8 +22,7 @@ async fn profile_setup_failure_is_redacted_but_native_cause_is_inspectable() {
         login,
         login,
         vec!["public".into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )
     .expect("valid profile declaration");
     let marker = "runledger-profile-secret-invalid-timezone";
@@ -88,16 +88,17 @@ async fn authority_schema_and_timeouts_agree_across_all_paths() {
     let options = admin.connect_options();
     let login = options.get_username();
     let profile = |role: &str| {
-        PgSessionProfile::new(
-            login,
-            role,
-            vec![schema.into()],
+        let timeouts = PgSessionTimeouts::new(
             Duration::from_secs(2),
             Duration::from_millis(250),
+            Duration::ZERO,
+            Duration::ZERO,
         )
-        .expect("profile")
-        .with_setting("app.tenant", "tenant-one")
-        .expect("tenant policy")
+        .expect("timeouts");
+        PgSessionProfile::new(login, role, vec![schema.into()], timeouts)
+            .expect("profile")
+            .with_setting("app.tenant", "tenant-one")
+            .expect("tenant policy")
     };
     let migration_db =
         runledger_postgres::low_level::connect_database((*options).clone(), profile(login), 2)
@@ -152,8 +153,7 @@ async fn authority_schema_and_timeouts_agree_across_all_paths() {
         "not_the_authenticated_role",
         &role,
         vec![schema.into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )
     .expect("syntactically valid but wrong profile");
     let mut called = false;
@@ -178,7 +178,6 @@ async fn authority_schema_and_timeouts_agree_across_all_paths() {
     assert!(!public_history);
     serving.pool().close().await;
     migration_db.pool().close().await;
-    // Role is cluster-wide; explicitly remove its grants/ownership before drop.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP OWNED BY {role}; DROP ROLE {role}"
     )))
@@ -189,8 +188,6 @@ async fn authority_schema_and_timeouts_agree_across_all_paths() {
 }
 
 async fn check_reset_and_tampering(database: &RunledgerDatabase, expected: &Observation) {
-    // Return a contaminated session through the ordinary SQLx surface. The
-    // mandatory next-acquisition hook must restore the full declared policy.
     sqlx::raw_sql("RESET ROLE; SET search_path = pg_temp; SET statement_timeout = 0; SET lock_timeout = 0; SET app.tenant = 'wrong'")
         .execute(database.pool()).await.expect("contaminate idle pool session");
     let next: Observation = sqlx::query_as(OBSERVE)
@@ -227,8 +224,6 @@ async fn legacy_hook_control(
     quoted_schema: &str,
 ) {
     let login = options.get_username();
-    // Reproduce the old hook/reset mismatch as a control: ordinary pool work is
-    // downgraded, but the unprofiled foundation runner resets to the login role.
     let set_role = format!(
         "SET ROLE {role}; SET search_path = {quoted_schema}, public; SET statement_timeout = '2s'; SET lock_timeout = '250ms'; SET app.tenant = 'tenant-one'"
     );

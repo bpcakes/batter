@@ -1,6 +1,3 @@
-//! The sole-owner path through the public API only. These tests never install
-//! signal listeners: process-wide signal selection belongs to executable roots.
-
 use super::*;
 use batter_core::{
     BoxError, RegistrationError,
@@ -17,10 +14,8 @@ struct Original;
 #[error("secret cleanup failure in {0}")]
 struct CleanupSecret(&'static str);
 
-/// Deliberately neither `Clone` nor `Debug`.
 struct NotClone(&'static str);
 
-/// Sends the work child's state when the work future is destroyed.
 struct ContextProbe {
     context: OperationContext,
     observed: Option<oneshot::Sender<Result<(), Interruption>>>,
@@ -34,8 +29,6 @@ impl Drop for ContextProbe {
     }
 }
 
-/// Compile-time proof that a type lacks a trait: the call is ambiguous, and
-/// fails to compile, exactly when both blanket implementations apply.
 macro_rules! assert_not_impl {
     ($type:ty: $trait:path) => {{
         trait AmbiguousIfImpl<A> {
@@ -220,7 +213,6 @@ async fn dropping_an_unfinished_finish_cancels_work_downward_and_still_finalizes
     })
     .start_without_signals();
     starting.await.unwrap();
-    // The pending finish future owns the owner; dropping it is owner drop.
     poll_once(owner.finish()).await;
     assert_eq!(destruction.await.unwrap(), Err(Interruption::Cancelled));
     assert_eq!(finalization.await.unwrap(), Err(Interruption::Cancelled));
@@ -238,9 +230,7 @@ async fn owner_drop_before_the_coordinator_runs_invokes_no_factory() {
         Box::pin(async { Ok::<_, Infallible>(()) })
     })
     .start_without_signals();
-    // A current-thread coordinator cannot run before this task yields.
     drop(owner);
-    // Invocation would set the flag before releasing the probe.
     assert!(closed.await.is_err(), "the factory was destroyed");
     assert!(!invoked.load(Ordering::SeqCst));
 }

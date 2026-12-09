@@ -26,8 +26,9 @@ pub use self::events::{
 };
 pub use self::lifecycle::{
     JobCompletionUpdate, JobContinuationOutcome, JobContinuationUpdate,
-    JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureUpdate,
-    JobLeaseIdentity, JobOrdinaryProgressUpdate, JobRunningUpdate, JobSuccessCompletionOutcome,
+    JobFailureCompletionDisposition, JobFailureCompletionOutcome, JobFailureRetry,
+    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate,
+    JobRunningUpdate, JobSuccessCompletionOutcome,
 };
 pub use self::reaper::{
     ReapExpiredLeaseCleanupError, ReapExpiredLeaseCleanupOperation, ReapExpiredLeaseDeferredError,

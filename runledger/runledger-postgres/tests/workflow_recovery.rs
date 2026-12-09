@@ -505,8 +505,8 @@ async fn deleting_only_the_recovery_run_cannot_erase_request_idempotency() {
 
 #[tokio::test]
 async fn oversized_recovery_request_key_is_rejected_before_storage() {
-    let (pool, database) =
-        setup_ephemeral_pool("workflow_recovery_request_key_validation", 2).await;
+    let pool = DbPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    pool.close().await;
     let oversized_request_key = "x".repeat(513);
     let error = recover_workflow_run(
         &pool,
@@ -524,8 +524,7 @@ async fn oversized_recovery_request_key_is_rejected_before_storage() {
     };
     assert_eq!(error.category(), QueryErrorCategory::Validation);
     assert_eq!(error.code(), "workflow.invalid_recovery_request_key");
-
-    teardown_ephemeral_pool(pool, database).await;
+    assert!(error.source_arc().is_none());
 }
 
 #[tokio::test]

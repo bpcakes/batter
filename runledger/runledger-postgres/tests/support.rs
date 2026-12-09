@@ -13,15 +13,14 @@ use serde_json::Value;
 use sqlx::types::Uuid;
 
 pub async fn profiled_database(pool: &DbPool) -> runledger_postgres::RunledgerDatabase {
-    use runledger_postgres::PgSessionProfile;
+    use runledger_postgres::{PgSessionProfile, PgSessionTimeouts};
     let options = pool.connect_options();
     let login = options.get_username();
     let profile = PgSessionProfile::new(
         login,
         login,
         vec!["public".into()],
-        std::time::Duration::ZERO,
-        std::time::Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )
     .expect("valid test profile");
     runledger_postgres::low_level::connect_database((*options).clone(), profile, 1)
@@ -29,8 +28,6 @@ pub async fn profiled_database(pool: &DbPool) -> runledger_postgres::RunledgerDa
         .expect("profiled test database")
 }
 
-/// Explicit public/direct-login policy for legacy migration fixtures. This is
-/// test setup, not an API that infers production policy from a pool.
 pub async fn migrate_profiled(
     pool: &DbPool,
 ) -> Result<(), runledger_postgres::SchemaCompatibilityError> {

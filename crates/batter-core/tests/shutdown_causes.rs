@@ -74,7 +74,6 @@ async fn ready_request_precedes_an_unobserved_finite_error() {
             receipt.wait().await,
             Err(ProcessTaskError::Failed(_))
         ));
-        // The task completed while its coordinator was not polled.
         assert!(!handle.status().is_draining());
         handle.request();
         let report = driver.await;
@@ -104,8 +103,6 @@ async fn ready_request_precedes_an_unobserved_critical_error() {
         let driver = supervisor.run_until(pending());
         tokio::pin!(driver);
         poll_once(driver.as_mut()).await;
-        // On this current-thread runtime, the component returns before the
-        // receiver resumes. The coordinator has not observed that return.
         observed.await.unwrap();
         assert!(!handle.status().is_draining());
         handle.request();

@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use runledger_postgres::{
-    MigrationTimeoutSetting, OnlineIndexPhase, PgSessionProfile, RunledgerDatabase,
-    SchemaCompatibilityError, migrate_after_idempotency_cutover,
+    MigrationTimeoutSetting, OnlineIndexPhase, PgSessionProfile, PgSessionTimeouts,
+    RunledgerDatabase, SchemaCompatibilityError, migrate_after_idempotency_cutover,
     prepare_online_indexes_for_external_migrator,
 };
 
@@ -21,8 +21,10 @@ use online_wire::{Fault, Relay};
 fn relayed_database(harness: &Harness, relay: &Relay, bound: Duration) -> RunledgerDatabase {
     let options = harness.pool.connect_options();
     let login = options.get_username();
-    let profile = PgSessionProfile::new(login, login, vec!["public".into()], Duration::ZERO, bound)
-        .expect("profile");
+    let timeouts = PgSessionTimeouts::new(Duration::ZERO, bound, Duration::ZERO, Duration::ZERO)
+        .expect("timeouts");
+    let profile =
+        PgSessionProfile::new(login, login, vec!["public".into()], timeouts).expect("profile");
     // The eager constructor probes and closes a separate connection first;
     // this one-session relay targets the lazy pool's actual migration session.
     runledger_postgres::low_level::connect_database_lazy(
@@ -58,10 +60,6 @@ async fn poll_response_expires(prepare: bool, deliver_late: bool) {
          AND database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()))"
     ).fetch_one(&harness.pool).await.expect("server acquired the lock"));
     if deliver_late {
-        // Deliver the complete successful response, but do not poll the runner
-        // until after expiry. The active runtime processes socket readiness.
-        // Tokio's timeout polls the inner future first: the post-response check
-        // must still refuse this already-ready success.
         relay.release_response().await;
         tokio::time::sleep(bound + Duration::from_millis(100)).await;
     }

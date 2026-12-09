@@ -1,17 +1,10 @@
-//! Owner-applied native migrations and the application's own objects.
-
 use super::policy::{APPLICATION_RELATION, APPLICATION_ROUTINE};
-use super::support::{Fixture, Result, exec, quote};
-use batter::runledger::{PgSessionProfile, RunledgerDatabase};
+use super::support::{Fixture, Result, exec, limiter_schema, quote};
+use batter::runledger::{PgSessionProfile, PgSessionTimeouts, RunledgerDatabase};
 use batter::runlimit::postgres::attempts::PostgresAttemptLimiter;
 use batter::runlimit::postgres::{PostgresGcraLimiter, PostgresLimiter};
 use std::time::Duration;
 
-/// Apply the native schemas as their owner and create the application objects.
-///
-/// Runledger and Runlimit keep separate schemas, so each owns its own
-/// `_sqlx_migrations` history and neither migrator has to tolerate the other's
-/// versions.
 pub(crate) async fn install(fixture: &mut Fixture) -> Result {
     let owner = fixture.names.owner.clone();
     let jobs = fixture.names.jobs.clone();
@@ -24,11 +17,15 @@ pub(crate) async fn install(fixture: &mut Fixture) -> Result {
     fixture.track(database.pool().clone());
 
     let quota_pool = fixture.pool(&owner, &[&quotas]).await?;
-    PostgresLimiter::new(quota_pool.clone()).migrate().await?;
-    PostgresGcraLimiter::new(quota_pool.clone())
+    PostgresLimiter::new(quota_pool.clone(), limiter_schema(&quotas))
         .migrate()
         .await?;
-    PostgresAttemptLimiter::new(quota_pool).migrate().await?;
+    PostgresGcraLimiter::new(quota_pool.clone(), limiter_schema(&quotas))
+        .migrate()
+        .await?;
+    PostgresAttemptLimiter::new(quota_pool, limiter_schema(&quotas))
+        .migrate()
+        .await?;
 
     let owner_pool = fixture.pool(&owner, &[&application]).await?;
     let mut owned = owner_pool.acquire().await?;
@@ -44,8 +41,6 @@ pub(crate) async fn install(fixture: &mut Fixture) -> Result {
             quote(&application),
             quote(APPLICATION_ROUTINE)
         ),
-        // Same-named relations in an out-of-scope schema. Grants here must never
-        // satisfy a requirement on the selected native schema.
         format!(
             "CREATE TABLE {}.job_enqueue_intents (id uuid PRIMARY KEY, enqueue_request jsonb)",
             quote(&shadow)
@@ -59,9 +54,6 @@ pub(crate) async fn install(fixture: &mut Fixture) -> Result {
     }
     drop(owned);
 
-    // The native trigger functions stay trusted and installed while serving
-    // logins and PUBLIC hold no EXECUTE on them. Application routines follow the
-    // application's own PUBLIC policy, declared per composition.
     for schema in [&jobs, &quotas, &application] {
         exec(
             &mut fixture.admin,
@@ -75,7 +67,6 @@ pub(crate) async fn install(fixture: &mut Fixture) -> Result {
     Ok(())
 }
 
-/// A profiled Runledger database for `role` over the authoritative jobs schema.
 pub(crate) fn runledger_database(
     fixture: &Fixture,
     role: &str,
@@ -86,8 +77,7 @@ pub(crate) fn runledger_database(
         role,
         role,
         vec![schema.to_owned()],
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
     )?;
     Ok(
         batter::runledger::native::postgres::low_level::connect_database_lazy(
@@ -101,7 +91,6 @@ pub(crate) fn runledger_database(
     )
 }
 
-/// Grant the application's explicitly permitted PUBLIC delivery.
 pub(crate) async fn permit_public_application_delivery(fixture: &mut Fixture) -> Result {
     let application = fixture.names.application.clone();
     for statement in [

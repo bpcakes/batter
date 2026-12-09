@@ -1,7 +1,5 @@
 use super::*;
 
-/// Accept one provider effect, kill the real worker before its response, then
-/// require ordinary process restart to reconcile without another mutation.
 pub async fn crash_and_restart(pool: PgPool) -> ProbeResult {
     initialize_schema(&pool).await?;
     let submitted = submit(&pool, RECORD, "provider-crash-window", 1).await?;

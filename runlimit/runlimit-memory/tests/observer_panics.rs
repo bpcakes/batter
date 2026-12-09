@@ -116,7 +116,9 @@ fn attempt_returns_receipt_and_completion_despite_observer_payload() {
         AttemptOutcome::Abandoned,
     ] {
         let observer = Arc::new(PanickingObserver::default());
-        let store = MemoryAttemptLimiter::with_clock(NonZeroUsize::new(1).unwrap(), FrozenClock)
+        let store = MemoryAttemptLimiter::builder(NonZeroUsize::new(1).unwrap())
+            .with_clock(FrozenClock)
+            .build()
             .with_observer(observer.clone());
         let period = |ms| QuotaPeriod::new(Duration::from_millis(ms)).unwrap();
         let policy = AttemptPolicy::new(

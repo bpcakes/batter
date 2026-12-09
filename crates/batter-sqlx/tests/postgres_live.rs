@@ -121,7 +121,6 @@ async fn interrupt(fixture: &mut Fixture, mode: Stop) -> Result {
                 )?;
             }
         }
-        // The server still owns this blocked SQL after client task destruction.
         fixture.blocked(pid).await?;
         require!(
             fixture.pool.size() == 0,
@@ -281,9 +280,6 @@ async fn success(fixture: &mut Fixture) -> Result {
         )
         .await?;
     }
-    // Sessions no longer expose typed begin/drop/forget compositions. Their
-    // absence is compile-fail tested; atomic_live covers the owned runner and
-    // the single low-level owner's completion and cancellation disposition.
     bounded(fixture.pool.close()).await?;
     Ok(())
 }
@@ -304,8 +300,7 @@ async fn acknowledged_transactions_reuse_and_abandoned_transactions_retire() -> 
 )]
 async fn verification_uses_one_read_only_snapshot_and_preserves_ledger_policy() -> Result {
     use futures_util::FutureExt as _;
-    let url = std::env::var("DATABASE_URL")
-        .map_err(|_| std::io::Error::other("live checks require DATABASE_URL"))?;
+    let url = support::live_url("DATABASE_URL", "live checks require DATABASE_URL")?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect(&url)
@@ -695,7 +690,6 @@ async fn ordinary_return(fixture: &mut Fixture) -> Result {
             _ = stop_rx => {},
             _ = sqlx::query("SELECT pg_advisory_lock($1)").bind(key).execute(&mut *connection) => {},
         }
-        // The original SQLx pool-return behavior: asynchronous health ping.
         drop(connection);
     });
     let body = async {

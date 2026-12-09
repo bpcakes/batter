@@ -1,8 +1,9 @@
 //! Framework-neutral contracts shared by Runlimit storage backends.
 //!
 //! This crate defines anchored fixed-window and GCRA policies, opaque subject
-//! keys, checks, and backend-independent decisions. It deliberately contains
-//! no async runtime, transport framework, or persistence integration.
+//! keys, checks, and backend-independent decisions. Its own code uses no async
+//! runtime, transport framework, or persistence integration, although its
+//! `batter-core` dependency brings Tokio into the build.
 //!
 //! Applications own subject normalization and policy selection. Raw subjects
 //! should be converted to policy-bound [`PolicySubject`] values with
@@ -19,6 +20,7 @@ mod batch;
 mod check;
 mod counter;
 mod decision;
+mod diagnostic;
 pub mod gcra;
 mod identifier;
 mod key;
@@ -31,8 +33,9 @@ pub use batch::{BatchError, validate_batch};
 pub use check::{Check, CheckError};
 pub use counter::CounterKey;
 pub use decision::{
-    Admitted, AdmittedView, Allowance, BatchDecision, BatchDecisionView, Decision, DecisionError,
-    DecisionView, Delay, Denial, QuotaDenial,
+    Admitted, AdmittedView, Allowance, AvailableExceedsCapacity, BatchDecision, BatchDecisionView,
+    Decision, DecisionView, Delay, Denial, DeniedIndexOutOfRange, EmptyAllowedBatch, QuotaDenial,
+    UsageExceedsCapacity,
 };
 pub use identifier::{IdentifierError, MAX_IDENTIFIER_LENGTH, PolicyId, ScopeId};
 pub use key::{KeyHasher, KeyHasherError, PolicySubject, SubjectKey};

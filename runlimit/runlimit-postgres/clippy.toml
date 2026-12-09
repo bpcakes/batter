@@ -1,0 +1,87 @@
+# Clippy reads the nearest clippy.toml only, so this file replaces
+# runlimit/clippy.toml for runlimit-postgres and repeats its settings first.
+cognitive-complexity-threshold = 20
+
+# This crate sends SQL text only through `statements::Statement::query`, and
+# a bound statement runs only inside a transaction whose `search_path` is
+# pinned to the limiter's schema. These are the sqlx 0.9 entry points that
+# accept SQL text, hold a query value, open a transaction with SQL text, take
+# advisory locks outside a transaction or run migrations; Clippy resolves each
+# call, import, rename and trait method to them. `src/statements/probes.rs`
+# calls a sample of these entries under expectations, so the build fails if
+# this file stops being read, and Clippy itself warns when an entry stops
+# resolving.
+disallowed-methods = [
+    { path = "sqlx::query", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_with", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_as", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_as_with", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_scalar", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_scalar_with", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::raw_sql", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::Executor::execute", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Executor::execute_many", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Executor::fetch", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Executor::fetch_many", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Executor::fetch_all", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Executor::fetch_one", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Executor::fetch_optional", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Executor::prepare", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Executor::prepare_with", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Executor::describe", reason = "statements run only through a bounded, search_path-pinned transaction" },
+    { path = "sqlx::Connection::begin_with", reason = "it opens a transaction with caller-supplied SQL text" },
+    { path = "sqlx::Pool::begin_with", reason = "it opens a transaction with caller-supplied SQL text" },
+    { path = "sqlx::Pool::try_begin_with", reason = "it opens a transaction with caller-supplied SQL text" },
+    { path = "sqlx::Transaction::begin", reason = "it opens a transaction with caller-supplied SQL text" },
+    { path = "sqlx::postgres::PgConnection::copy_in_raw", reason = "it runs a COPY statement from SQL text" },
+    { path = "sqlx::postgres::PgConnection::copy_out_raw", reason = "it runs a COPY statement from SQL text" },
+    { path = "sqlx::postgres::PgPoolCopyExt::copy_in_raw", reason = "it runs a COPY statement from SQL text" },
+    { path = "sqlx::postgres::PgPoolCopyExt::copy_out_raw", reason = "it runs a COPY statement from SQL text" },
+    { path = "sqlx::SqlSafeStr::into_sql_str", reason = "it makes SQL text acceptable to sqlx" },
+    { path = "sqlx::migrate::Migrator::new", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrator::run", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrator::run_to", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrator::run_direct", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrator::undo", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrator::dangerous_set_table_name", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrator::create_schema", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrator::skip", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::apply", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::revert", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::skip", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::create_schema_if_not_exists", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::ensure_migrations_table", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::lock", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::unlock", reason = "migrations run only through PgLimiterBase::migrate, under the pinned schema" },
+    { path = "sqlx::migrate::Migrate::dirty_version", reason = "it reads migration history with SQL text outside a Statement" },
+    { path = "sqlx::migrate::Migrate::list_applied_migrations", reason = "it reads migration history with SQL text outside a Statement" },
+]
+disallowed-types = [
+    { path = "sqlx::AssertSqlSafe", reason = "it makes SQL text acceptable to sqlx" },
+    { path = "sqlx::SqlStr", reason = "SQL text comes only from a Statement" },
+    { path = "sqlx::QueryBuilder", reason = "it builds SQL text; SQL text comes only from a Statement" },
+    { path = "sqlx::query_builder::Separated", reason = "it appends SQL text to a builder; SQL text comes only from a Statement" },
+    { path = "sqlx::RawSql", reason = "it holds SQL text outside a Statement" },
+    { path = "sqlx::postgres::PgListener", reason = "it builds LISTEN statements from channel names" },
+    { path = "sqlx::postgres::PgAdvisoryLock", reason = "it calls advisory-lock functions outside a bounded transaction" },
+    { path = "sqlx::postgres::PgAdvisoryLockGuard", reason = "it calls advisory-lock functions outside a bounded transaction" },
+    { path = "sqlx::query::Query", reason = "a query value is held only by transaction::Bound" },
+    { path = "sqlx::query::QueryAs", reason = "a query value is held only by transaction::Bound" },
+    { path = "sqlx::query::QueryScalar", reason = "a query value is held only by transaction::Bound" },
+    { path = "sqlx::query::Map", reason = "a query value is held only by transaction::Bound" },
+]
+# Query macros need a database or offline data to compile, so none is probed.
+disallowed-macros = [
+    { path = "sqlx::query", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_unchecked", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_file", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_file_unchecked", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_as", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_as_unchecked", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_file_as", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_file_as_unchecked", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_scalar", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_scalar_unchecked", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_file_scalar", reason = "run SQL only through statements::Statement::query" },
+    { path = "sqlx::query_file_scalar_unchecked", reason = "run SQL only through statements::Statement::query" },
+]

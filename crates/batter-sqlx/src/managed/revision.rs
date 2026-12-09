@@ -1,5 +1,3 @@
-//! Application-owned ordering, enforced by the managed apply owner.
-
 use std::fmt;
 
 /// A positive application-declared release order, representable as PostgreSQL bigint.

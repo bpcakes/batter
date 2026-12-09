@@ -1,5 +1,3 @@
-//! Retained ownership and report outcomes when a separately provisioned login
-//! cannot open its fixture pool.
 use std::{
     sync::{
         Arc, Mutex,
@@ -15,7 +13,7 @@ use batter::{
         test_support::{BodyFailure, ConnectionPlan, FixtureError, FixtureSuite, PlannedPool},
     },
 };
-use runledger_postgres::PgSessionProfile;
+use runledger_postgres::{PgSessionProfile, PgSessionTimeouts};
 use sqlx::postgres::PgPoolOptions;
 
 use super::{
@@ -25,7 +23,6 @@ use super::{
     fixture_run,
 };
 
-/// SQLSTATE of a native database error, if the error is one.
 pub(super) fn code(error: &sqlx::Error) -> Option<String> {
     error
         .as_database_error()
@@ -46,9 +43,6 @@ pub async fn rejected_login_retained() -> ProbeResult {
     .await
 }
 
-/// A sibling acquisition with the real password proves the role authenticates,
-/// so the rejected sibling fails on its credentials. The body handles the
-/// delivered error; the report must still retain the same cause.
 async fn owned_rejection(role: &str, password: &str) -> ProbeResult {
     let mut accepted = ConnectionPlan::declare(0);
     let login = accepted.pool(PlannedPool::password_login(one(), role, secret(password)));
@@ -94,8 +88,6 @@ async fn owned_rejection(role: &str, password: &str) -> ProbeResult {
     Ok(())
 }
 
-/// The rejected login is declared first. The later eager pool still exists,
-/// connects on its own and is closed by the driver before lease cleanup.
 async fn rejection_before_eager_pool(role: &str, password: &str) -> ProbeResult {
     let connected = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&connected);
@@ -150,9 +142,6 @@ async fn low_level_rejection(role: &str, password: &str) -> ProbeResult {
     let suite = FixtureSuite::new(harness.clone());
     let names = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&names);
-    // Declared after the rejected login and eager: it exists only if the
-    // low-level path constructed every pool before the first check, and close
-    // waits for its connection, so the name is recorded before `Connect` returns.
     let owner = one()
         .min_connections(1)
         .idle_timeout(None)
@@ -194,17 +183,13 @@ async fn low_level_rejection(role: &str, password: &str) -> ProbeResult {
     Ok(())
 }
 
-/// The login authenticates, but its declared session policy names an effective
-/// role it cannot assume. SQLx discards each connection whose after_connect
-/// fails and retries until acquisition expires.
 pub async fn session_policy_failure_retained() -> ProbeResult {
     with_login(|role, password| async move {
         let profile = Arc::new(PgSessionProfile::new(
             role.clone(),
             "pg_read_all_stats",
             vec!["public".into()],
-            Duration::ZERO,
-            Duration::ZERO,
+            PgSessionTimeouts::disabled(),
         )?);
         let first = Arc::new(Mutex::new(None));
         let recorder = Arc::clone(&first);
@@ -260,7 +245,6 @@ pub async fn session_policy_failure_retained() -> ProbeResult {
     .await
 }
 
-/// Profile failures carry the native cause inside a redacted `SqlxFailure`.
 fn native_code(error: &sqlx::Error) -> Option<String> {
     match error {
         sqlx::Error::Configuration(source) => source

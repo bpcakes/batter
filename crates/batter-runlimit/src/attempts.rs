@@ -70,7 +70,7 @@ use runlimit_core::attempts::{
     AttemptOutcome, AttemptSubject, StagedAttemptCompletion, observe_attempt_safely,
 };
 use runlimit_postgres::{
-    CheckError, PostgresConfig,
+    CheckError, PostgresConfig, PostgresSchema,
     attempts::{PgAttemptClaimResult, PgAttemptReceipt, PostgresAttemptLimiter},
 };
 use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc};
@@ -279,8 +279,10 @@ impl AttemptRunner {
                 "attempt runner requires one authoritative schema, without fallback schemas".into(),
             ));
         }
+        let schema = PostgresSchema::new(database.profile().schema())
+            .map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
         Ok(Self {
-            limiter: PostgresAttemptLimiter::new(database.pool().clone()),
+            limiter: PostgresAttemptLimiter::new(database.pool().clone(), schema),
             database,
             observer: None,
         })
@@ -419,8 +421,6 @@ impl AttemptRunner {
         .await
     }
 
-    // Native admission owns its own pool acquisition and transaction. Erase it
-    // once, like the atomic birth, so neither enters the caller's future.
     fn admit<'a>(&'a self, subject: AttemptSubject<'a>) -> NativeAdmission<'a> {
         Box::pin(self.limiter.admit(subject))
     }

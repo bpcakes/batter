@@ -48,7 +48,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let budget = RuntimeShutdownBudget::new(Duration::from_secs(30), Duration::from_secs(5))?;
     let database = database::connect(&std::env::var("DATABASE_URL")?).await?;
     let pool = database.pool().clone();
-    // For a fresh database. Existing deployments must follow the migration runbook.
     runledger_postgres::migrate_after_idempotency_cutover(&database).await?;
     let catalog = JobCatalog::new().handler(PrintGreeting);
     catalog.sync_definitions(&pool).await?;

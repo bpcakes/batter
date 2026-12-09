@@ -1,11 +1,14 @@
 //! Opt-in GCRA tests using disposable PostgreSQL schemas.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests provision and inspect database state with their own SQL"
+)]
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    ops::Deref,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use runlimit_core::{
@@ -17,18 +20,22 @@ use runlimit_postgres::{
     BatchCheckError, CREATE_RUNLIMIT_GCRA_SQL, CheckError, GCRA_MIGRATOR,
     INDEX_RUNLIMIT_GCRA_SHARD_EXPIRY_SQL, MIGRATOR, PostgresConfig, PostgresGcraLimiter,
 };
-use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
+use support::{IsolatedSchema, key_in_capacity_shard};
 use tokio::sync::Barrier;
 
 #[path = "gcra/clock.rs"]
 mod clock;
+mod support;
 
-static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+struct Database(IsolatedSchema);
 
-struct Database {
-    pool: PgPool,
-    admin: PgPool,
-    schema: String,
+impl Deref for Database {
+    type Target = IsolatedSchema;
+
+    fn deref(&self) -> &IsolatedSchema {
+        &self.0
+    }
 }
 
 impl Database {
@@ -39,62 +46,15 @@ impl Database {
     }
 
     async fn unmigrated() -> Self {
-        let url = std::env::var("RUNLIMIT_POSTGRES_TEST_DATABASE_URL")
-            .expect("disposable PostgreSQL URL required");
-        let admin = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
-            .await
-            .unwrap();
-        let schema = format!(
-            "runlimit_gcra_{}_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
-        );
-        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let target = schema.clone();
-        let pool = PgPoolOptions::new()
-            .max_connections(40)
-            .after_connect(move |connection, _| {
-                let query = format!("SET search_path = {target}, pg_catalog");
-                Box::pin(async move {
-                    sqlx::query(AssertSqlSafe(query))
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect(&url)
-            .await
-            .unwrap();
-        Self {
-            pool,
-            admin,
-            schema,
-        }
+        Self(IsolatedSchema::create("gcra", 40).await)
     }
 
     fn limiter(&self) -> PostgresGcraLimiter {
-        PostgresGcraLimiter::new(self.pool.clone())
+        PostgresGcraLimiter::new(self.pool.clone(), self.limiter_schema())
     }
 
     async fn teardown(self) {
-        self.pool.close().await;
-        sqlx::query(AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
-        self.admin.close().await;
+        self.0.teardown().await;
     }
 
     async fn freeze_time(&self) -> u64 {
@@ -144,9 +104,7 @@ fn policy(quota: u64, millis: u64, burst: u64) -> GcraPolicy {
 }
 
 fn subject(id: u8, shard: u8, policy: &GcraPolicy) -> SubjectKey {
-    let mut bytes = [id; 32];
-    bytes[0] = shard ^ policy.fingerprint().as_bytes()[0];
-    SubjectKey::from_digest(bytes)
+    key_in_capacity_shard(policy, shard, id)
 }
 
 #[derive(Default)]
@@ -187,7 +145,8 @@ async fn invalid_batches_and_unpolled_futures_do_not_access_the_database() {
         .connect_lazy("postgresql://invalid:invalid@127.0.0.1:1/invalid")
         .unwrap();
     let recorder = Arc::new(Recorder::default());
-    let limiter = PostgresGcraLimiter::new(pool).with_observer(recorder.clone());
+    let limiter =
+        PostgresGcraLimiter::new(pool, support::default_schema()).with_observer(recorder.clone());
     let policy = policy(1, 1000, 1);
     let check = Check::new(subject(1, 1, &policy).bind(&policy));
     drop(Limiter::check(&limiter, &check));
@@ -214,7 +173,7 @@ async fn installation_is_opt_in_and_preserves_unrelated_migrations() {
         .unwrap();
     assert!(absent);
     db.limiter().migrate().await.unwrap();
-    runlimit_postgres::PostgresLimiter::new(db.pool.clone())
+    runlimit_postgres::PostgresLimiter::new(db.pool.clone(), db.limiter_schema())
         .migrate()
         .await
         .unwrap();
@@ -475,8 +434,6 @@ async fn cleanup_clamps_regressing_clock_and_recreated_counter_cannot_refill_twi
     let db = Database::new().await;
     let policy = policy(1, 1000, 1);
     db.seed_historical_counter(&policy).await;
-    // Retain a future observation while the actual PostgreSQL clock is behind
-    // it. This models a backward clock adjustment without changing server time.
     let logical_time = db.freeze_time().await;
     let limiter = db.limiter();
     assert_eq!(limiter.cleanup_expired(1).await.unwrap(), 1);
@@ -508,8 +465,6 @@ async fn cleanup_reclaims_full_shard_at_logical_expiry_while_wall_clock_is_behin
     assert!(limiter.check(&old).await.unwrap().permits_request());
     assert_eq!(limiter.cleanup_expired(1).await.unwrap(), 0);
 
-    // A committed clock observation has reached expiry, then the physical
-    // clock regresses below both. Cleanup must use the committed boundary.
     let expiry = i64::try_from(start + 1000).unwrap();
     sqlx::query("UPDATE runlimit_gcra_shards SET observed_at_ms = $1 WHERE capacity_shard = 0")
         .bind(expiry)
@@ -556,7 +511,6 @@ async fn logical_expiry_cleanup_skips_busy_shards_and_preserves_other_shards_clo
                 .permits_request()
         );
     }
-    // Shards 0 and 1 have observed their counters' expiry, but shard 2 has not.
     sqlx::query(
         "UPDATE runlimit_gcra_shards SET observed_at_ms = $1 WHERE capacity_shard IN (0, 1)",
     )
@@ -606,8 +560,6 @@ async fn cleanup_advances_each_candidate_shard_on_its_own_clock() {
     ] {
         assert!(limiter.check(&check).await.unwrap().permits_request());
     }
-    // Shard 0 kept a watermark far ahead of shard 1, as after a clock regression.
-    // Shard 1 has only observed the expiry of its short counter.
     let ahead = i64::try_from(start + 120_000).unwrap();
     let own = i64::try_from(start + 1000).unwrap();
     sqlx::query("UPDATE runlimit_gcra_shards SET observed_at_ms = CASE capacity_shard WHEN 0 THEN $1 ELSE $2 END WHERE capacity_shard IN (0, 1)")
@@ -623,7 +575,6 @@ async fn cleanup_advances_each_candidate_shard_on_its_own_clock() {
     .fetch_all(&db.pool)
     .await
     .unwrap();
-    // Shard 1 keeps its own clock, so its still-active counter survives.
     assert_eq!(clocks, [(0, ahead, 0), (1, own, 1)]);
     db.teardown().await;
 }
@@ -703,7 +654,6 @@ async fn database_ceiling_enforces_bounds_even_for_direct_inserts() {
     let db = Database::new().await;
     let policy = policy(1, 1000, 1);
     let key = subject(1, 0, &policy);
-    // Simulate a full ledger without spending time on 65,536 fixture rows.
     sqlx::query("UPDATE runlimit_gcra_shards SET row_count = 65536 WHERE capacity_shard = 0")
         .execute(&db.pool)
         .await
@@ -749,8 +699,6 @@ async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
             ConsumptionStatus::PossiblyConsumed
         )]
     );
-    // The injected server timeout rolls back this particular commit. The API
-    // conservatively reports uncertainty rather than generalizing this fact.
     assert_eq!(db.row_count().await, 0);
     db.teardown().await;
 }
@@ -774,7 +722,7 @@ async fn cancellation_before_admission_cannot_late_commit() {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let waiters: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT capacity_shard, row_count, observed_at_ms FROM runlimit_gcra_shards%'")
-                .fetch_one(&db.admin).await.unwrap();
+                .fetch_one(&db.admin_pool).await.unwrap();
             if waiters > 0 { break; }
             tokio::task::yield_now().await;
         }

@@ -5,8 +5,6 @@ use thiserror::Error;
 mod environment;
 pub use environment::JobsEnvironmentError;
 
-/// Maximum batch size accepted by runtime worker, intent promoter, scheduler,
-/// and reaper loops.
 pub const JOBS_CLAIM_BATCH_SIZE_MAX: i64 = 1_000;
 
 #[derive(Debug, Clone)]
@@ -21,11 +19,6 @@ pub struct JobsConfig {
     pub reaper_retry_delay_ms: i32,
 }
 
-/// Polling and batch controls for durable enqueue-intent promotion.
-///
-/// [`crate::Supervisor`] derives these values from [`JobsConfig`] by default so
-/// existing deployments keep their current behavior. Use this type when intent
-/// traffic needs a cadence independent from ordinary queue claiming.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct IntentPromoterConfig {
     poll_interval: Duration,

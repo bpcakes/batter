@@ -3,10 +3,6 @@ use runledger_core::jobs::{JobStatus, JobTypeName};
 use serde_json::Value;
 use sqlx::types::Uuid;
 
-/// Maximum page size accepted by public job and workflow list APIs.
-///
-/// This bounds accidental unbounded reads from admin/TUI surfaces while still
-/// allowing operators to inspect a large page when needed.
 pub const JOB_LIST_PAGE_LIMIT_MAX: i64 = 1_000;
 
 /// Explicit visibility for job, event, log, enqueue-intent, and metrics reads.
@@ -16,11 +12,8 @@ pub const JOB_LIST_PAGE_LIMIT_MAX: i64 = 1_000;
 /// or cancellation permission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobReadScope {
-    /// Match only rows whose job or intent has a NULL organization.
     Global,
-    /// Match only rows belonging to this exact organization.
     Organization(Uuid),
-    /// Match both global and organization-owned rows.
     Admin,
 }
 
@@ -41,7 +34,6 @@ impl JobReadScope {
     }
 }
 
-/// Explicit-scope input for listing jobs.
 #[derive(Clone, Debug)]
 pub struct JobReadListFilter<'a> {
     pub scope: JobReadScope,
@@ -52,17 +44,10 @@ pub struct JobReadListFilter<'a> {
     pub offset: i64,
 }
 
-/// Authorization scope for canceling a job.
-///
-/// Unlike legacy cancellation APIs that use `None` as an admin wildcard, this
-/// type distinguishes an exact global job from an explicit admin operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobCancellationScope {
-    /// Match only a job whose `organization_id` is `NULL`.
     Global,
-    /// Match only a job owned by this exact organization.
     Organization(Uuid),
-    /// Match the job regardless of its organization.
     Admin,
 }
 
@@ -82,19 +67,12 @@ pub struct JobMetricsRecord {
     pub p95_duration_ms_24h: Option<f64>,
 }
 
-/// Continuation-specific operational signals for one job type.
-///
-/// Kept separate from [`JobMetricsRecord`] so adding continuation visibility
-/// does not break downstream code that constructs the established metrics DTO.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct JobContinuationMetricsRecord {
     pub job_type: JobTypeName,
-    /// Successful handler continuations recorded during the last 24 hours.
     pub continued_24h: i64,
-    /// Pending or leased jobs whose current run was created by continuation.
     pub active_continued_count: i64,
-    /// Highest current run number among those continuation-created runs.
     pub max_active_run_number: i32,
 }
 

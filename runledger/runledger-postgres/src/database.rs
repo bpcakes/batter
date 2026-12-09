@@ -1,7 +1,6 @@
-//! Declared Runledger database authority shared by ordinary and atomic access.
 use crate::DbPool;
 use batter_sqlx::PgProfiledPool;
-pub use batter_sqlx::{PgProfileError, PgSessionProfile};
+pub use batter_sqlx::{PgProfileError, PgSessionProfile, PgSessionTimeouts};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 /// A pool whose acquisitions establish the declared database profile. There is
@@ -56,17 +55,6 @@ impl RunledgerDatabase {
         Ok(Self { database })
     }
 
-    /// Connect under explicit policy. Schemas/roles must already exist; this does
-    /// not provision them. A direct probe preserves configuration errors rather
-    /// than reducing them to a pool retry timeout. Zero capacity is rejected.
-    /// Runledger admits one ordinary schema, without fallback schemas. Its path
-    /// uses the implicit catalog first and pg_temp last. Qualify application
-    /// objects located elsewhere. Use a separate declared migration role when
-    /// serving credentials intentionally lack DDL privileges.
-    /// Profile reset/setup failures have redacted default Debug/Display, with
-    /// the original error retained inside a `batter_sqlx::SqlxFailure` payload
-    /// of `sqlx::Error::Configuration`. Connection-establishment errors remain
-    /// native SQLx errors; this is not a blanket log-redaction guarantee.
     pub(crate) async fn connect(
         options: PgConnectOptions,
         profile: PgSessionProfile,
@@ -83,19 +71,6 @@ impl RunledgerDatabase {
         })
     }
 
-    /// Construct a lazy, profiled pool for an application-owned startup and
-    /// cleanup boundary. Every acquisition establishes and verifies policy before
-    /// yielding a connection. Construction does not await connectivity; SQLx
-    /// may start minimum-connection maintenance in the background. Reserve pool
-    /// cleanup before construction and register close before yielding control.
-    /// Native capacity/lifetime settings are preserved, but all three session
-    /// hooks are replaced: authority must be declared in the profile, not hooks.
-    /// Returned sessions are reset and verified before becoming idle. Failed
-    /// restoration discards the connection; `try_*` calls can return `None`
-    /// while asynchronous release cleanup is still running.
-    /// Setup errors reach SQLx's hook logging with redacted default formatting.
-    /// Deliberate source inspection, independent query/notice logging and server
-    /// logs remain application/operator responsibilities.
     pub(crate) fn connect_lazy(
         options: PgConnectOptions,
         profile: PgSessionProfile,
@@ -136,12 +111,10 @@ impl RunledgerDatabase {
         self.database.pool()
     }
 
-    /// Declared policy, immutable for the lifetime of this pool.
     pub fn profile(&self) -> &PgSessionProfile {
         self.database.profile()
     }
 
-    /// Authoritative schema; all migration/verification relation names use it.
     pub fn schema(&self) -> &str {
         self.profile().schema()
     }

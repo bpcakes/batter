@@ -2,9 +2,8 @@
 #[allow(dead_code, reason = "shared support; this crate uses part of it")]
 mod support;
 
-use batter_sqlx::PgSessionProfile;
+use batter_sqlx::{PgSessionProfile, PgSessionTimeouts};
 use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
-use std::time::Duration;
 use support::{Result, bounded, combine, require};
 
 // This target runs separately from atomic_live: the function ACL is shared by
@@ -13,7 +12,11 @@ use support::{Result, bounded, combine, require};
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profiles_use_effective_role_function_permissions() -> Result {
-    let options = std::env::var("BATTER_SQLX_ADMIN_URL")?.parse()?;
+    let options = support::live_url(
+        "BATTER_SQLX_ADMIN_URL",
+        "live checks require BATTER_SQLX_ADMIN_URL",
+    )?
+    .parse()?;
     let mut admin = bounded(PgConnection::connect_with(&options)).await??;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let login = format!("profile_login_{suffix}");
@@ -73,8 +76,6 @@ async fn profiles_use_effective_role_function_permissions() -> Result {
 }
 
 async fn restore_then_cleanup(admin: &mut PgConnection, restore: &str, cleanup: &str) -> Result {
-    // Separate acknowledgements: a failed fixture drop must not roll back the
-    // restoration of a pre-existing grant. Attempt both and retain both errors.
     let restored = bounded(sqlx::raw_sql(sqlx::AssertSqlSafe(restore)).execute(&mut *admin))
         .await
         .and_then(|result| result.map(|_| ()).map_err(Into::into));
@@ -87,10 +88,13 @@ async fn restore_then_cleanup(admin: &mut PgConnection, restore: &str, cleanup: 
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn function_acl_restore_survives_fixture_drop_failure() -> Result {
-    let options = std::env::var("BATTER_SQLX_ADMIN_URL")?.parse()?;
+    let options = support::live_url(
+        "BATTER_SQLX_ADMIN_URL",
+        "live checks require BATTER_SQLX_ADMIN_URL",
+    )?
+    .parse()?;
     let mut admin = bounded(PgConnection::connect_with(&options)).await??;
     let schema = format!("profile_cleanup_{}", uuid::Uuid::new_v4().simple());
-    // Use a test-owned function for fault injection, leaving the built-in ACL alone.
     let body = async {
         bounded(
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -145,65 +149,53 @@ async fn check_profiles(
     role: &str,
     schema: &str,
 ) -> Result {
-    let legacy = PgSessionProfile::new(
+    let profile = PgSessionProfile::new(
         login,
         role,
         vec![schema.into()],
-        Duration::ZERO,
-        Duration::ZERO,
+        PgSessionTimeouts::disabled(),
+    )?
+    .with_setting("app.tenant", "restricted")?;
+    let mut connection = bounded(PgConnection::connect_with(&options)).await??;
+    let apply = bounded(profile.reset_and_apply(&mut connection))
+        .await
+        .and_then(|result| result.map_err(Into::into));
+    let close = bounded(connection.close())
+        .await
+        .and_then(|result| result.map_err(Into::into));
+    combine(apply, close)?;
+    let database = batter_sqlx::low_level::connect_profiled_pool_lazy(
+        options,
+        profile,
+        PgPoolOptions::new().max_connections(1),
     )?;
-    let complete = PgSessionProfile::with_timeouts(
-        login,
-        role,
-        vec![schema.into()],
-        Duration::ZERO,
-        Duration::ZERO,
-        Duration::ZERO,
-        Duration::ZERO,
-    )?;
-    for profile in [legacy, complete] {
-        let profile = profile.with_setting("app.tenant", "restricted")?;
-        let mut connection = bounded(PgConnection::connect_with(&options)).await??;
-        let apply = bounded(profile.reset_and_apply(&mut connection))
-            .await
-            .and_then(|result| result.map_err(Into::into));
-        let close = bounded(connection.close())
-            .await
-            .and_then(|result| result.map_err(Into::into));
-        combine(apply, close)?;
-        let database = batter_sqlx::low_level::connect_profiled_pool_lazy(
-            options.clone(),
-            profile,
-            PgPoolOptions::new().max_connections(1),
-        )?;
-        let body =
-            async {
-                let mut original = None;
-                for _ in 0..2 {
-                    let mut connection = bounded(database.pool().acquire()).await??;
-                    let (pid, effective, tenant): (i32, String, String) = sqlx::query_as(
-                    "SELECT pg_backend_pid(), current_user::text, current_setting('app.tenant')",
-                ).fetch_one(&mut *connection).await?;
-                    require!(
-                        effective == role && tenant == "restricted",
-                        "profile policy was not applied",
-                    )?;
-                    require!(
-                        *original.get_or_insert(pid) == pid,
-                        "idle acquisition must reuse the session",
-                    )?;
-                    drop(connection);
-                    bounded(async {
-                        while database.pool().num_idle() != 1 {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await?;
+    let body = async {
+        let mut original = None;
+        for _ in 0..2 {
+            let mut connection = bounded(database.pool().acquire()).await??;
+            let (pid, effective, tenant): (i32, String, String) = sqlx::query_as(
+                "SELECT pg_backend_pid(), current_user::text, current_setting('app.tenant')",
+            )
+            .fetch_one(&mut *connection)
+            .await?;
+            require!(
+                effective == role && tenant == "restricted",
+                "profile policy was not applied",
+            )?;
+            require!(
+                *original.get_or_insert(pid) == pid,
+                "idle acquisition must reuse the session",
+            )?;
+            drop(connection);
+            bounded(async {
+                while database.pool().num_idle() != 1 {
+                    tokio::task::yield_now().await;
                 }
-                Ok(())
-            }
-            .await;
-        combine(body, bounded(database.pool().close()).await)?;
+            })
+            .await?;
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    combine(body, bounded(database.pool().close()).await)
 }

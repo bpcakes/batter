@@ -1,15 +1,3 @@
-//! Supported supervisor configurations over a direct-only workload.
-//!
-//! Both configurations are judged by the effects of every enabled loop, not by
-//! readiness or an empty poll: a retained native permission error would leave
-//! one of these observations missing or the settlement unclean.
-//!
-//! Shutdown settlement is not operation health. The reaper always runs a bounded
-//! quiesced coordination cleanup whose failures it only logs, so revoking its
-//! `DELETE` would leave both supervisors settling cleanly with every job still
-//! succeeding. Each composition therefore asserts the reaper's detailed result
-//! under its own login once its supervisor has stopped.
-
 use super::policy::{Composition, PublicPolicy};
 use super::schema;
 use super::support::{Fixture, Result, both, quote, require, require_within_policy};
@@ -81,14 +69,6 @@ fn submission<'a>(payload: &'a Value) -> JobEnqueue<'a> {
     }
 }
 
-/// Assert the reaper's coordination cleanup under one composition's own login.
-///
-/// Lease reaping always runs its bounded quiesced coordination cleanup, and a
-/// permission failure there is a logged diagnostic that no `RuntimeSettlement`
-/// reflects, so the detailed result is the only executable evidence that this
-/// composition really holds that authority. Run it after the composition's
-/// supervisor has stopped, so its own reaper loop is not competing for the
-/// lease.
 async fn require_coordination_cleanup(
     login: &sqlx::PgPool,
     owner: &sqlx::PgPool,
@@ -101,8 +81,6 @@ async fn require_coordination_cleanup(
         claimed.iter().any(|record| record.id == expiring),
         "the coordination-cleanup job was not claimable under this composition",
     )?;
-    // Waiting past a one-second lease is robust in the direction this needs: a
-    // slower connection only leaves the lease further expired.
     tokio::time::sleep(Duration::from_millis(1_300)).await;
     let reaped = jobs::reap_expired_leases_with_diagnostics(login, 10, 1).await?;
     require!(
@@ -131,9 +109,6 @@ async fn require_coordination_cleanup(
     .bind(expiring)
     .execute(owner)
     .await?;
-    // State the invariant the next phase depends on rather than assuming it: no
-    // job is claimable right now, so nothing a later observation counts can come
-    // from a leftover of this one.
     let claimable: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {}.job_queue \
          WHERE status = 'PENDING' AND next_run_at <= now()",
@@ -148,7 +123,6 @@ async fn require_coordination_cleanup(
     Ok(())
 }
 
-/// Wait until `probe` observes `expected`, or report the last observation.
 async fn await_count(pool: &sqlx::PgPool, sql: String, expected: i64, label: &str) -> Result<bool> {
     for _ in 0..100 {
         let observed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.clone()))
@@ -195,7 +169,6 @@ async fn scheduler_disabled_and_default_loop_supervisors_run_a_direct_workload()
         transaction.commit().await?;
         let payload = serde_json::json!({"supervised": true});
 
-        // The scheduler-disabled composition selects no scheduled dispatch.
         let narrow_role = Composition::new(PublicPolicy::Deny)
             .with_jobs(
                 &jobs_schema,
@@ -209,8 +182,6 @@ async fn scheduler_disabled_and_default_loop_supervisors_run_a_direct_workload()
         let narrow_probe = fixture.pool(&narrow_login, &[&jobs_schema]).await?;
         require_within_policy(&narrow_probe, &narrow_role).await?;
 
-        // Give the reaper a real expired lease to recover, and the promoter a
-        // real intent to promote, before the supervisor starts.
         let reapable = jobs::enqueue_job(owner_database.pool(), &submission(&payload)).await?;
         let claimed = jobs::claim_jobs(owner_database.pool(), "grants-stale", 1, 10).await?;
         require!(
@@ -277,9 +248,6 @@ async fn scheduler_disabled_and_default_loop_supervisors_run_a_direct_workload()
                 Duration::from_secs(2),
             )?)
             .await;
-        // Neither failure may hide the other: a failed observation and an
-        // unclean settlement explain different parts of the same run, and the
-        // settlement is where the native tasks' own diagnostics are.
         let settlement = report.classify();
         let settled = if matches!(settlement, RuntimeSettlement::Clean(_)) {
             Ok(())
@@ -297,12 +265,6 @@ async fn scheduler_disabled_and_default_loop_supervisors_run_a_direct_workload()
             .await?;
         fixture.track(narrow_database.pool().clone());
 
-        // The default-loop composition adds exactly one selection to the narrow
-        // one: scheduled dispatch, the only group the extra enabled loop needs.
-        // Catalog synchronization is an explicit API no supervisor loop calls, so
-        // selecting it here would give this login authority the published worker
-        // role does not carry and let it mask a future dispatch requirement. The
-        // catalog groups run under their own logins in `worker_cases`.
         let wide_role = Composition::new(PublicPolicy::Deny)
             .with_jobs(
                 &jobs_schema,
@@ -354,14 +316,6 @@ async fn scheduler_disabled_and_default_loop_supervisors_run_a_direct_workload()
         let supervisor = Supervisor::builder(wide_database.pool(), config("grants-default"))?
             .with_registry(registry)
             .build()?;
-        // Held and reported after settlement, for the same reason as the
-        // scheduler-disabled composition above.
-        //
-        // The scheduler loop materializes the due schedule and records the fire;
-        // the worker loop then executes the job the scheduler created. The
-        // scheduler needs no read of `last_fired_at`, so that observation
-        // deliberately uses the owning connection rather than widening the
-        // serving login's reviewed inventory.
         let observed = async {
             supervisor
                 .startup_observer()
@@ -379,9 +333,6 @@ async fn scheduler_disabled_and_default_loop_supervisors_run_a_direct_workload()
                 "default-loop schedule fire",
             )
             .await?;
-            // State it rather than trusting the expression: the recomputed next
-            // occurrence is outside this test's window, so the scheduler cannot
-            // enqueue a second job that a later observation would inherit.
             let next_fire: chrono::DateTime<chrono::Utc> =
                 sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT next_fire_at FROM {}.job_schedules \
@@ -405,9 +356,6 @@ async fn scheduler_disabled_and_default_loop_supervisors_run_a_direct_workload()
                 Duration::from_secs(2),
             )?)
             .await;
-        // Neither failure may hide the other: a failed observation and an
-        // unclean settlement explain different parts of the same run, and the
-        // settlement is where the native tasks' own diagnostics are.
         let settlement = report.classify();
         let settled = if matches!(settlement, RuntimeSettlement::Clean(_)) {
             Ok(())
@@ -424,8 +372,6 @@ async fn scheduler_disabled_and_default_loop_supervisors_run_a_direct_workload()
         require_coordination_cleanup(&wide_probe, owner_database.pool(), &jobs_schema, &payload)
             .await?;
 
-        // Every installed native trigger stayed trusted while no serving login
-        // and no PUBLIC role held EXECUTE on its function.
         let executable: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM pg_catalog.pg_proc AS routine
              JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = routine.pronamespace

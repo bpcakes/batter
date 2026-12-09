@@ -5,13 +5,10 @@ use std::{collections::hash_map::RandomState, hash::BuildHasher, time::Duration}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     let parent = batter::operation::OperationOwner::new(Duration::from_secs(1))?.into_context();
     let policy = RetryPolicy::new(3, Duration::from_millis(10), Duration::from_millis(50))?;
 
-    // Each execution gets independently keyed state. This is a local jitter
-    // source, not a cryptographic protocol; an application's RNG also fits.
     let random = RandomState::new();
     let mut draw = 0_u64;
     let retry_options = RetryOptions::new()
@@ -34,8 +31,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if attempt.number == 1 {
                         Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
                     } else {
-                        // The 100 ms cap is derived again when this attempt starts;
-                        // it cannot extend the already shortened work deadline.
                         tokio::time::sleep(Duration::from_millis(25)).await;
                         Ok(42)
                     }
@@ -48,8 +43,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
         },
         async |finalization| {
-            // Only this callback can access the finalization context. Work
-            // evidence is retained even when an earlier ? returned an error.
             finalization
                 .context()
                 .run("example.finalize", |_| async {

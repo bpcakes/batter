@@ -10,10 +10,7 @@ use axum::{
 use batter_axum::{
     CorrelationId, GuardedRouter, HttpBoundary, HttpFailure, ProbePath, RequestPolicy,
     ResponseConstructionBudget,
-    low_level::{
-        liveness, observe_http, operational_http, operational_http_with_quota, request_admission,
-        request_scope,
-    },
+    low_level::{operational_http, operational_http_with_quota, request_admission},
     quota_observation::{QuotaRecorder, QuotaTerminalFacts},
     render_infrastructure_failure,
 };
@@ -58,7 +55,7 @@ fn boundary(app: Router, handle: ShutdownHandle) -> Router {
         .with_infrastructure_json(),
         request_admission,
     ))
-    .route("/live", get(liveness))
+    .route("/live", get(|| async { StatusCode::OK }))
     .fallback(|| async { StatusCode::NOT_FOUND })
     .layer(middleware::from_fn(operational_http))
 }
@@ -105,7 +102,6 @@ fn concurrent_requests_replace_forged_identity_and_agree_with_body_and_nested_op
                     Ok::<_, std::convert::Infallible>(())
                 }).await.unwrap();
                 let mut response = render_infrastructure_failure(HttpFailure::Internal, Some(&id));
-                // A response rewriter must not be able to replace the outer ID.
                 response.headers_mut().insert("x-request-id", HeaderValue::from_static("secret-response"));
                 response
             }
@@ -262,7 +258,6 @@ fn replayed_adapter_extension_is_replaced_and_custom_renderer_remains_in_control
 
 #[tokio::test]
 async fn dropped_request_retains_event_local_id_with_info_disabled_under_another_dispatch() {
-    // Keep all registries strongly owned across repeated cases, not just the active poll.
     let captures: Vec<_> = (0..8)
         .map(|_| Capture::with_max_level(tracing::Level::WARN))
         .collect();
@@ -345,7 +340,7 @@ async fn deadline_failure_uses_generated_id_even_when_info_spans_are_disabled() 
 }
 
 #[test]
-fn manual_request_scope_inside_operational_retains_identity_on_every_short_circuit() {
+fn manual_admission_inside_operational_retains_identity_on_every_short_circuit() {
     let capture = Capture::new();
     let responses = capture.block_on(async {
         let starting = ShutdownHandle::new_unapproved();
@@ -358,7 +353,7 @@ fn manual_request_scope_inside_operational_retains_identity_on_every_short_circu
             .route("/work", get(|| async { "unreachable" }))
             .route_layer(middleware::from_fn_with_state(
                 starting_policy,
-                request_scope,
+                request_admission,
             ))
             .layer(middleware::from_fn(operational_http));
         let starting = starting_app.oneshot(request("/work")).await.unwrap();
@@ -376,7 +371,7 @@ fn manual_request_scope_inside_operational_retains_identity_on_every_short_circu
             .route("/work", get(std::future::pending::<Response>))
             .route_layer(middleware::from_fn_with_state(
                 deadline_policy,
-                request_scope,
+                request_admission,
             ))
             .layer(middleware::from_fn(operational_http));
         let deadline = deadline_app.oneshot(request("/work")).await.unwrap();
@@ -575,7 +570,6 @@ fn never_polled_operational_entry_does_no_application_work_or_observation() {
                 }),
             )
             .layer(middleware::from_fn(|request, next| async {
-                // Construct the public entry itself, then destroy it without polling.
                 drop(operational_http(request, next));
                 StatusCode::NO_CONTENT
             }));
@@ -681,41 +675,6 @@ async fn canonical_boundary_gates_default_custom_and_method_fallbacks_but_not_pr
             "nested fallback escaped admission while {phase}"
         );
     }
-}
-
-#[test]
-fn outer_observer_does_not_suppress_inner_operational_identity() {
-    let capture = Capture::new();
-    let (id, body) = capture.block_on(async {
-        let app = Router::new()
-            .route(
-                "/work",
-                get(
-                    |headers: HeaderMap,
-                     Extension(id): Extension<CorrelationId>,
-                     Extension(native): Extension<RequestId>| async move {
-                        assert_eq!(headers.get_all("x-request-id").iter().count(), 1);
-                        assert_eq!(headers["x-request-id"], *native.header_value());
-                        assert_eq!(id.as_str(), native.header_value().to_str().unwrap());
-                        id.to_string()
-                    },
-                ),
-            )
-            .layer(middleware::from_fn(operational_http))
-            .layer(middleware::from_fn(observe_http));
-        let response = app.oneshot(request("/work")).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        id_and_body(response).await
-    });
-    assert_eq!(body, id);
-    let text = capture.text();
-    let events = completion_fields(&text);
-    assert_eq!(events.len(), 1, "{text}");
-    assert!(
-        events[0].contains(&format!("request_id=\"{id}\"")),
-        "{text}"
-    );
-    assert!(!text.contains("secret-"), "{text}");
 }
 
 #[test]

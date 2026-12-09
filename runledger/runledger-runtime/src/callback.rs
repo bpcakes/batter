@@ -1,9 +1,3 @@
-//! Best-effort callback polling and synchronous future-destruction boundary.
-//!
-//! Catching only polls misses destruction by timeout or task abortion. This
-//! owner contains both. It does not finalize resources or join application tasks;
-//! retained interruption evidence continues to prohibit cooperative cleanup.
-
 use std::{
     any::Any,
     future::Future,

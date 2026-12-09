@@ -8,11 +8,9 @@ use std::{
 
 use batter::sqlx::test_support::{
     AcquisitionFailure, BodyFailure, ConnectionPlan, FixtureError, FixtureScope, FixtureSuite,
-    PlannedPool, template_spec,
+    FixtureTemplate, PlannedPool, template_spec,
 };
-use postgres_test_harness::{
-    DatabaseTemplate, HarnessConfig, PostgresHarness, cleanup_stale_databases,
-};
+use postgres_test_harness::{HarnessConfig, PostgresHarness, cleanup_stale_databases};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::sync::oneshot;
 
@@ -50,7 +48,7 @@ async fn inventory(observer: &PgPool) -> Result<Vec<String>, sqlx::Error> {
 async fn create(
     scope: &mut FixtureScope,
     mode: Creation,
-    template: Option<DatabaseTemplate>,
+    template: Option<FixtureTemplate>,
 ) -> Result<(), FixtureError> {
     let plan = ConnectionPlan::new(vec![PgPoolOptions::new().max_connections(1)], 0)?;
     match mode {
@@ -64,8 +62,8 @@ async fn create(
         }
         Creation::Template => {
             scope
-                .template(template_spec(&[], "cancelled-template-v1"), |_| async {
-                    Ok(())
+                .template(template_spec(&[], "cancelled-template-v1"), |_| {
+                    Box::pin(async { Ok(()) })
                 })
                 .await?;
         }
@@ -102,8 +100,6 @@ pub async fn cancelled_creation() -> ProbeResult {
 async fn cancelled(mode: Creation) -> ProbeResult {
     let harness = harness(8).await?;
     let url = harness.admin_database_url().to_owned();
-    // Reclaim only tagged, inactive resources through upstream ownership checks.
-    // Stable inputs are reused; no random template identity is introduced.
     cleanup_stale_databases(&url, PROJECT, Duration::ZERO).await?;
     let observer = PgPoolOptions::new()
         .max_connections(2)
@@ -157,12 +153,12 @@ async fn catalog_lock(
 async fn prepare_suite(
     harness: PostgresHarness,
     mode: Creation,
-) -> Result<(FixtureSuite, Option<DatabaseTemplate>), FixtureError> {
+) -> Result<(FixtureSuite, Option<FixtureTemplate>), FixtureError> {
     let mut suite = FixtureSuite::new(harness);
     let template = if matches!(mode, Creation::Clone) {
         Some(
             suite
-                .template(template_spec(&[], "clone-source-v1"), |_| async { Ok(()) })
+                .template(template_spec(&[], "clone-source-v1"), async |_| Ok(()))
                 .await?,
         )
     } else {
@@ -174,7 +170,7 @@ async fn prepare_suite(
 fn start_creation(
     suite: FixtureSuite,
     mode: Creation,
-    template: Option<DatabaseTemplate>,
+    template: Option<FixtureTemplate>,
     cancel_receiver: oneshot::Receiver<()>,
     body_sender: oneshot::Sender<()>,
 ) -> batter::sqlx::test_support::FixtureRun<(), FixtureError> {
@@ -240,12 +236,12 @@ async fn failed_template(panic_choice: FixtureFailure) -> ProbeResult {
     let (body_sender, body_receiver) = oneshot::channel();
     let mut run = FixtureSuite::new(harness.clone()).start(move |scope| Box::pin(async move {
         let result = tokio::select! {
-            result = scope.template(template_spec(&[], "failed-template-v1"), move |_| async move {
+            result = scope.template(template_spec(&[], "failed-template-v1"), move |_| Box::pin(async move {
                 let _ = ready_sender.send(());
                 let _ = release_receiver.await;
                 assert!(!panic, "controlled template initializer panic");
                 Err(std::io::Error::other("controlled initializer failure").into())
-            }) => result.map(|_| ()),
+            })) => result.map(|_| ()),
             _ = cancel_receiver => Err(FixtureError::ObservationTimeout),
         };
         let _ = body_sender.send(());
@@ -353,8 +349,6 @@ pub async fn shared_admission() -> ProbeResult {
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     }
     .await;
-    // The external owner still controls a usable harness after the run completes.
-    // The low-level owner also selects by key and refuses another plan's key.
     let mut declaration = ConnectionPlan::declare(0);
     let key = declaration.pool(PlannedPool::lease_login(
         PgPoolOptions::new().max_connections(1),

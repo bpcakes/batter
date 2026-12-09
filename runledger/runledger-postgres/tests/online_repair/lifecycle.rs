@@ -34,17 +34,7 @@ async fn busy_writer_refuses_metadata_drop_and_later_recovery_succeeds() {
         let history = sqlx_history(&harness.pool).await;
         let writer = hold_writer_lock(&harness.pool).await;
         let database = profiled_database(&harness.pool).await;
-        // Every NOWAIT attempt is refused while this writer outlasts the
-        // documented five-second retry budget.
-        let started = std::time::Instant::now();
-        let error = tokio::time::timeout(Duration::from_secs(15), run(&database, prepare))
-            .await
-            .expect("bounded table lock refusal")
-            .expect_err("writer keeps invalid object intact");
-        assert!(
-            started.elapsed() >= Duration::from_secs(4),
-            "refused attempts are retried for the budget, not abandoned at once"
-        );
+        let error = exhaust_repair_budget(&database, &harness.pool, prepare).await;
         let SchemaCompatibilityError::Query(cause) = execution(&error).cause() else {
             panic!("native lock refusal")
         };
@@ -64,6 +54,63 @@ async fn busy_writer_refuses_metadata_drop_and_later_recovery_succeeds() {
     }
 }
 
+async fn exhaust_repair_budget(
+    database: &RunledgerDatabase,
+    admin: &PgPool,
+    prepare: bool,
+) -> SchemaCompatibilityError {
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(database.pool())
+        .await
+        .expect("repair backend");
+    let started = tokio::time::Instant::now();
+    let mut repair = std::pin::pin!(run(database, prepare));
+    tokio::time::timeout_at(started + Duration::from_secs(15), async {
+        tokio::select! {
+            result = &mut repair => panic!("repair returned before its late retry: {result:?}"),
+            () = async {
+                let first = next_repair_rollback(admin, pid, None).await;
+                advance_to(started + Duration::from_secs(4)).await;
+                let second = next_repair_rollback(admin, pid, Some(first)).await;
+                next_repair_rollback(admin, pid, Some(second)).await;
+            } => {}
+        }
+        advance_to(started + Duration::from_secs(5)).await;
+        repair.await
+    })
+    .await
+    .expect("bounded table lock refusal")
+    .expect_err("writer keeps invalid object intact")
+}
+
+async fn next_repair_rollback(
+    admin: &PgPool,
+    pid: i32,
+    previous: Option<chrono::DateTime<chrono::Utc>>,
+) -> chrono::DateTime<chrono::Utc> {
+    loop {
+        let observed = sqlx::query_scalar(
+            "SELECT query_start FROM pg_stat_activity WHERE pid = $1 AND state = 'idle'
+             AND query IN ('ROLLBACK', 'ROLLBACK;') AND query_start IS DISTINCT FROM $2",
+        )
+        .bind(pid)
+        .bind(previous)
+        .fetch_optional(admin)
+        .await
+        .expect("observe repair rollback");
+        if let Some(at) = observed {
+            return at;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn advance_to(deadline: tokio::time::Instant) {
+    tokio::time::pause();
+    tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+    tokio::time::resume();
+}
+
 #[tokio::test]
 async fn refused_metadata_attempt_is_retried_once_a_busy_writer_releases() {
     for prepare in [false, true] {
@@ -79,8 +126,6 @@ async fn refused_metadata_attempt_is_retried_once_a_busy_writer_releases() {
         let database = relayed_database(&harness.pool, &relay);
         let task_database = database.clone();
         let task = tokio::spawn(async move { run(&task_database, prepare).await });
-        // The first metadata attempt was refused and rolled back while the
-        // writer held its lock; the same call must still repair the index.
         relay.reached().await;
         writer.rollback().await.expect("release writer");
         tokio::time::timeout(Duration::from_secs(10), task)
@@ -168,7 +213,6 @@ async fn failed_rollback_retains_original_lock_refusal_and_native_rollback_failu
     harness.teardown().await;
 }
 
-/// This database's sessions ended by lost client connection and by fatal error.
 async fn session_ends(pool: &PgPool) -> (i64, i64) {
     sqlx::query_as(
         "SELECT sessions_abandoned, sessions_fatal FROM pg_catalog.pg_stat_database
@@ -179,9 +223,6 @@ async fn session_ends(pool: &PgPool) -> (i64, i64) {
     .expect("session statistics")
 }
 
-/// Cancellation must end the backend by closing its connection. The metadata
-/// transaction's one-second idle bound would also end it, but as a fatal
-/// error, so the session-end counters tell the two causes apart.
 #[tokio::test]
 async fn cancelled_metadata_repair_leaves_original_name_and_no_backend_lock() {
     let harness = Harness::fresh("online_repair_cancel").await;
@@ -262,13 +303,6 @@ async fn completed_manual_reindex_is_adopted_without_another_drop() {
     }
 }
 
-/// A metadata transaction left idle past its one-second bound makes PostgreSQL
-/// end the whole session. Its table and migration locks go with it; every
-/// failure stays retained, and the INVALID index is left for the next startup
-/// to repair. The withheld `LOCK TABLE` request stalls a transaction that
-/// holds the actual index lock. The request withheld right after BEGIN stalls
-/// it before any later statement could install a bound, while the build
-/// session's profile timeouts are lifted.
 #[tokio::test]
 async fn idle_metadata_repair_ends_its_session_and_releases_the_migration_lock() {
     for fault in [Fault::HoldRepairTableLock, Fault::HoldAfterRepairBegin] {
@@ -308,8 +342,6 @@ async fn idle_metadata_repair_ends_its_session(fault: Fault) {
     harness.teardown().await;
 }
 
-/// The server's idle or transaction bound, not the client, ended the session,
-/// and the termination, rollback, restoration and unlock failures are retained.
 fn assert_server_ended_session(error: &SchemaCompatibilityError) {
     let SchemaCompatibilityError::MigrationCleanup(cleanup) = error else {
         panic!("unlock failure retained: {error}")

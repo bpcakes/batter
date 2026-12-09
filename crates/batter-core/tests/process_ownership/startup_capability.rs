@@ -8,7 +8,6 @@ async fn dropping_component_startup_cannot_satisfy_readiness() {
     supervisor
         .register("unacknowledged", move |startup| async move {
             let shutdown = startup.shutdown().clone();
-            // Abandoning is the typed form of dropping an unacknowledged startup.
             let exit = startup.abandon();
             dropped_tx.send(()).unwrap();
             shutdown.draining().await;

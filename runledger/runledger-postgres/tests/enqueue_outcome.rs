@@ -199,9 +199,6 @@ async fn legacy_keyed_enqueue_keeps_concurrency_and_composes_with_requeue() {
             .expect("legacy enqueue B");
         assert_eq!(job_id_b, job_id);
 
-        // B must be able to take the mutation lock while A retains the legacy
-        // keyed-enqueue lock. FOR SHARE followed by FOR UPDATE blocks here and
-        // two callers attempting the same composition form an upgrade deadlock.
         let mut task_b = tokio::spawn(async move {
             let outcome = compare_and_requeue_job_tx(
                 &mut tx_b,

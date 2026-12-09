@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use runledger_postgres::{
-    MIGRATOR, MigrationTimeoutSetting, PgSessionProfile, SchemaCompatibilityError,
+    MIGRATOR, MigrationTimeoutSetting, PgSessionProfile, PgSessionTimeouts,
+    SchemaCompatibilityError,
 };
 use runledger_test_support::{
     EphemeralDatabase, setup_unmigrated_ephemeral_pool, teardown_ephemeral_pool,
@@ -104,9 +105,6 @@ pub async fn assert_declared_indexes_valid(pool: &PgPool, context: &str) {
     }
 }
 
-/// Hold a writer-class lock on `job_queue` in an open transaction. A
-/// concurrent build waits for it without queueing a table lock of its own; an
-/// ordinary build queues a `SHARE` lock that stalls every later writer.
 pub async fn hold_writer_lock(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut holder = pool.begin().await.expect("writer transaction");
     sqlx::raw_sql("LOCK TABLE job_queue IN ROW EXCLUSIVE MODE")
@@ -116,7 +114,6 @@ pub async fn hold_writer_lock(pool: &PgPool) -> sqlx::Transaction<'static, sqlx:
     holder
 }
 
-/// Try a writer-class lock acquisition under a bounded lock timeout.
 pub async fn writer_can_lock(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut writer = pool.begin().await?;
     sqlx::raw_sql("SET LOCAL lock_timeout = '1500ms'; LOCK TABLE job_queue IN ROW EXCLUSIVE MODE")
@@ -140,48 +137,42 @@ where
     }
 }
 
-/// Migrate through a profile with short statement and lock timeouts, as a
-/// production pool would carry.
 pub async fn migrate_with_short_timeouts(pool: &PgPool) -> Result<(), SchemaCompatibilityError> {
     migrate_with_profile_timeouts(pool, Duration::from_secs(2), Duration::from_millis(250)).await
 }
 
-/// Migrate through a profile with the given statement and lock timeouts.
 pub async fn migrate_with_profile_timeouts(
     pool: &PgPool,
     statement_timeout: Duration,
     lock_timeout: Duration,
 ) -> Result<(), SchemaCompatibilityError> {
     let login = pool.connect_options().get_username().to_owned();
-    let profile = PgSessionProfile::new(
-        &login,
-        &login,
-        vec!["public".into()],
+    let timeouts = PgSessionTimeouts::new(
         statement_timeout,
         lock_timeout,
+        Duration::ZERO,
+        Duration::ZERO,
     )
-    .expect("profile with explicit timeouts");
+    .expect("explicit timeouts");
+    let profile = PgSessionProfile::new(&login, &login, vec!["public".into()], timeouts)
+        .expect("profile with explicit timeouts");
     migrate_through_profile(pool, profile).await
 }
 
-/// Migrate through a profile whose only nonzero bound is `transaction_timeout`,
-/// which PostgreSQL 17 and later apply to each statement's implicit
-/// transaction as well.
 pub async fn migrate_with_transaction_timeout(
     pool: &PgPool,
     transaction_timeout: Duration,
 ) -> Result<(), SchemaCompatibilityError> {
     let login = pool.connect_options().get_username().to_owned();
-    let profile = PgSessionProfile::with_timeouts(
-        &login,
-        &login,
-        vec!["public".into()],
+    let timeouts = PgSessionTimeouts::new(
         Duration::ZERO,
         Duration::ZERO,
         Duration::ZERO,
         transaction_timeout,
     )
-    .expect("profile with only a transaction timeout");
+    .expect("transaction timeout");
+    let profile = PgSessionProfile::new(&login, &login, vec!["public".into()], timeouts)
+        .expect("profile with only a transaction timeout");
     migrate_through_profile(pool, profile).await
 }
 
@@ -198,8 +189,6 @@ async fn migrate_through_profile(
     result
 }
 
-/// Hold SQLx's own migration lock on a separate connection and require
-/// `migrate` to give up with a typed setting and duration before release.
 pub async fn assert_lock_wait_expires<F, Fut>(
     harness: &Harness,
     setting: MigrationTimeoutSetting,
@@ -241,8 +230,6 @@ pub async fn assert_lock_wait_expires<F, Fut>(
     holder.close().await.expect("close holder");
 }
 
-/// Whether a concurrent build on `job_queue` is currently waiting for writers
-/// or older snapshots.
 pub async fn build_waits_for_writers(pool: &PgPool) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (

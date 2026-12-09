@@ -1,8 +1,5 @@
 use super::*;
 
-// Native termination may happen without a handler write. Exercise the actual
-// authenticated read boundaries against those retained pairs, including both
-// certainty values, rather than simulating a successful finalizer.
 pub(super) async fn probe(fixture: &CommandFixture, delivery: Uuid) -> ProbeResult {
     let paths = [
         format!("/deliveries/{delivery}"),
@@ -109,7 +106,6 @@ async fn missing_effect_is_an_invariant(
         if path.starts_with("/deliveries/") {
             assert_eq!(foreign_status, StatusCode::NOT_FOUND);
         } else {
-            // The other owner deliberately submitted the same key earlier.
             assert_eq!(foreign_status, StatusCode::OK);
         }
     }

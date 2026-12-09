@@ -14,6 +14,14 @@ use batter_sqlx::{FailureClass, PgLease, SqlxFailure, probe};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{error::Error, time::Duration};
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_macros,
+    reason = "the offline target uses the result combination and observation clock of the shared live support"
+)]
+mod support;
+
 #[test]
 fn diagnostics_hide_contents_and_keep_the_native_cause() {
     let error = SqlxFailure::from(sqlx::Error::Protocol("secret-protocol-marker".into()));
@@ -28,7 +36,6 @@ fn diagnostics_hide_contents_and_keep_the_native_cause() {
     assert!(
         matches!(error.into_native(), sqlx::Error::Protocol(text) if text == "secret-protocol-marker")
     );
-    // Text that sounds transient never overrides the native variant.
     let error = SqlxFailure::from(sqlx::Error::InvalidArgument(
         "retry transient timeout".into(),
     ));
@@ -206,3 +213,63 @@ fn legacy_registration_signature_remains_exact() {
 
 use batter_sqlx::low_level::pool_in;
 use batter_sqlx::low_level::register_pool_close;
+
+#[test]
+fn decision_runner_steps_keep_every_error_when_combined() {
+    let failed = |message: &str| -> support::Result {
+        Err(std::io::Error::other(message.to_owned()).into())
+    };
+    let steps = support::Steps {
+        body: failed("body"),
+        closed: failed("closed"),
+        removed: failed("removed"),
+    };
+    let combined = steps.combined();
+    let kept: Vec<String> = combined
+        .as_ref()
+        .err()
+        .map(|error| {
+            support::errors(error)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(kept, ["body", "closed", "removed"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_observation_cannot_outlive_its_remaining_budget() {
+    use std::{pin::pin, time::Duration};
+    use tokio::{sync::Notify, time::advance};
+
+    advance(Duration::from_micros(500)).await;
+    for ready_at_expiry in [false, true] {
+        let deadline = tokio::time::Instant::now() + support::OBSERVE;
+        let mut tick = pin!(tokio::time::sleep_until(deadline));
+        assert!(futures_util::poll!(&mut tick).is_pending());
+        let release = Notify::new();
+        let mut samples = 0;
+        let mut observation = pin!(support::observe("observation expired", async || {
+            samples += 1;
+            if samples == 1 {
+                return Ok(None);
+            }
+            release.notified().await;
+            Ok(Some(()))
+        }));
+        assert!(futures_util::poll!(&mut observation).is_pending());
+        let remaining = Duration::from_millis(1);
+        advance(support::OBSERVE - remaining).await;
+        assert!(futures_util::poll!(&mut observation).is_pending());
+        advance(remaining).await;
+        assert!(futures_util::poll!(&mut tick).is_pending());
+        if ready_at_expiry {
+            release.notify_one();
+        }
+        let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut observation) else {
+            panic!("the observation must fail at its deadline");
+        };
+        assert_eq!(error.to_string(), "observation expired");
+    }
+}

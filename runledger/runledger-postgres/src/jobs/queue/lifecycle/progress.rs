@@ -57,9 +57,6 @@ async fn update_job_progress_row_tx(
     identity: JobLeaseIdentity<'_>,
     progress: ProgressMutation<'_>,
 ) -> Result<u64> {
-    // The caller holds the live lease row through validation and this write.
-    // Recheck wall-clock expiry immediately before mutation, without acquiring
-    // the same lock in a second CTE.
     let rows_affected = sqlx::query!(
         "UPDATE job_queue
          SET stage = COALESCE($5, stage),
@@ -182,10 +179,6 @@ async fn persist_progress_mutation_for_lease(
         .map_err(|error| Error::ConnectionError(error.to_string()))?;
     cap_bounded_job_lifecycle_timeouts_tx(&mut tx, "cap progress lifecycle timeouts").await?;
 
-    // Partial updates can only be validated against the current locked values,
-    // never the handler's invocation snapshot. This owned transaction already
-    // has lifecycle timeout caps, which stay active through its audit writes.
-    // Keep the original partial values for persistence and audit events.
     let Some(existing) =
         lock_live_job_lease_with_current_timeouts_tx(&mut tx, identity, "lock job progress lease")
             .await?

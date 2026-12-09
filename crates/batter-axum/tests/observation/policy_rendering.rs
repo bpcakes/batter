@@ -65,8 +65,6 @@ async fn assert_surface(surface: Surface) {
         } else {
             "GET"
         };
-        // Returning an in-process response through another admission must not
-        // transfer interruption evidence from its renderer's previous response.
         let outer = Router::new()
             .route(
                 "/outer",
