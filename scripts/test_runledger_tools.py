@@ -246,11 +246,15 @@ class RefreshTests(unittest.TestCase):
                          '-p', '127.0.0.1::5432', 'postgres:18'], root).strip()
         try:
             deadline = time.monotonic() + 60
-            while subprocess.run(['docker', 'exec', container, 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres'],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
-                if time.monotonic() >= deadline:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     self.fail('owned PostgreSQL fixture did not become ready')
-                time.sleep(0.25)
+                probe = subprocess.run(['docker', 'exec', container, 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres'],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=remaining)
+                if probe.returncode == 0:
+                    break
+                time.sleep(min(0.25, remaining))
             port = run(['docker', 'port', container, '5432/tcp'], root).strip().rsplit(':', 1)[1]
             with tempfile.TemporaryDirectory() as directory, \
                  patch.dict(os.environ, DATABASE_URL=f'postgresql://postgres:fixture@127.0.0.1:{port}/postgres?hostaddr=127.0.0.1'):
