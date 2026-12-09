@@ -18,7 +18,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let payload = serde_json::to_value(Greeting { name })?;
     let outcome = run_atomic(&database, async |scope| {
-        // Persist application changes through queue.application(...) when needed.
         scope.queue().enqueue_job(&request(&payload, &key)).await
     })
     .await?;

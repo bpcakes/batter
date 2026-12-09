@@ -4,8 +4,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-/// Publication shares protection without claiming the underlying output.
-/// Only a completed observation transfers destruction to caller ownership.
 pub(crate) struct SharedOutput<R>(Arc<State<R>>);
 
 struct State<R> {
@@ -14,7 +12,6 @@ struct State<R> {
 }
 
 impl<R> SharedOutput<R> {
-    /// Require an already guarded output across the producer/publication handoff.
     pub(crate) fn new(output: ScopedOutput<R>) -> Self {
         Self(Arc::new(State {
             output,
@@ -22,9 +19,6 @@ impl<R> SharedOutput<R> {
         }))
     }
 
-    /// Synchronous claim: there is no cancellation point before returning R.
-    /// Clone failure leaves protection intact. Phase completions clone only
-    /// their internal Arcs, never application values or errors.
     pub(crate) fn claim(&self) -> R
     where
         R: Clone,
@@ -54,7 +48,5 @@ impl<R> Drop for State<R> {
             // ScopedOutput still releases the producer span under its dispatch.
             drop(self.output.value.take());
         }
-        // Otherwise ScopedOutput destroys the unread result under its producer,
-        // even when the last receiver outlives the publisher task.
     }
 }

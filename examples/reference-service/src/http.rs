@@ -252,8 +252,6 @@ pub async fn in_process_client<E: Send + Sync + 'static>(
     health: HealthReader<E>,
 ) -> Result<InProcessRequestClient, BoundaryAssemblyError> {
     let assembled = assemble(prepared, lifecycle, admission, pool, health).await?;
-    // The adapter's request-only client keeps the assembled router private and
-    // unservable; this wrapper adds the application's explicit peer policy.
     Ok(InProcessRequestClient {
         application: assembled.in_process(),
     })
@@ -290,13 +288,6 @@ fn delivery_routes(pool: RunledgerDatabase, bulkhead_capacity: BulkheadCapacity)
         })
 }
 
-/// Install the application's layers around `routes` and assemble the boundary.
-///
-/// The boundary adds correlation and the observer outermost, keeps the probes
-/// outside admission and admits every guarded route and the fallback with the
-/// request deadline. Route layers added later run outside earlier ones, so an
-/// admitted request installs trusted metadata, then authenticates, then reaches
-/// the handler under the body limit.
 async fn assemble_routes<E: Send + Sync + 'static>(
     routes: GuardedRouter,
     prepared: PreparedHttp,

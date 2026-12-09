@@ -1,13 +1,3 @@
-//! Catalog guard in front of the OpenTelemetry metrics bridge.
-//!
-//! The bridge retains one registry entry, one SDK callback and one attribute
-//! vector per complete key, and one metadata entry per described name. This
-//! guard admits only the foundation catalog with its exact label shapes and
-//! bounded vocabularies, and at most [`KEY_CAPACITY`] complete keys for the
-//! process lifetime. Every rejection is decided before delegation, so rejected
-//! observations allocate nothing in the bridge. Recorder calls never block on
-//! I/O, never panic on a poisoned lock and never log.
-
 use crate::diagnostics::GuardRejections;
 use batter_core::telemetry::metrics::{
     self as catalog,
@@ -23,17 +13,12 @@ use std::{
     },
 };
 
-/// Longest accepted catalog description in bytes; descriptions must also match
-/// the catalog text exactly.
 pub(crate) const DESCRIPTION_MAX_BYTES: usize = 128;
-/// Complete keys admitted for the process lifetime: the foundation's own
-/// series bound, so every series Batter can create fits.
 pub(crate) const KEY_CAPACITY: usize = catalog::MAX_SERIES;
 
 pub(crate) use batter_core::telemetry::metrics::catalog::HISTOGRAMS;
 use batter_core::telemetry::metrics::catalog::{MetricKind as Kind, shape};
 
-/// Shared guard evidence retained by the export owner after installation.
 #[derive(Default)]
 pub(crate) struct GuardState {
     keys: RwLock<HashSet<Key>>,
@@ -75,7 +60,6 @@ impl GuardState {
         }
     }
 
-    /// Admitted complete keys; never exceeds [`KEY_CAPACITY`].
     #[cfg(test)]
     pub(crate) fn admitted(&self) -> usize {
         self.keys
@@ -95,8 +79,6 @@ impl GuardState {
         (gate.closed, gate.active)
     }
 
-    /// Reject new recorder calls, then wait for in-flight delegation.
-    /// Existing handles held outside the service cannot be revoked.
     pub(crate) fn close(&self) {
         let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         gate.closed = true;
@@ -105,7 +87,6 @@ impl GuardState {
         }
     }
 
-    /// Keep the admission counted through upstream delegation.
     fn open(&self) -> Option<InFlight<'_>> {
         let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         if gate.closed {
@@ -119,7 +100,6 @@ impl GuardState {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Validate a registration, then admit its key within the fixed capacity.
     fn admit(&self, key: &Key, kind: Kind) -> bool {
         let Some(shape) = shape(key.name()) else {
             Self::reject(&self.unknown_names);
@@ -171,7 +151,6 @@ impl GuardState {
     }
 }
 
-/// A recorder admitting only the bounded foundation catalog.
 pub(crate) struct CatalogRecorder<R> {
     inner: R,
     state: std::sync::Arc<GuardState>,

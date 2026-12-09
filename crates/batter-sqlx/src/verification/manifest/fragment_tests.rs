@@ -143,8 +143,6 @@ fn fragments_never_carry_application_database_discovery_or_role_policy() {
         .unwrap();
     let composed = narrowed.with_fragment(fragment).unwrap().compile().unwrap();
 
-    // The fragment contributed the same relation grant to both manifests and
-    // changed neither application policy.
     assert_eq!(plain.grant_plan().len(), 1);
     assert!(!plain.grant_plan().requires_database_context());
     assert!(composed.grant_plan().requires_database_context());
@@ -222,8 +220,6 @@ fn fragment_capacity_overflow_retains_no_partial_declaration() {
         bounded.clone().with_columns(oversized.clone()).unwrap_err(),
         ManifestError::Policy(PolicyError::AuthorityCapacity),
     );
-    // Rejecting the append consumed the attempt, not the fragment, so the
-    // retained declarations still compile and render on their own.
     let compiled = manifest()
         .with_fragment(bounded)
         .unwrap()
@@ -268,9 +264,6 @@ fn permitted_public_delivery_never_widens_another_schema_privilege() {
         .compile()
         .unwrap();
 
-    // PUBLIC may deliver only the privilege the application named. The schema's
-    // CREATE declaration keeps its deny, so an observed PUBLIC CREATE grant stays
-    // a violation.
     let allowances = compiled
         .authority_policy()
         .public_overrides
@@ -307,9 +300,6 @@ fn a_fragment_routine_reaches_the_compiled_policy_and_the_grant_plan() {
         .compile()
         .unwrap();
 
-    // The declaration has to survive the transfer into the manifest, the
-    // compiler and the renderer, with its exact overload identity and its
-    // definer allowance.
     let routines = &compiled.authority_policy().routines;
     assert_eq!(routines.len(), 1);
     assert_eq!(routines[0].routine, signature);
@@ -356,9 +346,6 @@ fn schema_and_relation_ownership_choices_propagate_independently() {
             .unwrap()
     };
 
-    // The application's two ownership choices are separate: neither implies the
-    // other, and verification must accept an owner-reachable login only where
-    // the application said so.
     for (schema_owner, relation_owner) in
         [(false, false), (true, false), (false, true), (true, true)]
     {

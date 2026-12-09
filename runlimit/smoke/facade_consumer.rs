@@ -21,7 +21,6 @@ fn foundation(value: OperationContext) -> batter_core::operation::OperationConte
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     let _ = (native_policy, native_postgres, foundation);
     assert!(runlimit_axum::Admissions::default().is_empty());
@@ -34,7 +33,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let hasher = KeyHasher::new([7; 32])?;
     let checks = [Check::new(hasher.hash_for(&policy, "owner-a"))];
-    // The native store must satisfy the facade and direct adapter's exact trait identity.
     let quota: batter_runlimit::Quota<MemoryStore> =
         Quota::new(MemoryStore::new(MemoryStoreConfig::new(100)?));
     let context = batter::operation::OperationOwner::new(Duration::from_secs(10))?.into_context();

@@ -154,7 +154,6 @@ async fn zero_reserve_preserves_original_deadline_and_skips_expired_finalization
     let invoked = Arc::new(AtomicBool::new(false));
     let mark = invoked.clone();
     let phases = parent.context().split_finalization().unwrap();
-    // Starting later must not reset the absolute native-derived deadline.
     tokio::time::advance(Duration::from_secs(1)).await;
     let running = phases
         .into_operation(

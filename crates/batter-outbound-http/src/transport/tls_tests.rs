@@ -1,6 +1,3 @@
-//! Real TLS handshakes through the production transport, including a readable
-//! response after expiry. The trusting control changes only its private verifier.
-
 use crate::{Client, ConnectFailure, ConnectTimeout, Exchange, Origin, ResponseLimit};
 use std::{sync::Arc, time::Duration};
 use tokio::{

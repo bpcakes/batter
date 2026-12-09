@@ -20,7 +20,10 @@ mod typed_handler;
 mod workflow_enqueue;
 
 pub use dead_letter::{JobDeadLetterInfo, JobDeadLetterOrigin, JobDeadLetterReason};
-pub use execution::{JobExecution, JobExecutionError, JobExecutionServices, JobExecutionUpdate};
+pub use execution::{
+    JobCallbackInterruption, JobExecution, JobExecutionError, JobExecutionServices,
+    JobExecutionUpdate,
+};
 pub use handler::{ExecutionHandlerAdapter, JobExecutionHandler, JobHandler, JobHandlerRegistry};
 pub use identifiers::{
     IdentifierValidationError, JobType, JobTypeName, StepKey, StepKeyName, WorkflowType,

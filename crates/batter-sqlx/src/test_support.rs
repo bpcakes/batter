@@ -35,7 +35,10 @@ mod sessions;
 mod template;
 mod verification;
 
-pub use plan::{ConnectionPlan, LeaseDatabaseMismatch, PlanDeclaration, PlannedPool, PoolKey};
+pub use plan::{
+    AmbientHostAddress, ConnectionPlan, LeaseDatabaseMismatch, PlanDeclaration, PlannedPool,
+    PoolKey,
+};
 pub use sessions::{CleanupPhase, DatabaseProgress, SessionObserver};
 pub use template::{FixtureTemplate, TemplateTarget};
 
@@ -119,13 +122,15 @@ pub enum FixtureError {
     /// Producer stopped before delivery. Its native join failure is in the report.
     AcquisitionStopped,
     /// Pool configuration or its connectivity check failed with resources still
-    /// registered for driver cleanup. The same SQLx-typed cause is retained in the
-    /// database report, even if handled. Besides native connection and URL errors
-    /// it can carry the adapter's pre-construction [`LeaseDatabaseMismatch`] inside
-    /// `sqlx::Error::Configuration`. SQLx discards a connection whose
-    /// `after_connect` fails and retries until `sqlx::Error::PoolTimedOut`; the
-    /// hook's own error is never carried here. The final report, not this error,
-    /// establishes their cleanup outcome.
+    /// registered for driver cleanup. The same SQLx-typed cause is retained in
+    /// the run report (`AcquisitionFailure::Configuration` for pre-allocation
+    /// refusals, or `DatabaseCleanup::pool_failures` for acquired databases),
+    /// even if handled. Besides native connection and URL errors it can carry
+    /// the adapter's pre-construction [`AmbientHostAddress`] or
+    /// [`LeaseDatabaseMismatch`] inside `sqlx::Error::Configuration`. SQLx
+    /// discards a connection whose `after_connect` fails and retries until
+    /// `sqlx::Error::PoolTimedOut`; the hook's own error is never carried here.
+    /// The final report, not this error, establishes their cleanup outcome.
     PoolAcquire(Arc<sqlx::Error>),
     /// Low-level pool configuration or connectivity failure after all opened pools
     /// closed and lease cleanup was awaited. `None` means that cleanup succeeded.
@@ -211,25 +216,18 @@ impl FixtureSuite {
     }
 
     /// Retain a template so unchanged inputs reuse upstream initialization.
-    ///
-    /// The adapter owns the target's one-slot pool and awaits closure before
-    /// returning an initializer result or propagating its panic.
-    /// This manual path propagates initializer panics and does not retain
-    /// preparation after cancellation; upstream can retain an initializing
-    /// template outside deferred drain. Use [`FixtureScope::template`] inside
-    /// [`Self::start`] for owned preparation and panic-to-abort handling.
-    /// Neither path joins detached initializer operations or promises cleanup of
-    /// caller-opened pools from [`low_level::template_connect_options`].
-    ///
-    /// Migration: 0.0.1 took `FnOnce(String)` and returned
-    /// `postgres_test_harness::DatabaseTemplate`. Pass an
-    /// `async |target| { ... }` borrowing [`TemplateTarget`] and retain the
-    /// returned [`FixtureTemplate`].
+    /// Closes the target's one-slot pool on return or panic; manual panics and
+    /// cancellation can leave an initializing template outside deferred drain
+    /// (prefer [`FixtureScope::template`]).
     pub async fn template(
         &mut self,
         spec: TemplateSpec,
         initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
     ) -> Result<FixtureTemplate, FixtureError> {
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let template = self
             .harness
             .template(spec, move |url| template::initialize(url, initializer))
@@ -239,16 +237,18 @@ impl FixtureSuite {
     }
 
     /// Derive a child template from a template retained by this suite.
-    ///
-    /// The parent handle must belong to this suite. Prefer
-    /// [`FixtureScope::derive`] inside [`Self::start`] for owned preparation
-    /// and panic-to-abort handling.
+    /// Propagates initializer panics and cancellation, which can leave an
+    /// initializing child outside deferred drain (prefer [`FixtureScope::derive`]).
     pub async fn derive(
         &mut self,
         parent: &FixtureTemplate,
         spec: TemplateSpec,
         initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,
     ) -> Result<FixtureTemplate, FixtureError> {
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let parent = self.templates.get(parent)?.clone();
         let template = parent
             .derive(spec, move |url| template::initialize(url, initializer))
@@ -263,6 +263,10 @@ impl FixtureSuite {
     /// SQLx maintains minimum connections in the background.
     pub async fn empty(&self, plan: &ConnectionPlan) -> Result<DatabaseFixture, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let lease = self
             .harness
             .empty_database()
@@ -272,16 +276,17 @@ impl FixtureSuite {
     }
 
     /// Low-level clone acquisition, validating capacity and retained template identity.
-    /// Prefer `start` when cleanup must survive a body error or panic.
-    ///
-    /// Migration: replace `&postgres_test_harness::DatabaseTemplate` with a
-    /// [`FixtureTemplate`] obtained from this suite's `template` or `derive`.
+    /// Prefer [`Self::start`] when cleanup must survive a body error or panic.
     pub async fn from_template(
         &self,
         template: &FixtureTemplate,
         plan: &ConnectionPlan,
     ) -> Result<DatabaseFixture, FixtureError> {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        plan::reject_ambient_hostaddr().map_err(|source| FixtureError::Connect {
+            source,
+            cleanup: None,
+        })?;
         let template = self.templates.get(template)?;
         let lease = template.database().await.map_err(FixtureError::Harness)?;
         DatabaseFixture::connect(lease, plan).await
@@ -335,7 +340,6 @@ impl DatabaseFixture {
 
     async fn open_pools(&mut self, plan: &ConnectionPlan) -> Result<(), sqlx::Error> {
         let resolved = plan.resolve(self.lease.database_url(), self.lease.database_name())?;
-        // Every pool is owned here before the first await; dispose closes them all.
         let pools = plan::construct(resolved, &mut self.pools);
         plan::check(&pools).await
     }

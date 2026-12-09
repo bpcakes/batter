@@ -1,5 +1,3 @@
-//! Explicit bundled-root TLS: no platform store or process-default provider.
-
 pub(super) fn config() -> rustls::ClientConfig {
     let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),

@@ -22,6 +22,9 @@ OUTBOUND_TESTS = ["cargo", "test", "-p", "batter-outbound-http", "--no-default-f
 # dev-dependencies, so this executes the transport without that test client.
 OUTBOUND_SHIPPED_EXAMPLE = ["cargo", "test", "-p", "batter", "--no-default-features", "--features",
                             "outbound-http", "--example", "outbound_exchange", "--locked"]
+# The workspace run enables at-rest's `test-support`, which the facade never
+# does, so this builds its public API test against the API consumers receive.
+AT_REST_TESTS = ["cargo", "test", "-p", "batter-at-rest", "--no-default-features", "--locked"]
 WORKSPACE_TESTS = ["cargo", "test", "--workspace", "--all-features", "--all-targets", "--locked"]
 # A clean developer shell must not hide ambient-state dependencies in tests.
 HOSTILE_CONFIGURATION = ["env", "PGDATA=/unused-configuration-fixture", "PGUSER=parent-fixture",
@@ -130,7 +133,8 @@ def parts():
         "no-default-features": [(["core-library", "facade-library", "core-tests", "outbound-library"],
                                  [CORE_CHECK, FACADE_CHECK, CORE_TESTS, OUTBOUND_CHECK]),
                                 (["outbound-tests"], [OUTBOUND_TESTS]),
-                                (["outbound-shipped-features"], [OUTBOUND_SHIPPED_EXAMPLE])],
+                                (["outbound-shipped-features"], [OUTBOUND_SHIPPED_EXAMPLE]),
+                                (["at-rest-tests"], [AT_REST_TESTS])],
         "doctests": [(["doctests"], [DOC_TESTS])],
         # Consumer builds use private target directories. The first two batches
         # bound concurrent builds and keep shared facade cache users apart.

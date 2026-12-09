@@ -54,34 +54,21 @@ impl JobEventRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum DecodedJobEventPayload<'a> {
-    /// An ordinary, compare-and-requeue, continuation, or unrecognized
-    /// `REQUEUED` payload.
     Requeued(DecodedRequeuedEventPayload<'a>),
-    /// Provenance attached to the `ENQUEUED` event for a successful-job replay.
     SuccessfulReplayEnqueued(SuccessfulReplayEnqueuedEventPayload<'a>),
-    /// An event type or payload shape not decoded by this version of the
-    /// persistence driver.
     Other,
 }
 
-/// Decoded payload for a `REQUEUED` event.
-///
-/// The decoder recognizes both current payloads with a `requeue_kind`
-/// discriminator and historical kindless payloads written before that field
-/// was introduced.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum DecodedRequeuedEventPayload<'a> {
-    /// A release or legacy administrative requeue.
     #[non_exhaustive]
     Basic { reason: &'a str },
-    /// An optimistic compare-and-requeue recovery.
     #[non_exhaustive]
     CompareAndRequeue {
         reason: &'a str,
         state_policy: JobRequeueStatePolicy,
     },
-    /// A successful handler continuation into a newly pending run.
     #[non_exhaustive]
     HandlerContinuation {
         reason: &'a str,
@@ -95,7 +82,6 @@ pub enum DecodedRequeuedEventPayload<'a> {
     Unknown { reason: Option<&'a str> },
 }
 
-/// Successful-job replay provenance decoded from an `ENQUEUED` event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct SuccessfulReplayEnqueuedEventPayload<'a> {

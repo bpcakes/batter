@@ -15,7 +15,6 @@ use std::time::Duration;
 
 mod parameter_paths;
 
-/// Pure snapshot oracles poll the production future without database IO.
 pub(crate) fn run<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut context = Context::from_waker(Waker::noop());
@@ -80,8 +79,6 @@ async fn loaded_evaluation_yields_and_cancellation_wins_before_a_report() {
         evaluate_snapshot(snapshot, &policy, Vec::new(), MigrationCoverage::Excluded)
     });
     tokio::pin!(operation);
-    // The first poll enters the real post-load evaluator and must yield before
-    // completion. Removing its checkpoints makes this assertion fail.
     assert!(futures_util::poll!(&mut operation).is_pending());
     owner.cancel();
     assert!(matches!(
@@ -111,8 +108,6 @@ async fn loaded_evaluation_observes_deadline_after_its_first_poll() {
 #[test]
 fn many_roles_and_objects_finish_and_retain_a_late_grant_option() {
     let (mut snapshot, policy) = large_snapshot();
-    // More than eight million role/object combinations must fit the one-million
-    // visit budget by considering actual ACL sources, without skipping a late one.
     let last = snapshot.types.last_mut().unwrap();
     last.acl = vec![AclEntry {
         grantee: 12_047,
@@ -198,9 +193,6 @@ fn near_capacity_parameter_inventory_indexes_missing_checks_linearly() {
     ))
     .unwrap();
 
-    // The full evaluator visits captured objects once to index and once to
-    // inspect, probes each declaration and checks the one custom requirement.
-    // A repeated build or per-declaration catalog scan records extra visits.
     assert_eq!(
         operations.load(Ordering::Relaxed),
         2 * captured_count + policy.parameters.len() + 1
@@ -429,8 +421,6 @@ async fn excessive_real_evaluation_returns_an_error_instead_of_a_partial_report(
     use crate::verification::{ParameterName, ParameterPolicy};
     let (mut snapshot, mut policy) = large_snapshot();
     snapshot.types.clear();
-    // Active roles have implicit SET on user-context parameters even without
-    // ACL rows. This is real work that sparse object ACL indexing cannot omit.
     for edge in &mut snapshot.memberships {
         edge.set = true;
     }

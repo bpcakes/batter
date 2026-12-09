@@ -1,5 +1,3 @@
-//! The owned body's context, observation and destruction, without shutdown.
-
 use super::support::{
     Closed, DESTROYED, Escaped, FINISHED, Marker, assert_finished, budget, client, drain, finished,
     get, next, paused, paused_with, ready,
@@ -28,7 +26,6 @@ use tracing_subscriber::prelude::*;
 
 const STEP: Duration = Duration::from_millis(10);
 
-/// `count` chunks, each produced by a bounded step that outlives the handler.
 fn chunks(
     context: OperationContext,
     count: u32,
@@ -64,7 +61,6 @@ async fn owned(admitted: AdmittedRequest) -> Response {
     })
 }
 
-/// The composition the owner replaces: the request's context moved into the body.
 async fn unowned(admitted: AdmittedRequest) -> Response {
     Body::from_stream(chunks(admitted.context().clone(), 3)).into_response()
 }
@@ -89,7 +85,6 @@ fn owned_steps_run_after_the_handler_returned_where_the_request_context_is_cance
         (owned_text, drain(unowned.body_mut()).await)
     });
     assert_eq!(owned_text, ("chunk 0;chunk 1;chunk 2;".to_owned(), None));
-    // Control: the escaped request context is already cancelled at frame one.
     assert!(
         unowned_text
             .0
@@ -100,10 +95,8 @@ fn owned_steps_run_after_the_handler_returned_where_the_request_context_is_cance
     let event = assert_finished(&capture, "INFO", "completed");
     assert!(event.contains("bytes=24"), "{event}");
     assert!(event.contains("batter.http{"), "{event}");
-    // The request's own completion still describes response construction.
     let text = capture.text();
     assert_eq!(text.matches("HTTP response boundary finished").count(), 2);
-    // Steps polled after the handler returned stay inside the request's span.
     let steps: Vec<_> = text
         .lines()
         .filter(|line| line.contains("stream step produced"))
@@ -136,7 +129,6 @@ fn a_context_kept_beyond_the_body_observes_its_end_as_cancellation() {
             .await;
             let mut response = get(&app, "/").await;
             assert!(next(response.body_mut()).await.unwrap().is_ok());
-            // The handler returned long ago; the body's context is still live.
             assert!(escaped.context().check().is_ok());
             drain(response.body_mut()).await;
         }
@@ -214,7 +206,6 @@ fn a_stream_error_reaches_the_transport_and_is_observed_as_failed() {
     );
     let event = assert_finished(&capture, "WARN", "failed");
     assert!(event.contains("bytes=7"), "{event}");
-    // The application's error text is never copied into the event.
     assert!(!event.contains("source failed"), "{event}");
 }
 
@@ -258,19 +249,12 @@ fn any_response_is_owned_including_server_sent_events_and_a_sized_body() {
     });
     assert_eq!(events, ("data: 0\n\ndata: 1\n\n".to_owned(), None));
     assert_eq!(sized, ("hello".to_owned(), None));
-    // A sized body keeps its length, so the transport still sends it.
     assert_eq!(exact, Some(5));
     let finished = finished(&capture);
     assert_eq!(finished.len(), 2, "{}", capture.text());
     assert!(finished.iter().all(|event| event.contains("\"completed\"")));
 }
 
-/// The transport polls and destroys the body under whatever subscriber its own
-/// task has. The body keeps the one current when the handler handed it over,
-/// for its polls, the application's destructors and the release of the request
-/// span. A registry releases a closing span's parent through the current
-/// default, so the request runs inside a parent span: releasing it under the
-/// transport's registry would name a span that registry never saw.
 #[test]
 fn polling_and_destruction_keep_the_handlers_subscriber_and_span() {
     let capture = Capture::new();
@@ -306,7 +290,6 @@ fn polling_and_destruction_keep_the_handlers_subscriber_and_span() {
         .await;
     });
     let text = capture.text();
-    // The request span has a parent, so its release must reach this registry.
     let step = text
         .lines()
         .find(|line| line.contains("stream step produced"))
@@ -323,9 +306,6 @@ fn polling_and_destruction_keep_the_handlers_subscriber_and_span() {
     assert!(!foreign.contains(DESTROYED), "{foreign}");
 }
 
-/// Serve one request whose handler hands its body over under `switched`, read
-/// a frame inside a `caller` span, then drop the body, which then holds the
-/// request span's last reference.
 async fn hand_over_under(switched: tracing::Dispatch) {
     let polling = switched.clone();
     let handle = ready();
@@ -367,11 +347,6 @@ async fn hand_over_under(switched: tracing::Dispatch) {
     .await;
 }
 
-/// A handler may switch subscribers before handing its body over. The body's
-/// own work follows that switch, but the request span belongs to the request's
-/// subscriber: the completion event is parented to it there, and it is
-/// released and closed there. Releasing it through the other registry would
-/// hand that registry its parent, a span it never saw, and its registry panics.
 #[test]
 fn a_body_handed_over_under_another_subscriber_keeps_the_request_span_in_its_own_registry() {
     let capture = Capture::new();
@@ -396,8 +371,6 @@ fn a_body_handed_over_under_another_subscriber_keeps_the_request_span_in_its_own
     }
     assert!(!elsewhere.contains(FINISHED), "{elsewhere}");
 
-    // The same request against a registry that records closes: the request
-    // span, and the parent it holds, close there once the body is dropped.
     let closed = Closed::default();
     let requests = test_dispatch::new(tracing_subscriber::registry().with(closed.clone()));
     let other = Capture::new();
@@ -407,9 +380,6 @@ fn a_body_handed_over_under_another_subscriber_keeps_the_request_span_in_its_own
     assert!(names.contains(&"caller"), "{names:?}");
 }
 
-/// A request subscriber that filters the request span out leaves the span no
-/// dispatcher to name. The completion event still belongs to that subscriber,
-/// not to one the handler switched to before handing a failing body over.
 #[test]
 fn a_filtered_request_span_keeps_the_completion_event_with_the_request_subscriber() {
     let capture = Capture::with_max_level(tracing::Level::WARN);
@@ -446,7 +416,6 @@ fn a_filtered_request_span_keeps_the_completion_event_with_the_request_subscribe
 const END_ANSWERED: &str = "end query answered";
 const SIZE_ANSWERED: &str = "size query answered";
 
-/// Never produces a frame, and observes each question it is asked.
 struct Answers;
 
 impl http_body::Body for Answers {
@@ -471,8 +440,6 @@ impl http_body::Body for Answers {
     }
 }
 
-/// Only hand-over needs the source's size. Repeated holder queries and a
-/// release consume the recorded evidence without calling either source hint.
 #[test]
 fn a_transport_reads_the_size_cached_under_the_handlers_subscriber() {
     let capture = Capture::new();
@@ -510,9 +477,6 @@ fn a_transport_reads_the_size_cached_under_the_handlers_subscriber() {
     assert!(!foreign.contains(SIZE_ANSWERED), "{foreign}");
 }
 
-/// The authority to start a body belongs to the request, not to one extracted
-/// value: a second extraction cannot start another body, and a request kept
-/// past its response cannot start one at all, even once the process drains.
 #[test]
 fn one_body_starts_per_request_and_only_during_response_construction() {
     let capture = Capture::new();
@@ -542,7 +506,6 @@ fn one_body_starts_per_request_and_only_during_response_construction() {
                             },
                         ),
                     )
-                    // This request never starts a body; it is only kept.
                     .route(
                         "/kept",
                         route(move |keep: AdmittedRequest| async move {

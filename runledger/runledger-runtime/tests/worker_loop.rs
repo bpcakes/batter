@@ -788,9 +788,6 @@ async fn worker_shutdown_delivers_terminal_success_when_running_observer_hangs()
     shutdown_tx
         .send(true)
         .expect("shutdown receiver should still be active");
-    // The running observer has entered and PostgreSQL has committed success.
-    // Expire the pending callback on Tokio's clock, then resume wall time for
-    // the real worker join and the final database read.
     let shutdown_deadline = Instant::now() + Duration::from_secs(15);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(10)).await;

@@ -1,3 +1,4 @@
+use batter_core::{DiagnosticCause, RedactedDiagnostic};
 use std::fmt;
 
 /// A value-free failure from key validation, format validation, or cryptography.
@@ -9,7 +10,8 @@ use std::fmt;
 pub enum Error {
     /// A master key did not contain exactly 32 bytes.
     InvalidSecretKey,
-    /// An imported MAC key did not contain exactly 32 bytes.
+    /// An imported MAC key did not contain exactly 32 bytes, or HKDF input key
+    /// material was empty.
     InvalidMacKey,
     /// A wrapping-key identifier was empty, oversized, or noncanonical.
     InvalidKeyId,
@@ -37,25 +39,103 @@ pub enum Error {
     CryptographicFailure,
 }
 
+impl Error {
+    const fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::InvalidSecretKey => ("at_rest.invalid_secret_key", "invalid secret-key length"),
+            Self::InvalidMacKey => (
+                "at_rest.invalid_mac_key",
+                "invalid MAC key or derivation input",
+            ),
+            Self::InvalidKeyId => ("at_rest.invalid_key_id", "invalid key identifier"),
+            Self::DuplicateKeyId => ("at_rest.duplicate_key_id", "duplicate key identifier"),
+            Self::CurrentKeyUnavailable => (
+                "at_rest.current_key_unavailable",
+                "current key is unavailable",
+            ),
+            Self::KeyUnavailable => ("at_rest.key_unavailable", "required key is unavailable"),
+            Self::InvalidContext => ("at_rest.invalid_context", "invalid encryption context"),
+            Self::PlaintextTooLarge => (
+                "at_rest.plaintext_too_large",
+                "plaintext exceeds the supported limit",
+            ),
+            Self::MalformedEncoding => ("at_rest.malformed_encoding", "malformed at-rest encoding"),
+            Self::UnsupportedVersion => (
+                "at_rest.unsupported_version",
+                "unsupported at-rest format version",
+            ),
+            Self::TrailingData => (
+                "at_rest.trailing_data",
+                "trailing data after at-rest encoding",
+            ),
+            Self::AuthenticationFailed => (
+                "at_rest.authentication_failed",
+                "at-rest authentication failed",
+            ),
+            Self::RandomnessUnavailable => (
+                "at_rest.randomness_unavailable",
+                "operating-system randomness is unavailable",
+            ),
+            Self::CryptographicFailure => (
+                "at_rest.cryptographic_failure",
+                "at-rest cryptographic operation failed",
+            ),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidSecretKey => "invalid secret-key length",
-            Self::InvalidMacKey => "invalid MAC-key length",
-            Self::InvalidKeyId => "invalid key identifier",
-            Self::DuplicateKeyId => "duplicate key identifier",
-            Self::CurrentKeyUnavailable => "current key is unavailable",
-            Self::KeyUnavailable => "required key is unavailable",
-            Self::InvalidContext => "invalid encryption context",
-            Self::PlaintextTooLarge => "plaintext exceeds the supported limit",
-            Self::MalformedEncoding => "malformed at-rest encoding",
-            Self::UnsupportedVersion => "unsupported at-rest format version",
-            Self::TrailingData => "trailing data after at-rest encoding",
-            Self::AuthenticationFailed => "at-rest authentication failed",
-            Self::RandomnessUnavailable => "operating-system randomness is unavailable",
-            Self::CryptographicFailure => "at-rest cryptographic operation failed",
-        })
+        formatter.write_str(self.labels().1)
     }
 }
 
 impl std::error::Error for Error {}
+
+impl RedactedDiagnostic for Error {
+    fn diagnostic_cause(&self) -> DiagnosticCause {
+        let (code, summary) = self.labels();
+        DiagnosticCause::new(code, summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use batter_core::RedactedDiagnostic;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_variant_has_a_distinct_code_and_its_display_summary() {
+        let variants = [
+            Error::InvalidSecretKey,
+            Error::InvalidMacKey,
+            Error::InvalidKeyId,
+            Error::DuplicateKeyId,
+            Error::CurrentKeyUnavailable,
+            Error::KeyUnavailable,
+            Error::InvalidContext,
+            Error::PlaintextTooLarge,
+            Error::MalformedEncoding,
+            Error::UnsupportedVersion,
+            Error::TrailingData,
+            Error::AuthenticationFailed,
+            Error::RandomnessUnavailable,
+            Error::CryptographicFailure,
+        ];
+        let mut codes = HashSet::new();
+        for error in variants {
+            let cause = error.diagnostic_cause();
+            assert!(
+                cause.code.starts_with("at_rest."),
+                "{error:?} code namespace"
+            );
+            assert!(codes.insert(cause.code), "{error:?} code is unique");
+            assert_eq!(
+                cause.summary,
+                error.to_string(),
+                "{error:?} summary matches Display"
+            );
+        }
+    }
+}

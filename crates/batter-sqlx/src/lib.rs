@@ -20,6 +20,17 @@
 //! # Ok(id) }
 //! ```
 //!
+//! With SQLx 0.9.1, an inherited `PGHOSTADDR` selects the TCP address even
+//! when the URL names a host or the caller sets `PgConnectOptions::host`.
+//! Migration: for a direct SQLx application that previously selected the URL
+//! host, change `PGHOSTADDR=127.0.0.2 ./service` to `env -u PGHOSTADDR ./service`.
+//! A stale address can silently reach another server.
+//!
+//! With `statement_cache_capacity(0)`, a persistent query in a transaction
+//! that first returns a custom type can fail with SQLSTATE `26000`,
+//! `unnamed prepared statement does not exist`. On 0.9.1, add
+//! `.persistent(false)` to the affected query or enable the statement cache.
+//!
 //! Exceptional manual ownership is confined to [`low_level`]. The lease/session
 //! APIs below are low-level connection disposition, not atomic result evidence.
 //!
@@ -57,7 +68,9 @@ mod atomic_context;
 mod atomic_policy;
 mod atomic_runner;
 mod decision_read;
+mod diagnostic;
 mod failure;
+mod migration;
 mod native_query;
 mod pooled_query;
 mod profile;
@@ -86,10 +99,14 @@ pub use atomic_runner::{
 /// completion/cleanup and are not equivalent to the protected runners or [`pool_in`].
 pub mod low_level;
 pub use decision_read::{
-    PgDecisionBind, PgDecisionColumn, PgDecisionDecode, PgDecisionError, PgDecisionMap,
-    PgDecisionQuery, PgDecisionRead, PgDecisionScalar, PgDecisionStage, try_get_unique,
+    PgCheckedExecute, PgCheckedScalar, PgDecisionBind, PgDecisionBindable, PgDecisionColumn,
+    PgDecisionDecode, PgDecisionError, PgDecisionExecute, PgDecisionMap, PgDecisionQuery,
+    PgDecisionRead, PgDecisionScalar, PgDecisionStage, PgDecisionTryMap, try_get_unique,
 };
+pub use diagnostic::{migrate_diagnostic_cause, sqlx_diagnostic_cause};
 pub use failure::{FailureClass, SqlxFailure};
+pub use migration::NonTransactionalMigration;
+use migration::{NoTxMigrationPolicy, validate_migrator};
 pub use native_query::PgNativeQuery;
 pub use pooled_query::PgQueryHandle;
 pub use profile::{PgProfileError, PgSessionProfile, PgSessionTimeouts};
@@ -109,16 +126,8 @@ use sqlx::{
 };
 use std::{future::Future, pin::Pin};
 
-/// A future erased once at an adapter boundary, as SQLx erases its own pool
-/// query futures. Unerased adapter futures would add their whole state and
-/// type depth to every enclosing consumer future's size, layout and `Send`
-/// proof. Erase at operation boundaries (plus `acquire` below), never at every
-/// internal layer.
 pub(crate) type SendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// SQLx does not erase `PgPool::acquire`, whose future is large and deeply
-/// nested. Futures generic over consumer types are laid out in the consumer's
-/// crate, so they acquire through this erasure instead.
 pub(crate) fn acquire(
     pool: &PgPool,
 ) -> SendFuture<'static, Result<PoolConnection<Postgres>, sqlx::Error>> {
@@ -132,8 +141,12 @@ pub(crate) fn acquire(
 /// until its caller drops it. Disposition follows the outcome of the work run
 /// through [`Self::with_connection`]. [`Self::with_retiring_connection`]
 /// consumes the same owner without any pool-return transition. There is no
-/// asynchronous Drop, transaction manager, automatic replay, or protection
-/// from process death.
+/// asynchronous Drop, transaction manager, Batter-initiated replay, or
+/// protection from process death. SQLx 0.9.1 itself sends a statement again,
+/// outside a server transaction, when its first response is SQLSTATE `26000` or
+/// a stale cached-plan `0A000`; a statement that already caused a
+/// non-transactional effect, such as `nextval`, can repeat it. Batter cannot
+/// disable that upstream replay.
 ///
 /// Pool return cannot be requested directly:
 ///
@@ -261,8 +274,6 @@ impl PgLease {
         outcome
     }
 
-    // Share the consuming disposition path with native query helpers. They retain
-    // the query result before this potentially cancellable cleanup begins.
     async fn finish_query(mut self, success: CompletionStatus) {
         let success = success == CompletionStatus::Succeeded;
         if success {
@@ -273,7 +284,6 @@ impl PgLease {
                 self.return_to_pool(ready);
             }
         }
-        // Failed work/cleanup, or cancellation before proof, retires on drop.
     }
 
     /// Apply an application-selected native SQLx migration bundle on this lease.
@@ -286,9 +296,27 @@ impl PgLease {
     /// before pool return. Await inside the caller's operation budget.
     ///
     /// The original `MigrateError` is retained as `sqlx::Error::Migrate` inside
-    /// the redacted [`SqlxFailure`]. No automatic replay or provisioning policy
-    /// is introduced.
+    /// the redacted [`SqlxFailure`]. Batter adds no replay or provisioning
+    /// policy. Because SQLx 0.9.1 executes `no_tx` migrations outside a
+    /// transaction where the driver can itself send a statement again after a
+    /// first-response `26000` or stale-plan `0A000`, this protected path rejects
+    /// `no_tx` forward migrations before sending SQL with
+    /// [`NonTransactionalMigration`] inside `sqlx::Error::Configuration`.
+    ///
+    /// Migration: `PgLease::migrate` now refuses `no_tx` forward migrations;
+    /// callers that explicitly authorize SQLx 0.9.1's non-transactional driver
+    /// resend must use [`low_level::migrate_allowing_no_tx_replay`].
     pub async fn migrate(self, migrator: &sqlx::migrate::Migrator) -> Result<(), SqlxFailure> {
+        self.migrate_with_policy(migrator, NoTxMigrationPolicy::Reject)
+            .await
+    }
+
+    pub(crate) async fn migrate_with_policy(
+        self,
+        migrator: &sqlx::migrate::Migrator,
+        no_tx: NoTxMigrationPolicy,
+    ) -> Result<(), SqlxFailure> {
+        validate_migrator(migrator, no_tx)?;
         self.with_connection(async |session| {
             migrator
                 .run_direct(None, session.native_connection(), false)
@@ -373,7 +401,14 @@ impl PgLease {
     /// interruption nor retirement proves rollback or authorizes replay.
     /// Await inside the caller's operation budget. A retired
     /// session still waiting on a lock remains on the server until the lock is
-    /// granted; no automatic replay or provisioning policy is introduced.
+    /// granted. Batter adds no replay or provisioning policy, and rejects
+    /// `no_tx` forward migrations before locking or executing SQL with
+    /// [`NonTransactionalMigration`] inside [`managed::ManagedApplyError::Migration`].
+    ///
+    /// Migration: `PgLease::migrate_and_apply` now refuses `no_tx` forward
+    /// migrations; callers that explicitly authorize SQLx 0.9.1's
+    /// non-transactional driver resend must use
+    /// [`low_level::migrate_and_apply_allowing_no_tx_replay`].
     ///
     /// ```no_run
     /// use batter_core::operation::OperationContext;
@@ -433,6 +468,7 @@ impl PgLease {
             manifest,
             async |_, _| Ok(()),
             ConnectionDisposition::ReturnToPool,
+            NoTxMigrationPolicy::Reject,
         ));
         operation.await
     }
@@ -475,6 +511,12 @@ impl PgLease {
     /// # Errors
     /// [`managed::ManagedApplyWithError`] retains application refusals, native
     /// apply errors and continuity failures separately, with redacted formatting.
+    ///
+    /// Migration: `PgLease::migrate_and_apply_with` now refuses `no_tx` forward
+    /// migrations with [`NonTransactionalMigration`] inside
+    /// [`managed::ManagedApplyError::Migration`]; callers that explicitly
+    /// authorize SQLx 0.9.1's non-transactional driver resend must use
+    /// [`low_level::migrate_and_apply_with_allowing_no_tx_replay`].
     pub async fn migrate_and_apply_with<E>(
         self,
         migrator: &sqlx::migrate::Migrator,
@@ -482,12 +524,15 @@ impl PgLease {
         work: impl AsyncFnOnce(&mut PgScopedSql<'_>) -> Result<(), E>,
     ) -> Result<managed::AppliedManagedObjects, managed::ManagedApplyWithError<E>> {
         Box::pin(managed::application::migrate_and_apply_with(
-            self, migrator, manifest, work,
+            self,
+            migrator,
+            manifest,
+            work,
+            NoTxMigrationPolicy::Reject,
         ))
         .await
     }
 
-    /// Native SQLx pool return after acknowledged successful completion.
     fn return_to_pool(mut self, _ready: PoolReturnReady) {
         drop(self.connection.take());
     }
@@ -518,7 +563,6 @@ pub async fn probe(
 ) -> Result<(), OperationError<SqlxFailure>> {
     context
         .run("postgres.probe", |_| async {
-            // The enclosing boundary already bounds acquisition and query together.
             let connection = pool.acquire().await.map_err(SqlxFailure::from)?;
             let lease = PgLease {
                 connection: Some(connection),

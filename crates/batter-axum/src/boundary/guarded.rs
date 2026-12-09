@@ -1,5 +1,3 @@
-//! Guarded application routes whose identities remain visible to assembly.
-
 use super::{
     RouteInventory,
     declared::{DeclaredRouter, nested_pattern},

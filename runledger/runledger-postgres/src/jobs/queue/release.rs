@@ -219,10 +219,6 @@ async fn release_unstarted_job_claim_tx(
     finish_unstarted_job_claim_release_tx(tx, identity, reason).await
 }
 
-/// Releases an exact live worker lease before execution has started.
-///
-/// Expired-lease recovery may have no worker id, so it remains on the
-/// reaper-only nullable identity path.
 pub async fn release_unstarted_job_claim(
     pool: &DbPool,
     identity: JobLeaseIdentity<'_>,

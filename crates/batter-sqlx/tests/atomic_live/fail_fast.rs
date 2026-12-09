@@ -31,7 +31,6 @@ async fn fail_fast_scopes_have_no_per_operation_savepoint() -> Result {
                     .await?;
                     assert_eq!(value, 42);
                 }
-                // Recovery is an explicit choice, including inside a fast workflow.
                 let error = super::validation::counted(
                     if profiled { 6 } else { 5 },
                     scope.recoverable_sql(async |sql| {
@@ -82,8 +81,6 @@ async fn fail_fast_rejection_rolls_back_prior_writes_and_refuses_caught_success(
                     let original =
                         scope
                             .sql(async |sql| {
-                                // Nested application savepoints may survive fast calls;
-                                // the transaction guard still rolls back every write.
                                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                                     "INSERT INTO {table} VALUES (1); SAVEPOINT application_guard"
                                 )))

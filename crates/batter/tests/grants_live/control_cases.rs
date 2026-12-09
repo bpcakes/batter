@@ -1,5 +1,3 @@
-//! Controls that detect under-grant, over-grant and shadowed objects.
-
 use super::policy::{APPLICATION_RELATION, APPLICATION_ROUTINE, Composition, PublicPolicy};
 use super::schema;
 use super::support::{
@@ -32,11 +30,6 @@ async fn removing_a_required_privilege_fails_the_native_operation_and_the_verifi
         let probe = fixture.pool(&login, &[&jobs]).await?;
         require_within_policy(&probe, &role).await?;
 
-        // The controls drive the native API, not a copy of its SQL. A copied
-        // statement would keep passing after a native query change that altered
-        // the privileges the real entrypoint needs, which is the drift these
-        // controls exist to catch. The raw statements below stay only as the
-        // narrower evidence of which privilege PostgreSQL refused.
         let database = schema::runledger_database(fixture, &login, &jobs, 2)?;
         let payload = serde_json::json!({"control": true});
         require!(
@@ -44,8 +37,6 @@ async fn removing_a_required_privilege_fails_the_native_operation_and_the_verifi
             "the native intent recording was refused under its own selection",
         )?;
 
-        // Revoking one required column privilege must fail both the native
-        // operation and verification of the same compiled role.
         let revoke_insert = format!(
             "REVOKE INSERT (enqueue_request) ON {}.job_enqueue_intents FROM {}",
             quote(&jobs),
@@ -77,10 +68,6 @@ async fn removing_a_required_privilege_fails_the_native_operation_and_the_verifi
         require_within_policy(&probe, &role).await?;
         require_permitted(&probe, &insert).await?;
 
-        // Revoking the row-lock UPDATE breaks duplicate resolution's FOR KEY
-        // SHARE read, which PostgreSQL refuses without UPDATE on some column.
-        // An exact duplicate is what reaches that read, so the first recording
-        // has to succeed before the revocation.
         require!(
             record_intent(&database, &payload, "control-duplicate")
                 .await
@@ -113,11 +100,6 @@ async fn removing_a_required_privilege_fails_the_native_operation_and_the_verifi
     .await
 }
 
-/// Record one required intent through the native entrypoint under this login.
-///
-/// The typed error and its source chain are kept. These controls only
-/// distinguish acceptance from refusal; which privilege PostgreSQL named is
-/// established by the raw statement beside each revocation.
 async fn record_intent(
     database: &batter::runledger::RunledgerDatabase,
     payload: &serde_json::Value,
@@ -191,8 +173,6 @@ async fn excessive_table_update_grant_options_and_shadow_schemas_are_rejected() 
         ] {
             exec(&mut fixture.admin, grant.clone()).await?;
             if grant.contains("SCHEMA") {
-                // An out-of-scope schema is not audited, so verification still
-                // passes; the selected schema's requirement is what matters.
                 require_within_policy(&probe, &role).await?;
             } else {
                 require_violation(&probe, &role).await?;
@@ -201,8 +181,6 @@ async fn excessive_table_update_grant_options_and_shadow_schemas_are_rejected() 
             require_within_policy(&probe, &role).await?;
         }
 
-        // Same-named relations and permissive grants in a shadow schema cannot
-        // satisfy a requirement on the selected schema.
         exec(
             &mut fixture.admin,
             format!(
@@ -246,10 +224,6 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
         let owner_database = schema::runledger_database(fixture, &owner, &jobs, 2)?;
         let payload = serde_json::json!({"composed": true});
 
-        // Consumer shape A: narrow intent submission, fixed-window quotas,
-        // attempts, its own application objects, and a policy that explicitly
-        // permits PUBLIC delivery of SELECT and routine EXECUTE. The privileged
-        // full-schema snapshot is a separate login, as in the audited shape.
         schema::permit_public_application_delivery(fixture).await?;
         let shape_a = Composition::new(PublicPolicy::PermitSelectedDelivery)
             .with_jobs(&jobs, &[RunledgerOperation::IntentSubmission])
@@ -267,9 +241,6 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
             .with_jobs(&jobs, &[RunledgerOperation::SchemaSnapshot])
             .compile()?;
 
-        // Consumer shape B: intent submission and direct workers under the
-        // native supervisor's default loops, which include the scheduler, with
-        // GCRA quotas, attempts, and every PUBLIC delivery denied.
         let shape_b = Composition::new(PublicPolicy::Deny)
             .with_jobs(
                 &jobs,
@@ -301,7 +272,6 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
         require_within_policy(&fixture.pool(&inspector, &[&jobs]).await?, &inspector_role).await?;
         require_within_policy(&pool_b, &shape_b).await?;
 
-        // Each composed login executes the native work its own shape selected.
         let shape_a_database = schema::runledger_database(fixture, &login_a, &jobs, 2)?;
         let recorded = run_atomic(&shape_a_database, async |mut scope| {
             let intent = JobEnqueueIntent::new(
@@ -335,8 +305,6 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
         )?;
         fixture.track(inspection.pool().clone());
 
-        // Shape B claims and completes a direct job the owner enqueued, and
-        // admits its own GCRA quota.
         let mut transaction = owner_database.pool().begin().await?;
         jobs::upsert_job_definition_tx(
             &mut transaction,
@@ -391,8 +359,6 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
             "shape B was denied its own GCRA admission",
         )?;
 
-        // The application's own relation and routine are reachable through the
-        // same compiled role that carries shape A's native requirements.
         require_permitted(
             &pool_a,
             &format!(
@@ -405,8 +371,6 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
         )
         .await?;
 
-        // Neither serving shape reaches the other's store, the privileged
-        // snapshot, or authority its own selection excluded.
         for (pool, forbidden) in [
             (
                 &pool_a,
@@ -464,7 +428,6 @@ async fn one_login_composes_both_adapters_with_its_own_application_objects() -> 
     .await
 }
 
-/// The job type both composed shapes use.
 const COMPOSED_JOB_TYPE: &str = "batter.grants.composed";
 
 fn fixed_window_policy() -> Result<FixedWindowPolicy> {
@@ -494,8 +457,6 @@ async fn native_public_delivery_is_accepted_only_where_the_application_permits_i
         let quotas = fixture.names.quotas.clone();
         let selection = [RunlimitOperation::GcraAdmission];
 
-        // Two roles over the same native objects, differing only in whether the
-        // application permits PUBLIC to deliver SELECT.
         let strict = Composition::new(PublicPolicy::Deny)
             .with_quotas(&quotas, &selection)
             .compile()?;
@@ -507,11 +468,6 @@ async fn native_public_delivery_is_accepted_only_where_the_application_permits_i
         require_within_policy(&probe, &strict).await?;
         require_within_policy(&probe, &permissive).await?;
 
-        // The permitted set is per privilege and per declared object. A
-        // column-level PUBLIC grant on a column the fragment declares SELECT on
-        // is accepted under the permitting policy and a violation under the
-        // denying one. Rendering cannot distinguish the two policies, because a
-        // PUBLIC allowance never becomes a grant.
         let relation = format!("{}.runlimit_gcra", quote(&quotas));
         exec(
             &mut fixture.admin,
@@ -526,8 +482,6 @@ async fn native_public_delivery_is_accepted_only_where_the_application_permits_i
         )
         .await?;
 
-        // A whole-relation PUBLIC grant reaches columns the fragment never
-        // declared, so permitting PUBLIC delivery of SELECT does not accept it.
         exec(
             &mut fixture.admin,
             format!("GRANT SELECT ON {relation} TO PUBLIC"),
@@ -541,8 +495,6 @@ async fn native_public_delivery_is_accepted_only_where_the_application_permits_i
         )
         .await?;
 
-        // A column outside the selection, and a privilege outside the permitted
-        // set, both stay violations under either policy.
         for grant in [
             format!("GRANT SELECT (capacity_shard) ON {relation} TO PUBLIC"),
             format!("GRANT DELETE ON {relation} TO PUBLIC"),

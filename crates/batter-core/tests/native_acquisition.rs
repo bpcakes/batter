@@ -22,7 +22,6 @@ fn budget() -> CleanupBudget {
 async fn semaphore_is_registered_before_caller_can_await_or_fail() {
     let capacity = Arc::new(Semaphore::new(1));
     let acquired = capacity.clone();
-    // A failed assertion inside the work would only turn one error into another.
     let held = Arc::new(AtomicUsize::new(usize::MAX));
     let observed = held.clone();
     let command = Command::new(

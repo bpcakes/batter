@@ -29,8 +29,6 @@ fn settings(valid: Validation) -> anyhow::Result<&'static str> {
     }
 }
 
-/// An anyhow-style root: `?` on anyhow, std and Batter errors inside the
-/// initializer, and `?` on the startup failure at the boundary, with no adapters.
 async fn serve(valid: Validation) -> anyhow::Result<SocketAddr> {
     let (shutdown, cleanup) = budgets();
     let context = OperationOwner::new(Duration::from_secs(2))?.into_context();
@@ -84,8 +82,6 @@ async fn anyhow_boundary_retains_the_protected_report_and_the_converted_cause() 
     let StartupCause::Failed(InitializationError::Application(application)) = &report.cause else {
         panic!("missing application failure")
     };
-    // anyhow's own `Into<BoxError>` conversion keeps its message for trusted
-    // inspection but wraps the head `io::Error`, so it is not a direct downcast.
     assert_eq!(application.get_ref().to_string(), "private-settings-marker");
     assert!(application.downcast_ref::<std::io::Error>().is_none());
 }

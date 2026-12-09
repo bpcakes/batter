@@ -1,4 +1,3 @@
-//! The handoff from a retiring checkout to a decision statement.
 use super::{Native, OperationContext, Stop};
 use std::{future::Future, pin::pin, task::Poll};
 
@@ -11,7 +10,6 @@ pub(super) async fn run<Lease, T>(
     checked(scope, statement(lease)).await
 }
 
-// Gate each phase independently, including when both are polled in one turn.
 async fn checked<T>(
     scope: &OperationContext,
     work: impl Future<Output = Result<T, Native>>,

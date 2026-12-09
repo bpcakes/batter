@@ -25,7 +25,8 @@ from package import eligible
 class GraphTests(unittest.TestCase):
     def setUp(self):
         self.root = Path('/workspace').resolve()
-        names = ['runlimit-' + s for s in NATIVE] + ['batter', 'batter-core', 'tokio', 'bridge']
+        names = ['runlimit-' + s for s in NATIVE] + ['batter', 'batter-core', 'batter-sqlx',
+                                                      'tokio', 'http', 'bridge']
         self.metadata = dict(packages=[dict(name=n, id=n, source=None,
                                            publish=EXPECTED_PUBLISH.copy(),
                                            version=EXPECTED_VERSION,
@@ -53,14 +54,22 @@ class GraphTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 validate_graph(self.metadata, self.root)
 
-    def test_transitive_batter_dependency_fails(self):
-        self.edge('runlimit-postgres', 'bridge')
-        self.edge('bridge', 'batter-core')
-        with self.assertRaisesRegex(ValueError, 'cannot depend on Batter'):
-            validate_graph(self.metadata, self.root)
+    def test_foundation_and_runtime_dependencies_pass(self):
+        self.edge('runlimit-core', 'batter-core')
+        self.edge('batter-core', 'tokio')
+        validate_graph(self.metadata, self.root)
 
-    def test_runtime_in_native_core_fails(self):
-        self.edge('runlimit-core', 'tokio')
+    def test_transitive_batter_dependency_beyond_foundation_fails(self):
+        for target in ('batter', 'batter-sqlx'):
+            with self.subTest(target=target):
+                self.setUp()
+                self.edge('runlimit-postgres', 'bridge')
+                self.edge('bridge', target)
+                with self.assertRaisesRegex(ValueError, 'only on batter-core'):
+                    validate_graph(self.metadata, self.root)
+
+    def test_transport_in_native_core_fails(self):
+        self.edge('runlimit-core', 'http')
         with self.assertRaisesRegex(ValueError, 'independent'):
             validate_graph(self.metadata, self.root)
 

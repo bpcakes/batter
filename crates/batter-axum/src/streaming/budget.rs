@@ -1,5 +1,3 @@
-//! The validated bounds of one owned response body.
-
 use batter_core::ConfigurationError;
 use std::time::Duration;
 use tokio::time::Instant;

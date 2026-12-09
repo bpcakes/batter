@@ -18,7 +18,6 @@ pub async fn active_attempts() -> ProbeResult {
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await?;
-    // The key is scoped to this admin database and live blocker identity.
     sqlx::query("SELECT pg_advisory_lock($1::bigint)")
         .bind(i64::from(pid))
         .execute(&mut *blocker)
@@ -49,8 +48,6 @@ pub async fn active_attempts() -> ProbeResult {
                 Ok::<_, FixtureError>(())
             })
         });
-    // An actual blocked query proves both attempts selected the old pool even
-    // when the driver and observer run on different Tokio worker threads.
     tokio::time::timeout(BOUND, async {
         loop {
             let count: i64 = sqlx::query_scalar(
@@ -73,7 +70,6 @@ pub async fn active_attempts() -> ProbeResult {
         .await
         .expect_err("blocked or failed observations retain completion ownership");
     let mut completion = *error.0.downcast::<ObservedRun<(), FixtureError>>().unwrap();
-    // One unread request authorizes one subsequent attempt for each database.
     tokio::time::timeout(BOUND, async {
         loop {
             let p = completion.run.cleanup_progress();

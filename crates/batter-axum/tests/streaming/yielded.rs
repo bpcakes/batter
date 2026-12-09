@@ -1,4 +1,3 @@
-//! A transport can keep or clone a successful poll's answer past body teardown.
 use super::support::{Escaped, assert_finished, budget, client, get, paused, ready};
 use crate::capture::Capture;
 use axum::{
@@ -77,7 +76,6 @@ impl HttpBody for Source {
     }
 }
 
-// A subscriber can evict a retained value while its dispatcher is borrowed.
 fn drop_in_callback<T>(value: T) {
     let mut value = Some(value);
     tracing::dispatcher::get_default(|_| drop(value.take()));
@@ -176,7 +174,6 @@ fn transport_can_log_and_drop_a_failure_inside_a_subscriber_callback() {
     hand_over(Source::Error);
 }
 
-/// Yield a frame already built by the handler. Its first poll only moves it.
 struct OneFrame(Option<Frame<Bytes>>);
 
 impl HttpBody for OneFrame {
@@ -192,7 +189,6 @@ impl HttpBody for OneFrame {
 }
 
 async fn one_frame(frame: Frame<Bytes>, budget: BodyBudget) -> Body {
-    // Defer building the frame body to hand-over, preserving its sole owner.
     let frame = std::sync::Arc::new(std::sync::Mutex::new(Some(frame)));
     let handle = ready();
     let app =
@@ -253,8 +249,6 @@ fn a_shared_data_buffer_reaches_the_transport_as_an_independent_allocation() {
 fn trailer_validation_counts_against_the_current_frame_wait() {
     let capture = Capture::new();
     capture.block_on(async {
-        // One source allocation backs every value. Copying the whole map would
-        // scan 128 MiB after the source has already returned its ready frame.
         let value = HeaderValue::from_maybe_shared(Bytes::from(vec![b'x'; 128 * 1024])).unwrap();
         let mut trailers = HeaderMap::new();
         for _ in 0..1024 {
@@ -273,9 +267,6 @@ fn trailer_validation_counts_against_the_current_frame_wait() {
     assert_finished(&capture, "WARN", "idle_timeout");
 }
 
-/// A live response needs its captured dispatchers for its completion event
-/// and source destruction. Release the callback's borrow
-/// before allowing its evicted response to drop.
 #[test]
 fn transport_can_return_a_live_response_from_a_dispatcher_callback_for_destruction() {
     let application = Capture::new();
@@ -289,8 +280,6 @@ fn transport_can_return_a_live_response_from_a_dispatcher_callback_for_destructi
             GuardedRouter::new().route(
                 "/",
                 route(move |request: AdmittedRequest| async move {
-                    // Return the input from the borrowed callback before
-                    // constructing the owned response and capturing its dispatcher.
                     let source = tracing::dispatcher::get_default(|_| Source::Data);
                     request.into_streaming_response(budget(60, 5), |scope| {
                         kept.keep(scope.context());

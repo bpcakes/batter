@@ -157,8 +157,6 @@ async fn coordinator_failure_reaches_anyhow_with_original_join_error() {
     assert!(join.is_panic());
     assert!(!format!("{failure:?}").contains("coordinator-capture-marker"));
     assert!(!format!("{failure}").contains("coordinator-capture-marker"));
-    // The native source is intentionally retained. An anyhow renderer that
-    // traverses sources can print the original panic payload.
     assert!(format!("{error:?}").contains("coordinator-capture-marker"));
     assert!(format!("{error:#}").contains("coordinator-capture-marker"));
     let ShutdownFailure::Coordinator(repeated) = observer.wait_checked().await.unwrap_err() else {

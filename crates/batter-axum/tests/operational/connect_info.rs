@@ -43,7 +43,6 @@ async fn admission_peer(
 }
 
 async fn assert_peer(mut client: TcpStream) {
-    // Independent oracle: neither expected address nor port comes from the server.
     let expected = client.local_addr().unwrap();
     client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nForwarded: for=192.0.2.40:4567\r\nX-Forwarded-For: 192.0.2.41\r\nX-Real-IP: 192.0.2.42\r\n\r\n").await.unwrap();
     let mut response = String::new();
@@ -82,7 +81,6 @@ async fn protected_startup_supplies_each_socket_peer_to_admission_and_handler() 
                     .reserve_cleanup("dependency")
                     .unwrap()
                     .register(move || async move {
-                        // Successful cleanup follows release of the serving listener.
                         let _rebound = TcpListener::bind(address).await?;
                         cleanup_tx.send(()).unwrap();
                         Ok(())

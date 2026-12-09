@@ -1,39 +1,21 @@
-//! Cadence between scheduler passes.
-
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use runledger_postgres::jobs;
 use tracing::warn;
 
-/// Shortest wait after a pass that did not fill its batch.
-///
-/// The earliest active fire can already be due after such a pass: another
-/// scheduler may hold that row, or a write landed after the claim. Without a
-/// floor the loop would re-poll without pause until that changes. 500 ms stays
-/// below cron's one-second resolution, so a per-second schedule is still
-/// claimed on its own tick, while a due row that this instance cannot claim
-/// costs at most two cheap passes per second.
 pub(super) const IDLE_WAIT_FLOOR: Duration = Duration::from_millis(500);
 
-/// When the scheduler loop starts its next pass.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum NextPass {
-    /// Yield, check shutdown, then claim the next batch.
     Immediately,
-    /// Wait for shutdown or this long.
     After(Duration),
 }
 
-/// Whether a committed pass claimed a whole batch, so more rows may be due.
 pub(super) fn batch_was_full(claimed: usize, batch_size: i64) -> bool {
     i64::try_from(claimed).is_ok_and(|claimed| claimed >= batch_size)
 }
 
-/// Reads the earliest active fire and returns how long to wait before the next
-/// pass. The native helper caps the SQL statement at one second and awaits
-/// rollback, so a table lock cannot indefinitely extend this post-commit phase.
-/// A failed read falls back to the whole poll interval.
 pub(super) async fn until_next_due_fire(
     pool: &runledger_postgres::DbPool,
     poll_interval: Duration,
@@ -47,11 +29,6 @@ pub(super) async fn until_next_due_fire(
     }
 }
 
-/// `min(poll_interval, max(IDLE_WAIT_FLOOR, earliest - now))`, or the poll
-/// interval when no schedule is active.
-///
-/// The cap keeps picking up schedules that other processes insert or move
-/// earlier. A poll interval shorter than the floor still bounds the wait.
 pub(super) fn idle_wait(
     earliest: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
@@ -138,9 +115,6 @@ mod tests {
 
     #[tokio::test]
     async fn failed_hint_preserves_the_exact_configured_interval() {
-        // A closed native pool makes acquisition fail without network I/O.
-        // Exercise the real hint failure boundary, including sub-floor and
-        // non-round intervals, independently of loop scheduling tolerance.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/hint_interval_test")
             .expect("valid lazy pool");

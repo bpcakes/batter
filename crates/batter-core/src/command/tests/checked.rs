@@ -1,5 +1,3 @@
-//! `into_checked` against `is_success`, and success formatting.
-
 use crate::{
     PanicPayload,
     cleanup::{CleanupOutcome, CleanupRecord, CleanupReport, SkipReason, SkippedCleanup},
@@ -9,7 +7,6 @@ use crate::{
 use std::{convert::Infallible, fmt, io, sync::Arc};
 use tokio::task::JoinError;
 
-/// Deliberately no derives, so only identity can be compared.
 struct Value(u32);
 
 struct WorkError(&'static str);
@@ -33,7 +30,6 @@ struct Case {
 }
 
 impl Case {
-    /// The contract, stated independently of the implementation.
     fn succeeds(self) -> bool {
         self.work.is_ok()
             && self.interruption.is_none()
@@ -209,7 +205,6 @@ async fn into_checked_agrees_with_is_success_and_retains_every_failed_field() {
     assert_eq!(successes, 1);
 }
 
-/// Formats as a secret in both Display and Debug.
 struct Secret;
 
 impl fmt::Debug for Secret {
@@ -252,6 +247,5 @@ fn success_and_failure_formatting_omit_the_work_value() {
         assert!(!text.contains("secret-value"), "{text}");
         assert!(text.contains("format.stage"), "{text}");
     }
-    // The value itself stays reachable by explicit access.
     assert_eq!(format!("{:?}", success.value()), "secret-value");
 }

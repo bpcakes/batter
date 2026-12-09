@@ -182,7 +182,6 @@ pub struct ReadinessEvaluator<E> {
     conditions: Arc<[Condition]>,
 }
 
-/// One application check and the name that reports it.
 #[derive(Clone)]
 struct Condition {
     name: ReadinessCondition,
@@ -337,8 +336,6 @@ impl<E> ReadinessEvaluator<E> {
     }
 }
 
-/// What dependency health and application conditions establish before the
-/// final lifecycle read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Observed {
     Ready,
@@ -346,7 +343,6 @@ enum Observed {
     Condition(ReadinessCondition),
 }
 
-/// Ask application conditions, in order, only when the dependency is ready.
 fn observe(dependency: DependencyReadiness, conditions: &[Condition]) -> Observed {
     match dependency {
         DependencyReadiness::Unready(reason) => Observed::Dependency(reason),

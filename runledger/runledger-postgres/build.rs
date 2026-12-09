@@ -1,4 +1,3 @@
-//! Keep the bundled SQL migrations identical to the canonical native source.
 use std::{
     collections::BTreeMap,
     env,

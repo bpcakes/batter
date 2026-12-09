@@ -1,11 +1,3 @@
-//! The test transport accepts only arrival-shaped requests, exactly as the
-//! Axum adapter's in-process client does: a whole extension map from an
-//! earlier dispatch is refused at entry, before lifecycle admission,
-//! authentication, the native quota check or any handler runs. The last two
-//! tests replay a map that keeps only the adapter's own request records and
-//! one that keeps only Axum's routing records, so each check is exercised
-//! without the other.
-
 use super::*;
 use axum::{
     extract::{
@@ -21,12 +13,9 @@ use batter_runlimit::http::TestClient;
 const REFUSAL_BODY: &str =
     r#"{"code":"internal_error","message":"An internal error occurred","request_id":null}"#;
 
-/// An application extension that a caller attaches to its requests.
 #[derive(Clone, Debug)]
 struct Label(&'static str);
 
-/// Counts of work behind the entry check: authentication calls, native batch
-/// checks, destination handler calls and public probe calls.
 type Counts = (usize, usize, usize, usize);
 
 struct Fixture {
@@ -87,8 +76,6 @@ impl Fixture {
             .route(
                 "/forward",
                 post(move || {
-                    // A handler that puts a marker it read from an earlier
-                    // refusal, and an extension of its own, on its response.
                     let copied = *marker.lock().unwrap();
                     async move {
                         let mut response = "forwarded".into_response();
@@ -149,8 +136,6 @@ impl Fixture {
         )
     }
 
-    /// Serve a labelled request at a captured route and return the whole
-    /// extension map its handler saw.
     async fn captured_map(&self) -> Extensions {
         let mut source = request("/source/7", "Bearer secret-a");
         source.extensions_mut().insert(Label("chosen"));
@@ -159,8 +144,6 @@ impl Fixture {
         self.captured.lock().unwrap().take().unwrap()
     }
 
-    /// Serve an `OPTIONS *` request, which reaches the protected root
-    /// fallback, and return the whole extension map the fallback saw.
     async fn captured_unmatched_map(&self) -> Extensions {
         let star = Request::builder()
             .method("OPTIONS")
@@ -174,11 +157,6 @@ impl Fixture {
     }
 }
 
-/// Add the routes that
-/// `a_map_with_only_inherited_batter_records_is_refused_before_authentication`
-/// uses: one that echoes the request identity its handler sees, and a
-/// protected custom root fallback, which also receives a request no pattern
-/// matches, such as `OPTIONS *`.
 fn with_unmatched_routes(routes: Router, captured: &Arc<Mutex<Option<Extensions>>>) -> Router {
     let unmatched = captured.clone();
     routes
@@ -207,8 +185,6 @@ async fn a_reused_captured_route_map_is_refused_before_the_protected_assembly() 
     let running = running().await;
     let fixture = Fixture::new(&running);
     let captured = fixture.captured_map().await;
-    // The map a handler sees carries the router's routing records and the
-    // assembly's own authentication evidence.
     assert!(captured.get::<MatchedPath>().is_some());
     assert!(captured.get::<OriginalUri>().is_some());
     assert!(captured.get::<Authenticated<Principal>>().is_some());
@@ -257,8 +233,6 @@ async fn a_fresh_request_with_application_extensions_reaches_the_assembly_untouc
     let captured = fixture.captured_map().await;
     let before = fixture.counts();
 
-    // The migration: a fresh request with each application extension copied
-    // by type. A caller-chosen peer is replaced by the transport's own.
     let capture = Capture::new("info");
     let mut fresh = request("/view/9", "Bearer secret-a");
     fresh
@@ -339,7 +313,6 @@ async fn a_reused_map_is_refused_before_a_public_probe_runs() {
     assert_eq!(text(refused).await, REFUSAL_BODY);
     assert_eq!(fixture.counts(), before, "the public probe ran");
 
-    // The same probe answers a fresh request, so the refusal decided it.
     let fresh = fixture.client.request(probe(None), peer()).await;
     assert_eq!(fresh.status(), StatusCode::OK);
     assert_eq!(text(fresh).await, "live");
@@ -358,7 +331,6 @@ async fn a_reused_map_is_refused_before_lifecycle_admission() {
     running.handle().request();
     let before = fixture.counts();
 
-    // Draining admission answers a fresh request itself, before authentication.
     let fresh = fixture
         .client
         .request(request("/view/9", "Bearer secret-a"), peer())
@@ -366,7 +338,6 @@ async fn a_reused_map_is_refused_before_lifecycle_admission() {
     assert_eq!(fresh.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(fresh.extensions().get::<InProcessRefusal>().is_none());
 
-    // A reused map is refused at entry instead, with the marker and not 503.
     let mut reused = request("/view/9", "Bearer secret-a");
     *reused.extensions_mut() = captured;
     let refused = fixture.client.request(reused, peer()).await;
@@ -377,8 +348,6 @@ async fn a_reused_map_is_refused_before_lifecycle_admission() {
     finish(running).await;
 }
 
-/// No record that Axum routing writes is left in the map, so only the
-/// adapter's own records can refuse it.
 async fn assert_no_routing_record(extensions: &Extensions) {
     assert!(extensions.get::<MatchedPath>().is_none());
     assert!(extensions.get::<NestedPath>().is_none());
@@ -392,16 +361,11 @@ async fn assert_no_routing_record(extensions: &Extensions) {
     ));
 }
 
-/// A map that keeps the adapter's own observation and operational records
-/// with no Axum record left is refused like any other reused map, before
-/// authentication and the quota check. Until `batter-28kb` this was accepted,
-/// authenticated and charged, and answered without fresh correlation.
 #[tokio::test]
 async fn a_map_with_only_inherited_batter_records_is_refused_before_authentication() {
     let running = running().await;
     let fixture = Fixture::new(&running);
 
-    // A fresh request gets a generated identity that replaces the client's.
     let fresh = fixture
         .client
         .request(request("/inbound", "Bearer secret-a"), peer())
@@ -410,8 +374,6 @@ async fn a_map_with_only_inherited_batter_records_is_refused_before_authenticati
     let generated = fresh.headers()["x-request-id"].to_str().unwrap().to_owned();
     assert_eq!(text(fresh).await, generated);
 
-    // The map of a dispatch no pattern matched carries `OriginalUri` as its
-    // only detected record, and is refused while it does.
     let mut unmatched = fixture.captured_unmatched_map().await;
     assert_eq!(unmatched.get::<OriginalUri>().unwrap().0, "*");
     assert!(unmatched.get::<MatchedPath>().is_none());
@@ -420,8 +382,6 @@ async fn a_map_with_only_inherited_batter_records_is_refused_before_authenticati
     let refused = fixture.client.request(whole, peer()).await;
     assert!(refused.extensions().get::<InProcessRefusal>().is_some());
 
-    // Once the caller removes it, no Axum record is left, and the inherited
-    // Batter records are what the check refuses.
     unmatched.remove::<OriginalUri>();
     assert_no_routing_record(&unmatched).await;
     let before = fixture.counts();
@@ -453,8 +413,6 @@ async fn a_map_with_only_inherited_batter_records_is_refused_before_authenticati
 async fn a_map_with_only_axum_routing_records_is_refused_before_the_protected_assembly() {
     let running = running().await;
     let fixture = Fixture::new(&running);
-    // A bare Axum router writes its routing records and none of Batter's,
-    // so only the routing check can refuse what it captured.
     let slot = Arc::new(Mutex::new(None));
     let inner = slot.clone();
     let bare = Router::new().route(

@@ -71,7 +71,6 @@ pub async fn templates() -> ProbeResult {
                 scope.from_template(&template, &plan),
                 scope.from_template(&reused, &plan)
             );
-            // The driver owns both acquisitions before either result is interpreted.
             let left = left?;
             let right = right?;
             assert_ne!(left.database_name(), right.database_name());
@@ -83,7 +82,6 @@ pub async fn templates() -> ProbeResult {
         })
     })
     .await?;
-    // A fresh suite must reuse persisted identities, not just an in-memory handle.
     fixture_run::run(move |scope, _observer| {
         Box::pin(async move {
             let template = scope
@@ -133,7 +131,7 @@ async fn retained_templates(
         .template(spec(SQL), |target| Box::pin(initialize(target, SQL, calls)))
         .await?;
     let first_calls = count.load(Ordering::SeqCst);
-    assert!(first_calls <= 1); // Zero is a persisted cache hit, one is cold initialization.
+    assert!(first_calls <= 1);
     let calls = count.clone();
     let reused = scope
         .template(spec(SQL), |target| Box::pin(initialize(target, SQL, calls)))
@@ -226,7 +224,6 @@ pub async fn lock_operation() -> ProbeResult {
             )
             .await;
             let pending = !operation.is_finished();
-            // An always-successful observer would fail this wrong-identity control.
             let wrong = observe_blocked(
                 &mut observer,
                 waiter_pid,

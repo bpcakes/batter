@@ -361,7 +361,7 @@ class MatrixTests(unittest.TestCase):
 
             self.assertEqual(self.run_part(part, execute), 0)
         self.assertEqual({part: [len(batch) for batch in recorded] for part, recorded in batches.items()},
-                         {"workspace": [2, 2], "no-default-features": [4, 1, 1], "doctests": [1],
+                         {"workspace": [2, 2], "no-default-features": [4, 1, 1, 1], "doctests": [1],
                           "consumers": [4, 4, 1], "runlimit": [2], "scripts": [4, 4]})
         planned = matrix.parts()
         # Each part executes exactly the batches it plans, in the planned order.
@@ -379,9 +379,9 @@ class MatrixTests(unittest.TestCase):
             matrix.RUNLIMIT_GRAPH, matrix.RUNLIMIT_CONTROLS, matrix.RUNLIMIT_DEFAULT,
             matrix.FACADE_FEATURES, matrix.FACADE_CACHE_CONTROLS,
             matrix.FUTURE_SIZE_RELEASE, matrix.SINGLE_FACADE_CONSUMER, matrix.SINGLE_FACADE_CONTROLS,
-            matrix.HTTP_SMOKE_CONTROLS, matrix.OUTBOUND_MEASUREMENTS,
+            matrix.HTTP_SMOKE_CONTROLS, matrix.OUTBOUND_MEASUREMENTS, matrix.AT_REST_TESTS,
         ])
-        self.assertEqual(len(commands), 30)
+        self.assertEqual(len(commands), 31)
         self.assertIn("--all-targets", commands["workspace-tests"])
         self.assertIn("--workspace", commands["workspace-tests"])
         hostile = commands["configuration-hostile-environment"]
@@ -510,6 +510,25 @@ fn shared() {{
     def test_missing_inventory_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "no test executables"):
             matrix.test_shards(matrix.WORKSPACE_TESTS, b'{"reason":"build-finished","success":true}', 4)
+
+    def test_selectors_sharing_a_binary_stay_in_one_cargo_invocation(self):
+        def artifact(package, kind, name, test=True):
+            return json.dumps({"reason": "compiler-artifact", "package_id": package,
+                               "executable": name, "profile": {"test": test},
+                               "target": {"kind": [kind], "name": name}}).encode()
+
+        build = b"\n".join([
+            artifact("one", "bin", "first", False), artifact("two", "bin", "second", False),
+            artifact("one", "test", "shared"), artifact("two", "test", "shared"),
+            artifact("one", "bench", "benchmark"), artifact("two", "test", "other"),
+            artifact("three", "test", "independent"),
+        ])
+        shards = matrix.test_shards(matrix.WORKSPACE_TESTS, build, 4)
+        self.assertEqual(len(shards), 2)
+        owners = [s for s in shards if "shared" in s]
+        self.assertEqual(len(owners), 1)
+        self.assertTrue({"benchmark", "other", "--no-fail-fast"} <= set(owners[0]))
+        self.assertNotIn("independent", owners[0])
 
     def test_build_can_exhaust_the_shared_execution_budget(self):
         artifact = json.dumps({"reason": "compiler-artifact", "executable": "bin",

@@ -1,5 +1,3 @@
-//! Owned serving orchestration and its combined, retained completion.
-
 use crate::diagnostics::MetricsExport;
 use batter::{
     BoxError,

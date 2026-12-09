@@ -1,5 +1,3 @@
-//! Disposable schema, logins and manifests for managed-object live cases.
-
 use super::support::{self, Result, bounded};
 use batter_core::operation::{OperationContext, OperationOwner};
 use batter_sqlx::PgLease;
@@ -24,18 +22,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Which provisioned login a pool authenticates as.
 #[derive(Clone, Copy)]
 pub(crate) enum Role {
-    /// Owns the schema; runs migrations and applies managed objects.
     Migrator,
-    /// Serving login: schema `USAGE` and `SELECT` on tables the migrator creates.
     Reader,
 }
 
 pub(crate) struct Fixture {
-    // Distinct test manifests model successive releases; reusing a manifest
-    // preserves its revision for idempotence and drift-repair tests.
     next_revision: std::sync::atomic::AtomicU64,
     admin: PgConnection,
     url: String,
@@ -44,18 +37,15 @@ pub(crate) struct Fixture {
     migrator: String,
     reader: String,
     delegate: String,
-    /// Migrations after the `records` table, as versions 2, 3, ...
     migrations: Vec<String>,
     pools: Vec<PgPool>,
 }
 
-/// A validated manifest for this fixture's schema.
 pub(crate) struct Objects {
     pub(crate) manifest: ManagedObjectManifest,
 }
 
 impl Fixture {
-    /// Provision, run `body`, and clean up even when the body fails.
     pub(crate) async fn run(body: impl AsyncFnOnce(&mut Self) -> Result) -> Result {
         let mut fixture = Self::create().await?;
         let result = body(&mut fixture).await;
@@ -63,8 +53,10 @@ impl Fixture {
     }
 
     async fn create() -> Result<Self> {
-        let url = std::env::var("BATTER_SQLX_ADMIN_URL")
-            .map_err(|_| std::io::Error::other("live checks require BATTER_SQLX_ADMIN_URL"))?;
+        let url = support::live_url(
+            "BATTER_SQLX_ADMIN_URL",
+            "live checks require BATTER_SQLX_ADMIN_URL",
+        )?;
         let mut admin = bounded(PgConnection::connect(&url)).await??;
         let superuser: bool = bounded(
             sqlx::query_scalar(
@@ -150,25 +142,18 @@ impl Fixture {
         &self.schema
     }
 
-    /// A non-login role with schema `USAGE` that tests may give grant options
-    /// or table ownership.
     pub(crate) fn delegate(&self) -> &str {
         &self.delegate
     }
 
-    /// The login that runs migrations and applies managed objects.
     pub(crate) fn migrator(&self) -> &str {
         &self.migrator
     }
 
-    /// A one-connection pool whose session search path is the fixture schema,
-    /// so the SQLx ledger `_sqlx_migrations` lands there.
     pub(crate) async fn pool(&mut self, role: Role) -> Result<PgPool> {
         self.pool_with(role, &[]).await
     }
 
-    /// [`Self::pool`] with additional session settings, such as another
-    /// default transaction isolation.
     pub(crate) async fn pool_with(
         &mut self,
         role: Role,
@@ -192,15 +177,12 @@ impl Fixture {
         Ok(pool)
     }
 
-    /// Execute administrative SQL as the superuser.
     pub(crate) async fn admin(&mut self, sql: &str) -> Result {
         bounded(sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).execute(&mut self.admin))
             .await??;
         Ok(())
     }
 
-    /// Append a versioned migration that every later apply and SQLx
-    /// manifest of this fixture includes.
     pub(crate) fn add_migration(&mut self, sql: String) {
         self.migrations.push(sql);
     }
@@ -235,9 +217,6 @@ impl Fixture {
         )
     }
 
-    /// The four standard entries: a trigger routine, a SQL routine reading the
-    /// migrated table, a `BEGIN ATOMIC` procedure and the trigger binding the
-    /// first routine.
     pub(crate) fn standard_objects(&self) -> Vec<ManagedObject> {
         let schema = &self.schema;
         let routine = |name: &str, arguments: Vec<RoutineType>| {
@@ -310,7 +289,6 @@ impl Fixture {
         })
     }
 
-    /// Reinstall earlier source as a new release, preserving the ledger identity.
     pub(crate) fn next_release(&self, manifest: &ManagedObjectManifest) -> Result<Objects> {
         Ok(Objects {
             manifest: ManagedObjectManifest::new(
@@ -361,10 +339,6 @@ impl Fixture {
         .expect("apply completed within thirty seconds")
     }
 
-    /// Apply `manifest` while another transaction holds `ROW EXCLUSIVE` on
-    /// `table`, which every lock a trigger statement takes conflicts with,
-    /// and require the apply to finish within ten seconds. An unchanged set
-    /// must take no lock on the table, so it never waits for that writer.
     pub(crate) async fn apply_beside_writer(
         &mut self,
         pool: &PgPool,
@@ -415,7 +389,6 @@ impl Fixture {
         Ok(verify(pool, &context(), plan).await?)
     }
 
-    /// Ledger object rows, excluding the set row, with their applied times.
     pub(crate) async fn object_rows(
         &self,
         pool: &PgPool,
@@ -489,8 +462,6 @@ fn random_password() -> Result<String> {
     Ok(password)
 }
 
-/// Every routine and user trigger in `schema`, including `xmin`, owner, ACL and
-/// rendered definition, so equality proves no catalog row was rewritten.
 pub(crate) async fn catalog_state(pool: &PgPool, schema: &str) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT p.oid::regprocedure::text || '|' || p.oid::text || '|' || p.xmin::text || '|'

@@ -1,4 +1,3 @@
-//! The `Cookie` field parser behind `BrowserCredentials::cookie`.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 
 use super::{CookieHeaderError, CookieHeaderPolicy, CookieName, CookieValue, read_fields};

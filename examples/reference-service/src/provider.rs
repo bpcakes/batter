@@ -1,9 +1,3 @@
-//! Application-owned transport for the selected reference effect protocol.
-//!
-//! This is intentionally private application code. It does not claim that an
-//! arbitrary provider supports keyed lookup, payload retention, or the outcome
-//! vocabulary implemented by the local protocol fixture.
-
 mod tls;
 
 use batter::{
@@ -18,13 +12,10 @@ use uuid::Uuid;
 
 pub(crate) const EFFECT_PROTOCOL_VERSION: u8 = 1;
 pub(crate) const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
-// Application retry policy, deliberately independent of key retention. Never
-// shorten an accepted provider lower bound to make work run earlier.
 const MAX_ACCEPTED_RETRY_DELAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const PROVIDER_EFFECT_ID_MAX_BYTES: usize = 256;
 
-/// Canonical provider body retained with one application delivery identity.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ProviderEffectRequest {
     pub(crate) version: u8,
@@ -71,7 +62,6 @@ impl ProviderClient {
         })
     }
 
-    /// Build and serialize a mutation request before dispatch becomes possible.
     pub(crate) fn prepare_dispatch(
         &self,
         key: &str,
@@ -156,8 +146,6 @@ impl PreparedDispatch {
         {
             Ok(response) => response,
             Err(TrackedOperationError::NotStarted(_)) => {
-                // The durable dispatch marker preceded this call, but its
-                // factory never ran: this invocation cannot have sent a POST.
                 return Ok(DispatchOutcome::KnownNotDispatched {
                     retry_not_before: Duration::ZERO,
                 });

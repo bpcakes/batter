@@ -82,16 +82,11 @@
 
 pub mod jobs;
 
-/// Common `runledger-core` imports for consumers.
-///
-/// This prelude contains storage-agnostic job and workflow contracts. It avoids
-/// generic `Result` or `Error` aliases so it can be glob-imported alongside
-/// `runledger_postgres::prelude::*` and `runledger_runtime::prelude::*`.
 pub mod prelude {
     pub use async_trait::async_trait;
 
     pub use crate::jobs::{
-        ExecutionHandlerAdapter, IdentifierValidationError, JobCompletion,
+        ExecutionHandlerAdapter, IdentifierValidationError, JobCallbackInterruption, JobCompletion,
         JobCompletionDisposition, JobContext, JobDeadLetterInfo, JobDeadLetterOrigin,
         JobDeadLetterReason, JobEventType, JobExecution, JobExecutionError, JobExecutionHandler,
         JobExecutionServices, JobExecutionUpdate, JobFailure, JobFailureKind, JobHandler,

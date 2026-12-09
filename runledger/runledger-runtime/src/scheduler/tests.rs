@@ -129,7 +129,6 @@ fn compute_next_fire_at_with_stale_coalescing_keeps_future_jittered_fire() {
     let now = DateTime::parse_from_rfc3339("2026-02-01T12:05:30Z")
         .expect("fixed now timestamp")
         .with_timezone(&Utc);
-    // Uuid::nil() with this base fire and 60s max jitter yields +54s.
     let expected = DateTime::parse_from_rfc3339("2026-02-01T12:05:54Z")
         .expect("fixed expected timestamp")
         .with_timezone(&Utc);
@@ -157,8 +156,6 @@ fn compute_next_fire_at_with_stale_coalescing_chooses_earliest_jittered_fire() {
     let now = DateTime::parse_from_rfc3339("2026-02-01T12:00:02Z")
         .expect("fixed now timestamp")
         .with_timezone(&Utc);
-    // Uuid::nil() with 5s max jitter reorders nearby bases:
-    // 12:00:01 -> 12:00:05, while 12:00:03 -> 12:00:03.
     let expected = DateTime::parse_from_rfc3339("2026-02-01T12:00:03Z")
         .expect("fixed expected timestamp")
         .with_timezone(&Utc);

@@ -1,5 +1,3 @@
-//! Validated policy and decision fixtures shared by the draft test targets.
-
 use std::time::Duration;
 
 use runlimit_core::{

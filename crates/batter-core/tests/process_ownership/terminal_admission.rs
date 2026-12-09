@@ -59,7 +59,6 @@ async fn admission_is_closed_after_driver_abort_before_first_poll() {
     let supervisor = finite_supervisor(1);
     let process = supervisor.process_handle().unwrap();
     let handle = supervisor.handle();
-    // This current-thread runtime cannot poll the driver before the abort.
     let task = tokio::spawn(supervisor.run_until(pending()));
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());

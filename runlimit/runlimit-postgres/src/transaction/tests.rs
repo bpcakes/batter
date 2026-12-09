@@ -71,7 +71,6 @@ async fn a_database_error_before_commit_keeps_the_connection_in_both_families() 
     ));
 }
 
-/// A commit stand-in that records whether it was ever polled.
 fn recorded_commit(
     polled: &AtomicBool,
     outcome: Poll<Result<(), sqlx::Error>>,
@@ -88,7 +87,6 @@ fn recorded_commit(
 
 #[tokio::test]
 async fn an_exhausted_budget_never_polls_the_commit_in_either_family() {
-    // Even a commit that would succeed at once must not be attempted.
     let polled = AtomicBool::new(false);
     let outcome = attempt_commit::<Maintenance>(
         Instant::now(),

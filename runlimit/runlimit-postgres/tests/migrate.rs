@@ -42,7 +42,6 @@ impl Storage {
         }
     }
 
-    /// One table this history installs.
     const fn table(self) -> &'static str {
         match self {
             Self::FixedWindow => "runlimit_fixed_windows",
@@ -62,7 +61,6 @@ async fn backend(pool: &PgPool) -> i32 {
     .expect("the pooled connection is usable")
 }
 
-/// Counts the advisory locks `session` holds, read from another session.
 async fn advisory_locks_held(admin_pool: &PgPool, session: i32) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM pg_catalog.pg_locks \
@@ -74,7 +72,6 @@ async fn advisory_locks_held(admin_pool: &PgPool, session: i32) -> i64 {
     .expect("read the migration session's advisory locks")
 }
 
-/// Whether `table` exists in `schema`, read from another session.
 async fn table_in(admin_pool: &PgPool, schema: &str, table: &str) -> bool {
     sqlx::query_scalar(
         "SELECT pg_catalog.to_regclass(pg_catalog.quote_ident($1) || '.' || $2) IS NOT NULL",
@@ -86,13 +83,10 @@ async fn table_in(admin_pool: &PgPool, schema: &str, table: &str) -> bool {
     .expect("look the migrated table up")
 }
 
-// The session keeps the pinned `search_path` and, after a failure, may hold
-// the migrator's session-scoped lock, so it never returns to the pool.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn every_migration_retires_its_session() {
     for storage in Storage::ALL {
-        // One connection: a retired session is replaced, a returned one is reused.
         let fixture = IsolatedSchema::create("migrate", 1).await;
         let schema = fixture.limiter_schema();
         let first = backend(&fixture.pool).await;
@@ -117,7 +111,6 @@ async fn every_migration_retires_its_session() {
             .unwrap_or_else(|error| panic!("{storage:?} migration is repeatable: {error}"));
         let third = backend(&fixture.pool).await;
 
-        // A checksum error occurs after SQLx takes its session advisory lock.
         sqlx::query("UPDATE _sqlx_migrations SET checksum = $1")
             .bind(vec![0_u8; 48])
             .execute(&fixture.pool)
@@ -144,8 +137,6 @@ async fn every_migration_retires_its_session() {
     }
 }
 
-// The pool's sessions search the default schema, yet each history installs
-// in the limiter's schema, where its checks then find it.
 #[tokio::test]
 #[ignore = "requires RUNLIMIT_POSTGRES_TEST_DATABASE_URL"]
 async fn migrations_install_in_the_limiter_schema_whatever_the_pool_searches() {

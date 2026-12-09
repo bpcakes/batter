@@ -335,16 +335,11 @@ impl PostgresLimiter {
             .await
     }
 
-    /// Runs one admission transaction for a validated, nonempty slice of
-    /// checks and shapes its outcome with `build`.
     async fn run_checks<D>(
         &self,
         checks: &[Check<'_>],
         build: impl FnOnce(Admission) -> Result<D, CheckError>,
     ) -> Result<D, CheckError> {
-        // Materialize every SQL array and both lock orders before reserving a
-        // pool slot. Every database phase then consumes the exact same key
-        // arrays, preventing identity drift between locking and mutation.
         let input = BatchSqlInput::from_checks(checks);
         let mut connection = self.base.check_connection().await?;
         let result = run_check_transaction(
@@ -456,7 +451,6 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((cleanup.requested(), cleanup.outcome())),
-                // The PostgreSQL backend has no local capacity to report.
                 Observation::Capacity(_) => {}
             }
         }
@@ -829,7 +823,6 @@ mod tests {
 
     #[test]
     fn batch_decisions_are_shaped_against_the_submitted_batch() {
-        // The stable classification, spelled out so the constant cannot drift.
         const BATCH_MISMATCH: &str = "batch decision did not match the submitted batch";
 
         let allowance = Allowance::new(capacity(10), 4, Duration::from_secs(1)).unwrap();

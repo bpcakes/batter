@@ -1,4 +1,3 @@
-//! Private Unix fixture directories. Existing paths are never reused.
 use std::{
     fs, io,
     os::unix::fs::DirBuilderExt,
@@ -44,8 +43,6 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        // Panic-path fallback only; normal test completion explicitly checks close.
-        // An already closed directory is absent. Never mask the original panic.
         if let Some(path) = self.0.take() {
             let _ = fs::remove_dir_all(path);
         }

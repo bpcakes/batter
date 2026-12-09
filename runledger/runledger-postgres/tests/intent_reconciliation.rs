@@ -1,4 +1,3 @@
-//! Consumer reconciliation reads retained lineage without reading payload columns.
 #[path = "intent_reconciliation/commit.rs"]
 mod commit;
 #[path = "intent_reconciliation/fixture.rs"]
@@ -35,7 +34,6 @@ async fn restricted_reconciliation_observes_own_writes_and_requires_acknowledged
             found.definition().expect("registered definition").version(),
             1
         );
-        // A separate transaction must not see the uncommitted intent.
         assert!(matches!(
             read(&f.service, JobScope::Global, accepted.intent_id()).await,
             IntentReconciliation::NotFound
@@ -189,7 +187,6 @@ async fn reconciliation_is_scoped_and_coherent_across_promotion_and_retention() 
         }
         other => panic!("expected promoted job, got {other:?}"),
     };
-    // A privileged malformed cross-tenant link must never reveal the other job.
     let other = support::enqueue_test_job(&f.pool, TYPE, Some(Uuid::now_v7()), &payload).await;
     sqlx::query("UPDATE job_enqueue_intents SET promoted_job_id=$1 WHERE id=$2")
         .bind(other)

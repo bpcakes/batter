@@ -32,7 +32,6 @@ async fn atomic_and_snapshot_completion_retire_session_state() -> Result {
                 .fetch_one(&fixture.pool).await?;
             assert!(!path.contains("hidden_application_schema"));
             assert_eq!(timeout, "0");
-            // Retirement is local; independently await eventual server release.
             tokio::time::timeout(support::OBSERVE, async {
                 loop {
                     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
@@ -54,7 +53,6 @@ async fn acquisition_resets_inherited_state_and_statement_cache() -> Result {
     let mut fixture = fixture().await?;
     let key = fixture.key + 1;
     let body = async {
-        // Populate SQLx's statement cache before changing session state.
         let previous: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&fixture.pool).await?;
         sqlx::raw_sql("SET search_path = inherited_shadow; CREATE TEMP TABLE inherited_temp(id integer)")
@@ -96,9 +94,6 @@ async fn failed_session_normalization_retires_instead_of_returning() -> Result {
                 let terminate = hook.swap(false, Ordering::SeqCst);
                 Box::pin(async move {
                     if terminate {
-                        // Pool liveness has already been checked. Hand the owner
-                        // a dead session so its first normalization round trip
-                        // fails, rather than testing an acquisition failure.
                         sqlx::query("SELECT pg_terminate_backend(pg_backend_pid())")
                             .execute(connection)
                             .await

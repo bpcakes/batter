@@ -67,8 +67,6 @@ fn inspect_owned_checkout<'a>(
                 }
                 OperationError::Interrupted(reason) => OperationError::Interrupted(reason),
             })?;
-        // Ok plus successful idle-state cleanup returns the checkout;
-        // Err, interruption, or cleanup failure retires it.
         lease
             .with_connection(async |connection| inspect_checkout(connection, plan).await)
             .await
@@ -80,9 +78,6 @@ async fn inspect_checkout(
     session: &mut crate::PgSession<'_>,
     plan: VerificationPlan<'_>,
 ) -> Result<VerificationReport, VerificationError> {
-    // Verification is adapter-owned and needs native connection state and a
-    // custom BEGIN mode. This private access is not part of the public lease
-    // closure capability.
     let connection = session.native_connection();
     if connection.is_in_transaction() {
         return Err(VerificationError::ConnectionState);

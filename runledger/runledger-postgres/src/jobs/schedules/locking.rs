@@ -53,9 +53,6 @@ async fn lock_job_schedules_for_schedule_exact_sync_tx(tx: &mut DbTx<'_>) -> Res
 
     match lock_result {
         Ok(_) => {
-            // After the table lock is held, restore the caller's lock timeout so
-            // only lock acquisition gets the exact-sync cap. The transaction's
-            // statement timeout still bounds the following sync statements.
             set_local_lock_timeout_tx(
                 tx,
                 &previous_lock_timeout,
@@ -63,14 +60,10 @@ async fn lock_job_schedules_for_schedule_exact_sync_tx(tx: &mut DbTx<'_>) -> Res
             )
             .await
         }
-        Err(error) => {
-            // No restore is needed on the error path: the caller rolls back the
-            // transaction and PostgreSQL discards the SET LOCAL lock_timeout.
-            Err(Error::from_query_sqlx_with_context(
-                "lock job schedules for exact schedule sync",
-                error,
-            ))
-        }
+        Err(error) => Err(Error::from_query_sqlx_with_context(
+            "lock job schedules for exact schedule sync",
+            error,
+        )),
     }
 }
 

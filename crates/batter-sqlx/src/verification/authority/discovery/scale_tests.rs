@@ -17,9 +17,6 @@ fn report(snapshot: &CatalogSnapshot, policy: &AuthorityPolicy) -> VerificationR
 
 #[test]
 fn thousands_of_discovered_public_defaults_keep_complete_verdict_and_detect_one_excess() {
-    // This tests real full-collection evaluation, not just HashMap lookups.
-    // The watchdog catches nonyielding regressions; verdicts and the injected
-    // excess are the behavioral oracle, independent of elapsed wall time.
     let (sender, receiver) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let mut snapshot = snapshot();

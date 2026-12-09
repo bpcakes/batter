@@ -14,7 +14,10 @@
 //!
 //! [`HttpBoundary`] is the canonical composition: it keeps probes outside
 //! admission and installs correlation with the single HTTP observer outermost,
-//! so the layer order is library-owned. Named [`RouteGroup`]s give sets of
+//! so the layer order is library-owned. For a probes-only server with no
+//! guarded routes (such as a worker health and diagnostics server),
+//! [`ProbeBoundary`] builds the same sealed [`AssembledHttp`] without a
+//! [`RequestPolicy`] or [`GuardedRouter`]. Named [`RouteGroup`]s give sets of
 //! guarded routes their own [`RequestPolicy`] and optional [`BrowserPolicy`]
 //! inside that same fixed order. A router built by another router builder joins
 //! through [`GuardedRouter::from_router`] and serves only its declared routes. Only the outermost observer emits a
@@ -49,8 +52,9 @@ pub mod browser;
 pub use admitted::{AdmittedRequest, AdmittedRequestRejection};
 pub use boundary::{
     AssembledHttp, BoundaryAssemblyError, BrowserPolicy, GroupPolicy, GuardedRouter, HttpBoundary,
-    InProcessClient, InProcessRefusal, MutationCheckWaiver, ProbePath, ProbePathError,
-    ProbeRegistrationError, RouteGroup, RouteGroupError, RouteInventory, RouteInventoryError,
+    InProcessClient, InProcessRefusal, MutationCheckWaiver, ProbeBoundary, ProbePath,
+    ProbePathError, ProbeRegistrationError, RouteGroup, RouteGroupError, RouteInventory,
+    RouteInventoryError,
 };
 pub use correlation::{CorrelationId, render_infrastructure_failure};
 pub use readiness::{
@@ -70,9 +74,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tracing::Level;
 
-/// Lock adapter-owned state, recovering it after a panic elsewhere: every
-/// value guarded this way stays consistent between statements, so a poisoned
-/// lock carries no torn update.
+// Recover poisoned locks: guarded state stays consistent across statements,
+// so a panic elsewhere cannot leave a torn update.
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -170,8 +173,6 @@ pub struct RequestPolicy {
 #[derive(Clone)]
 pub struct RequestInterruptionResponder(FailureRendering);
 
-// Only a returned response carries this fact; merely invoking a renderer must
-// not classify a different response that the handler ultimately chooses.
 #[derive(Clone, Copy)]
 struct RenderedInterruption(Interruption);
 
@@ -229,8 +230,6 @@ impl RequestInterruptionResponder {
         response
     }
 
-    // A boundary that already owns the interruption renders directly, without
-    // creating evidence for another admission boundary to consume.
     fn render_response(&self, reason: Interruption) -> Response {
         let failure = match reason {
             Interruption::Cancelled => HttpFailure::Cancelled,

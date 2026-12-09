@@ -1,9 +1,9 @@
 //! Exact-role grant requirements for native Runlimit PostgreSQL storage.
 //!
-//! Native `runlimit-postgres` owns its SQL and migrations and depends on no
-//! Batter package. This module reads that source version's statements and
-//! publishes the matching object, column and privilege requirements as a
-//! [`GrantFragment`], so an application composes one
+//! Native `runlimit-postgres` owns its SQL and migrations; its only Batter
+//! dependency is `batter-core`, through `runlimit-core`. This module reads that
+//! source version's statements and publishes the matching object, column and
+//! privilege requirements as a [`GrantFragment`], so an application composes one
 //! [`batter_sqlx::verification::ExactRoleManifest`] instead of hand-copying
 //! native privilege lists.
 //!

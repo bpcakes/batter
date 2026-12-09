@@ -1,4 +1,3 @@
-//! Explicit settlement authority for a retained late value, never a failed work phase.
 use batter_core::operation::{Interruption, OperationContext, PhaseOutcome, PhasedFailure};
 use runledger_core::jobs::{JobCompletion, JobExecution};
 use std::{future::Future, pin::Pin};
@@ -80,7 +79,6 @@ pub(super) fn late_value<T, E>(work: &PhaseOutcome<T, E>) -> Option<&T> {
     failure.returned_result().ok()
 }
 
-// Only checked finalization may issue this proof; applications cannot name it.
 pub(super) struct RecoveredCompletion(JobCompletion);
 impl RecoveredCompletion {
     pub(super) fn checked<T, E>(

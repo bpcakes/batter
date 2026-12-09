@@ -1,15 +1,3 @@
-//! Workflow enqueue builders and DAG validation.
-//!
-//! Use this module when work is more than one independent retried job. A
-//! workflow run gives dependent steps one durable identity, validates the graph
-//! up front, and lets the PostgreSQL workflow runtime release downstream steps
-//! as prerequisites finish.
-//!
-//! For dependent work, prefer [`WorkflowDagBuilder`]. Compose configured
-//! [`WorkflowStepEnqueueBuilder`] results with [`WorkflowDagBuilder::step`] for
-//! advanced per-step policies. [`WorkflowRunEnqueueBuilder`] remains available
-//! for assembling step collections directly. Direct jobs suit independent work.
-
 mod build_validation;
 mod dag_builder;
 mod dag_validation;

@@ -1,5 +1,3 @@
-//! Bounded address fallback, driven only by the owning exchange future.
-
 use std::{future::Future, io, net::SocketAddr, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -30,8 +28,6 @@ where
     if alternate.is_empty() {
         return group(preferred, deadline, &dial).await;
     }
-    // Leave the other family time even when the whole remaining setup budget
-    // is shorter than the ordinary 300 ms fallback delay.
     let delay = FAMILY_DELAY.min(deadline.saturating_duration_since(Instant::now()) / 2);
     let preferred = group(preferred, deadline, &dial);
     let delay = sleep(delay);
@@ -40,15 +36,12 @@ where
         biased;
         result = &mut preferred => match result {
             Ok(stream) => return Ok(stream),
-            // An outright failure should start the other family immediately.
             Err(_) => return group(alternate, deadline, &dial).await,
         },
         () = &mut delay => {}
     }
     let alternate = group(alternate, deadline, &dial);
     tokio::pin!(alternate);
-    // Both futures are local. Returning drops the loser, including its socket,
-    // before the selected connection can begin TLS or receive an HTTP request.
     tokio::select! {
         result = &mut preferred => match result {
             Ok(stream) => Ok(stream),
@@ -74,9 +67,6 @@ where
             return Err(io::ErrorKind::TimedOut.into());
         }
         let remaining = u32::try_from(count - index).unwrap_or(u32::MAX);
-        // DNS answer count must not squeeze a healthy connection into tens of
-        // milliseconds. A short total budget still wins; not every address is
-        // guaranteed an attempt when earlier candidates stall.
         let allowance = ((deadline - now) / remaining).max(MINIMUM_CANDIDATE);
         let attempt_deadline = now + allowance.min(deadline - now);
         match timeout_at(attempt_deadline, dial(address)).await {

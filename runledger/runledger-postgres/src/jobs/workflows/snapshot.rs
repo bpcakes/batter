@@ -18,10 +18,6 @@ struct CanonicalWorkflowRunEnqueueRequest<'a> {
     steps: Vec<CanonicalWorkflowStep>,
 }
 
-/// The single normalized representation of a current append request.
-///
-/// It is serialized for persistence and compared directly with legacy rows
-/// decoded through the tolerant schema on this same type.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct CanonicalAppendRequest {
     #[serde(default)]
@@ -58,9 +54,6 @@ pub(super) struct CanonicalWorkflowDependency {
 pub(super) type StoredCanonicalWorkflowStep = CanonicalWorkflowStep;
 pub(super) type StoredCanonicalWorkflowDependency = CanonicalWorkflowDependency;
 
-/// Recovery has an explicit strict view of the persisted schema. Serde derives
-/// unknown-field observation from these types, while append idempotency keeps
-/// using its legacy-tolerant representation above.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecoveryEnqueueSnapshot {
@@ -216,11 +209,6 @@ impl CanonicalAppendRequest {
     }
 }
 
-/// Decodes an append request for idempotency comparison.
-///
-/// This reader intentionally accepts older snapshots that omit the append
-/// window, per-step organization, or job stage. It also ignores unknown fields
-/// exactly as the pre-codec reader did.
 pub(super) fn deserialize_stored_append_request(
     value: &JsonValue,
     workflow_organization_id: Option<Uuid>,
@@ -236,19 +224,12 @@ pub(super) fn deserialize_stored_append_request(
     ))
 }
 
-/// Decodes an initial enqueue snapshot for workflow recovery.
-///
-/// Recovery must reject unknown structural fields even though append
-/// idempotency is intentionally forward-compatible. The strict Serde schema
-/// above applies recursively without inspecting opaque JSON values.
 pub(super) fn deserialize_recovery_enqueue_snapshot(
     value: JsonValue,
 ) -> serde_json::Result<RecoveryEnqueueSnapshot> {
     serde_json::from_value(value)
 }
 
-/// Decodes an append mutation snapshot for workflow recovery under the same
-/// fail-closed schema policy as the initial enqueue snapshot.
 pub(super) fn deserialize_recovery_append_snapshot(
     value: JsonValue,
 ) -> serde_json::Result<RecoveryAppendSnapshot> {

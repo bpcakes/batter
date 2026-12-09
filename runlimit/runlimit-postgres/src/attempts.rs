@@ -312,7 +312,6 @@ async fn admit_transaction(
     let invariant = |detail| ConnectionOutcome::Reusable(CheckError::storage_invariant(detail));
     let now_ms: i64 = time.try_get("now_ms").map_err(decode)?;
     let now = row::instant(now_ms);
-    // `None` is a subject without a row: it is `Clear` and needs a capacity slot.
     let stored = match rows.first() {
         Some(row) => Some(
             StoredAttempt::read(row)
@@ -326,8 +325,6 @@ async fn admit_transaction(
         AdmitEvaluation::Grant(pending) => pending,
         // The held state is left unstored: see the module's clock note.
         AdmitEvaluation::Denied(denied) => return finish_denial(tx, denied.denial().into()).await,
-        // The same refusal as a deadline past the storage range below. A
-        // `BIGINT` millisecond clock ends long before the state's time does.
         AdmitEvaluation::DeadlineOverflow(_) => return Err(invariant(DEADLINE_RANGE)),
     };
     let failures = i64::from(pending.failures());
@@ -377,7 +374,6 @@ async fn admit_transaction(
         },
     )))
 }
-/// The lowest free capacity slot of `shard`, or `None` when the shard is full.
 async fn free_slot(
     tx: &mut CheckTransaction<'_>,
     shard: i16,
@@ -420,9 +416,6 @@ async fn finish_denial(
     tx: CheckTransaction<'_>,
     denial: AttemptDenial,
 ) -> Result<ConnectionOutcome<AttemptAdmission<PgAttemptReceipt>>, ConnectionOutcome<CheckError>> {
-    // Cleanup may have removed expired rows but denial owns no reservation.
-    // A successful rollback restores cleanup too. A rollback failure must close
-    // the connection before reporting the otherwise valid denial.
     Ok(tx.deny(AttemptAdmission::Denied(denial)).await)
 }
 async fn finish_capacity_denial(
@@ -446,7 +439,6 @@ fn completion_query<'a>(
     outcome: AttemptOutcome,
     transaction_id: Option<&'a str>,
 ) -> Bound<'a> {
-    // A success applies no delay, and the statement never reads the schedule.
     let schedule = match outcome {
         AttemptOutcome::Success => Vec::new(),
         AttemptOutcome::Failure | AttemptOutcome::Abandoned => row::delay_schedule(&receipt.policy),

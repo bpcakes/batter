@@ -7,14 +7,15 @@ use postgres_test_harness::{
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 
-use super::acquisition::{Registered, Resources, join_producers, produce};
+use super::acquisition::{
+    Registered, Resources, join_producers, produce, record_configuration_failure,
+};
 use super::plan::{PoolKey, check, construct, lookup};
 use super::report::{BodyFailure, FixtureReport, FixtureReportRef};
 use super::template::{FixtureTemplate, TemplateTarget, initialize};
 use super::{ConnectionPlan, DatabaseFixture, FixtureError, FixtureSuite};
 
-/// Run a template initializer in its own task so an initializer panic becomes
-/// its returned-error path and upstream awaits abort cleanly.
+// Run in its own task so an initializer panic becomes a returned error and upstream awaits abort cleanly.
 async fn in_task<F>(url: String, initializer: F) -> Result<(), BoxError>
 where
     F: for<'a> FnOnce(&'a TemplateTarget) -> FixtureBody<'a, (), BoxError> + Send + 'static,
@@ -96,15 +97,9 @@ pub struct FixtureScope {
 }
 
 impl FixtureScope {
-    /// Retain a stable upstream template. Initializers borrow the bound target;
-    /// the adapter closes its pool before the harness receives success or
-    /// failure. Preparation is an owned producer, so its initializer must be
-    /// `Send` and `'static`. Cancelling this waiter does not cancel preparation
-    /// or discard its failure.
-    ///
-    /// Migration: 0.0.1 took `FnOnce(String)` and returned the harness's
-    /// `DatabaseTemplate`. Return a boxed future borrowing [`TemplateTarget`]
-    /// and retain the [`FixtureTemplate`] this scope issues.
+    /// Retain a suite-owned template prepared via a borrowed [`TemplateTarget`].
+    /// Preparation runs in an owned `Send + 'static` producer whose pool closes
+    /// before the harness sees the result; cancelling this waiter does not cancel preparation.
     pub async fn template<F>(
         &mut self,
         spec: TemplateSpec,
@@ -113,6 +108,9 @@ impl FixtureScope {
     where
         F: for<'a> FnOnce(&'a TemplateTarget) -> FixtureBody<'a, (), BoxError> + Send + 'static,
     {
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let harness = self.harness.clone();
         self.retain(async move {
             harness
@@ -122,10 +120,8 @@ impl FixtureScope {
         .await
     }
 
-    /// Derive a child template from a template retained by this scope's suite.
-    ///
-    /// Preparation runs as an owned producer under the same target-borrowing
-    /// and panic-to-abort rules as [`Self::template`].
+    /// Derive a child template from a template retained by this scope's suite,
+    /// under the same owned-producer and target-borrowing rules as [`Self::template`].
     pub async fn derive<F>(
         &mut self,
         parent: &FixtureTemplate,
@@ -135,6 +131,9 @@ impl FixtureScope {
     where
         F: for<'a> FnOnce(&'a TemplateTarget) -> FixtureBody<'a, (), BoxError> + Send + 'static,
     {
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let parent = self
             .resources
             .lock()
@@ -177,10 +176,7 @@ impl FixtureScope {
             .await
     }
 
-    /// Clone only a template retained by this scope's suite, with checked capacity.
-    ///
-    /// Migration: replace `&postgres_test_harness::DatabaseTemplate` with a
-    /// [`FixtureTemplate`] obtained from this suite's `template` or `derive`.
+    /// Clone a [`FixtureTemplate`] retained by this scope's suite, with checked capacity.
     pub async fn from_template(
         &self,
         template: &FixtureTemplate,
@@ -207,6 +203,9 @@ impl FixtureScope {
         F: Future<Output = Result<DatabaseLease, postgres_test_harness::Error>> + Send + 'static,
     {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let capacity = self
             .capacity
             .clone()
@@ -224,7 +223,7 @@ impl FixtureScope {
                 pool_failures: Vec::new(),
                 plan: plan_id,
             });
-            capacity.forget(); // Held until the driver cleans this registered lease.
+            capacity.forget();
             Ok(index)
         })
         .await?;
@@ -258,14 +257,9 @@ impl FixtureScope {
                 lease.database_url().to_owned(),
             )
         };
-        // Resolution runs no caller code. A refusal registers its cause with no
-        // pool constructed; the lease is already registered for cleanup.
         let resolved = plan
             .resolve(&url, &name)
             .map_err(|error| self.pool_failed(index, error))?;
-        // No await separates delivery from this registration: a waiter cancelled
-        // later leaves every declared pool registered. Unlike connect().await,
-        // each pool is retained before this run's checks poll after_connect.
         let pools = construct(
             resolved,
             &mut self

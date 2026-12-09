@@ -7,9 +7,6 @@ use crate::{
 };
 use tokio::sync::watch;
 
-// The only readiness acknowledgement travels with its initializer. Completing
-// initialization consumes this owner; an interrupted initializer remains owned
-// until after the native stop callback.
 pub(super) struct Initializing {
     future: Guarded<Result<(), BoxError>>,
     pending_start: PendingComponentStart,

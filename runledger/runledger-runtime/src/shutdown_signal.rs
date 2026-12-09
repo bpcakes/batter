@@ -1,5 +1,3 @@
-//! External stop inputs live in tracked tasks, never in the settlement owner.
-
 use std::{
     error::Error,
     fmt,
@@ -16,7 +14,6 @@ use crate::shutdown::ShutdownSignal;
 
 mod owner;
 
-/// Reserved identity shared by signal admission, cause publication and reports.
 pub(crate) const TASK_NAME: &str = "shutdown_signal";
 
 /// An owned, supervised input that requests runtime shutdown.
@@ -67,17 +64,11 @@ pub struct RuntimeShutdownSignal {
 type SignalTaskFactory =
     Box<dyn FnOnce(ShutdownSignal, Arc<ShutdownSignalTaskState>) -> BoxFuture<'static, ()> + Send>;
 
-/// Keep the source coupled to the factory until task admission. Only built-ins
-/// have cancellation behavior known by this crate; application futures remain
-/// conservatively classified if the settlement owner has to abort them.
 enum ShutdownSignalTaskFactory {
     RuntimeAuthored(SignalTaskFactory),
     ApplicationSupplied(SignalTaskFactory),
 }
 
-/// A prepared signal whose provenance determines cancellation classification.
-/// The registry exhaustively consumes this enum, so callers cannot attach a
-/// trusted policy to an application-supplied future as a separate choice.
 pub(crate) enum ShutdownSignalTask {
     RuntimeAuthored {
         future: BoxFuture<'static, ()>,
@@ -89,15 +80,10 @@ pub(crate) enum ShutdownSignalTask {
     },
 }
 
-/// Shared only by a signal task, the shutdown arbiter, and its registry entry.
-/// The arbiter marks it while winning first-cause publication, so no caller can
-/// manufacture initiating state independently of the signal that produced it.
 pub(crate) struct ShutdownSignalTaskState {
     initiating: AtomicBool,
 }
 
-/// Every terminal poll observation is a stop trigger, including a caught panic.
-/// Destruction and joining remain separate settlement obligations.
 pub(crate) enum SignalTrigger {
     Output(Option<RuntimeShutdownSignalError>),
     PollPanicked {
@@ -146,12 +132,10 @@ impl RuntimeShutdownSignal {
         })
     }
 
-    /// Wait only for another shutdown source, such as a supervisor handle.
     pub fn pending() -> Self {
         Self::from_runtime_future(std::future::pending(), |()| None)
     }
 
-    /// Supervise a fallible signal without discarding its error or panicking.
     pub fn fallible<F, E>(future: F) -> Self
     where
         F: Future<Output = Result<(), E>> + Send + 'static,
@@ -162,8 +146,6 @@ impl RuntimeShutdownSignal {
         })
     }
 
-    /// Supervise a notification whose output cannot report failure.
-    /// Do not use this to erase errors from a fallible signal.
     pub fn infallible<F>(future: F) -> Self
     where
         F: Future<Output = ()> + Send + 'static,

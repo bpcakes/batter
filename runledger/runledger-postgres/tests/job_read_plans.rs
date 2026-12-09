@@ -1,4 +1,3 @@
-//! Plans for the actual SQLx-prepared public list queries, using production indexes.
 use runledger_core::jobs::JobType;
 use runledger_postgres::prelude::*;
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -12,8 +11,6 @@ const JOB_TYPE: &str = "jobs.test.read_plans";
 
 async fn populate(pool: &DbPool) {
     support::register_test_job_definition(pool, JOB_TYPE).await;
-    // Twenty rows per tenant, interleaved by creation time. Global rows are
-    // deliberately old so a global ordering scan cannot get lucky with LIMIT.
     sqlx::raw_sql(
         "INSERT INTO job_queue (job_type, organization_id, max_attempts, created_at)
          SELECT 'jobs.test.read_plans',
@@ -61,8 +58,6 @@ async fn assert_prepared_plan(pool: &DbPool, table: &str, organization: Option<U
     .fetch_one(pool)
     .await
     .expect("public list prepared statement");
-    // A global-only partial index also proves selective scope access, even
-    // when EXPLAIN has no Index Cond because the index predicate is sufficient.
     let global_indexes: Vec<String> = if organization.is_none() {
         sqlx::query_scalar(
             "SELECT indexrelid::regclass::text FROM pg_index
@@ -77,8 +72,6 @@ async fn assert_prepared_plan(pool: &DbPool, table: &str, organization: Option<U
         Vec::new()
     };
     let organization = organization.map_or_else(|| "NULL".into(), |id| format!("'{id}'::uuid"));
-    // The baseline query has a sixth admin flag; retaining support here lets
-    // this regression test demonstrate failure before the fix as well.
     let admin_argument = if parameter_count == 6 { ", false" } else { "" };
     let statement = format!(
         "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) EXECUTE \"{}\" ({organization}, NULL, NULL, 20, 0{admin_argument})",
@@ -100,8 +93,6 @@ async fn assert_prepared_plan(pool: &DbPool, table: &str, organization: Option<U
 
 #[tokio::test]
 async fn selective_scopes_use_indexes_with_custom_and_generic_prepared_plans() {
-    // A single connection keeps the public call and EXPLAIN on the same
-    // backend, so this checks the executed query rather than a copied predicate.
     let (pool, database) = setup_ephemeral_pool("job_read_plans", 1).await;
     let version: String = sqlx::query_scalar("SHOW server_version")
         .fetch_one(&pool)
@@ -226,9 +217,6 @@ async fn payload_scopes_use_indexes_with_custom_and_generic_prepared_plans() {
     assert!(version.starts_with("18."));
     support::register_test_job_definition(&pool, JOB_TYPE).await;
     let run = Uuid::from_u128(42);
-    // Twenty busy tenants with interleaved creation order and repeated keys/run
-    // IDs. Global rows are oldest, preventing an unscoped ordering scan from
-    // getting lucky with LIMIT. Each tenant has roughly 1,000 matching rows.
     sqlx::query(
         "INSERT INTO job_queue (job_type, organization_id, max_attempts, created_at,
              idempotency_key, enqueue_request, payload)

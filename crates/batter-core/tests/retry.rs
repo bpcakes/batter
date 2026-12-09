@@ -180,7 +180,6 @@ async fn a_shorter_provider_delay_does_not_shorten_backoff() {
 
 #[tokio::test(start_paused = true)]
 async fn a_delay_equal_to_the_remaining_budget_is_refused() {
-    // The paused clock keeps the whole 100 ms budget until the backoff decision.
     let context = batter_core::operation::OperationOwner::new(Duration::from_millis(100))
         .unwrap()
         .into_context();
@@ -226,7 +225,7 @@ async fn too_long_provider_delay_does_not_get_shortened() {
             error: "busy"
         })
     ));
-    assert!(context.check().is_ok()); // Not falsely reported as an elapsed deadline.
+    assert!(context.check().is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -452,7 +451,6 @@ async fn jittered_schedule(mut seed: u64) -> Vec<Duration> {
         ReplaySafety::Idempotent,
         &policy(5),
         move || {
-            // An explicitly seeded test stream; production supplies its own RNG.
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             seed
         },

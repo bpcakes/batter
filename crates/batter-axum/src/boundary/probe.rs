@@ -1,32 +1,164 @@
 use crate::{
-    HttpObservationLevel, ReadinessPolicy, correlation, readiness::ReadinessRenderer,
+    HttpObservationLevel, ReadinessDecision, ReadinessPolicy, browser::PrivateResponsePolicy,
+    correlation, readiness::ReadinessRenderer, readiness::dependency_readiness,
     rendering::PolicyResponse,
 };
 use axum::{
+    Router,
     extract::Request,
     http::{StatusCode, request::Parts},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{MethodRouter, get},
 };
 use std::{error::Error, fmt, sync::Arc};
 
-/// Serve the empty-body liveness probe: answering at all is the signal.
-pub(super) fn liveness() -> MethodRouter {
+pub(super) struct Probes {
+    router: Router,
+    paths: Vec<ProbePath>,
+    policy: Option<PrivateResponsePolicy>,
+}
+
+impl Probes {
+    pub(super) fn new() -> Self {
+        Self {
+            router: Router::new(),
+            paths: Vec::new(),
+            policy: None,
+        }
+    }
+
+    pub(super) fn liveness(path: ProbePath) -> Self {
+        Self::with_first(path, liveness())
+    }
+
+    pub(super) fn rendered_liveness<F>(path: ProbePath, render: F) -> Self
+    where
+        F: Fn(&Parts) -> Response + Send + Sync + 'static,
+    {
+        Self::with_first(path, wrap_rendered_liveness(render))
+    }
+
+    pub(super) fn readiness<E: Send + Sync + 'static>(
+        path: ProbePath,
+        policy: ReadinessPolicy<E>,
+    ) -> Self {
+        Self::with_first(path, get(dependency_readiness::<E>).with_state(policy))
+    }
+
+    pub(super) fn rendered_readiness<E, F>(
+        path: ProbePath,
+        policy: ReadinessPolicy<E>,
+        render: F,
+    ) -> Self
+    where
+        E: Send + Sync + 'static,
+        F: Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static,
+    {
+        Self::with_first(path, wrap_rendered_readiness(policy, render))
+    }
+
+    fn with_first(path: ProbePath, method_router: MethodRouter) -> Self {
+        Self {
+            router: Router::new().route(path.as_str(), method_router),
+            paths: vec![path],
+            policy: None,
+        }
+    }
+
+    pub(super) fn set_policy(&mut self, policy: PrivateResponsePolicy) {
+        self.policy = Some(policy);
+    }
+
+    pub(super) fn add_liveness(self, path: ProbePath) -> Result<Self, ProbeRegistrationError> {
+        self.add_route(path, liveness())
+    }
+
+    pub(super) fn add_rendered_liveness<F>(
+        self,
+        path: ProbePath,
+        render: F,
+    ) -> Result<Self, ProbeRegistrationError>
+    where
+        F: Fn(&Parts) -> Response + Send + Sync + 'static,
+    {
+        self.add_route(path, wrap_rendered_liveness(render))
+    }
+
+    pub(super) fn add_readiness<E: Send + Sync + 'static>(
+        self,
+        path: ProbePath,
+        policy: ReadinessPolicy<E>,
+    ) -> Result<Self, ProbeRegistrationError> {
+        self.add_route(path, get(dependency_readiness::<E>).with_state(policy))
+    }
+
+    pub(super) fn add_rendered_readiness<E, F>(
+        self,
+        path: ProbePath,
+        policy: ReadinessPolicy<E>,
+        render: F,
+    ) -> Result<Self, ProbeRegistrationError>
+    where
+        E: Send + Sync + 'static,
+        F: Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static,
+    {
+        self.add_route(path, wrap_rendered_readiness(policy, render))
+    }
+
+    pub(super) fn into_parts(self) -> (Router, Vec<ProbePath>, Option<PrivateResponsePolicy>) {
+        (self.router, self.paths, self.policy)
+    }
+
+    pub(super) fn into_layered_router(self) -> Router {
+        match self.policy {
+            Some(policy) => self.router.layer(policy),
+            None => self.router,
+        }
+    }
+
+    fn add_route(
+        mut self,
+        path: ProbePath,
+        method_router: MethodRouter,
+    ) -> Result<Self, ProbeRegistrationError> {
+        if self.paths.contains(&path) {
+            return Err(ProbeRegistrationError::DuplicatePath);
+        }
+        self.paths.push(path);
+        self.router = self.router.route(path.as_str(), method_router);
+        Ok(self)
+    }
+}
+
+fn wrap_rendered_liveness<F>(render: F) -> MethodRouter
+where
+    F: Fn(&Parts) -> Response + Send + Sync + 'static,
+{
+    rendered_liveness(Arc::new(move |parts| PolicyResponse::new(render(parts))))
+}
+
+fn wrap_rendered_readiness<E, F>(policy: ReadinessPolicy<E>, render: F) -> MethodRouter
+where
+    E: Send + Sync + 'static,
+    F: Fn(ReadinessDecision, &Parts) -> Response + Send + Sync + 'static,
+{
+    rendered_readiness(
+        policy,
+        Arc::new(move |decision, parts| PolicyResponse::new(render(decision, parts))),
+    )
+}
+
+fn liveness() -> MethodRouter {
     get(|| async { StatusCode::OK })
 }
 
-/// An application renderer for liveness probe responses.
 type LivenessRenderer = dyn Fn(&Parts) -> PolicyResponse + Send + Sync;
 
-/// Serve liveness with the application's response and the empty-body probe's
-/// fixed 200 status and default completion severity.
-pub(super) fn rendered_liveness(render: Arc<LivenessRenderer>) -> MethodRouter {
+fn rendered_liveness(render: Arc<LivenessRenderer>) -> MethodRouter {
     get(move |request: Request| {
         let render = render.clone();
         async move {
             let mut response = render(&renderer_parts(request)).into_response();
-            // Answering at all is the liveness signal; no renderer can change
-            // its status or, through an override, its completion severity.
             *response.status_mut() = StatusCode::OK;
             response.extensions_mut().remove::<HttpObservationLevel>();
             response
@@ -34,12 +166,7 @@ pub(super) fn rendered_liveness(render: Arc<LivenessRenderer>) -> MethodRouter {
     })
 }
 
-/// Serve one fresh readiness decision per request with the application's
-/// response; the policy then applies the decision's status and extensions.
-pub(super) fn rendered_readiness<E>(
-    policy: ReadinessPolicy<E>,
-    render: Arc<ReadinessRenderer>,
-) -> MethodRouter
+fn rendered_readiness<E>(policy: ReadinessPolicy<E>, render: Arc<ReadinessRenderer>) -> MethodRouter
 where
     E: Send + Sync + 'static,
 {
@@ -49,7 +176,6 @@ where
     })
 }
 
-/// The probe request's metadata without its body or private operational state.
 fn renderer_parts(request: Request) -> Parts {
     let (parts, body) = request.into_parts();
     drop(body);

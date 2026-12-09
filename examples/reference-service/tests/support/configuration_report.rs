@@ -32,7 +32,7 @@ pub fn check(
             }
         });
     match observation {
-        Ok(()) => Ok(()), // The deliberately injected startup failure is expected.
+        Ok(()) => Ok(()),
         Err(cleanup) => Err(TestFailure::Both {
             body: StartupError::Failed(report),
             cleanup,

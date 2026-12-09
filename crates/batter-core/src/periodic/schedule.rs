@@ -1,5 +1,3 @@
-//! One immediate-first cadence, with no lateness tolerance or catch-up queue.
-
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
@@ -34,7 +32,6 @@ impl Schedule {
 
 fn following(due: Instant, now: Instant, period: Duration) -> Option<Instant> {
     let remainder = now.saturating_duration_since(due).as_nanos() % period.as_nanos();
-    // The remainder is smaller than a Duration, so both parts fit exactly.
     let remainder = Duration::new(
         (remainder / 1_000_000_000) as u64,
         (remainder % 1_000_000_000) as u32,

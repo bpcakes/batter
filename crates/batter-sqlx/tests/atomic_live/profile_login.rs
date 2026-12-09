@@ -9,7 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[tokio::test]
 #[ignore = "external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn profiles_reject_declared_login_mismatch_before_application_work() -> Result {
-    let options = std::env::var("BATTER_SQLX_ADMIN_URL")?.parse()?;
+    let options = super::support::live_url(
+        "BATTER_SQLX_ADMIN_URL",
+        "live checks require BATTER_SQLX_ADMIN_URL",
+    )?
+    .parse()?;
     let mut admin = bounded(PgConnection::connect_with(&options)).await??;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let login = format!("profile_login_{suffix}");
@@ -59,8 +63,6 @@ fn profile(login: &str, role: &str, schema: &str) -> Result<PgSessionProfile> {
 }
 
 async fn check_profiles(pool: &PgPool, login: &str, role: &str, schema: &str) -> Result {
-    // The wrong declared login equals current_user, so accidentally selecting
-    // current_user instead of session_user cannot satisfy this regression.
     let valid = profile(login, role, schema)?;
     let mismatched = profile(role, role, schema)?;
     let mut connection = bounded(pool.acquire()).await??;
@@ -81,8 +83,6 @@ async fn check_profiles(pool: &PgPool, login: &str, role: &str, schema: &str) ->
         return Err(std::io::Error::other("mismatched login must reject direct setup").into());
     };
     assert_mismatch(&error, login, role)?;
-    // A direct native reset failure leaves disposition to its caller.
-    // Close this connection instead of returning its rejected state.
     bounded(connection.close()).await??;
     check_protected_work(pool, &mismatched, login, role).await
 }
@@ -135,8 +135,6 @@ fn assert_mismatch(error: &sqlx::Error, login: &str, role: &str) -> Result {
     let sqlx::Error::Configuration(cause) = error else {
         return Err(std::io::Error::other("login rejection must be configuration failure").into());
     };
-    // reset_and_apply wraps the native mismatch; protected runners retain it
-    // through PgTransactionError::Query. Check the actual cause on both paths.
     let original = cause
         .downcast_ref::<SqlxFailure>()
         .map_or(error, SqlxFailure::native);

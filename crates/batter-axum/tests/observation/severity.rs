@@ -153,8 +153,6 @@ fn readiness_policy_is_explicit_and_does_not_demote_other_unguarded_failures() {
                 let router = Router::new()
                     .route(
                         "/ready",
-                        // The readiness policy treats an expected lifecycle 503
-                        // as informational.
                         get(dependency_readiness::<Infallible>)
                             .with_state(ReadinessPolicy::lifecycle_only(handle.status())),
                     )

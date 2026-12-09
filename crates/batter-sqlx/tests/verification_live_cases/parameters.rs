@@ -19,10 +19,6 @@ pub(super) async fn check(
     login_a: &PgPool,
     broad: &VerificationPolicy,
 ) -> Result<VerificationPolicy> {
-    // The fixture-owned custom name is intentionally absent from
-    // pg_settings. A
-    // cluster ACL for an unrelated role must not conceal that every
-    // login can SET a syntactically valid custom placeholder.
     exec(
         &mut fixture.admin,
         "SELECT pg_catalog.pg_advisory_lock(hashtext('batter-verification-work-mem'))".to_owned(),
@@ -93,8 +89,6 @@ pub(super) async fn check(
     )
     .await?;
 
-    // Add direct, PUBLIC and grant-option authority to exercise
-    // their independent catalog paths.
     exec(
         &mut fixture.admin,
         "SELECT pg_catalog.pg_advisory_lock(hashtext('batter-verification-work-mem'))".to_owned(),

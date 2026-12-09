@@ -10,18 +10,12 @@ use super::super::super::schedule_definition_guard::{
 use super::super::super::types::{JobDefinitionUpsert, JobScheduleJobTypeReference};
 use super::crud::{apply_job_definition_upsert_tx, upsert_job_definition_preserving_enabled_tx};
 
-/// Summary of definition rows changed by a catalog sync.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobDefinitionCatalogSyncReport {
-    /// Enabled definitions in the exact-sync scope that were absent from the
-    /// catalog and changed to disabled.
     pub disabled_absent_job_types: Vec<JobTypeName>,
-    /// Catalog definitions changed to disabled because the catalog synced them
-    /// with `is_enabled = false`.
     pub disabled_catalog_job_types: Vec<JobTypeName>,
 }
 
-/// Enabled-state handling for additive catalog definition sync.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobDefinitionCatalogSyncMode {
     /// Preserve stored `is_enabled` for enabled catalog definitions on conflict.
@@ -30,39 +24,24 @@ pub enum JobDefinitionCatalogSyncMode {
     /// enabled catalog. Disabled definitions in the payload still write
     /// `is_enabled = false`.
     PreserveExistingEnabledForEnabledDefinitions,
-    /// Write each payload's `is_enabled` value on insert and conflict.
     RestoreCatalogEnabledState,
 }
 
-/// Error returned while applying a catalog-owned job-definition sync.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum JobDefinitionCatalogSyncError {
-    /// An active schedule references an enabled scoped definition absent from
-    /// the catalog.
     ActiveScheduleForAbsentJobType(JobScheduleJobTypeReference),
-    /// An active schedule references a catalog definition that would be disabled.
     ActiveScheduleForDisabledJobType(JobScheduleJobTypeReference),
-    /// Applying transaction-local statement timeout bounds failed.
     CriticalSectionTimeoutFailure(Box<Error>),
-    /// Locking `job_schedules` before disabling definitions failed.
     ScheduleLockFailure(Box<Error>),
-    /// Locking `job_definitions` before disabling definitions failed.
     DefinitionLockFailure(Box<Error>),
-    /// Checking active schedules before disabling definitions failed.
     ScheduleCheckFailure(Box<Error>),
-    /// Sync input failed validation before any catalog writes.
     ValidationFailure(Box<Error>),
-    /// Inspecting existing definitions before sync failed.
     DefinitionInspectFailure(Box<Error>),
-    /// Syncing one catalog definition failed.
     DefinitionSyncFailure {
-        /// Job type whose definition failed to sync.
         job_type: String,
-        /// Persistence-layer failure returned by the definition write.
         source: Box<Error>,
     },
-    /// Disabling absent scoped definitions failed.
     DisableAbsentFailure(Box<Error>),
 }
 
@@ -230,9 +209,6 @@ impl<'definitions, 'payload> DefinitionCatalogSync<'definitions, 'payload> {
         }
 
         reject_active_schedules_for_disabled_job_types_tx(tx, &self.disabled_job_types).await?;
-        // Report rows that this sync will newly create as disabled or change
-        // from enabled to disabled. Already-disabled rows are intentionally
-        // omitted from the report.
         list_job_types_missing_or_enabled_definitions_tx(tx, &self.disabled_job_types)
             .await
             .map_err(|error| {
@@ -419,8 +395,6 @@ where
     'payload: 'definition,
     I: IntoIterator<Item = &'definition JobDefinitionUpsert<'payload>>,
 {
-    // JobType::new is intentionally lightweight, so the catalog sync boundary
-    // revalidates names before using them in scope comparisons or reports.
     let mut job_types = definitions
         .into_iter()
         .map(|definition| parse_job_type_name(definition.job_type.as_str().to_owned()))

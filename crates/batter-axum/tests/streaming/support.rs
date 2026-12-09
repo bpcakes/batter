@@ -1,6 +1,3 @@
-//! Shared fixtures: an in-process boundary on a paused clock, and a supervised
-//! process whose drain and forced cancellation the test drives.
-
 use crate::capture::Capture;
 use axum::{
     body::{Body, Bytes, HttpBody},
@@ -25,7 +22,6 @@ use std::{
 
 pub const SECOND: Duration = Duration::from_secs(1);
 
-/// Names the spans a registry closes.
 #[derive(Clone, Default)]
 pub struct Closed(Arc<Mutex<Vec<&'static str>>>);
 
@@ -48,8 +44,6 @@ where
 pub const FINISHED: &str = "HTTP response body finished";
 pub const DESTROYED: &str = "application body destroyed";
 
-/// Marks the application's stream being destroyed, under whatever subscriber
-/// is current at that moment.
 pub struct Marker;
 
 impl Drop for Marker {
@@ -58,12 +52,10 @@ impl Drop for Marker {
     }
 }
 
-/// Run on a paused clock with the capture as this thread's only subscriber.
 pub fn paused<F: Future>(capture: &Capture, future: F) -> F::Output {
     paused_with(&capture.dispatch, future)
 }
 
-/// Run on a paused clock with `dispatch` as this thread's only subscriber.
 pub fn paused_with<F: Future>(dispatch: &tracing::Dispatch, future: F) -> F::Output {
     tracing::dispatcher::with_default(dispatch, || {
         tokio::runtime::Builder::new_current_thread()
@@ -104,7 +96,6 @@ pub async fn get(client: &InProcessClient, path: &str) -> Response {
         .await
 }
 
-/// The next data frame, as the transport would poll it.
 pub async fn next(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
     loop {
         let frame = poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await?;
@@ -116,7 +107,6 @@ pub async fn next(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
     }
 }
 
-/// Every data frame up to the body's end or its first error.
 pub async fn drain(body: &mut Body) -> (String, Option<String>) {
     let mut text = String::new();
     loop {
@@ -131,7 +121,6 @@ pub async fn drain(body: &mut Body) -> (String, Option<String>) {
     }
 }
 
-/// The captured body-completion events, one line each.
 pub fn finished(capture: &Capture) -> Vec<String> {
     capture
         .text()
@@ -141,7 +130,6 @@ pub fn finished(capture: &Capture) -> Vec<String> {
         .collect()
 }
 
-/// The single completion event, which must name `outcome` at `level`.
 pub fn assert_finished(capture: &Capture, level: &str, outcome: &str) -> String {
     let events = finished(capture);
     assert_eq!(events.len(), 1, "{}", capture.text());
@@ -155,7 +143,6 @@ pub fn assert_finished(capture: &Capture, level: &str, outcome: &str) -> String 
     event
 }
 
-/// A context the stream handed out, for inspection after the body ended.
 #[derive(Clone, Default)]
 pub struct Escaped(Arc<Mutex<Option<OperationContext>>>);
 
@@ -169,15 +156,12 @@ impl Escaped {
     }
 }
 
-/// When the supervised component of [`Process`] returns.
 #[derive(Clone, Copy)]
 pub enum Stops {
     AtDrain,
     AtForcedCancellation,
 }
 
-/// A supervised process with one component, so drain and forced cancellation
-/// follow the real phase clock.
 pub struct Process {
     pub handle: ShutdownHandle,
     driver: tokio::task::JoinHandle<ShutdownReport>,

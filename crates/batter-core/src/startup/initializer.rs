@@ -1,8 +1,6 @@
 use super::{ProtectedStartupScope, StartupFuture, StartupScope};
 use std::{future::Future, pin::Pin};
 
-/// Library-boxed initializer future. The box lets it borrow its scope across
-/// awaits and erases the application future's type depth.
 type InitializerFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 /// An owned protected-startup initializer returning typed output.
@@ -88,7 +86,6 @@ where
     }
 }
 
-/// Calls one initializer form with the scope type its specification owns.
 pub(super) trait Initialize<S, E> {
     type Output;
     fn initialize(self, scope: &mut S) -> InitializerFuture<'_, Self::Output, E>;

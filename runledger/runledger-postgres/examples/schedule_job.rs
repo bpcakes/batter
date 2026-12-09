@@ -25,9 +25,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cron_expr = "0 0 * * * *";
     let next_fire_at = Utc::now() + ChronoDuration::minutes(5);
 
-    // Re-running this setup refreshes the schedule definition but preserves
-    // the existing row's is_active and organization_id. A cron change stores
-    // the next_fire_at cursor supplied here.
     let schedule = upsert_job_schedule(
         &pool,
         &JobScheduleUpsert {

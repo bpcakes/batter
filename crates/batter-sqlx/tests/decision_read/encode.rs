@@ -1,5 +1,3 @@
-//! Backend messages the scripted peer writes, in PostgreSQL protocol 3.0 framing.
-
 use crate::peer::MARKER;
 use crate::protocol::LOGIN;
 
@@ -9,6 +7,8 @@ pub const TEXT: u32 = 25;
 pub const BOOL_ARRAY: u32 = 1000;
 pub const TEXT_ARRAY: u32 = 1009;
 pub const INT8_ARRAY: u32 = 1016;
+pub const JSONB: u32 = 3802;
+pub const JSONB_ARRAY: u32 = 3807;
 const SEARCH_PATH: &str = "\"public\", pg_temp";
 
 pub fn message(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
@@ -18,7 +18,7 @@ pub fn message(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
 }
 
 pub fn parameter_description(out: &mut Vec<u8>, parameters: &[u32]) {
-    let mut body = i16::try_from(parameters.len())
+    let mut body = u16::try_from(parameters.len())
         .unwrap()
         .to_be_bytes()
         .to_vec();
@@ -28,7 +28,6 @@ pub fn parameter_description(out: &mut Vec<u8>, parameters: &[u32]) {
     message(out, b't', &body);
 }
 
-// One verification row matching the profile in LOGIN's documentation.
 pub fn verification_row(out: &mut Vec<u8>) {
     let text = |value: &str| Some(value.as_bytes().to_vec());
     let zero = || Some(0_i64.to_be_bytes().to_vec());

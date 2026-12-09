@@ -87,7 +87,6 @@ fn all_startup_orders_require_the_driver_approval_and_acknowledgement() {
 #[test]
 fn transition_table_keeps_drain_and_stop_irreversible() {
     use Readiness::{Draining, Ready, Starting, Stopped};
-    // Columns: driver start, application approval, drain, force, completion.
     let table = [
         (Starting, [Starting, Starting, Draining, Draining, Stopped]),
         (Ready, [Ready, Ready, Draining, Draining, Stopped]),
@@ -172,7 +171,6 @@ fn readiness_reads_remain_available_while_admission_is_held() {
     let (send, receive) = std::sync::mpsc::channel();
     let reader = thread::spawn(move || send.send(reading.readiness()).unwrap());
     let observed = receive.recv_timeout(std::time::Duration::from_secs(2));
-    // Release the guard and join even when a regression blocks the reader.
     drop(admission);
     reader.join().unwrap();
     assert_eq!(observed.unwrap(), Readiness::Ready);
@@ -181,7 +179,6 @@ fn readiness_reads_remain_available_while_admission_is_held() {
 #[test]
 fn admission_table_preserves_closure_and_the_active_descendant_exception() {
     use ProcessAdmissionError::{Closed, NotReady, NotRunning};
-    // State transitions, then expected root and active-descendant rejections.
     let cases: [(fn(&Shared), _, _); 7] = [
         (|_| {}, Some(NotRunning), Some(NotRunning)),
         (Shared::start_driver, Some(NotReady), None),
@@ -303,7 +300,6 @@ fn cancellation_and_readiness_wakers_run_outside_the_transition_lock() {
     assert!(drain.as_mut().poll(&mut contexts[1]).is_pending());
     assert!(cancel.as_mut().poll(&mut contexts[2]).is_pending());
     state.force_cancel();
-    // Every waiter must be notified; redundant wakes are permitted.
     for (index, probe) in probes.iter().enumerate() {
         assert!(probe.wakes.load(Ordering::SeqCst) > 0, "waiter {index}");
     }
@@ -316,7 +312,6 @@ fn cancellation_and_readiness_wakers_run_outside_the_transition_lock() {
 async fn periodic_admission_separates_support_from_pending_initialization() {
     let graceful = std::time::Duration::from_secs(5);
     let state = ready();
-    // Before drain, both classes are admitted and carry no forced clock.
     for support in [false, true] {
         assert_eq!(
             state.admit_periodic(
@@ -332,8 +327,6 @@ async fn periodic_admission_separates_support_from_pending_initialization() {
     }
     state.request();
     let started = state.stop_started().expect("drain records its clock");
-    // Ordinary admission closes on drain; initialized support continues and is
-    // capped by the already recorded forced-cancellation instant.
     assert_eq!(
         state.admit_periodic(PeriodicRole::Ordinary, graceful),
         PeriodicAdmission::Stopped,
@@ -344,7 +337,6 @@ async fn periodic_admission_separates_support_from_pending_initialization() {
             forced_at: Some(started + graceful)
         },
     );
-    // Forced cancellation closes both.
     state.force_cancel();
     for support in [false, true] {
         assert_eq!(
@@ -392,7 +384,6 @@ async fn closing_support_rejects_later_support_runs() {
 #[tokio::test(start_paused = true)]
 async fn abort_deadline_follows_the_stop_clock_and_only_moves_earlier() {
     let allowance = std::time::Duration::from_secs(3);
-    // A standalone coordinator has no phases, before or after drain.
     let standalone = Shared::new(Supervision::Standalone);
     standalone.request();
     assert_eq!(standalone.abort_deadline(), None);
@@ -405,12 +396,10 @@ async fn abort_deadline_follows_the_stop_clock_and_only_moves_earlier() {
     let requested = Instant::now();
     state.request();
     assert_eq!(state.abort_deadline(), Some(requested + allowance));
-    // Forced cancellation and later requests cannot extend the clock.
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     state.force_cancel();
     state.request();
     assert_eq!(state.abort_deadline(), Some(requested + allowance));
-    // An earlier native stop time tightens it.
     state.request_since(earlier);
     assert_eq!(state.abort_deadline(), Some(earlier + allowance));
 }
@@ -423,7 +412,6 @@ async fn abort_before_resolves_only_when_the_deadline_moves_earlier() {
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
     let requested = Instant::now();
     let first = requested + allowance;
-    // Before drain, and while the deadline stays put, nothing resolves.
     let waiting = tokio::spawn({
         let state = state.clone();
         async move { state.abort_before(first).await }
@@ -434,15 +422,11 @@ async fn abort_before_resolves_only_when_the_deadline_moves_earlier() {
     state.request_since(requested + std::time::Duration::from_secs(1));
     tokio::task::yield_now().await;
     assert!(!waiting.is_finished(), "no earlier deadline was published");
-    // A deadline already earlier than the caller's resolves at once.
     assert_eq!(state.abort_before(first + allowance).await, first);
-    // An earlier stop wakes the waiter with the new deadline.
     state.request_since(earliest);
     assert_eq!(waiting.await.unwrap(), earliest + allowance);
 }
 
-/// Forced cancellation records when it began before its token fires, and a
-/// later request keeps the first instant.
 #[tokio::test(start_paused = true)]
 async fn forced_cancellation_records_its_first_instant() {
     let state = ready();

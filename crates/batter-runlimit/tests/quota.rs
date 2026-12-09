@@ -271,7 +271,6 @@ async fn native_atomic_batch_denial_does_not_consume_the_other_bucket() {
     let store = memory();
     let first = policy("owner", 1);
     let second = policy("peer", 1);
-    // Exhaust only the second bucket before the attempted atomic admission.
     store.check(&Check::new(subject(2).bind(&second))).unwrap();
     let quota = Quota::new(store);
     let both = [
@@ -520,8 +519,6 @@ fn empty_checks_rejected() {
 fn native_postgres_certainty_bridge_is_lossless() {
     use batter_runlimit::ConsumptionError;
     use runlimit_postgres::{BatchCheckError, CheckError, CheckPhase};
-    // Mirrors the exact pinned native errors.rs classifier; no database is needed.
-    // Infer SQLx's error through From<io::Error>, avoiding a test-only SQLx dependency.
     let cases = [
         (
             BatchCheckError::InvalidBatch(runlimit_core::BatchError::BatchTooLarge {
@@ -573,7 +570,6 @@ fn negative_control_stacked_native_single_checks_partially_charge_a_denied_reque
     store.check(&peer).unwrap();
     assert!(store.check(&owner).unwrap().permits_request());
     assert!(!store.check(&peer).unwrap().permits_request());
-    // Unlike the atomic-batch test, the owner's allowance was lost.
     assert!(!store.check(&owner).unwrap().permits_request());
 }
 

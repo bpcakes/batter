@@ -1,5 +1,3 @@
-//! Admitted routers that assembly must reject before any request is routed.
-
 use super::support::{SECOND, request_policy};
 use axum::{
     Router,
@@ -20,9 +18,6 @@ use std::{
     },
 };
 
-/// Application code built with a plain Axum router: handlers, method
-/// fallbacks, a nested service, route and router middleware and a fallback
-/// all share one call counter.
 struct Application(Arc<AtomicUsize>);
 
 impl Application {
@@ -40,8 +35,6 @@ impl Application {
         }
     }
 
-    /// A POST-only route whose method fallback is also application code, so
-    /// inspecting any other method would reach it.
     fn route(&self) -> MethodRouter {
         post(self.counted()).fallback(self.counted())
     }
@@ -115,20 +108,17 @@ async fn assemble(
 async fn admitted_routes_matching_a_probe_are_rejected_without_polling() {
     let app = Application::new();
     let cases = [
-        // A declared route at the probe path.
         (
             app.router(&["/items", "/live"]),
             &["/items", "/live"][..],
             "/live",
         ),
-        // Undeclared routes are inspected too, whatever their method.
         (app.router(&["/items", "/live"]), &["/items"][..], "/live"),
         (
             app.router(&["/items", "/{*path}"]),
             &["/items"][..],
             "/internal/live",
         ),
-        // An opaque nested service covers every path below it.
         (
             app.nested_service("/internal"),
             &["/items"][..],
@@ -158,15 +148,10 @@ async fn admitted_routes_matching_a_probe_are_rejected_without_polling() {
 async fn inventory_mismatches_are_rejected_without_polling() {
     let app = Application::new();
     let cases = [
-        // A declared pattern the router does not register.
         (app.router(&["/items"]), &["/items", "/items/{id}"][..]),
-        // Parameter names are part of the registered pattern.
         (app.router(&["/items/{id}"]), &["/items/{item}"][..]),
-        // A declared literal is served by a wildcard, not by its own route.
         (app.router(&["/items/{*path}"]), &["/items/new"][..]),
-        // Opaque nested services expose no route pattern.
         (app.nested_service("/internal"), &["/internal/items"][..]),
-        // A path that no request URI can carry cannot be served.
         (app.router(&["/a b"]), &["/a b"][..]),
         (app.router(&[]), &["/items"][..]),
     ];
@@ -192,13 +177,11 @@ async fn inventory_mismatches_are_rejected_without_polling() {
 async fn sibling_routes_do_not_take_inventory_witnesses() {
     let app = Application::new();
     for (routes, declared) in [
-        // Literals that equal conventional capture and wildcard fillers.
         (&["/items/{id}", "/items/x"][..], &["/items/{id}"][..]),
         (
             &["/files/{*path}", "/files/x", "/files/x/x"],
             &["/files/{*path}"],
         ),
-        // A capture with a literal prefix beside one without.
         (
             &["/v{version}/items", "/{section}/items"],
             &["/{section}/items"],
@@ -215,7 +198,6 @@ async fn sibling_routes_do_not_take_inventory_witnesses() {
 #[tokio::test]
 async fn admitted_routes_overlapping_other_routes_are_rejected_without_polling() {
     let app = Application::new();
-    // Against another group, a capture would shadow the other group's literal.
     let admitted = app.admitted(app.router(&["/files/{id}"]), &["/files/{id}"]);
     let result = assemble(app.native(&["/files/new"]), Some(admitted), &[]).await;
     let expected = BoundaryAssemblyError::OverlappingGroupPaths {
@@ -224,7 +206,6 @@ async fn admitted_routes_overlapping_other_routes_are_rejected_without_polling()
     };
     assert_eq!(result.err(), Some(expected));
 
-    // Within one group, against native routes or another admitted router.
     let same_group = [
         app.native(&["/files/new"])
             .merge(app.admitted(app.router(&["/files/{id}"]), &["/files/{id}"])),
@@ -249,7 +230,6 @@ async fn admitted_routes_overlapping_other_routes_are_rejected_without_polling()
 #[tokio::test]
 async fn undeclared_routes_take_no_part_in_overlap() {
     let app = Application::new();
-    // The undeclared `/files/{id}` never serves, so it cannot overlap.
     let admitted = app.admitted(app.router(&["/items", "/files/{id}"]), &["/items"]);
     let default = app
         .native(&["/files/new"])
@@ -262,7 +242,6 @@ async fn undeclared_routes_take_no_part_in_overlap() {
 #[tokio::test]
 async fn a_capture_name_may_start_with_a_slash() {
     let app = Application::new();
-    // matchit reads a parameter name's first byte before looking for `/`.
     for named in [false, true] {
         let admitted = app.admitted(app.router(&["/items/{/id}"]), &["/items/{/id}"]);
         let (default, items) = if named {
@@ -273,7 +252,6 @@ async fn a_capture_name_may_start_with_a_slash() {
         let assembled = assemble(default, items, &["/live"]).await;
         assert!(assembled.is_ok(), "{:?}", assembled.err());
     }
-    // A native route with such a name no longer fails the overlap analysis.
     let items = app.native(&["/other"]);
     let assembled = assemble(app.native(&["/items/{/id}"]), Some(items), &[]).await;
     assert!(assembled.is_ok(), "{:?}", assembled.err());
@@ -298,7 +276,6 @@ fn inventories_need_valid_absolute_patterns() {
         RouteInventory::new(Vec::<&str>::new()),
         Err(RouteInventoryError::Empty)
     );
-    // Parameter names that Axum's router refuses are rejected here too.
     let unnamed = ["/{}", "/{*}", "/{a*b}", "/{**}", "/{}}a}"];
     for (index, invalid) in ["", "items", "/{id", "/id}", "/{*path}/more", "/{id}x"]
         .into_iter()

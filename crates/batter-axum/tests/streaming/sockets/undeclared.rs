@@ -1,16 +1,8 @@
-//! What the owner does not know. An owned body is judged by the length its
-//! builder's response declared and by what its source did, never by how the
-//! transport framed or wrote the message, so these outcomes describe the
-//! body, not what the peer received.
-
 use super::*;
 use axum::{http::StatusCode, response::IntoResponse};
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 
-/// Serve `source` and declare `length` only after the hand-over, on the tuple
-/// the handler returns, then return what the peer read before the connection
-/// ended.
 fn served_declared_afterwards(
     capture: &Capture,
     length: &'static str,
@@ -28,7 +20,6 @@ fn served_declared_afterwards(
         .await;
         let mut client = served.request().await;
         let mut bytes = Vec::new();
-        // A short message is aborted, so the read may end in a reset.
         let _ = timeout(WAIT, client.read_to_end(&mut bytes)).await.unwrap();
         wait_for_finished(capture).await;
         served.shut_down().await;
@@ -36,19 +27,12 @@ fn served_declared_afterwards(
     })
 }
 
-/// `hello`, then the source's end once `released` resolves.
 fn ends_when_released(released: oneshot::Receiver<()>) -> Body {
     let first = stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"hello"))]);
     let end = stream::once(released).filter_map(|_| std::future::ready(None));
     Body::from_stream(first.chain(end))
 }
 
-/// A length added after the hand-over is not the builder's, so the outcome
-/// ignores it. Here the handler's tuple declares ten bytes over a source that
-/// yields five and ends only once the peer holds the 200 head, its ten-byte
-/// declaration and those five bytes. Hyper, framing by the later length,
-/// then ends the connection short of it, and the source, which ran to its
-/// end, is `completed` all the same.
 #[test]
 fn a_source_ending_short_of_a_later_length_is_completed_beside_an_aborted_message() {
     let capture = Capture::new();
@@ -80,7 +64,6 @@ fn a_source_ending_short_of_a_later_length_is_completed_beside_an_aborted_messag
         .unwrap();
         assert!(finished(&capture).is_empty(), "{}", capture.text());
         release.send(()).unwrap();
-        // Hyper aborts the message, so the read may end in a reset.
         let _ = timeout(WAIT, client.read_to_end(&mut bytes)).await.unwrap();
         wait_for_finished(&capture).await;
         served.shut_down().await;
@@ -93,13 +76,6 @@ fn a_source_ending_short_of_a_later_length_is_completed_beside_an_aborted_messag
     assert!(event.contains("bytes=5"), "{event}");
 }
 
-/// The other way round: the handler's tuple declares five bytes over a
-/// source that yields five and then stays pending. Over HTTP/1, Hyper stops
-/// polling once the later length is written and destroys the body, which had
-/// declared nothing itself and was not at its end, so it is `dropped`
-/// although the peer received a complete message. Declare the length inside
-/// the builder, as `sockets::a_streamed_body_that_produced_its_declared_length_is_observed_as_completed`
-/// does, for the outcome to follow it.
 #[test]
 fn a_source_pending_at_a_later_length_is_dropped_beside_a_complete_message() {
     let capture = Capture::new();
@@ -114,8 +90,6 @@ fn a_source_pending_at_a_later_length_is_dropped_beside_a_complete_message() {
     assert!(event.contains("bytes=5"), "{event}");
 }
 
-/// The source learns its size after hand-over and reports EOF on the last
-/// data frame. The transport must keep the original unknown size.
 struct SizedOnlyLater {
     end_asked: AtomicBool,
     sent: bool,
@@ -141,7 +115,6 @@ impl http_body::Body for SizedOnlyLater {
     }
 
     fn size_hint(&self) -> SizeHint {
-        // The byte count becomes known only after the initial size capture.
         match (self.end_asked.load(Ordering::SeqCst), self.sent) {
             (false, _) => SizeHint::default(),
             (true, false) => SizeHint::with_exact(5),
@@ -150,7 +123,6 @@ impl http_body::Body for SizedOnlyLater {
     }
 }
 
-/// An unknown length at hand-over stays chunked through the final data frame.
 #[test]
 fn a_size_reported_only_after_the_hand_over_does_not_decide_the_outcome() {
     assert_chunked_hello(|| {
@@ -193,12 +165,8 @@ fn assert_chunked_hello(build: fn() -> Response) {
     assert!(event.contains("bytes=5"), "{event}");
 }
 
-/// Polls of the sources of [`a_head_the_transport_refuses_is_not_detected`],
-/// the only test that reads it.
 static REFUSED_POLLS: AtomicUsize = AtomicUsize::new(0);
 
-/// A body that counts every poll of it and answers for its end and size as
-/// `inner` does.
 struct Counted(Body);
 
 impl http_body::Body for Counted {
@@ -222,19 +190,16 @@ impl http_body::Body for Counted {
     }
 }
 
-/// A counted body whose source never yields.
 fn pending() -> Body {
     Body::new(Counted(Body::from_stream(stream::pending::<
         Result<Bytes, Infallible>,
     >())))
 }
 
-/// A counted body already at its end.
 fn empty() -> Body {
     Body::new(Counted(Body::empty()))
 }
 
-/// A final 103 answer, which declares no length whatever its headers say.
 fn early_hints(body: Body) -> Response {
     Response::builder()
         .status(StatusCode::EARLY_HINTS)
@@ -242,7 +207,6 @@ fn early_hints(body: Body) -> Response {
         .unwrap()
 }
 
-/// A 200 answer declaring `length` beside `Transfer-Encoding`.
 fn length_beside_chunked(length: &'static str, body: Body) -> Response {
     Response::builder()
         .header(header::CONTENT_LENGTH, length)
@@ -251,23 +215,13 @@ fn length_beside_chunked(length: &'static str, body: Body) -> Response {
         .unwrap()
 }
 
-/// Hyper writes no final 1xx answer but 101, which it answers with a 500 in
-/// its place, and no answer whose `Content-Length` precedes a
-/// `Transfer-Encoding` over a body not yet at its end, where it closes the
-/// connection with nothing written. It polls the body of neither, which the
-/// sources count. The owner cannot see the refusal, and its outcome does not
-/// detect it: the unpolled body is judged like any other destroyed unpolled,
-/// by the builder's declaration and previously observed frames. Only the
-/// zero-byte declaration is satisfied when a holder releases an unpolled body.
 #[test]
 fn a_head_the_transport_refuses_is_not_detected() {
-    /// What the peer reads in place of the refused answer.
     const REPLACED: &str = "HTTP/1.1 500 ";
     const NOTHING: &str = "";
     fn owned(admitted: AdmittedRequest, built: fn() -> Response) -> Response {
         admitted.into_streaming_response(budget(600, 300), move |_scope| built())
     }
-    /// A handler, what the peer reads, and the body event's level and outcome.
     type Case = (
         fn(AdmittedRequest) -> Response,
         &'static str,
@@ -330,8 +284,6 @@ fn a_head_the_transport_refuses_is_not_detected() {
     }
 }
 
-/// Axum strips the HEAD body without polling it. GET can establish its end
-/// on the first pull. Both responses carry an empty payload on the wire.
 #[test]
 fn head_and_get_release_an_empty_source_with_different_evidence() {
     for (request, outcome) in [

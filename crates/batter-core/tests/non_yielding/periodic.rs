@@ -1,5 +1,3 @@
-//! Periodic report retention through the existing OS-process watchdog.
-
 use super::fixture::{TaskLifetime, block_forever, budget, emit};
 use batter_core::{
     cleanup::SkipReason,

@@ -1,5 +1,3 @@
-//! Metadata-only unmatched-path rendering outside admission.
-
 use super::{BoundaryAssemblyError, HttpBoundary};
 use crate::{correlation, rendering::PolicyResponse};
 use axum::{Router, extract::Request, http::request::Parts, response::Response};

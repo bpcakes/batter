@@ -1,5 +1,3 @@
-//! Fixture templates and the borrowed target their initializers prepare.
-
 use std::{fmt, panic::AssertUnwindSafe, sync::Arc};
 
 use futures_util::FutureExt;
@@ -11,20 +9,9 @@ use sqlx::{
 
 use super::{FixtureError, LeaseDatabaseMismatch};
 
-/// A template database retained by a fixture suite.
-///
-/// Obtain a handle from [`super::FixtureSuite::template`],
-/// [`super::FixtureSuite::derive`], [`super::FixtureScope::template`], or
-/// [`super::FixtureScope::derive`]. The issuing suite retains the native
-/// template and its shared PostgreSQL lock; a cloned or returned handle carries
-/// only the identity checked by `from_template` and `derive`.
-///
-/// Migration: 0.0.1 returned the harness's `DatabaseTemplate`. Replace its
-/// `derive(spec, |url| ..)` with `scope.derive(&template, spec, |target| ..)`
-/// or `suite.derive(&template, spec, async |target| ..)`; `database()` and
-/// `prewarm(..)` have no replacement on the fixture path because their leases
-/// sit outside suite capacity and cleanup. Use `scope.from_template` or
-/// `suite.from_template`.
+/// Suite-owned identity handle for a retained template database.
+/// Issued by `template` or `derive`; the suite retains the native template lock,
+/// and clones carry only the identity checked by `from_template` and `derive`.
 ///
 /// ```no_run
 /// use batter_sqlx::test_support::{ConnectionPlan, FixtureError, FixtureScope, template_spec};
@@ -69,18 +56,9 @@ impl fmt::Debug for FixtureTemplate {
     }
 }
 
-/// The template database an initializer prepares.
-///
-/// The initializer borrows a one-connection pool bound to the provisioned
-/// template database. Use [`Self::executor`] for SQL and [`Self::migrate`] for
-/// SQLx migrations. The adapter closes the pool before returning control to the
-/// harness, including on returned error or panic.
-///
-/// Migration: 0.0.1 initializers took the harness URL `String` and managed
-/// their own pool. Borrow `&TemplateTarget` and execute SQL via
-/// [`Self::executor`] or [`Self::migrate`]; use
-/// [`super::low_level::template_connect_options`] only when a custom client is
-/// required.
+/// Borrowed template database passed to an initializer, backed by a one-slot pool.
+/// Use [`Self::executor`] or [`Self::migrate`]; the adapter closes the pool before
+/// returning to the harness on success, error, or panic.
 ///
 /// ```no_run
 /// use batter_sqlx::test_support::{FixtureError, FixtureScope, template_spec};
@@ -148,10 +126,9 @@ impl TemplateTarget {
     }
 }
 
-/// Resolve native options for a caller-owned connection to this target.
-/// Changing these options can retarget the connection. Close every connection
-/// you open before returning from the initializer, including on failure.
-/// Prefer [`TemplateTarget::executor`] and [`TemplateTarget::migrate`].
+/// Native connect options for a caller-owned connection to this target.
+/// Never `Debug`-format the result (it includes the password), and close every opened
+/// connection before returning. Prefer [`TemplateTarget::executor`] and [`TemplateTarget::migrate`].
 pub fn template_connect_options(target: &TemplateTarget) -> PgConnectOptions {
     (*target.pool.connect_options()).clone()
 }
@@ -164,8 +141,7 @@ impl fmt::Debug for TemplateTarget {
     }
 }
 
-/// Each registry owns its native templates. The identity allocation is shared
-/// only with handles issued by that entry, including on repeated cache hits.
+// Each registry entry owns one identity Arc shared only with handles it issued (including cache hits).
 #[derive(Default)]
 pub(super) struct TemplateRegistry {
     entries: Vec<(FixtureTemplate, DatabaseTemplate)>,
@@ -200,8 +176,6 @@ impl TemplateRegistry {
     }
 }
 
-/// Run `initializer` on a borrowed target for the harness callback's URL,
-/// closing the adapter-owned pool before returning or unwinding.
 pub(super) async fn initialize(
     harness_url: String,
     initializer: impl AsyncFnOnce(&TemplateTarget) -> Result<(), BoxError>,

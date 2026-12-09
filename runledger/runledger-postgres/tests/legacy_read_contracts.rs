@@ -88,7 +88,6 @@ async fn metrics_none_aggregates_global_and_tenant_rows_while_payload_keys_are_t
             Some(rows[index + 1].clone())
         );
     }
-    // Neither legacy payload helper interprets a sentinel UUID as global/admin.
     assert_eq!(
         get_job_payload_by_idempotency_key(&pool, Uuid::nil(), JobType::new(JOB_TYPE), "same-key")
             .await
@@ -165,7 +164,6 @@ async fn exact_payload_scopes_preserve_duplicate_keys_and_latest_ordering() {
             let id = enqueue_payload(&pool, scope, JOB_TYPE, version, &value).await;
             candidates.push((id, value));
         }
-        // The larger UUID wins a timestamp tie, but a larger UUID cannot beat a newer timestamp.
         candidates.sort_by_key(|row| row.0);
         for (position, row) in candidates.iter().enumerate() {
             sqlx::query("UPDATE job_queue SET created_at = '2026-01-01'::timestamptz + make_interval(days => $2) WHERE id = $1")
@@ -176,7 +174,6 @@ async fn exact_payload_scopes_preserve_duplicate_keys_and_latest_ordering() {
             .execute(&pool)
             .await
             .expect("age keyed row");
-        // Same scope and run, wrong job type, newer than every matching row.
         enqueue_payload(
             &pool,
             scope,
@@ -357,7 +354,6 @@ async fn exact_job_metrics_preserve_counts_durations_and_empty_definitions() {
         (JobReadScope::Global, 1, Some(1000.0)),
         (JobReadScope::Organization(tenants[0]), 2, Some(2000.0)),
         (JobReadScope::Organization(tenants[1]), 4, Some(4000.0)),
-        // Preserve averaging per-scope percentiles, rather than pooling all attempts.
         (JobReadScope::Admin, 7, Some(7000.0 / 3.0)),
         (JobReadScope::Organization(Uuid::now_v7()), 0, None),
     ] {
@@ -395,7 +391,6 @@ async fn exact_job_metrics_preserve_counts_durations_and_empty_definitions() {
 }
 
 async fn assert_nil_payload_scope(pool: &DbPool) {
-    // Nil UUID is an exact tenant/run value when it actually has data, never a sentinel.
     let payload = json!({"run_id":Uuid::nil(), "scope":"nil-tenant"});
     let id = enqueue_payload(
         pool,
