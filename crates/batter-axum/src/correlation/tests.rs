@@ -36,13 +36,22 @@ fn scope() -> OperationalScope {
     ))))
 }
 
-fn admission_alone() -> Extensions {
+fn policy() -> RequestPolicy {
     let (handle, approval) = ShutdownHandle::new_with_readiness_approval();
     approval.approve();
-    let policy = RequestPolicy::new(
+    RequestPolicy::new(
         handle.operation_admission(),
         ResponseConstructionBudget::new(Duration::from_secs(1)).unwrap(),
-    );
+    )
+}
+
+fn responder() -> RequestInterruptionResponder {
+    let (parts, ()) = Request::new(()).into_parts();
+    RequestInterruptionResponder::from_policy(&policy(), &parts)
+}
+
+fn admission_alone() -> Extensions {
+    let policy = policy();
     let (owner, continuation) = admit_root_with_continuation(
         &policy.admission,
         RootDeadline::at(Instant::now() + policy.budget),
@@ -143,6 +152,9 @@ fn the_renderer_filter_removes_each_private_record_and_keeps_public_values() {
         *request.extensions_mut() = extensions;
         request.extensions_mut().insert(public.clone());
         request.extensions_mut().insert(Label("kept"));
+        // The responder is public, so the filter keeps it: a renderer inside
+        // a nested low-level admission still receives the outer one.
+        request.extensions_mut().insert(responder());
         let (parts, ()) = request.into_parts();
         let filtered = renderer_parts(parts);
         assert!(
@@ -155,5 +167,12 @@ fn the_renderer_filter_removes_each_private_record_and_keeps_public_values() {
             Some(public.as_str())
         );
         assert_eq!(filtered.extensions.get::<Label>(), Some(&Label("kept")));
+        assert!(
+            filtered
+                .extensions
+                .get::<RequestInterruptionResponder>()
+                .is_some(),
+            "{name}"
+        );
     }
 }

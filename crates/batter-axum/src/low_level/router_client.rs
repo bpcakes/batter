@@ -1,4 +1,6 @@
-use crate::{HttpFailure, InProcessRefusal, render_infrastructure_failure};
+use crate::{
+    HttpFailure, InProcessRefusal, RequestInterruptionResponder, render_infrastructure_failure,
+};
 use axum::{
     Router,
     body::Body,
@@ -41,9 +43,10 @@ use tower::ServiceExt;
 ///   inside its make-service conversions, so a layer wrapping a lazily built
 ///   endpoint is constructed here and never again per request.
 /// - [`request`](Self::request) accepts only an arrival-shaped request. It
-///   refuses one whose extensions carry an Axum routing record or one of
-///   Batter's own private request records before the router is polled, with
-///   the sanitized internal failure carrying [`InProcessRefusal`].
+///   refuses one whose extensions carry an Axum routing record, one of
+///   Batter's own private request records or request admission's
+///   interruption responder before the router is polled, with the sanitized
+///   internal failure carrying [`InProcessRefusal`].
 /// - That marker is removed from every dispatched response, so a response
 ///   carries it only when the same call refused the request.
 /// - Nothing is spawned: the request is polled, and its future destroyed,
@@ -194,19 +197,24 @@ impl RouterClient {
     /// ran.
     ///
     /// A map captured behind [`request_admission`](super::request_admission)
-    /// alone carries none: outside `operational_http` that layer inserts only
-    /// its public `OperationContext` and
-    /// [`RequestInterruptionResponder`](crate::RequestInterruptionResponder),
-    /// which are accepted like any application extension. The protected
-    /// boundary's admission gives its admitted routes fresh values, but
-    /// renderers still receive the arriving metadata: its rendered probes
-    /// and metadata-only fallback renderer, which run outside admission, and
-    /// admission's own failure and interruption renderers receive the
-    /// earlier request's context and responder (the interruption case is
-    /// read from the code, not tested). A caller-composed router
-    /// that does not admit the request again hands that context to its
-    /// handlers. The context is cancelled once the earlier request has
-    /// finished.
+    /// alone carries no private record: outside `operational_http` that
+    /// layer inserts only its public `OperationContext` and
+    /// [`RequestInterruptionResponder`]. It is refused all the same, through
+    /// the responder. That type has no public constructor, so one is present
+    /// only in a request that admission already processed, or in a map
+    /// copied from one, and admission always inserts it beside the context.
+    /// A live request that a service behind `request_admission` hands to
+    /// this client whole is refused for the same reason. Before this check,
+    /// such a request reached rendered probes, the fallback renderer,
+    /// admission's own renderers and the handlers of a router without
+    /// admission with the earlier request's context, which is cancelled once
+    /// that request has finished.
+    ///
+    /// An `OperationContext` alone is not refused. A caller can build one, so
+    /// a request that carries only that is a caller's choice, like any other
+    /// synthetic extension: admission gives an admitted route a fresh context
+    /// in its place, while code that runs outside admission, and a router
+    /// that does not admit the request again, receive the caller's.
     ///
     /// The refusal precedes everything inside the router, including
     /// authentication or a quota check it composes.
@@ -214,6 +222,7 @@ impl RouterClient {
         let (mut parts, body) = request.into_parts();
         if carries_routing_record(&mut parts).await
             || crate::correlation::carries_private_record(&parts.extensions)
+            || carries_admission_responder(&parts.extensions)
         {
             return refuse_at_entry();
         }
@@ -229,6 +238,10 @@ impl RouterClient {
             Err(never) => match never {},
         }
     }
+}
+
+fn carries_admission_responder(extensions: &axum::http::Extensions) -> bool {
+    extensions.get::<RequestInterruptionResponder>().is_some()
 }
 
 async fn carries_routing_record(parts: &mut Parts) -> bool {

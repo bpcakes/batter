@@ -191,9 +191,10 @@ pub mod outbound_http {
 /// canonical compositions and their assembly is sealed: each is consumed into
 /// protected serving or into an opaque request client, with one `batter`
 /// dependency and no direct adapter declaration. The client
-/// accepts only arrival-shaped requests; one that carries Axum routing records
-/// or one of the adapter's own private request records, as a reused earlier
-/// dispatch's map does, is refused with the `InProcessRefusal` response marker.
+/// accepts only arrival-shaped requests; one that carries Axum routing records,
+/// one of the adapter's own private request records, or request admission's
+/// interruption responder, as a reused earlier dispatch's map does, is refused
+/// with the `InProcessRefusal` response marker.
 ///
 /// ```
 /// let _: fn(batter::axum::ProbePath) -> batter::axum::ProbeBoundary =

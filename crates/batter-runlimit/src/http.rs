@@ -431,8 +431,9 @@ where
     ///
     /// These handlers bypass lifecycle/deadline request admission,
     /// authentication, and quota. They receive no protected `OperationContext`
-    /// from this assembly, though a [`TestClient`] request can carry an
-    /// inherited one in (`batter-nff2.1`, tested in `batter-axum` only).
+    /// from this assembly. A [`TestClient`] request built from a map captured
+    /// behind request admission is refused before a probe runs (tested in
+    /// `batter-axum` only); a context the caller inserts on its own is not.
     /// Registered probe paths and their default method responses still receive
     /// the root HTTP observation and correlation ID. The default is no public
     /// probes; the builder accepts only literal paths and cannot install public
