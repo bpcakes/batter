@@ -193,12 +193,9 @@ async fn the_direct_job_worker_runs_every_selected_lifecycle_path() -> Result {
         for expected in ["PENDING", "DEAD_LETTERED"] {
             let claim =
                 claim_job(worker, ClaimKind::Direct, failing_id, 60, "grants-worker").await?;
-            jobs::complete_job_failure(
+            jobs::complete_job_failure_with_outcome_for_lease(
                 worker,
-                claim.id,
-                claim.run_number,
-                claim.attempt,
-                "grants-worker",
+                JobLeaseIdentity::new(claim.id, claim.run_number, claim.attempt, "grants-worker"),
                 &JobFailureUpdate { kind: JobFailureUpdateKind::Retryable(JobFailureRetry::new(1, None).expect("valid policy delay")), code: "grants.failed", message: "retained failure" },
             )
             .await?;

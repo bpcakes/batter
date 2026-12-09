@@ -7,8 +7,8 @@ use runledger_core::jobs::{
 };
 use runledger_postgres::jobs::{
     JobDefinitionUpsert, JobEnqueue, JobFailureCompletionDisposition, JobFailureRetry,
-    JobFailureUpdate, JobFailureUpdateKind, JobQueueRecord, claim_jobs, complete_job_failure,
-    complete_job_failure_with_outcome, enqueue_job, get_job_by_id, list_job_events,
+    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobQueueRecord, claim_jobs,
+    complete_job_failure_with_outcome_for_lease, enqueue_job, get_job_by_id, list_job_events,
     reap_expired_leases, reap_expired_leases_with_terminal_records, upsert_job_definition_tx,
 };
 use runledger_postgres::{DbPool, Error, QueryErrorCategory, QueryErrorKind};
@@ -240,6 +240,15 @@ async fn claim_one_job(pool: &DbPool, worker_id: &str) -> JobQueueRecord {
         .expect("job should be claimed")
 }
 
+fn claimed_lease(job: &JobQueueRecord) -> JobLeaseIdentity<'_> {
+    JobLeaseIdentity::new(
+        job.id,
+        job.run_number,
+        job.attempt,
+        job.worker_id.as_deref().expect("claimed job has worker id"),
+    )
+}
+
 async fn expire_job_lease(pool: &DbPool, job_id: Uuid) {
     sqlx::query(
         "UPDATE job_queue SET lease_expires_at = now() - interval '10 seconds' WHERE id = $1",
@@ -256,14 +265,14 @@ async fn retryable_failure_rejects_invalid_retry_timing_without_mutating_lease()
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "failure_invalid_retry_delay").await;
     let job = claim_one_job(&pool, "worker-retry-delay-failure").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
+    let lease = claimed_lease(&job);
 
     let before = load_job(&pool, job_id).await;
     let attempt_before =
         load_attempt_mutation_snapshot(&pool, job.id, job.run_number, job.attempt).await;
     assert_eq!(before.status, JobStatus::Leased);
     assert_eq!(before.attempt, 1);
-    assert_eq!(before.worker_id.as_deref(), Some(worker_id.as_str()));
+    assert_eq!(before.worker_id.as_deref(), Some(lease.worker_id));
     assert_eq!(
         attempt_before,
         JobAttemptMutationSnapshot {
@@ -286,12 +295,9 @@ async fn retryable_failure_rejects_invalid_retry_timing_without_mutating_lease()
 
     let too_large_delay = Duration::from_millis(i32::MAX as u64 + 1);
     assert_invalid_retry_timing_error(
-        complete_job_failure(
+        complete_job_failure_with_outcome_for_lease(
             &pool,
-            job.id,
-            job.run_number,
-            job.attempt,
-            &worker_id,
+            lease,
             &JobFailureUpdate {
                 kind: retryable(Some(JobRetryTiming::After(too_large_delay))),
                 code: "job.test.retry_timing_invalid",
@@ -313,12 +319,9 @@ async fn retryable_failure_rejects_invalid_retry_timing_without_mutating_lease()
     )
     .await;
 
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt,
-        &worker_id,
+        lease,
         &JobFailureUpdate {
             kind: JobFailureUpdateKind::Terminal,
             code: "job.test.terminal_without_retry_delay",
@@ -384,12 +387,9 @@ async fn terminal_panicked_and_exhausted_failures_dead_letter_without_retry_timi
         let job = claim_one_job(&pool, &worker_id).await;
         assert_eq!(job.id, job_id);
 
-        let outcome = complete_job_failure_with_outcome(
+        let outcome = complete_job_failure_with_outcome_for_lease(
             &pool,
-            job.id,
-            job.run_number,
-            job.attempt,
-            &worker_id,
+            JobLeaseIdentity::new(job.id, job.run_number, job.attempt, &worker_id),
             &JobFailureUpdate {
                 kind: input,
                 code: failure_code,
@@ -455,18 +455,10 @@ async fn shorter_handler_retry_hint_is_audited_while_policy_backoff_wins() {
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "relative_retry_timing").await;
     let job = claim_one_job(&pool, "worker-relative-retry-timing").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
 
-    let outcome = complete_job_failure_with_outcome(
-        &pool,
-        job.id,
-        job.run_number,
-        job.attempt,
-        &worker_id,
-        &FAILURE,
-    )
-    .await
-    .expect("persist relative retry timing");
+    let outcome = complete_job_failure_with_outcome_for_lease(&pool, claimed_lease(&job), &FAILURE)
+        .await
+        .expect("persist relative retry timing");
 
     let JobFailureCompletionDisposition::RetryScheduled {
         retry_delay_ms,
@@ -539,14 +531,10 @@ async fn policy_only_retry_persists_coherent_attempt_and_event() {
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "policy_only_retry_timing").await;
     let job = claim_one_job(&pool, "worker-policy-only-retry-timing").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
 
-    let outcome = complete_job_failure_with_outcome(
+    let outcome = complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt,
-        &worker_id,
+        claimed_lease(&job),
         &JobFailureUpdate {
             kind: retryable(None),
             code: "job.test.policy_only_retry_timing",
@@ -614,7 +602,6 @@ async fn absolute_retry_timing_preserves_provider_reset_time_without_a_delay_lim
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "absolute_retry_timing").await;
     let job = claim_one_job(&pool, "worker-absolute-retry-timing").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
     let database_now = sqlx::query_scalar::<_, DateTime<Utc>>("SELECT clock_timestamp()")
         .fetch_one(&pool)
         .await
@@ -624,12 +611,9 @@ async fn absolute_retry_timing_preserves_provider_reset_time_without_a_delay_lim
     let persisted_retry_at =
         database_now + chrono::Duration::days(30) + chrono::Duration::microseconds(1);
 
-    let outcome = complete_job_failure_with_outcome(
+    let outcome = complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt,
-        &worker_id,
+        claimed_lease(&job),
         &JobFailureUpdate {
             kind: retryable(Some(JobRetryTiming::At(requested_retry_at))),
             code: "provider.rate_limited",
@@ -712,7 +696,6 @@ async fn past_handler_not_before_cannot_shorten_policy_backoff() {
     register_job_definition(&pool).await;
     let job_id = enqueue_test_job(&pool, "past_absolute_retry_timing").await;
     let job = claim_one_job(&pool, "worker-past-absolute-retry-timing").await;
-    let worker_id = job.worker_id.clone().expect("claimed job has worker id");
     let requested_retry_at = Utc::now()
         .with_nanosecond(0)
         .expect("whole-second timestamp")
@@ -722,12 +705,9 @@ async fn past_handler_not_before_cannot_shorten_policy_backoff() {
         .await
         .expect("load database clock before completion");
 
-    let outcome = complete_job_failure_with_outcome(
+    let outcome = complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt,
-        &worker_id,
+        claimed_lease(&job),
         &JobFailureUpdate {
             kind: retryable(Some(JobRetryTiming::At(requested_retry_at))),
             code: "provider.reset_already_passed",

@@ -7,11 +7,12 @@ use runledger_core::jobs::{
 use runledger_postgres::jobs::{
     CompleteExternalWorkflowStepInput, DEFAULT_WORKFLOW_RUN_WAIT_TIMEOUT,
     ExternalWorkflowStepTerminalOutcome, JobCompletionUpdate, JobDefinitionUpsert,
-    JobFailureUpdate, JobFailureUpdateKind, WorkflowRunHandleError, WorkflowRunHandleScope,
-    WorkflowRunReadScope, WorkflowRunWaitOptions, cancel_workflow_run_tx, claim_jobs_for_types,
-    complete_external_workflow_step, complete_job_failure, complete_job_success,
-    enqueue_workflow_run_handle, list_workflow_steps, retrieve_workflow_run_handle,
-    upsert_job_definition_tx, workflow_run_handle,
+    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, WorkflowRunHandleError,
+    WorkflowRunHandleScope, WorkflowRunReadScope, WorkflowRunWaitOptions, cancel_workflow_run_tx,
+    claim_jobs_for_types, complete_external_workflow_step,
+    complete_job_failure_with_outcome_for_lease, complete_job_success, enqueue_workflow_run_handle,
+    list_workflow_steps, retrieve_workflow_run_handle, upsert_job_definition_tx,
+    workflow_run_handle,
 };
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
 use serde_json::{Value, json};
@@ -739,12 +740,9 @@ async fn workflow_handle_reports_unsuccessful_terminal_run() {
             .expect("claim result job");
     let job = claimed.pop().expect("result job should be claimable");
     let worker_id = job.worker_id.clone().expect("claimed job has worker id");
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        job.id,
-        job.run_number,
-        job.attempt,
-        &worker_id,
+        JobLeaseIdentity::new(job.id, job.run_number, job.attempt, &worker_id),
         &JobFailureUpdate {
             kind: JobFailureUpdateKind::Terminal,
             code: "job.test.terminal_failure",

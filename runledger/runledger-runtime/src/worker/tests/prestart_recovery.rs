@@ -335,12 +335,9 @@ async fn strict_unstarted_claim_release_rejects_a_stale_attempt_identity() {
         &worker_id,
     );
 
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        stale_identity.job_id,
-        stale_identity.run_number,
-        stale_identity.attempt,
-        stale_identity.worker_id,
+        stale_identity,
         &JobFailureUpdate {
             kind: JobFailureUpdateKind::Retryable(
                 JobFailureRetry::new(1, None).expect("valid policy delay"),

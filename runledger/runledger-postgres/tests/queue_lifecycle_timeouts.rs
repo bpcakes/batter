@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use runledger_postgres::jobs::{
     JobContinuationUpdate, JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind,
-    claim_prestart_jobs, complete_job_continuation, complete_job_failure, complete_job_success,
-    release_unstarted_job_claim,
+    JobLeaseIdentity, claim_prestart_jobs, complete_job_continuation,
+    complete_job_failure_with_outcome_for_lease, complete_job_success, release_unstarted_job_claim,
 };
 use runledger_postgres::{Error, QueryErrorCategory, QueryErrorKind};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -97,7 +97,7 @@ async fn unstarted_claim_release_row_lock_wait_preserves_stricter_database_timeo
         Duration::from_secs(2),
         release_unstarted_job_claim(
             &release_pool,
-            runledger_postgres::jobs::JobLeaseIdentity::new(
+            JobLeaseIdentity::new(
                 claimed.id,
                 claimed.run_number,
                 claimed.attempt,
@@ -252,12 +252,14 @@ async fn completion_row_lock_waits_preserve_stricter_database_timeout() {
     };
     let failure_error = timeout(
         Duration::from_secs(2),
-        complete_job_failure(
+        complete_job_failure_with_outcome_for_lease(
             &completion_pool,
-            failure.id,
-            failure.run_number,
-            failure.attempt,
-            failure_worker_id,
+            JobLeaseIdentity::new(
+                failure.id,
+                failure.run_number,
+                failure.attempt,
+                failure_worker_id,
+            ),
             &failure_update,
         ),
     )
@@ -391,12 +393,14 @@ async fn completion_restores_caller_timeouts_after_job_row_acquisition() {
         code: "job.test.completion_timeout_scope",
         message: "completion timeout scope regression",
     };
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &completion_pool,
-        failure.id,
-        failure.run_number,
-        failure.attempt,
-        failure.worker_id.as_deref().expect("failure worker id"),
+        JobLeaseIdentity::new(
+            failure.id,
+            failure.run_number,
+            failure.attempt,
+            failure.worker_id.as_deref().expect("failure worker id"),
+        ),
         &failure_update,
     )
     .await
