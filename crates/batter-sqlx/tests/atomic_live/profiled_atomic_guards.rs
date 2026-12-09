@@ -76,7 +76,37 @@ async fn check_fail_fast_rollback_validation(
         } if matches!(**failure, PgScopeFailure::Recovery { application: Failure::Rejected(_), .. })
     ));
     assert!(drift_pid.is_some());
+    assert_eq!(database.pool().num_idle(), 0);
     Ok(())
+}
+
+async fn check_fail_fast_rejection_retires(
+    database: &PgProfiledPool,
+    context: &OperationContext,
+) -> Result {
+    let mut rejected_pid = None;
+    let error = run_atomic_profiled_fail_fast_with_in(
+        database,
+        context,
+        "check.fast.reject",
+        &Policy,
+        async |mut scope| {
+            scope
+                .sql(async |sql| {
+                    rejected_pid = Some(super::pid(sql).await?);
+                    Err::<(), _>(Failure::Rejected("clean rejection"))
+                })
+                .await?;
+            Ok(1)
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        OperationError::Failed(Failure::Rejected("clean rejection"))
+    ));
+    assert_retired(database, rejected_pid.unwrap()).await
 }
 
 async fn check_revoked_idle(
@@ -149,6 +179,7 @@ async fn profiled_pool_atomic_keeps_continuity_retirement_and_fail_fast_rollback
 
     let body = async {
         check_boundary_loss(&database, &context).await?;
+        check_fail_fast_rejection_retires(&database, &context).await?;
         check_fail_fast_rollback_validation(
             &fast_database,
             &mut fixture.observer,

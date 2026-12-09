@@ -294,13 +294,22 @@ async fn check_idle_runner(
                 .application(async |sql| {
                     sqlx::query_as::<
                         _,
-                        (i32, Option<String>, Option<String>, String, Option<String>),
+                        (
+                            i32,
+                            Option<String>,
+                            Option<String>,
+                            String,
+                            Option<String>,
+                            bool,
+                        ),
                     >(
                         "SELECT pg_backend_pid(), \
                                 pg_catalog.pg_current_xact_id_if_assigned()::text, \
                                 to_regclass('pg_temp.atomic_idle_temp')::text, \
                                 current_schema()::text, \
-                                current_setting('app.tenant', true)",
+                                current_setting('app.tenant', true), \
+                                NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                                            WHERE locktype = 'advisory' AND pid = pg_backend_pid())",
                     )
                     .fetch_one(sql.executor())
                     .await
@@ -309,11 +318,15 @@ async fn check_idle_runner(
         },
     ))
     .await;
-    let (used_pid, xid, temp, schema, tenant) = result?;
+    let (used_pid, xid, temp, schema, tenant, advisory_cleared) = result?;
     assert_eq!(used_pid, idle_pid);
     assert!(xid.is_some());
     assert_eq!(temp, None);
     assert_eq!(schema, "public");
+    assert!(
+        advisory_cleared,
+        "after_release must release advisory lock before atomic work starts"
+    );
     if kind == ProfileKind::WithSetting {
         assert_eq!(tenant.as_deref(), Some("expected"));
     }
