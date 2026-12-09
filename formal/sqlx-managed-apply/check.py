@@ -19,25 +19,34 @@ KEPT = (
     "PooledSessionHoldsNoLock",
     "ReceiptMeansCommitted",
     "VerifierComparesOneCommit",
+    "RefusalMigratesNothing",
+    "RefusalPreparesNothing",
 )
-# The constant that models a change -> the hazard properties that change removes.
-HAZARDS = {
+# The constant that models a change the code has made -> the kept properties that are
+# lost without it.
+ADOPTED = {
     "AuthorizeBeforeMigrate": ("RefusalMigratesNothing", "RefusalPreparesNothing"),
+}
+# The constant that models a proposed change -> the hazard properties that change removes.
+HAZARDS = {
     "ResetOnPoolReturn": ("NoTaintInPool",),
     "RetainCommittedOutcome": ("InterruptedAckIsRetained",),
 }
 # Assumption constant -> (each property resting on it and the constant that restores that
-# property, or None when no modeled change does; constants bounded lower for these runs;
-# the changes that no longer remove their hazards once the assumption is dropped).
+# property, or None when no modeled change does; constants bounded lower for these runs).
 ASSUMPTIONS = {
-    "LeasedSessionMayHoldKey": ({"PooledSessionHoldsNoLock": "ResetOnPoolReturn"}, {}, ()),
+    "LeasedSessionMayHoldKey": ({"PooledSessionHoldsNoLock": "ResetOnPoolReturn"}, {}),
     # Key changes inside a migration multiply the interleavings: one migration is enough
-    # to reach both counterexamples and keeps the exhaustive runs within a CI budget.
+    # to reach every counterexample and keeps the exhaustive runs within a CI budget.
     "MigrationMayChangeKey": (
-        {"Serialized": None, "PooledSessionHoldsNoLock": "ResetOnPoolReturn"},
+        {
+            "Serialized": None,
+            "PooledSessionHoldsNoLock": "ResetOnPoolReturn",
+            # A released key lets a newer release land between the early read and the apply.
+            "RefusalMigratesNothing": None,
+            "RefusalPreparesNothing": None,
+        },
         {"MaxMigration": 1},
-        # A released key lets a newer release land between the early check and the apply.
-        ("AuthorizeBeforeMigrate",),
     ),
 }
 # The other initial state: a release is installed, so the verifier can hold a snapshot
@@ -115,6 +124,9 @@ def main():
     for constant in (*HAZARDS, *ASSUMPTIONS, INSTALLED):
         if len(re.findall(rf"^\s*{constant} = FALSE\s*$", config, re.MULTILINE)) != 1:
             raise SystemExit(f"The checked configuration must set {constant} = FALSE")
+    for constant in ADOPTED:
+        if len(re.findall(rf"^\s*{constant} = TRUE\s*$", config, re.MULTILINE)) != 1:
+            raise SystemExit(f"The checked configuration must set {constant} = TRUE")
     setup = "\n".join(line for line in config.splitlines() if not line.startswith("INVARIANT"))
 
     def only(setup, *properties):
@@ -130,15 +142,20 @@ def main():
             setup = setup.replace(f"{constant} = FALSE", f"{constant} = TRUE")
         return setup
 
-    # Each change must remove its own hazard without help from the others.
+    # A change the code has made must be what keeps its properties.
+    for constant, lost in ADOPTED.items():
+        before = setup.replace(f"{constant} = TRUE", f"{constant} = FALSE")
+        for violation in lost:
+            violated(jar, model, only(before, violation), violation, f"Without {constant}")
+    # Each proposed change must remove its own hazard without help from the others.
     for constant, removed in HAZARDS.items():
         holds(jar, model, only(enable(setup, constant), *KEPT, *removed), f"With only {constant}")
-    holds(jar, model, only(enable(setup, *HAZARDS), *KEPT, *hazards), "With the three changes")
+    holds(jar, model, only(enable(setup, *HAZARDS), *KEPT, *hazards), "With the two changes")
     installed = enable(setup, INSTALLED)
     holds(jar, model, only(installed, *KEPT, INSTALLED_WITNESS), "From an installed release")
     holds(jar, model, only(enable(installed, *HAZARDS), *KEPT, *hazards),
-          "From an installed release, with the three changes")
-    for assumption, (resting, bounds, defeated) in ASSUMPTIONS.items():
+          "From an installed release, with the two changes")
+    for assumption, (resting, bounds) in ASSUMPTIONS.items():
         dropped = enable(setup, assumption)
         for constant, bound in bounds.items():
             if len(re.findall(rf"^\s*{constant} = \d+\s*$", dropped, re.MULTILINE)) != 1:
@@ -147,10 +164,6 @@ def main():
             assumption = f"{assumption} ({constant} = {bound})"
         for violation in resting:
             violated(jar, model, only(dropped, violation), violation, f"With {assumption}")
-        for constant in defeated:
-            for hazard in HAZARDS[constant]:
-                violated(jar, model, only(enable(dropped, constant), hazard), hazard,
-                         f"With {assumption} and {constant}")
         # Nothing else may break, on the code's own pool-return path, when it is dropped.
         holds(jar, model, only(dropped, *(name for name in KEPT if name not in resting)),
               f"With {assumption}, apart from {', '.join(sorted(resting))}")

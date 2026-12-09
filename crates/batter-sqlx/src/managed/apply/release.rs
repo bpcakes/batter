@@ -2,7 +2,7 @@ use super::{
     ManagedApplyError, ManagedObjectManifest, ManagedReleaseError, ManagedRevision, SET_ROW,
     catalog, statement,
 };
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 pub(super) enum LedgerOrigin {
     Created,
@@ -56,6 +56,50 @@ pub(super) fn authorize<'a>(
         }));
     }
     Ok(AuthorizedRelease(manifest))
+}
+
+// An early exit, not the guarantee: no ledger lock is held, and a migration can
+// still write the ledger or release the session lock, so `authorize` decides
+// again inside the apply transaction.
+pub(super) async fn refuse_before_migrations(
+    connection: &mut PgConnection,
+    manifest: &ManagedObjectManifest,
+) -> Result<(), ManagedApplyError> {
+    let ledger = manifest.ledger();
+    let mut transaction = connection.begin().await.map_err(statement)?;
+    let _pinned = catalog::RenderSettings::apply(&mut transaction)
+        .await
+        .map_err(statement)?;
+    let exact = match catalog::named_relation(&mut transaction, ledger)
+        .await
+        .map_err(statement)?
+    {
+        Some((oid, _)) => {
+            catalog::inspect_ledger_shape(&mut transaction, oid)
+                .await
+                .map_err(statement)?
+                == catalog::LedgerShape::Exact
+        }
+        None => false,
+    };
+    let rows = if exact {
+        Some(catalog::load_ledger_rows(&mut transaction, ledger).await?)
+    } else {
+        None
+    };
+    transaction.rollback().await.map_err(statement)?;
+    let Some(rows) = rows else {
+        return Ok(());
+    };
+    match authorize(manifest, &rows, LedgerOrigin::Existing) {
+        Err(
+            error @ ManagedApplyError::Release(
+                ManagedReleaseError::Downgrade { .. }
+                | ManagedReleaseError::RevisionConflict { .. },
+            ),
+        ) => Err(error),
+        _ => Ok(()),
+    }
 }
 
 pub(super) async fn upgrade_legacy(

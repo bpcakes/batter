@@ -107,6 +107,8 @@ TARGETS = {
     # Provisions its own schema and logins through BATTER_SQLX_ADMIN_URL.
     "managed_objects_live": {
         "managed_release_refuses_downgrades_and_revision_conflicts",
+        "managed_release_refused_by_the_ledger_runs_no_migration",
+        "managed_release_is_decided_again_after_a_migration_writes_the_ledger",
         "managed_release_waiting_older_writer_cannot_revert_newer_commit",
         "managed_release_legacy_adoption_requires_matching_baseline_and_is_atomic",
         "managed_release_missing_or_invalid_metadata_cannot_reset_the_fence",

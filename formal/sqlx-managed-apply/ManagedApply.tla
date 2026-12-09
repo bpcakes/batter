@@ -13,6 +13,9 @@
 (*   crates/batter-sqlx/src/managed/apply/release.rs :: authorize          *)
 (*     requested < installed -> Downgrade                                  *)
 (*     same revision, other digest -> RevisionConflict                     *)
+(*   crates/batter-sqlx/src/managed/apply/release.rs                       *)
+(*     refuse_before_migrations: the same two refusals, decided under the  *)
+(*     session lock before the migrator runs                               *)
 (*   crates/batter-sqlx/src/managed/application.rs :: migrate_and_apply_with*)
 (*     ConnectionDisposition::Close: no await after the acknowledged commit*)
 (*   crates/batter-sqlx/src/session.rs :: prepare_pool_return              *)
@@ -27,9 +30,12 @@
 (* row together; both are named by the manifest digest here. Each applier  *)
 (* is one deploy attempt of a build chosen freely at Init.                 *)
 (*                                                                         *)
-(* Three constants switch on a change the code does not make today. With   *)
-(* all three FALSE the model is the code as written, and the hazard        *)
-(* properties at the end each have a counterexample.                       *)
+(* AuthorizeBeforeMigrate = TRUE is the early release read the code        *)
+(* makes. check.py also runs the model with it FALSE, the code before      *)
+(* that read, and requires the two refusal counterexamples. Two more       *)
+(* constants switch on a change the code does not make today. With both    *)
+(* FALSE the model is the code as written, and the hazard properties at    *)
+(* the end each have a counterexample.                                     *)
 (*                                                                         *)
 (* Assumptions:                                                            *)
 (*   Every build carries a prefix 1 .. mig of one migration sequence, so a *)
@@ -65,7 +71,7 @@
 (*   Migrations leave the managed ledger alone. One that raises the        *)
 (*   installed revision makes release::authorize refuse a build the early  *)
 (*   check let through, after that migration has committed. So             *)
-(*   AuthorizeBeforeMigrate removes the refusal hazards only for           *)
+(*   RefusalMigratesNothing and RefusalPreparesNothing hold only for       *)
 (*   migrations that write neither the advisory key nor the ledger.        *)
 (*   Migrations leave the managed definitions alone. The verifier's        *)
 (*   ACCESS SHARE lock holds back the apply transaction, not a migration:  *)
@@ -75,7 +81,7 @@
 (*   A migration not marked no_tx keeps SQLx's transaction open. If its    *)
 (*   SQL commits, the version's row is written outside any transaction     *)
 (*   and stays when the caller is cancelled before SQLx sends its own      *)
-(*   COMMIT, where the model discards it. The refusal hazards and          *)
+(*   COMMIT, where the model discards it. The refusal properties and       *)
 (*   Serialized do not cover such a migration.                             *)
 (*   Each leased connection stays on one PostgreSQL backend. PgLease takes *)
 (*   any SQLx pool, and nothing can establish that from inside one. Behind *)
@@ -107,7 +113,7 @@ CONSTANTS
   MaxRevision,             \* highest managed revision any build declares
   Digests,                 \* manifest digests, e.g. {d1, d2}
   Tainting,                \* migration versions whose SQL changes session settings
-  AuthorizeBeforeMigrate,  \* proposed: check the release under the session lock first
+  AuthorizeBeforeMigrate,  \* the early release read; FALSE is the code before it
   ResetOnPoolReturn,       \* a profiled pool's after_release, or a proposed DISCARD ALL
   RetainCommittedOutcome,  \* proposed: record the acknowledgement outside the future
   LeasedSessionMayHoldKey, \* drop the assumption that a leased session lacks the key
@@ -324,7 +330,8 @@ Lock(a) ==
   /\ Step(a, IF AuthorizeBeforeMigrate THEN "check" ELSE "setup")
   /\ UNCHANGED <<manifest, pending, database, exclusive, flight, overlapped, verifier>>
 
-\* Proposed only: read the committed manifest row before the migrator runs.
+\* release::refuse_before_migrations: read the committed manifest row before
+\* the migrator runs.
 PreAuthorize(a) ==
   /\ pc[a] = "check"
   /\ IF Refused(a, ledger) THEN Return(a, "release") ELSE Step(a, "setup")
@@ -705,6 +712,17 @@ VerifierComparesOneCommit == vpc = "rendered" => seen.objects = seen.ledger
 
 \* The same for a snapshot of the release installed at the start, commit 1,
 \* taken before either applier has committed. Implied by the property above;
+\* A refused release committed nothing. Without the early read the refusal
+\* comes after the migrator ran, which can leave new schema under the previous
+\* release's objects. Migrations and setup objects are separate properties, so
+\* that each needs its own counterexample. Both rest on migrations that write
+\* neither the advisory key nor the ledger.
+RefusalMigratesNothing ==
+  \A a \in Appliers: outcome[a] = "release" => ~migrated[a]
+
+RefusalPreparesNothing ==
+  \A a \in Appliers: outcome[a] = "release" => ~prepared[a]
+
 \* check.py asks for a counterexample to this one so that its control without
 \* the verifier's lock cannot pass on a snapshot taken after the first apply.
 VerifierComparesInstalledCommit ==
@@ -714,16 +732,6 @@ VerifierComparesInstalledCommit ==
 (* Hazards. Each has a counterexample in the code as written and holds     *)
 (* once its constant is TRUE.                                              *)
 (***************************************************************************)
-
-\* A refused release committed nothing. Today the refusal comes after the
-\* migrator ran, which can leave new schema under the previous release's
-\* objects. Migrations and setup objects are separate properties, so that each
-\* needs its own counterexample.
-RefusalMigratesNothing ==
-  \A a \in Appliers: outcome[a] = "release" => ~migrated[a]
-
-RefusalPreparesNothing ==
-  \A a \in Appliers: outcome[a] = "release" => ~prepared[a]
 
 \* No session returns to the pool carrying settings a migration changed.
 NoTaintInPool == \A a \in Appliers: session[a] = "pooled" => ~taint[a]

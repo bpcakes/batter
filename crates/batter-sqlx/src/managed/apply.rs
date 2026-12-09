@@ -77,12 +77,12 @@ impl AppliedManagedObjects {
 pub enum ManagedApplyError {
     /// Release ordering or legacy adoption refused this manifest.
     Release(ManagedReleaseError),
-    /// The session lock or the SQLx migrator failed before any managed-object
-    /// statement ran. A migrator error is retained as `sqlx::Error::Migrate`.
+    /// The session lock or the SQLx migrator failed before the managed-object
+    /// transaction began. A migrator error is retained as `sqlx::Error::Migrate`.
     Migration(SqlxFailure),
-    /// A statement in the managed-object transaction failed: ledger creation
-    /// or locking, a retirement, a source statement, the `PUBLIC` revoke or a
-    /// ledger write. A dependent object blocking a retirement surfaces here.
+    /// The ledger read before the migrator failed, with no migration run, or a
+    /// managed-object transaction statement did: on the ledger, a source, the
+    /// `PUBLIC` revoke, or a retirement, such as one a dependent object blocks.
     Statement(SqlxFailure),
     /// A relation with the ledger's name exists but is not the exact managed
     /// ledger: another kind or shape (such as a SQLx migration ledger), row-level
@@ -227,6 +227,7 @@ pub(crate) async fn migrate_and_apply<E: From<ManagedApplyError>>(
         .execute(&mut *connection)
         .await
         .map_err(|error| ManagedApplyError::Migration(error.into()))?;
+    release::refuse_before_migrations(&mut *connection, manifest).await?;
     migrator
         .run_direct(None, &mut *connection, false)
         .await

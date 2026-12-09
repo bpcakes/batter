@@ -337,6 +337,10 @@ impl PgLease {
     /// one's apply cannot land between another's migrations and objects.
     /// Native SQLx keeps migration selection, locking, history and checksums.
     ///
+    /// Under that lock, a release the ledger already refuses as a downgrade or
+    /// revision conflict returns before any migration runs. The apply transaction
+    /// decides again, since a migration can write the ledger or release the lock.
+    ///
     /// Apply then runs one transaction, pinned to READ COMMITTED whatever the
     /// session default, so each statement reads what committed before it. It
     /// creates the ledger when absent, locks it `ACCESS EXCLUSIVE` and refuses
@@ -406,6 +410,10 @@ impl PgLease {
     /// migrations; callers that explicitly authorize SQLx 0.9.1's
     /// non-transactional driver resend must use
     /// [`low_level::migrate_and_apply_allowing_no_tx_replay`].
+    ///
+    /// Migration: a release refused as a downgrade or revision conflict no longer
+    /// runs its pending migrations first; a deployment that relied on them must
+    /// run them with [`Self::migrate`].
     ///
     /// ```no_run
     /// use batter_core::operation::OperationContext;

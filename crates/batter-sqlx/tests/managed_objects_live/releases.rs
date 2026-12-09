@@ -136,6 +136,107 @@ async fn managed_release_refuses_downgrades_and_revision_conflicts() -> Result {
     .await
 }
 
+async fn migrated(pool: &PgPool, schema: &str) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT version FROM {schema}._sqlx_migrations ORDER BY version"
+    )))
+    .fetch_all(pool)
+    .await?)
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn managed_release_refused_by_the_ledger_runs_no_migration() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let schema = fixture.schema().to_owned();
+        let old = manifest(fixture, 1, 10)?;
+        let current = manifest(fixture, 2, 20)?;
+        let conflict = manifest(fixture, 2, 30)?;
+        let _ = fixture.apply(&pool, &current).await?;
+        fixture.add_migration(format!(
+            "CREATE TABLE {schema}.late (id bigint PRIMARY KEY)"
+        ));
+        let before = (
+            catalog_state(&pool, &schema).await?,
+            ledger(&pool, &schema).await?,
+        );
+        require!(
+            matches!(
+                fixture.apply(&pool, &old).await,
+                Err(ManagedApplyError::Release(
+                    ManagedReleaseError::Downgrade { .. }
+                ))
+            ),
+            "stale release with a pending migration was not refused"
+        )?;
+        require!(
+            matches!(
+                fixture.apply(&pool, &conflict).await,
+                Err(ManagedApplyError::Release(
+                    ManagedReleaseError::RevisionConflict { .. }
+                ))
+            ),
+            "conflicting release with a pending migration was not refused"
+        )?;
+        require!(
+            migrated(&pool, &schema).await? == [1]
+                && !fixture.relation_exists(&pool, "late").await?,
+            "a refused release ran its pending migration"
+        )?;
+        require!(
+            before
+                == (
+                    catalog_state(&pool, &schema).await?,
+                    ledger(&pool, &schema).await?
+                ),
+            "refusal mutated state"
+        )?;
+        let next = manifest(fixture, 3, 20)?;
+        let _ = fixture.apply(&pool, &next).await?;
+        require!(
+            migrated(&pool, &schema).await? == [1, 2]
+                && fixture.relation_exists(&pool, "late").await?,
+            "an accepted release did not run the pending migration"
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
+async fn managed_release_is_decided_again_after_a_migration_writes_the_ledger() -> Result {
+    Fixture::run(async |fixture| {
+        let pool = fixture.pool(Role::Migrator).await?;
+        let schema = fixture.schema().to_owned();
+        let _ = fixture.apply(&pool, &manifest(fixture, 2, 20)?).await?;
+        fixture.add_migration(format!(
+            "UPDATE {schema}.managed_objects SET release_revision = 5 WHERE identity = 'manifest'"
+        ));
+        let next = manifest(fixture, 3, 30)?;
+        let refused = fixture.apply(&pool, &next).await;
+        require!(
+            matches!(
+                refused,
+                Err(ManagedApplyError::Release(ManagedReleaseError::Downgrade { requested, installed }))
+                    if requested == next.revision() && installed.get() == 5
+            ),
+            "the apply transaction did not decide the release again"
+        )?;
+        require!(
+            migrated(&pool, &schema).await? == [1, 2],
+            "the migration that wrote the ledger did not stay committed"
+        )?;
+        let value: i32 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT {schema}.release_value()"
+        )))
+        .fetch_one(&pool)
+        .await?;
+        require!(value == 20, "the refused release changed a managed object")
+    })
+    .await
+}
+
 #[tokio::test]
 #[ignore = "requires external PostgreSQL; scripts/test_sqlx_live.sh"]
 async fn managed_release_waiting_older_writer_cannot_revert_newer_commit() -> Result {

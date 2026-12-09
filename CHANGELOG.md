@@ -2,6 +2,14 @@
 
 All `batter*` workspace packages are currently pre-release (`0.0.1`, unpublished).
 
+**Changed:** `PgLease::migrate_and_apply`, `migrate_and_apply_with` and their
+`low_level` forms read the managed ledger under the session lock before the
+SQLx migrator runs. A release the ledger already refuses as
+`ManagedReleaseError::Downgrade` or `RevisionConflict` now returns without
+running its pending migrations; before, they committed first. The check inside
+the apply transaction is unchanged and remains the guarantee. See the
+`Migration:` note in [lib.rs](crates/batter-sqlx/src/lib.rs).
+
 **Added:** `PreparedRequest::send_decided` (and `send_decided_in` behind
 feature `operation`, also via `batter::outbound_http`) runs an application
 decision inside the outbound exchange after connection setup and before
