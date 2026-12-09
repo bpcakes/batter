@@ -305,11 +305,12 @@ impl InProcessClient {
     /// `request_admission` alone, where no admission record exists for
     /// `AdmittedRequest`. A destination with no admission has none.
     ///
-    /// An arrival's `OperationContext` is not needed by a destination with
-    /// its own admission, such as this boundary, which installs a fresh one.
-    /// A router without admission whose handlers read the context gets none
-    /// from a rebuilt request, unless the caller composes admission into it
-    /// or passes a live context on by type, which is accepted.
+    /// An arrival's `OperationContext` is not needed by an admitted route of
+    /// [`HttpBoundary`](crate::HttpBoundary), which installs a fresh one. A
+    /// [`ProbeBoundary`](crate::ProbeBoundary) client, rendered probes, the
+    /// rendered fallback, and a router without admission do not run admission,
+    /// so they receive no context from a rebuilt request unless the caller
+    /// passes a live one by type (which is accepted).
     ///
     /// The detection is a run-time check because the records cannot be reset
     /// individually: Axum keeps its path-parameter record and its nested
