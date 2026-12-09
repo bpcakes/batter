@@ -14,6 +14,10 @@
 //! maintenance into serving. Loading and preparation perform no acquisition,
 //! binding, migration, or task spawning.
 //!
+//! Both settings loaders report `DATABASE_URL: explicit TCP host required`
+//! for encoded brackets in a DNS name. Change `%5Blocalhost%5D` to `localhost`
+//! or use a literal bracketed IPv6 authority such as `[::1]:5432`.
+//!
 //! ```no_run
 //! use batter::settings::SettingsSource;
 //! use batter_example_reference_service::{config::ServingSettings, runtime};
@@ -219,8 +223,6 @@ impl ServingSettings {
         overrides: SettingsSource,
     ) -> Result<Self, SettingsError> {
         let names = serving_names();
-        // Unrelated environment names are ignored, except that enabled metrics
-        // export rejects ambient OpenTelemetry configuration.
         let ambient_otel = environment
             .select_environment(&[], metrics::AMBIENT_PREFIXES)
             .is_err();
@@ -270,11 +272,8 @@ impl ServingSettings {
         self.bind
     }
 
-    /// Construct all native serving inputs without connecting, binding, or spawning.
-    ///
-    /// SQLx reads ambient defaults during native option construction even though
-    /// passfile lookup is disabled. This boundary rejects any current PG* entry;
-    /// callers must not mutate the environment during preparation.
+    // SQLx reads ambient PG* env vars even with passfile disabled; reject them
+    // here, and callers must not mutate env during preparation.
     pub(crate) fn prepare(
         self,
         shutdown_budget: ShutdownBudget,
@@ -543,8 +542,6 @@ pub(crate) struct ServingParts {
 }
 
 impl PreparedServing {
-    /// Separate the serving inputs from the diagnostic resources, which the
-    /// orchestration finalizes only after the service result is retained.
     pub(crate) fn into_parts(self) -> (ServingParts, PreparedMetrics) {
         let parts = ServingParts {
             bind: self.bind,

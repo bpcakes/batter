@@ -1,5 +1,3 @@
-//! Exercise the database boundary, including lock ordering, through public APIs.
-
 use super::{Fixture, Role, pid};
 use crate::support::{Result, bounded, require};
 use batter_sqlx::managed::{
@@ -76,8 +74,6 @@ pub(super) async fn wait_for_lock(
     }
 }
 
-/// A second migration ledger pauses the verifier after its managed-ledger lock
-/// without blocking the applier's own SQLx migration phase.
 async fn verification_gate(pool: &PgPool, schema: &str) -> Result<SqlxMigrationManifest> {
     bounded(
         sqlx::query(AssertSqlSafe(format!(
@@ -112,8 +108,6 @@ async fn managed_verifier_waits_for_apply_before_snapshot() -> Result {
             "LOCK TABLE {schema}.records IN SHARE MODE"
         ))).execute(&mut *gate)).await??;
 
-        // Apply has changed its routines but cannot bind the changed trigger.
-        // Its ledger lock must prevent the verifier from taking an old snapshot.
         let apply = async { Ok::<_, batter_core::BoxError>(fixture.apply(&applying, &changed).await?) };
         let inspect = async {
             wait_for_lock(&observer, apply_pid, schema, "records", "ShareRowExclusiveLock", LockStatus::Waiting).await?;

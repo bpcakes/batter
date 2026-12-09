@@ -1,10 +1,3 @@
-//! Pure construction of exact-role policies and PostgreSQL grant plans.
-//!
-//! [`ExactRoleManifest`] is a high-level, application-owned input. Compilation
-//! validates and normalizes it into an immutable [`AuthorityPolicy`] plus a
-//! deterministic [`GrantPlan`]. Neither compilation nor rendering connects to a
-//! database or executes SQL.
-
 mod compile;
 mod fragment;
 mod render;

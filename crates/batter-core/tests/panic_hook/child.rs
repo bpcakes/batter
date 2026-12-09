@@ -1,6 +1,3 @@
-//! Child-side scenarios. Each runs in a fresh process that starts with Rust's
-//! default panic hook; only the scenario replaces it.
-
 use batter_core::{
     BoxError,
     admission::{Admission, BlockingError, Bulkhead, BulkheadCapacity},
@@ -27,15 +24,9 @@ use std::{
 };
 use tokio::runtime::Builder;
 
-/// A secret-shaped value carried by every payload passed to `leak`.
 pub(crate) const SECRET: &str = "postgres://fixture:panic-secret-6f1c@localhost/database";
-/// The secret's distinctive core, which `Debug` string escaping leaves intact.
 pub(crate) const SECRET_CORE: &str = "panic-secret-6f1c";
-/// Bounds a stalled scenario only. Each context's budget starts after launch,
-/// so the parent's equal guard normally ends a stalled child first, and the
-/// 10 s launch emergency exit is only a backstop.
 const BUDGET: Duration = Duration::from_secs(5);
-/// `EMFILE` on Linux and macOS.
 const TOO_MANY_OPEN_FILES: i32 = 24;
 
 pub(crate) fn run(scenario: &str) {
@@ -75,15 +66,12 @@ pub(crate) fn run(scenario: &str) {
     }
 }
 
-/// One parseable record per line. The leading newline separates it from
-/// libtest's unterminated `test child_fixture ...` prefix.
 pub(crate) fn mark(event: &str) {
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "\nbatter-fixture:{event}").unwrap();
     stdout.flush().unwrap();
 }
 
-/// The application root's first statement.
 fn install() {
     panic::set_hook(batter_core::redacting_panic_hook());
     mark("hook-installed");
@@ -91,27 +79,19 @@ fn install() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Payload {
-    /// A constant `panic!` message, which std keeps as a `&'static str`.
     Literal,
-    /// A formatted `panic!` message.
     Message,
-    /// `unwrap` on an error whose `Debug` holds the secret.
     UnwrapDebug,
-    /// A non-string payload from `panic_any`. The default hook prints no
-    /// non-string payload, so this kind is location and integrity evidence only.
     Opaque,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Credential(&'static str);
 
-/// A native call whose error carries the credential in its `Debug`.
 fn connect() -> Result<(), Credential> {
     Err(Credential(SECRET))
 }
 
-/// Panic with the secret at the caller's location, after recording that
-/// location so the parent can require it on standard error.
 #[track_caller]
 fn leak(payload: Payload) -> ! {
     let site = Location::caller();
@@ -122,7 +102,6 @@ fn leak(payload: Payload) -> ! {
         site.column()
     ));
     match payload {
-        // The literal must equal `SECRET`; `assert_payload` checks that.
         Payload::Literal => panic!("postgres://fixture:panic-secret-6f1c@localhost/database"),
         Payload::Message => panic!("connection failed: {SECRET}"),
         Payload::UnwrapDebug => {
@@ -133,7 +112,6 @@ fn leak(payload: Payload) -> ! {
     }
 }
 
-/// Proves that a frame was unwound: it marks only from its destructor.
 struct Unwound(&'static str);
 
 impl Drop for Unwound {
@@ -144,8 +122,6 @@ impl Drop for Unwound {
     }
 }
 
-/// The payload survived the hook unchanged, so the hook neither consumed
-/// nor replaced it, and it carried the secret the parent must not see.
 fn assert_payload(payload: &(dyn Any + Send), expected: Payload) {
     let intact = match expected {
         Payload::Literal => payload.downcast_ref::<&'static str>() == Some(&SECRET),
@@ -184,7 +160,6 @@ fn caught() {
     mark("payloads-intact");
 }
 
-/// Unwinds out of the libtest test function, which exits with status 101.
 fn uncaught() {
     let _frame = Unwound("uncaught");
     leak(Payload::Message)
@@ -218,7 +193,6 @@ fn tokio_task(flavor: Flavor) {
         let error = joined.expect_err("the task panicked");
         assert!(error.is_panic());
         assert_payload(&*error.into_panic(), Payload::Message);
-        // The runtime keeps scheduling tasks after the panic.
         assert_eq!(tokio::spawn(async { 7 }).await.unwrap(), 7);
     });
     let ran_on = ran_on.lock().unwrap().expect("the task ran");
@@ -243,16 +217,12 @@ fn std_thread() {
     mark("payloads-intact");
 }
 
-/// Another thread takes the `Stderr` lock before this one panics and releases
-/// it only after the report is recorded, so a hook that took the lock would
-/// block the panicking thread until the parent's guard killed the child.
 fn stderr_lock_held() {
     let (locked, wait_for_lock) = mpsc::channel();
     let (release, wait_for_release) = mpsc::channel::<()>();
     let holder = thread::spawn(move || {
         let guard = std::io::stderr().lock();
         locked.send(()).unwrap();
-        // Returns on release, or when a failed assertion drops the sender.
         let _ = wait_for_release.recv();
         drop(guard);
     });
@@ -269,9 +239,6 @@ fn stderr_lock_held() {
     mark("payloads-intact");
 }
 
-/// Exhaust descriptors under the parent's low limit, so duplicating standard
-/// error fails: the panic still unwinds with its payload, and the hook writes
-/// nothing rather than wait for the `Stderr` lock.
 fn descriptor_limit() {
     let mut held = Vec::new();
     loop {
@@ -294,8 +261,6 @@ fn descriptor_limit() {
     mark("payloads-intact");
 }
 
-/// An application hook with a real heap address, so identity is observable,
-/// and a count of the panics it saw.
 struct Sentinel {
     address: *const (),
     seen: Arc<AtomicUsize>,
@@ -313,8 +278,6 @@ impl Sentinel {
         Self { address, seen }
     }
 
-    /// Whether the process hook is still this sentinel. Looking requires
-    /// taking it, so it is reinstalled at once.
     fn is_installed(&self) -> bool {
         let hook = panic::take_hook();
         let same = ptr::addr_eq(ptr::from_ref(&*hook), self.address);
@@ -332,9 +295,6 @@ impl Sentinel {
     }
 }
 
-/// Batter entrypoints that own process-wide signal handlers or catch panics
-/// leave the application's hook installed, unwrapped, and route the panics
-/// they catch through it exactly once.
 fn entrypoints() {
     let sentinel = Sentinel::install();
     sentinel.require_kept("installed");
@@ -358,8 +318,6 @@ fn entrypoints() {
     controls(&sentinel);
 }
 
-/// Each oracle detects the regression it exists for: identity sees a
-/// wrapper, and the count sees a hook swapped out around a panic.
 fn controls(sentinel: &Sentinel) {
     let before = sentinel.seen();
     let saved = panic::take_hook();

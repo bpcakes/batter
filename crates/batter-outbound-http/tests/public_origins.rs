@@ -90,7 +90,6 @@ async fn public_dns_policy_survives_cloning_and_stops_before_tcp() {
             .is_err()
     );
 
-    // Control: ordinary HTTPS still permits this deliberately private origin.
     let client = Client::new(
         Origin::https(&url).unwrap(),
         ConnectTimeout::new(Duration::from_secs(1)).unwrap(),

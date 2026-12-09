@@ -1,13 +1,12 @@
-//! The single send path and its phase-owned transport classification.
-
 use crate::{
     client::Client,
+    decided::{Handed, NotAsked},
     exchange::{
         Body, BodyFailure, ConnectFailure, Exchange, NotDispatched, NotStarted, Response,
         StartRefusal, UnknownReason,
     },
     limits::ResponseLimit,
-    transport::{self, Gate},
+    transport::{self, Gate, Io},
 };
 use bytes::Bytes;
 use http::HeaderMap;
@@ -17,12 +16,13 @@ use hyper_util::rt::TokioIo;
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
-    task::Poll,
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::time::{Instant, Sleep, sleep_until};
 
 mod buffer;
+pub(crate) mod decided;
 
 use buffer::ZeroizingBuffer;
 
@@ -37,6 +37,13 @@ pub const MINIMUM_ATTEMPT: Duration = Duration::from_millis(50);
 
 const PREALLOCATE_MAX: usize = 1024 * 1024;
 
+pub(crate) type Connected<I> = (
+    http1::SendRequest<Full<Bytes>>,
+    http1::Connection<I, Full<Bytes>>,
+);
+
+type Owned<'g> = TokioIo<Box<dyn Io + 'g>>;
+
 pub(crate) async fn run<C, F>(
     client: Client,
     request: http::Request<Full<Bytes>>,
@@ -49,44 +56,63 @@ where
     C: Future<Output = ()>,
     F: Fn() -> bool + Sync,
 {
+    let gate = match open(deadline, is_cancelled) {
+        Ok(gate) => gate,
+        Err(reason) => return not_started(reason),
+    };
+    let timer = sleep_until(gate.deadline);
+    tokio::pin!(timer, cancelled);
+    let connect_deadline = Instant::now() + client.connect_timeout;
+    let established = establish(
+        &client,
+        &gate,
+        connect_deadline,
+        timer.as_mut(),
+        cancelled.as_mut(),
+    );
+    match established.await {
+        Ok(connected) => send_on(connected, request, &gate, limit, timer, cancelled).await,
+        Err(failure) => failure.into_exchange(),
+    }
+}
+
+fn open<F: Fn() -> bool>(deadline: Instant, is_cancelled: F) -> Result<Gate<F>, StartRefusal> {
     let Some(exchange_deadline) = deadline.checked_sub(RESERVE) else {
-        return not_started(StartRefusal::DeadlineTooClose);
+        return Err(StartRefusal::DeadlineTooClose);
     };
     let gate = Gate {
         deadline: exchange_deadline,
         is_cancelled,
     };
     if let Some(reason) = gate.stopped() {
-        return not_started(reason);
+        return Err(reason);
     }
     if exchange_deadline.saturating_duration_since(Instant::now()) < MINIMUM_ATTEMPT {
-        return not_started(StartRefusal::DeadlineTooClose);
+        return Err(StartRefusal::DeadlineTooClose);
     }
-    let timer = sleep_until(exchange_deadline);
-    let connect_deadline = Instant::now() + client.connect_timeout;
-    tokio::pin!(timer, cancelled);
+    Ok(gate)
+}
+
+async fn establish<'g, C, F>(
+    client: &Client,
+    gate: &'g Gate<F>,
+    connect_deadline: Instant,
+    timer: Pin<&mut Sleep>,
+    cancelled: Pin<&mut C>,
+) -> Result<Connected<Owned<'g>>, SetupFailure>
+where
+    C: Future<Output = ()>,
+    F: Fn() -> bool + Sync,
+{
     let connect = async {
-        let io = transport::connect(&client, &gate, connect_deadline).await?;
+        let io = transport::connect(client, gate, connect_deadline).await?;
         http1::handshake(TokioIo::new(io))
             .await
             .map_err(std::io::Error::other)
     };
-    let connected = await_setup(
-        connect,
-        &gate,
-        connect_deadline,
-        timer.as_mut(),
-        cancelled.as_mut(),
-    )
-    .await;
-    let connected = match connected {
-        Ok(connected) => connected,
-        Err(failure) => return failure.into_exchange(),
-    };
-    send_on(connected, request, &gate, limit, timer, cancelled).await
+    await_setup(connect, gate, connect_deadline, timer, cancelled).await
 }
 
-/// Setup cannot produce a response or post-handoff uncertainty.
 enum SetupFailure {
     Stopped(StartRefusal),
     Connection(ConnectFailure),
@@ -99,9 +125,15 @@ impl SetupFailure {
             Self::Connection(failure) => not_dispatched(failure),
         }
     }
+
+    fn into_not_asked(self) -> NotAsked {
+        match self {
+            Self::Stopped(reason) => NotAsked::NotStarted(NotStarted::new(reason)),
+            Self::Connection(failure) => NotAsked::NotDispatched(NotDispatched::new(failure)),
+        }
+    }
 }
 
-/// Wait for the owned setup, retaining direct clock checks after its last poll.
 async fn await_setup<T, S, C, F>(
     connect: S,
     gate: &Gate<F>,
@@ -146,17 +178,13 @@ where
     }
 }
 
-/// Consume the sole sender and drive its sole connection until classification.
 pub(crate) async fn send_on<C, F, I>(
-    (mut sender, connection): (
-        http1::SendRequest<Full<Bytes>>,
-        http1::Connection<I, Full<Bytes>>,
-    ),
+    (mut sender, connection): Connected<I>,
     request: http::Request<Full<Bytes>>,
     gate: &Gate<F>,
     limit: ResponseLimit,
-    mut timer: Pin<&mut Sleep>,
-    mut cancelled: Pin<&mut C>,
+    timer: Pin<&mut Sleep>,
+    cancelled: Pin<&mut C>,
 ) -> Exchange
 where
     C: Future<Output = ()>,
@@ -169,23 +197,38 @@ where
         return not_started(reason);
     }
     let pending = sender.send_request(request);
-    tokio::pin!(connection);
-    let mut driver = Some(connection);
-    // A ready reply wins after handoff. Driving the connection may read it,
-    // but every transport write/flush checks the gate, including inside TLS.
+    let mut driver = Driver::Running(connection);
+    match conclude(pending, &mut driver, limit, timer, cancelled).await {
+        Handed::Unknown(reason) => Exchange::Unknown(reason),
+        Handed::Responded(response) => Exchange::Responded(response),
+    }
+}
+
+async fn conclude<P, C, D>(
+    pending: P,
+    driver: &mut Driver<D>,
+    limit: ResponseLimit,
+    mut timer: Pin<&mut Sleep>,
+    mut cancelled: Pin<&mut C>,
+) -> Handed
+where
+    P: Future<Output = hyper::Result<http::Response<Incoming>>>,
+    C: Future<Output = ()>,
+    D: Future + Unpin,
+{
     let response = tokio::select! {
         biased;
-        result = drive(pending, &mut driver) => match result {
+        result = drive(pending, driver) => match result {
             Ok(response) => response,
-            Err(_) => return Exchange::Unknown(UnknownReason::Transport),
+            Err(_) => return Handed::Unknown(UnknownReason::Transport),
         },
-        () = &mut cancelled => return Exchange::Unknown(UnknownReason::Cancelled),
-        () = &mut timer => return Exchange::Unknown(UnknownReason::Deadline),
+        () = &mut cancelled => return Handed::Unknown(UnknownReason::Cancelled),
+        () = &mut timer => return Handed::Unknown(UnknownReason::Deadline),
     };
     let status = response.status();
     let headers = sensitive(response.headers());
-    let body = read_body(response.into_body(), limit, timer, cancelled, &mut driver).await;
-    Exchange::Responded(Response {
+    let body = read_body(response.into_body(), limit, timer, cancelled, driver).await;
+    Handed::Responded(Response {
         status,
         headers,
         body,
@@ -200,20 +243,30 @@ fn not_dispatched(failure: ConnectFailure) -> Exchange {
     Exchange::NotDispatched(NotDispatched::new(failure))
 }
 
-/// Drive both halves in this task. Re-poll the receiver after the connection
-/// so a response it just published is observed before interruption. A completed
-/// connection is never polled again; buffered response/body data remains usable.
-async fn drive<F: Future, D: Future>(future: F, driver: &mut Option<Pin<&mut D>>) -> F::Output {
+enum Driver<D> {
+    Running(D),
+    Finished,
+}
+
+impl<D: Future + Unpin> Driver<D> {
+    fn poll(&mut self, cx: &mut Context<'_>) {
+        if let Self::Running(connection) = self
+            && Pin::new(connection).poll(cx).is_ready()
+        {
+            *self = Self::Finished;
+        }
+    }
+}
+
+// Drive both halves in this task. Re-poll the receiver after the connection
+// so a response it just published is observed before interruption.
+async fn drive<F: Future, D: Future + Unpin>(future: F, driver: &mut Driver<D>) -> F::Output {
     tokio::pin!(future);
     poll_fn(|cx| {
         if let Poll::Ready(value) = future.as_mut().poll(cx) {
             return Poll::Ready(value);
         }
-        if let Some(connection) = driver.as_mut()
-            && connection.as_mut().poll(cx).is_ready()
-        {
-            *driver = None;
-        }
+        driver.poll(cx);
         future.as_mut().poll(cx)
     })
     .await
@@ -227,12 +280,12 @@ fn sensitive(headers: &HeaderMap) -> HeaderMap {
     copy
 }
 
-async fn read_body<C: Future<Output = ()>, D: Future>(
+async fn read_body<C: Future<Output = ()>, D: Future + Unpin>(
     mut body: Incoming,
     limit: ResponseLimit,
     mut timer: Pin<&mut Sleep>,
     mut cancelled: Pin<&mut C>,
-    driver: &mut Option<Pin<&mut D>>,
+    driver: &mut Driver<D>,
 ) -> Body {
     use hyper::body::Body as _;
     let limit = limit.bytes();
@@ -241,8 +294,6 @@ async fn read_body<C: Future<Output = ()>, D: Future>(
         return Body::TooLarge;
     }
     let capacity = declared.map_or(0, |length| (length as usize).min(PREALLOCATE_MAX));
-    // Every path out of this loop, and dropping this future, releases `buffer`
-    // through its wiping destructor unless `into_bytes` has given it to the body.
     let mut buffer = ZeroizingBuffer::with_capacity(capacity);
     loop {
         tokio::select! {

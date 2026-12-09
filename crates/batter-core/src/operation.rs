@@ -158,7 +158,6 @@ impl OperationContext {
         Self::under(self.deadline.min(requested), &self.cancellation)
     }
 
-    /// Create an independent context. A past deadline is valid and expired.
     pub(crate) fn at(deadline: Instant) -> Self {
         Self {
             deadline,
@@ -166,8 +165,6 @@ impl OperationContext {
         }
     }
 
-    /// Inherit cancellation without giving this context authority over parent.
-    /// This is useful for request contexts tied to process forced cancellation.
     pub(crate) fn under(deadline: Instant, parent: &CancellationToken) -> Self {
         Self {
             deadline,
@@ -280,8 +277,6 @@ impl OperationContext {
         self.phases_before(Duration::ZERO)
     }
 
-    // The one work/finalization arithmetic: work ends `reserve` before this
-    // deadline and must still be in the future; finalization keeps the deadline.
     fn phases_before(&self, reserve: Duration) -> Result<OperationPhases, ConfigurationError> {
         let work_deadline = self
             .deadline
@@ -304,7 +299,6 @@ impl OperationContext {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    /// Request cancellation for this context, its clones, and its children.
     pub(crate) fn cancel(&self) {
         self.cancellation.cancel();
     }
@@ -355,8 +349,6 @@ impl OperationContext {
         .await
     }
 
-    /// Run a foundation-owned wait whose caller records its own decision.
-    /// Captures the dispatcher when called; await it immediately.
     pub(crate) fn run_internal<T, E, F, Fut>(
         &self,
         operation: &'static str,
@@ -437,9 +429,6 @@ impl OperationContext {
         .await
     }
 
-    /// Run one traced retry attempt with an outcome mapper owned by the retry
-    /// boundary, which also records the attempt metric. Captures the
-    /// dispatcher when called; await it immediately.
     pub(crate) fn run_retry_attempt<T, E, F, Fut>(
         &self,
         operation: &'static str,
@@ -459,9 +448,6 @@ impl OperationContext {
         )
     }
 
-    /// Project the shared boundary into the legacy error shape. Capture the
-    /// dispatcher when called and retain it through destruction. Public async
-    /// methods reach this on first poll; internal callers must await immediately.
     fn observed<T, E, U, R, F, Fut, Resolve>(
         &self,
         operation: &'static str,

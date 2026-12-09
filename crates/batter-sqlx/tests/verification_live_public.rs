@@ -13,8 +13,6 @@ pub(crate) async fn check_public_relation_columns(
     login_a: &PgPool,
     policy: &VerificationPolicy,
 ) -> Result {
-    // `table_b` is selected only by a relation-level PUBLIC allowance. A
-    // column ACL on that selected relation must still be inspected.
     exec(
         &mut fixture.admin,
         format!(
@@ -57,9 +55,6 @@ pub(crate) async fn check_row_type_grants(
     login_a: &PgPool,
     broad: &VerificationPolicy,
 ) -> Result {
-    // Composite row types have default PUBLIC USAGE. The relation policy's
-    // explicit allowance accepts that default, while removing the allowance
-    // must expose the exact PUBLIC ACL.
     let mut row_type_denied = broad.clone();
     for relation in &mut row_type_denied.authority.relations {
         if relation.relation.schema() == names.schema_a && relation.relation.name() == names.table_a
@@ -135,8 +130,6 @@ pub(crate) async fn check_public_routine(
     login_a: &PgPool,
     broad: &VerificationPolicy,
 ) -> Result {
-    // A PUBLIC-only executable SECURITY DEFINER routine must be visible even
-    // when no reachable login role has EXECUTE.
     exec(
         &mut fixture.admin,
         format!(

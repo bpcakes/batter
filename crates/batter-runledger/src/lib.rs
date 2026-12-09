@@ -55,6 +55,7 @@
 
 #![forbid(unsafe_code)]
 
+mod diagnostic;
 mod phased_handler;
 mod phases;
 #[cfg(feature = "test-support")]

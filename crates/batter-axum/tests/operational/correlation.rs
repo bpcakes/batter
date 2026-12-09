@@ -102,7 +102,6 @@ fn concurrent_requests_replace_forged_identity_and_agree_with_body_and_nested_op
                     Ok::<_, std::convert::Infallible>(())
                 }).await.unwrap();
                 let mut response = render_infrastructure_failure(HttpFailure::Internal, Some(&id));
-                // A response rewriter must not be able to replace the outer ID.
                 response.headers_mut().insert("x-request-id", HeaderValue::from_static("secret-response"));
                 response
             }
@@ -259,7 +258,6 @@ fn replayed_adapter_extension_is_replaced_and_custom_renderer_remains_in_control
 
 #[tokio::test]
 async fn dropped_request_retains_event_local_id_with_info_disabled_under_another_dispatch() {
-    // Keep all registries strongly owned across repeated cases, not just the active poll.
     let captures: Vec<_> = (0..8)
         .map(|_| Capture::with_max_level(tracing::Level::WARN))
         .collect();
@@ -572,7 +570,6 @@ fn never_polled_operational_entry_does_no_application_work_or_observation() {
                 }),
             )
             .layer(middleware::from_fn(|request, next| async {
-                // Construct the public entry itself, then destroy it without polling.
                 drop(operational_http(request, next));
                 StatusCode::NO_CONTENT
             }));

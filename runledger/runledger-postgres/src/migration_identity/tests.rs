@@ -31,8 +31,6 @@ fn hex(bytes: [u8; 32]) -> String {
 
 #[test]
 fn encoding_matches_independently_computed_sha256_vectors() {
-    // Computed with Python hashlib/struct from the documented wire format,
-    // including a negative i64, UTF-8, NUL, binary checksum, and down migration.
     let entries = vector_entries();
     let fingerprint = fingerprint_bundle(&entries.iter().collect::<Vec<_>>());
     assert_eq!(
@@ -123,9 +121,6 @@ fn compiled_manifest_has_the_independently_pinned_up_and_down_history() {
         })
         .collect();
     assert_eq!(actual, expected);
-    // Independently calculated from root migration files with Python SHA-384
-    // checksums and the documented v1 SHA-256 encoding. Updating the migration
-    // history requires reviewing this content snapshot as well as the versions.
     assert_eq!(
         hex(migration_bundle().bundle_fingerprint()),
         "a4fc356878542c81b29151d3636a7d267141a0b2573c0204257f0813733aac6f"

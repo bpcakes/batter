@@ -18,7 +18,6 @@ enum Denial {
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     tracing_subscriber::fmt().with_target(false).try_init()?;
     let mut supervisor =
@@ -33,8 +32,6 @@ async fn main() -> Result<(), BoxError> {
     })?;
     let handle = supervisor.handle();
     let running = supervisor.start();
-    // Keep body errors inside this block so they cannot return from main and
-    // destroy the runtime before the separately owned cleanup has been awaited.
     let submitted = async {
         handle
             .status()
@@ -42,8 +39,6 @@ async fn main() -> Result<(), BoxError> {
             .await
             .map_err(|_| std::io::Error::other("startup failed"))?;
 
-        // The process task owns bounded execution. A lost HTTP receipt cannot
-        // release capacity while the provider call is running.
         let bulkhead = Bulkhead::new(BulkheadCapacity::new(1)?);
         let request =
             batter::operation::OperationOwner::new(Duration::from_secs(1))?.into_context();
@@ -58,10 +53,8 @@ async fn main() -> Result<(), BoxError> {
             let _ = finished.send(result);
             Ok::<_, Fatal<Infallible>>(())
         })?;
-        drop(receipt); // A disconnected caller is not the operation's owner.
+        drop(receipt);
 
-        // Normal business rejections are values. Only `Err(Fatal(_))` is a
-        // process-task failure, and a plain `?` cannot produce it.
         let denied = process.try_spawn("quota.check", |_scope| async {
             Ok::<_, Fatal<Infallible>>(Err::<(), _>(Denial::Quota))
         })?;
@@ -73,8 +66,6 @@ async fn main() -> Result<(), BoxError> {
     }
     .await;
 
-    // A separate observer retains the result even after the
-    // final driver owner disappears. Last-owner drop requests graceful shutdown.
     let observer = running.observer();
     drop(running);
     let shutdown = observer.wait_checked().await;

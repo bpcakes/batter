@@ -115,7 +115,6 @@ fn response(status: StatusCode) -> Response {
         .unwrap()
 }
 
-/// Maps every rejection category without a wildcard arm.
 fn map_rejection(rejection: &RateLimitRejection<&'static str, StubError>) -> Response {
     match rejection {
         RateLimitRejection::Key(_) => response(StatusCode::BAD_REQUEST),
@@ -437,7 +436,6 @@ async fn stacked_layers_record_every_admission_in_evaluation_order() {
         }
     });
 
-    // The client gate wraps the identity gate, so it is evaluated first.
     let result = client_layer
         .layer(identity_layer.layer(inner))
         .oneshot(Request::new(Body::empty()))

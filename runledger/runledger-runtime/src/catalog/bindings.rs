@@ -4,7 +4,6 @@ use runledger_core::jobs::{JobHandler, JobSpec, JobSpecs};
 
 use super::{CatalogError, JobCatalog, JobCatalogDefinitionOverrides};
 
-/// Worker startup failure when bindings do not match the shared specifications.
 #[derive(Debug)]
 pub enum JobBindingError {
     Catalog(CatalogError),
@@ -34,7 +33,6 @@ impl std::error::Error for JobBindingError {
 }
 
 impl JobCatalog {
-    /// Adds a legacy or typed-adapted handler using shared operational metadata.
     pub fn try_handler_for_spec<H: JobHandler + 'static>(
         self,
         spec: &JobSpec,

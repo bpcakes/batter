@@ -1,6 +1,5 @@
 use super::*;
 
-/// Offline checks for capture setup and already-completed process ownership.
 pub fn process_contracts() {
     let (stdout_reader, stdout_writer) = io::pipe().unwrap();
     let (stderr_reader, stderr_writer) = io::pipe().unwrap();
@@ -37,8 +36,6 @@ pub fn process_contracts() {
     run.stdout.validate(&["completed-child"], &[]).unwrap();
     run.stderr.validate(&[], &[]).unwrap();
 
-    // The old executable oracle accepted this exact status/diagnostic pair.
-    // Without a process-local signal witness it must now be rejected.
     let mut command = Command::new("/bin/sh");
     command.args([
         "-c",

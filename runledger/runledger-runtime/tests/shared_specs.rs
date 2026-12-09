@@ -97,7 +97,6 @@ async fn decodes_old_json_rows_without_changing_context_or_running_invalid_paylo
     }
     .into_job_handler();
     let id = Uuid::now_v7();
-    // Unknown legacy fields are accepted unless the application opts out via serde.
     handler
         .execute(context(id), json!({"request_id":id, "legacy":true}))
         .await

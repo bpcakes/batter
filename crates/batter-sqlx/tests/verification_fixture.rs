@@ -90,9 +90,10 @@ pub(crate) struct AuthorityFixture {
 
 impl AuthorityFixture {
     pub(crate) async fn create() -> Result<Self> {
-        let url = std::env::var("BATTER_SQLX_ADMIN_URL").map_err(|_| {
-            std::io::Error::other("live verification requires BATTER_SQLX_ADMIN_URL")
-        })?;
+        let url = support::live_url(
+            "BATTER_SQLX_ADMIN_URL",
+            "live verification requires BATTER_SQLX_ADMIN_URL",
+        )?;
         let mut admin = bounded(PgConnection::connect(&url)).await??;
         let superuser: bool = bounded(
             sqlx::query_scalar(
@@ -174,9 +175,6 @@ impl AuthorityFixture {
     where
         F: for<'a> FnOnce(&'a mut Self) -> Pin<Box<dyn Future<Output = Result> + 'a>>,
     {
-        // Catch the body panic before its stack unwinds past the fixture owner.
-        // This keeps cleanup and its failure cause available without exposing a
-        // panic payload that could contain a native query or credential.
         let body = match std::panic::AssertUnwindSafe(body(&mut self))
             .catch_unwind()
             .await
@@ -279,9 +277,6 @@ async fn exec_secret<'e>(
     sql: String,
     secret: &str,
 ) -> Result {
-    // Every caller builds this SQL exclusively from `quote`d fixture
-    // identifiers and fixed privilege keywords; no external value reaches
-    // the statement text.
     let statement = sql.clone();
     let result = bounded(sqlx::query(sqlx::AssertSqlSafe(sql)).execute(connection)).await?;
     result.map_err(|error| {

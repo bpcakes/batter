@@ -1,27 +1,12 @@
-//! Cadence between lease-reaper passes.
-
 use runledger_postgres::jobs::ReapExpiredLeasesDetailedResult;
 
-/// What the reaper loop does after one pass.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReaperNextPass {
-    /// Shutdown was observed while notifying a committed batch's side effects.
     Shutdown,
-    /// Yield, check shutdown, then reap the next batch.
     Immediately,
-    /// Wait for shutdown or the configured reaper interval.
     AfterInterval,
 }
 
-/// Chooses the cadence after a committed batch whose side effects were notified.
-///
-/// Only a whole batch that reaped at least one lease continues at once: every
-/// reaped row left the expired-lease set, so each immediate pass makes durable
-/// progress. A batch of only deferred rows waits, because a short
-/// `reaper_retry_delay_ms` can make those rows expire again before the next
-/// pass. A saturated reaped-lease observer owner also waits, so back-to-back
-/// batches do not drop best-effort callbacks that the interval gives time to
-/// finish.
 pub(super) fn after_committed_batch(
     result: &ReapExpiredLeasesDetailedResult,
     limit: i64,

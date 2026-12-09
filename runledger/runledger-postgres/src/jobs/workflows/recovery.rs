@@ -96,8 +96,6 @@ enum ValidatedRecoveryStepKind<'a> {
     External,
 }
 
-// Keeps snapshot dependency storage borrowed while proving every release mode
-// is closed before enqueue construction.
 #[derive(Clone, Copy, Debug)]
 struct ValidatedRecoveryDependencies<'a>(&'a [StoredCanonicalWorkflowDependency]);
 
@@ -315,8 +313,6 @@ async fn recover_workflow_run_read_committed_tx(
     request: &WorkflowRecoveryRequest<'_>,
 ) -> Result<WorkflowRecoveryOutcome> {
     let tx = tx.as_tx();
-    // The source lock serializes equal request keys and freezes append/cancel
-    // mutations while the canonical snapshots are reconstructed.
     let source = lock_recovery_source_tx(tx, request).await?;
 
     if let Some(existing) =

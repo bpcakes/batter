@@ -1,9 +1,4 @@
 //! Offline contracts for PostgreSQL limiters with registered expiry cleanup.
-//!
-//! No database is contacted. A closed pool fails acquisition at once, and a
-//! local listener that accepts connections but never answers holds an
-//! acquisition until a native timeout. Live cleanup under restricted grants is
-//! in the facade's `grants_live` suite.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -45,7 +40,6 @@ use std::{
 };
 use tokio::{net::TcpListener, time::Instant};
 
-/// A schema for limiters whose pools never reach a database.
 fn unconnected_schema() -> PostgresSchema {
     PostgresSchema::new("public").expect("public is a valid schema name")
 }
@@ -72,22 +66,19 @@ fn maintenance(interval: Duration, startup: PeriodicStartup) -> ExpiryMaintenanc
 fn local_options(port: u16) -> PgConnectOptions {
     PgConnectOptions::new_without_pgpass()
         .host("127.0.0.1")
+        .hostaddr(std::net::Ipv4Addr::LOCALHOST)
         .port(port)
         .username("maintenance")
         .database("maintenance")
         .ssl_mode(PgSslMode::Disable)
 }
 
-/// A pool whose every acquisition fails at once with `PoolClosed`.
 async fn closed_pool() -> PgPool {
     let pool = PgPoolOptions::new().connect_lazy_with(local_options(1));
     pool.close().await;
     pool
 }
 
-/// A pool whose acquisitions hang: the listener accepts and never answers.
-/// SQLx's own acquisition timeout is far longer than any native budget used
-/// here, so only native and periodic deadlines can end an acquisition.
 async fn silent_pool() -> (PgPool, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -156,7 +147,6 @@ async fn failed_cleanups_are_retained_and_recur_without_draining() {
 
     for reader in [fixed.maintenance(), gcra.maintenance()] {
         let snapshot = reader.snapshot();
-        // Runs at 0 s, 1 s and 2 s each fail; none drains the process.
         assert_eq!(snapshot.invocations, 3, "{snapshot:?}");
         assert_eq!(snapshot.recoverable_failures, 3, "{snapshot:?}");
         assert_eq!(snapshot.deadline_exceeded, 0, "{snapshot:?}");
@@ -239,9 +229,6 @@ async fn native_timeouts_classify_a_hung_acquisition_before_the_run_deadline() {
     })
     .await;
 
-    // The derived run budget outlasts both native bounds, so the native
-    // acquisition timeout reports the run before the periodic deadline can
-    // destroy it and discard the classification.
     let snapshot = reader.snapshot();
     assert_eq!(snapshot.deadline_exceeded, 0, "{snapshot:?}");
     assert_eq!(snapshot.recoverable_failures, 1, "{snapshot:?}");
@@ -251,7 +238,6 @@ async fn native_timeouts_classify_a_hung_acquisition_before_the_run_deadline() {
             phase: CleanupPhase::AcquiringConnection,
         }),
     ));
-    // Retained maintenance failures do not make the process report unsuccessful.
     assert!(running.shutdown().await.unwrap().is_success());
 }
 
@@ -268,8 +254,6 @@ async fn drain_destroys_an_active_cleanup_before_finalizers_run() {
         maintenance(Duration::from_secs(60), PeriodicStartup::immediate()),
     )
     .unwrap();
-    // Finalizers run in reverse registration order, so this probe runs before
-    // the pool finalizer registered below it would in an application.
     let seen = Arc::new(Mutex::new(None));
     let probe = (limiter.maintenance().clone(), pool.clone(), seen.clone());
     supervisor
@@ -325,7 +309,6 @@ async fn registration_is_inert_and_validates_its_name() {
         register_in(&mut supervisor, "quota.maintenance", limiter(), schedule),
         Err(RegistrationError::Duplicate("quota.maintenance")),
     ));
-    // An unstarted supervisor never runs registered cleanup.
     drop(supervisor);
     tokio::task::yield_now().await;
     assert_eq!(observations.0.load(Ordering::SeqCst), 0);

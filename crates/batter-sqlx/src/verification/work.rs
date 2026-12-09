@@ -1,9 +1,3 @@
-//! Private collection boundaries for logical-work regression oracles.
-//!
-//! Native hashing is deliberately uncounted. Callers get indexed operations;
-//! test-only traversal records each entry so scan mutations cannot look like
-//! a single lookup. There is no raw-map or slice escape from these wrappers.
-
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -25,7 +19,6 @@ impl<K: Eq + Hash, V, W: Work> WorkMap<K, V, W> {
         }
     }
 
-    // Source traversal already records index construction at the caller.
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.entries.insert(key, value)
     }

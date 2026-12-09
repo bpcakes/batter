@@ -23,7 +23,6 @@ async fn main() -> ExitCode {
     }
 }
 
-// Keep the server predicates from the upstream runner in the native client path.
 const PRIMARY_QUERY: &str = "SELECT current_setting('server_version_num')::int / 10000 = 18 \
     AND rolsuper AND current_setting('autovacuum')::boolean \
     AND current_setting('track_counts')::boolean \
@@ -37,7 +36,6 @@ const SECONDARY_QUERY: &str = "SELECT current_setting('server_version_num')::int
     system_identifier FROM pg_control_system()";
 
 async fn check() -> Result<(), SettingsError> {
-    // Validate both endpoints before opening either connection.
     let (_, primary) = live_endpoint::from_process()?;
     let (_, secondary) = live_endpoint::from_named_process("POSTGRES_TEST_OBSERVER_URL")?;
     let primary = inspect(primary, "primary preflight", PRIMARY_QUERY).await?;
@@ -56,7 +54,6 @@ async fn inspect(
         .connect_with(options)
         .await
         .map_err(|error| SettingsError::new(field, "native connection failed").with_cause(error))?;
-    // pg_control_system returns a signed bigint, including negative identities.
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         sqlx::query_as::<_, (bool, i64)>(query).fetch_one(&pool),

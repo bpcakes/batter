@@ -1,9 +1,3 @@
-//! Run adapter tests in a child when the invoking shell has OTEL settings.
-//!
-//! The public preparation path correctly rejects those settings. A child lets
-//! the tests exercise that real path without changing the environment of other
-//! tests running in the same process.
-
 use std::{ffi::OsString, process::Command};
 
 fn ambient_names() -> Vec<OsString> {
@@ -16,7 +10,6 @@ fn ambient_names() -> Vec<OsString> {
         .collect()
 }
 
-/// Select one exact test in a child with every inherited OTEL setting removed.
 pub fn clean_child(test: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().expect("test executable path"));
     command.args(["--exact", test, "--nocapture"]);
@@ -26,7 +19,6 @@ pub fn clean_child(test: &str) -> Command {
     command
 }
 
-/// Return true in the ambient parent after its clean child ran the full test.
 pub fn rerun_if_ambient() -> bool {
     if ambient_names().is_empty() {
         return false;

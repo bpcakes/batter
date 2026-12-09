@@ -1,7 +1,3 @@
-//! The one storage-independent attempt lease transition, for backend authors.
-//! [`AttemptState`] documents the contract; the sibling `evaluation` module
-//! holds what its transitions return.
-
 use std::{num::NonZeroU32, time::Duration};
 
 use super::{
@@ -226,14 +222,10 @@ impl FailedAttempts {
     pub const fn retry_at(&self) -> Duration {
         self.retry_at
     }
-    /// The end of the quiet period: the instant these failures clear.
     fn clears_at(&self, policy: &AttemptPolicy) -> Duration {
         self.last_failure
             .saturating_add(policy.quiet_period().duration())
     }
-    /// The wait at `now` until another attempt may be admitted: until the
-    /// stored retry time or until the failures clear, whichever comes first.
-    /// A backoff denial and a failed completion both report it from here.
     fn retry_after(&self, policy: &AttemptPolicy, now: Duration) -> Delay {
         let admits_at = self.retry_at.min(self.clears_at(policy));
         Delay::new(admits_at.saturating_sub(now))
@@ -280,8 +272,6 @@ impl<T> AttemptState<T> {
                 });
             }
             Self::Failed(failed) if now < failed.retry_at => {
-                // A restored retry time may lie past the end of the quiet
-                // period, and admission resumes at whichever comes first.
                 return AdmitEvaluation::Denied(DeniedAdmission {
                     retry_after: failed.retry_after(policy, now),
                     held: HeldAttempt::Failed(failed),
@@ -336,8 +326,6 @@ impl<T> AttemptState<T> {
                     completion: AttemptCompletion {
                         outcome,
                         consecutive_failures: failed.failures.get(),
-                        // The policy delay, unless the stored deadline
-                        // saturated at the end of representable time.
                         retry_after: failed.retry_after(policy, now),
                     },
                 })
@@ -346,8 +334,6 @@ impl<T> AttemptState<T> {
     }
 }
 
-/// Counts one more failure at `at`. Every failure, whether completed or
-/// expired, takes its count and its delay from here.
 fn fail(policy: &AttemptPolicy, prior: u32, at: Duration) -> FailedAttempts {
     let failures = NonZeroU32::MIN.saturating_add(prior);
     FailedAttempts {

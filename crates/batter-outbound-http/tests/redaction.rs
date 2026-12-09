@@ -1,8 +1,4 @@
 //! Request, response and refused-input values never reach Debug or Display.
-//!
-//! Each place a value can enter carries its own marker. The peer's raw
-//! request shows that the markers were really sent, so their absence from
-//! formatted output is redaction, not loss.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -11,7 +7,7 @@
 mod peer;
 
 use batter_outbound_http::{
-    Client, Exchange, Origin, PrepareError, RequestDraft,
+    Client, DecidedExchange, Exchange, Handed, Origin, PrepareError, RequestDraft, Verdict,
     http::{HeaderName, HeaderValue, Method, header},
 };
 use peer::{Peer, RefusingPort, Step, after, connect_timeout, limit, millis, write};
@@ -24,7 +20,9 @@ const QUERY: &str = "query-marker-83";
 const HEADER: &str = "header-marker-94";
 const BODY: &str = "body-marker-a5";
 const RESPONSE: &str = "response-marker-b6";
-const MARKERS: [&str; 6] = [HOST, SEGMENT, QUERY, HEADER, BODY, RESPONSE];
+const GRANT: &str = "grant-marker-c7";
+const REFUSAL: &str = "refusal-marker-d8";
+const MARKERS: [&str; 8] = [HOST, SEGMENT, QUERY, HEADER, BODY, RESPONSE, GRANT, REFUSAL];
 
 fn assert_hidden(rendered: &str) {
     for marker in MARKERS {
@@ -42,7 +40,6 @@ fn assert_error_hidden(error: &impl std::error::Error) {
     assert_debug_hidden(error);
 }
 
-/// A request carrying a marker in every value it can hold.
 fn marked(client: &Client) -> RequestDraft {
     client
         .request(Method::POST, ["v1", SEGMENT])
@@ -51,7 +48,6 @@ fn marked(client: &Client) -> RequestDraft {
         .body(HeaderValue::from_static("text/plain"), BODY)
 }
 
-/// Fails with a marker in the serializer's own message.
 struct Unserializable;
 
 impl Serialize for Unserializable {
@@ -171,7 +167,42 @@ async fn outcomes_without_a_head_show_no_request_values() {
     assert_request_carried_markers(&closing).await;
 }
 
-/// The control: every request marker was on the wire.
+#[tokio::test]
+async fn decided_outcomes_show_no_application_request_or_received_values() {
+    let length = RESPONSE.len();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nx-echo: {RESPONSE}\r\ncontent-length: {length}\r\n\r\n{RESPONSE}"
+    );
+    let peer = Peer::start([Step::Read, write(reply)]).await;
+    let handed = marked(&peer.client())
+        .prepare()
+        .unwrap()
+        .send_decided(after(Duration::from_secs(2)), limit(64), async |_| {
+            Verdict::<_, &str>::Allow(GRANT)
+        })
+        .await;
+    assert_eq!(handed.label(), "handed.responded");
+    assert_debug_hidden(&handed);
+    let DecidedExchange::Handed(grant, Handed::Responded(response)) = &handed else {
+        panic!("{handed:?}");
+    };
+    assert_eq!(*grant, GRANT);
+    assert_eq!(response.body().complete().unwrap(), RESPONSE);
+    assert_request_carried_markers(&peer).await;
+
+    let silent = Peer::start([Step::Read, Step::Hold]).await;
+    let refused = marked(&silent.client())
+        .prepare()
+        .unwrap()
+        .send_decided(after(Duration::from_secs(2)), limit(64), async |_| {
+            Verdict::<&str, _>::Refuse(REFUSAL)
+        })
+        .await;
+    assert!(matches!(refused, DecidedExchange::Refused(REFUSAL, _)));
+    assert_debug_hidden(&refused);
+    assert_debug_hidden(&Verdict::<&str, &str>::Allow(GRANT));
+}
+
 async fn assert_request_carried_markers(peer: &Peer) {
     let request = peer.single_request().await;
     for marker in [SEGMENT, QUERY, HEADER, BODY] {
@@ -211,7 +242,6 @@ async fn responded_outcomes_show_no_received_values() {
         assert_debug_hidden(response);
         assert_debug_hidden(response.body());
         assert_debug_hidden(response.headers());
-        // The control: the values were received and stay readable.
         assert_eq!(
             response.headers()[HeaderName::from_static("x-echo")],
             RESPONSE

@@ -1,6 +1,3 @@
-//! Admitted blocking work keeps its permit until the closure returns or
-//! unwinds, however its caller stops waiting.
-
 use crate::blocking_support::{Gate, Unrun, bulkhead, fresh, gated, owner, parked};
 use crate::bulkhead_testing::BulkheadTestExt;
 use batter_core::{
@@ -15,7 +12,6 @@ use std::{
     time::Duration,
 };
 
-/// The gated closure still holds the only permit and has not returned.
 async fn assert_still_held(bulkhead: &Bulkhead, gate: &Gate) {
     let probe = Unrun::default();
     assert!(matches!(
@@ -32,12 +28,10 @@ async fn assert_still_held(bulkhead: &Bulkhead, gate: &Gate) {
     assert!(!gate.returned());
 }
 
-/// Wait admission succeeds once the abandoned closure frees its permit.
 async fn wait_for_capacity(bulkhead: &Bulkhead) {
     assert!(bulkhead.hold(&fresh(), Admission::Wait).await.is_ok());
 }
 
-/// The closure is a `T: 'static` value, so it moves into the caller task.
 fn spawn_caller(
     bulkhead: &Bulkhead,
     context: batter_core::operation::OperationContext,
@@ -80,7 +74,6 @@ async fn dropped_caller_keeps_capacity_until_the_closure_returns() {
     assert_still_held(&bulkhead, &gate).await;
     gate.release();
     wait_for_capacity(&bulkhead).await;
-    // The closure finished after its caller was gone.
     assert!(gate.returned());
 }
 
@@ -112,14 +105,12 @@ fn queued_admitted_work_holds_capacity_and_runs_after_its_caller_is_gone() {
         .unwrap();
     runtime.block_on(async {
         let bulkhead = bulkhead(1);
-        // The occupant holds the only blocking thread and no permit.
         let (mut occupant, occupy) = parked(0_u8);
         let occupying = tokio::task::spawn_blocking(occupy);
         occupant.started().await;
         let owner = owner(10);
         let (mut gate, work) = parked(7_u8);
         let caller = spawn_caller(&bulkhead, owner.context().clone(), work);
-        // One yield lets the caller admit and queue its closure.
         tokio::task::yield_now().await;
         assert_still_held(&bulkhead, &gate).await;
         owner.cancel();
@@ -130,7 +121,6 @@ fn queued_admitted_work_holds_capacity_and_runs_after_its_caller_is_gone() {
         assert_still_held(&bulkhead, &gate).await;
         occupant.release();
         assert_eq!(occupying.await.unwrap(), 0);
-        // The queued closure starts with no caller left, holding its permit.
         gate.started().await;
         assert_still_held(&bulkhead, &gate).await;
         gate.release();
@@ -139,7 +129,6 @@ fn queued_admitted_work_holds_capacity_and_runs_after_its_caller_is_gone() {
     });
 }
 
-/// Records whether it was destroyed while its thread was unwinding.
 struct UnwindProbe(Arc<AtomicBool>);
 
 impl Drop for UnwindProbe {
@@ -173,7 +162,6 @@ async fn abandoned_closure_panic_releases_capacity_only_after_unwinding() {
     assert!(!gate.returned());
 }
 
-/// Negative control: the hand-written shape loses capacity while work runs.
 #[tokio::test]
 async fn awaiter_held_permit_is_released_while_its_blocking_work_runs() {
     let bulkhead = bulkhead(1);
@@ -188,13 +176,11 @@ async fn awaiter_held_permit_is_released_while_its_blocking_work_runs() {
     gate.started().await;
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
-    // Capacity is free again although the blocking work is still running.
     assert!(bulkhead.hold(&fresh(), Admission::Reject).await.is_ok());
     assert!(!gate.returned());
     gate.release();
 }
 
-/// Closed admission refuses `work` uncalled under either policy.
 async fn assert_closed(bulkhead: &Bulkhead, admission: Admission) {
     let probe = Unrun::default();
     assert!(matches!(
@@ -218,7 +204,6 @@ async fn closed_bulkhead_admits_nothing_new_while_running_work_keeps_its_permit(
         let work = waiting_probe.closure();
         async move { bulkhead.run_blocking(&fresh(), Admission::Wait, work).await }
     });
-    // One yield queues the waiter behind the running closure's permit.
     tokio::task::yield_now().await;
     bulkhead.close();
     assert!(matches!(

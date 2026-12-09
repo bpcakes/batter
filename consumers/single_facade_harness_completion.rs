@@ -1,5 +1,3 @@
-//! Combine observed child execution and native database teardown outcomes.
-
 use super::Outcome;
 use batter::test_support::TestFailure;
 use std::{error::Error, fmt, io, process::ExitStatus};
@@ -41,7 +39,6 @@ impl Error for ExecutionFailure {
     }
 }
 
-/// The generic combiner retains both causes; this report redacts their formatting.
 pub(super) struct HarnessFailure(pub(super) TestFailure<ExecutionFailure, Cause>);
 
 impl fmt::Debug for HarnessFailure {
@@ -73,7 +70,6 @@ impl Error for HarnessFailure {
     }
 }
 
-/// Call only after both the child and explicit native teardown have completed.
 pub(super) fn finish<E>(status: io::Result<ExitStatus>, teardown: Result<(), E>) -> Outcome
 where
     E: Error + Send + Sync + 'static,

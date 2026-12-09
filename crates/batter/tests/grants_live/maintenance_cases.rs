@@ -1,11 +1,3 @@
-//! Supervised PostgreSQL limiters whose registered expiry cleanup runs under
-//! the documented least-privilege login.
-//!
-//! Each maintained limiter serves and cleans on one pool whose login holds its
-//! store's admission and expiry-cleanup selections, and nothing else. The pool
-//! is owned by a cleanup finalizer, exactly as an application owns it, so the
-//! cases also observe that drain has stopped maintenance before it closes.
-
 use super::policy::{Composition, PublicPolicy};
 use super::quota_cleanup::{Family, seed_expired_counter, seeded_rows};
 use super::schema;
@@ -48,7 +40,6 @@ fn supervisor() -> Result<Supervisor> {
     )?))
 }
 
-/// Connection options for `login` with the quota schema as its only search path.
 fn quota_options(fixture: &Fixture, login: &str, quotas: &str) -> Result<PgConnectOptions> {
     let search_path = quote(quotas);
     Ok(fixture
@@ -56,12 +47,9 @@ fn quota_options(fixture: &Fixture, login: &str, quotas: &str) -> Result<PgConne
         .options([("search_path", search_path.as_str())]))
 }
 
-/// One family's native limiter: its construction and one admission.
 trait Store: ExpiringStore + Sized {
     fn on(pool: PgPool, quotas: &str) -> Self;
 
-    /// Admit a new subject through the maintained limiter and return the key
-    /// its counter is stored under.
     async fn admit(limiter: &MaintainedLimiter<Self>, label: &str) -> Result<SubjectKey>;
 }
 
@@ -108,7 +96,6 @@ impl Store for PostgresGcraLimiter {
     }
 }
 
-/// Render the first retained cleanup failure with its native cause.
 fn retained_cause(reader: &PeriodicReader) -> String {
     let Some(sample) = reader.snapshot().first_failure else {
         return "none".to_owned();
@@ -116,7 +103,6 @@ fn retained_cause(reader: &PeriodicReader) -> String {
     let mut rendered = sample.error.to_string();
     let mut cause = sample.error.source();
     while let Some(current) = cause {
-        // Some native errors already end with their cause's text.
         let text = current.to_string();
         if !rendered.ends_with(&text) {
             rendered.push_str(": ");
@@ -127,7 +113,6 @@ fn retained_cause(reader: &PeriodicReader) -> String {
     rendered
 }
 
-/// Wait until `condition` holds, failing with `what` after a bounded wait.
 async fn eventually<F>(what: &str, mut condition: F) -> Result
 where
     F: AsyncFnMut() -> Result<bool>,
@@ -154,8 +139,6 @@ async fn maintained_limiters_clean_expired_rows_under_their_selections_until_dra
     .await
 }
 
-/// Run one family's maintained limiter through readiness, recurring cleanup,
-/// admission and drain under its documented login.
 async fn maintain<L: Store>(fixture: &mut Fixture, owner: &PgPool, family: Family) -> Result {
     let quotas = fixture.names.quotas.clone();
     let role = Composition::new(PublicPolicy::Deny)
@@ -166,8 +149,6 @@ async fn maintain<L: Store>(fixture: &mut Fixture, owner: &PgPool, family: Famil
         Family::Gcra => "gcra_maintained",
     };
     let login = fixture.login(label, &role).await?;
-    // The login holds exactly its documented selections, and neither carries
-    // the relation-level SELECT a system-column read would need.
     let inspection = fixture.pool(&login, &[&quotas]).await?;
     require_within_policy(&inspection, &role).await?;
     require_denied(
@@ -201,7 +182,6 @@ async fn maintain<L: Store>(fixture: &mut Fixture, owner: &PgPool, family: Famil
         ExpiryMaintenance::new(
             INTERVAL,
             ROWS_PER_RUN,
-            // Readiness waits for one cleanup to commit under this login.
             PeriodicStartup::after_first_success(PATIENCE / 2)?,
             PeriodicShutdown::StopAtDrain,
         )?,
@@ -223,7 +203,6 @@ async fn maintain<L: Store>(fixture: &mut Fixture, owner: &PgPool, family: Famil
 
     let running = supervisor.start();
     let observation = observe(&running, &limiter, owner, &quotas, family, &login).await;
-    // Always settle, even after a failed observation, and report both.
     let settled = running.shutdown_checked().await;
     let success = match (observation, settled) {
         (Ok(()), Ok(success)) => success,
@@ -254,8 +233,6 @@ async fn maintain<L: Store>(fixture: &mut Fixture, owner: &PgPool, family: Famil
     )
 }
 
-/// Readiness after a committed cleanup, removal of counters that expired before
-/// and after it, and a live counter that later runs leave in place.
 async fn observe<L: Store>(
     running: &RunningSupervisor,
     limiter: &MaintainedLimiter<L>,
@@ -280,7 +257,6 @@ async fn observe<L: Store>(
     )
     .await?;
 
-    // A counter that expires after the first run proves recurrence.
     let after_ready = format!("{login}-after-ready");
     seed_expired_counter(owner, quotas, family, &after_ready).await?;
     eventually(
@@ -289,7 +265,6 @@ async fn observe<L: Store>(
     )
     .await?;
 
-    // The same limiter serves; its live counter survives later runs.
     let key = L::admit(limiter, &format!("{login}-live")).await?;
     let invoked = limiter.maintenance().snapshot().invocations;
     eventually("maintenance stopped running", async || {
@@ -318,8 +293,6 @@ async fn maintenance_without_its_cleanup_selection_never_becomes_ready() -> Resu
     .await
 }
 
-/// A login holding only admission cannot clean, so first-success startup must
-/// withhold readiness and retain the native permission failure.
 async fn refused<L: Store>(fixture: &mut Fixture, family: Family) -> Result {
     let quotas = fixture.names.quotas.clone();
     let role = Composition::new(PublicPolicy::Deny)

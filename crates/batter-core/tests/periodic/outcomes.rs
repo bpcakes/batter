@@ -1,5 +1,3 @@
-//! Exhaustive run outcomes and the bounded evidence they produce.
-
 use super::support::*;
 use batter_core::{
     lifecycle::{Readiness, ShutdownCause, ShutdownFailure, TaskOutcome},
@@ -38,7 +36,6 @@ async fn a_recoverable_failure_waits_for_the_next_scheduled_invocation() {
     let running = supervisor.start();
     running.status().wait_ready().await.unwrap();
     sleep(Duration::from_millis(2_500)).await;
-    // No extra immediate retry: exactly one invocation per interval.
     assert_eq!(schedule.starts(), vec![Duration::ZERO, SECOND, SECOND * 2]);
     assert_eq!(running.status().readiness(), Readiness::Ready);
     drop(running.shutdown_checked().await.unwrap());
@@ -56,7 +53,6 @@ async fn many_recoverable_failures_keep_bounded_samples_and_exact_counters() {
         move |_| {
             let attempt = counted.fetch_add(1, Ordering::SeqCst) as u32;
             async move {
-                // Five failures, then recovery without losing the history.
                 if attempt < 5 {
                     failed(attempt)
                 } else {
@@ -77,7 +73,6 @@ async fn many_recoverable_failures_keep_bounded_samples_and_exact_counters() {
     assert_eq!(summary.deadline_exceeded, 0);
     assert_eq!(summary.stop_interrupted, 0);
     assert!(!summary.saturated);
-    // Two bounded samples, three explicitly unsampled, nothing counted twice.
     assert_eq!(summary.unsampled_failures, 3);
     let first = summary.first_failure.as_ref().unwrap();
     let last = summary.last_failure.as_ref().unwrap();
@@ -114,15 +109,12 @@ async fn only_an_explicit_escalation_initiates_drain() {
     let ShutdownFailure::Report(report) = running.wait_checked().await.unwrap_err() else {
         panic!("expected the escalated run report")
     };
-    // The three ordinary failures never drained the process.
     assert_eq!(status.readiness(), Readiness::Stopped);
     assert_eq!(
         report.cause,
         ShutdownCause::ComponentExit("storage.pruning")
     );
     assert_eq!(report.tasks[0].outcome, TaskOutcome::Failed);
-    // The terminal cause is shared with the retained history, so the task
-    // record exposes the original error through its source chain.
     assert_eq!(
         report.tasks[0]
             .error
@@ -172,8 +164,6 @@ async fn earlier_history_survives_a_panicking_run_without_a_final_snapshot() {
     };
     assert_eq!(report.tasks[0].outcome, TaskOutcome::Panicked);
     let summary = &report.periodic[0].summary;
-    // The runner published no final snapshot, so the evidence is incomplete,
-    // yet the earlier failures and their concrete causes are still retained.
     assert!(!summary.is_complete());
     assert_eq!(summary.completion, PeriodicCompletion::Pending);
     assert_eq!(summary.recoverable_failures, 2);
@@ -196,7 +186,6 @@ async fn history_survives_a_lost_driver_waiter() {
         },
     )
     .unwrap();
-    // Abandoning the caller-owned driver destroys the runner without a report.
     assert!(
         timeout(
             Duration::from_millis(2_500),
@@ -211,7 +200,6 @@ async fn history_survives_a_lost_driver_waiter() {
     assert_eq!(summary.first_failure.unwrap().invocation, 1);
 }
 
-/// Panics while destroying a periodic factory's captured value.
 struct PanicOnDrop;
 
 impl Drop for PanicOnDrop {
@@ -229,8 +217,6 @@ async fn an_escalated_cause_survives_a_panicking_capture_destructor() {
         "storage.pruning",
         immediate(SECOND, SECOND, PeriodicShutdown::StopAtDrain),
         move |_| {
-            // The witness belongs to the factory, so it is destroyed with the
-            // component future, after the run has already escalated.
             let _ = &witness;
             async { escalated(9) }
         },
@@ -245,8 +231,6 @@ async fn an_escalated_cause_survives_a_panicking_capture_destructor() {
     let ShutdownFailure::Report(report) = running.wait_checked().await.unwrap_err() else {
         panic!("expected the panicked component report")
     };
-    // The task's own returned error was discarded by the unwind, so the report
-    // retains only the panic for that task.
     assert_eq!(report.tasks[0].outcome, TaskOutcome::Panicked);
     assert!(
         report.tasks[0]
@@ -256,7 +240,6 @@ async fn an_escalated_cause_survives_a_panicking_capture_destructor() {
             .and_then(|source| source.downcast_ref::<Attempt>())
             .is_none()
     );
-    // The escalated cause survives independently of that task result.
     let summary = &report.periodic[0].summary;
     assert_eq!(summary.completion, PeriodicCompletion::Fatal);
     assert!(summary.has_failures());
@@ -266,7 +249,6 @@ async fn an_escalated_cause_survives_a_panicking_capture_destructor() {
         .expect("the escalated cause is retained before the factory is destroyed");
     assert_eq!(terminal.invocation, 1);
     assert_eq!(terminal.error.downcast_ref::<Attempt>().unwrap().0, 9);
-    // Conservative cleanup skipping is unchanged by that retention.
     assert_eq!(
         report.cleanup.skipped[0].reason,
         batter_core::cleanup::SkipReason::UnsafeTaskExit,
@@ -274,7 +256,6 @@ async fn an_escalated_cause_survives_a_panicking_capture_destructor() {
     assert!(!format!("{report:?}").contains("maintenance attempt failed"));
 }
 
-/// Fails recoverably, then panics when the enclosing boundary destroys it.
 struct FailThenPanicOnDrop(u32);
 
 impl std::future::Future for FailThenPanicOnDrop {
@@ -310,8 +291,6 @@ async fn recoverable_evidence_survives_a_panicking_run_future_destructor() {
     };
     assert_eq!(report.tasks[0].outcome, TaskOutcome::Panicked);
     let summary = &report.periodic[0].summary;
-    // The bounded recoverable evidence was published while the run future was
-    // still alive, so the invocation is still accounted for.
     assert_eq!(summary.invocations, 1);
     assert_eq!(summary.recoverable_failures, 1);
     assert_eq!(summary.unsampled_failures, 0);
@@ -321,13 +300,11 @@ async fn recoverable_evidence_survives_a_panicking_run_future_destructor() {
         .expect("the cause is retained");
     assert_eq!(first.invocation, 1);
     assert_eq!(first.error.downcast_ref::<Attempt>().unwrap().0, 13);
-    // It is not a terminal failure, and nothing was counted twice.
     assert!(summary.terminal_failure.is_none());
     assert_eq!(summary.succeeded, 0);
     assert_eq!(summary.completion, PeriodicCompletion::Pending);
 }
 
-/// Escalates immediately, then panics when the enclosing boundary destroys it.
 struct EscalateThenPanicOnDrop(u32);
 
 impl std::future::Future for EscalateThenPanicOnDrop {
@@ -368,12 +345,8 @@ async fn an_escalated_cause_survives_a_panicking_run_future_destructor() {
     };
     assert_eq!(report.tasks[0].outcome, TaskOutcome::Panicked);
     let summary = &report.periodic[0].summary;
-    // The run future was destroyed before the loop could publish anything, so
-    // the snapshot is explicitly incomplete.
     assert_eq!(summary.completion, PeriodicCompletion::Pending);
     assert!(!summary.is_complete());
-    // The escalated cause was retained while that future was still alive, and
-    // retained terminal evidence is reported independently of the marker.
     let terminal = summary
         .terminal_failure
         .as_ref()
@@ -382,7 +355,6 @@ async fn an_escalated_cause_survives_a_panicking_run_future_destructor() {
     assert_eq!(terminal.error.downcast_ref::<Attempt>().unwrap().0, 11);
     assert!(summary.has_failures());
     assert_eq!(summary.recoverable_failures, 0);
-    // Conservative cleanup skipping is unchanged by that retention.
     assert_eq!(
         report.cleanup.skipped[0].reason,
         batter_core::cleanup::SkipReason::UnsafeTaskExit,
@@ -416,7 +388,6 @@ async fn report_formatting_never_reveals_a_retained_cause() {
         "{rendered}"
     );
     assert!(rendered.contains("retained"), "{rendered}");
-    // The concrete cause stays reachable through the explicit field.
     assert!(
         report.periodic[0]
             .summary

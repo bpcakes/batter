@@ -131,7 +131,6 @@ async fn skipped_work_factory_is_destroyed_under_its_submitters_dispatch() {
         .start()
     });
     let observer = running.observer();
-    // No yield: cancellation precedes the coordinator's first poll.
     drop(running);
     let PhasedFailure::Report(report) = observer.wait().await.unwrap_err() else {
         panic!("expected work cancellation")

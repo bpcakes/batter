@@ -53,13 +53,10 @@ use std::{collections::BTreeSet, error::Error, fmt};
 
 pub use inventory::RunledgerOperation;
 
-/// A native Runledger grant selection that cannot be turned into requirements.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RunledgerGrantError {
-    /// The selection named no operation.
     EmptySelection,
-    /// The resulting declarations are invalid or exceed the manifest bound.
     Declaration(ManifestError),
 }
 

@@ -109,7 +109,6 @@ async fn bulkhead_and_process_capacities_change_independent_native_admission() {
             process.try_spawn("excess", |_| async { Ok::<_, Fatal<Infallible>>(()) }),
             Err(ProcessAdmissionError::Full)
         ));
-        // Capacity remains separate: freeing one bulkhead permit cannot admit a finite task.
         held.pop();
         let permit = bulkhead.hold(&context, Admission::Reject).await.unwrap();
         assert!(matches!(
@@ -145,8 +144,6 @@ pub(crate) async fn native_worker() {
         .pool_options()
         .connect_lazy_with(root.connect_options_from_process().unwrap());
     pool.close().await;
-    // Local native initialization needs no database. Settings supply data; the
-    // adapter owns launch and settlement through the process lifecycle.
     let catalog = runledger_runtime::catalog::JobCatalog::new();
     let config = root.jobs_config();
     assert_eq!(config.worker_id, "configured-worker");

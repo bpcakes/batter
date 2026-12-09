@@ -19,7 +19,6 @@ pub(crate) enum BatchEffects {
     Recorded(Vec<ShardEffect>),
 }
 
-// Arithmetic must succeed before the clock watermark or expiration index changes.
 pub(crate) trait BatchAlgorithm: QuotaAlgorithm + Sized {
     type Arithmetic;
     type Writes;
@@ -139,7 +138,6 @@ impl<A: BatchAlgorithm> BatchSession<'_, A> {
     }
 }
 
-/// Counts only genuinely vacant keys. An expired entry still in the map occupies its slot.
 struct CapacityPreflight<'a, 'shard, A: QuotaAlgorithm> {
     locked: &'a LockedBatch<'shard, A>,
     pending: Vec<usize>,

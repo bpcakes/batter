@@ -20,7 +20,9 @@ use std::{sync::Mutex, time::Duration};
 /// success attempts the ordinary idle-state handshake before pool return.
 /// An observed native result survives cancellation during that cleanup, whose
 /// interrupted connection is retired. Neither interruption nor a native error
-/// proves that a write had no effect; there is no automatic replay.
+/// proves that a write had no effect. Batter adds no replay, but these queries
+/// run outside a server transaction, where SQLx 0.9.1 itself sends a statement
+/// again after a first-response `26000` or stale-plan `0A000`; see [`crate::PgLease`].
 ///
 /// This is single-query execution. Use atomic runners for multi-query transactions.
 /// Cleanup resets transaction state, not arbitrary session settings or locks.
@@ -106,8 +108,6 @@ where
         query: Q,
         call: C,
     ) -> Result<C::Output, E> {
-        // Only Send library values enter the erased operation. The consumer's
-        // mapper runs after it completes, so its bounds are unchanged.
         let operation: SendFuture<'_, _> = Box::pin(pooled(
             self.pool,
             &self.context,
@@ -156,8 +156,6 @@ async fn pooled<Q: PgNativeQuery, C: NativeCall<Q>>(
     .await
 }
 
-// Selects the native helper without an async closure: the erased operation must
-// prove `Send`, which cannot be expressed for the future of an `AsyncFnOnce`.
 trait NativeCall<Q: PgNativeQuery>: Send {
     type Output: Send;
     fn call<'e, X>(self, query: Q, executor: X) -> QueryFuture<'e, Self::Output>

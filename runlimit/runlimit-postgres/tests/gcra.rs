@@ -28,7 +28,6 @@ use tokio::sync::Barrier;
 mod clock;
 mod support;
 
-/// An isolated schema with the GCRA storage helpers its tests share.
 struct Database(IsolatedSchema);
 
 impl Deref for Database {
@@ -435,8 +434,6 @@ async fn cleanup_clamps_regressing_clock_and_recreated_counter_cannot_refill_twi
     let db = Database::new().await;
     let policy = policy(1, 1000, 1);
     db.seed_historical_counter(&policy).await;
-    // Retain a future observation while the actual PostgreSQL clock is behind
-    // it. This models a backward clock adjustment without changing server time.
     let logical_time = db.freeze_time().await;
     let limiter = db.limiter();
     assert_eq!(limiter.cleanup_expired(1).await.unwrap(), 1);
@@ -468,8 +465,6 @@ async fn cleanup_reclaims_full_shard_at_logical_expiry_while_wall_clock_is_behin
     assert!(limiter.check(&old).await.unwrap().permits_request());
     assert_eq!(limiter.cleanup_expired(1).await.unwrap(), 0);
 
-    // A committed clock observation has reached expiry, then the physical
-    // clock regresses below both. Cleanup must use the committed boundary.
     let expiry = i64::try_from(start + 1000).unwrap();
     sqlx::query("UPDATE runlimit_gcra_shards SET observed_at_ms = $1 WHERE capacity_shard = 0")
         .bind(expiry)
@@ -516,7 +511,6 @@ async fn logical_expiry_cleanup_skips_busy_shards_and_preserves_other_shards_clo
                 .permits_request()
         );
     }
-    // Shards 0 and 1 have observed their counters' expiry, but shard 2 has not.
     sqlx::query(
         "UPDATE runlimit_gcra_shards SET observed_at_ms = $1 WHERE capacity_shard IN (0, 1)",
     )
@@ -566,8 +560,6 @@ async fn cleanup_advances_each_candidate_shard_on_its_own_clock() {
     ] {
         assert!(limiter.check(&check).await.unwrap().permits_request());
     }
-    // Shard 0 kept a watermark far ahead of shard 1, as after a clock regression.
-    // Shard 1 has only observed the expiry of its short counter.
     let ahead = i64::try_from(start + 120_000).unwrap();
     let own = i64::try_from(start + 1000).unwrap();
     sqlx::query("UPDATE runlimit_gcra_shards SET observed_at_ms = CASE capacity_shard WHEN 0 THEN $1 ELSE $2 END WHERE capacity_shard IN (0, 1)")
@@ -583,7 +575,6 @@ async fn cleanup_advances_each_candidate_shard_on_its_own_clock() {
     .fetch_all(&db.pool)
     .await
     .unwrap();
-    // Shard 1 keeps its own clock, so its still-active counter survives.
     assert_eq!(clocks, [(0, ahead, 0), (1, own, 1)]);
     db.teardown().await;
 }
@@ -663,7 +654,6 @@ async fn database_ceiling_enforces_bounds_even_for_direct_inserts() {
     let db = Database::new().await;
     let policy = policy(1, 1000, 1);
     let key = subject(1, 0, &policy);
-    // Simulate a full ledger without spending time on 65,536 fixture rows.
     sqlx::query("UPDATE runlimit_gcra_shards SET row_count = 65536 WHERE capacity_shard = 0")
         .execute(&db.pool)
         .await
@@ -709,8 +699,6 @@ async fn commit_timeout_is_explicitly_uncertain_and_never_replayed() {
             ConsumptionStatus::PossiblyConsumed
         )]
     );
-    // The injected server timeout rolls back this particular commit. The API
-    // conservatively reports uncertainty rather than generalizing this fact.
     assert_eq!(db.row_count().await, 0);
     db.teardown().await;
 }

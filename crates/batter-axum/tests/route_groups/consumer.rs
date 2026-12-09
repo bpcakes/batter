@@ -1,6 +1,3 @@
-//! A consumer-shaped service: ordinary routes under a short budget, uploads
-//! under a longer one, and private account pages with browser mutation checks.
-
 use super::support::{
     ORIGIN, SECOND, assert_not_private, assert_private, body_text, browser_group, count,
     exact_origin, from_origin, request, request_policy,
@@ -109,8 +106,6 @@ async fn timed(app: &InProcessClient, request: Request<Body>) -> (StatusCode, Du
     )
 }
 
-/// Before readiness every group rejects through its own admission; probes and
-/// the account group's private headers stay in place.
 async fn assert_starting(app: &InProcessClient) {
     let live = app.clone().request(request(Method::GET, "/live")).await;
     assert_eq!(live.status(), StatusCode::OK);
@@ -135,8 +130,6 @@ async fn assert_starting(app: &InProcessClient) {
     assert_private(account.headers(), "no-referrer");
 }
 
-/// The same two-second work times out under the default budget but not under
-/// the upload budget, which expires at its own three seconds.
 async fn assert_group_deadlines(app: &InProcessClient) {
     let (status, elapsed, body) = timed(app, request(Method::GET, "/reports")).await;
     assert_eq!((status, elapsed), (StatusCode::SERVICE_UNAVAILABLE, SECOND));
@@ -155,8 +148,6 @@ async fn assert_group_deadlines(app: &InProcessClient) {
     assert!(body.contains("deadline_exceeded"), "{body}");
 }
 
-/// The private group rejects a cross-site mutation before its handler and
-/// sends its private headers on every response.
 async fn assert_browser_group(app: &InProcessClient, saves: &Arc<AtomicUsize>) {
     let page = app
         .clone()
@@ -183,8 +174,6 @@ async fn assert_browser_group(app: &InProcessClient, saves: &Arc<AtomicUsize>) {
     assert_eq!(count(saves), 1);
 }
 
-/// Default-group responses carry no private headers, and unmatched paths,
-/// including one under the account prefix, reach the default fallback.
 async fn assert_default_group(app: &InProcessClient) {
     let item = app.clone().request(request(Method::GET, "/items/7")).await;
     assert_eq!(item.status(), StatusCode::OK);

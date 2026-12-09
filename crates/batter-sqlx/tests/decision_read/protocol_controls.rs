@@ -1,6 +1,6 @@
 use super::*;
+use crate::peer::{assert_exact_decision_transcript, baseline_acquisition};
 
-/// Drive decoded frontend bodies through the same reply machine as the socket.
 fn send(peer: &mut Conversation, tag: u8, body: &[u8]) -> Vec<u8> {
     let wire = Wire::decode(tag, body).unwrap();
     let mut out = Vec::new();
@@ -211,4 +211,317 @@ fn discard_all_releases_named_statements_while_other_simple_queries_keep_them() 
     assert_eq!(send(&mut peer, b'D', b"Ss\0"), failure("26000"));
     send(&mut peer, b'S', b"");
     assert_eq!(send(&mut peer, b'P', &named), b"1\0\0\0\x04");
+}
+
+fn jsonb_wire(value: &serde_json::Value) -> Vec<u8> {
+    let mut out = vec![1_u8];
+    out.extend_from_slice(&serde_json::to_vec(value).unwrap());
+    out
+}
+
+#[tokio::test]
+async fn jsonb_parameters_null_arrays_and_large_documents_dispatch_once_without_catalog_queries() {
+    use crate::{
+        End, OperationOwner, Peer, PgDecisionQuery,
+        encode::{JSONB, JSONB_ARRAY, array},
+        frontend::{Argument, Format},
+        read,
+    };
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    const JSONB_SQL: &str = "SELECT decide_authority($1, $2, $3, $4, $5)";
+
+    let acquisition = baseline_acquisition().await;
+    let small = json!({"channel": "primary", "attempt": 2});
+    let entries: Vec<Value> = (0..4_096)
+        .map(|i| json!({"index": i, "token": "0123456789abcdef0123456789abcdef0123456789abcdef", "active": i % 2 == 0}))
+        .collect();
+    let large = json!({"kind": "authority_context", "items": entries});
+    let expected_large = jsonb_wire(&large);
+    assert!(expected_large.len() > 256 * 1024, "large jsonb > 256 KiB");
+    let array_items = [Some(json!({"step": 1})), None];
+    let binary = |bytes| Argument {
+        format: Format::Binary,
+        value: bytes,
+    };
+    let expected_bind = vec![
+        binary(Some(jsonb_wire(&small))),
+        binary(None),
+        binary(Some(b"\x01null".to_vec())),
+        binary(Some(expected_large)),
+        binary(Some(array(
+            JSONB,
+            &[Some(b"\x01{\"step\":1}".to_vec()), None],
+        ))),
+    ];
+
+    let peer = Peer::start(Script::Row(42)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(Duration::from_secs(20)).unwrap();
+    let query = PgDecisionQuery::scalar::<i64>(JSONB_SQL)
+        .bind(&small)
+        .bind(None::<Value>)
+        .bind(Value::Null)
+        .bind(&large)
+        .bind(&array_items[..]);
+    assert_eq!(
+        read(&database, owner.context())
+            .fetch_one(query)
+            .await
+            .unwrap(),
+        42
+    );
+    assert_eq!(database.pool().size(), 0, "connection retired immediately");
+    assert_eq!(peer.accepted(), 1, "single physical session");
+
+    let transcript = peer.ended(0).await;
+    assert_eq!(transcript.end, End::BoundaryEof);
+    assert_eq!(
+        transcript.parsed.last(),
+        Some(&(
+            JSONB_SQL.into(),
+            vec![JSONB, JSONB, JSONB, JSONB, JSONB_ARRAY]
+        ))
+    );
+    assert_exact_decision_transcript(&transcript.messages, &acquisition, JSONB_SQL, expected_bind);
+    database.pool().close().await;
+}
+
+#[tokio::test]
+async fn jsonb_stale_plan_execute_errors_dispatch_once_and_retire() {
+    use crate::{
+        End, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionQuery,
+        frontend::{Argument, Format},
+        peer::StalePlan,
+        read,
+    };
+    use serde_json::{Value, json};
+
+    const JSONB_DECIDE: &str = "SELECT decide_authority($1, $2)";
+    let acquisition = baseline_acquisition().await;
+    let gate = json!({"gate": "open"});
+    let two_args = vec![
+        Argument {
+            format: Format::Binary,
+            value: Some(jsonb_wire(&gate)),
+        },
+        Argument {
+            format: Format::Binary,
+            value: None,
+        },
+    ];
+
+    for (reason, expected_code) in [
+        (StalePlan::ChangedResultType, "0A000"),
+        (StalePlan::MissingStatement, "26000"),
+    ] {
+        let peer = Peer::start(Script::StalePlanExecute(reason)).await;
+        let database = peer.database();
+        let owner = OperationOwner::new(OBSERVE).unwrap();
+        let outcome = read(&database, owner.context())
+            .fetch_one(
+                PgDecisionQuery::scalar::<i64>(JSONB_DECIDE)
+                    .bind(&gate)
+                    .bind(None::<Value>),
+            )
+            .await;
+        let transcript = peer.ended(0).await;
+        assert_eq!(transcript.end, End::BoundaryEof);
+        assert_eq!(database.pool().size(), 0);
+        assert_eq!(
+            peer.accepted(),
+            1,
+            "jsonb bind never opens a second session"
+        );
+        assert_exact_decision_transcript(
+            &transcript.messages,
+            &acquisition,
+            JSONB_DECIDE,
+            two_args.clone(),
+        );
+        let Err(PgDecisionError::Statement(failure)) = outcome else {
+            panic!("expected Execute-phase failure, got {outcome:?}");
+        };
+        assert_eq!(
+            failure
+                .native()
+                .as_database_error()
+                .unwrap()
+                .code()
+                .as_deref(),
+            Some(expected_code)
+        );
+        database.pool().close().await;
+    }
+}
+
+#[tokio::test]
+async fn jsonb_stale_plan_bind_reprepares_at_most_once_and_retires() {
+    use crate::{
+        End, Frontend, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionQuery,
+        frontend::{Argument, Format},
+        peer::{StaleBindFailures, StalePlan},
+        read,
+    };
+    use serde_json::{Value, json};
+
+    const JSONB_DECIDE: &str = "SELECT decide_authority($1, $2)";
+    let acquisition = baseline_acquisition().await;
+    let gate = json!({"gate": "open"});
+    let two_args = vec![
+        Argument {
+            format: Format::Binary,
+            value: Some(jsonb_wire(&gate)),
+        },
+        Argument {
+            format: Format::Binary,
+            value: None,
+        },
+    ];
+
+    for (reason, expected_code) in [
+        (StalePlan::ChangedResultType, "0A000"),
+        (StalePlan::MissingStatement, "26000"),
+    ] {
+        let peer = Peer::start(Script::StalePlanBind(reason, StaleBindFailures::Always)).await;
+        let database = peer.database();
+        let owner = OperationOwner::new(OBSERVE).unwrap();
+        let outcome = read(&database, owner.context())
+            .fetch_one(
+                PgDecisionQuery::scalar::<i64>(JSONB_DECIDE)
+                    .bind(&gate)
+                    .bind(None::<Value>),
+            )
+            .await;
+        let transcript = peer.ended(0).await;
+        assert_eq!(transcript.end, End::BoundaryEof);
+        assert_eq!(database.pool().size(), 0);
+        assert_eq!(peer.accepted(), 1);
+        let single_attempt = [
+            Frontend::NamedParse(JSONB_DECIDE.into()),
+            Frontend::Describe,
+            Frontend::Sync,
+            Frontend::Bind(two_args.clone()),
+            Frontend::Execute,
+            Frontend::Close,
+            Frontend::Sync,
+        ];
+        let mut expected = acquisition.clone();
+        expected.extend(single_attempt.clone());
+        if matches!(reason, StalePlan::ChangedResultType) {
+            expected.extend([Frontend::Close, Frontend::Sync]);
+        }
+        expected.extend(single_attempt);
+        assert_eq!(transcript.messages, expected);
+        let Err(PgDecisionError::Statement(failure)) = outcome else {
+            panic!("expected second Bind failure without further retry, got {outcome:?}");
+        };
+        assert_eq!(
+            failure
+                .native()
+                .as_database_error()
+                .unwrap()
+                .code()
+                .as_deref(),
+            Some(expected_code)
+        );
+        database.pool().close().await;
+    }
+}
+
+#[tokio::test]
+async fn jsonb_empty_sql_and_truncated_describe_dispatch_once_and_retire() {
+    use crate::{
+        End, OBSERVE, OperationOwner, Peer, PgDecisionError, PgDecisionQuery,
+        frontend::{Argument, Format},
+        read,
+    };
+    use serde_json::json;
+
+    let acquisition = baseline_acquisition().await;
+    let gate = json!({"gate": "open"});
+    let one_arg = vec![Argument {
+        format: Format::Binary,
+        value: Some(jsonb_wire(&gate)),
+    }];
+
+    let peer = Peer::start(Script::Empty).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(OBSERVE).unwrap();
+    let empty = read(&database, owner.context())
+        .execute(PgDecisionQuery::new("").bind(&gate))
+        .await;
+    assert!(
+        matches!(empty, Err(PgDecisionError::NoCommand)),
+        "{empty:?}"
+    );
+    let transcript = peer.ended(0).await;
+    assert_eq!(transcript.end, End::BoundaryEof);
+    assert_eq!(database.pool().size(), 0);
+    assert_eq!(peer.accepted(), 1, "empty SQL never opens a second session");
+    assert_exact_decision_transcript(&transcript.messages, &acquisition, "", one_arg.clone());
+    database.pool().close().await;
+
+    let peer = Peer::start(Script::TruncatedDescribe).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(OBSERVE).unwrap();
+    let truncated = read(&database, owner.context())
+        .execute(PgDecisionQuery::new("SELECT $1").bind(&gate))
+        .await;
+    let transcript = peer.ended(0).await;
+    assert_eq!(transcript.end, End::BoundaryEof);
+    assert_eq!(database.pool().size(), 0);
+    assert_eq!(
+        peer.accepted(),
+        1,
+        "truncated Describe never opens a second session"
+    );
+    assert_exact_decision_transcript(&transcript.messages, &acquisition, "SELECT $1", one_arg);
+    let Err(PgDecisionError::Statement(failure)) = truncated else {
+        panic!("expected 08P01 refusal after truncated Describe, got {truncated:?}");
+    };
+    assert_eq!(
+        failure
+            .native()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("08P01")
+    );
+    database.pool().close().await;
+
+    let peer = Peer::start(Script::Row(1)).await;
+    let database = peer.database();
+    let owner = OperationOwner::new(OBSERVE).unwrap();
+    let over_deep = (0..128).fold(serde_json::Value::Null, |v, _| {
+        serde_json::Value::Array(vec![v])
+    });
+    let deep_err = read(&database, owner.context())
+        .fetch_one(PgDecisionQuery::scalar::<i64>("SELECT $1").bind(over_deep))
+        .await;
+    assert!(matches!(deep_err, Err(PgDecisionError::Arguments(_))));
+    assert_eq!(peer.accepted(), 0, "over-deep jsonb never connects");
+    database.pool().close().await;
+}
+
+#[test]
+fn describe_encodes_unsigned_parameter_counts_past_i16_max() {
+    const COUNT: usize = 40_000;
+    let (mut peer, _) = Conversation::start(Script::Row(1));
+    let oids = vec![INT8; COUNT];
+    assert_eq!(
+        send(&mut peer, b'P', &parse("wide", "SELECT 1", &oids)),
+        b"1\0\0\0\x04"
+    );
+    let described = send(&mut peer, b'D', b"Swide\0");
+    assert_eq!(described[0], b't');
+    let body_len =
+        usize::try_from(i32::from_be_bytes(described[1..5].try_into().unwrap())).unwrap();
+    assert_eq!(body_len, 4 + 2 + COUNT * 4);
+    assert_eq!(
+        u16::from_be_bytes(described[5..7].try_into().unwrap()),
+        u16::try_from(COUNT).unwrap()
+    );
 }

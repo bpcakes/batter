@@ -84,7 +84,6 @@ async fn macro_collections(
 async fn macro_commands(
     scope: &mut PgPolicyScope<'_, i64, Policy>,
 ) -> std::result::Result<(), Failure> {
-    // The no-result macro produces Query rather than Map/QueryScalar.
     assert_eq!(
         scope
             .execute(sqlx::query!("DO $$ BEGIN NULL; END $$"))

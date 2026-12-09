@@ -223,9 +223,8 @@ pub(super) struct QueuedProcess {
     pub future: Pin<Box<dyn Future<Output = TaskExit> + Send + 'static>>,
 }
 
-/// Enqueue happens under the admission lock. Each completed enqueue publishes
-/// one receive permit after unlocking. The sole receiver can then enter the
-/// native async channel knowing at least one complete entry is available.
+// Enqueue under the admission lock, then publish one receive permit outside
+// it so the sole receiver knows a committed entry is available.
 pub(super) struct ProcessQueue {
     receiver: mpsc::Receiver<QueuedProcess>,
     published: Arc<Semaphore>,
@@ -245,9 +244,8 @@ impl ProcessQueue {
         task
     }
 
-    /// Forced cancellation has closed admission under the enqueue lock.
-    /// Consume every committed entry, including ones whose submitters have
-    /// yet to publish their receive permits. No async receiver remains.
+    // Admission is already closed under the lock; drain every committed entry,
+    // including ones whose submitters have not yet published receive permits.
     pub(super) fn drain_after_close(mut self, mut take: impl FnMut(QueuedProcess)) {
         while let Ok(task) = self.receiver.try_recv() {
             take(task);
@@ -440,7 +438,6 @@ impl ProcessHandle {
         // code unwinds, deliver its lease rather than stranding the task/count.
         let start = ProcessStart(Some((begin, lease)));
         self.published.add_permits(1);
-        // On the normal path admission recording still precedes task execution.
         crate::telemetry::record::process_admitted();
         drop(start);
         Ok(ProcessReceipt { result })
@@ -452,8 +449,6 @@ struct ProcessStart(Option<(oneshot::Sender<ActiveTask>, ActiveTask)>);
 impl Drop for ProcessStart {
     fn drop(&mut self) {
         if let Some((begin, lease)) = self.0.take() {
-            // If the coordinator already dropped the queued future, send drops
-            // the lease and releases its count and capacity instead.
             let _ = begin.send(lease);
         }
     }
@@ -505,7 +500,6 @@ mod tests {
             future: Box::pin(std::future::pending()),
         };
 
-        // Hold one send in preparation, then enqueue without publishing.
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let reservation = sender.try_reserve().unwrap();
         assert!(std::pin::pin!(queue.recv()).poll(&mut cx).is_pending());

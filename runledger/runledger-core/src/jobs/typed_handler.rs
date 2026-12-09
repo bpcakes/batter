@@ -13,7 +13,6 @@ pub fn malformed_job_payload() -> JobFailure {
     JobFailure::terminal("job.invalid_payload", "Job payload has an invalid shape.")
 }
 
-/// Opt-in typed execution over the existing JSON dispatch boundary.
 #[async_trait]
 pub trait TypedJobHandler: Send + Sync {
     type Contract: JobContract;
@@ -38,7 +37,6 @@ pub trait TypedJobHandler: Send + Sync {
         malformed_job_payload()
     }
 
-    /// Retains raw JSON so cleanup also runs for undecodable durable rows.
     async fn on_dead_letter(
         &self,
         _context: JobContext,

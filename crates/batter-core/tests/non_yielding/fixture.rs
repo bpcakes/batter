@@ -23,8 +23,6 @@ pub(super) fn emit(event: &str) {
 }
 
 pub(super) fn block_forever() -> ! {
-    // OS parking releases the CPU, but this Tokio task's poll never returns.
-    // Repeat on spurious unparks; no self-release can rescue a broken watchdog.
     loop {
         std::thread::park();
     }
@@ -88,8 +86,6 @@ fn supervisor(
         .unwrap();
     supervisor
         .on_cleanup("dependency", move || {
-            // Observe factory invocation, including a factory whose future
-            // might never be polled. Skipping must not call this at all.
             cleanup_called.store(true, Ordering::SeqCst);
             emit("cleanup-invoked");
             async move {
@@ -121,8 +117,6 @@ fn assert_unjoined(report: &ShutdownReport) {
     assert!(!report.all_direct_tasks_joined());
     assert_eq!(report.abort_requested, ["worker"]);
     assert_eq!(report.unjoined, ["worker"]);
-    // Abort was requested, but no termination was observed. An invented
-    // TaskOutcome::Aborted here would incorrectly claim a joined direct future.
     assert!(report.tasks.is_empty());
     assert!(!report.cleanup.is_success());
     assert!(report.cleanup.records.is_empty());
@@ -139,8 +133,6 @@ fn invalid_output(scenario: &str) {
         }
     }
     if scenario != "unexpected-cleanup" {
-        // More than the diagnostic preview and typical pipe capacity.
-        // The forbidden event comes AFTER the preview, then exit 0.
         std::io::stdout().write_all(&[b'x'; 128 * 1024]).unwrap();
         println!();
     }
@@ -205,8 +197,6 @@ pub fn run(scenario: &str) {
         requesting.request();
         emit("drain-requested");
         if current_thread {
-            // Prove time really passed after task entry, even with slow child
-            // startup. This exceeds both the armed timer and all phase budgets.
             assert!(BLOCKED_OBSERVATION > budget().total_allowance());
             std::thread::sleep(BLOCKED_OBSERVATION);
             emit("blocked-observation-elapsed");
@@ -215,8 +205,6 @@ pub fn run(scenario: &str) {
     });
     let report = runtime.block_on(async {
         if current_thread {
-            // Poll the timer once BEFORE starting the driver, so its failure to
-            // complete cannot be explained by a timer that was never armed.
             let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async {
                 let timer = tokio::time::sleep(Duration::from_secs(1));
@@ -252,8 +240,6 @@ pub fn run(scenario: &str) {
         emit("report-unjoined-cleanup-skipped");
     }
     emit("runtime-drop-started");
-    // Intentionally do not leak the runtime or exit(0). A non-yielding task
-    // prevents native runtime destruction even after the report is available.
     drop(runtime);
     emit("runtime-dropped");
 }

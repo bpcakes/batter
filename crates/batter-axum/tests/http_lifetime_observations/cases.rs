@@ -76,7 +76,6 @@ fn observe(capture: &Capture, status: u16, outcome: &str) {
     );
 }
 async fn keep_alive(case: &str, fixture: &Fixture, mut client: Client) {
-    // A fully consumed prior response proves the server accepted this connection.
     client.get("/fast").await;
     client.headers(200).await;
     client.through(b"\r\n\r\nok").await;
@@ -87,8 +86,6 @@ async fn keep_alive(case: &str, fixture: &Fixture, mut client: Client) {
     if case == "admission_with_graceful_withheld" {
         admission_rejection(fixture, &mut client).await;
     } else if case == "existing_connection_drain" {
-        // Drain directly drives native graceful shutdown. Transport rejection is
-        // permitted here; the companion case must reach guarded routing.
         let write = client.socket.writable().await;
         assert!(write.is_ok());
         let sent = tokio::io::AsyncWriteExt::write_all(
@@ -310,8 +307,6 @@ async fn inspect_blocked_abort(fixture: &Fixture, client: &mut Client) {
         "body still owned at report checkpoint"
     );
     assert_eq!(fixture.events.count("body-complete"), 0);
-    // Probe the actual socket while the blocked resource and runtime remain
-    // live. Non-observation is bounded; it is not indefinite survival.
     client.assert_pending().await;
     assert_eq!(fixture.events.count("server-socket-drop"), 0);
     fixture.events.record("body-owned-after-report");
@@ -333,7 +328,6 @@ fn assert_completed_stream(fixture: &Fixture) {
     fixture.events.before("response-observed", "body-release");
 }
 
-// Terminal report checks belong to the separately bounded teardown owner.
 pub fn check_shutdown(
     case: &str,
     fixture: &Fixture,

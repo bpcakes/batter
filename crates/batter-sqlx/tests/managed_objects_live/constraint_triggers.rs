@@ -1,6 +1,3 @@
-//! Constraint triggers installed, changed, adopted, repaired and retired in the
-//! transaction that installs the routines they bind.
-
 use crate::verification::LockStatus;
 
 use super::verification::wait_for_lock;
@@ -15,7 +12,6 @@ use sqlx::{AssertSqlSafe, PgExecutor, PgPool};
 pub(super) const DEFERRED: &str = "DEFERRABLE INITIALLY DEFERRED";
 pub(super) const IMMEDIATE: &str = "DEFERRABLE INITIALLY IMMEDIATE";
 
-/// The table every firing of `check_record` appends its body version to.
 pub(super) fn check_log(schema: &str) -> String {
     format!(
         "CREATE TABLE {schema}.check_log (
@@ -65,7 +61,6 @@ pub(super) fn plain_check_trigger(schema: &str) -> Result<ManagedObject> {
     )?)
 }
 
-/// Body versions in firing order.
 pub(super) async fn fired<'e>(executor: impl PgExecutor<'e>, schema: &str) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT version FROM {schema}.check_log ORDER BY id"
@@ -83,8 +78,6 @@ pub(super) async fn insert<'e>(executor: impl PgExecutor<'e>, schema: &str) -> R
     Ok(())
 }
 
-/// The trigger holding `records_check`: oid, whether it is a constraint
-/// trigger, its enabled state and its definition.
 pub(super) async fn holder(pool: &PgPool, schema: &str) -> Result<(i64, bool, String, String)> {
     Ok(sqlx::query_as(
         "SELECT t.oid::bigint, t.tgconstraint <> 0, t.tgenabled::text, pg_get_triggerdef(t.oid)
@@ -97,7 +90,6 @@ pub(super) async fn holder(pool: &PgPool, schema: &str) -> Result<(i64, bool, St
     .await?)
 }
 
-/// The ledger row of `records_check`: kind, source checksum and rendered hash.
 pub(super) async fn ledger_row(
     fixture: &Fixture,
     pool: &PgPool,
@@ -138,7 +130,6 @@ async fn managed_constraint_trigger_bootstraps_with_its_new_function() -> Result
             [],
         )?;
         let migrator = fixture.pool(Role::Migrator).await?;
-        // Neither the function nor its constraint trigger exists beforehand.
         let applied = fixture.apply(&migrator, &objects.manifest).await?;
         require!(
             applied.created_or_replaced() == 2 && applied.unchanged() == 0,
@@ -153,7 +144,6 @@ async fn managed_constraint_trigger_bootstraps_with_its_new_function() -> Result
             ledger_row(fixture, &migrator).await?.0 == "constraint_trigger",
             "the ledger did not record the constraint trigger kind",
         )?;
-        // A write in a later transaction fires the installed body at commit.
         let mut transaction = migrator.begin().await?;
         insert(&mut *transaction, &schema).await?;
         require!(
@@ -196,7 +186,6 @@ async fn managed_constraint_trigger_reapply_executes_no_ddl() -> Result {
         let _ = fixture.apply(&migrator, &objects.manifest).await?;
         let catalog = catalog_state(&migrator, &schema).await?;
         let ledger = fixture.object_rows(&migrator).await?;
-        // A writer holding the trigger's table does not delay the re-apply.
         let again = fixture
             .apply_beside_writer(&migrator, &objects.manifest, "records")
             .await?;
@@ -204,7 +193,6 @@ async fn managed_constraint_trigger_reapply_executes_no_ddl() -> Result {
             again.created_or_replaced() == 0 && again.unchanged() == 2 && again.retired() == 0,
             "a repeated apply re-executed an unchanged constraint trigger",
         )?;
-        // The trigger's oid and xmin are part of the state.
         require!(
             catalog_state(&migrator, &schema).await? == catalog,
             "a repeated apply dropped and re-created the constraint trigger",
@@ -267,7 +255,6 @@ async fn managed_constraint_trigger_source_change_recreates_it() -> Result {
             changed_kind == kind && changed_source != source && changed_rendered != rendered,
             "the ledger did not record the changed source and rendering",
         )?;
-        // The re-created trigger checks at the end of each statement.
         let mut transaction = migrator.begin().await?;
         insert(&mut *transaction, &schema).await?;
         require!(
@@ -290,7 +277,6 @@ async fn managed_constraint_trigger_from_a_migration_is_adopted() -> Result {
     Fixture::run(async |fixture| {
         let schema = fixture.schema().to_owned();
         fixture.add_migration(check_log(&schema));
-        // The pre-managed form: a migration binds the body it can see.
         fixture.add_migration(format!(
             "CREATE FUNCTION {schema}.check_record() {}
              CREATE CONSTRAINT TRIGGER records_check AFTER INSERT OR UPDATE ON {schema}.records
@@ -422,7 +408,6 @@ async fn managed_constraint_trigger_retires_before_its_routine() -> Result {
         let migrator = fixture.pool(Role::Migrator).await?;
         let reader = fixture.pool(Role::Reader).await?;
         let _ = fixture.apply(&migrator, &installed.manifest).await?;
-        // Dropping the routine first would fail: the trigger depends on it.
         let retired = fixture.objects_with(
             PublicExecute::Revoke,
             [],
@@ -483,7 +468,6 @@ async fn managed_trigger_retirements_leave_the_other_trigger_kind_alone() -> Res
             )?;
             let _ = fixture.apply(&migrator, &installed.manifest).await?;
             let (oid, ..) = holder(&migrator, &schema).await?;
-            // The other kind under the retired identity is not the retired object.
             let retiring = fixture.objects_with(
                 PublicExecute::Revoke,
                 [check_function(&schema, "v1")?],
@@ -585,10 +569,6 @@ async fn managed_constraint_trigger_and_its_new_body_commit_together() -> Result
             ],
             [],
         )?;
-        // The next release changes the body and the constraint trigger, and
-        // adds a SQL routine reading a table the test holds. Validating its
-        // body waits for that table, which pauses apply after the constraint
-        // trigger's drop, with the table's lock held, and before its commit.
         let changed = fixture.objects_with(
             PublicExecute::Revoke,
             [
@@ -627,8 +607,6 @@ async fn managed_constraint_trigger_and_its_new_body_commit_together() -> Result
                 .await?;
             wait_for_lock(&observer, apply_pid, &schema, "records", "AccessExclusiveLock", LockStatus::Granted)
                 .await?;
-            // Neither the dropped trigger nor the re-created one is visible
-            // before commit, under either body: the write waits on the lock.
             let write = insert(&writer, &schema);
             tokio::pin!(write);
             tokio::select! {

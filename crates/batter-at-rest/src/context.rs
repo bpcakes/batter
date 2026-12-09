@@ -10,7 +10,6 @@ const TENANT_TOKEN_BINDING: u8 = 2;
 // Version and binding bytes, then one u16 length per component.
 const ROW_FRAMING_BYTES: usize = 2 + 5 * size_of::<u16>();
 const TENANT_TOKEN_FRAMING_BYTES: usize = 2 + 4 * size_of::<u16>();
-// The tenant-token encoding omits one binding component.
 const MAX_ROW_BYTES: usize =
     ROW_FRAMING_BYTES + 3 * MAX_CONTEXT_LABEL_BYTES + 2 * MAX_BINDING_COMPONENT_BYTES;
 const _: () = assert!(

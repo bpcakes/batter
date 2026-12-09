@@ -55,7 +55,6 @@ impl Error for ExampleError {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode, BoxError> {
-    // First statement, unwrapped: prints each panic's location, never its payload.
     std::panic::set_hook(batter::redacting_panic_hook());
     let Some(database_url) = std::env::var_os("DATABASE_URL") else {
         eprintln!("DATABASE_URL is required");
@@ -99,7 +98,6 @@ async fn main() -> Result<ExitCode, BoxError> {
     })
     .start_with_unix_signals()?;
 
-    // Default command diagnostics retain causes without formatting their contents.
     Ok(match owner.finish().await {
         Ok(success) => {
             println!(

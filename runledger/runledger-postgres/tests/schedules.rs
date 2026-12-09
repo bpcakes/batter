@@ -884,9 +884,6 @@ async fn schedule_active_state_policy_matrix_preserves_result_and_sql_parity() {
             .expect("seed schedule state for active-state policy matrix");
         assert_eq!(seeded.is_active, case.stored_is_active);
 
-        // Both policy routes receive structurally identical requests against the
-        // same persisted row. The ordinary path rolls back so catalog sync sees
-        // the exact original SQL state, including the schedule ID.
         let ordinary_request = JobScheduleUpsert {
             name: case.name,
             job_type: JobType::new(SCHEDULE_JOB),

@@ -1,10 +1,5 @@
-//! The polling task's waker, which a pending body's wait holds: who is
-//! woken when a question unwinds, and that every path out of the ending
-//! releases it.
-
 use super::*;
 
-/// A task waker that counts how often it is woken.
 #[derive(Default)]
 struct CountsWakes(AtomicUsize);
 
@@ -14,7 +9,6 @@ impl std::task::Wake for CountsWakes {
     }
 }
 
-/// Pending once, then trailers. Its destruction panics if asked to.
 struct PendingThenTrailers {
     polled: bool,
     _destroyed: Marker,
@@ -37,7 +31,6 @@ impl HttpBody for PendingThenTrailers {
     }
 }
 
-/// Poll `body` once with `waker`.
 fn poll_with(
     body: &mut Body,
     waker: &std::task::Waker,
@@ -45,7 +38,6 @@ fn poll_with(
     Pin::new(body).poll_frame(&mut Context::from_waker(waker))
 }
 
-/// A response whose body is `source`, with the context its scope handed out.
 async fn served(source: fn() -> Body) -> (axum::response::Response, Escaped) {
     served_with_budget(source, budget(60, 5)).await
 }
@@ -81,11 +73,6 @@ fn pending_then_trailers() -> Body {
     })
 }
 
-/// A question that unwinds was the body's last call into its source, and
-/// its scope is cancelled once that unwind is caught. Another task may be
-/// waiting in a pending poll of the same body: cancelling wakes it, so it
-/// polls again and gets the body's end instead of waiting for a wakeup that
-/// would never come.
 #[test]
 fn a_question_that_unwinds_still_wakes_a_pending_poll() {
     let capture = Capture::new();
@@ -149,7 +136,6 @@ fn yielding_data_releases_the_previous_poller_before_the_next_frame_wait() {
     });
 }
 
-/// A task waker that does nothing, counted by its handles.
 struct Quiet;
 
 #[allow(clippy::manual_noop_waker, reason = "its handles are counted")]
@@ -157,10 +143,6 @@ impl std::task::Wake for Quiet {
     fn wake(self: Arc<Self>) {}
 }
 
-/// The wait, and the task's waker in it, are released on every path out of
-/// the ending. Here the source's destruction unwinds: a holder that catches
-/// it and keeps the exhausted response keeps no handle to the task that
-/// polled it.
 #[test]
 fn an_ending_that_unwinds_still_releases_the_polling_tasks_waker() {
     let capture = Capture::new();
@@ -175,7 +157,6 @@ fn an_ending_that_unwinds_still_releases_the_polling_tasks_waker() {
             poll_with(response.body_mut(), std::task::Waker::noop())
         }))
         .is_err();
-        // The response is still held.
         let held_after = Arc::strong_count(&task);
         drop(response);
         (held_while_pending, unwound, held_after)
@@ -187,7 +168,6 @@ fn an_ending_that_unwinds_still_releases_the_polling_tasks_waker() {
 
 const WAKER_RELEASED: &str = "polling task's waker released";
 
-/// A task waker that marks the destruction of its last handle.
 struct MarksItsRelease;
 
 #[allow(
@@ -204,18 +184,10 @@ impl Drop for MarksItsRelease {
     }
 }
 
-/// A pending body's wait is created, polled and destroyed under one
-/// dispatcher, the one the body was handed over under, whichever subscriber
-/// the task that polls or drops it has current. A timer can carry tracing
-/// state of its own, as Tokio's does when built with it, and that state
-/// must be released by the subscriber it was created under. Here the wait's
-/// release is seen through the task waker it holds.
 #[test]
 fn a_pending_bodys_wait_is_released_under_the_hand_over_subscriber() {
     for timer_fired in [false, true] {
         let requests = Capture::new();
-        // Both at TRACE, so that a timer's own tracing state, where the build
-        // has any, exists under them.
         let handed_over = Capture::with_max_level(tracing::Level::TRACE);
         let polling = Capture::with_max_level(tracing::Level::TRACE);
         paused(&requests, async {

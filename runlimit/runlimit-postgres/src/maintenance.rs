@@ -4,8 +4,6 @@ use crate::{
     transaction::{BoundedConnection, ConnectionOutcome, Maintenance},
 };
 
-/// Deletes at most `maximum_rows` expired fixed windows in one bounded
-/// transaction and returns how many it removed.
 pub(crate) async fn run_cleanup_transaction(
     connection: &mut BoundedConnection<Maintenance>,
     maximum_rows: u32,

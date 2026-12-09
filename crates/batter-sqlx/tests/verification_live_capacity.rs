@@ -31,8 +31,6 @@ async fn verification_uses_one_snapshot_for_concurrent_acl_changes() -> Result {
             Box::pin(async move {
                 let mut blocker = PgConnection::connect(&fixture.url).await?;
                 let mut mutator = PgConnection::connect(&fixture.url).await?;
-                // Ownership avoids a membership lookup during the early ledger
-                // lock; this barrier exercises the later catalog snapshot read.
                 exec(
                     &mut fixture.admin,
                     format!(
@@ -98,9 +96,6 @@ async fn verification_uses_one_snapshot_for_concurrent_acl_changes() -> Result {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
 
-                // Commit a new grant only after the verifier's repeatable-read
-                // snapshot exists. The report must not mix this ACL with its
-                // pre-change catalog view.
                 let table = format!("{}.{}", quote(&names.schema_a), quote(&names.table_a));
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "GRANT DELETE ON {table} TO {}",

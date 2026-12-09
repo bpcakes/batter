@@ -1,13 +1,14 @@
 use runledger_core::jobs::{
-    JobEventType, JobFailureKind, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
+    JobEventType, JobStatus, JobType, StepKey, WorkflowRunEnqueueBuilder,
     WorkflowStepEnqueueBuilder, WorkflowType,
 };
 use runledger_postgres::jobs::{
     CompareAndRequeueJob, CompareAndRequeueJobOutcome, JobEnqueue, JobEnqueueDisposition,
-    JobFailureUpdate, JobOrdinaryProgressUpdate, JobRequeueStatePolicy, JobScope,
-    RequeueableJobStatus, cancel_job, compare_and_requeue_job, compare_and_requeue_job_tx,
-    complete_job_failure, enqueue_job_with_outcome_tx, enqueue_workflow_run, get_job_by_id,
-    heartbeat_job, list_job_events, list_workflow_steps, update_job_ordinary_progress,
+    JobFailureUpdate, JobFailureUpdateKind, JobLeaseIdentity, JobOrdinaryProgressUpdate,
+    JobRequeueStatePolicy, JobScope, RequeueableJobStatus, cancel_job, compare_and_requeue_job,
+    compare_and_requeue_job_tx, complete_job_failure_with_outcome_for_lease,
+    enqueue_job_with_outcome_tx, enqueue_workflow_run, get_job_by_id, heartbeat_job,
+    list_job_events, list_workflow_steps, update_job_ordinary_progress,
 };
 use runledger_postgres::{DbPool, Error};
 use runledger_test_support::{setup_ephemeral_pool, teardown_ephemeral_pool};
@@ -599,10 +600,6 @@ async fn keyed_enqueue_composes_with_compare_and_requeue_without_lock_upgrade_de
         .expect("transaction B must publish its backend pid")
         .expect("transaction B backend pid sender must remain alive");
 
-    // With FOR NO KEY UPDATE, B waits during its keyed lookup. The previous
-    // FOR SHARE behavior let B reach compare-and-requeue while A retained its
-    // shared lock; A's matching mutation then formed a lock-upgrade cycle and
-    // PostgreSQL aborted one transaction with SQLSTATE 40P01.
     timeout(
         Duration::from_secs(2),
         wait_until_backend_is_blocked_by(&pool, pid_b, pid_a),
@@ -963,18 +960,14 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
     )
     .await
     .expect("persist resumable progress before dead letter");
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        claim.id,
-        claim.run_number,
-        claim.attempt,
-        worker_id,
-        &JobFailureUpdate::new(
-            JobFailureKind::Terminal,
-            "job.test.dead_letter",
-            "dead letter before recovery",
-            None,
-        ),
+        JobLeaseIdentity::new(claim.id, claim.run_number, claim.attempt, worker_id),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Terminal,
+            code: "job.test.dead_letter",
+            message: "dead letter before recovery",
+        },
     )
     .await
     .expect("dead-letter job");
@@ -1008,21 +1001,22 @@ async fn dead_lettered_status_is_requeueable_with_an_exact_run_match() {
     assert_eq!(second_claim.run_number, 2);
     assert_eq!(second_claim.progress_done, Some(900));
     assert_eq!(second_claim.checkpoint, Some(checkpoint));
-    complete_job_failure(
+    complete_job_failure_with_outcome_for_lease(
         &pool,
-        second_claim.id,
-        second_claim.run_number,
-        second_claim.attempt,
-        second_claim
-            .worker_id
-            .as_deref()
-            .expect("second claimed worker id"),
-        &JobFailureUpdate::new(
-            JobFailureKind::Terminal,
-            "job.test.dead_letter_again",
-            "dead letter before reset recovery",
-            None,
+        JobLeaseIdentity::new(
+            second_claim.id,
+            second_claim.run_number,
+            second_claim.attempt,
+            second_claim
+                .worker_id
+                .as_deref()
+                .expect("second claimed worker id"),
         ),
+        &JobFailureUpdate {
+            kind: JobFailureUpdateKind::Terminal,
+            code: "job.test.dead_letter_again",
+            message: "dead letter before reset recovery",
+        },
     )
     .await
     .expect("dead-letter preserved recovery run");

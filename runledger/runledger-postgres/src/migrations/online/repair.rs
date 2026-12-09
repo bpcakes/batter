@@ -1,8 +1,3 @@
-//! An INVALID observation is not authority to drop a later name occupant.
-//! Keep object validation and removal in one bounded metadata transaction.
-//! A refused lock leaves nothing changed, so the whole attempt is retried
-//! briefly instead of queuing an exclusive lock behind queue traffic.
-
 use std::time::Duration;
 
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
@@ -11,29 +6,18 @@ use tokio::time::Instant;
 use super::{IndexState, OnlineIndex, OnlineIndexProblem, check_valid, index_state, problem};
 use crate::{OnlineIndexRollbackError, RunledgerDatabase, SchemaCompatibilityError};
 
-/// Time after the first attempt within which a refused attempt is retried.
 const LOCK_RETRY_BUDGET: Duration = Duration::from_secs(5);
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_RETRY_DELAY: Duration = Duration::from_millis(250);
 
-/// Opens the metadata transaction with its bounds in the same simple query.
-/// The outer concurrent-build session has lifted its timeouts, so a separate
-/// SET exchange would leave the server idle in this transaction without any
-/// bound until it arrived. The transaction and idle bounds end the whole
-/// session, not a statement: a stalled client must not keep the exclusive
-/// table lock, and that also releases the session's migration lock. The
-/// caller retains the failures. SET LOCAL disappears on both acknowledged
-/// commit and rollback.
+// BEGIN and SET LOCAL must share one simple query: the outer session lifted
+// timeouts, so a separate SET round trip would leave an unbounded lock window.
 const BOUNDED_BEGIN: &str = "BEGIN; SET LOCAL lock_timeout = '100ms';
      SET LOCAL statement_timeout = '1s';
      SET LOCAL idle_in_transaction_session_timeout = '1s';
      SELECT CASE WHEN pg_catalog.current_setting('transaction_timeout', true) IS NOT NULL
                  THEN pg_catalog.set_config('transaction_timeout', '1s', true) END";
 
-/// Returns false when the locked object has become a valid canonical index.
-/// The connection is already marked close-on-drop by the owning entrypoint.
-/// Only native `55P03` with an acknowledged rollback is retried; each attempt
-/// rechecks identity under its own locks. Other outcomes return at once.
 pub(super) async fn remove_invalid(
     conn: &mut PgConnection,
     database: &RunledgerDatabase,
@@ -53,8 +37,6 @@ pub(super) async fn remove_invalid(
     }
 }
 
-/// Admission of further attempts after refused ones, against one absolute
-/// deadline taken before the first attempt.
 struct RetryBudget {
     deadline: Instant,
     delay: Duration,
@@ -68,10 +50,6 @@ impl RetryBudget {
         }
     }
 
-    /// Waits out the next backoff and returns whether another attempt may
-    /// start. Both the planned wake and the actual one are checked: a task
-    /// resumed late, after the deadline, returns false so the caller reports
-    /// its last refusal instead of starting a transaction outside the budget.
     async fn backoff(&mut self) -> bool {
         if Instant::now() + self.delay >= self.deadline {
             return false;
@@ -82,7 +60,6 @@ impl RetryBudget {
     }
 }
 
-/// A rolled-back attempt whose index or table lock was not available.
 fn lock_refused(error: &SchemaCompatibilityError) -> bool {
     matches!(
         error,
@@ -114,9 +91,6 @@ async fn settle(
     match result {
         Ok(true) => {
             tx.commit().await.map_err(|cause| {
-                // The native unconfirmed-commit classification that
-                // Error::commit_unconfirmed wraps for crate::Error results;
-                // no SQLSTATE grants replay.
                 SchemaCompatibilityError::OnlineIndexRepairCommitUnconfirmed(
                     crate::CommitUnconfirmed::new("remove interrupted online index", cause),
                 )
@@ -136,9 +110,8 @@ async fn settle(
     }
 }
 
-/// A server error in a bound statement aborts the block its BEGIN opened, but
-/// SQLx returns before recording a transaction. End that block explicitly so
-/// the session can restore its profile; ROLLBACK outside a block only warns.
+// Keep explicit ROLLBACK even though SQLx 0.9.1 may queue one on error: the
+// aborted txn block must end before restoring the session profile.
 async fn end_failed_begin(conn: &mut PgConnection, cause: sqlx::Error) -> SchemaCompatibilityError {
     match sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await {
         Ok(_) => cause.into(),
@@ -246,7 +219,6 @@ mod tests {
             sleeping,
             "the first backoff is planned well before the deadline"
         );
-        // Resume the sleeping backoff only once the whole budget has elapsed.
         tokio::time::advance(LOCK_RETRY_BUDGET).await;
         assert!(!backoff.await, "a late wake must return the last refusal");
         assert!(Instant::now() >= deadline);

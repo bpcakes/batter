@@ -100,13 +100,9 @@ use crate::verification::{Identifier, QualifiedName, RoutineSignature, temporary
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::HashSet, fmt};
 
-/// Combined bound on declared objects plus retirements in one manifest.
 pub(crate) const MAX_MANAGED_OBJECTS: usize = 10_000;
-/// Bound on one object's source statement.
 pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
-/// Bound on the sum of every object's source statement.
 pub(crate) const MAX_MANIFEST_SOURCE_BYTES: usize = 64 * 1024 * 1024;
-/// Ledger identity of the row that records the applied set digest.
 pub(crate) const SET_ROW: &str = "manifest";
 
 /// The PostgreSQL object kind a managed entry or retirement names.
@@ -151,8 +147,6 @@ impl ManagedObjectKind {
         }
     }
 
-    /// Whether the kind is a table trigger of either form, identified by its
-    /// table and name; otherwise it is a routine identified by its signature.
     pub(crate) const fn is_trigger(self) -> bool {
         match self {
             Self::Function | Self::Procedure => false,
@@ -160,7 +154,6 @@ impl ManagedObjectKind {
         }
     }
 
-    /// Whether the kind is a function or procedure, which can hold `EXECUTE`.
     pub(crate) const fn is_routine(self) -> bool {
         match self {
             Self::Function | Self::Procedure => true,
@@ -168,7 +161,6 @@ impl ManagedObjectKind {
         }
     }
 
-    /// The object keyword of `DROP` (and, for routines, of `REVOKE ... ON`).
     pub(crate) const fn sql_keyword(self) -> &'static str {
         match self {
             Self::Function => "FUNCTION",
@@ -178,7 +170,6 @@ impl ManagedObjectKind {
     }
 }
 
-/// Structural identity shared by entries and retirements.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Identity {
     Routine(RoutineSignature),

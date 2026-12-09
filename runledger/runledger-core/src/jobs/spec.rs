@@ -2,19 +2,13 @@ use std::collections::BTreeMap;
 
 use super::{JobType, JobTypeName};
 
-/// Default values applied when syncing catalog jobs to `job_definitions`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobDefinitionSettings {
-    /// Definition version written for catalog jobs.
     pub version: i32,
-    /// Default maximum attempts written for catalog jobs.
     pub max_attempts: i32,
-    /// Default execution timeout, in seconds, written for catalog jobs.
     pub default_timeout_seconds: i32,
-    /// Default queue priority written for catalog jobs.
     pub default_priority: i32,
-    /// Whether catalog jobs should be synced as enabled.
     pub is_enabled: bool,
 }
 
@@ -25,7 +19,6 @@ impl Default for JobDefinitionSettings {
 }
 
 impl JobDefinitionSettings {
-    /// Creates the default catalog definition values.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -37,35 +30,30 @@ impl JobDefinitionSettings {
         }
     }
 
-    /// Sets the definition version written for catalog jobs.
     #[must_use]
     pub const fn version(mut self, version: i32) -> Self {
         self.version = version;
         self
     }
 
-    /// Sets the default maximum attempts written for catalog jobs.
     #[must_use]
     pub const fn max_attempts(mut self, max_attempts: i32) -> Self {
         self.max_attempts = max_attempts;
         self
     }
 
-    /// Sets the default execution timeout, in seconds, written for catalog jobs.
     #[must_use]
     pub const fn timeout_seconds(mut self, default_timeout_seconds: i32) -> Self {
         self.default_timeout_seconds = default_timeout_seconds;
         self
     }
 
-    /// Sets the default queue priority written for catalog jobs.
     #[must_use]
     pub const fn priority(mut self, default_priority: i32) -> Self {
         self.default_priority = default_priority;
         self
     }
 
-    /// Sets whether catalog jobs should be synced as enabled.
     #[must_use]
     pub const fn enabled(mut self, is_enabled: bool) -> Self {
         self.is_enabled = is_enabled;
@@ -82,7 +70,6 @@ impl JobDefinitionSettings {
         if self.default_timeout_seconds <= 0 {
             return Err("default_timeout_seconds");
         }
-        // default_priority intentionally accepts zero and negative values.
         Ok(())
     }
 }
@@ -162,7 +149,6 @@ impl JobSpec {
     }
 }
 
-/// A validated producer-side collection requiring no handler or provider clients.
 #[derive(Debug, Clone, Default)]
 pub struct JobSpecs(BTreeMap<JobTypeName, JobSpec>);
 

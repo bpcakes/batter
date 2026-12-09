@@ -44,7 +44,6 @@ pub(crate) fn owner() -> OperationOwner {
     OperationOwner::new(Duration::from_secs(5)).unwrap()
 }
 
-/// The shared registration vocabulary, or a documented placeholder.
 fn name_ok(value: &str) -> bool {
     value == INVALID_NAME
         || value == OVERFLOW_NAME
@@ -55,7 +54,6 @@ fn name_ok(value: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
 }
 
-/// Sorted label keys of each metric and whether their values are documented.
 fn documented(name: &str, values: &[&str]) -> Option<(&'static [&'static str], bool)> {
     Some(match (name, values) {
         (OPERATION_COMPLETIONS | OPERATION_DURATION | RETRY_ATTEMPTS, [operation, outcome]) => (
@@ -93,7 +91,6 @@ fn documented(name: &str, values: &[&str]) -> Option<(&'static [&'static str], b
     })
 }
 
-/// Every emitted label belongs to its documented closed domain or name table.
 pub(crate) fn assert_catalog(capture: &Capture) {
     for (name, labels) in capture.series() {
         let keys: Vec<&str> = labels.iter().map(|(k, _)| k.as_str()).collect();
@@ -163,7 +160,6 @@ async fn each_operation_outcome_records_one_completion_and_duration() {
     .await;
     assert!(dropped.is_err());
 
-    // `panicked` is covered separately; every other outcome occurred once.
     for outcome in OUTCOMES
         .into_iter()
         .filter(|outcome| *outcome != "panicked")
@@ -258,7 +254,6 @@ async fn retry_attempts_are_counted_separately_from_operations() {
         ),
         1.0
     );
-    // Neither attempts nor foundation-owned backoff waits are operations.
     assert_eq!(capture.samples(OPERATION_COMPLETIONS), []);
     assert_eq!(capture.samples(OPERATION_DURATION), []);
     assert_catalog(&capture);
@@ -303,7 +298,6 @@ async fn rejection_storm_under_a_saturated_recorder_keeps_decisions_and_bounds()
     assert_eq!(decision(&complete, "admitted"), 1.0);
     assert_eq!(decision(&complete, "overloaded"), STORM as f64);
     assert_eq!(decision(&complete, "closed"), 1.0);
-    // Only the parked admitted work is an operation; refusals add none.
     assert_eq!(complete.samples(OPERATION_COMPLETIONS).len(), 1);
     assert_eq!(
         complete.count(
@@ -312,11 +306,8 @@ async fn rejection_storm_under_a_saturated_recorder_keeps_decisions_and_bounds()
         ),
         1.0
     );
-    // Rejection by the recorder is neither retried nor reported to Batter:
-    // both recorders received exactly one registration per decision.
     assert_eq!(complete.registrations(), saturated.registrations());
     assert_eq!(saturated.discarded(), saturated.registrations() - 5);
-    // A storm adds samples to existing series, never new series.
     assert_eq!(
         complete
             .series()
@@ -414,8 +405,6 @@ async fn process_tasks_cleanup_and_shutdown_record_bounded_outcomes() {
         1.0
     );
     assert_eq!(capture.samples(SHUTDOWN_DURATION).len(), 1);
-    // A process admission is recorded before its task's exit, and both before
-    // the shutdown that an application root may use as its flush signal.
     let admitted = capture
         .first(
             ADMISSION_DECISIONS,

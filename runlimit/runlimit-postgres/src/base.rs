@@ -1,8 +1,3 @@
-//! The pool, runtime bounds and observer every `PostgreSQL` limiter owns, and
-//! the one way each of them migrates, reaches a connection and reports. Both
-//! quota limiters also time, validate, clean up and observe through the
-//! wrappers here rather than through copies of their own.
-
 use std::{
     fmt,
     future::Future,
@@ -24,7 +19,6 @@ use crate::{
     },
 };
 
-/// The state shared by every limiter, generic over its observer trait object.
 pub(crate) struct PgLimiterBase<O: ?Sized> {
     pool: PgPool,
     schema: PostgresSchema,
@@ -73,8 +67,6 @@ impl<O: ?Sized> PgLimiterBase<O> {
         self.observer.as_deref()
     }
 
-    /// Formats the limiter called `name`. The observer is reported only as
-    /// present or absent, so the output is marked non-exhaustive.
     pub(crate) fn fmt_debug(&self, name: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct(name)
@@ -85,17 +77,8 @@ impl<O: ?Sized> PgLimiterBase<O> {
             .finish_non_exhaustive()
     }
 
-    /// Applies one bundled migration `history`, ignoring unrelated versions
-    /// in a shared history, in the limiter's schema.
-    ///
-    /// One acquired connection first checks the schema and pins its
-    /// session's `search_path` to it, so the migrator, its history table and
-    /// every migration resolve names only in `pg_catalog` and the schema. A
-    /// fresh migrator over the bundled migrations runs on that connection,
-    /// so only published SQL runs, under the default history table. The
-    /// connection is then always closed rather than returned to the pool: its
-    /// session keeps the pinned path and, after an error or cancellation, may
-    /// hold the migrator's session-scoped lock.
+    // Always close the migration connection instead of returning it to the pool:
+    // its session keeps a pinned search_path and may still hold the migrator lock.
     #[expect(
         clippy::disallowed_methods,
         reason = "the one place the bundled migrations run"
@@ -133,8 +116,6 @@ impl<O: ?Sized> PgLimiterBase<O> {
         BoundedConnection::acquire(&self.pool, self.config, self.schema.clone()).await
     }
 
-    /// Runs one bounded cleanup `transaction` that removes at most
-    /// `maximum_rows` rows. A zero limit performs no database work.
     async fn cleanup(
         &self,
         maximum_rows: u32,
@@ -154,8 +135,6 @@ impl<O: ?Sized> PgLimiterBase<O> {
     }
 }
 
-/// The migration histories this crate publishes, the only ones
-/// [`PgLimiterBase::migrate`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BundledHistory {
     FixedWindow,
@@ -163,17 +142,7 @@ pub(crate) enum BundledHistory {
     Attempts,
 }
 
-/// Quota limiters report through the backend-neutral [`Observer`]. Callbacks
-/// run only after the operation has released its connection.
-///
-/// The `observed_*` wrappers are the one timing and reporting path of both
-/// quota limiters: each measures wall-clock time around the whole operation,
-/// connection acquisition included, and reports its result once. Each takes
-/// the operation as a function and builds its future inside, so a caller's
-/// future holds the admission state machine once rather than also keeping
-/// the moved-in argument.
 impl PgLimiterBase<dyn Observer> {
-    /// Runs one check's `admission` and reports it.
     pub(crate) async fn observed_check<P: RateLimitPolicy + ?Sized, F>(
         &self,
         check: &Check<'_, P>,
@@ -188,9 +157,6 @@ impl PgLimiterBase<dyn Observer> {
         result
     }
 
-    /// Validates `checks`, builds and runs the batch's `admission` only when
-    /// they form a valid batch, and reports the batch either way. A rejected
-    /// batch never calls `admission`, so it never acquires a connection.
     pub(crate) async fn observed_batch<P: RateLimitPolicy, F>(
         &self,
         checks: &[Check<'_, P>],
@@ -208,9 +174,6 @@ impl PgLimiterBase<dyn Observer> {
         result
     }
 
-    /// Runs one bounded cleanup `transaction` that removes at most
-    /// `maximum_rows` rows, and reports it. A zero limit performs no database
-    /// work and is reported as confirmed with nothing removed.
     pub(crate) async fn observed_cleanup(
         &self,
         maximum_rows: u32,
@@ -312,8 +275,6 @@ mod tests {
         }
     }
 
-    // The pool points at a closed port, so either path reaching for a
-    // connection would fail instead of returning these results.
     #[tokio::test]
     async fn both_quota_limiters_validate_skip_and_observe_through_one_path() {
         let pool = PgPoolOptions::new()
@@ -345,8 +306,6 @@ mod tests {
         assert_eq!(*gcra_observer.0.lock().unwrap(), observed);
     }
 
-    /// An admission whose future is large and holds its state across an
-    /// await.
     async fn large_admission<T>(outcome: T) -> T {
         let state = [7_u8; 4096];
         tokio::task::yield_now().await;
@@ -354,9 +313,6 @@ mod tests {
         outcome
     }
 
-    // Each wrapper builds the admission future inside itself, so its own
-    // future holds that state machine once instead of also keeping a moved-in
-    // copy, which once doubled every check future past Tokio's boxing size.
     #[tokio::test]
     async fn the_observed_wrappers_hold_the_admission_future_once() {
         let pool = PgPoolOptions::new()

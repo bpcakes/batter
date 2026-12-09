@@ -99,8 +99,6 @@ pub async fn descendant_closure(
         Err(ProcessAdmissionError::Closed) => ChildAdmission::Rejected,
         Err(_) => panic!("unexpected descendant/closure race outcome"),
     };
-    // The deadline can drop the receiver before the test releases it. A
-    // successful send also does not exclude an abort racing the final poll.
     let released = release.send(()).is_ok();
     match parent.wait().await {
         Ok(()) => {

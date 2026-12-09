@@ -16,8 +16,6 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-// Invalid config guards must return before any database work; this URL should
-// never be contacted by these tests.
 const UNUSED_LAZY_POOL_URL: &str = "postgres://postgres:postgres@127.0.0.1:65535/runledger";
 
 fn lazy_pool() -> runledger_postgres::DbPool {

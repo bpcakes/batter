@@ -22,6 +22,7 @@ test-support = ["dep:postgres-test-harness", "dep:batter-test-support", "dep:tok
 
 [dependencies]
 uuid = { version = "1", features = ["v4"] }
+serde_json = "1"
 sha2 = "0.11.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 postgres-test-harness = { version = "0.2.0", git = "https://github.com/bpcakes/postgres-test-harness.git", rev = "3d525e6fc5745ce2e2437c7997de5cccdecff4ac", default-features = false, optional = true }
@@ -29,9 +30,10 @@ batter-test-support = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 batter-core.workspace = true
 # Pin the SQLx facade (which in turn pins sqlx-postgres and sqlx-core by exact
-# version) for the one-dispatch decision contract: sqlx-postgres 0.9.1 retries
-# selected stale-plan Bind errors outside an explicit transaction.
-sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "uuid"] }
+# version) to the wire-tested 0.9.1 driver so the decision read's wire contract
+# (at most one Bind-phase stale-plan reprepare, zero Execute-phase resends)
+# matches the driver actually compiled.
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "uuid"] }
 
 [dev-dependencies]
 tracing.workspace = true
@@ -41,7 +43,7 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 # package enabling it.
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await-macro"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util", "net", "io-util"] }
-sqlx = { version = "=0.9.0", default-features = false, features = ["tls-rustls-ring", "macros"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["tls-rustls-ring", "macros", "json", "sqlx-toml"] }
 batter-test-support.workspace = true
 
 [[test]]

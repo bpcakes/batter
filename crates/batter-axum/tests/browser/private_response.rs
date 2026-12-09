@@ -21,7 +21,6 @@ const POLICIES: [(PrivateResponsePolicy, &str); 2] = [
     (PrivateResponsePolicy::NoReferrer, "no-referrer"),
 ];
 
-/// Each public way of applying private headers to a router.
 #[derive(Clone, Copy, Debug)]
 enum Layering {
     Compatibility,
@@ -260,7 +259,6 @@ async fn nested_layers_keep_the_strictest_referrer_in_either_order() {
         let response = router.oneshot(request("/ok")).await.unwrap();
         assert_private(response.headers(), referrer);
     }
-    // A rewrite between the layers leaves only the outer selection.
     let route = Router::new().route("/ok", get(|| async { StatusCode::NO_CONTENT }));
     let rewritten = no_referrer
         .wrap(route)

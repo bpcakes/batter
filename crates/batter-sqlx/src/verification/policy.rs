@@ -220,7 +220,6 @@ impl RoutineSignature {
         &self.display
     }
 
-    /// Return the structurally constructed, identifier-quoted SQL identity.
     pub(crate) fn quoted(&self) -> &str {
         &self.display
     }
@@ -258,9 +257,7 @@ pub enum AdditionalMigrations {
 /// One expected successful migration ledger row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MigrationExpectation {
-    /// Migration version recorded by the ledger.
     pub(crate) version: i64,
-    /// Expected migration checksum.
     pub(crate) checksum: Vec<u8>,
 }
 
@@ -292,11 +289,8 @@ impl MigrationExpectation {
 /// checksum value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MigrationPolicy {
-    /// Qualified migration ledger relation.
     pub(crate) ledger: QualifiedName,
-    /// Rows that must exist, be successful and match their checksums.
     pub(crate) required: Vec<MigrationExpectation>,
-    /// Compatibility policy for rows after the required set.
     pub(crate) additional: AdditionalMigrations,
 }
 

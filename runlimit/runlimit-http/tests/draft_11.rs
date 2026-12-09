@@ -1,7 +1,4 @@
 //! Golden `draft-ietf-httpapi-ratelimit-headers-11` fields.
-//!
-//! `-11` is expired but stays selectable for clients that parse it, so these
-//! values pin its wire format byte for byte.
 
 #[path = "fixtures/decisions.rs"]
 mod fixtures;

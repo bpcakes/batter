@@ -75,7 +75,6 @@ fn assemble(handle: ShutdownHandle, calls: Arc<AtomicUsize>) -> Router {
                 },
             ),
         )
-        // Adding an application route here needs no per-route observation layer.
         .route("/new", get(|| async { StatusCode::CREATED }))
         .route_layer(middleware::from_fn_with_state(
             RequestPolicy::new(
@@ -185,7 +184,6 @@ async fn complete_router_observes_probes_rejections_fallback_and_new_routes_once
         } else {
             (503, "server_error", 503, "server_error")
         };
-        // Router::route_layer also gates a matched path's method fallback.
         for text in [
             check(
                 &router,

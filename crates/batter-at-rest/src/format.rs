@@ -207,10 +207,9 @@ impl Envelope {
         }
         let mut decoder = Decoder::new(bytes);
         decoder.magic(ENVELOPE_MAGIC)?;
-        let descriptor_bytes = decoder.length_prefixed_u16()?;
-        let descriptor = ContentDescriptor::decode(descriptor_bytes)?;
-        let wrapped_bytes = decoder.length_prefixed_u16()?;
-        let wrapped_key = WrappedKey::decode_for(&descriptor, wrapped_bytes)?;
+        let descriptor = decoder.decode_length_prefixed_u16(ContentDescriptor::decode)?;
+        let wrapped_key = decoder
+            .decode_length_prefixed_u16(|bytes| WrappedKey::decode_for(&descriptor, bytes))?;
         decoder.finish()?;
         Ok(Self {
             descriptor,
@@ -423,7 +422,7 @@ impl<'a> BorrowedSealedPayload<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
         let mut decoder = Decoder::new(bytes);
         decoder.magic(SEALED_MAGIC)?;
-        let envelope = Envelope::decode(decoder.length_prefixed_u16()?)?;
+        let envelope = decoder.decode_length_prefixed_u16(Envelope::decode)?;
         let body_length = usize::try_from(decoder.u32()?).map_err(|_| Error::MalformedEncoding)?;
         validate_body_length(body_length)?;
         let ciphertext = decoder.take(body_length)?;
@@ -569,9 +568,16 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    fn length_prefixed_u16(&mut self) -> Result<&'a [u8], Error> {
+    fn decode_length_prefixed_u16<T>(
+        &mut self,
+        decode: impl FnOnce(&'a [u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let length = usize::from(self.u16()?);
-        self.take(length)
+        let bytes = self.take(length)?;
+        decode(bytes).map_err(|error| match error {
+            Error::TrailingData => Error::MalformedEncoding,
+            other => other,
+        })
     }
 
     fn finish(self) -> Result<(), Error> {

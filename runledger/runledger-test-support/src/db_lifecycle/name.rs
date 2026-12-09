@@ -2,8 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static DATABASE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// A single lowercase ASCII SQL identifier. CREATE, catalog observation and
-/// DROP all use its exact bytes. Only free-form inputs undergo normalization.
+// Exact lowercase ASCII SQL identifier shared verbatim by CREATE, catalog lookup, and DROP.
 #[derive(Clone)]
 pub(super) struct DatabaseName(String);
 

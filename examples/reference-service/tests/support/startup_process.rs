@@ -1,4 +1,3 @@
-// Suite-specific signal controls on the existing private Unix process owner.
 #[allow(dead_code, reason = "shared support; this crate uses part of it")]
 #[path = "../../../../test-support/process/capture.rs"]
 mod capture;
@@ -12,7 +11,6 @@ pub mod launch;
 #[path = "../../../../test-support/process/timing.rs"]
 mod timing;
 
-/// Static proof printed only after a child's typed assertions pass.
 const CLEANUP_PROOF: &str = "startup-child:owned-cleanup-complete";
 pub const AUTH_TOKEN: &str = "fixture-token";
 pub const SIGNAL_LISTENERS_READY: &str = "signal-listeners-ready";
@@ -41,7 +39,6 @@ mod watchdog {
     const REAP_LIMIT: Duration = Duration::from_secs(8);
     const BIND_LIMIT: Duration = Duration::from_secs(20);
 
-    /// A Unix signal selected by one process case.
     #[derive(Clone, Copy, Debug)]
     pub enum Signal {
         Term,
@@ -110,7 +107,6 @@ mod watchdog {
             .env("BATTER_PROVIDER_CAPACITY", "1");
     }
 
-    /// A launched process with separately bounded stdout and stderr capture.
     struct SeparateChild {
         child: Child,
         stdout: Capture,
@@ -235,8 +231,6 @@ mod watchdog {
                 .map_err(|error| error.to_string())?
                 .is_some()
             {
-                // The child exited between the liveness check and /bin/kill.
-                // Its cached status and captured streams remain available to wait().
                 Ok(SignalRequest::AlreadyExited)
             } else {
                 Err(format!(
@@ -367,7 +361,6 @@ mod watchdog {
 
     impl Drop for SeparateChild {
         fn drop(&mut self) {
-            // Reap before the capture fields join their readers.
             if !matches!(self.child.try_wait(), Ok(Some(_))) {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
@@ -394,8 +387,6 @@ mod watchdog {
             Ok(())
         }
 
-        /// Assertion child: ordinary success, empty application stderr and the
-        /// static proof. Rust test-harness banners share stdout with events.
         fn assertion_child(&self, events: &[&str], forbidden: &[&str]) -> Result<(), String> {
             self.check(forbidden)?;
             safe_validate(&self.stdout, events, &[], "assertion child stdout")?;
@@ -447,7 +438,6 @@ mod watchdog {
         }
     }
 
-    /// A `child_fixture` process running a typed startup assertion scenario.
     pub struct StartupChild(SeparateChild);
     impl StartupChild {
         pub fn start(stage: &str, endpoint: &str) -> io::Result<Self> {
@@ -468,19 +458,14 @@ mod watchdog {
             Ok(Self(child))
         }
 
-        /// Stop a child after parent-side setup failed and retain bounded,
-        /// secret-free stream evidence for the returned test failure.
         pub fn abort_diagnostics(self, forbidden: &[&str]) -> String {
             self.0.abort_diagnostics(forbidden)
         }
 
-        /// Wait for a `batter-fixture:` event before acting on the child.
         pub fn wait_event(&mut self, event: &str, limit: Duration) -> Result<(), String> {
             self.0.wait_event(event, limit)
         }
 
-        /// Request one signal after acknowledgement if the child is still running,
-        /// then require typed success and retain its captured diagnostics.
         pub fn stop(
             self,
             signal: Signal,
@@ -491,8 +476,6 @@ mod watchdog {
                 .finish(events, forbidden)
         }
 
-        /// Require the OS to accept one signal request for a child that was not
-        /// already observed exited, retaining ownership for a separate wait.
         pub fn request_stop(mut self, signal: Signal, forbidden: &[&str]) -> Result<Self, String> {
             if self.0.signal(signal)? != SignalRequest::Accepted {
                 let run = self.0.wait(REAP_LIMIT)?;
@@ -505,7 +488,6 @@ mod watchdog {
             Ok(self)
         }
 
-        /// Require typed success without sending any signal.
         pub fn finish(self, events: &[&str], forbidden: &[&str]) -> Result<(), String> {
             self.0.wait(REAP_LIMIT)?.assertion_child(events, forbidden)
         }
@@ -518,7 +500,6 @@ mod watchdog {
         ProductionRunningSuccess,
     }
 
-    /// A separately built executable, never a Rust test-harness child.
     pub struct ExecutableChild {
         child: SeparateChild,
         kind: ExecutableKind,
@@ -542,8 +523,6 @@ mod watchdog {
         }
 
         pub fn start_production(endpoint: &str) -> io::Result<Self> {
-            // Cargo builds both package binaries for the same test invocation and
-            // toolchain; no stale executable is discovered from the environment.
             let mut command = Command::new(env!("CARGO_BIN_EXE_batter-example-reference-service"));
             configure(&mut command, endpoint, "127.0.0.1:0");
             command.stdin(Stdio::null());
@@ -556,8 +535,6 @@ mod watchdog {
             })
         }
 
-        /// Start the real production executable with fast, bounded native worker
-        /// timings for the isolated provider-effect acceptance probe.
         pub fn start_provider_worker(
             endpoint: &str,
             provider_base_url: &str,
@@ -586,9 +563,6 @@ mod watchdog {
             })
         }
 
-        /// Start the production worker with three native execution slots and one
-        /// provider permit so the live probe can observe bounded waiting while
-        /// an accepted request remains behind its response barrier.
         pub fn start_admission_worker(
             endpoint: &str,
             provider_base_url: &str,
@@ -617,19 +591,15 @@ mod watchdog {
             })
         }
 
-        /// Return the loopback address selected and acknowledged by a running child.
         pub fn listener(&self) -> SocketAddr {
             self.listener
                 .expect("only a running production child exposes its listener")
         }
 
-        /// Stop and reap after parent-side setup failed, retaining redacted
-        /// bounded output evidence.
         pub fn abort_diagnostics(self, forbidden: &[&str]) -> String {
             self.child.abort_diagnostics(forbidden)
         }
 
-        /// Require the kind-specific startup failure or clean running shutdown.
         pub fn stop(mut self, signal: Signal, forbidden: &[&str]) -> Result<(), String> {
             if self.child.signal(signal)? != SignalRequest::Accepted {
                 let run = self.child.wait(REAP_LIMIT)?;
@@ -647,9 +617,6 @@ mod watchdog {
             }
         }
 
-        /// Deliver SIGKILL, reap the process, and require signal termination with
-        /// bounded, empty, secret-free streams. This is an expected crash witness,
-        /// not the timeout fallback used by the ordinary child owner.
         pub fn crash(mut self, forbidden: &[&str]) -> Result<(), String> {
             if self.child.signal_kill()? != SignalRequest::Accepted {
                 let run = self.child.wait(REAP_LIMIT)?;
@@ -665,13 +632,10 @@ pub use watchdog::announcement_failure::{
 };
 pub use watchdog::{ExecutableChild, Signal, StartupChild, process_contracts};
 
-/// Emit a parseable fixture event on its own line.
 pub fn event(name: &str) {
     println!("batter-fixture:{name}");
 }
 
-/// Child endpoint for the explicit live fixture, without SQLx tuning parameters
-/// that the production root deliberately rejects.
 pub fn endpoint(pool: &sqlx::PgPool) -> String {
     use sqlx::ConnectOptions;
     let mut endpoint = pool.connect_options().to_url_lossy();
@@ -680,7 +644,6 @@ pub fn endpoint(pool: &sqlx::PgPool) -> String {
 }
 
 pub fn child(scenario: &str) {
-    // End any harness banner so fixture events start at a line boundary.
     println!();
     let mut runtime = if scenario == "postgres.schema" {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -744,7 +707,6 @@ async fn production() {
         .expect("clean production shutdown");
 }
 
-/// Actual `runtime::run`, drained by a parent signal at an acknowledged stage.
 async fn startup_drain(stage: &str) {
     use batter::{
         cleanup::CleanupOutcome,
@@ -778,8 +740,6 @@ async fn startup_drain(stage: &str) {
     let StartupError::Failed(startup) = failure.startup() else {
         panic!("startup coordinator failed")
     };
-    // A failed startup has no running handoff, so Ready is structurally
-    // unreachable; this process child does not observe readiness directly.
     assert_eq!(startup.stage, stage);
     assert!(matches!(startup.cause, StartupCause::Draining));
     assert!(startup.destruction_panic.is_none());

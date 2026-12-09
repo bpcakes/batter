@@ -1,6 +1,3 @@
-//! Name-table, closed-vocabulary and production timing checks.
-
-// Shares the integration tests' recorder rather than keeping a second fake.
 use crate::telemetry::metrics::vocabulary::ThreadState;
 
 #[path = "../../../tests/metrics/capture.rs"]
@@ -45,11 +42,9 @@ fn full_table_coalesces_without_eviction() {
     for name in &names[NAME_CAPACITY..] {
         assert_eq!(TABLE.label(name).text, OVERFLOW_NAME);
     }
-    // A distinct copy of an admitted name reuses its slot.
     let copy: &'static str = String::leak(names[0].to_owned());
     assert_eq!(TABLE.label(copy).text, names[0]);
     assert_eq!(TABLE.label("Not Valid").text, INVALID_NAME);
-    // Placeholders use the two series indices after the admitted slots.
     assert_eq!(TABLE.label("Not Valid").index, NAME_CAPACITY);
     assert_eq!(TABLE.label("name.late").index, NAME_CAPACITY + 1);
 }
@@ -104,7 +99,6 @@ fn production_timing_clamps_clock_regression_to_a_finite_zero() {
     let capture = Capture::unbounded();
     let _recorder = metrics::set_default_local_recorder(&capture);
     let mut regressed = Observation::new("example.read", Boundary::Operation);
-    // A start instant after "now" models a regressed or inconsistent clock.
     regressed.started = tokio::time::Instant::now() + Duration::from_secs(60);
     regressed.finish(Outcome::Succeeded);
     drop(regressed);

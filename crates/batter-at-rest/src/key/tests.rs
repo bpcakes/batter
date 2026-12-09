@@ -7,6 +7,10 @@ fn key(byte: u8) -> SecretKey {
 #[test]
 fn secret_keys_require_exact_length_and_have_redacted_debug() {
     assert_eq!(
+        SecretKey::try_from_slice(b"").unwrap_err(),
+        Error::InvalidSecretKey
+    );
+    assert_eq!(
         SecretKey::try_from_slice(&[7_u8; SECRET_KEY_BYTES - 1]).unwrap_err(),
         Error::InvalidSecretKey
     );
@@ -14,7 +18,53 @@ fn secret_keys_require_exact_length_and_have_redacted_debug() {
         SecretKey::try_from_slice(&[7_u8; SECRET_KEY_BYTES + 1]).unwrap_err(),
         Error::InvalidSecretKey
     );
-    assert_eq!(format!("{:?}", key(7)), "SecretKey(<redacted>)");
+
+    let raw: [u8; SECRET_KEY_BYTES] =
+        std::array::from_fn(|index| 0x40_u8.wrapping_add(index as u8));
+    let from_slice = SecretKey::try_from_slice(&raw).unwrap();
+    let from_array = SecretKey::from_bytes(raw);
+    assert_eq!(from_slice.as_bytes(), &raw);
+    assert_eq!(from_slice.as_bytes(), from_array.as_bytes());
+
+    for secret in [key(7), from_slice, from_array] {
+        let rendered = format!("{secret:?}");
+        assert_eq!(rendered, "SecretKey(<redacted>)");
+        assert!(!rendered.contains("64"));
+        assert!(!rendered.contains("95"));
+    }
+}
+
+#[test]
+fn key_id_try_from_as_ref_and_case_sensitivity() {
+    let from_try = KeyId::try_from("Primary-2026").unwrap();
+    assert_eq!(from_try, KeyId::new("Primary-2026").unwrap());
+    assert_eq!(AsRef::<str>::as_ref(&from_try), "Primary-2026");
+
+    for rejected in ["", "has space", "slash/key"] {
+        assert_eq!(KeyId::try_from(rejected).unwrap_err(), Error::InvalidKeyId);
+    }
+
+    let upper = KeyId::try_from("Key").unwrap();
+    let lower = KeyId::try_from("key").unwrap();
+    assert_ne!(upper, lower);
+
+    let keyring = Keyring::new(
+        upper.clone(),
+        [(upper.clone(), key(1)), (lower.clone(), key(2))],
+    )
+    .unwrap();
+    assert_eq!(keyring.current_key_id(), &upper);
+    assert_eq!(
+        keyring.key(&upper).unwrap().as_bytes(),
+        &[1; SECRET_KEY_BYTES]
+    );
+    assert_eq!(
+        keyring.key(&lower).unwrap().as_bytes(),
+        &[2; SECRET_KEY_BYTES]
+    );
+
+    let lower_only = Keyring::new(lower.clone(), [(lower, key(2))]).unwrap();
+    assert_eq!(lower_only.key(&upper).unwrap_err(), Error::KeyUnavailable);
 }
 
 #[test]

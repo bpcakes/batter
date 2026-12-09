@@ -31,11 +31,14 @@ TARGETS = {
         "decision_read_after_an_abandoned_raw_transaction_commits_and_sees_no_stale_rows",
         "decision_read_rechecks_target_rows_at_read_committed",
         "decision_read_requires_one_matching_field_for_a_named_decision",
+        "mapped_decision_checks_the_requested_field_type_and_exact_database_label",
         "decision_read_refuses_two_commands_and_runs_neither",
         "decision_read_reports_a_text_without_a_command",
         "decision_read_runs_custom_result_types_on_new_connections",
         "decision_read_describes_a_statement_prepared_elsewhere_on_its_own_connection",
         "decision_read_binds_builtin_oids_and_fails_closed_on_multiple_rows",
+        "decision_read_checked_macros_run_live_and_preserve_retirement_and_cardinality",
+        "checked_comparison_preserves_citext_operator_selection",
         "native_query_macros_preserve_scope_modes_and_statement_counts",
         "native_query_helpers_preserve_mapper_errors_and_refuse_closed_work",
         "fail_fast_rollback_acknowledgement_survives_caught_error_then_cancellation",
@@ -276,6 +279,9 @@ def complete_execution(output, cases):
 
 
 def main():
+    if "PGHOSTADDR" in os.environ:
+        print("unset PGHOSTADDR before running live PostgreSQL suites", file=sys.stderr)
+        return 1
     missing = [name for name in ("DATABASE_URL", "BATTER_SQLX_AUTH_ACCEPT_URL",
                                  "BATTER_SQLX_ADMIN_URL")
                if not os.environ.get(name)]

@@ -60,10 +60,6 @@ async fn poll_response_expires(prepare: bool, deliver_late: bool) {
          AND database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()))"
     ).fetch_one(&harness.pool).await.expect("server acquired the lock"));
     if deliver_late {
-        // Deliver the complete successful response, but do not poll the runner
-        // until after expiry. The active runtime processes socket readiness.
-        // Tokio's timeout polls the inner future first: the post-response check
-        // must still refuse this already-ready success.
         relay.release_response().await;
         tokio::time::sleep(bound + Duration::from_millis(100)).await;
     }

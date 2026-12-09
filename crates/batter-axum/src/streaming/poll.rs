@@ -1,6 +1,3 @@
-//! One poll of an owned body's source: the bounds around it, what each
-//! answer means for the body, and the wait a pending answer leaves.
-
 use super::{BodyEnd, OwnedBody, Source, WaitingFor, yielded::ReadyAnswer};
 use axum::body::{Bytes, HttpBody};
 use http_body::Frame;
@@ -10,7 +7,6 @@ use std::{
 };
 
 impl OwnedBody {
-    /// One poll of a body that has not ended.
     pub(super) fn poll_source(
         &mut self,
         cx: &mut Context<'_>,
@@ -22,8 +18,6 @@ impl OwnedBody {
             Source::Streaming(_) => {}
             _ => unreachable!("poll_source requires an owned source"),
         }
-        // A source that is always ready must not outrun its bounds, and one
-        // that became ready after its armed wait expired is not accepted.
         let idle_deadline = live.idle_deadline();
         if let Some(end) = live.overdue(idle_deadline) {
             return this.interrupt(end);
@@ -42,20 +36,14 @@ impl OwnedBody {
                 Poll::Ready(Ok(())) => {}
             }
         }
-        // A wait for the next frame starts with the poll that first asks for
-        // it, so synchronous work the source does in that poll counts too.
         let Source::Streaming(inner) = &mut live.source else {
             unreachable!("checked above");
         };
-        // The source's poll is application code; see `application`.
         let poll = || {
             let _entered = live.source_span.enter();
             Pin::new(inner).poll_frame(cx)
         };
         let polled = tracing::dispatcher::with_default(&live.dispatch, poll);
-        // Nor is a frame, end or error the source returned from a poll that
-        // outlasted a bound: the check above ran before that poll started, and
-        // the bound, not the source, then ended the body.
         if let Some(end) = live.overdue(idle_deadline) {
             return match polled {
                 Poll::Ready(Some(Ok(frame))) => this.reject_frame(end, frame),

@@ -5,8 +5,6 @@ use std::{
 };
 use tokio::time::{Instant, timeout_at};
 
-/// Check the exact clock on each poll. The Tokio timer supplies the wakeup,
-/// and work that crosses the deadline during its poll cannot supply evidence.
 pub(crate) async fn before<T>(deadline: Instant, work: impl Future<Output = T>) -> Option<T> {
     let mut timed = pin!(timeout_at(deadline, work));
     poll_fn(|cx| {

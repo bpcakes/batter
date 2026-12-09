@@ -1,5 +1,3 @@
-//! Pure manifest validation failures.
-
 use std::fmt;
 
 /// Invalid managed object input, rejected before any connection work.

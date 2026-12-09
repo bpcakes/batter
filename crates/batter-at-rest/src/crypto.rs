@@ -287,8 +287,6 @@ fn cipher(key: &[u8; SECRET_KEY_BYTES]) -> Result<Aes256Gcm, Error> {
     Aes256Gcm::new_from_slice(key).map_err(|_| Error::CryptographicFailure)
 }
 
-/// Variable-size payload encryption: the ciphertext body and its appended tag
-/// are returned in one heap buffer that the caller owns.
 fn encrypt_bytes(
     key: &[u8; SECRET_KEY_BYTES],
     nonce: &[u8; NONCE_BYTES],
@@ -333,12 +331,6 @@ fn decrypt_bytes(
     Ok(plaintext)
 }
 
-/// Fixed-size data-key wrapping: encrypts the 32 key bytes in place within a
-/// zeroizing stack scratch buffer and appends the detached tag, producing the
-/// same version-1 ciphertext-then-tag bytes as [`encrypt_bytes`] without a
-/// heap buffer. The scratch holds the plaintext key until encryption completes,
-/// so it is zeroized on return whether or not encryption succeeds; the returned
-/// array is ciphertext only.
 fn encrypt_data_key(
     key: &[u8; SECRET_KEY_BYTES],
     nonce: &[u8; NONCE_BYTES],
@@ -356,11 +348,6 @@ fn encrypt_data_key(
     Ok(*wrapped)
 }
 
-/// Fixed-size data-key unwrapping: authenticates and decrypts the 32 wrapped
-/// key bytes in place within the zeroizing buffer that is returned, reading the
-/// detached tag from the trailing 16 bytes. No heap buffer is used and no key
-/// bytes are returned before the tag authenticates; on failure the scratch is
-/// zeroized before the error returns.
 fn decrypt_data_key(
     key: &[u8; SECRET_KEY_BYTES],
     nonce: &[u8; NONCE_BYTES],

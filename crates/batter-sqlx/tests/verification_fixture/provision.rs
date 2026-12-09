@@ -358,9 +358,6 @@ pub(super) async fn provision(
         .await?;
     }
 
-    // Direct, inherited and SET-reachable privileges deliberately differ so
-    // the checker must inspect each reachable role rather than only
-    // `current_user`.
     grant(
         &mut *connection,
         &format!("{}.{}", quote(&names.schema_a), quote(&names.ledger_a)),

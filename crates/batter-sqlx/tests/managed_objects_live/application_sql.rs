@@ -1,5 +1,3 @@
-//! Application authority and definitions become visible at the same commit.
-
 use super::{Fixture, Role, catalog_state, pid};
 use crate::{
     managed_objects_fixture::context,
@@ -287,7 +285,6 @@ async fn managed_application_refusal_rolls_back_objects_ledger_and_grants() -> R
         let delegate = fixture.delegate().to_owned();
         let pool = fixture.pool(Role::Migrator).await?;
         let original = fixture.objects(PublicExecute::Revoke);
-        // First refusal: a fresh database keeps the committed migration only.
         let error = apply(fixture, &pool, &original.manifest, async |sql| {
             sqlx::raw_sql(AssertSqlSafe(format!(
                 "GRANT SELECT ON {schema}.records TO {delegate}"
@@ -330,8 +327,6 @@ async fn managed_application_refusal_rolls_back_objects_ledger_and_grants() -> R
         let mut objects = fixture.standard_objects();
         objects.push(function(fixture, "private_total", "RETURN 7;")?);
         let changed = fixture.objects_with(PublicExecute::Revoke, objects, [])?;
-        // Native statement failure leaves the callback transaction aborted; the
-        // existing guard must recover it before classifying application refusal.
         let error = apply(fixture, &pool, &changed.manifest, async |sql| {
             sqlx::query("SELECT 1 / 0").execute(sql.executor()).await?;
             Ok(())

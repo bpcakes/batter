@@ -9,9 +9,6 @@ use std::{
 };
 use tokio::sync::Notify;
 
-// Poll the real wait first so it can observe an early result or register its
-// diagnostics. Jump only to the owner's existing deadline. A missing timeout
-// must still hang and fail the external watchdog.
 pub async fn wait_on_test_clock<F: Future>(deadline: tokio::time::Instant, wait: F) -> F::Output {
     struct Resume;
     impl Drop for Resume {
@@ -62,7 +59,6 @@ impl Events {
         };
         let _ = writeln!(std::io::stderr().lock(), "lifetime wait: {event}");
         loop {
-            // Subscribe before checking so a concurrent broadcast cannot be lost.
             let changed = self.0.1.notified();
             if self.count(event) > 0 {
                 pending.complete = true;
@@ -76,7 +72,6 @@ impl Events {
     }
 }
 
-// The phase owner supplies the deadline; destruction preserves the missing name.
 struct PendingEvent<'a> {
     events: &'a Events,
     event: &'a str,
@@ -97,8 +92,6 @@ impl Drop for DropEvent {
     }
 }
 
-// A stored Notify permit releases a handler even if teardown preceded its wait.
-// The body has its own release permit, independent of request cancellation.
 pub struct StreamBody {
     pub events: Events,
     pub first: bool,

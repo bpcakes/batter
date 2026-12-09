@@ -21,7 +21,8 @@ fn migrator(ledger: &str, statement: sqlx::SqlStr) -> Migrator {
 }
 
 async fn cleanup_ledger(ledger: &str) -> Result {
-    let mut connection = sqlx::PgConnection::connect(&std::env::var("DATABASE_URL")?).await?;
+    let url = support::live_url("DATABASE_URL", "live checks require DATABASE_URL")?;
+    let mut connection = sqlx::PgConnection::connect(&url).await?;
     let result = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP TABLE IF EXISTS {ledger}"
     )))
@@ -52,7 +53,6 @@ async fn migration_preserves_native_history_and_retires_checksum_failure() -> Re
             .fetch_one(&fixture.pool)
             .await?;
         require!(pid == reused, "successful migration lost pool reuse")?;
-        // Native history makes a second exact application a no-op.
         PgLease::acquire(&fixture.pool, &context)
             .await?
             .migrate(&bundle)

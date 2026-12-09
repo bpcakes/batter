@@ -108,7 +108,6 @@ pub async fn pending_body_keeps_diagnostics() -> ProbeResult {
                 entered.send(()).expect("test observer alive");
                 released.await?;
                 drop(held);
-                // The pending return must not close the still-running body's pool.
                 sqlx::query("SELECT 1").execute(&diagnostics).await?;
                 Ok(())
             })

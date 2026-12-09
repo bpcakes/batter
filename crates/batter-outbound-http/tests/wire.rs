@@ -1,7 +1,4 @@
 //! What reaches the peer: the client profile, request encoding and redirects.
-//!
-//! These tests read the raw bytes the loopback peer received, so they check
-//! the request as sent rather than as configured.
 #![allow(clippy::unwrap_used, reason = "a panic fails the test")]
 #![allow(clippy::missing_assert_message, reason = "test names locate failures")]
 
@@ -18,8 +15,6 @@ use std::{process::Command, time::Duration};
 
 const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\norigin";
 
-/// Send the request built by `draft` to a peer that answers `OK`, and return
-/// the only request the peer received.
 async fn sent(draft: impl FnOnce(&Client) -> RequestDraft) -> (Peer, Recorded) {
     let peer = Peer::start([Step::Read, write(OK)]).await;
     let prepared = draft(&peer.client()).prepare().expect("a valid request");
@@ -34,12 +29,6 @@ async fn sent(draft: impl FnOnce(&Client) -> RequestDraft) -> (Peer, Recorded) {
     (peer, request)
 }
 
-/// Test builds compile reqwest's gzip and HTTP/2 support through this
-/// package's dev-dependencies, so the missing `accept-encoding` shows that the
-/// profile turns gzip off (tests/tls_hello.rs pins the HTTP/1.1-only ALPN).
-/// Brotli, zstd and deflate are not compiled here. `Referer` and
-/// `Proxy-Authorization` would only appear on a redirect or through a proxy,
-/// so their absence is wire shape, not evidence for those settings.
 #[tokio::test]
 async fn requests_arrive_as_http1_origin_form_without_referer_or_accept_encoding() {
     let (peer, request) = sent(|client| client.request(Method::GET, ["v1", "items"])).await;
@@ -195,7 +184,6 @@ async fn redirect_is_returned_and_never_followed() {
     assert_eq!(location, "/second");
     assert!(location.is_sensitive());
     assert!(matches!(response.body(), Body::Complete(bytes) if bytes.is_empty()));
-    // A followed redirect is sent before the response returns.
     let request = peer.single_request().await;
     assert_eq!(request.request_line(), "POST /first HTTP/1.1");
 }
@@ -218,8 +206,6 @@ async fn clones_open_independent_connections() {
 
 #[tokio::test]
 async fn a_closed_previous_connection_is_never_reused() {
-    // This peer closes each stream after its response. A subsequent exchange
-    // must establish its own connection and deliver exactly one request.
     let peer = Peer::start([Step::Read, write(OK)]).await;
     let client = peer.client();
     for _ in 0..2 {
@@ -246,9 +232,6 @@ const PROXY_VARIABLES: [&str; 8] = [
     "no_proxy",
 ];
 
-/// The parent sets proxy variables only for a child running this test, so
-/// no other test sees them. In the child, a default reqwest client is the
-/// control that shows the variables take effect.
 #[tokio::test]
 async fn proxy_environment_variables_are_ignored() {
     if std::env::var_os(PROXY_CHILD).is_some() {
@@ -277,7 +260,6 @@ async fn proxy_environment_variables_are_ignored() {
     assert!(output.status.success(), "child failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("1 passed"), "child ran no test: {stdout}");
-    // Only the control went through the proxy, in proxy (absolute) form.
     let control = proxy.single_request().await;
     let line = control.request_line();
     assert!(line.starts_with("GET http://127.0.0.1:"), "{line}");

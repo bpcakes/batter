@@ -43,11 +43,8 @@ async fn fail_fast_rollback_acknowledgement_survives_caught_error_then_cancellat
                     assert!(matches!(error, Failure::Sql(sqlx::Error::Database(_))));
                     owner.cancel();
                     if completed {
-                        // A returned original error wins over fallback rollback evidence.
                         Err(error)
                     } else {
-                        // Cancellation after acknowledged rollback must retain disposition,
-                        // even if the callback catches the error and never finishes.
                         std::future::pending().await
                     }
                 };

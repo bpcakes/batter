@@ -16,8 +16,6 @@ use super::{
     fixture_run,
 };
 
-// This negative control intentionally keeps a connection producer alive through
-// body exit. It proves why an absence witness cannot replace stopping producers.
 pub async fn startup_is_not_a_connection_fence() -> ProbeResult {
     let catalog = admin().await?;
     let session_pool = admin().await?;
@@ -53,8 +51,6 @@ pub async fn startup_is_not_a_connection_fence() -> ProbeResult {
     );
     release.send(()).unwrap();
     super::fixture_sessions::phase(&run, CleanupPhase::CleaningLease).await;
-    // Observation has passed the unassigned backend. Witness the actual DROP's
-    // process-signal barrier, not merely an arbitrary slow cleanup operation.
     let drop_pid = drop_barrier(&catalog, &name).await?;
     let pending = run
         .wait_for(Duration::from_millis(30))

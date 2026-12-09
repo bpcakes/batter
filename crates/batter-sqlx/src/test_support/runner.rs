@@ -5,7 +5,9 @@ use postgres_test_harness::{DatabaseLease, DatabaseTemplate, PostgresHarness, Te
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 
-use super::acquisition::{Registered, Resources, join_producers, produce};
+use super::acquisition::{
+    Registered, Resources, join_producers, produce, record_configuration_failure,
+};
 use super::plan::{PoolKey, check, construct, lookup};
 use super::report::{BodyFailure, FixtureReport, FixtureReportRef};
 use super::{ConnectionPlan, DatabaseFixture, FixtureError, FixtureSuite};
@@ -92,14 +94,14 @@ impl FixtureScope {
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
     {
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let harness = self.harness.clone();
         let resources = self.resources.clone();
         produce(&self.resources, async move {
             let template = harness
                 .template(spec, move |url| async move {
-                    // Native template Drop can retain an initializing database. Turn
-                    // initializer panic into its returned-error path so upstream
-                    // awaits abort and preserves any independent abort failure.
                     tokio::spawn(with_current_dispatch(async move { initializer(url).await }))
                         .await
                         .map_err(|error| Box::new(error) as postgres_test_harness::BoxError)?
@@ -157,6 +159,9 @@ impl FixtureScope {
         F: Future<Output = Result<DatabaseLease, postgres_test_harness::Error>> + Send + 'static,
     {
         plan.validate(self.harness.connection_limits().connections_per_database())?;
+        if let Err(error) = super::plan::reject_ambient_hostaddr() {
+            return Err(record_configuration_failure(&self.resources, error));
+        }
         let capacity = self
             .capacity
             .clone()
@@ -174,7 +179,7 @@ impl FixtureScope {
                 pool_failures: Vec::new(),
                 plan: plan_id,
             });
-            capacity.forget(); // Held until the driver cleans this registered lease.
+            capacity.forget();
             Ok(index)
         })
         .await?;
@@ -208,14 +213,9 @@ impl FixtureScope {
                 lease.database_url().to_owned(),
             )
         };
-        // Resolution runs no caller code. A refusal registers its cause with no
-        // pool constructed; the lease is already registered for cleanup.
         let resolved = plan
             .resolve(&url, &name)
             .map_err(|error| self.pool_failed(index, error))?;
-        // No await separates delivery from this registration: a waiter cancelled
-        // later leaves every declared pool registered. Unlike connect().await,
-        // each pool is retained before this run's checks poll after_connect.
         let pools = construct(
             resolved,
             &mut self

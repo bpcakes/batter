@@ -1,5 +1,3 @@
-//! Route groups that registration or assembly must reject before any routing.
-
 use super::support::{SECOND, request_policy};
 use axum::{
     extract::Request,
@@ -20,7 +18,6 @@ use std::sync::{
 const GET: MethodFilter = MethodFilter::GET;
 const PUT: MethodFilter = MethodFilter::PUT;
 
-/// Application code whose handlers and middleware share one call counter.
 struct Calls(Arc<AtomicUsize>);
 
 impl Calls {
@@ -82,21 +79,18 @@ type Routes = &'static [(&'static str, MethodFilter)];
 async fn overlapping_group_paths_are_rejected_without_polling_application_code() {
     let calls = Calls::new();
     let cases: [(Routes, Routes, Routes, BoundaryAssemblyError); 4] = [
-        // A capture in one group would shadow a literal in another.
         (
             &[("/files/{id}", GET)],
             &[("/files/new", PUT)],
             &[],
             overlap("default", "uploads"),
         ),
-        // Different methods on one path still overlap.
         (
             &[("/files", GET)],
             &[("/files", MethodFilter::POST)],
             &[],
             overlap("default", "uploads"),
         ),
-        // Named groups are reported in declaration order.
         (
             &[("/items", GET)],
             &[("/assets/{*path}", GET)],
@@ -157,7 +151,6 @@ async fn unrepresentable_overlap_witnesses_are_rejected_without_polling() {
 async fn disjoint_group_paths_assemble() {
     let calls = Calls::new();
     let default = calls.routes(&[("/files/{id}", GET), ("/uploads", GET)]);
-    // A wildcard needs a non-empty tail, so it cannot match `/uploads`.
     let uploads = calls.routes(&[("/files/{id}/content", PUT), ("/uploads/{*path}", PUT)]);
     let account = calls.routes(&[("/account/{section}", GET)]);
     let groups = vec![("uploads", uploads), ("account", account)];

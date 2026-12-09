@@ -1,5 +1,3 @@
-//! Batter operation phases derived from one native handler invocation.
-
 use batter_core::{
     ConfigurationError,
     operation::{OperationOwner, OperationPhases, RootDeadline},
@@ -7,7 +5,6 @@ use batter_core::{
 use runledger_core::jobs::JobExecution;
 use std::{fmt, time::Duration};
 
-// The adapter owns this derivation; applications receive one phase at a time.
 pub(crate) fn job_phases(
     execution: JobExecution<'_>,
     reserve: Duration,
@@ -29,8 +26,6 @@ pub(crate) fn job_phases(
         ConfigurationError::InvalidReserve => JobPhasesRejection::Exhausted,
         other => JobPhasesRejection::Reserve(other),
     })?;
-    // Native ownership keeps the root's only cancellation authority. An end
-    // racing this registration runs the hook at once and is reported below.
     invocation.on_end(move || root.cancel());
     if invocation.has_ended() {
         return Err(JobPhasesRejection::Ended);

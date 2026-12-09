@@ -65,7 +65,6 @@ fn settings() -> ServingSettings {
     .unwrap()
 }
 
-// Isolated business-route tests deliberately have no published health.
 fn unpublished_health() -> HealthReader<Infallible> {
     let second = Duration::from_secs(1);
     HealthMonitor::new(
@@ -100,7 +99,6 @@ async fn production_app() -> InProcessClient {
     production_app_with(&handle).await
 }
 
-/// Serve deterministic handlers behind the same layers and boundary as production.
 async fn boundary_app(routes: GuardedRouter, handle: &ShutdownHandle) -> InProcessClient {
     assemble_routes(
         routes,
@@ -527,9 +525,6 @@ async fn absent_optional_headers_work_but_absent_native_peer_fails_closed() {
     assert!(!body.to_string().contains("198.51.100.50"));
 }
 
-/// Wrap the same deterministic boundary in the application's own request
-/// client, so its explicit synthetic-peer policy is exercised rather than
-/// bypassed by dispatching straight to the adapter client.
 async fn wrapped_boundary_app(
     routes: GuardedRouter,
     handle: &ShutdownHandle,
@@ -559,9 +554,6 @@ async fn the_request_client_replaces_a_peer_the_caller_already_supplied() {
     let selected = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)), 41_000);
     assert_ne!(supplied, selected.ip());
 
-    // The request already carries a different peer. Each call owns the
-    // synthetic transport assertion, so the client must replace that value
-    // rather than defer to whatever it was handed.
     let response = client
         .request(
             direct_request(
@@ -580,8 +572,6 @@ async fn the_request_client_replaces_a_peer_the_caller_already_supplied() {
     assert_eq!(body["peer_ip"], selected.ip().to_string());
     assert_ne!(body["peer_ip"], supplied.to_string());
 
-    // A request carrying no peer of its own receives the selected one too, so
-    // the replacement is unconditional rather than insert-when-absent.
     let response = client
         .request(
             HttpRequest::builder()

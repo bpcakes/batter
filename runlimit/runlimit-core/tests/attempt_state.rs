@@ -74,7 +74,6 @@ fn backoff(remaining: u64) -> LeaseDenial {
         retry_after: Delay::new(ms(remaining)),
     }
 }
-/// The state and metadata of a completion the holding token applies.
 fn applied(
     state: AttemptState<u8>,
     now: u64,
@@ -137,7 +136,6 @@ fn only_the_holding_token_completes_a_live_lease() {
         )
     );
     for outcome in [AttemptOutcome::Failure, AttemptOutcome::Abandoned] {
-        // The third consecutive failure waits the capped 40 ms from completion.
         assert_eq!(
             applied(state, 999, outcome),
             (
@@ -151,13 +149,11 @@ fn only_the_holding_token_completes_a_live_lease() {
 #[test]
 fn an_expired_lease_fails_at_its_deadline_however_late_it_is_noticed() {
     let state = leased(0, 1_000);
-    // The deadline itself is expired, and the failure is dated there.
     for now in [1_000, 1_005, 1_009] {
         let counted = failed(1, 1_000, 1_000 + INITIAL);
         assert_eq!(state.settle(&policy(), ms(now)), counted);
         assert_eq!(denial(state, now), (counted, backoff(1_010 - now)));
     }
-    // Past the delay the next reservation carries the counted failure forward.
     assert_eq!(grant(state, 1_010), (1, ms(1_010 + LEASE)));
     assert_eq!(grant(state, 1_099), (1, ms(1_099 + LEASE)));
     assert_eq!(
@@ -170,9 +166,6 @@ fn an_expired_lease_fails_at_its_deadline_however_late_it_is_noticed() {
 #[test]
 fn completing_an_expired_lease_is_stale_and_counts_the_expiry_instead() {
     let state = leased(1, 1_000);
-    // The receipt's own token no longer holds a lease: the expiry already
-    // counted as the second failure, dated at the deadline, whatever outcome
-    // the late completion carries.
     assert_eq!(stale(state, 1_000, TOKEN), failed(2, 1_000, 1_020));
     assert_eq!(stale(state, 1_050, TOKEN), failed(2, 1_000, 1_020));
     assert_eq!(stale(state, 1_100, TOKEN), AttemptState::Clear);
@@ -213,7 +206,6 @@ fn failures_delay_until_retry_then_admit_and_clear_after_the_quiet_period() {
 
 #[test]
 fn a_released_retry_time_admits_without_forgetting_failures() {
-    // An operator may move the stored retry time before the last failure.
     let state = failed(3, 1_000, 0);
     assert_eq!(grant(state, 1_000), (3, ms(1_000 + LEASE)));
     let AdmitEvaluation::Grant(pending) = state.admit(&policy(), ms(1_000)) else {
@@ -230,16 +222,12 @@ fn a_released_retry_time_admits_without_forgetting_failures() {
 
 #[test]
 fn a_retry_time_past_the_quiet_period_reports_the_wait_until_the_failures_clear() {
-    // An operator may also move the stored retry time later. The quiet period
-    // still ends at 1_100, so that is when admission resumes and what the
-    // denial reports, not the 500 further milliseconds to the stored time.
     let state = failed(2, 1_000, 1_600);
     for (now, remaining) in [(1_000, 100), (1_090, 10), (1_099, 1)] {
         assert_eq!(denial(state, now), (state, backoff(remaining)));
         let LeaseDenial::Backoff { retry_after } = denial(state, now).1 else {
             panic!("a held subject backs off");
         };
-        // The subject is admitted exactly when the reported delay has elapsed.
         let resumes = ms(now).saturating_add(retry_after.duration());
         assert_eq!(resumes, ms(1_100));
         assert!(matches!(
@@ -247,7 +235,6 @@ fn a_retry_time_past_the_quiet_period_reports_the_wait_until_the_failures_clear(
             AdmitEvaluation::Grant(pending) if pending.failures() == 0
         ));
     }
-    // A retry time inside the quiet period is reported as stored.
     assert_eq!(denial(failed(2, 1_000, 1_050), 1_010).1, backoff(40));
 }
 
@@ -272,8 +259,6 @@ fn failure_counts_and_instants_saturate_instead_of_wrapping() {
     assert_eq!(completion.consecutive_failures(), u32::MAX);
     assert_eq!(completion.retry_after().duration(), ms(MAXIMUM));
 
-    // Every grant lasts the whole lease, up to the last instant one fits
-    // before the end of representable time.
     let end = Duration::MAX;
     let last_grant = end.saturating_sub(ms(LEASE));
     let admissible = [AttemptState::Clear, failed(3, 0, 0), leased(1, 0)];
@@ -285,15 +270,12 @@ fn failure_counts_and_instants_saturate_instead_of_wrapping() {
             let lease = AttemptState::Leased(pending.issue(TOKEN));
             assert_eq!(pending.until(), now.saturating_add(ms(LEASE)));
             assert_eq!(lease.settle(&policy, now), lease);
-            // The reservation replaces the subject's state at that instant.
             assert_eq!(
                 AttemptState::from(pending.replaces()),
                 state.settle(&policy, now)
             );
         }
     }
-    // Past that instant no deadline is representable. A subject that would be
-    // admitted is refused instead of taking a shortened or expired lease.
     for now in [last_grant.saturating_add(Duration::from_nanos(1)), end] {
         for state in admissible {
             assert_eq!(
@@ -302,15 +284,11 @@ fn failure_counts_and_instants_saturate_instead_of_wrapping() {
             );
         }
     }
-    // The refusal carries the state at that instant, failures included.
     let recent = FailedAttempts::new(NonZeroU32::MIN, last_grant, last_grant);
     assert_eq!(
         AttemptState::<u8>::Failed(recent).admit(&policy, end.saturating_sub(ms(1))),
         AdmitEvaluation::DeadlineOverflow(UnleasedAttempt::Failed(recent))
     );
-    // A held subject is still denied there, and its lease still expires. The
-    // failure's retry and quiet deadlines both saturate to the last instant,
-    // so at that instant the expiry counts and then clears.
     let last = AttemptState::Leased(AttemptLease::new(TOKEN, 0, end));
     let nanosecond = Duration::from_nanos(1);
     assert_eq!(
@@ -323,8 +301,6 @@ fn failure_counts_and_instants_saturate_instead_of_wrapping() {
         )
     );
     assert_eq!(last.settle(&policy, end), AttemptState::Clear);
-    // A failure 1 ms before that instant cannot store its 10 ms delay. Its
-    // completion and an admission at the same instant report the same wait.
     let before = end.saturating_sub(ms(1));
     let (state, completion) = applied_at(last, before, AttemptOutcome::Failure);
     let capped = AttemptState::<u8>::Failed(FailedAttempts::new(NonZeroU32::MIN, before, end));
@@ -339,8 +315,6 @@ fn failure_counts_and_instants_saturate_instead_of_wrapping() {
             }
         )
     );
-    // A clock far behind a failure at that instant waits out the whole
-    // difference: the quiet deadline saturates there too and cannot cap it.
     let late = AttemptState::<u8>::Failed(FailedAttempts::new(NonZeroU32::MIN, end, end));
     assert_eq!(
         denial(late, 1_050),
@@ -377,7 +351,6 @@ fn settling_composes_over_time_for_every_state() {
                     state.settle(&policy, ms(*later)),
                     "{state:?} settled at {earlier} then {later}"
                 );
-                // A denial's settled state answers later admissions identically.
                 if let AdmitEvaluation::Denied(denied) = state.admit(&policy, ms(earlier)) {
                     assert_eq!(
                         AttemptState::from(denied.held()).admit(&policy, ms(*later)),
@@ -402,8 +375,6 @@ fn lease_denials_convert_to_the_matching_attempt_denials() {
     );
 }
 
-/// The schedule stated independently of `AttemptPolicy::delay`, in wide
-/// integers: `min(maximum, initial * 2^(failures - 1))`.
 fn reference_delay(initial: u64, maximum: u64, failures: u32) -> u128 {
     if failures == 0 {
         return 0;

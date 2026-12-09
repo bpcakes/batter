@@ -102,8 +102,6 @@ pub async fn cancelled_creation() -> ProbeResult {
 async fn cancelled(mode: Creation) -> ProbeResult {
     let harness = harness(8).await?;
     let url = harness.admin_database_url().to_owned();
-    // Reclaim only tagged, inactive resources through upstream ownership checks.
-    // Stable inputs are reused; no random template identity is introduced.
     cleanup_stale_databases(&url, PROJECT, Duration::ZERO).await?;
     let observer = PgPoolOptions::new()
         .max_connections(2)
@@ -353,8 +351,6 @@ pub async fn shared_admission() -> ProbeResult {
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     }
     .await;
-    // The external owner still controls a usable harness after the run completes.
-    // The low-level owner also selects by key and refuses another plan's key.
     let mut declaration = ConnectionPlan::declare(0);
     let key = declaration.pool(PlannedPool::lease_login(
         PgPoolOptions::new().max_connections(1),

@@ -56,8 +56,6 @@ pub async fn approvals(case: Case, order: usize, delay: u64) {
         assert_eq!(handle.status().readiness(), Readiness::Ready);
         handle.request();
     }
-    // Keep the acknowledged component alive: Stopped cannot hide an invalid
-    // Ready publication after drain while the coordinator finishes its report.
     assert_eq!(handle.status().readiness(), Readiness::Draining);
     assert!(handle.status().wait_ready().await.is_err());
     release.send(()).unwrap();

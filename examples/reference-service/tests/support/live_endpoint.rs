@@ -1,4 +1,3 @@
-//! One endpoint policy shared by the live runner preflight and fixture acquisition.
 use batter::settings::{SecretString, SettingsError, SettingsSource};
 use batter_example_reference_service::config::MaintenanceSettings;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
@@ -18,7 +17,6 @@ pub fn from_named_process(
 }
 
 pub fn from_url_in_process(url: &str) -> Result<(SecretString, PgConnectOptions), SettingsError> {
-    // Reuse the application validator; no second URL grammar or PG policy.
     let settings = MaintenanceSettings::from_sources(
         None,
         SettingsSource::default(),
@@ -39,8 +37,6 @@ pub fn from_url_in_process(url: &str) -> Result<(SecretString, PgConnectOptions)
             "local disposable endpoint with sslmode=disable required",
         ));
     }
-    // Serialize selected values for both native URL consumers. SQLx retains
-    // encoded TCP hosts and trims leading database slashes before decoding.
     let mut handoff = url::Url::parse(url).map_err(|error| {
         SettingsError::new("POSTGRES_TEST_ADMIN_URL", "invalid URL syntax").with_cause(error)
     })?;

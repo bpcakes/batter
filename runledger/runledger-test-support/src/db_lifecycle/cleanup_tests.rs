@@ -15,6 +15,13 @@ fn with_database_name_ignores_slashes_in_query_or_fragment() {
             "postgres://u:p@db.invalid:5432/postgres?sslrootcert=/etc/ssl/ca.pem#a/b",
             "lease_1",
         ),
+        "postgres://u:p@db.invalid:5432/lease_1?sslrootcert=/etc/ssl/ca.pem"
+    );
+    assert_eq!(
+        with_database_name(
+            "postgres://u:p@db.invalid:5432/postgres#a/b?ignored=1",
+            "lease_1",
+        ),
         "postgres://u:p@db.invalid:5432/lease_1"
     );
 }
@@ -159,6 +166,7 @@ async fn failed_teardown_releases_permit_without_spawning_duplicate_drop() {
     let permit = permits.clone().acquire_owned().await.expect("permit");
     let admin = PgConnectOptions::new_without_pgpass()
         .host("127.0.0.1")
+        .hostaddr(address.ip())
         .port(address.port())
         .username("runledger")
         .database("postgres")

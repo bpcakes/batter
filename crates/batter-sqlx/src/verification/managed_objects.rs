@@ -1,5 +1,3 @@
-//! Read-only comparison of a managed-object ledger and catalog with its manifest.
-
 use super::{
     InspectionFragment, PgTransaction, QualifiedName, VerificationError,
     report::{Finding, FindingKind, SupportedSurface, UnsupportedSurface},
@@ -11,7 +9,6 @@ use crate::managed::{
 use sqlx::{Connection, PgConnection};
 use std::collections::{HashMap, HashSet};
 
-/// Outcome of the pre-snapshot `ACCESS SHARE` attempt on the managed ledger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ManagedLock {
     Locked,
@@ -19,14 +16,8 @@ pub(super) enum ManagedLock {
     WrongKind,
 }
 
-/// Lock the ledger before the repeatable-read snapshot exists.
-///
-/// Apply holds `ACCESS EXCLUSIVE` on the ledger for its whole transaction, so
-/// this lock waits for an in-flight apply and blocks a new one until the
-/// verifier rolls back. Catalog rendering reads PostgreSQL's catalog caches,
-/// not the snapshot; the lock keeps a library apply from committing between
-/// the snapshot's ledger rows and that rendering. Only `SAVEPOINT`, `LOCK` and
-/// `RELEASE` run here, none of which takes the snapshot.
+// Lock ledger before repeatable-read snapshot exists: catalog caches ignore
+// snapshots, so this blocks concurrent applies between ledger read and render.
 pub(super) async fn lock_before_snapshot(
     transaction: &mut PgTransaction<'_>,
     ledger: &QualifiedName,
@@ -165,8 +156,6 @@ pub(super) async fn inspect(
     Ok(fragment)
 }
 
-/// Render every live definition under the canonical settings and compare it,
-/// retired identities and the `PUBLIC` policy with the recorded ledger.
 async fn inspect_catalog(
     connection: &mut PgConnection,
     manifest: &ManagedObjectManifest,
@@ -211,8 +200,6 @@ async fn inspect_catalog(
     Ok(())
 }
 
-/// Live managed routines of their declared kind, keyed by oid: the only
-/// objects that can hold `EXECUTE`. Triggers of either kind are excluded.
 pub(super) fn public_execute_candidates<'m>(
     manifest: &'m ManagedObjectManifest,
     live: &HashMap<String, LiveObject>,
@@ -229,8 +216,6 @@ pub(super) fn public_execute_candidates<'m>(
         .collect()
 }
 
-/// The ledger's oid when the snapshot-visible relation is the one locked
-/// before the snapshot; a replaced or dropped name is not coupled.
 async fn locked_ledger(
     connection: &mut PgConnection,
     ledger: &QualifiedName,
@@ -258,8 +243,6 @@ fn object_finding(kind: FindingKind, identity: &str) -> Finding {
     Finding::new(kind, Some(identity.to_owned()), None::<String>, None)
 }
 
-/// Compare ledger rows with the manifest: the set row, every declared entry
-/// and every undeclared row.
 pub(super) fn compare_rows(
     manifest: &ManagedObjectManifest,
     rows: &[LedgerRow],
@@ -338,8 +321,6 @@ pub(super) fn compare_rows(
     }
 }
 
-/// Compare the live catalog with what apply recorded: drift of recorded
-/// entries and presence of retired objects.
 pub(super) fn compare_catalog(
     manifest: &ManagedObjectManifest,
     rows: &[LedgerRow],
@@ -367,7 +348,6 @@ pub(super) fn compare_catalog(
         }
     }
     for retirement in manifest.retirements() {
-        // Another kind under the same identity is not the retired object.
         if live
             .get(retirement.identity())
             .is_some_and(|live| live.kind == Some(retirement.kind()))

@@ -131,8 +131,6 @@ impl Server {
                 }
                 graceful_state.record("graceful-signal-ready");
             });
-            // The child scenario uses a current-thread runtime with this dispatcher
-            // installed for its entire drive, covering Axum's spawned connections.
             let result = tracing::dispatcher::with_default(&dispatch, || {
                 batter_core::telemetry::with_current_dispatch(async move { serve.await })
             })
@@ -163,8 +161,6 @@ impl Server {
             Ok(())
         })?;
         let running = supervisor.start();
-        // Transfer the owner before waiting for readiness, so a timed-out
-        // initialization can still drive and inspect shutdown separately.
         let observer = running.observer();
         Ok(Self {
             running,
@@ -188,8 +184,6 @@ impl Server {
             .wait()
             .await
             .map_err(|_| std::io::Error::other("coordinator failed"))?;
-        // Preserve the actual report, including after an exercise failure. The
-        // caller checks direct joins without discarding abort/cleanup details.
         Ok(report)
     }
 }

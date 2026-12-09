@@ -2,15 +2,6 @@
 //! under the policy fingerprint and the subject key, so these vectors pin
 //! every byte of both encodings. They were computed independently of this
 //! crate from the documented layouts:
-//!
-//! - fingerprint: `SHA-256("runlimit/attempt-policy/v1\0" || id || 0 || scope
-//!   || 0 || be64(initial) || be64(maximum) || be64(quiet) || be64(lease))`,
-//!   all durations in whole milliseconds;
-//! - subject: `HMAC-SHA-256(secret, "runlimit/subject-key/v1\0" ||
-//!   "attempt/v1\0" || id || 0 || scope || 0 || subject)`.
-//!
-//! A change that moves either vector strands stored attempt state during a
-//! rolling deployment; it needs a new domain version and a storage migration.
 
 use std::time::Duration;
 

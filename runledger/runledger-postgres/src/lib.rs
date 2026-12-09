@@ -286,7 +286,7 @@
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
 //! use runledger_postgres::prelude::*;
 //!
-//! let scope = WorkflowRunReadScope::Admin;
+//! let scope = WorkflowRunReadScope::Global;
 //! let _run = get_workflow_run_by_id_with_scope(&pool, scope, workflow_run_id).await?;
 //! let _steps = list_workflow_steps_with_scope(&pool, scope, workflow_run_id).await?;
 //! let _dependencies =
@@ -338,6 +338,7 @@
 
 use std::fmt;
 
+mod diagnostic;
 mod error;
 pub mod grants;
 pub mod jobs;
@@ -390,10 +391,11 @@ pub mod prelude {
         JobEnqueueIntentPromotionReport, JobEnqueueIntentReadListFilter,
         JobEnqueueIntentReadMetricsFilter, JobEnqueueIntentRecord, JobEnqueueIntentState,
         JobEnqueueIntentStatus, JobEnqueueOutcome, JobEventRecord, JobFailureCompletionDisposition,
-        JobFailureCompletionOutcome, JobFailureUpdate, JobLeaseIdentity, JobListFilter,
-        JobLogRecord, JobLogRecordInput, JobMetricsRecord, JobOrdinaryProgressUpdate,
-        JobPayloadUuidArrayFieldUpdate, JobPayloadUuidArrayFieldUpdateRejection, JobProgressUpdate,
-        JobQueueRecord, JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
+        JobFailureCompletionOutcome, JobFailureRetry, JobFailureUpdate, JobFailureUpdateKind,
+        JobLeaseIdentity, JobListFilter, JobLogRecord, JobLogRecordInput, JobMetricsRecord,
+        JobOrdinaryProgressUpdate, JobPayloadUuidArrayFieldUpdate,
+        JobPayloadUuidArrayFieldUpdateRejection, JobProgressUpdate, JobQueueRecord,
+        JobReadListFilter, JobReadScope, JobRequeueStatePolicy, JobRunningUpdate,
         JobRuntimeConfigListFilter, JobRuntimeConfigRecord, JobRuntimeConfigUpsert,
         JobScheduleRecord, JobScheduleUpsert, JobScope, JobStatusRecord,
         JobSuccessCompletionOutcome, JobSummary, JobSummaryCursor, JobSummaryFilter,
@@ -432,15 +434,14 @@ pub mod prelude {
         get_job_schedule_by_name, get_job_statuses_with_scope, get_latest_job_payload_for_run,
         get_latest_job_payload_for_run_with_scope, get_latest_workflow_run_by_type,
         get_latest_workflow_run_by_type_with_scope, get_required_job_runtime_config_by_type,
-        get_workflow_run_by_id, get_workflow_run_by_id_with_scope,
-        get_workflow_run_by_type_and_idempotency_key, get_workflow_run_id_for_job,
-        heartbeat_job_for_lease, insert_job_definition_if_missing_tx, insert_job_log,
-        insert_job_runtime_config_if_missing, list_job_definitions, list_job_enqueue_intents,
-        list_job_enqueue_intents_with_scope, list_job_events, list_job_events_with_scope,
-        list_job_logs, list_job_logs_with_scope, list_job_runtime_configs, list_job_summaries,
-        list_jobs, list_jobs_with_scope, list_workflow_runs, list_workflow_runs_with_scope,
-        list_workflow_step_dependencies, list_workflow_step_dependencies_page,
-        list_workflow_step_dependencies_page_with_scope,
+        get_workflow_run_by_id_with_scope, get_workflow_run_by_type_and_idempotency_key,
+        get_workflow_run_id_for_job, heartbeat_job_for_lease, insert_job_definition_if_missing_tx,
+        insert_job_log, insert_job_runtime_config_if_missing, list_job_definitions,
+        list_job_enqueue_intents, list_job_enqueue_intents_with_scope, list_job_events,
+        list_job_events_with_scope, list_job_logs, list_job_logs_with_scope,
+        list_job_runtime_configs, list_job_summaries, list_jobs, list_jobs_with_scope,
+        list_workflow_runs, list_workflow_runs_with_scope, list_workflow_step_dependencies,
+        list_workflow_step_dependencies_page, list_workflow_step_dependencies_page_with_scope,
         list_workflow_step_dependencies_with_scope, list_workflow_steps, list_workflow_steps_page,
         list_workflow_steps_page_with_scope, list_workflow_steps_with_scope,
         mark_job_running_for_lease, prepare_schedule_exact_sync_critical_section_tx,
@@ -502,7 +503,6 @@ pub enum Error {
     /// An owned transaction's `COMMIT` did not confirm success. The outcome is
     /// unknown rather than failed; see [`CommitUnconfirmed`] before retrying.
     CommitUnconfirmed(CommitUnconfirmed),
-    /// Failed cancellation and its separately observed rollback failure.
     RollbackFailure(Box<RollbackFailure>),
 }
 

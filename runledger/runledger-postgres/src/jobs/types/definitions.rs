@@ -39,12 +39,9 @@ pub struct JobDefinitionRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Schedule row that blocks a job-definition catalog sync.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobScheduleJobTypeReference {
-    /// Active schedule name.
     pub schedule_name: String,
-    /// Job type referenced by the active schedule.
     pub job_type: JobTypeName,
 }
 
@@ -85,8 +82,6 @@ pub struct JobRuntimeConfigRecord {
 
 #[derive(Clone, Debug)]
 pub struct JobRuntimeConfigListFilter<'a> {
-    /// Admin query filter string used for listing/runtime-config lookup filters, not a canonical
-    /// persisted identifier boundary.
     pub job_type: Option<&'a str>,
     pub limit: i64,
     pub offset: i64,

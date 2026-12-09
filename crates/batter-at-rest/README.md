@@ -2,7 +2,7 @@
 
 `batter-at-rest` is a synchronous Rust library for portable application-layer envelope encryption and independently owned stable HMAC keys. It encrypts every payload with a random 32-byte data key, encrypts that data key under a purpose-derived master key, and authenticates an explicit application context. The same header-plus-body contract works for relational columns and object storage.
 
-The envelope side deliberately has one format and three operations: seal, open, and metadata-only rewrap. `MacKey` separately signs stable application identities with HMAC-SHA256; it does not define their message encoding or rotation policy. The crate has no SQL, object-store, configuration, async-runtime, network, serde, Batter-runtime, or application dependency.
+The envelope side deliberately has one format and three operations: seal, open, and metadata-only rewrap. `MacKey` separately signs stable application identities with HMAC-SHA256; it does not define their message encoding or rotation policy. The API is synchronous and has no SQL, object-store, configuration, network, serde, or application dependency. Its only Batter dependency is `batter-core`, for `RedactedDiagnostic` on `Error`; the crate is supported only as part of Batter.
 
 The fixed-byte encryption and MAC keys below are **demonstration-only**. Provision
 independent high-entropy keys using an operating-system cryptographic random
@@ -64,17 +64,12 @@ policy; the returned value does not prove those remote effects.
 
 Stable keyed identities use final key material explicitly. Imported bytes are
 never silently derived again, and segmented input is authenticated as exact
-concatenation so the consuming application remains responsible for canonical
-framing:
-
-```rust
-use batter_at_rest::MacKey;
-
-let key = MacKey::from_bytes([9_u8; 32]);
-let tag = key.sign_segments([b"purpose".as_slice(), b"message".as_slice()]);
-key.verify_segments([b"purpose".as_slice(), b"message".as_slice()], &tag)?;
-# Ok::<(), batter_at_rest::Error>(())
-```
+concatenation so the consuming application must supply canonical framing
+(such as big-endian length prefixes) when authenticating multiple fields; see
+[`MacKey::sign_segments`](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/src/mac.rs)
+for an executable length-prefixed framing example and
+[`MacKey::derive_hkdf`](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/src/mac.rs)
+for explicit HKDF-SHA256 key derivation.
 
 For unkeyed, domain-separated fixed-length digests, `constant_time_eq` compares
 two byte slices without an HMAC key; see its rustdoc for the target-dependent
@@ -108,59 +103,6 @@ AAD and HKDF info buffers, the wrapper's key-ID copy and the owned outputs still
 allocate, so `seal`, `open` and rewrap are not allocation-free.
 
 The [version 1 format specification](https://github.com/bpcakes/batter/blob/master/crates/batter-at-rest/docs/format-v1.md) defines the normative bytes and limits.
-
-## Detached portability and packaging
-
-From the Batter checkout, run the complete standalone-package gate with:
-
-```console
-scripts/check-batter-at-rest-portability.sh
-```
-
-The command requires Rustup, `jq`, Node.js, and Python 3.11 or newer (for the
-standard library's TOML parser). It uses the repository's pinned toolchain,
-which is also the crate's minimum. Install it with Clippy using
-`rustup toolchain install 1.100.0 --profile minimal --component clippy`.
-
-The gate selects the exact Rust 1.100.0 minimum explicitly, copies the tracked
-and unignored `crates/batter-at-rest` commit candidate to a fresh directory under
-`TMPDIR` (defaulting to `/tmp`) outside the checkout and any Cargo project,
-checks the manifest, lint policy, and detached dependency metadata, runs the
-independent Node.js fixed-vector generator, and creates a standalone lockfile.
-It runs all-feature tests, then runs the doctests and an all-target check with
-default features. Clippy checks all targets, and both Clippy and rustdoc cover
-every feature and treat warnings as errors.
-It repeats these checks on the unpacked `.crate` after packaging.
-A separate consumer manifest then runs public-API tests against only
-the unpacked artifact, with default features and without package dev-dependencies.
-Negative probes also prove that workspace-inherited metadata, dependency
-source overrides, and a parent-relative dependency fail for their intended
-reasons, and that crate/caller Cargo configuration cannot enter the isolated
-build.
-
-The directory is therefore the complete package unit: copy it without the
-repository root manifest, lockfile, toolchain file, Cargo configuration, source,
-or fixtures. The gate launches Cargo from a neutral temporary directory with
-an isolated Cargo home, environment, and target directory, and refuses Cargo
-configuration on that launch directory's ancestor path. In the detached
-directory the corresponding manual commands are:
-
-```console
-cargo +1.100.0 generate-lockfile
-cargo +1.100.0 test --all-features --locked
-cargo +1.100.0 test --doc --locked
-cargo +1.100.0 check --all-targets --locked
-cargo +1.100.0 clippy --all-targets --all-features --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo +1.100.0 doc --all-features --no-deps --locked
-cargo +1.100.0 package --allow-dirty
-```
-
-Packageability is local validation, not evidence of a registry upload. Version
-0.0.1 targets crates.io and is licensed under the MIT license carried in its
-crate-local `LICENSE`. Consumers may store `Envelope::encode()` and
-the ciphertext body in separate row columns or store `SealedPayload::encode()`
-as one external object. Both layouts use the same authenticated format and
-must reconstruct only through the public decoders.
 
 ## Security and lifecycle boundary
 

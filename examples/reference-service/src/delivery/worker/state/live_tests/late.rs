@@ -1,4 +1,3 @@
-//! Actual final-state SQL and native handler outcomes for late retained actions.
 use super::super::super::phased::{Action, Invocation};
 use super::*;
 use batter::runledger::{LateJobFinalization, LateJobSettlement, test_support::HandlerExit};
@@ -92,8 +91,6 @@ async fn prepare_case(
     case: Case,
 ) -> Result<(JobContext, DeliveryJobPayload), BoxError> {
     let (mut context, payload) = claimed(&worker.pool).await?;
-    // A confirmed/denied last attempt must return success, not consume a
-    // nonexistent retry to discover the terminal application state.
     if matches!(case, Case::Confirm | Case::Deny) {
         context.attempt = sqlx::query_scalar(
             "UPDATE job_queue SET attempt = max_attempts WHERE id = $1 RETURNING attempt",

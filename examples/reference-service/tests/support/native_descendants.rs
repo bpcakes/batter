@@ -32,8 +32,6 @@ impl JobLifecycleObserver for HeldCallback {
     async fn on_job_succeeded(&self, _: JobSucceededEvent) {
         let _finished = Finished(self.finished.clone());
         self.entered.store(true, Ordering::SeqCst);
-        // A finite safety bound complements the runner's process watchdog.
-        // This deliberately non-yielding callback cannot be stopped by task abort.
         let _ = self
             .release
             .lock()
@@ -86,7 +84,6 @@ pub async fn callback_outlives_wrapper(pool: PgPool) -> ProbeResult {
     running.handle().request();
     let observed = tokio::time::timeout(Duration::from_secs(3), running.wait()).await;
     let held_at_report = !finished.load(Ordering::SeqCst);
-    // Every assertion/error path releases the real callback before fixture teardown.
     let _ = release.send(());
     let settled = observe(&finished, Duration::from_secs(3)).await;
     let report = match observed {

@@ -64,8 +64,6 @@ async fn verification_late_ledger_attachment_cannot_supply_snapshot_rows() -> Re
                 _ = &mut verification => return Err(std::io::Error::other("verifier completed before namespace barrier").into()),
                 result = super::verification_live_recovery::pending_lock(&mut fixture.admin, pid, catalog) => result?,
             }
-            // The first explicit catalog query has acquired its transaction
-            // snapshot, but cannot yet read namespace metadata.
             let mut change = mutator.begin().await?;
             exec(&mut *change, format!("DELETE FROM {child}")).await?;
             exec(&mut *change, format!("ALTER TABLE {child} INHERIT {ledger}")).await?;

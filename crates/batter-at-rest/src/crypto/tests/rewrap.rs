@@ -162,7 +162,6 @@ fn different_key_rewrap_changes_only_metadata_and_supports_split_storage() {
         b"payload held in object storage"
     );
 
-    // The old wrapper-only signature remains available for explicit split storage.
     let low_level_wrapper = rotating.rewrap(&context, sealed.envelope()).unwrap();
     let low_level_envelope = sealed.envelope().with_wrapped_key(low_level_wrapper);
     assert_eq!(
@@ -219,7 +218,6 @@ fn later_randomness_failures_and_changed_key_rewrap_return_only_errors() {
     let old = keyring("old", &[("old", 1)]);
     let rotating = keyring("new", &[("old", 1), ("new", 2)]);
     let context = row_context();
-    // Exhaust the deterministic source at each of seal's three requests.
     for available in [0, SECRET_KEY_BYTES, SECRET_KEY_BYTES + NONCE_BYTES] {
         let mut random = FixedRandom::new(vec![0x42; available]);
         assert_eq!(
@@ -274,6 +272,106 @@ fn successful_rewrap_does_not_authenticate_a_corrupted_body() {
                 .unwrap()
                 .as_slice(),
             b"payload"
+        );
+    }
+}
+
+#[test]
+fn tenant_token_rewrap_envelope_rotates_and_enforces_context_binding() {
+    let old = keyring("old", &[("old", 1)]);
+    let rotating = keyring("new", &[("old", 1), ("new", 2)]);
+    let new_only = keyring("new", &[("new", 2)]);
+    let context = Context::for_tenant_token(
+        "example-service",
+        "external-token",
+        b"\x00\xffaccount-42\x80",
+        "token-v1",
+    )
+    .unwrap();
+    let sealed = old.seal(&context, b"bearer-token-secret").unwrap();
+
+    assert_eq!(
+        old.rewrap_envelope(&context, sealed.envelope()).unwrap(),
+        *sealed.envelope()
+    );
+
+    let wrong_tenant = Context::for_tenant_token(
+        "example-service",
+        "external-token",
+        b"\x00\xfeaccount-42\x80",
+        "token-v1",
+    )
+    .unwrap();
+    let wrong_schema = Context::for_tenant_token(
+        "example-service",
+        "external-token",
+        b"\x00\xffaccount-42\x80",
+        "token-v2",
+    )
+    .unwrap();
+    let row_binding = Context::for_row(
+        "example-service",
+        "external-token",
+        b"\x00\xffaccount-42\x80",
+        b"token-row",
+        "token-v1",
+    )
+    .unwrap();
+    for mismatch in [&wrong_tenant, &wrong_schema, &row_binding] {
+        assert_eq!(
+            old.rewrap_envelope(mismatch, sealed.envelope())
+                .unwrap_err(),
+            Error::AuthenticationFailed
+        );
+        assert_eq!(
+            rotating
+                .rewrap_envelope(mismatch, sealed.envelope())
+                .unwrap_err(),
+            Error::AuthenticationFailed
+        );
+    }
+    assert_eq!(
+        new_only
+            .rewrap_envelope(&context, sealed.envelope())
+            .unwrap_err(),
+        Error::KeyUnavailable
+    );
+
+    let rotated = rotating
+        .rewrap_envelope(&context, sealed.envelope())
+        .unwrap();
+    assert_eq!(rotated.wrapped_key().key_id().as_str(), "new");
+    assert_eq!(
+        rotated.content_descriptor(),
+        sealed.envelope().content_descriptor()
+    );
+    assert_eq!(
+        new_only
+            .open(
+                &context,
+                SealedPayloadRef::new(&rotated, sealed.ciphertext()).unwrap(),
+            )
+            .unwrap()
+            .as_slice(),
+        b"bearer-token-secret"
+    );
+    assert_eq!(
+        old.open(
+            &context,
+            SealedPayloadRef::new(&rotated, sealed.ciphertext()).unwrap(),
+        )
+        .unwrap_err(),
+        Error::KeyUnavailable
+    );
+    for mismatch in [&wrong_tenant, &wrong_schema, &row_binding] {
+        assert_eq!(
+            new_only
+                .open(
+                    mismatch,
+                    SealedPayloadRef::new(&rotated, sealed.ciphertext()).unwrap(),
+                )
+                .unwrap_err(),
+            Error::AuthenticationFailed
         );
     }
 }

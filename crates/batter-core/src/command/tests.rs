@@ -1,10 +1,3 @@
-//! Deterministic coordinator tests with an injected signal source.
-//!
-//! A test-owned [`Injected`] source stands in for the native listeners: each
-//! `()` sent on its paired sender is one delivery, and that sender reports
-//! `is_closed` once the coordinator has dropped the source. Nothing here
-//! installs a process-wide signal disposition.
-
 mod checked;
 mod delivery;
 mod removal;
@@ -23,7 +16,6 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// Ordered evidence shared by drop markers, cleanup hooks and the source.
 type Log = Arc<Mutex<Vec<&'static str>>>;
 
 const LISTENERS_DROPPED: &str = "listeners-dropped";
@@ -36,7 +28,6 @@ fn entries(log: &Log) -> Vec<&'static str> {
     log.lock().unwrap().clone()
 }
 
-/// A stop-signal source driven by the test instead of the kernel.
 struct Injected {
     deliveries: mpsc::UnboundedReceiver<()>,
     log: Log,
@@ -46,7 +37,6 @@ impl WorkSignals for Injected {
     fn poll_received(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self.deliveries.poll_recv(cx) {
             Poll::Ready(Some(())) => Poll::Ready(()),
-            // With every sender gone no delivery can arrive.
             Poll::Ready(None) | Poll::Pending => Poll::Pending,
         }
     }
@@ -58,7 +48,6 @@ impl Drop for Injected {
     }
 }
 
-/// A fresh source, its delivery handle and the log its removal is written to.
 fn injected() -> (Injected, mpsc::UnboundedSender<()>, Log) {
     let (sender, deliveries) = mpsc::unbounded_channel();
     let log = Log::default();
@@ -69,7 +58,6 @@ fn injected() -> (Injected, mpsc::UnboundedSender<()>, Log) {
     (source, sender, log)
 }
 
-/// Writes its entry to the log when destroyed.
 struct Marker {
     log: Log,
     entry: &'static str,
@@ -95,12 +83,10 @@ fn budget() -> CleanupBudget {
     CleanupBudget::new(second, second, second).unwrap()
 }
 
-/// A live parent whose budget no test reaches; deadlines here are failure guards.
 fn parent() -> OperationOwner {
     OperationOwner::new(Duration::from_secs(60)).unwrap()
 }
 
-/// Start through the one signal start path with the injected source installed.
 fn start_injected<F, T, E>(command: Command<F>, source: Injected) -> CommandOwner<T, E>
 where
     F: for<'a> FnOnce(&'a mut CommandScope) -> CommandFuture<'a, T, E> + Send + 'static,
@@ -113,7 +99,6 @@ where
     }
 }
 
-/// The listeners were removed, and removed once.
 fn assert_removed_once(sender: &mpsc::UnboundedSender<()>, log: &Log) {
     assert!(sender.is_closed(), "listeners outlived the command's work");
     let removals = entries(log)
